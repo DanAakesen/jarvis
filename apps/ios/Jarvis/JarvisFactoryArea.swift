@@ -665,8 +665,10 @@ struct JarvisFactoryArea: View {
     }
 
     private func failedSheet(_ target: FactoryFailingItem) -> some View {
-        FactoryFailedSheet(
+        let entry = verdicts.entry(project: target.project, issue: target.issue)
+        return FactoryFailedSheet(
             title: target.title,
+            pending: entry.flatMap { $0.mayStillSave ? $0.explanation : nil },
             initial: verdicts.draft(project: target.project, issue: target.issue),
             isOnline: isOnline,
             onChange: { verdicts.keep($0, project: target.project, issue: target.issue) },

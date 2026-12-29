@@ -91,8 +91,8 @@ struct FactoryDeliveryRow: View {
             if let colour { part.foregroundColor = colour }
             line.append(part)
         }
-        if let problem = entry?.problem, item.verdict == nil {
-            add(problem, colour: design.palette.critical)
+        if let entry, let problem = entry.problem, item.verdict == nil {
+            add(problem, colour: entry.mayStillSave ? design.palette.caution : design.palette.critical)
         } else if item.verdict == .approved {
             add(item.approvedText, colour: design.palette.positive)
         } else if item.currentFeedback != nil {
@@ -356,9 +356,12 @@ struct FactoryOpenedItem: View {
     }
 
     private var consequence: String? {
+        let entry = verdicts.entry(item.issue.number)
+        // Said also offline or without a test to answer: he must know his answer may still go through.
+        if let entry, entry.mayStillSave, item.verdict == nil { return entry.explanation }
         if canAnswer || isSettling {
             if !verdicts.isOnline { return "Approve and Failed need a connection." }
-            return verdicts.entry(item.issue.number)?.explanation ?? item.approveConsequence
+            return entry?.explanation ?? item.approveConsequence
         }
         return item.tone == .test && item.test == nil && item.verdict == nil
             ? "Approve and Failed are not available for this one yet." : nil
@@ -378,6 +381,8 @@ struct FactoryFailingItem: Identifiable {
 /// What failed (ScreenPhoneFactory): reasons and an optional private note. Closing keeps what was written.
 struct FactoryFailedSheet: View {
     let title: String
+    /// An answer already sent for this test that may still be saved.
+    var pending: String?
     let isOnline: Bool
     let onChange: (FactoryFailureDraft) -> Void
     let onSend: (FactoryFailureDraft) -> Void
@@ -387,11 +392,12 @@ struct FactoryFailedSheet: View {
     @Environment(\.jarvisTheme) private var theme
 
     init(
-        title: String, initial: FactoryFailureDraft, isOnline: Bool,
+        title: String, pending: String? = nil, initial: FactoryFailureDraft, isOnline: Bool,
         onChange: @escaping (FactoryFailureDraft) -> Void, onSend: @escaping (FactoryFailureDraft) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.title = title
+        self.pending = pending
         self.isOnline = isOnline
         self.onChange = onChange
         self.onSend = onSend
@@ -404,6 +410,13 @@ struct FactoryFailedSheet: View {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
                 FactorySheetHeader(title: "What failed?", note: title, closeTitle: "Close", onClose: onClose)
                 VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                    if let pending {
+                        Text(pending)
+                            .jarvisType(.micro)
+                            .foregroundStyle(design.palette.caution)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("factory.failed.pending")
+                    }
                     FlowLayout(spacing: theme.spacing.xSmall, lineSpacing: theme.spacing.xSmall) {
                         ForEach(FactoryFailureReason.allCases) { reason in
                             JarvisChip(

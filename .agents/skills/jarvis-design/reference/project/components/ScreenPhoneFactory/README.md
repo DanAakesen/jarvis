@@ -19,12 +19,12 @@ The Factory on iPhone, reached from More (#2946). Dan approved this design in De
 - An opened test: number and title, device, "Ready for your test", the path to the test when there is a pull request, **Try** and **Expect**, what Dan wrote after a failed test, facts, then **Approve**, **Failed**, **Open** and one line saying what Approve does.
 - **Failed** opens a sheet: reason chips, an optional private note, **Send back**. A note over the service limit is shown, never cut.
 - Approve shows a green "Approved" for a moment. Every verdict waits five seconds with **Undo**, and is sent at once when Dan leaves.
-- A verdict that was not saved puts the test back: "Not saved, try again". A changed revision says "Changed, check again".
+- A test that comes back says why. "Not confirmed" (caution colour) when the answer may still be saved: "Your approval may still go through" (or "failed result") in the opened item and the Failed sheet. "Not saved, try again" (red) only when nothing can have been saved. "Check again" when it changed or already has an answer.
 - Offline disables Approve and Failed. An item without a test revision says it cannot be answered yet.
 
 ## Words
 
-Approve records an OK on the tested revision only. It never says closed or done; "Approved, waiting to merge" is used only when a merge is pending.
+Approve records an OK on the tested revision only. It never says closed or done; "Approved, waiting to merge" is used only when a merge is pending. A verdict is never called unsaved while it may still go through.
 
 Guesses, not from Dan: the "need you" tag on a card (the drawing had no decisions); the facts beyond Pull request, Checks and Updated; "Open task" and "PR" under the three buttons.
 

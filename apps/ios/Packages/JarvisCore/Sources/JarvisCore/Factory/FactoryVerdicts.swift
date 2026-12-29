@@ -78,6 +78,10 @@ public struct FactoryVerdictRequest: Codable, Equatable, Sendable {
             && (note?.utf16.count ?? 0) <= FactoryFailureDraft.maximumNote
     }
 
+    public var draft: FactoryFailureDraft? {
+        verdict == .failed ? .init(reasons: Set(reasons), note: note ?? "") : nil
+    }
+
     func isSameAnswer(as other: Self) -> Bool {
         project == other.project && revision == other.revision && verdict == other.verdict && reasons == other.reasons
             && note == other.note
@@ -92,10 +96,12 @@ public struct FactoryVerdictReceipt: Decodable, Equatable, Sendable {
 }
 
 public enum FactoryVerdictFailure: Error, Equatable, Sendable {
-    /// The test changed since it was read.
+    /// The test changed since it was read, or it already has an answer.
     case stale
     case refused
     case noAccess
+    /// The service said it saved nothing of this attempt.
+    case unavailable
     /// The answer was lost: it may or may not be saved.
     case unconfirmed
 
@@ -118,16 +124,29 @@ public protocol FactoryVerdictSending: Sendable {
 extension JarvisFactoryClient: FactoryVerdictSending {
     public func sendVerdict(_ request: FactoryVerdictRequest, issue: Int) async throws -> FactoryVerdictReceipt {
         guard request.isValid, issue > 0 else { throw FactoryVerdictFailure.refused }
+        struct Refusal: Decodable { let code: String? }
         do {
-            // Idempotent by its request id, so a lost answer or a busy server is retried with the same body.
+            // One attempt, so the outcome describes it: an automatic retry could hide a lost first answer behind a
+            // "nothing saved". Dan's retry sends the same request id.
             let response = try await client.performAuthenticatedRequest(
                 method: .post, path: ["factory", "issues", String(issue), "verdict"],
-                body: try JSONEncoder().encode(request), idempotent: true)
-            guard response.statusCode == 200, response.body.count <= Self.maximumResponseBytes,
-                  let receipt = try? JSONDecoder().decode(FactoryVerdictReceipt.self, from: response.body) else {
+                body: try JSONEncoder().encode(request), idempotent: false, additionalSuccessStatuses: [409, 503])
+            guard response.body.count <= Self.maximumResponseBytes else { throw FactoryVerdictFailure.unconfirmed }
+            switch response.statusCode {
+            case 200:
+                guard let receipt = try? JSONDecoder().decode(FactoryVerdictReceipt.self, from: response.body) else {
+                    throw FactoryVerdictFailure.unconfirmed
+                }
+                return receipt
+            case 409:
+                throw FactoryVerdictFailure.stale
+            case 503:
+                // A gateway's 503 can follow a request the service received; only its own word says nothing was saved.
+                let code = (try? JSONDecoder().decode(Refusal.self, from: response.body))?.code
+                throw code == "unavailable" ? FactoryVerdictFailure.unavailable : .unconfirmed
+            default:
                 throw FactoryVerdictFailure.unconfirmed
             }
-            return receipt
         } catch let error as JarvisClientError {
             throw FactoryVerdictFailure(error)
         }
@@ -138,12 +157,14 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     public enum Phase: String, Codable, Sendable {
         /// Waiting for Undo, then sending, then confirmed by the server.
         case holding, sending, saved
-        case stale, refused, noAccess, unconfirmed
+        case stale, refused, noAccess, unavailable, unconfirmed
     }
 
     public let issue: Int
     public let request: FactoryVerdictRequest
     public internal(set) var phase: Phase
+    /// The first request for this test that was sent without a certain answer: it may still be saved.
+    public internal(set) var unanswered: FactoryVerdictRequest?
 
     public var id: String { request.requestId }
     public var projectID: String { request.project }
@@ -151,26 +172,34 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     /// While it waits, sends or is saved, the test is off the list.
     public var hidesTest: Bool { phase == .holding || phase == .sending || phase == .saved }
 
-    public var draft: FactoryFailureDraft? {
-        request.verdict == .failed ? .init(reasons: Set(request.reasons), note: request.note ?? "") : nil
+    public var draft: FactoryFailureDraft? { request.draft }
+
+    /// Back on the list, though an answer for it may still be saved.
+    public var mayStillSave: Bool {
+        unanswered != nil && [.refused, .noAccess, .unavailable, .unconfirmed].contains(phase)
     }
 
-    /// The row's words for a verdict that did not go through.
+    /// The row's words for a verdict that is not confirmed.
     public var problem: String? {
         switch phase {
-        case .stale: "Changed, check again"
-        case .refused, .noAccess, .unconfirmed: "Not saved, try again"
+        case .stale: "Check again"
+        case .refused, .noAccess, .unavailable, .unconfirmed: mayStillSave ? "Not confirmed" : "Not saved, try again"
         case .holding, .sending, .saved: nil
         }
     }
 
     public var explanation: String? {
-        switch phase {
-        case .stale: "This changed since you looked. Check it again."
-        case .refused: "Jarvis did not accept the last try. Nothing changed."
-        case .noAccess: "Jarvis did not allow the last try. Nothing changed."
-        case .unconfirmed: "The last try was not confirmed. Trying again saves it only once."
-        case .holding, .sending, .saved: nil
+        if mayStillSave, let unanswered {
+            return unanswered.verdict == .approved
+                ? "Your approval may still go through. Approve again to check."
+                : "Your failed result may still go through. Send it again to check."
+        }
+        return switch phase {
+        case .stale: "This changed or already has an answer. Check it again."
+        case .refused: "Jarvis did not accept it. Nothing changed."
+        case .noAccess: "Jarvis did not allow it. Nothing changed."
+        case .unavailable: "Jarvis was unavailable. Nothing was saved."
+        case .holding, .sending, .saved, .unconfirmed: nil
         }
     }
 }
@@ -326,15 +355,18 @@ public final class FactoryVerdictStore {
         if let previous, previous.hidesTest, previous.request.revision == revision { return false }
         var request = FactoryVerdictRequest(
             project: project, revision: revision, requestID: requestID, verdict: verdict, draft: draft)
+        let unanswered = previous?.unanswered.flatMap { $0.revision == revision ? $0 : nil }
         // The same answer after a lost reply is the same request, so the server saves it once.
-        if let previous, previous.phase != .stale, previous.request.isSameAnswer(as: request) {
-            request = previous.request
-        }
+        let earlier = [unanswered, previous.flatMap { $0.phase == .stale ? nil : $0.request }].compactMap { $0 }
+        if let same = earlier.first(where: { $0.isSameAnswer(as: request) }) { request = same }
         guard request.isValid else { return false }
         flush()
         entries.removeAll { $0.projectID == project && $0.issue == item.issue.number }
-        entries.append(.init(issue: item.issue.number, request: request, phase: .holding))
-        drafts[Self.key(project, item.issue.number)] = nil
+        entries.append(.init(issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered))
+        // An approval keeps what he wrote for a failed one of this test, in case it does not go through.
+        let key = Self.key(project, item.issue.number)
+        let written = previous.flatMap { $0.request.revision == revision ? $0.draft : nil } ?? unanswered?.draft
+        drafts[key] = verdict == .failed ? nil : drafts[key] ?? written
         persist()
         let id = request.requestId
         notice = FactoryVerdictNotice(verdict == .approved ? "Approved" : "Sent back to the queue", undoID: id)
@@ -354,6 +386,10 @@ public final class FactoryVerdictStore {
         holds.removeValue(forKey: id)?.cancel()
         let entry = entries.remove(at: index)
         if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
+        // Undo takes back the waiting answer, never one that may already be saved.
+        if let unanswered = entry.unanswered {
+            entries.append(.init(issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered))
+        }
         if notice?.undoID == id { notice = nil }
         persist()
         return true
@@ -386,16 +422,18 @@ public final class FactoryVerdictStore {
                 if !report.truncated && entry.phase != .holding && entry.phase != .sending { remove(entry.id) }
                 continue
             }
-            if item.verdict != nil {
-                if entry.phase != .sending { remove(entry.id) }
+            if let answered = item.verdict {
+                if entry.phase != .sending { settle(entry, answered) }
             } else if let revision = item.test?.revision, revision != entry.request.revision {
                 switch entry.phase {
                 case .holding:
                     holds.removeValue(forKey: entry.id)?.cancel()
                     if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index].phase = .stale }
                     show("It changed. Check it again.", replacingUndo: entry.id)
-                case .saved, .unconfirmed, .refused, .noAccess:
-                    if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
+                case .saved:
+                    remove(entry.id)
+                case .unconfirmed, .unavailable, .refused, .noAccess:
+                    keepWords(of: entry)
                     remove(entry.id)
                 case .sending, .stale:
                     break
@@ -403,6 +441,23 @@ public final class FactoryVerdictStore {
             }
         }
         if entries != before { persist() }
+    }
+
+    /// The server saved an answer later: say so when it was not confirmed, and keep words it may not hold.
+    private func settle(_ entry: FactoryVerdictEntry, _ answered: FactoryVerdict) {
+        if entry.phase != .saved && answered != entry.request.verdict { keepWords(of: entry) }
+        remove(entry.id)
+        guard entry.phase != .saved, let unanswered = entry.unanswered else { return }
+        if unanswered.verdict != answered {
+            show("Already answered. Check it again.")
+        } else {
+            show(answered == .approved ? "Your approval was saved." : "Your failed result was saved.")
+        }
+    }
+
+    private func keepWords(of entry: FactoryVerdictEntry) {
+        let key = Self.key(entry.projectID, entry.issue)
+        if let draft = entry.draft ?? entry.unanswered?.draft { drafts[key] = drafts[key] ?? draft }
     }
 
     private func remove(_ id: String) {
@@ -413,7 +468,12 @@ public final class FactoryVerdictStore {
 
     private func send(_ id: String) {
         guard let sender, sends[id] == nil,
-              let entry = entries.first(where: { $0.id == id && $0.phase == .sending }) else { return }
+              let index = entries.firstIndex(where: { $0.id == id && $0.phase == .sending }) else { return }
+        let entry = entries[index]
+        // Marked before it leaves, so a restart mid-flight still knows it may be saved.
+        let earlier = entry.unanswered
+        entries[index].unanswered = earlier ?? entry.request
+        persist()
         let generation = generation
         sends[id] = Task { [weak self] in
             let phase: FactoryVerdictEntry.Phase
@@ -427,27 +487,38 @@ public final class FactoryVerdictStore {
                 phase = .refused
             } catch FactoryVerdictFailure.noAccess {
                 phase = .noAccess
+            } catch FactoryVerdictFailure.unavailable {
+                phase = .unavailable
             } catch {
                 phase = .unconfirmed
             }
-            self?.finish(id, phase, generation: generation)
+            self?.finish(id, phase, earlier: earlier, generation: generation)
         }
     }
 
-    private func finish(_ id: String, _ phase: FactoryVerdictEntry.Phase, generation: Int) {
+    private func finish(
+        _ id: String, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, generation: Int
+    ) {
         guard generation == self.generation else { return }
         sends[id] = nil
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .sending }) else { return }
         entries[index].phase = phase
-        let project = entries[index].projectID
+        // Any other answer is certain that this attempt saved nothing; it says nothing about an earlier one.
+        if phase == .saved { entries[index].unanswered = nil }
+        else if phase != .unconfirmed { entries[index].unanswered = earlier }
+        let entry = entries[index]
         persist()
-        switch phase {
-        case .saved:
-            onAnswer?(project)
-        case .stale:
-            show("It changed. Check it again.")
-            onAnswer?(project)
-        default:
+        if phase == .saved {
+            onAnswer?(entry.projectID)
+        } else if phase == .stale {
+            show("Changed or already answered. Check it again.")
+            onAnswer?(entry.projectID)
+        } else if entry.mayStillSave {
+            show("Not confirmed. It may still go through.")
+            onAnswer?(entry.projectID)
+        } else if phase == .unavailable {
+            show("Jarvis is unavailable. Nothing was saved.")
+        } else {
             show("Couldn\u{2019}t save. It\u{2019}s back in your list.")
         }
     }

@@ -218,28 +218,29 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), long)
     }
 
-    func testALostAnswerResendsTheSameBodyAndEveryAnswerIsClassified() async throws {
+    /// No automatic retry: a lost first answer must never end up read as "nothing saved".
+    func testEachSendIsOneAttemptAndItsOutcomeIsClassified() async throws {
         let approved = request(.approved)
-        let lost = VerdictTransport([.failure(.network), .response(receipt(approved, issue: 1))])
-        _ = try await client(lost).sendVerdict(approved, issue: 1)
-        let bodies = try await lost.requests.map(\.body)
-        XCTAssertEqual(bodies.count, 2)
-        XCTAssertEqual(bodies.first!, bodies.last!)
-
+        func status(_ code: Int, _ body: String = "") -> VerdictTransport.Stub {
+            .response(HTTPResponse(statusCode: code, body: Data(body.utf8)))
+        }
         let cases: [(VerdictTransport.Stub, FactoryVerdictFailure)] = [
-            (.response(HTTPResponse(statusCode: 409)), .stale), (.response(HTTPResponse(statusCode: 404)), .refused),
-            (.response(HTTPResponse(statusCode: 400)), .refused), (.response(HTTPResponse(statusCode: 403)), .noAccess),
-            (.response(HTTPResponse(statusCode: 500)), .unconfirmed), (.failure(.timedOut), .unconfirmed),
-            (.response(HTTPResponse(statusCode: 200, body: Data("{}".utf8))), .unconfirmed),
+            (status(409, #"{"code":"stale"}"#), .stale), (status(409, #"{"code":"conflict"}"#), .stale),
+            (status(404), .refused), (status(400), .refused), (status(403), .noAccess),
+            (status(503, #"{"code":"unavailable"}"#), .unavailable), (status(503, "upstream reset"), .unconfirmed),
+            (status(502, #"{"code":"unconfirmed"}"#), .unconfirmed), (status(500), .unconfirmed),
+            (.failure(.timedOut), .unconfirmed), (.failure(.network), .unconfirmed), (status(200, "{}"), .unconfirmed),
         ]
         for (stub, expected) in cases {
-            let transport = VerdictTransport([stub, stub])
+            let transport = VerdictTransport([stub, .response(receipt(approved, issue: 1))])
             do {
                 _ = try await client(transport).sendVerdict(approved, issue: 1)
                 XCTFail("Expected \(expected)")
             } catch let failure as FactoryVerdictFailure {
                 XCTAssertEqual(failure, expected)
             }
+            let attempts = await transport.requests.count
+            XCTAssertEqual(attempts, 1, "\(expected)")
         }
     }
 
@@ -304,9 +305,9 @@ final class FactoryVerdictTests: XCTestCase {
         await outbox.waitForSends()
         await eventually { outbox.entries.first?.phase == .unconfirmed }
         XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 1, "The item is back")
-        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not saved, try again")
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
-        XCTAssertEqual(outbox.notice?.text, "Couldn\u{2019}t save. It\u{2019}s back in your list.")
+        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
 
         XCTAssertTrue(outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: true))
         outbox.flush()
@@ -315,6 +316,78 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
         XCTAssertEqual(sent[0].request, sent[1].request, "Saved once, however often it is sent")
         await eventually { outbox.entries.first?.phase == .saved }
+    }
+
+    func testAnAnswerThatMayBeSavedIsNeverCalledUnsavedUntilTheReportSettlesIt() async throws {
+        let sender = FakeVerdictSender([.unconfirmed, .unavailable, .stale])
+        let outbox = store(sender)
+        var read = [String]()
+        outbox.onAnswer = { read.append($0) }
+        let value = try report([item(1)])
+        let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        let warning = "Your failed result may still go through. Send it again to check."
+        func send(_ verdict: FactoryVerdict, _ draft: FactoryFailureDraft? = nil) async {
+            outbox.record(verdict, on: value.items[0], project: "1", draft: draft, isOnline: true)
+            outbox.flush()
+            await outbox.waitForSends()
+            await eventually { outbox.entries.first?.phase != .sending }
+        }
+
+        await send(.failed, draft)
+        XCTAssertEqual(read, ["1"], "Read again")
+        await send(.failed, draft)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.phase, .unavailable)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.explanation, warning)
+        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
+
+        // Undo of an opposite answer brings the uncertain one back, with its words.
+        XCTAssertTrue(outbox.record(.approved, on: value.items[0], project: "1", isOnline: true))
+        XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.notice?.undoID)))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.explanation, warning)
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+
+        await send(.approved)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Check again")
+        var sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.verdict), [.failed, .failed, .approved])
+        XCTAssertEqual(sent[0].request, sent[1].request)
+
+        // The server finished the first answer later.
+        outbox.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "failed"])]))
+        XCTAssertTrue(outbox.entries.isEmpty)
+        XCTAssertEqual(outbox.notice?.text, "Your failed result was saved.")
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+
+        // With nothing uncertain, the service's word that it saved nothing is said as it is.
+        let clean = store(FakeVerdictSender([.unavailable]))
+        clean.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        clean.flush()
+        await clean.waitForSends()
+        await eventually { clean.entries.first?.phase == .unavailable }
+        XCTAssertEqual(clean.entry(project: "1", issue: 1)?.problem, "Not saved, try again")
+        XCTAssertEqual(clean.notice?.text, "Jarvis is unavailable. Nothing was saved.")
+        sent = await sender.sent
+        XCTAssertEqual(sent.count, 3)
+    }
+
+    func testAnAnswerLostWithTheAppStaysUncertainAfterRestart() async throws {
+        let gate = ManualSleeper()
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender(gate: gate), storage: storage)
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+
+        let restarted = store(FakeVerdictSender([.unavailable]), storage: storage)
+        await restarted.waitForSends()
+        await eventually { restarted.entries.first?.phase == .unavailable }
+        XCTAssertEqual(restarted.entry(project: "1", issue: 1)?.problem, "Not confirmed")
+        restarted.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "approved"])]))
+        XCTAssertEqual(restarted.notice?.text, "Your approval was saved.")
+        outbox.clear()
+        gate.fire()
     }
 
     func testStaleAndNewRevisionsAreNeverWritten() async throws {
@@ -329,7 +402,7 @@ final class FactoryVerdictTests: XCTestCase {
         await outbox.waitForSends()
         await eventually { outbox.entries.first?.phase == .stale }
         XCTAssertEqual(answered, ["1"], "Read again")
-        XCTAssertEqual(outbox.notice?.text, "It changed. Check it again.")
+        XCTAssertEqual(outbox.notice?.text, "Changed or already answered. Check it again.")
 
         // A newer test arrives while a verdict still waits: it is not sent.
         outbox.record(.approved, on: value.items[1], project: "1", isOnline: true)
