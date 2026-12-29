@@ -18,7 +18,7 @@ public enum JarvisMailDocument {
         <meta name="color-scheme" content="light">
         <style>
         :root { color-scheme: light; }
-        html, body { height: auto !important; min-height: 0 !important; overflow: visible !important; }
+        html, body { height: auto !important; min-height: 0 !important; }
         body { margin: 0; background: #fff; color: #000; font-family: -apple-system, sans-serif;
                overflow-wrap: break-word; -webkit-text-size-adjust: 100%; }
         /* Weightless defaults: whatever the sender says wins. A picture with its own height is left alone. */
@@ -48,7 +48,7 @@ public enum JarvisMailDocument {
     own.textContent = '';
     for (const image of document.images) if (image.getBoundingClientRect().width > root.clientWidth + 1) {
     image.style.setProperty('max-width', '100vw', 'important'); image.style.setProperty('height', 'auto', 'important'); }
-    const viewport = root.clientWidth, natural = Math.max(root.scrollWidth, body.scrollWidth);
+    const viewport = root.clientWidth, natural = root.scrollWidth;
     if (natural > viewport + 1) { const scale = Math.max(0.25, viewport / natural);
     const rule = extra => 'html > body { width: ' + natural + 'px !important; min-width: ' + natural + 'px !important; ' +
     'margin-right: ' + (viewport - natural) + 'px !important; transform: scale(' + scale + ') !important; ' +
