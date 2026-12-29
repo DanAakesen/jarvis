@@ -32,6 +32,7 @@ type Change = { requestId: string; kind: string; itemId?: string; title?: string
 const dir = mkdtempSync(join(tmpdir(), 'jarvis-grocery-backend-'));
 const apps: ReturnType<typeof buildApp>[] = [];
 let target: ReturnType<typeof buildApp>;
+let lost = 0;
 const posts: { status: number; body: any; error?: string }[] = [];
 const app = (withGroceries = true) => {
   const memory = createMemoryGroceryStore(config.auth.ownerObjectId);
@@ -46,7 +47,11 @@ beforeAll(() => {
   vi.stubGlobal('fetch', async (url: URL | string, init: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string }) => {
     const { pathname, search } = new URL(url);
     const response = await target.inject({ method: init.method, url: pathname + search, headers: init.headers, ...(init.body ? { payload: init.body } : {}) });
-    if (pathname === '/groceries/changes') posts.push({ status: response.statusCode, body: JSON.parse(init.body!), error: response.json().error });
+    if (pathname === '/groceries/changes') {
+      posts.push({ status: response.statusCode, body: JSON.parse(init.body!), error: response.json().error });
+      // Jarvis took it, but the answer never reaches this PC.
+      if (lost > 0) { lost--; throw new TypeError('connection lost'); }
+    }
     return new Response(response.body, { status: response.statusCode, headers: { 'content-type': 'application/json' } });
   });
 });
@@ -59,7 +64,6 @@ const wait = () => new Promise(resolve => setTimeout(resolve, 150));
 function iphone(rows: Row[], linkId: string) {
   const apple = new Map(rows.map(row => [row.id, row]));
   const verified = new Map<string, string>();
-  let revision = 0;
   const call = async (url: string, payload: object) => {
     const response = await target.inject({ method: 'POST', url, headers: { authorization: 'Bearer a.b.c', 'x-grocery-key': key }, payload });
     expect(response.statusCode, `${url} ${response.body}`).toBe(200);
@@ -70,8 +74,14 @@ function iphone(rows: Row[], linkId: string) {
     call('/groceries/sync', { linkId, name: 'Groceries', status, items: [...apple.values()], receipts });
   return {
     apple,
+    state,
     link: (previousLinkId: string | null = null) => call('/groceries/link', { linkId, previousLinkId, name: 'Groceries', items: [...apple.values()] }),
     sync,
+    /** 200 later edits from elsewhere, all confirmed, so every earlier result leaves Jarvis' list of changes. */
+    async later() {
+      for (let n = 0; n < 200; n++) await call('/groceries/changes', { linkId, requestId: id(5000 + n), kind: 'add', title: 'Later ' + n });
+      await this.apply();
+    },
     /** Applies the pending edits oldest first: a follow-up only on top of the readback of the edit it names. */
     async apply() {
       const receipts: { requestId: string; status: string }[] = [];
@@ -79,10 +89,10 @@ function iphone(rows: Row[], linkId: string) {
         const row = change.itemId ? apple.get(change.itemId) : undefined;
         const applies = change.kind === 'add' || row && (change.afterRequestId ? verified.get(change.afterRequestId) === row.revision : row.revision === change.expectedRevision);
         if (!applies) { receipts.push({ requestId: change.requestId, status: 'conflict' }); continue; }
-        const next = `apple-${++revision}`;
-        if (change.kind === 'add') apple.set(id(900 + revision), { id: id(900 + revision), title: change.title!, completed: false, revision: next });
-        else apple.set(row!.id, { ...row!, revision: next, ...(change.kind === 'rename' ? { title: change.title! } : { completed: change.kind === 'complete' }) });
-        verified.set(change.requestId, next);
+        const written = change.kind === 'add' ? reminder(id(900 + apple.size), change.title!)
+          : reminder(row!.id, change.kind === 'rename' ? change.title! : row!.title, change.kind === 'rename' ? row!.completed : change.kind === 'complete');
+        apple.set(written.id, written);
+        verified.set(change.requestId, written.revision);
         receipts.push({ requestId: change.requestId, status: 'confirmed' });
       }
       return sync(receipts);
@@ -90,8 +100,9 @@ function iphone(rows: Row[], linkId: string) {
   };
 }
 
-async function windows() {
-  await workspace('saveLocal', { owner: 'Dan', key: 'grocery-edit', value: null });
+/** `restart` keeps what the earlier run sealed on this PC. */
+async function windows(restart = false) {
+  if (!restart) await workspace('saveLocal', { owner: 'Dan', key: 'grocery-edit', value: null });
   const timers: { run: () => void; ms: number }[] = [];
   const store = createGroceryStore({ account: 'Dan', api: { workspace }, hidden: () => true,
     timers: { setTimeout: (run: () => void, ms: number) => timers.push({ run, ms }), clearTimeout: () => {} } });
@@ -103,11 +114,18 @@ async function windows() {
 }
 
 const MILK = id(10), BREAD = id(11), BLANK = id(12), LONG = id(13);
-const longTitle = 'Oat milk without sugar, '.repeat(170).slice(0, 4000);
-const list = (): Row[] => [
-  { id: MILK, title: 'Milk', completed: false, revision: 'r-milk' }, { id: BREAD, title: 'Bread', completed: true, revision: 'r-bread' },
-  { id: BLANK, title: '', completed: false, revision: 'r-blank' }, { id: LONG, title: longTitle, completed: false, revision: 'v'.repeat(500) },
-];
+/** The iPhone's row revision (JarvisAppleRemindersAccess): two FNV-1a hashes over title, completion and Apple's times, 32 characters. */
+function revisionOf(title: string, completed: boolean, modifiedAt: number) {
+  const fields = [title, completed ? '1' : '0', String(modifiedAt), completed ? String(modifiedAt) : ''];
+  const bytes = Buffer.from(fields.map(field => `${Buffer.byteLength(field)}:${field}`).join(''));
+  return [0xcbf29ce484222325n, 0x6c62272e07bb0142n].map(basis =>
+    bytes.reduce((hash, byte) => BigInt.asUintN(64, (hash ^ BigInt(byte)) * 1099511628211n), basis).toString(16).padStart(16, '0')).join('');
+}
+let appleClock = 1_800_000_000_000;
+const reminder = (rowId: string, title: string, completed = false): Row => ({ id: rowId, title, completed, revision: revisionOf(title, completed, ++appleClock) });
+// Longer than 16 KiB as UTF-8, the body limit client edits had before.
+const longTitle = 'Rødgrød med fløde, '.repeat(1000).trim();
+const list = (): Row[] => [reminder(MILK, 'Milk'), reminder(BREAD, 'Bread', true), reminder(BLANK, ''), reminder(LONG, longTitle)];
 const report = (line: string) => console.log('GROCERY ' + line);
 
 it('reads every response shape the backend sends: full rows, long and blank titles, lost access and unlinked', async () => {
@@ -119,12 +137,13 @@ it('reads every response shape the backend sends: full rows, long and blank titl
   await pc.read();
   expect(pc.store.snapshot().error).toBe('');
   expect(pc.row(LONG).title).toBe(longTitle);
+  expect([pc.row(MILK).revision, pc.row(MILK).revision.length]).toEqual([phone.apple.get(MILK)!.revision, 32]);
   expect([pc.row(BLANK).title, pc.row(BREAD).completed]).toEqual(['', true]);
   await phone.sync([], 'needsAccess');
   await pc.read();
   expect([pc.store.snapshot().data?.link?.status, pc.store.snapshot().data?.items.length]).toEqual(['needsAccess', 0]);
   expect(pc.store.toggle(MILK)).toBe(false);
-  report('shapes: unlinked, linked (4,000 character title, 500 character revision, blank title), needsAccess without rows');
+  report(`shapes: unlinked, linked (${longTitle.length} character title, 32 character revisions, blank title), needsAccess without rows`);
   pc.close();
 });
 
@@ -135,8 +154,9 @@ it('pending predecessor: check then reopen while the phone sleeps ends unchecked
   const pc = await windows();
   pc.store.toggle(MILK); await wait();
   pc.store.toggle(MILK); await wait();
+  const seen = posts[0]!.body.expectedRevision;
   expect(posts.map(post => [post.status, post.body.kind, post.body.itemId, post.body.expectedRevision, post.body.afterRequestId === posts[0]!.body.requestId]))
-    .toEqual([[200, 'complete', MILK, 'r-milk', false], [200, 'reopen', MILK, 'r-milk', true]]);
+    .toEqual([[200, 'complete', MILK, seen, false], [200, 'reopen', MILK, seen, true]]);
   await phone.apply();
   await pc.read();
   expect([phone.apple.get(MILK)!.completed, pc.row(MILK).completed, pc.row(MILK).change, pc.problems()]).toEqual([false, false, undefined, []]);
@@ -149,11 +169,12 @@ it('confirmed predecessor Windows has not read yet: the follow-up is still accep
   const phone = iphone(list(), id(3));
   await phone.link();
   const pc = await windows();
+  const seen = pc.row(MILK).revision;
   pc.store.toggle(MILK); await wait();
   await phone.apply();
   expect(pc.row(MILK).change?.phase).toBe('pending');
   pc.store.toggle(MILK); await wait();
-  expect([posts[1]!.body.expectedRevision, posts[1]!.body.afterRequestId]).toEqual(['r-milk', posts[0]!.body.requestId]);
+  expect([posts[1]!.body.expectedRevision, posts[1]!.body.afterRequestId]).toEqual([seen, posts[0]!.body.requestId]);
   expect(pc.problems()).toEqual([]);
   await phone.apply();
   await pc.read();
@@ -169,7 +190,7 @@ it('a collaborator change is a conflict the backend stores, shown and not applie
   const phone = iphone(list(), id(4));
   await phone.link();
   const pc = await windows();
-  phone.apple.set(MILK, { id: MILK, title: 'Skyr', completed: false, revision: 'theirs' });
+  phone.apple.set(MILK, reminder(MILK, 'Skyr'));
   await phone.sync();
   pc.store.toggle(MILK); await wait();
   expect(posts[0]!.status).toBe(200);
@@ -233,25 +254,121 @@ it('a server without the route: unsupported on read, an edit is kept and sent on
   pc.close();
 });
 
-it('a long rename stays on its row and is never clipped, whatever title limit the backend has', async () => {
+it('a rename longer than 16 KiB succeeds and changes that same row', async () => {
   target = app(); posts.length = 0;
   const phone = iphone(list(), id(9));
   await phone.link();
   const pc = await windows();
-  const longer = longTitle + ' (2 cartons)';
+  const longer = longTitle + ' (2 cartons)', before = pc.row(LONG).revision;
   pc.store.startEdit(LONG);
   pc.store.setEditText(longer);
   expect(pc.store.saveEdit()).toBe(true);
   await wait();
-  expect([posts[0]!.body.kind, posts[0]!.body.itemId, posts[0]!.body.title]).toEqual(['rename', LONG, longer]);
-  if (posts[0]!.status === 200) {
-    await phone.apply();
-    expect(phone.apple.get(LONG)!.title).toBe(longer);
-    report(`long rename (${longer.length} characters): accepted and applied to the same row`);
-  } else {
-    expect(pc.problems().map(problem => [problem.title, problem.message])).toEqual([[longer, 'Too long for Jarvis, so it was not saved.']]);
-    expect(phone.apple.get(LONG)!.title).toBe(longTitle);
-    report(`long rename (${longer.length} characters): this backend refuses it with ${posts[0]!.status} ${posts[0]!.error}; the full text is kept and shown, the row unchanged`);
+  const [sent] = posts;
+  expect(Buffer.byteLength(JSON.stringify(sent!.body))).toBeGreaterThan(16 * 1024);
+  expect([sent!.status, sent!.error, sent!.body.kind, sent!.body.itemId, sent!.body.expectedRevision]).toEqual([200, undefined, 'rename', LONG, before]);
+  expect([pc.row(LONG).change?.phase, pc.problems()]).toEqual(['pending', []]);
+  const rows = phone.apple.size;
+  await phone.apply();
+  await pc.read();
+  expect([phone.apple.size, phone.apple.get(LONG)!.title, pc.row(LONG).title, pc.row(LONG).change]).toEqual([rows, longer, longer, undefined]);
+  expect([pc.row(LONG).revision, pc.row(LONG).revision.length]).toEqual([phone.apple.get(LONG)!.revision, 32]);
+  report(`long rename: ${Buffer.byteLength(JSON.stringify(sent!.body))} byte request accepted, the same row renamed and read back`);
+  pc.close();
+});
+
+const UNCERTAIN = 'The iPhone could not confirm this. Check Apple Reminders before adding it again.';
+type Pc = Awaited<ReturnType<typeof windows>>;
+const warnings = (pc: Pc) => pc.problems().map(problem => [problem.title, problem.message, problem.retry]);
+const sentIds = () => [...new Set(posts.map(post => post.body.requestId))];
+async function addEggs(pc: Pc) {
+  pc.store.setAddText('Eggs');
+  expect(pc.store.add()).toBe(true);
+  await wait();
+  return posts[0]!.body.requestId as string;
+}
+
+it('a late uncertain add stays warned after the replay, refreshes and a restart, and is never queued twice', async () => {
+  target = app(); posts.length = 0;
+  const phone = iphone(list(), id(20));
+  await phone.link();
+  let pc = await windows();
+  lost = 1;
+  const requestId = await addEggs(pc);
+  await phone.sync([{ requestId, status: 'uncertain' }]);
+  await phone.later();
+  pc.timers.findLast(timer => timer.ms === 3000)!.run(); await wait();
+  expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false]]);
+  for (let read = 0; read < 3; read++) await pc.read();
+  expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false]]);
+  pc.close();
+  pc = await windows(true);
+  await pc.read();
+  expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false]]);
+  // The reply that was lost, its replay and one lookup of the final answer: all the same request.
+  expect([sentIds(), posts.length]).toEqual([[requestId], 3]);
+  expect((await phone.state()).changes.filter(change => change.status === 'pending')).toEqual([]);
+  pc.store.dismiss(requestId);
+  await pc.read(); pc.close();
+  pc = await windows(true);
+  expect([warnings(pc), posts.length]).toEqual([[], 3]);
+  report('late uncertain add: warned through replay, refreshes and restart; dismissed for good; one request id, nothing queued again');
+  pc.close();
+}, 60_000);
+
+it('an accepted add that settles and rotates away while this PC is not reading is looked up by its own id', async () => {
+  for (const [linkId, outcome, expected] of [[id(21), 'uncertain', [['Eggs', UNCERTAIN, false]]], [id(22), 'confirmed', []]] as const) {
+    target = app(); posts.length = 0;
+    const phone = iphone(list(), linkId);
+    await phone.link();
+    let pc = await windows();
+    const requestId = await addEggs(pc);
+    pc.close();
+    if (outcome === 'confirmed') await phone.apply(); else await phone.sync([{ requestId, status: outcome }]);
+    await phone.later();
+    pc = await windows(true);
+    await wait();
+    expect(warnings(pc)).toEqual(expected);
+    await pc.read();
+    expect(warnings(pc)).toEqual(expected);
+    expect([sentIds(), posts.map(post => post.status)]).toEqual([[requestId], [200, 200]]);
+    expect((await phone.state()).changes.filter(change => change.status === 'pending')).toEqual([]);
+    expect([...phone.apple.values()].filter(row => row.title === 'Eggs').length).toBe(outcome === 'confirmed' ? 1 : 0);
+    report(`accepted add, ${outcome} and rotated unseen: ${expected.length ? 'warned after one lookup' : 'cleared after one lookup'}`);
+    pc.close();
   }
+}, 60_000);
+
+it('an uncertain add the phone later proves saved is cleared, also after it rotated away unseen', async () => {
+  target = app(); posts.length = 0;
+  const phone = iphone(list(), id(23));
+  await phone.link();
+  const pc = await windows();
+  const requestId = await addEggs(pc);
+  await phone.sync([{ requestId, status: 'uncertain' }]);
+  await pc.read();
+  expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false]]);
+  await phone.sync([{ requestId, status: 'confirmed' }]);
+  await phone.later();
+  await pc.read(); await wait();
+  expect([warnings(pc), sentIds()]).toEqual([[], [requestId]]);
+  report('uncertain, then proven saved and rotated: warning cleared by the lookup');
+  pc.close();
+}, 60_000);
+
+it('a relink keeps the warning with its old list and sends nothing to the new one', async () => {
+  target = app(); posts.length = 0;
+  const phone = iphone(list(), id(24));
+  await phone.link();
+  const pc = await windows();
+  lost = 1;
+  const requestId = await addEggs(pc);
+  await phone.sync([{ requestId, status: 'uncertain' }]);
+  await iphone(list(), id(25)).link(id(24));
+  await pc.read(); await wait();
+  expect(pc.problems().map(problem => [problem.title, problem.message, problem.retry, (problem as { list?: string }).list])).toEqual(
+    [['Eggs', 'The linked list changed before the iPhone confirmed this. Check Apple Reminders.', false, 'Groceries']]);
+  expect(posts.map(post => post.body.linkId)).toEqual([id(24)]);
+  report('relink after a lost reply: warned for the old list, nothing sent to the new one');
   pc.close();
 });

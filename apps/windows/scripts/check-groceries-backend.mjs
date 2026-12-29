@@ -1,5 +1,6 @@
 // Runs the real Windows grocery path against a backend revision's real /groceries routes, offline.
-//   node scripts/check-groceries-backend.mjs [<backend revision>]   (default: JARVIS_BACKEND_REV or the revision below)
+//   node scripts/check-groceries-backend.mjs [<backend revision>]
+// The revision (or JARVIS_BACKEND_REV) is needed until this checkout's own HEAD carries the grocery backend, which is then the default.
 // It exports that revision of the backend with `git archive` into a throwaway folder, copies apps/windows/electron, shared and the grocery
 // store next to it, adds scripts/groceries-backend.fixture.ts as a test, links the dependencies already installed in the main checkout
 // (or JARVIS_NODE_MODULES) and in apps/windows, and runs it with the backend's own Vitest. Each scenario prints a GROCERY line.
@@ -12,8 +13,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const windows = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const revision = process.argv.slice(2).find(arg => !arg.startsWith("--")) || process.env.JARVIS_BACKEND_REV || "5b72e937";
 const git = (...args) => spawnSync("git", args, { cwd: windows, encoding: "utf8" });
+const named = process.argv.slice(2).find(arg => !arg.startsWith("--")) || process.env.JARVIS_BACKEND_REV;
+if (!named && git("cat-file", "-e", "HEAD:apps/backend/src/groceries/index.ts").status !== 0)
+  throw new Error("This checkout has no grocery backend. Name a revision that has it: node scripts/check-groceries-backend.mjs <revision>");
+const revision = named || "HEAD";
 const common = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.trim();
 const modules = process.env.JARVIS_NODE_MODULES || join(dirname(common), "node_modules");
 if (!existsSync(join(modules, "vitest"))) throw new Error(`No installed dependencies at ${modules}; set JARVIS_NODE_MODULES.`);

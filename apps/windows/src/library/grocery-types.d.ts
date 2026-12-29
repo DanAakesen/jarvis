@@ -4,10 +4,13 @@ export type GroceryLink = { id: string; name: string; status: "linked" | "needsA
 export type GroceryItem = { id: string; title: string; completed: boolean; revision: string };
 export type GroceryChange = { requestId: string; kind: GroceryKind; status: "pending" | "confirmed" | "conflict" | "uncertain" | "failed"; itemId?: string; title?: string; afterRequestId?: string };
 export type GroceryState = { link: GroceryLink | null; items: GroceryItem[]; changes: GroceryChange[] };
-/** An edit this PC still holds: not sent, on its way, sent without an answer, or refused. */
+/** One of this PC's edits: not sent, on its way, sent without an answer, refused, waiting on the iPhone, or settled without being confirmed. */
 export type GroceryEntry = {
-  requestId: string; linkId: string; listName: string; kind: GroceryKind; itemId?: string; title?: string; expectedRevision?: string; afterRequestId?: string;
-  phase: "waiting" | "sending" | "unconfirmed" | "refused"; reason?: string;
+  requestId: string; linkId: string; listName: string; kind: GroceryKind; itemId?: string; name?: string; title?: string; expectedRevision?: string; afterRequestId?: string;
+  phase: "waiting" | "sending" | "unconfirmed" | "refused" | "accepted" | "settled"; reason?: string;
+  status?: "conflict" | "uncertain" | "failed" | "moved" | "unlinked" | "unknown";
+  /** `sent`: Jarvis may have it. `lookup`: ask again with the same requestId. `final`: that answer cannot change. */
+  sent?: boolean; lookup?: boolean; final?: boolean;
 };
 export type GrocerySnapshot = {
   available: boolean; loaded: boolean; data: GroceryState | null; readAt: number; saved: boolean; reading: boolean; refreshing: boolean;

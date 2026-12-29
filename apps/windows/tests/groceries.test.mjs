@@ -17,6 +17,7 @@ function world() {
     link: { id: LIST, name: "Netto", status: "linked", syncedAt: "2026-12-29T10:00:00Z" },
     items: [{ id: MILK, title: "Milk", completed: false, revision: "r-milk" }, { id: BREAD, title: "Bread", completed: false, revision: "r-bread" }],
     changes: [],
+    answered: [],
     state() {
       return structuredClone({ link: jarvis.link, items: jarvis.items, changes: jarvis.changes.map(({ result, expectedRevision, linkId, ...change }) => change) });
     },
@@ -28,12 +29,20 @@ function world() {
       if (!jarvis.online) throw offline();
       if (operation === "groceryChange") {
         if (input.linkId !== jarvis.link?.id) return { refused: { status: 409, message: "grocery_link_changed" } };
-        if (!jarvis.changes.some(change => change.requestId === input.requestId)) jarvis.changes.push({ ...input, status: "pending" });
+        if (!jarvis.changes.concat(jarvis.answered).some(change => change.requestId === input.requestId)) jarvis.changes.push({ ...input, status: "pending" });
         if (jarvis.loseAck) { jarvis.loseAck = false; throw offline(); }
       }
       const answer = jarvis.state();
+      // A rotated result is listed again only for whoever sends that request once more.
+      const past = operation === "groceryChange" && jarvis.answered.find(change => change.requestId === input.requestId);
+      if (past) answer.changes.push({ requestId: past.requestId, kind: past.kind, title: past.title, status: past.status });
       if (jarvis.hold) await jarvis.hold;
       return answer;
+    },
+    /** Jarvis keeps listing only its newest results. */
+    rotate() {
+      jarvis.answered.push(...jarvis.changes.filter(change => change.status !== "pending"));
+      jarvis.changes = jarvis.changes.filter(change => change.status === "pending");
     },
     phone(limit = Infinity) {
       for (const change of jarvis.changes.filter(candidate => candidate.status === "pending").slice(0, limit)) {
@@ -259,9 +268,9 @@ test("a full queue keeps the edit on this PC and waits out the back-off before s
   store.close();
 });
 
-test("a long title and a long revision are shown and edited whole, and the edit stays on its row", async () => {
-  const jarvis = world(), long = "Oat milk, the unsweetened one ".repeat(100).trim();
-  Object.assign(jarvis.items[0], { title: long, revision: "v".repeat(500) });
+test("a long title is shown and edited whole, and the edit stays on its row", async () => {
+  const jarvis = world(), long = "Oat milk, the unsweetened one ".repeat(700).trim(), revision = "0123456789abcdef".repeat(2);
+  Object.assign(jarvis.items[0], { title: long, revision });
   const store = await open(jarvis);
   assert.equal(row(store, MILK).title, long);
   store.startEdit(MILK);
@@ -269,8 +278,14 @@ test("a long title and a long revision are shown and edited whole, and the edit 
   assert.equal(store.saveEdit(), true);
   await settle();
   const [sent] = jarvis.sent();
-  assert.deepEqual([sent.kind, sent.itemId, sent.expectedRevision, sent.title], ["rename", MILK, "v".repeat(500), long + " (2 cartons)"]);
+  assert.deepEqual([sent.kind, sent.itemId, sent.expectedRevision, sent.title], ["rename", MILK, revision, long + " (2 cartons)"]);
   store.close();
+});
+
+test("the parser sets no revision length of its own", () => {
+  const jarvis = world();
+  jarvis.items[0].revision = "v".repeat(500);
+  assert.equal(parseGroceries(jarvis.state()).items[0].revision, "v".repeat(500));
 });
 
 test("a delayed completion stays pending through refreshes, and a refresh brings in others' changes", async () => {
@@ -351,6 +366,35 @@ test("an add the iPhone could not confirm is never offered again", async () => {
   store.close();
 });
 
+test("an add that may have gone through stays warned after Jarvis stops listing it, and asking never queues it again", async () => {
+  const jarvis = world(), store = await open(jarvis);
+  const warned = current => view(current).problems.map(problem => [problem.title, problem.retry]);
+  jarvis.loseAck = true;
+  store.setAddText("Eggs");
+  store.add();
+  await settle();
+  jarvis.changes[0].status = "uncertain";
+  jarvis.rotate();
+  store.wake();
+  await settle();
+  await sync(store);
+  await sync(store);
+  assert.deepEqual(warned(store), [["Eggs", false]]);
+  // Accepted, then settled and rotated away while this PC was not reading.
+  store.setAddText("Jam");
+  store.add();
+  await settle();
+  store.close();
+  jarvis.changes[0].status = "uncertain";
+  jarvis.rotate();
+  const again = await open(jarvis);
+  await sync(again);
+  assert.deepEqual(warned(again).sort(), [["Eggs", false], ["Jam", false]]);
+  assert.deepEqual(jarvis.changes, []);
+  assert.equal(new Set(jarvis.sent().map(change => change.requestId)).size, 2);
+  again.close();
+});
+
 test("another owner starts clean and a late answer for the earlier one is dropped", async () => {
   const jarvis = world(), dan = await open(jarvis);
   jarvis.online = false;
@@ -401,6 +445,21 @@ test("main turns a refused change into an answer and leaves a server failure unc
     await assert.rejects(call("groceryChange", change), /HTTP 500/);
     await call("saveLocal", { owner: "Dan", key: "grocery-edit", value: { v: 1 } });
     assert.deepEqual(await call("loadLocal", { owner: "Dan", key: "grocery-edit" }), { v: 1 });
+
+    // One main process serves the Home message Dan is reading and his grocery edits, each on its own route.
+    const requests = [];
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      requests.push([init.method, path, init.body && JSON.parse(init.body)]);
+      return path.endsWith("/seen") ? new Response(null, { status: 204 }) : new Response(JSON.stringify({ link: null, items: [], changes: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    const edit = { linkId: LIST, requestId: id(4), kind: "complete", itemId: MILK, expectedRevision: "r-milk" };
+    await Promise.all([call("homeBriefingSeen", { id: "item-1", expectedRevision: "r4" }), call("groceryChange", edit), call("groceryRefresh", { linkId: LIST })]);
+    assert.deepEqual(requests.sort((a, b) => a[1].localeCompare(b[1])), [
+      ["POST", "/groceries/changes", edit],
+      ["POST", "/groceries/refresh", { linkId: LIST }],
+      ["POST", "/home/briefing/item-1/seen", { expectedRevision: "r4" }],
+    ]);
   } finally {
     globalThis.fetch = realFetch;
     rmSync(dir, { recursive: true, force: true });

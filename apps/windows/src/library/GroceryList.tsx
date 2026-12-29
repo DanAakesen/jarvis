@@ -5,7 +5,7 @@ import { tick } from "../design/motion";
 import { Pane, Row, Section } from "../settings/parts";
 import { useOnline } from "../ui/connectivity";
 import { editOutdated, groceryView } from "./grocery-store.mjs";
-import type { GroceryEntry, GroceryKind, GrocerySnapshot } from "./grocery-types";
+import type { GroceryKind, GrocerySnapshot } from "./grocery-types";
 import { doneShown } from "./task-list.mjs";
 import type { Groceries } from "./useGroceries";
 import "../design/groceries.css";
@@ -13,8 +13,8 @@ import "../design/groceries.css";
 const chooseOnIphone = "On your iPhone, open Settings > Apple Reminders > Grocery list.";
 // Apple keeps blank reminders; only the screen names them.
 const named = (title: string) => title.trim() ? title : "Untitled";
-const phaseText: Record<GroceryEntry["phase"] | "pending", string> = {
-  pending: "Waiting for iPhone", waiting: "Not sent yet", sending: "Sending…", unconfirmed: "Not confirmed, retrying", refused: "Not saved",
+const phaseText = {
+  pending: "Waiting for iPhone", checking: "Checking…", waiting: "Not sent yet", sending: "Sending…", unconfirmed: "Not confirmed, retrying",
 };
 const kindText = (kind: GroceryKind, title: string) => ({ add: "Add", rename: "Rename to", complete: "Check off", reopen: "Uncheck" })[kind] + " “" + title + "”";
 function at(value: string | number) {
@@ -100,7 +100,7 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
     {orphan && <div className="jv-grocery__banner" role="status"><span>{orphan.linkId !== link?.id ? "The linked list changed, so “" + named(orphan.title) + "” was not renamed." : unreadable ? "“" + named(orphan.title) + "” cannot be renamed until the list can be read." : "“" + named(orphan.title) + "” is no longer on the list."} You typed “{orphan.text}”.</span>
       {orphan.linkId === link?.id && !unreadable && <button type="button" className="jv-btn jv-btn--sm" disabled={!editable} onClick={() => groceries.addEdit()}>Add as new item</button>}
       <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => groceries.cancelEdit()}>Cancel</button></div>}
-    {!!view.problems.length && <div role="group" aria-label="Not saved"><div className="jv-ghead"><span>Not saved</span><span className="jv-count">{view.problems.length}</span></div>
+    {!!view.problems.length && <div role="group" aria-label="Not confirmed"><div className="jv-ghead"><span>Not confirmed</span><span className="jv-count">{view.problems.length}</span></div>
       {view.problems.map(problem => <div className="jv-task jv-grocery__problem" key={problem.requestId}>
         <WarningCircle aria-hidden="true" />
         <span className="jv-grocery__text"><span className="jv-task__title">{kindText(problem.kind, named(problem.title))}</span>
@@ -168,7 +168,7 @@ export function GrocerySettings({ groceries, open }: { groceries: Groceries; ope
           {status.ok ? <CheckCircle weight="fill" aria-hidden="true" /> : <WarningCircle aria-hidden="true" />}{status.text}</span></Row>
       <Row plain label="Last synced with Apple">{link?.syncedAt ? at(link.syncedAt) : "–"}</Row>
       {!!view.waiting && <Row plain label="Waiting for iPhone">{view.waiting}</Row>}
-      {!!view.problems.length && <Row plain label="Not saved" help="Open Groceries to apply or dismiss them.">{view.problems.length}</Row>}
+      {!!view.problems.length && <Row plain label="Not confirmed" help="Open Groceries to check, apply or dismiss them.">{view.problems.length}</Row>}
       <Row plain label="Groceries in Tasks">
         <button type="button" className="jv-btn jv-btn--sm" disabled={!state.available || state.refreshing} onClick={() => void groceries.refresh()}><ArrowClockwise aria-hidden="true" />Refresh</button>
         {open && <button type="button" className="jv-btn jv-btn--sm jv-btn--primary" onClick={open}>Open Groceries</button>}

@@ -86,8 +86,8 @@ Opened notes, task lists and previously read calendar ranges have encrypted copi
 this PC. Save note, task and calendar edits offline and Jarvis queues them for reconnect.
 If another device changes a note, its version stays available beside your draft.
 Queued calendar events survive a restart independently. Calendar conflicts retain the local edit for review or saving as a separate event.
-Grocery edits are sealed on this PC only until Jarvis accepts them (under one `requestId`, so a lost reply never adds twice) and are
-sent in order on reconnect. An edit made on one linked list is never sent to another. Signing out discards unsent ones.
+Grocery edits are sealed on this PC until Apple confirms them or their outcome is dismissed (one `requestId` each, so sending
+again never adds twice), and unsent ones go in order on reconnect. An edit made on one linked list is never sent to another. Signing out discards this PC's copy.
 Chat drafts survive restarts. Sending a turn and live Voice require connectivity.
 The microphone can use the installed Handy Parakeet model for local Danish and English dictation.
 
@@ -159,10 +159,14 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   `POST /groceries/changes` and `POST /groceries/refresh` (`src/library/grocery-store.mjs`, `shared/groceries.mjs`), and
   keeps the list apart from Vault tasks. Add, rename (click a title), check and uncheck. A change shows **Waiting for
   iPhone** (hollow or dashed box) until Apple confirms it; further edits of that item stay possible and name the pending
-  change they follow (`afterRequestId`). Conflicts, failures and refusals are listed under **Not saved** with Apply again
-  or Dismiss; an add the iPhone could not confirm is never offered again. Lost access or a missing list turns editing off.
+  change they follow (`afterRequestId`). Anything Apple did not confirm (a conflict, failure, refusal or unknown outcome)
+  is listed under **Not confirmed** with Dismiss, and Apply again where that cannot add an item twice; an add the iPhone
+  could not confirm is never offered again. Lost access or a missing list turns editing off.
+  Windows keeps each of its own edits until Apple confirms it or Dan dismisses the outcome, also after Jarvis stops
+  listing it (it lists only its newest 200 results). It then sends the same `requestId` once, which Jarvis answers
+  without queueing it again; the service must remember the results it no longer lists.
   Windows sets no title length of its own: long titles are shown and renamed whole, and a title Jarvis refuses as too
-  long stays in **Not saved**. A full queue (`429`) keeps the edit on this PC and sends it later.
+  long stays in **Not confirmed**. A full queue (`429`) keeps the edit on this PC and sends it later.
 - Settings → Apple Reminders shows the linked list, connection, last sync and waiting changes, and opens Groceries.
 
 Use `src/design/Buttons.tsx` for buttons, icon actions and dropdowns (`Button`, `IconButton`, `SelectField`), and the

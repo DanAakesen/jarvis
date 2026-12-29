@@ -1,5 +1,6 @@
-// Windows' side of the shared grocery list: Jarvis' last answer plus the edits this PC has not yet handed to Jarvis.
-// Jarvis owns the queue to the iPhone. This PC only keeps an edit until Jarvis has it, under one requestId, so a retry can never add twice.
+// Windows' side of the shared grocery list: Jarvis' last answer plus this PC's own edits.
+// Jarvis owns the queue to the iPhone. Each edit has one requestId, so sending it again never queues it twice, and this PC keeps it
+// until Apple confirmed it or Dan dismissed what happened instead, because Jarvis lists only its newest results.
 import { groceryChangeBody, parseGroceries } from "../../shared/groceries.mjs";
 
 /** @typedef {import("./grocery-types").GroceryState} GroceryState */
@@ -8,7 +9,10 @@ import { groceryChangeBody, parseGroceries } from "../../shared/groceries.mjs";
 /** @typedef {import("./grocery-types").GrocerySnapshot} GrocerySnapshot */
 
 const retryDelays = [3000, 10000, 30000, 60000];
-const sendable = entry => entry.phase === "waiting" || entry.phase === "unconfirmed";
+// Jarvis may not have these yet.
+const isUnsent = entry => entry.phase === "waiting" || entry.phase === "sending" || entry.phase === "unconfirmed";
+// `lookup` sends an edit Jarvis already answered once more, only to ask what became of it.
+const sendable = entry => entry.phase === "waiting" || entry.phase === "unconfirmed" || !!entry.lookup;
 const body = ({ linkId, requestId, kind, itemId, title, expectedRevision, afterRequestId }) => ({ linkId, requestId, kind, ...(itemId ? { itemId } : {}),
   ...(title !== undefined ? { title } : {}), ...(expectedRevision ? { expectedRevision } : {}), ...(afterRequestId ? { afterRequestId } : {}) });
 const messageOf = error => error instanceof Error && error.message ? error.message : "Jarvis could not be reached.";
@@ -17,7 +21,13 @@ const problemText = {
   conflict: "Changed in Apple first, so this was not applied.",
   failed: "Apple Reminders did not save this.",
   uncertain: "The iPhone could not confirm this.",
+  moved: "The linked list changed before the iPhone confirmed this. Check Apple Reminders.",
+  unlinked: "The list was unlinked before the iPhone confirmed this. Check Apple Reminders.",
+  unknown: "Jarvis cannot say whether this was saved. Check Apple Reminders.",
 };
+const outcomeText = (status, kind) => status === "uncertain" && kind === "add" ? "The iPhone could not confirm this. Check Apple Reminders before adding it again." : problemText[status];
+// Adding again after an unknown outcome could put the item on the list twice.
+const repeatable = (status, kind) => !(kind === "add" && (status === "uncertain" || status === "unknown"));
 const staleLink = link => link ? "The linked list changed, so this was not sent." : "The list was unlinked, so this was not sent.";
 const brokenChain = "The change before it did not go through, so this was not sent.";
 const tooLong = "Too long for Jarvis, so it was not saved.";
@@ -28,16 +38,33 @@ const refusals = {
 const refusalText = ({ status, message }) => refusals[message] ?? (status === 413 ? tooLong : "Jarvis did not accept this change.");
 const queueFull = "The iPhone has too many changes waiting. This PC keeps the rest and sends them when there is room.";
 
-/** Items with their unconfirmed changes laid over them, adds still on their way, and the changes that did not happen. */
+/** Where one of this PC's edits stands after an answer from Jarvis: what is kept of it, if anything. */
+function followUp(entry, change, link) {
+  if (change) {
+    if (change.status === "confirmed") return [];
+    const held = { ...entry, sent: true, lookup: false };
+    return [change.status === "pending" ? { ...held, phase: "accepted" } : { ...held, phase: "settled", status: change.status }];
+  }
+  if (link?.id !== entry.linkId) {
+    // Nothing is asked about another list. What may have reached Jarvis may also have reached the old one.
+    const maybe = entry.phase === "accepted" || entry.sent && isUnsent(entry);
+    return [maybe ? { ...entry, phase: "settled", status: link ? "moved" : "unlinked", lookup: false } : { ...entry, lookup: false }];
+  }
+  // Only an answered edit leaves Jarvis' list, and an uncertain one may have been resolved before it did: ask.
+  return [entry.phase === "accepted" || entry.status === "uncertain" && !entry.final ? { ...entry, lookup: true } : entry];
+}
+
+/** Items with their unconfirmed changes laid over them, adds still on their way, and the changes that are not confirmed. */
 export function groceryView({ data, outbox, hidden }) {
   const link = data?.link ?? null, items = data?.items ?? [];
   const known = new Set((data?.changes ?? []).map(change => change.requestId));
   const server = (data?.changes ?? []).filter(change => change.status !== "confirmed" && !hidden.includes(change.requestId));
   const local = outbox.filter(entry => !known.has(entry.requestId));
+  const onThisList = entry => !data || entry.linkId === link?.id;
   // In Jarvis' queue order, with what it does not have yet after it: the last one for a row is the one a new edit follows.
   const active = [
     ...server.filter(change => change.status === "pending").map(change => ({ ...change, phase: "pending" })),
-    ...local.filter(entry => entry.phase !== "refused" && (!data || entry.linkId === link?.id)),
+    ...local.filter(entry => isUnsent(entry) && onThisList(entry)),
   ];
   const rows = items.map(item => {
     const chain = active.filter(change => change.itemId === item.id);
@@ -49,26 +76,26 @@ export function groceryView({ data, outbox, hidden }) {
     // `change` is the newest one Dan sees; a further edit follows it.
     return { ...item, change: chain.at(-1), checking: chain.some(change => change.kind === "complete" || change.kind === "reopen"), shownTitle, shownDone };
   });
-  const titleOf = change => change.title ?? items.find(item => item.id === change.itemId)?.title ?? "";
+  const titleOf = change => change.title ?? items.find(item => item.id === change.itemId)?.title ?? change.name ?? "";
   const applicable = change => change.kind === "add" || items.some(item => item.id === change.itemId);
   const problems = [
     ...server.filter(change => change.status !== "pending").map(change => ({
-      requestId: change.requestId, kind: change.kind, title: titleOf(change),
-      message: change.status === "uncertain" && change.kind === "add" ? "The iPhone could not confirm this. Check Apple Reminders before adding it again." : problemText[change.status],
-      // Adding again after an unknown outcome could put the item on the list twice.
-      retry: link?.status === "linked" && applicable(change) && !(change.status === "uncertain" && change.kind === "add"),
+      requestId: change.requestId, kind: change.kind, title: titleOf(change), message: outcomeText(change.status, change.kind),
+      retry: link?.status === "linked" && applicable(change) && repeatable(change.status, change.kind),
     })),
-    ...local.filter(entry => entry.phase === "refused" || !!data && entry.linkId !== link?.id).map(entry => ({
+    ...local.filter(entry => entry.phase === "refused" || entry.phase === "settled" || isUnsent(entry) && !onThisList(entry)).map(entry => ({
       requestId: entry.requestId, kind: entry.kind, title: titleOf(entry),
-      message: entry.phase === "refused" && entry.reason ? entry.reason : staleLink(link),
+      message: entry.phase === "settled" ? outcomeText(entry.status, entry.kind) : entry.phase === "refused" && entry.reason ? entry.reason : staleLink(link),
       list: entry.linkId !== link?.id ? entry.listName : undefined,
-      retry: link?.status === "linked" && entry.linkId === link.id && applicable(entry),
+      retry: link?.status === "linked" && entry.linkId === link.id && applicable(entry) && repeatable(entry.status, entry.kind),
     })),
   ];
+  // An add that left Jarvis' list before this PC saw what became of it stays shown until it has asked.
+  const asking = local.filter(entry => entry.phase === "accepted" && entry.kind === "add").map(entry => ({ ...entry, phase: "checking" }));
   return {
     open: rows.filter(row => !row.completed),
     done: rows.filter(row => row.completed),
-    adds: active.filter(change => change.kind === "add"),
+    adds: [...active.filter(change => change.kind === "add"), ...asking],
     problems,
     waiting: active.length,
   };
@@ -88,7 +115,7 @@ function restored(saved) {
   if (!saved || saved.v !== 1) return null;
   const data = saved.data ? parseGroceries(saved.data) : null;
   const outbox = (Array.isArray(saved.outbox) ? saved.outbox : []).flatMap(entry =>
-    entry && groceryChangeBody(body(entry)) && ["waiting", "sending", "unconfirmed", "refused"].includes(entry.phase)
+    entry && groceryChangeBody(body(entry)) && ["waiting", "sending", "unconfirmed", "refused", "accepted", "settled"].includes(entry.phase)
       ? [{ ...entry, phase: entry.phase === "sending" ? "unconfirmed" : entry.phase }] : []);
   return { data, readAt: data ? Number(saved.readAt) || 0 : 0, outbox, hidden: (Array.isArray(saved.hidden) ? saved.hidden : []).filter(id => typeof id === "string") };
 }
@@ -130,13 +157,13 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     return writing;
   }
 
-  /** An answer from Jarvis. Anything it lists is its responsibility now, so this PC lets go of it. */
+  /** An answer from Jarvis, and what it says about this PC's own edits. */
   function apply(data, order) {
     if (order <= applied) return;
     applied = order;
-    const listed = new Set(data.changes.map(change => change.requestId));
+    const listed = new Map(data.changes.map(change => [change.requestId, change]));
     set({ data, readAt: now(), saved: false, error: "", unsupported: false,
-      outbox: state.outbox.filter(entry => !listed.has(entry.requestId)),
+      outbox: state.outbox.flatMap(entry => followUp(entry, listed.get(entry.requestId), data.link)),
       hidden: state.hidden.filter(id => listed.has(id)) });
     void persist();
   }
@@ -194,46 +221,61 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
         const entry = state.outbox.find(sendable);
         if (!entry) return;
         const link = state.data?.link;
-        const previous = entry.afterRequestId && state.outbox.find(other => other.requestId === entry.afterRequestId);
-        const followed = state.data?.changes.find(change => change.requestId === entry.afterRequestId)?.status;
-        // Never retarget: an edit made on one list is not sent to another, and a follow-up is not sent past a change that did not happen.
-        const stopped = state.data && link?.id !== entry.linkId ? staleLink(link)
-          : previous && previous.phase === "refused" || ["conflict", "failed", "uncertain"].includes(followed) ? brokenChain : "";
-        if (stopped) {
-          patchEntry(entry.requestId, { phase: "refused", reason: stopped });
+        const lookup = !!entry.lookup, sentBefore = !!entry.sent;
+        // Never retarget: an edit made on one list is not sent to another.
+        if (state.data && link?.id !== entry.linkId) {
+          patchEntry(entry.requestId, sentBefore ? { phase: "settled", status: link ? "moved" : "unlinked", lookup: false } : { phase: "refused", reason: staleLink(link) });
           void persist();
           continue;
         }
-        patchEntry(entry.requestId, { phase: "sending" });
-        await persist(); // The requestId is on this PC before it can reach Jarvis.
-        if (epoch !== life) return;
+        const previous = entry.afterRequestId && state.outbox.find(other => other.requestId === entry.afterRequestId);
+        const followed = state.data?.changes.find(change => change.requestId === entry.afterRequestId)?.status;
+        // A follow-up that never left is not sent past a change that did not happen. One that may have is Jarvis' to answer.
+        if (!sentBefore && (previous && (previous.phase === "refused" || previous.phase === "settled") || ["conflict", "failed", "uncertain"].includes(followed))) {
+          patchEntry(entry.requestId, { phase: "refused", reason: brokenChain });
+          void persist();
+          continue;
+        }
+        if (!lookup) {
+          patchEntry(entry.requestId, { phase: "sending", sent: true });
+          await persist(); // The requestId is on this PC before it can reach Jarvis.
+          if (epoch !== life) return;
+        }
         try {
           const value = await api.workspace("groceryChange", body(entry));
           if (epoch !== life) return;
           if (value?.refused) {
-            const { status } = value.refused;
+            const { status, message } = value.refused;
             // A full queue, or a server without the route, stored nothing: the edit stays here and goes later.
-            if (status === 429 || status === 404 || status === 501) {
-              patchEntry(entry.requestId, { phase: "waiting", reason: status === 429 ? queueFull : "" });
+            if (status === 404 || status === 501 || status === 429 && !lookup) {
+              if (!lookup) patchEntry(entry.requestId, { phase: "waiting", sent: sentBefore, reason: status === 429 ? queueFull : "" });
               if (status !== 429) set({ unsupported: true, saved: !!state.data });
               void persist();
               retryLater(true);
               return;
             }
-            patchEntry(entry.requestId, { phase: "refused", reason: refusalText(value.refused) });
+            // Refusing a repeat does not say what became of the first send.
+            patchEntry(entry.requestId, lookup || sentBefore && status === 409
+              ? { phase: "settled", status: message === "grocery_link_changed" ? "moved" : "unknown", lookup: false }
+              : { phase: "refused", reason: refusalText(value.refused) });
             void persist();
             void read();
             continue;
           }
           const data = parseGroceries(value);
           if (!data) throw new Error("Jarvis returned an incomplete answer.");
-          set({ outbox: state.outbox.filter(other => other.requestId !== entry.requestId) });
           apply(data, ++issued);
+          // Jarvis names the request it answers, and what it says to a lookup no longer changes.
+          if (!data.changes.some(change => change.requestId === entry.requestId)) {
+            const kept = state.outbox.find(other => other.requestId === entry.requestId);
+            if (kept && kept.phase !== "settled") patchEntry(entry.requestId, { phase: "settled", status: "unknown", lookup: false });
+          } else if (lookup) patchEntry(entry.requestId, { lookup: false, final: true });
           void persist();
           failures = 0;
         } catch (error) {
           if (epoch !== life) return;
-          patchEntry(entry.requestId, { phase: "unconfirmed", reason: messageOf(error) });
+          // A read may have listed it meanwhile; then only this reply was lost.
+          if (state.outbox.find(other => other.requestId === entry.requestId)?.phase === "sending") patchEntry(entry.requestId, { phase: "unconfirmed", reason: messageOf(error) });
           void persist();
           retryLater(true);
           return;
@@ -302,7 +344,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     }
     /** @type {GroceryEntry} */
     const entry = { requestId: newId(), linkId: link.id, listName: link.name, kind, phase: "waiting",
-      ...(row ? { itemId: row.id, expectedRevision: row.revision, ...(row.change ? { afterRequestId: row.change.requestId } : {}) } : {}),
+      ...(row ? { itemId: row.id, name: row.shownTitle, expectedRevision: row.revision, ...(row.change ? { afterRequestId: row.change.requestId } : {}) } : {}),
       ...(title !== undefined ? { title } : {}) };
     if (!groceryChangeBody(body(entry))) return false;
     held = false;
@@ -410,11 +452,10 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
       return sent;
     },
     dismiss(requestId) {
-      const local = state.outbox.filter(entry => entry.requestId !== requestId);
-      set(local.length === state.outbox.length ? { hidden: [...state.hidden, requestId] } : { outbox: local });
+      set({ outbox: state.outbox.filter(entry => entry.requestId !== requestId), hidden: [...state.hidden, requestId] });
       void persist();
     },
     /** Edits that exist only on this PC and Jarvis has not accepted. */
-    unsent: () => state.outbox.filter(entry => entry.phase !== "refused").length,
+    unsent: () => state.outbox.filter(isUnsent).length,
   };
 }
