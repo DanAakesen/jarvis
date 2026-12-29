@@ -4,7 +4,6 @@ import Foundation
 public struct JarvisMailPresentation: Equatable, Sendable {
     /// `nil`: the message has no layout of its own, so its text is all there is.
     public let html: String?
-    public let hasRemotePictures: Bool
 }
 
 /// Reading the layout of the message Dan has open.
@@ -44,13 +43,6 @@ extension JarvisMailStore {
         }
     }
 
-    /// Dan's request for this message's hosted pictures. It lasts while this conversation is open.
-    public func loadPictures(of messageId: String) {
-        guard allowOnline(), presentations[messageId]?.hasRemotePictures == true,
-              conversation?.messages.contains(where: { $0.messageId == messageId }) == true else { return }
-        picturesAllowed.insert(messageId)
-    }
-
     private func isExpanded(_ message: JarvisMailMessage) -> Bool {
         guard let conversation, conversation.threadId == message.threadId else { return false }
         return conversation.latest?.messageId == message.messageId || conversation.expanded.contains(message.messageId)
@@ -61,9 +53,7 @@ extension JarvisMailStore {
         if layout?.allSatisfy(\.isWhitespace) == true || (layout?.utf8.count ?? 0) > Self.presentationBytes {
             layout = nil
         }
-        presentations[messageId] = JarvisMailPresentation(
-            html: layout, hasRemotePictures: layout.map(JarvisMailDocument.hasRemotePictures) ?? false
-        )
+        presentations[messageId] = JarvisMailPresentation(html: layout)
         presentationOrder.removeAll { $0 == messageId }
         presentationOrder.append(messageId)
         // Older layouts are let go, never one of the conversation on screen.

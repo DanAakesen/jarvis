@@ -3,14 +3,14 @@ import Foundation
 /// The rules for showing an email's own layout: what may load, where a link may go and how the page fits the phone.
 /// The service sends an allowlisted page without active content; these rules do not rely on that.
 public enum JarvisMailDocument {
-    /// The page as it is rendered. Nothing loads from the network unless Dan asked for this message's pictures, and
-    /// then only its images over HTTPS. The page keeps the sender's colours on white.
-    public static func page(_ html: String, loadsRemotePictures: Bool) -> String {
-        let pictures = loadsRemotePictures ? " https:" : ""
-        return """
+    /// The page as it is rendered, for a message Dan has open and nothing else. Its hosted HTTPS pictures load at once
+    /// (Dan's choice, though it can tell the sender the mail was opened); no other network load, script, form or frame
+    /// does. The page keeps the sender's colours on white.
+    public static func page(_ html: String) -> String {
+        """
         <!DOCTYPE html>
         <meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:\(pictures); style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: https:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
         <meta http-equiv="x-dns-prefetch-control" content="off">
         <meta name="referrer" content="no-referrer">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -26,21 +26,22 @@ public enum JarvisMailDocument {
         :where(pre) { white-space: pre-wrap; }
         </style>
 
-        """ + (loadsRemotePictures ? loadingPictures(html) : html)
+        """ + loadingPictures(html)
     }
 
-    /// Network loads are refused a second time, below the page's own policy.
-    public static func contentRules(loadsRemotePictures: Bool) -> String {
-        var rules = [#"{"trigger":{"url-filter":"^[a-z]+://"},"action":{"type":"block"}}"#]
-        if loadsRemotePictures {
-            rules.append(#"{"trigger":{"url-filter":"^https://","resource-type":["image"]},"action":{"type":"ignore-previous-rules"}}"#)
-        }
-        return "[" + rules.joined(separator: ",") + "]"
-    }
+    /// Run by the app after loading, never by the mail: a hosted picture that failed becomes its description, so it
+    /// leaves no empty box. Answers how many it replaced.
+    public static let replaceFailedPictures = """
+    (() => { const failed = [...document.querySelectorAll('img[src^="https:" i]')].filter(i => i.complete && !i.naturalWidth);
+    failed.forEach(i => i.replaceWith(i.alt)); return failed.length; })()
+    """
 
-    public static func hasRemotePictures(_ html: String) -> Bool {
-        loadingPictures(html) != html
-    }
+    /// The same limit below the page's own policy: only HTTPS images leave the phone, and without cookies.
+    public static let contentRules = "[" + [
+        #"{"trigger":{"url-filter":"^[a-z]+://"},"action":{"type":"block"}}"#,
+        #"{"trigger":{"url-filter":"^https://","resource-type":["image"]},"action":{"type":"ignore-previous-rules"}}"#,
+        #"{"trigger":{"url-filter":"^https://"},"action":{"type":"block-cookies"}}"#,
+    ].joined(separator: ",") + "]"
 
     /// Gives each hosted picture its source. Only `data-jarvis-src` on an `img` without one, and only HTTPS.
     static func loadingPictures(_ html: String) -> String {
@@ -75,6 +76,17 @@ public enum JarvisMailDocument {
         default: nil
         }
     }
+
+    public enum Navigation: Equatable, Sendable {
+        case load, open(URL), refuse
+    }
+
+    /// Only the message's own page loads in its view. Only a tap opens a link, and outside it: a refresh or redirect
+    /// opens and downloads nothing.
+    public static func navigation(to url: URL?, isTap: Bool, isMainFrame: Bool) -> Navigation {
+        if isTap { return url.flatMap(externalLink).map(Navigation.open) ?? .refuse }
+        return isMainFrame && url?.scheme == "about" ? .load : .refuse
+    }
 }
 
 /// Sizes a message's page: as tall as its content, and zoomed out when the sender's layout is wider than the phone,
@@ -89,6 +101,12 @@ public struct JarvisMailDocumentFit: Equatable, Sendable {
     private var repeats = 0
 
     public init() {}
+
+    /// The content got shorter inside a view that cannot shrink by itself: the next measurement starts from nothing.
+    public mutating func forgetHeight() {
+        height = 1
+        repeats = 0
+    }
 
     /// Takes one measurement of the rendered content, in points. True when the zoom or height changed.
     public mutating func measure(contentWidth: Double, contentHeight: Double, width: Double) -> Bool {

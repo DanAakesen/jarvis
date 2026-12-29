@@ -77,49 +77,51 @@ let jarvisMailReceiptFixture = """
 """
 
 final class JarvisMailDocumentTests: XCTestCase {
-    func testABlockedReceiptKeepsItsLayoutAndCanFetchNothing() {
-        let page = JarvisMailDocument.page(jarvisMailReceiptFixture, loadsRemotePictures: false)
-        XCTAssertTrue(page.hasSuffix(jarvisMailReceiptFixture), "the sender's layout is untouched")
-        XCTAssertTrue(page.contains("default-src 'none'; img-src data:; style-src 'unsafe-inline'"))
-        XCTAssertFalse(page.contains(#" src="https"#))
-    }
-
-    func testLoadingPicturesGivesASourceOnlyToHostedHTTPSImages() {
-        XCTAssertTrue(JarvisMailDocument.hasRemotePictures(jarvisMailReceiptFixture))
-        let page = JarvisMailDocument.page(jarvisMailReceiptFixture, loadsRemotePictures: true)
-        XCTAssertTrue(page.contains("img-src data: https:;"))
+    func testAnOpenReceiptLoadsItsThreeHostedPicturesAndKeepsItsLayout() {
+        let page = JarvisMailDocument.page(jarvisMailReceiptFixture)
+        XCTAssertTrue(page.contains("default-src 'none'; img-src data: https:; style-src 'unsafe-inline'"))
         XCTAssertEqual(page.components(separatedBy: #"<img src="https://images.example.test/"#).count, 4)
         XCTAssertFalse(page.contains("data-jarvis-src"))
+        XCTAssertTrue(page.hasSuffix(jarvisMailReceiptFixture.replacingOccurrences(of: "data-jarvis-src", with: "src")),
+                      "nothing else in the sender's layout changes")
+    }
 
+    func testOnlyHostedHTTPSImagesWithoutASourceGetOne() {
         let edges = #"<IMG alt="Card > ending" data-jarvis-src='https://x.example.test/c.png'><img data-jarvis-src="http://insecure.example.test/p.gif">"#
-        let loaded = JarvisMailDocument.page(edges, loadsRemotePictures: true)
+        let loaded = JarvisMailDocument.page(edges)
         XCTAssertTrue(loaded.contains(#"<IMG alt="Card > ending" src='https://x.example.test/c.png'>"#))
         XCTAssertTrue(loaded.contains(#"<img data-jarvis-src="http://insecure.example.test/p.gif">"#))
-        let embedded = #"<p>Data</p><img src="data:image/png;base64,AA==" data-jarvis-src="https://x.example.test/a">"#
-        XCTAssertFalse(JarvisMailDocument.hasRemotePictures(embedded), "a picture with a source keeps it")
-        XCTAssertFalse(JarvisMailDocument.hasRemotePictures("<p>data-jarvis-src=\"https://x.example.test\"</p>"))
-    }
-
-    func testTheNetworkRulesBlockEveryLoadExceptAskedForPictures() throws {
-        func rules(_ loads: Bool) throws -> [[String: [String: Any]]] {
-            let data = Data(JarvisMailDocument.contentRules(loadsRemotePictures: loads).utf8)
-            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: [String: Any]]])
+        for untouched in [#"<img src="data:image/png;base64,AA==" data-jarvis-src="https://x.example.test/a">"#,
+                          "<p>data-jarvis-src=\"https://x.example.test\"</p>"] {
+            XCTAssertTrue(JarvisMailDocument.page(untouched).hasSuffix(untouched), untouched)
         }
-        XCTAssertEqual(try rules(false).map { $0["action"]?["type"] as? String }, ["block"])
-        let allowed = try rules(true)
-        XCTAssertEqual(allowed.map { $0["action"]?["type"] as? String }, ["block", "ignore-previous-rules"])
-        XCTAssertEqual(allowed[1]["trigger"]?["resource-type"] as? [String], ["image"])
-        XCTAssertEqual(allowed[1]["trigger"]?["url-filter"] as? String, "^https://")
     }
 
-    func testAnEmailCanOpenOnlyWebMailAndPhoneLinks() throws {
+    func testTheNetworkRulesAllowOnlyHTTPSPicturesAndNoCookies() throws {
+        let rules = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(JarvisMailDocument.contentRules.utf8))
+            as? [[String: [String: Any]]])
+        XCTAssertEqual(rules.map { $0["action"]?["type"] as? String },
+                       ["block", "ignore-previous-rules", "block-cookies"])
+        XCTAssertEqual(rules[1]["trigger"]?["resource-type"] as? [String], ["image"])
+        XCTAssertEqual(rules[1]["trigger"]?["url-filter"] as? String, "^https://")
+    }
+
+    func testOnlyATapLeavesTheMailAndOnlyForWebMailOrPhone() throws {
+        func url(_ value: String) throws -> URL { try XCTUnwrap(URL(string: value)) }
         for link in ["https://pay.example.test/receipt", "mailto:help@example.test", "tel:+4500000000"] {
-            XCTAssertNotNil(JarvisMailDocument.externalLink(try XCTUnwrap(URL(string: link))), link)
+            XCTAssertEqual(JarvisMailDocument.navigation(to: try url(link), isTap: true, isMainFrame: true),
+                           .open(try url(link)), link)
         }
         for link in ["jarvis-widget://messages-proof", "javascript:alert(1)", "data:text/html,x", "file:///etc",
                      "about:blank#top", "shortcuts://run-shortcut", "https:relative"] {
-            XCTAssertNil(JarvisMailDocument.externalLink(try XCTUnwrap(URL(string: link))), link)
+            XCTAssertEqual(JarvisMailDocument.navigation(to: try url(link), isTap: true, isMainFrame: true),
+                           .refuse, link)
         }
+        XCTAssertEqual(JarvisMailDocument.navigation(to: try url("https://pay.example.test/receipt.pdf"),
+                                                     isTap: false, isMainFrame: true), .refuse,
+                       "a refresh or redirect downloads nothing")
+        XCTAssertEqual(JarvisMailDocument.navigation(to: try url("about:blank"), isTap: false, isMainFrame: true),
+                       .load)
     }
 
     func testAWideLayoutIsZoomedToFitAndASelfGrowingPageStops() {
@@ -136,5 +138,11 @@ final class JarvisMailDocumentTests: XCTestCase {
             height = fit.height
         }
         XCTAssertLessThan(fit.height, 900 + 16 * 14)
+
+        // After a failed picture is replaced, the same measurement counts again.
+        var shrunk = JarvisMailDocumentFit()
+        XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
+        shrunk.forgetHeight()
+        XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
     }
 }
