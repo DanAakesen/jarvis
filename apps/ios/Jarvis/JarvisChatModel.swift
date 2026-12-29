@@ -306,7 +306,12 @@ final class JarvisChatModel: ObservableObject {
     /// True once a History page has been read, so having no conversation is known rather than unread. A waiting
     /// question never opens a second conversation because History could not be read.
     private var hasReadHistory = false {
-        didSet { if hasReadHistory && !oldValue { sendWaitingRequestIfIdle() } }
+        didSet {
+            if hasReadHistory && !oldValue {
+                sendArmedHomeFollowUpIfIdle()
+                sendWaitingRequestIfIdle()
+            }
+        }
     }
     /// The reply followed once more after its followed stream was lost, so a failing stream is never chased in a loop.
     private var refollowedTurn: ActiveChatTurn?
@@ -441,6 +446,9 @@ final class JarvisChatModel: ObservableObject {
     private var sessionID: String? {
         didSet { if let sessionID { turnRecovery?.setChatSessionID(sessionID, epoch: sessionEpoch) } }
     }
+    /// The conversation this screen stands in: a rebuilt screen whose History page held only Voice rows has none of
+    /// its own, while the signed-in session still knows the one it used.
+    private var standingSessionID: String? { sessionID ?? turnRecovery?.chatSessionID(epoch: sessionEpoch) }
     private var sessionLookup: Task<String, any Error>?
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
@@ -1431,8 +1439,10 @@ final class JarvisChatModel: ObservableObject {
     private func sendArmedHomeFollowUp() {
         guard isSessionValid, !lifecycle.isObservationSuspended,
               turnRecovery == nil || turnRecovery?.homeFollowUp(epoch: sessionEpoch) == homeFollowUp,
+              // Until History is read this screen only stands where it saw the conversation itself.
               let step = homeFollowUp?.armedStep(
-                  composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
+                  composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id),
+                  sessionID: hasReadHistory ? standingSessionID : sessionID
               ) else { return }
         if step == .send {
             // Only this automatic send waits for a lost reply's end; Dan's own Send does not.
@@ -1681,7 +1691,7 @@ final class JarvisChatModel: ObservableObject {
     /// Nil when the session is not usable or no conversation exists yet, so nothing is ever inferred later.
     func voiceLaunchOrigin() -> VoiceHeldPress.LaunchOrigin? {
         guard isSessionValid, !fixtureMode else { return nil }
-        return VoiceHeldPress.LaunchOrigin(epoch: sessionEpoch, chatSessionID: sessionID)
+        return VoiceHeldPress.LaunchOrigin(epoch: sessionEpoch, chatSessionID: standingSessionID)
     }
 
     /// Keeps one typed Voice press whose outcome is unknown, apart, together with who it went out as, so the owner's
@@ -1968,7 +1978,7 @@ final class JarvisChatModel: ObservableObject {
     /// that is open. The button names it, so it is never a surprise.
     var keptVoicePressTargetsEarlierChat: Bool {
         guard let target = keptVoicePress?.sessionID else { return false }
-        return target != sessionID
+        return target != standingSessionID
     }
 
     var keptVoicePressSendAgainTitle: String {
