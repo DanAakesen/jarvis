@@ -22,7 +22,7 @@ import './ui/health-ui.css';
 const sectionModules = import.meta.glob<{ section: HealthSectionDefinition }>('./sections/*/index.tsx');
 const noSources: readonly HealthSourceId[] = [];
 
-export function HealthHome({ backendUrl, getAccessToken }: AreaProps) {
+export function HealthHome({ backendUrl, getAccessToken, accountKey }: AreaProps) {
   const capabilities = useHealthCapabilities(backendUrl, getAccessToken);
   const refreshVersion = useContext(HealthRefreshContext);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -133,7 +133,7 @@ export function HealthHome({ backendUrl, getAccessToken }: AreaProps) {
             {activeSection && navigation.availabilityPending && <Loader label="Checking Health availability" variant="rows" />}
             {activeSection && !navigation.availabilityPending && <Suspense fallback={<Loader label={`Loading ${activeSection.label}`} variant="rows" />}>
               <activeSection.Component backendUrl={backendUrl} getAccessToken={getAccessToken} sources={sources}
-                period={period} onPeriodChange={setPeriod} refreshVersion={refreshVersion} />
+                accountKey={accountKey} period={period} onPeriodChange={setPeriod} refreshVersion={refreshVersion} />
             </Suspense>}
           </div>
         </TrainingTargetsProvider>

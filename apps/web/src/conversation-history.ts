@@ -27,6 +27,11 @@ export interface ConversationHistoryMessage {
   toolCalls: ConversationHistoryToolCall[];
   attachments?: ChatAttachment[];
   visualResult?: VisualResult;
+  /** On a turn's final reply: the message that turn answered. */
+  replyToTurnId?: string;
+  /** To the owner, on Dan's message: the press of Send that stored it. */
+  submissionId?: string;
+  submissionKind?: string;
 }
 
 export interface ConversationHistoryPage {
@@ -49,6 +54,7 @@ export interface ChatMessage {
   model: string | null;
   at: string;
   visualResult?: VisualResult;
+  submissionId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -205,6 +211,13 @@ export class ChatTurnError extends Error {
       ? managedProviderCause(providerCause) : undefined;
   }
 }
+/** The server had already stored this press, so nothing was stored or sent again. */
+export class AlreadyReceived extends Error {
+  constructor(readonly sourceTurnId: string, readonly running: boolean) {
+    super('Jarvis already has that message.');
+  }
+}
+
 function chatFailureCode(value: unknown): ChatTurnFailureCode | undefined {
   return typeof value === 'string' && (Object.hasOwn(chatTurnFailureMessages, value) || managedFailures.has(value)) ? value as ChatTurnFailureCode : undefined;
 }
@@ -225,9 +238,10 @@ function stableChatMessage(value: unknown, fallback: string): string {
   return typeof value === 'string' && stableChatMessages.has(value) ? value : fallback;
 }
 
-// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply (its text came through
-// those frames, plus at most 8 blocks of 64 KiB). Reading stops only well above both, so a saved reply is never failed for its size.
-const maxChatStreamBytes = 4 * 1024 * 1024;
+// The server stops a reply's progress frames at 1 MiB but always sends `done`, which carries the saved reply. Its blocks and native
+// results fit 8 MiB as NVARCHAR (migration 0175), so up to 12 MiB as UTF-8, plus its words. Reading stops only above all of that.
+const maxChatStreamBytes = 16 * 1024 * 1024;
+const frameBoundary = /\r?\n\r?\n/u;
 
 async function chatResponse(
   getAccessToken: () => Promise<string>,
@@ -272,16 +286,21 @@ async function chatResponse(
     let message: string = clientFailureCopy.not_sent.chat;
     let code: ChatTurnFailureCode | undefined;
     let delivery: ChatTurnError['delivery'] = 'unknown';
+    let received: AlreadyReceived | undefined;
     try {
       const error: unknown = await response.json();
       if (isRecord(error)) {
+        if (response.status === 409 && error.code === 'submission_received' &&
+            typeof error.sourceTurnId === 'string' && /^[1-9]\d{0,18}$/.test(error.sourceTurnId)) {
+          received = new AlreadyReceived(error.sourceTurnId, typeof error.turnId === 'string');
+        }
         code = chatFailureCode(error.code);
         message = code ? chatFailureMessage(code) : stableChatMessage(error.error, message);
         if (typeof error.error === 'string' && preacceptChatMessages.has(error.error) &&
             (response.status < 500 || response.status === 503)) delivery = 'not_accepted';
       }
     } catch { /* Keep the stable response error. */ }
-    throw new ChatTurnError(message, code, delivery);
+    throw received ?? new ChatTurnError(message, code, delivery);
   }
   return response;
 }
@@ -331,6 +350,7 @@ function chatMessageResult(message: ChatMessage): ChatMessage {
     id: message.id, sessionId: message.sessionId, role: message.role,
     text: message.text, model: message.model, at: message.at,
     ...(visualResult ? { visualResult } : {}),
+    ...(typeof message.submissionId === 'string' ? { submissionId: message.submissionId } : {}),
   };
 }
 
@@ -359,7 +379,28 @@ export async function cancelChatTurn(getAccessToken: () => Promise<string>, conf
     `/conversation/sessions/${turn.sessionId}/turns/${turn.messageId}/cancel`, {}, 'application/json');
 }
 
-class RecoveryUnavailable extends Error {}
+class RecoveryUnavailable extends Error {
+  constructor(readonly status: number) { super(clientFailureCopy.lost_track.chat); }
+}
+
+/** A finished turn's replay can be evicted; history still marks the reply that answered it. */
+async function savedReplyTo(getAccessToken: () => Promise<string>, config: PublicConfig,
+  sessionId: string, turnId: string, signal?: AbortSignal): Promise<ChatMessage | undefined> {
+  let before: string | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    const page = await loadConversationHistory(getAccessToken, config, before, sessionId);
+    const reply = page.messages.find((message) => message.role === 'jarvis' && message.replyToTurnId === turnId);
+    if (reply) {
+      const { id, role, text, model, at } = reply;
+      return { id, sessionId, role, text, model, at };
+    }
+    // Stop when nothing newer than the turn is left to read, or the cursor does not move back.
+    if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(turnId) + 1n ||
+        (before && BigInt(page.nextCursor) >= BigInt(before))) return undefined;
+    before = page.nextCursor;
+  }
+}
 
 async function recoveredChatResponse(getAccessToken: () => Promise<string>, config: PublicConfig,
   sessionId: string, messageId: string, signal?: AbortSignal): Promise<Response> {
@@ -367,7 +408,7 @@ async function recoveredChatResponse(getAccessToken: () => Promise<string>, conf
     headers: { Authorization: `Bearer ${await accessToken(getAccessToken)}`, Accept: 'text/event-stream' },
     signal: AbortSignal.any([AbortSignal.timeout(240_000), ...(signal ? [signal] : [])]),
   });
-  if (!response.ok) throw new RecoveryUnavailable(clientFailureCopy.lost_track.chat);
+  if (!response.ok) throw new RecoveryUnavailable(response.status);
   return response;
 }
 
@@ -389,37 +430,59 @@ export async function sendChatTurn(
   onFoodInvitation?: (invitation: ChatFoodInvitation | null) => void,
   resumeMessageId?: string,
   onReplay?: () => void,
+  /** Finds an evicted turn's saved reply. A caller that already reads history does it, so no page is read twice. */
+  findReply?: (turnId: string) => Promise<ChatMessage | undefined>,
+  /** Names this press, so the server never stores it twice. */
+  submissionId?: string,
 ): Promise<ChatMessage> {
   if (visualContext !== undefined && screenContext !== undefined) {
     throw new Error('Send visual context or legacy screen context, not both.');
   }
   const visual = visualContext === undefined ? undefined : parseVisualTurnContext(visualContext);
-  let response = resumeMessageId
-    ? await recoveredChatResponse(getAccessToken, config, session.id, resumeMessageId, signal)
-    : await chatResponse(
-    getAccessToken,
-    config,
-    `/conversation/sessions/${session.id}/turns`,
-    {
-      text,
-      ...(attachmentIds?.length ? { attachmentIds } : {}),
-      ...(screenContext === undefined ? {} : { screenContext }),
-      ...(visual === undefined ? {} : { visualContext: visual }),
-      ...(sharedScreenContext === undefined ? {} : { sharedScreenContext }),
-    },
-    'text/event-stream',
-    onDeliveryUncertain,
-    signal,
-  );
+  let acceptedId = resumeMessageId;
+  /** The reply from history once the finished turn can no longer be replayed. Nothing is sent again. */
+  const evictedReply = async (error: unknown) => {
+    if (!(error instanceof RecoveryUnavailable) || error.status !== 404 || !acceptedId) return undefined;
+    const reply = await (findReply?.(acceptedId) ?? savedReplyTo(getAccessToken, config, session.id, acceptedId, signal))
+      .catch(() => undefined);
+    signal?.throwIfAborted();
+    return reply;
+  };
+  let response: Response;
+  try {
+    response = resumeMessageId
+      ? await recoveredChatResponse(getAccessToken, config, session.id, resumeMessageId, signal)
+      : await chatResponse(
+        getAccessToken,
+        config,
+        `/conversation/sessions/${session.id}/turns`,
+        {
+          text,
+          ...(attachmentIds?.length ? { attachmentIds } : {}),
+          ...(screenContext === undefined ? {} : { screenContext }),
+          ...(visual === undefined ? {} : { visualContext: visual }),
+          ...(sharedScreenContext === undefined ? {} : { sharedScreenContext }),
+          ...(submissionId ? { submissionId } : {}),
+        },
+        'text/event-stream',
+        onDeliveryUncertain,
+        signal,
+      );
+  } catch (error) {
+    const saved = await evictedReply(error);
+    if (saved) return saved;
+    throw error;
+  }
   if (!response.body) throw new Error(clientFailureCopy.unreadable_reply.chat);
 
   let reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = '';
+  // An unfinished frame is held in pieces and joined once, not rescanned on every chunk.
+  let pieces: string[] = [];
+  let tail = '';
   let receivedBytes = 0;
   let userMessage: ChatMessage | null = null;
   let assistantMessage: ChatMessage | null = null;
-  let acceptedId = resumeMessageId;
   const recoveryDeadline = Date.now() + 15 * 60_000;
   const processFrame = (frame: string) => {
     if (signal?.aborted) return;
@@ -501,13 +564,16 @@ export async function sendChatTurn(
             response = await recoveredChatResponse(getAccessToken, config, session.id, acceptedId, signal);
             break;
           } catch (error) {
+            const saved = await evictedReply(error);
+            if (saved) return saved;
             if (error instanceof RecoveryUnavailable || signal?.aborted || Date.now() >= recoveryDeadline) throw error;
             await new Promise<void>(resolve => setTimeout(resolve, 2000));
           }
         }
         if (!response.body) throw new Error(clientFailureCopy.unreadable_reply.chat);
         reader = response.body.getReader();
-        buffer = '';
+        pieces = [];
+        tail = '';
         receivedBytes = 0;
         decoder.decode();
         onReplay?.();
@@ -518,13 +584,20 @@ export async function sendChatTurn(
       if (done) break;
       receivedBytes += value.byteLength;
       if (receivedBytes > maxChatStreamBytes) throw new Error(failureCopy.reply_too_long.chat);
-      buffer += decoder.decode(value, { stream: true });
-      const frames = buffer.split(/\r?\n\r?\n/u);
-      buffer = frames.pop() ?? '';
+      const text = decoder.decode(value, { stream: true });
+      pieces.push(text);
+      // Only new text, with the few characters a boundary can straddle, can end a frame.
+      const probe = tail + text;
+      tail = probe.slice(-3);
+      if (!frameBoundary.test(probe)) continue;
+      const frames = pieces.join('').split(frameBoundary);
+      const rest = frames.pop() ?? '';
+      pieces = [rest];
+      tail = rest.slice(-3);
       for (const frame of frames) processFrame(frame);
     }
-    buffer += decoder.decode();
-    if (buffer.trim()) processFrame(buffer);
+    const rest = pieces.join('') + decoder.decode();
+    if (rest.trim()) processFrame(rest);
   } catch (error) {
     onDeliveryUncertain?.();
     throw error;
@@ -547,12 +620,13 @@ export async function steerChatTurn(
   text: string,
   turnId: string,
   signal?: AbortSignal,
+  submissionId?: string,
 ): Promise<SteeringMessage> {
   const response = await chatResponse(
     getAccessToken,
     config,
     `/conversation/sessions/${session.id}/steer`,
-    { text },
+    { text, ...(submissionId ? { submissionId } : {}) },
     'application/json',
     undefined,
     signal,
@@ -614,6 +688,9 @@ export async function loadConversationHistory(
         ...(message.voiceMinutes === undefined ? {} : { voiceMinutes: message.voiceMinutes }),
         ...(message.attachments === undefined ? {} : { attachments: message.attachments }),
         ...(visualResult ? { visualResult } : {}),
+        ...('replyToTurnId' in message && typeof message.replyToTurnId === 'string' ? { replyToTurnId: message.replyToTurnId } : {}),
+        ...('submissionId' in message && typeof message.submissionId === 'string' ? { submissionId: message.submissionId } : {}),
+        ...('submissionKind' in message && typeof message.submissionKind === 'string' ? { submissionKind: message.submissionKind } : {}),
       };
     }),
   };
