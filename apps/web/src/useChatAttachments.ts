@@ -150,9 +150,11 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
     commit((current) => current.filter((item) => !item.id || !ids.includes(item.id)));
   }, [commit]);
 
-  /** Read at call time: whether a file that would be sent, or is still uploading, is not one of `ids`. */
-  const holdsOther = useCallback((ids: readonly string[]) =>
-    itemsRef.current.some((item) => item.status !== 'failed' && !ids.includes(item.id ?? '')), []);
+  /** Read at call time: whether the files that would be sent, or are still uploading, are exactly `ids`. */
+  const holdsExactly = useCallback((ids: readonly string[]) => {
+    const files = itemsRef.current.filter((item) => item.status !== 'failed');
+    return files.length === ids.length && files.every((item) => ids.includes(item.id ?? ''));
+  }, []);
 
   const uploading = items.some((item) => item.status === 'uploading');
   const ready = items.filter((item) => item.status === 'ready').length;
@@ -160,6 +162,6 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
 
   return {
     items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS,
-    add, remove, discard, take, restore, release, isEmpty, holdsOther,
+    add, remove, discard, take, restore, release, isEmpty, holdsExactly,
   };
 }

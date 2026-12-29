@@ -13,6 +13,9 @@ const auth = vi.hoisted(() => ({
   held: false,
   /** Set to hold token requests until the test answers them. */
   tokens: null as Array<() => void> | null,
+  uploads: 0,
+  /** Ids of the uploads the chat asked the server to delete. */
+  deleted: [] as string[],
 }));
 vi.mock('./auth', () => {
   const account = () => auth.account ? { homeAccountId: auth.account } : null;
@@ -51,9 +54,10 @@ vi.mock('./chat-attachments', async (original) => ({
   ...await original<typeof import('./chat-attachments')>(),
   uploadAttachment: async (_token: unknown, _config: unknown, file: File) => {
     if (file.name.startsWith('refused')) throw new Error('The upload failed (HTTP 415).');
-    return { id: '8b3e4c90-5d6f-4e70-8b92-334455667788', name: file.name, contentType: file.type, size: file.size, status: 'ready' };
+    const id = '8b3e4c90-5d6f-4e70-8b92-33445566778' + ((8 + auth.uploads++) % 16).toString(16);
+    return { id, name: file.name, contentType: file.type, size: file.size, status: 'ready' };
   },
-  deleteAttachment: async () => {},
+  deleteAttachment: async (_token: unknown, _config: unknown, id: string) => { auth.deleted.push(id); },
 }));
 vi.mock('./JarvisStage', () => ({ JarvisStage: ({ children }: { children?: ReactNode }) => <div>{children}</div> }));
 vi.mock('./VoiceControls', () => ({
@@ -81,6 +85,9 @@ let refusal: object | undefined;
 let running: Array<{ sessionId: string; messageId: string }>;
 let turn: ReadableStreamDefaultController<Uint8Array> | undefined;
 let replay: () => Response;
+/** The next response to a send never arrives, though the server may have stored it. */
+let lost: boolean;
+let historyDown: boolean;
 const frame = (event: string, data: unknown) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 const accepted = frame('user', { id: '20', sessionId: '7', role: 'dan', text: 'First question', model: null, at });
 
@@ -90,6 +97,10 @@ beforeEach(() => {
   auth.held = false;
   auth.restored = [];
   auth.tokens = null;
+  auth.uploads = 0;
+  auth.deleted = [];
+  lost = false;
+  historyDown = false;
   posted = [];
   bodies = [];
   session = '7';
@@ -108,6 +119,7 @@ beforeEach(() => {
     const owner = new Headers(init?.headers).get('authorization') === 'Bearer token-dan';
     if (init?.method === 'POST') posted.push(`${url.pathname} ${new Headers(init.headers).get('authorization')}`);
     if (url.pathname === '/conversation/history') {
+      if (historyDown) return new Response('{}', { status: 500 });
       // One row to a page, and only Dan has any.
       const before = Number(url.searchParams.get('before') ?? Infinity);
       const older = owner ? stored.filter(({ id }) => Number(id) < before) : [];
@@ -123,6 +135,7 @@ beforeEach(() => {
       sends.push(body.text);
       pressIds.push(body.submissionId);
       bodies.push(body);
+      if (lost) { lost = false; throw new TypeError('Network lost'); }
       if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(Response.json({}, { status: 409 }))); });
       if (refusal) return Response.json(refusal, { status: 409 });
       if (url.pathname.endsWith('/steer')) {
@@ -443,6 +456,12 @@ it.each(['a normal reply', 'already received'])(
     expect(composer().value).toBe('');
     expect(screen.queryByRole('list', { name: 'Files to send' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
+    if (answer === 'already received') {
+      expect(shows('This draft was already sent. Nothing was sent twice.'), 'until its reply is read').toBe(1);
+      stored.push(row(21, 'The answer', { replyToTurnId: '20' }));
+      await comeBack();
+      await screen.findByText('The answer');
+    }
     expect(recovery('dan')).toBe('');
     expect(bodies).toHaveLength(1);
   });
@@ -477,7 +496,6 @@ const attach = (...files: File[]) => act(async () => {
 });
 const removeAttachment = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name: `Remove ${name}` })); });
 const fileList = () => screen.queryByRole('list', { name: 'Files to send' })?.textContent ?? '';
-const uploadedId = '8b3e4c90-5d6f-4e70-8b92-334455667788';
 
 it.each([
   ['the browser rejects a file', () => attach(new File(['x'], 'tool.exe'))],
@@ -578,6 +596,233 @@ it('still offers Restore after a reload when the restored words could not be sav
   await pressEnter();
   await vi.waitFor(() => expect(sends).toHaveLength(1));
   expect(bodies[0]).toMatchObject({ text: 'About the file', submissionId: press, attachmentIds: [uploadedId] });
+});
+
+const uploadedId = '8b3e4c90-5d6f-4e70-8b92-334455667788';
+const secondId = '8b3e4c90-5d6f-4e70-8b92-334455667789';
+const sentFile = { id: uploadedId, name: 'a.txt', contentType: 'text/plain', size: 5 };
+const alreadySent = 'This draft was already sent. Nothing was sent twice.';
+/** The first press as history returns it: stored, with its file. */
+const storedWithFile = () => [...rows(1, 2),
+  { ...saved(20, 'About the file', pressIds[0]!), attachments: [sentFile] } as ReturnType<typeof row>];
+
+/** The next send's answer is lost, and Dan taps "Restore message" on it. */
+async function loseAndRestore(text: string) {
+  lost = true;
+  await type(text);
+  await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Restore message' })).not.toBeNull());
+  await restore();
+  expect(composer().value).toBe(text);
+}
+
+/** The server stores Dan's message and file, the answer is lost, and Dan restores both. */
+async function loseSendWithFile() {
+  const view = await openChat();
+  await attach(textFile('a.txt'));
+  await loseAndRestore('About the file');
+  expect(fileList()).toContain('a.txt');
+  return view;
+}
+const historyConfirms = async () => {
+  stored = storedWithFile();
+  await comeBack();
+  await settle();
+};
+
+it('releases a sent file once history confirms the message, even after Dan edited the words', async () => {
+  await loseSendWithFile();
+  await type('About the file, please', 'draft');
+  await historyConfirms();
+
+  expect(composer().value).toBe('About the file, please');
+  expect(fileList()).toBe('');
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  expect(bodies[1]!.attachmentIds).toBeUndefined();
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+  expect(auth.deleted).toEqual([]);
+});
+
+it.each(['before', 'after'])('never deletes a sent file Dan removes %s history settles', async (when) => {
+  await loseSendWithFile();
+  await type('About the file, please', 'draft');
+  if (when === 'after') await historyConfirms();
+  else await removeAttachment('a.txt');
+  if (when === 'before') await historyConfirms();
+
+  expect(composer().value).toBe('About the file, please');
+  expect(fileList()).toBe('');
+  expect(auth.deleted).toEqual([]);
+});
+
+it('keeps a removed sent file on the first message, and Dan\'s shortened words, until history settles', async () => {
+  await loseSendWithFile();
+  await removeAttachment('a.txt');
+  await type('', 'draft');
+  await restore();
+  expect(fileList()).toContain('a.txt');
+  await removeAttachment('a.txt');
+  await historyConfirms();
+
+  expect(composer().value, 'without the file it is a new draft').toBe('About the file');
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  expect(bodies[1]!.attachmentIds).toBeUndefined();
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+  expect(auth.deleted).toEqual([]);
+});
+
+it('keeps a new file of the same name apart from the sent one, and still deletes it when removed', async () => {
+  await loseSendWithFile();
+  await type('About both', 'draft');
+  await attach(textFile('a.txt'));
+  await historyConfirms();
+
+  expect(screen.getAllByRole('button', { name: 'Remove a.txt' })).toHaveLength(1);
+  await removeAttachment('a.txt');
+  expect(auth.deleted).toEqual([secondId]);
+});
+
+it('only detaches the file of a send the server refused, so the same message can still be restored', async () => {
+  await openChat();
+  await attach(textFile('a.txt'));
+  refusal = { error: 'This session is still answering', code: 'chat_turn_active' };
+  await type('About the file');
+  await vi.waitFor(() => expect(composer().value).toBe('About the file'));
+  await removeAttachment('a.txt');
+  await type('', 'draft');
+  await restore();
+
+  expect(fileList()).toContain('a.txt');
+  expect(auth.deleted).toEqual([]);
+});
+
+it('says a pending retry was already sent, without deleting or sending its file again', async () => {
+  await loseSendWithFile();
+  hold = (url) => url.pathname.endsWith('/turns');
+  await pressEnter();
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+  await historyConfirms();
+  hold = undefined;
+
+  expect(bodies[1]).toMatchObject({ submissionId: pressIds[0], attachmentIds: [uploadedId] });
+  expect(fileList()).toBe('');
+  expect(sends).toHaveLength(2);
+  expect(auth.deleted).toEqual([]);
+});
+
+it.each(['removed', 'confirmed'])('never deletes or reuses a sent file held by a queued message that is %s', async (outcome) => {
+  sessionStorage.setItem(`jarvis.chat.recovery.v1:${JSON.stringify([config.backendUrl, 'dan'])}`, JSON.stringify({
+    queue: [], savedAt: Date.now(),
+    failedTurns: [{ id: 3, text: 'About the file', submissionId: press, attachments: [sentFile],
+      error: 'Unconfirmed', partialReply: '', acknowledgment: '' }],
+  }));
+  running = [{ sessionId: '7', messageId: '20' }];
+  await openChat();
+  await restore();
+  await type('About the file, again', 'draft');
+  await pressEnter();
+  expect(screen.getByRole('button', { name: 'Remove queued message: About the file, again' })).not.toBeNull();
+
+  if (outcome === 'confirmed') {
+    stored = [...rows(1, 2), { ...saved(20, 'About the file', press), attachments: [sentFile] } as ReturnType<typeof row>];
+    await comeBack();
+    await settle();
+    expect(screen.queryByText('1 file attached')).toBeNull();
+  } else {
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Remove queued message: About the file, again' })); });
+  }
+  expect(auth.deleted).toEqual([]);
+});
+
+it('keeps another account away from Dan\'s sent file and its own history', async () => {
+  await loseSendWithFile();
+  await type('About the file, please', 'draft');
+  await changeAccount('other');
+  await answerRestore();
+  await screen.findByLabelText('Message Jarvis');
+  await settle();
+  expect(composer().value + fileList()).toBe('');
+
+  await changeAccount('dan');
+  await answerRestore();
+  await screen.findByText('Row 2');
+  await historyConfirms();
+  expect(composer().value).toBe('About the file, please');
+  expect(fileList()).toBe('');
+  expect(auth.deleted).toEqual([]);
+});
+
+it('only detaches a sent file that came back after a reload', async () => {
+  const view = await loseSendWithFile();
+  view.unmount();
+  await openChat();
+  expect(fileList()).toContain('a.txt');
+  await removeAttachment('a.txt');
+
+  expect(auth.deleted).toEqual([]);
+});
+
+it('says beside the words that they were already sent when history cannot be read, until the reply is shown', async () => {
+  await openChat();
+  await loseAndRestore('First question');
+  historyDown = true;
+  refusal = received;
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  await settle();
+
+  expect(shows(alreadySent)).toBe(1);
+  expect(shows('First question')).toBe(1);
+  expect(composer().value).toBe('');
+  expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
+
+  // Stored, but the server's turn failed: no reply ever follows it.
+  historyDown = false;
+  stored = [...rows(1, 2), saved(20, 'First question', pressIds[0]!)];
+  await comeBack();
+  await settle();
+  expect(shows(alreadySent)).toBe(1);
+  expect(shows('First question')).toBe(1);
+
+  await changeAccount('other');
+  await answerRestore();
+  await screen.findByLabelText('Message Jarvis');
+  expect(shows(alreadySent)).toBe(0);
+  await changeAccount('dan');
+  await answerRestore();
+  await screen.findByText('First question');
+  expect(shows(alreadySent)).toBe(1);
+
+  stored.push(row(21, 'The answer', { replyToTurnId: '20' }));
+  await comeBack();
+  await screen.findByText('The answer');
+  expect(shows(alreadySent)).toBe(0);
+  expect(sends).toHaveLength(2);
+});
+
+it('says an already received correction was sent until history shows it', async () => {
+  await openChat();
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  await act(async () => { turn!.enqueue(accepted); });
+  // A lost correction returns to the composer by itself.
+  lost = true;
+  await type('Correction');
+  await vi.waitFor(() => expect(composer().value).toBe('Correction'));
+  historyDown = true;
+  refusal = received;
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(3));
+  await settle();
+  expect(shows(alreadySent)).toBe(1);
+
+  historyDown = false;
+  stored = [...rows(1, 2), saved(22, 'Correction', pressIds[1]!, 'steer')];
+  await comeBack();
+  await settle();
+  expect(shows(alreadySent)).toBe(0);
+  expect(shows('Correction')).toBe(1);
 });
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {

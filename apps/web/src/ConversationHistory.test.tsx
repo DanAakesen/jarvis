@@ -72,15 +72,18 @@ it('keeps a failed turn and its files apart from the draft being typed', async (
   expect(turns[1]!.press).not.toBe(turns[0]!.press);
   expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
 
-  // Auto-restored into an empty composer, then one file is removed: that deleted upload is never offered again.
+  // Auto-restored into an empty composer, then one file is removed: it was sent, so it is only detached and the
+  // original message stays whole. Sending without it is a new press.
   await act(async () => { turns[2]!.fail(new Error('Jarvis could not save that message.')); });
   expect(composer().value).toBe('About A');
   fireEvent.click(screen.getByRole('button', { name: 'Remove a.txt' }));
   fireEvent.change(composer(), { target: { value: '' } });
   fireEvent.click(restore());
   expect(composer().value).toBe('About A');
-  expect(chips()).not.toContain('a.txt');
+  expect(chips()).toContain('a.txt');
+  fireEvent.click(screen.getByRole('button', { name: 'Remove a.txt' }));
   await act(async () => { fireEvent.keyDown(composer(), { key: 'Enter' }); });
   await vi.waitFor(() => expect(turns).toHaveLength(4));
+  expect(turns[3]!.files).toBeUndefined();
   expect(turns[3]!.press, 'without the file it is a new press').not.toBe(turns[2]!.press);
 });

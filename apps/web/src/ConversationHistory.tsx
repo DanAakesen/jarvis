@@ -81,6 +81,8 @@ type DictationWindow = Window & {
 
 type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[]; submissionId?: string };
 const followThreshold = 32;
+/** The iPhone's words for a press the server had already stored. */
+const alreadySent = 'This draft was already sent. Nothing was sent twice.';
 
 /** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere.
  * `holds` names the failed message those words were restored from: one entry, so a failed write cannot separate them. */
@@ -445,7 +447,7 @@ export function ConversationHistory({
   /** Each turn's final reply, as history has shown it. */
   const answered = useRef(new Map<string, ConversationHistoryMessage>());
   const releaseFiles = attachments.release;
-  const holdsOtherFiles = attachments.holdsOther;
+  const holdsExactFiles = attachments.holdsExactly;
   /** A press the server holds is no longer unsent, nor are its words if the composer still holds them unchanged. */
   const settle = useCallback((rows: readonly Pick<ConversationHistoryMessage, 'id' | 'submissionId' | 'submissionKind'>[]) => {
     const stored = new Map(rows.flatMap((row) => row.submissionId ? [[row.submissionId, row] as const] : []));
@@ -455,13 +457,11 @@ export function ConversationHistory({
     const restored = sent.find((turn) => turn.id === heldRef.current);
     if (restored) {
       hold();
-      const files = (restored.attachments ?? []).map((file) => file.id);
-      // The stored message holds these uploads now. Its words leave too, unless Dan is adding a file to them.
-      if (!holdsOtherFiles(files)) {
+      // With a file added or removed since, what is in the composer is a new draft.
+      if (holdsExactFiles((restored.attachments ?? []).map((file) => file.id))) {
         draftValue.current = '';
         setDraft('');
       }
-      releaseFiles(files);
     }
     setFailedTurns((current) => current.flatMap((turn) => {
       const row = receipt(turn);
@@ -470,15 +470,35 @@ export function ConversationHistory({
       // and a turn being followed now needs no warning.
       return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
     }));
-  }, [hold, holdsOtherFiles, releaseFiles]);
+  }, [hold, holdsExactFiles]);
+  /** A stored message owns its uploads: nothing unsent may carry them again, except that same press. */
+  const releaseStored = useCallback((rows: readonly ConversationHistoryMessage[]) => {
+    const owners = new Map(rows.flatMap((row) =>
+      (row.attachments ?? []).map((file) => [file.id, row.submissionId] as const)));
+    if (!owners.size) return;
+    const without = <T extends QueuedMessage>(turns: T[]) => {
+      const next = turns.map((turn) => {
+        const kept = turn.attachments?.filter((file) =>
+          !owners.has(file.id) || (turn.submissionId !== undefined && owners.get(file.id) === turn.submissionId));
+        // Without the file it is another message, so another press.
+        return !kept || kept.length === turn.attachments!.length ? turn
+          : { ...turn, attachments: kept, submissionId: crypto.randomUUID() };
+      });
+      return next.some((turn, index) => turn !== turns[index]) ? next : turns;
+    };
+    releaseFiles([...owners.keys()]);
+    setQueue(without);
+    setFailedTurns((current) => without(current));
+  }, [releaseFiles]);
   const showPage = useCallback((page: ConversationHistoryPage) => {
     for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
     setMessages((current) => mergeMessages(current, page.messages));
     settle(page.messages);
+    releaseStored(page.messages);
     // A turn whose outcome this tab lost is settled once history holds its final reply.
     setFailedTurns((current) => current.some((turn) => turn.messageId && answered.current.has(turn.messageId))
       ? current.filter((turn) => !turn.messageId || !answered.current.has(turn.messageId)) : current);
-  }, [settle]);
+  }, [settle, releaseStored]);
   // A history page is cut at 8 MiB, so the latest one promises no particular row.
   const readHistory = useCallback(async () => {
     const read = async (before?: string) => {
@@ -547,6 +567,15 @@ export function ConversationHistory({
     return { id, sessionId, role, text, model, at };
   }, [syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
+  // Uploads that have been part of a send, or came back from a saved message. They are never deleted from here.
+  const sentFiles = useRef(new Set([...recovered.queue, ...recovered.failedTurns]
+    .flatMap((turn) => turn.attachments ?? []).map((file) => file.id)));
+  /** The server already had this press. Say so beside Dan's words until history shows how it was answered. */
+  const noteReceived = useCallback((turn: QueuedMessage, sourceTurnId: string) => {
+    setFailedTurns((current) => [...current, { ...turn, error: alreadySent, partialReply: '', acknowledgment: '' }]);
+    unreadTurn.current ??= sourceTurnId;
+    setReload((value) => value + 1);
+  }, []);
   const turnInFlight = useRef(false);
   useEffect(() => { writeDraft(draftKey, draft, held); }, [draftKey, draft, held]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
@@ -1002,8 +1031,7 @@ export function ConversationHistory({
       }).catch((reason: unknown) => {
         setSteering(false);
         if (reason instanceof AlreadyReceived) {
-          unreadTurn.current ??= reason.sourceTurnId;
-          setReload((value) => value + 1);
+          noteReceived(queued, reason.sourceTurnId);
           return;
         }
         const error = reason instanceof Error ? reason.message : 'Jarvis could not steer the active reply.';
@@ -1021,7 +1049,7 @@ export function ConversationHistory({
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, failedTurns, hold, noFiles, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
+  }, [camera, config, failedTurns, hold, noFiles, noteReceived, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];
@@ -1054,24 +1082,18 @@ export function ConversationHistory({
     if (turn?.attachments && turn.text === draftValue.current) restoreFiles(turn.attachments);
   }, [restoreFiles]);
 
-  /** Removing a file deletes its upload, so no failed turn may offer it again. */
+  /** A file that was ever part of a send may belong to a stored message, so it is only detached, as on iPhone.
+   * The server removes unsent uploads after a day. */
   const removeFile = (key: number) => {
     const id = attachments.items.find((item) => item.key === key)?.id;
-    attachments.remove(key);
-    if (id) {
-      setFailedTurns((current) => current.map((turn) => {
-        if (!turn.attachments?.some((file) => file.id === id)) return turn;
-        // With a file gone it is no longer the same press.
-        const changed = { ...turn, attachments: turn.attachments.filter((file) => file.id !== id) };
-        delete changed.submissionId;
-        return changed;
-      }));
-    }
+    if (id && sentFiles.current.has(id)) releaseFiles([id]);
+    else attachments.remove(key);
   };
 
   const runTurn = useCallback(async (queued: QueuedMessage) => {
     const { text } = queued;
     const queuedFiles = queued.attachments ?? [];
+    for (const file of queuedFiles) sentFiles.current.add(file.id);
     const controller = new AbortController();
     turnController.current = controller;
     turnRoot.current = queued.recovery?.messageId ?? null;
@@ -1189,8 +1211,7 @@ export function ConversationHistory({
     } catch (reason) {
       if (reason instanceof AlreadyReceived) {
         // An earlier try of this press got through: show what was stored. Nothing was sent again.
-        unreadTurn.current ??= reason.sourceTurnId;
-        setReload((value) => value + 1);
+        noteReceived(queued, reason.sourceTurnId);
         if (reason.running) setReattach((value) => value + 1);
         return;
       }
@@ -1223,7 +1244,7 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply, settle]);
+  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply, settle, noteReceived]);
 
   useEffect(() => {
     if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0 || !isOwner()) return;
@@ -1259,8 +1280,9 @@ export function ConversationHistory({
   }, [tokenProvider, config, runTurn, isOwner, reattach]);
 
   function failedTurnFeedback(turn: FailedTurn) {
-    // Dan's own Stop ends a turn; it is not a failure, so it is a status and not an alert.
-    const stopped = turn.error === failureCopy.stopped.chat;
+    // Dan's own Stop, and a press the server already had, are not failures, so they are a status and not an alert.
+    const received = turn.error === alreadySent;
+    const quiet = received || turn.error === failureCopy.stopped.chat;
     return (
       <li className="conversation-message" data-speaker="jarvis" key={turn.id} tabIndex={0}>
         <strong className="message-author visually-hidden">Jarvis</strong>
@@ -1269,10 +1291,10 @@ export function ConversationHistory({
           <p>Partial reply, interrupted:</p>
           <MarkdownContent source={turn.partialReply} gfm />
         </div>}
-        {stopped
+        {quiet
           ? <p className="chat-status" role="status">{turn.error}</p>
           : <p className="chat-error" role="alert">{turn.error}</p>}
-        {!turn.messageId && !voiceActive && !composerHolds(turn) && <>
+        {!turn.messageId && !received && !voiceActive && !composerHolds(turn) && <>
           <button className="secondary-button" type="button" disabled={composerInUse}
             onClick={() => { restoreTurn(turn); input.current?.focus(); }}>Restore message</button>
           {composerInUse && <p className="chat-status">Send or clear your current draft to restore this message.</p>}
@@ -1587,7 +1609,8 @@ export function ConversationHistory({
                 <button className="queue-remove" type="button"
                   aria-label={`Remove queued message: ${message.text}`}
                   onClick={() => {
-                    discardFiles((message.attachments ?? []).map((file) => file.id));
+                    discardFiles((message.attachments ?? []).map((file) => file.id)
+                      .filter((id) => !sentFiles.current.has(id)));
                     if (queue.length === 1) setQueuePaused(false);
                     setQueue((current) => current.filter((item) => item.id !== message.id));
                   }}>
