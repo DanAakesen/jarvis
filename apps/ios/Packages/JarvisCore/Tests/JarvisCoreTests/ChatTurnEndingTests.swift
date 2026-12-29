@@ -899,6 +899,24 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(store.takeWaitingRequest(epoch: 2), "another account session starts empty")
     }
 
+    /// A search that stopped early goes on where it left off, and only for the account that made it.
+    @MainActor
+    func testVoiceOnlyHistoryAlreadyReadIsSkippedByTheNextSearch() {
+        let span = ChatVoiceOnlyHistory(newest: 900, cursor: "200")
+        XCTAssertEqual(span.resume(before: "950"), "950", "newer rows are read first")
+        XCTAssertEqual(span.resume(before: "850"), "200")
+        XCTAssertEqual(span.resume(before: "200"), "200")
+        XCTAssertEqual(span.resume(before: "150"), "150")
+
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        store.setVoiceOnlyHistory(span, epoch: 1)
+        XCTAssertEqual(store.voiceOnlyHistory(epoch: 1), span)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.voiceOnlyHistory(epoch: 2))
+        store.setVoiceOnlyHistory(span, epoch: 1)
+        XCTAssertNil(store.voiceOnlyHistory(epoch: 2))
+    }
+
     /// A rebuilt screen keeps the conversation the account session was using, and another account never gets it.
     @MainActor
     func testTheKnownConversationSurvivesARebuiltScreenButNeverAnotherAccount() {

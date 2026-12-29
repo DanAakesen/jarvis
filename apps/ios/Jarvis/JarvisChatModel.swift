@@ -205,6 +205,9 @@ struct PendingDispatchedSubmission {
     }
 }
 
+/// The search for Dan's conversation stopped with older History still unread, so none may be started.
+private struct ConversationUnidentified: Error {}
+
 typealias JarvisBackgroundTaskLease = ChatBackgroundTaskLease
 typealias JarvisChatTurnRecoveryStore = ChatTurnRecoveryStore<PendingDispatchedSubmission>
 
@@ -438,6 +441,7 @@ final class JarvisChatModel: ObservableObject {
     private var sessionID: String? {
         didSet { if let sessionID { turnRecovery?.setChatSessionID(sessionID, epoch: sessionEpoch) } }
     }
+    private var sessionLookup: Task<String, any Error>?
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
@@ -1452,15 +1456,24 @@ final class JarvisChatModel: ObservableObject {
         return try await photoLoader.data(from: url)
     }
 
-    /// Creates the chat session on demand so a live stream can start before the first message.
-    private func liveSessionID() async -> String? {
-        if let sessionID { return sessionID }
-        guard let client, !fixtureMode,
-              let session = try? await client.createSession() else { return nil }
-        if sessionID == nil {
-            sessionID = session.id
+    /// The conversation a share feeds. While it cannot be identified the share waits, without more reads, until a
+    /// message or a History read settles it; Dan is told Jarvis is not receiving it yet.
+    private func shareSessionID() async -> String? {
+        guard let client, !fixtureMode else { return nil }
+        do {
+            return try await conversationSessionID(client)
+        } catch {
+            guard !Task.isCancelled, isSessionValid else { return nil }
+            actionError = chatCopy(.shareAwaitsConversation)
         }
-        return sessionID
+        while !Task.isCancelled && isSessionValid {
+            if let sessionID {
+                if actionError == chatCopy(.shareAwaitsConversation) { actionError = nil }
+                return sessionID
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        return nil
     }
 
     /// Keeps sending sampled frames of a live screen share or camera while it lasts, so Jarvis receives a
@@ -1469,7 +1482,7 @@ final class JarvisChatModel: ObservableObject {
         stopLiveStream()
         guard let watchClient, !fixtureMode else { return }
         liveStreamTask = Task { [weak self] in
-            guard let sessionID = await self?.liveSessionID(), !Task.isCancelled else { return }
+            guard let sessionID = await self?.shareSessionID(), !Task.isCancelled else { return }
             let feedId = UUID().uuidString
             await LiveFrameStreamer(
                 source: source,
@@ -1484,6 +1497,7 @@ final class JarvisChatModel: ObservableObject {
         liveStreamTask?.cancel()
         liveStreamTask = nil
         liveFrame = nil
+        if actionError == chatCopy(.shareAwaitsConversation) { actionError = nil }
     }
 
     /// Send, Enter and the Home and Search hand-offs all end here. While a reply runs, whoever started it, the typed
@@ -1644,7 +1658,8 @@ final class JarvisChatModel: ObservableObject {
     /// take removes it, so it never goes twice.
     private func sendWaitingRequest() {
         guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
-              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission, sessionID != nil || hasReadHistory,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+              sessionID != nil || hasReadHistory || turnRecovery?.chatSessionID(epoch: sessionEpoch) != nil,
               let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
         refreshKeptRequests()
         startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
@@ -2983,6 +2998,8 @@ final class JarvisChatModel: ObservableObject {
         stopLiveStream()
         endSendHandoffBackgroundTask()
         endStopBackgroundTask()
+        sessionLookup?.cancel()
+        sessionLookup = nil
         sessionID = nil
         optimisticMessageID = nil
         adoptedUndispatchedRetryID = nil
@@ -3483,13 +3500,7 @@ final class JarvisChatModel: ObservableObject {
             }
             if (targetSessionID ?? self.sessionID) == nil {
                 statusLine = thinkingPhrase
-                // A screen with no session is no proof there is no conversation, and starting one would leave it.
-                if let existing = try await existingSessionID(client) {
-                    sessionID = existing
-                } else {
-                    let session = try await client.createSession()
-                    sessionID = session.id
-                }
+                _ = try await conversationSessionID(client)
             }
             statusLine = thinkingPhrase
             guard let sessionID = targetSessionID ?? self.sessionID else { throw JarvisClientError.invalidRequest }
@@ -3567,17 +3578,42 @@ final class JarvisChatModel: ObservableObject {
         removeMessages(ids: [id])
     }
 
+    /// The conversation a send or a share goes into: the one this screen holds, else the existing one, else a new
+    /// one. Callers that arrive together share the search, so only one conversation is ever started.
+    private func conversationSessionID(_ client: JarvisChatClient) async throws -> String {
+        if let sessionID { return sessionID }
+        let lookup = sessionLookup ?? Task {
+            if let existing = try await existingSessionID(client) { return existing }
+            return try await client.createSession().id
+        }
+        sessionLookup = lookup
+        defer { if sessionLookup == lookup { sessionLookup = nil } }
+        let id = try await lookup.value
+        guard isSessionValid else { throw CancellationError() }
+        if sessionID == nil { sessionID = id }
+        return sessionID ?? id
+    }
+
     /// The conversation Dan already has, for a screen that holds none: the one this signed-in session last used, else
-    /// the newest History names. Nil only when what was read holds no Chat message. A failed read throws, so nothing
-    /// is started. A long Voice call can fill whole pages, so up to six older ones are read for it.
+    /// the newest History names. Nil only when History was read to its start and holds no Chat message. A failed read
+    /// throws, and so does a search that is not finished, so nothing is started on a guess. A long Voice call can fill
+    /// many pages: each try reads at most seven and the next goes on from there.
     private func existingSessionID(_ client: JarvisChatClient) async throws -> String? {
         if let known = turnRecovery?.chatSessionID(epoch: sessionEpoch) { return known }
-        // History was read to its start and held no Chat message, so there is nothing to look for.
         if hasReadHistory && historyPaging.nextCursor == nil { return nil }
-        var page = try await client.history()
-        for _ in 0..<6 {
-            guard !page.messages.contains(where: { $0.channel == .chat }), let cursor = page.nextCursor else { break }
-            page = try await client.history(before: cursor)
+        var page = try await client.history(limit: 100)
+        let newest = page.messages.compactMap { Int64($0.id) }.max()
+        var reads = 0
+        while !page.messages.contains(where: { $0.channel == .chat }), let cursor = page.nextCursor {
+            let span = turnRecovery?.voiceOnlyHistory(epoch: sessionEpoch)
+            guard reads < 6 else {
+                if let newest {
+                    turnRecovery?.setVoiceOnlyHistory(.init(newest: newest, cursor: cursor), epoch: sessionEpoch)
+                }
+                throw ConversationUnidentified()
+            }
+            page = try await client.history(limit: 100, before: span?.resume(before: cursor) ?? cursor)
+            reads += 1
         }
         try Task.checkCancellation()
         guard isSessionValid else { throw CancellationError() }
@@ -4886,6 +4922,8 @@ final class JarvisChatModel: ObservableObject {
             case .mailSelectionUnavailable: chatCopy(.mailSelectionUnavailable)
             default: chatCopy(.errTurn)
             }
+        } else if error is ConversationUnidentified {
+            chatCopy(.conversationUnidentified)
         } else if let error = error as? JarvisNowFeedClientError,
                   error == .activityUnavailable {
             chatCopy(.errActivityGone)

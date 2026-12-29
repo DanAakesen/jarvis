@@ -229,6 +229,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case sharedDraftMergeBack = "chat.sharedDraft.mergeBack"
     case sharedDraftMergeNote = "chat.sharedDraft.mergeNote"
     case retryFrameUnavailable = "chat.retryFrameUnavailable"
+    case conversationUnidentified = "chat.conversationUnidentified"
+    case shareAwaitsConversation = "chat.shareAwaitsConversation"
     case thinkingGeneric = "chat.thinking.generic"
     case thinkingWeather = "chat.thinking.weather"
     case thinkingCalendar = "chat.thinking.calendar"
