@@ -17,6 +17,9 @@ internal interface ITabbedWindow<T>
     IEnumerable<T> Children(T element);
     TabElement Kind(T element);
     bool IsSelected(T element);
+    // Reads which items a tab list itself says are selected; null where it cannot say. Some give the selected tab
+    // no place among their children, such as .NET Windows Forms.
+    Func<string>? Selection(T tabList) => null;
     string Identify(T element);
 }
 
@@ -40,13 +43,15 @@ internal static class ShownTab
         var found = Search(window, root, readTabLists: true, cancellationToken);
         return window.IsChromium && found.Pages.Count > 0
             ? HoldPages(window, found.Pages)
-            : HoldSelection(window, found.Tabs, found.Partial);
+            : HoldSelection(window, found.Tabs, found.Lists, found.Partial);
     }
 
-    private static (List<(T Element, bool Selected)> Tabs, List<(T Page, T Parent, string Id)> Pages, bool Partial)
+    private static (List<(T Element, bool Selected)> Tabs, List<(Func<string> Read, string Held)> Lists,
+        List<(T Page, T Parent, string Id)> Pages, bool Partial)
         Search<T>(ITabbedWindow<T> window, T root, bool readTabLists, CancellationToken cancellationToken)
     {
         var tabs = new List<(T, bool)>();
+        var lists = new List<(Func<string>, string)>();
         var pages = new List<(T, T, string)>();
         var queue = new Queue<(T Element, T Parent, int Depth)>([(root, root, 0)]);
         var queued = 1;
@@ -54,7 +59,7 @@ internal static class ShownTab
         while (queue.TryDequeue(out var item))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (window.OutOfTime) return (tabs, pages, true);
+            if (window.OutOfTime) return (tabs, lists, pages, true);
             try
             {
                 var kind = window.Kind(item.Element);
@@ -66,6 +71,7 @@ internal static class ShownTab
                 }
                 else if (kind != TabElement.TabList || readTabLists)
                 {
+                    if (kind == TabElement.TabList) AddSelection(window, item.Element, lists);
                     foreach (var child in window.Children(item.Element))
                     {
                         if (queued == MaxSearched || window.OutOfTime)
@@ -83,7 +89,20 @@ internal static class ShownTab
                 // An element that vanished during the search has nothing to hold.
             }
         }
-        return (tabs, pages, partial);
+        return (tabs, lists, pages, partial);
+    }
+
+    private static void AddSelection<T>(
+        ITabbedWindow<T> window, T tabList, List<(Func<string> Read, string Held)> lists)
+    {
+        try
+        {
+            if (window.Selection(tabList) is { } read) lists.Add((read, read()));
+        }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            // The tabs under a list that cannot say are still read.
+        }
     }
 
     private static Func<bool> HoldPages<T>(ITabbedWindow<T> window, List<(T Page, T Parent, string Id)> pages)
@@ -129,18 +148,22 @@ internal static class ShownTab
     }
 
     // A switch unselects the tab that was showing, and adding another to a multi-selection shows the added one.
-    private static Func<bool>? HoldSelection<T>(
-        ITabbedWindow<T> window, List<(T Element, bool Selected)> tabs, bool partial)
+    private static Func<bool>? HoldSelection<T>(ITabbedWindow<T> window, List<(T Element, bool Selected)> tabs,
+        List<(Func<string> Read, string Held)> lists, bool partial)
     {
-        if (tabs.Count == 0 && !partial) return null;
-        // Which tab shows is unknown when some were not read or none says it is selected. The title is what
-        // still tells most tabs apart then.
-        var title = partial || !tabs.Exists(tab => tab.Selected) ? window.Title : null;
+        if (tabs.Count == 0 && lists.Count == 0 && !partial) return null;
+        // Which tab shows is unknown when some were not read or none of those read says it is selected. The title is
+        // what still tells most tabs apart then.
+        var title = partial || tabs.Count > 0 && !tabs.Exists(tab => tab.Selected) ? window.Title : null;
         return () => Titled(window, title) && tabs.TrueForAll(tab =>
         {
             try { return window.IsSelected(tab.Element) == tab.Selected; }
             // A tab closed behind the one that shows is gone without changing what shows.
             catch { return !tab.Selected; }
+        }) && lists.TrueForAll(list =>
+        {
+            try { return list.Read() == list.Held; }
+            catch { return false; }
         });
     }
 }

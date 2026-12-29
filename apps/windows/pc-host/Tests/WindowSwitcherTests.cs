@@ -2026,8 +2026,127 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
-    public void ShownTab_InAWindowWithoutTabs_HoldsNothing() => Assert.Null(
-        ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), new Element(children: [new()]), default));
+    public void ShownTab_InAWindowWithoutTabs_HoldsNothing()
+    {
+        Assert.Null(ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), new Element(children: [new()]), default));
+        // A tab list that cannot say what is selected, and has no tabs to ask, holds nothing either.
+        Assert.Null(ShownTab.Hold(new FakeTabbedWindow(() => "Editor"),
+            new Element(children: [new() { IsTabList = true }]), default));
+    }
+
+    // A tab list as .NET Windows Forms has it: only the page showing is among its children, and only the list
+    // itself says which tab that is.
+    private sealed class PagedTabs
+    {
+        public readonly Element First = new() { IsTab = true }, Second = new() { IsTab = true };
+
+        public PagedTabs(int controls = 1)
+        {
+            Selected = First;
+            Element page = new(children: [.. Enumerable.Range(0, controls).Select(_ => new Element())]);
+            Root = new(children:
+            [
+                new(children: [page])
+                {
+                    IsTabList = true,
+                    Selection = () => Gone ? throw new InvalidOperationException("The element is gone.") : [Selected],
+                },
+            ]);
+        }
+
+        public Element Root { get; }
+        public Element Selected { get; set; }
+        public bool Gone { get; set; }
+    }
+
+    [Theory]
+    [InlineData("unchanged", 1, true)]
+    [InlineData("switched", 1, false)]
+    [InlineData("switched back", 1, true)]
+    // A title of its own changes nothing where the tab list says which tab shows.
+    [InlineData("retitled", 1, true)]
+    [InlineData("gone", 1, false)]
+    // Too much to read to the end: the title is held as before, and the list as well.
+    [InlineData("switched", 600, false)]
+    [InlineData("retitled", 600, false)]
+    public void ShownTab_WhenOnlyTheTabListSaysWhichTabShows_HoldsThat(string change, int controls, bool same)
+    {
+        var tabs = new PagedTabs(controls);
+        var title = "Editor";
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => title), tabs.Root, default)!;
+        Assert.True(held());
+
+        if (change is "switched" or "switched back") tabs.Selected = tabs.Second;
+        if (change == "switched back") tabs.Selected = tabs.First;
+        if (change == "retitled") title = "Editor - 2";
+        if (change == "gone") tabs.Gone = true;
+
+        Assert.Equal(same, held());
+    }
+
+    [Fact]
+    public void ShownTab_WhenTheTabListCannotSay_StillHoldsItsTabs()
+    {
+        var first = new Element { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        Element root = new(children:
+        [
+            new(children: [first, second])
+            {
+                IsTabList = true,
+                Selection = () => throw new InvalidOperationException("This list cannot say."),
+            },
+        ]);
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), root, default)!;
+        Assert.True(held());
+
+        first.Selected = false;
+        second.Selected = true;
+
+        Assert.False(held());
+    }
+
+    [Theory]
+    [InlineData("click_point")]
+    [InlineData("keys")]
+    [InlineData("type_focused")]
+    [InlineData("type")]
+    public async Task Input_GoesOnlyToTheTabItWasChosenOn_WhenTwoTabsLookAlike(string action)
+    {
+        var editor = _desktop.Add(7, "Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var tabs = new PagedTabs();
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Tabs = tabs.Root };
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input);
+        var point = action == "click_point";
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        async Task<string> Observe() =>
+            (await Run(point ? "window_capture" : "uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        Task<JsonElement> Act(string snapshotId) => action switch
+        {
+            "click_point" => Run(action, new { snapshotId, x = 10, y = 20, confirmed = false }),
+            "keys" => Run("uia_act",
+                new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false }),
+            "type" => Run("uia_act", new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false }),
+            _ => Run("uia_act", new { snapshotId, action, text = "hi" }),
+        };
+
+        await Act(await Observe());
+        Assert.Equal(1, sent);
+
+        var observed = await Observe();
+        tabs.Selected = tabs.Second;
+
+        Assert.Equal("stale", await Refusal(() => Act(observed)));
+        Assert.Equal(1, sent);
+    }
 
     // A native element of a window: a tab, a tab strip, a page or whatever holds them.
     private sealed class Element(bool isDocument = false, params Element[] children)
@@ -2044,6 +2163,8 @@ public sealed partial class WindowSwitcherTests
         public bool Closed { get; set; }
         public bool IsTab { get; init; }
         public bool IsTabList { get; init; }
+        // What a tab list says is selected, when it says anything.
+        public Func<Element[]>? Selection { get; init; }
         // Set for a "new tab" button: what pressing it does.
         public Action? Pressed { get; init; }
         public string Text { get; set; } = "";
@@ -2095,6 +2216,9 @@ public sealed partial class WindowSwitcherTests
         public IEnumerable<Element> Children(Element element) => element.Children;
         public TabElement Kind(Element element) => element.Kind;
         public bool IsSelected(Element element) => element.Selected;
+        public Func<string>? Selection(Element element) => element.Selection is { } selected
+            ? () => string.Join(',', selected().Select(item => item.Id))
+            : null;
         public string Identify(Element element) => element.Id;
     }
 

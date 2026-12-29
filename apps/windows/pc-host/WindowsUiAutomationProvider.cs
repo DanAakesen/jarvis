@@ -157,6 +157,13 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             element.TryGetCurrentPattern(SelectionItemPattern.Pattern, out var selection) &&
             ((SelectionItemPattern)selection).Current.IsSelected;
 
+        public Func<string>? Selection(AutomationElement element)
+        {
+            if (!element.TryGetCurrentPattern(SelectionPattern.Pattern, out var pattern)) return null;
+            var selection = (SelectionPattern)pattern;
+            return () => string.Join(',', selection.Current.GetSelection().Select(Identify));
+        }
+
         public string Identify(AutomationElement element) => string.Join('.', element.GetRuntimeId());
     }
 
