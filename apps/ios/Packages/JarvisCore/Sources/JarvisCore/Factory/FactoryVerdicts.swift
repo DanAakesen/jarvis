@@ -158,6 +158,8 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
         /// Waiting for Undo, then sending, then confirmed by the server.
         case holding, sending, saved
         case stale, refused, noAccess, unavailable, unconfirmed
+        /// Words that were sent and nothing has shown to have arrived. Never sent again by itself.
+        case kept
     }
 
     public let issue: Int
@@ -174,6 +176,11 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
 
     public var draft: FactoryFailureDraft? { request.draft }
 
+    /// The latest failed answer sent for this test, the one holding what he wrote.
+    var wordsRequest: FactoryVerdictRequest? {
+        [request, unanswered].compactMap { $0 }.first { $0.verdict == .failed }
+    }
+
     /// Back on the list, though an answer for it may still be saved.
     public var mayStillSave: Bool {
         unanswered != nil && [.refused, .noAccess, .unavailable, .unconfirmed].contains(phase)
@@ -184,7 +191,7 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
         switch phase {
         case .stale: "Check again"
         case .refused, .noAccess, .unavailable, .unconfirmed: mayStillSave ? "Not confirmed" : "Not saved, try again"
-        case .holding, .sending, .saved: nil
+        case .holding, .sending, .saved, .kept: nil
         }
     }
 
@@ -199,7 +206,7 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
         case .refused: "Jarvis did not accept it. Nothing changed."
         case .noAccess: "Jarvis did not allow it. Nothing changed."
         case .unavailable: "Jarvis was unavailable. Nothing was saved."
-        case .holding, .sending, .saved, .unconfirmed: nil
+        case .holding, .sending, .saved, .unconfirmed, .kept: nil
         }
     }
 }
@@ -327,12 +334,18 @@ public final class FactoryVerdictStore {
     }
 
     public func entry(project: String, issue: Int) -> FactoryVerdictEntry? {
-        entries.last { $0.projectID == project && $0.issue == issue }
+        entries.last { $0.projectID == project && $0.issue == issue && $0.phase != .kept }
+    }
+
+    /// Words sent for this item that nothing has shown to have arrived.
+    public func keptWords(project: String, issue: Int) -> [FactoryFailureDraft] {
+        entries.filter { $0.phase == .kept && $0.projectID == project && $0.issue == issue }.compactMap(\.draft)
     }
 
     /// What the failed sheet starts with: an unsent draft, else the words of a verdict that did not go through.
     public func draft(project: String, issue: Int) -> FactoryFailureDraft {
-        drafts[Self.key(project, issue)] ?? entry(project: project, issue: issue)?.draft ?? FactoryFailureDraft()
+        drafts[Self.key(project, issue)] ?? entry(project: project, issue: issue)?.draft
+            ?? keptWords(project: project, issue: issue).last ?? FactoryFailureDraft()
     }
 
     public func keep(_ draft: FactoryFailureDraft, project: String, issue: Int) {
@@ -361,7 +374,9 @@ public final class FactoryVerdictStore {
         if let same = earlier.first(where: { $0.isSameAnswer(as: request) }) { request = same }
         guard request.isValid else { return false }
         flush()
-        entries.removeAll { $0.projectID == project && $0.issue == item.issue.number }
+        // An answer to a newer test is no proof that what he wrote for the older one arrived.
+        if let previous, previous.request.revision != revision, previous.phase != .saved { protect(previous) }
+        entries.removeAll { $0.projectID == project && $0.issue == item.issue.number && $0.phase != .kept }
         entries.append(.init(issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered))
         // An approval keeps what he wrote for a failed one of this test, in case it does not go through.
         let key = Self.key(project, item.issue.number)
@@ -413,29 +428,39 @@ public final class FactoryVerdictStore {
         for task in Array(sends.values) { await task.value }
     }
 
-    /// A fresh report is the truth: what it shows as handled or gone is dropped here, and a newer revision is a new
-    /// test, so an old verdict is never sent for it.
+    /// A fresh report says what is handled and which test is offered now; an old verdict is never sent for a newer one.
+    /// It proves no delivery of his words unless its feedback holds them.
     public func reconcile(_ report: FactoryOverview) {
         let before = entries
         for entry in before where entry.projectID == report.project.id {
-            guard let item = report.items.first(where: { $0.issue.number == entry.issue }) else {
-                if !report.truncated && entry.phase != .holding && entry.phase != .sending { remove(entry.id) }
+            let item = report.items.first { $0.issue.number == entry.issue }
+            if entry.phase == .kept {
+                if let item, let words = entry.draft, Self.holds(item, words) { entries.removeAll { $0 == entry } }
+                continue
+            }
+            guard let item else {
+                // Gone from the list proves nothing about delivery, so only what holds no words and no doubt goes.
+                let unsent = entry.phase == .holding || entry.phase == .sending
+                let nothingToLose = !unsent && entry.unanswered == nil && entry.wordsRequest == nil
+                if !report.truncated && (entry.phase == .saved || nothingToLose) { remove(entry.id) }
                 continue
             }
             if let answered = item.verdict {
-                if entry.phase != .sending { settle(entry, answered) }
+                if entry.phase != .sending { settle(entry, answered, item) }
             } else if let revision = item.test?.revision, revision != entry.request.revision {
                 switch entry.phase {
                 case .holding:
                     holds.removeValue(forKey: entry.id)?.cancel()
-                    if let index = entries.firstIndex(where: { $0.id == entry.id }) { entries[index].phase = .stale }
+                    if let index = entries.firstIndex(where: { $0.id == entry.id && $0.phase == .holding }) {
+                        entries[index].phase = .stale
+                    }
                     show("It changed. Check it again.", replacingUndo: entry.id)
                 case .saved:
                     remove(entry.id)
                 case .unconfirmed, .unavailable, .refused, .noAccess:
-                    keepWords(of: entry)
                     remove(entry.id)
-                case .sending, .stale:
+                    protect(entry)
+                case .sending, .stale, .kept:
                     break
                 }
             }
@@ -443,26 +468,37 @@ public final class FactoryVerdictStore {
         if entries != before { persist() }
     }
 
-    /// The server saved an answer later: say so when it was not confirmed, and keep words it may not hold.
-    private func settle(_ entry: FactoryVerdictEntry, _ answered: FactoryVerdict) {
-        if entry.phase != .saved && answered != entry.request.verdict { keepWords(of: entry) }
+    /// The report shows an answer. Without a receipt it does not say whose, so nothing is called saved by him.
+    private func settle(_ entry: FactoryVerdictEntry, _ answered: FactoryVerdict, _ item: FactoryOverviewItem) {
         remove(entry.id)
-        guard entry.phase != .saved, let unanswered = entry.unanswered else { return }
-        if unanswered.verdict != answered {
-            show("Already answered. Check it again.")
-        } else {
-            show(answered == .approved ? "Your approval was saved." : "Your failed result was saved.")
+        guard entry.phase != .saved else { return }
+        let marked = "Marked \(answered == .approved ? "approved" : "failed")"
+        if let words = entry.wordsRequest?.draft, !Self.holds(item, words) {
+            protect(entry)
+            let other = answered == .failed && item.testFeedback != nil ? " with other feedback" : ""
+            show("\(marked)\(other). Your words are kept here.")
+        } else if entry.unanswered != nil {
+            show(entry.wordsRequest == nil ? "\(marked)." : "\(marked) with the same feedback.")
         }
     }
 
-    private func keepWords(of entry: FactoryVerdictEntry) {
-        let key = Self.key(entry.projectID, entry.issue)
-        if let draft = entry.draft ?? entry.unanswered?.draft { drafts[key] = drafts[key] ?? draft }
+    /// Stays in the protected file, outside every other store, until proof of arrival or sign-out.
+    private func protect(_ entry: FactoryVerdictEntry) {
+        guard let words = entry.wordsRequest,
+              !keptWords(project: entry.projectID, issue: entry.issue).contains(where: { $0 == words.draft })
+        else { return }
+        entries.append(.init(issue: entry.issue, request: words, phase: .kept))
+    }
+
+    private static func holds(_ item: FactoryOverviewItem, _ words: FactoryFailureDraft) -> Bool {
+        guard item.verdict == .failed, let feedback = item.testFeedback else { return false }
+        let note = feedback.note?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return Set(feedback.reasons) == Set(words.reasons.map(\.rawValue)) && note == (words.trimmedNote ?? "")
     }
 
     private func remove(_ id: String) {
         holds.removeValue(forKey: id)?.cancel()
-        entries.removeAll { $0.id == id }
+        entries.removeAll { $0.id == id && $0.phase != .kept }
         if notice?.undoID == id { notice = nil }
     }
 
@@ -509,6 +545,14 @@ public final class FactoryVerdictStore {
         let entry = entries[index]
         persist()
         if phase == .saved {
+            // A receipt is proof: these words arrived, and an answer once in doubt is now his.
+            entries.removeAll {
+                $0.phase == .kept && $0.projectID == entry.projectID && $0.issue == entry.issue && $0.draft == entry.draft
+            }
+            persist()
+            if earlier != nil {
+                show("Your \(entry.request.verdict == .approved ? "approval" : "failed result") was saved.")
+            }
             onAnswer?(entry.projectID)
         } else if phase == .stale {
             show("Changed or already answered. Check it again.")

@@ -511,6 +511,7 @@ struct JarvisFactoryArea: View {
                 verdicts: FactoryVerdictActions(
                     isOnline: isOnline,
                     entry: { verdicts.entry(project: project.id, issue: $0) },
+                    kept: { verdicts.keptWords(project: project.id, issue: $0) },
                     settling: settlingIssue,
                     approve: { approve($0) },
                     fail: { fail($0) }

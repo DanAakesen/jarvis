@@ -316,6 +316,7 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
         XCTAssertEqual(sent[0].request, sent[1].request, "Saved once, however often it is sent")
         await eventually { outbox.entries.first?.phase == .saved }
+        XCTAssertEqual(outbox.notice?.text, "Your failed result was saved.", "A receipt is proof")
     }
 
     func testAnAnswerThatMayBeSavedIsNeverCalledUnsavedUntilTheReportSettlesIt() async throws {
@@ -353,10 +354,10 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(sent.map(\.request.verdict), [.failed, .failed, .approved])
         XCTAssertEqual(sent[0].request, sent[1].request)
 
-        // The server finished the first answer later.
+        // The server shows an answer later. Without a receipt it may be anyone's, and his words are not on it.
         outbox.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "failed"])]))
-        XCTAssertTrue(outbox.entries.isEmpty)
-        XCTAssertEqual(outbox.notice?.text, "Your failed result was saved.")
+        XCTAssertNil(outbox.entry(project: "1", issue: 1))
+        XCTAssertEqual(outbox.notice?.text, "Marked failed. Your words are kept here.")
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
 
         // With nothing uncertain, the service's word that it saved nothing is said as it is.
@@ -385,9 +386,81 @@ final class FactoryVerdictTests: XCTestCase {
         await eventually { restarted.entries.first?.phase == .unavailable }
         XCTAssertEqual(restarted.entry(project: "1", issue: 1)?.problem, "Not confirmed")
         restarted.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "approved"])]))
-        XCTAssertEqual(restarted.notice?.text, "Your approval was saved.")
+        XCTAssertEqual(restarted.notice?.text, "Marked approved.")
         outbox.clear()
         gate.fire()
+    }
+
+    private func answered(_ number: Int, _ draft: FactoryFailureDraft?) throws -> FactoryOverview {
+        var extra: [String: Any] = ["testVerdict": "failed"]
+        if let draft { extra["testFeedback"] = ["reasons": draft.reasons.map(\.rawValue), "note": draft.note] }
+        return try report([item(number, tone: "queued", extra: extra)])
+    }
+
+    private func send(
+        _ outbox: FactoryVerdictStore, _ verdict: FactoryVerdict, _ item: FactoryOverviewItem,
+        _ draft: FactoryFailureDraft? = nil
+    ) async {
+        outbox.record(verdict, on: item, project: "1", draft: draft, isOnline: true)
+        outbox.flush()
+        await outbox.waitForSends()
+        await eventually { !outbox.entries.contains { $0.phase == .sending } }
+    }
+
+    func testWordsNothingShowsAsArrivedStayOnThisPhone() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed, .stale]), storage: storage)
+        let value = try report([item(1), item(2)])
+        let a = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic A")
+        let b = FactoryFailureDraft(reasons: [.looksWrong], note: "Synthetic B")
+
+        await send(outbox, .failed, value.items[0], a)
+        await send(outbox, .failed, value.items[0], b)
+        // The first answer, or another device's, is on the issue: B is not, and is not said to be.
+        outbox.reconcile(try answered(1, a))
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), b)
+        XCTAssertEqual(storage.load().compactMap(\.draft), [b], "In the protected file, so a restart keeps it")
+        XCTAssertEqual(outbox.notice?.text, "Marked failed with other feedback. Your words are kept here.")
+
+        // After a restart it prefills and is never sent by itself, also when a newer test is approved.
+        let replay = FakeVerdictSender()
+        let restarted = store(replay, storage: storage)
+        await restarted.waitForSends()
+        XCTAssertEqual(restarted.draft(project: "1", issue: 1), b)
+        await send(restarted, .approved, try report([item(1, revision: "r2")]).items[0])
+        await eventually { restarted.entries.contains { $0.phase == .saved } }
+        let resent = await replay.sent
+        XCTAssertEqual(resent.map(\.request.verdict), [.approved])
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [b])
+        // Only feedback holding the same words shows that they arrived.
+        restarted.reconcile(try answered(1, b))
+        XCTAssertTrue(restarted.keptWords(project: "1", issue: 1).isEmpty)
+    }
+
+    func testOnlyProofOrSignOutRemovesUnconfirmedWords() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed]), storage: storage)
+        let item = try report([item(2)]).items[0]
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, item, words)
+
+        // A list without the item says nothing about delivery.
+        outbox.reconcile(try report([self.item(1)]))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 2)?.phase, .unconfirmed)
+        // A newer test, and an answer that sends no feedback back, keep them.
+        outbox.reconcile(try report([self.item(2, revision: "r2")]))
+        XCTAssertNil(outbox.entry(project: "1", issue: 2))
+        outbox.reconcile(try answered(2, nil))
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 2), [words])
+        outbox.clear()
+        XCTAssertTrue(storage.load().isEmpty, "Sign-out wipes them")
+
+        // The same words on the issue arrived, whoever sent them.
+        let same = store(FakeVerdictSender([.unconfirmed]))
+        await send(same, .failed, item, words)
+        same.reconcile(try answered(2, words))
+        XCTAssertTrue(same.entries.isEmpty)
+        XCTAssertEqual(same.notice?.text, "Marked failed with the same feedback.")
     }
 
     func testStaleAndNewRevisionsAreNeverWritten() async throws {

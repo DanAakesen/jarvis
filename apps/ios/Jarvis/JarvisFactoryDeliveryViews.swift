@@ -100,6 +100,7 @@ struct FactoryDeliveryRow: View {
         } else if item.tone == .working {
             add(item.stageText)
         }
+        if !verdicts.kept(item.issue.number).isEmpty { add("Words kept", colour: design.palette.caution) }
         if item.hasFailedChecks { add(FactoryAwaitingTest.failedChecks, colour: design.palette.critical) }
         if let age = FactoryAge.short(item.updatedAt, now: now) { add(age) }
         return line
@@ -144,6 +145,14 @@ struct FactoryOpenedItem: View {
                     block("You wrote") {
                         if !feedback.reasons.isEmpty { bodyText(feedback.reasons.map(\.label).joined(separator: ", ")) }
                         if let text = feedback.note { bodyText(text) }
+                    }
+                }
+                ForEach(Array(verdicts.kept(item.issue.number).enumerated()), id: \.offset) { _, words in
+                    JarvisDivider()
+                    block("Kept on this phone, not confirmed sent") {
+                        let reasons = FactoryFailureReason.allCases.filter(words.reasons.contains).map(\.label)
+                        if !reasons.isEmpty { bodyText(reasons.joined(separator: ", ")) }
+                        if let text = words.trimmedNote { bodyText(text).textSelection(.enabled) }
                     }
                 }
                 JarvisDivider()

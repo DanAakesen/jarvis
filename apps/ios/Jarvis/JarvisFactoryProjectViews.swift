@@ -262,6 +262,8 @@ struct FactoryGroupHeader: View {
 struct FactoryVerdictActions {
     let isOnline: Bool
     let entry: (Int) -> FactoryVerdictEntry?
+    /// Words he sent for an item that nothing has shown to have arrived.
+    let kept: (Int) -> [FactoryFailureDraft]
     /// The item whose approval is shown before it leaves the list.
     let settling: Int?
     let approve: (FactoryOverviewItem) -> Void

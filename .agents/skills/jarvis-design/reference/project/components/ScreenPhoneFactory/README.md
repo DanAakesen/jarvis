@@ -20,6 +20,7 @@ The Factory on iPhone, reached from More (#2946). Dan approved this design in De
 - **Failed** opens a sheet: reason chips, an optional private note, **Send back**. A note over the service limit is shown, never cut.
 - Approve shows a green "Approved" for a moment. Every verdict waits five seconds with **Undo**, and is sent at once when Dan leaves.
 - A test that comes back says why. "Not confirmed" (caution colour) when the answer may still be saved: "Your approval may still go through" (or "failed result") in the opened item and the Failed sheet. "Not saved, try again" (red) only when nothing can have been saved. "Check again" when it changed or already has an answer.
+- Only a receipt is called "saved". A report showing the item answered says "Marked failed" or "Marked approved". Words the report does not show stay in the opened item under "Kept on this phone, not confirmed sent" (selectable), with "Words kept" in caution on the row, and prefill the sheet on a later test. They are never sent by themselves.
 - Offline disables Approve and Failed. An item without a test revision says it cannot be answered yet.
 
 ## Words
