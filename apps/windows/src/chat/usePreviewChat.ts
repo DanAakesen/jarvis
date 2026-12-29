@@ -34,7 +34,7 @@ import { useAttachments } from "./useAttachments";
 import { useSharedDraft } from "./useSharedDraft";
 import { voiceKeeper, type VoicePress } from "../../shared/voice-presses.mjs";
 // A stored owner message with the press identity the server keeps on /conversation/history (contract 0b574edb4, voice presses 337a36814).
-type OwnerMessage={id:string;role:string;text:string;at:string;blocks?:unknown[];toolCalls?:unknown[];sessionId?:string;channel?:string;submissionId?:string;submissionKind?:string;submissionDispatch?:string;sourceTurnId?:string};
+type OwnerMessage={id:string;role:string;text:string;at:string;blocks?:unknown[];nativeResults?:unknown[];toolCalls?:unknown[];sessionId?:string;channel?:string;submissionId?:string;submissionKind?:string;submissionDispatch?:string;sourceTurnId?:string};
 type MailSelection={accountId:string;threadId:string;messageId:string;revision:string};
 // The revision moves when the email is read, so it does not make a question about that email a different message.
 const sameEmail=(a?:MailSelection,b?:MailSelection)=>a?.accountId===b?.accountId&&a?.threadId===b?.threadId&&a?.messageId===b?.messageId;
@@ -258,15 +258,23 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       loaded.current=true;
       // A press whose answer was lost may be stored by now; look for it by its own id once the conversation has been read again.
       if(!before){proveRef.current();proveVoice(rows,generation);void lookVoice(generation);}
-      // A later message can fill the latest page, so each omitted reply not among these rows is read by its id.
+      // A later message can fill the latest page, so each omitted reply not among these rows is read by its id. It stays
+      // listed until its saved detail is in hand: a read that cannot see it yet answers with nothing or the message before it.
+      let failed:unknown;
       for(const [id,sessionId] of omitted.current){
-        if(!rows.some(row=>row.id===id)){
+        let found=rows.find(row=>row.id===id);
+        if(!found)try{
           const saved=await api.workspace<{messages:OwnerMessage[]}>("history",{sessionId,limit:1,before:String(BigInt(id)+1n)});
           if(activeOwner.current!==generation)return;
-          reduce({type:"native-history",sync:false,messages:saved.messages.filter(row=>row.id===id).map(row=>message(row,true))});
+          found=saved.messages.find(row=>row.id===id);
+          if(found)reduce({type:"native-history",sync:false,messages:[message(found,true)]});
+        }catch(e){
+          if(activeOwner.current!==generation)return;
+          failed??=e;
         }
-        omitted.current.delete(id);
+        if(found?.blocks||found?.nativeResults)omitted.current.delete(id);
       }
+      if(failed)throw failed;
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
       if(again.current){again.current=false;void history();}}}
@@ -322,7 +330,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(["done","error","superseded"].includes(name))attempts=0;
       if(name==="user"||name==="continued"||name==="interrupted"||name==="done"){
         if(typeof data?.id!=="string"||typeof data.text!=="string")return;
-        if(data.detailOmitted===true&&typeof data.sessionId==="string"&&!conversation.current.messages.some((m:{id:string;blocks?:unknown[]})=>m.id===data.id&&m.blocks))omitted.current.set(data.id,data.sessionId);
+        if(data.detailOmitted===true&&typeof data.sessionId==="string"&&!conversation.current.messages.some((m:{id:string;blocks?:unknown[];nativeResults?:unknown[]})=>m.id===data.id&&(m.blocks||m.nativeResults)))omitted.current.set(data.id,data.sessionId);
         reduce({type:"native-message",message:message(data as OwnerMessage),continuing:name==="interrupted"||name==="continued"});
         if(name==="continued"||name==="interrupted"||name==="done")void history();
         if(name==="user"){

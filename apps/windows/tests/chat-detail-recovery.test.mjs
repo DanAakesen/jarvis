@@ -63,7 +63,7 @@ after(async () => (await loading)?.vite.close());
 /** The real transport, request builder and Chat hook against a synthetic service. */
 async function mountChat(server) {
   const calls = [];
-  let listener;
+  let listener, feed;
   const transport = createChatTransport(async (method, path, body) => {
     calls.push(method + " " + path);
     if (path === "/conversation/sessions") return Response.json({ id: "7" });
@@ -77,14 +77,15 @@ async function mountChat(server) {
   const { window } = new (require(dom).JSDOM)("<div id='root'></div>", { url: "https://example.test" });
   const api = {
     onChatEvent: next => { listener = next; return () => { listener = null; }; },
+    onWorkspaceEvent: next => { feed = next; return () => { feed = null; }; },
     sendChat: transport.send, resumeChat: transport.resume, findChat: transport.find,
     workspace: async (operation, input) => {
       if (operation === "history") {
         const { path } = workspaceRequest(operation, input);
         calls.push("page " + path);
         const page = historyPage(server.rows, path);
-        if (path.includes("sessionId") && server.exact) await server.exact();
-        return page;
+        // `exact` stands in for a slow, failing or stale read of one reply.
+        return path.includes("sessionId") && await server.exact?.(path) || page;
       }
       return operation === "draft" ? { text: "", revision: 1 } : operation === "writeDraft" ? { text: input.text, revision: 2 } : null;
     },
@@ -101,12 +102,21 @@ async function mountChat(server) {
   const settle = async run => act(async () => { run?.(); for (let i = 0; i < 20; i++) await new Promise(resolve => setImmediate(resolve)); });
   const signIn = async next => { owner = next; await settle(() => root.render(createElement(View))); };
   await signIn(owner);
-  return { calls, settle, signIn, chat: () => chat,
-    until: async condition => { for (let i = 0; i < 300 && !condition(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 10))); },
+  const until = async condition => { for (let i = 0; i < 300 && !condition(); i++) await act(() => new Promise(resolve => setTimeout(resolve, 10))); };
+  return { calls, settle, signIn, until, chat: () => chat,
     emit: (name, data) => settle(() => listener({ name, data, turnId: "99" })),
+    /** The account's activity feed reports work, which makes Chat read History again. */
+    activity: async () => {
+      const pages = () => calls.filter(call => call === "page /conversation/history?limit=50").length, before = pages();
+      await settle(() => feed({ type: "conversation", started: false }));
+      await until(() => pages() > before);
+      await settle();
+    },
+    /** Long enough for any scheduled read to have run on its own. */
+    idle: () => act(() => new Promise(resolve => setTimeout(resolve, 500))),
     rows: () => chat.state.messages.map(message => message.id),
-    shown: () => {
-      const blocks = chat.state.messages.find(message => message.id === "100")?.blocks;
+    shown: (id = "100") => {
+      const blocks = chat.state.messages.find(message => message.id === id)?.blocks;
       return blocks ? renderToStaticMarkup(createElement(InlineResults, { blocks, open() {}, onNote() {}, account: "owner" })) : "";
     },
     posts: () => calls.filter(call => call.startsWith("POST ")),
@@ -179,6 +189,79 @@ test("a failed read of the saved reply is retried on request, and another accoun
     const reads = app.calls.filter(call => call.includes("sessionId")).length;
     await app.settle(() => app.chat().dispatch({ type: "retry" }));
     assert.equal(app.calls.filter(call => call.includes("sessionId")).length, reads);
+  } finally { await app.close(); }
+});
+
+const nativeResults = [{ version: 1, blockId: table.id, kind: "calendar", events: [{ eventId: "e1", calendarId: "primary", readOnly: false }] }];
+
+for (const [shape, saved] of [["cards", large], ["native results only", row("100", "jarvis", "Here it is.", { replyToTurnId: "99", nativeResults })]]) {
+  test(`a read that cannot see the reply yet keeps it pending until its saved ${shape} arrive`, { skip }, async () => {
+    // Only the preceding message is older than id 101, so a stale exact read answers with nothing or with that one.
+    let answer = { messages: [], nextCursor: null };
+    const app = await mountChat({ rows: [question, large, later], running: true, replay: [[["user", question], ["done", bare(large)]]], exact: () => answer });
+    const reads = () => app.calls.filter(call => call === exactRead).length;
+    const detail = () => app.chat().state.messages.find(message => message.id === "100");
+    try {
+      await app.until(() => reads() > 0);
+      await app.settle();
+      for (const miss of [answer, { messages: [question], nextCursor: null }]) {
+        answer = miss;
+        const before = reads();
+        await app.activity();
+        assert.equal(reads(), before + 1, "each later read asks once");
+        await app.idle();
+        assert.equal(reads(), before + 1, "a miss starts no read of its own");
+        assert.equal(detail().blocks ?? detail().nativeResults, undefined);
+        assert.deepEqual(app.rows(), ["99", "100", "101"]);
+        assert.equal(app.chat().error, "");
+      }
+      answer = { messages: [saved], nextCursor: "100" };
+      await app.activity();
+      assert.deepEqual([detail().blocks, detail().nativeResults], [saved.blocks, saved.nativeResults]);
+      if (saved.blocks) assert.match(app.shown(), /the saved table/);
+      assert.deepEqual(app.rows(), ["99", "100", "101"]);
+      const recovered = reads();
+      await app.activity();
+      await app.emit("done", bare(large));
+      assert.equal(reads(), recovered, "a recovered reply is not read again");
+      assert.deepEqual(app.posts(), []);
+    } finally { await app.close(); }
+  });
+}
+
+test("a reply missing from a stale latest page is taken from a later page without a second read of it", { skip }, async () => {
+  const server = { rows: [question], running: true, replay: [[["user", question], ["done", bare(large)]]] };
+  const app = await mountChat(server);
+  try {
+    await app.until(() => app.calls.some(call => call.includes("sessionId")));
+    await app.settle();
+    const reads = app.calls.filter(call => call.includes("sessionId")).length;
+    server.rows = [question, large];
+    await app.activity();
+    assert.match(app.shown(), /the saved table/);
+    assert.deepEqual(app.rows(), ["99", "100"]);
+    assert.equal(app.calls.filter(call => call.includes("sessionId")).length, reads);
+    assert.deepEqual(app.posts(), []);
+  } finally { await app.close(); }
+});
+
+test("one reply that cannot be read does not hold back a later one", { skip }, async () => {
+  const second = { ...large, id: "102", at: at("102") };
+  let broken = true;
+  const app = await mountChat({ rows: [question, large, second, row("103", "dan", "Thanks")], running: true,
+    replay: [[["user", question], ["continued", bare(large)], ["done", bare(second)]]],
+    exact: path => { if (broken && path.includes("before=101")) throw new Error("Jarvis returned HTTP 503."); } });
+  try {
+    await app.until(() => app.shown("102"));
+    assert.match(app.shown("102"), /the saved table/);
+    assert.equal(app.shown(), "");
+    assert.match(app.chat().error, /503/);
+    broken = false;
+    await app.activity();
+    assert.match(app.shown(), /the saved table/);
+    assert.equal(app.chat().error, "");
+    assert.deepEqual(app.rows(), ["99", "100", "102", "103"]);
+    assert.deepEqual(app.posts(), []);
   } finally { await app.close(); }
 });
 
