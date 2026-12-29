@@ -699,7 +699,7 @@ final class LiveEntryTests: XCTestCase {
 
             let end = try XCTUnwrap(rig.ends.last)
             XCTAssertEqual(end.end.reason, "shutdown", "framed \(framed)")
-            XCTAssertFalse(end.end.reconnectable, "the host has ended that conversation")
+            XCTAssertFalse(end.end.reconnectable, "the host has dropped that call session")
             XCTAssertEqual(end.offer?.conversationID, "js-1")
             XCTAssertEqual(end.offer?.holds.map(\.clientMessageID), [id])
             XCTAssertEqual(end.offer?.handoff.text, "and an aisle seat")
