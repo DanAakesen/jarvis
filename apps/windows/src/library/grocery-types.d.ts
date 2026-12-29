@@ -2,7 +2,9 @@
 export type GroceryKind = "add" | "rename" | "complete" | "reopen";
 export type GroceryLink = { id: string; name: string; status: "linked" | "needsAccess" | "missing"; syncedAt: string | null };
 export type GroceryItem = { id: string; title: string; completed: boolean; revision: string };
-export type GroceryChange = { requestId: string; kind: GroceryKind; status: "pending" | "confirmed" | "conflict" | "uncertain" | "failed"; itemId?: string; title?: string; afterRequestId?: string };
+export type GroceryChange = { requestId: string; kind: GroceryKind; status: "pending" | "confirmed" | "conflict" | "uncertain" | "failed"; itemId?: string; title?: string; afterRequestId?: string;
+  /** Only on a replayed edit: a later confirmed edit of the same thing settled it. `status` is still its own outcome. */
+  superseded?: boolean };
 export type GroceryState = { link: GroceryLink | null; items: GroceryItem[]; changes: GroceryChange[] };
 /** One of this PC's edits: not sent, on its way, sent without an answer, refused, waiting on the iPhone, or settled without being confirmed. */
 export type GroceryEntry = {

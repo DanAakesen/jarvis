@@ -162,9 +162,10 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   change they follow (`afterRequestId`). Anything Apple did not confirm (a conflict, failure, refusal or unknown outcome)
   is listed under **Not confirmed** with Dismiss, and Apply again where that cannot add an item twice; an add the iPhone
   could not confirm is never offered again. Lost access or a missing list turns editing off.
-  Windows keeps each of its own edits until Apple confirms it or Dan dismisses the outcome, also after Jarvis stops
-  listing it (it lists only its newest 200 results). It then sends the same `requestId` once, which Jarvis answers
-  without queueing it again; the service must remember the results it no longer lists.
+  Jarvis keeps unconfirmed edits listed until something settles them and lists only its newest 200 confirmed ones. Windows
+  keeps each of its own edits until Apple confirms it or Dan dismisses the outcome; once Jarvis no longer lists one that is
+  not confirmed, Windows sends the same `requestId` once, which Jarvis answers without queueing it again. An answer marked
+  `superseded` (a later confirmed edit of the same thing settled it) retires the warning without calling the old edit saved.
   Windows sets no title length of its own: long titles are shown and renamed whole, and a title Jarvis refuses as too
   long stays in **Not confirmed**. A full queue (`429`) keeps the edit on this PC and sends it later.
 - Settings → Apple Reminders shows the linked list, connection, last sync and waiting changes, and opens Groceries.

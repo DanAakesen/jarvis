@@ -36,11 +36,13 @@ export function parseGroceries(value) {
     (link.syncedAt == null || typeof link.syncedAt === "string" && Number.isFinite(Date.parse(link.syncedAt))))) return null;
   if (!value.items.every(item => isObject(item) && isId(item.id) && typeof item.title === "string" && typeof item.completed === "boolean" && isRevision(item.revision))) return null;
   if (!value.changes.every(change => isObject(change) && isId(change.requestId) && kinds.includes(change.kind) && changeStatuses.includes(change.status) &&
-    (change.itemId == null || isId(change.itemId)) && (change.afterRequestId == null || isId(change.afterRequestId)) && (change.title == null || typeof change.title === "string"))) return null;
+    (change.itemId == null || isId(change.itemId)) && (change.afterRequestId == null || isId(change.afterRequestId)) && (change.title == null || typeof change.title === "string") &&
+    (change.superseded === undefined || typeof change.superseded === "boolean"))) return null;
   return {
     link: link === null ? null : { id: lower(link.id), name: link.name, status: link.status, syncedAt: link.syncedAt ?? null },
     items: value.items.map(({ id, title, completed, revision }) => ({ id: lower(id), title, completed, revision })),
-    changes: value.changes.map(({ requestId, kind, status, itemId, title, afterRequestId }) => ({ requestId: lower(requestId), kind, status,
-      ...(itemId ? { itemId: lower(itemId) } : {}), ...(typeof title === "string" ? { title } : {}), ...(afterRequestId ? { afterRequestId: lower(afterRequestId) } : {}) })),
+    changes: value.changes.map(({ requestId, kind, status, itemId, title, afterRequestId, superseded }) => ({ requestId: lower(requestId), kind, status,
+      ...(itemId ? { itemId: lower(itemId) } : {}), ...(typeof title === "string" ? { title } : {}), ...(afterRequestId ? { afterRequestId: lower(afterRequestId) } : {}),
+      ...(superseded ? { superseded: true } : {}) })),
   };
 }

@@ -33,9 +33,9 @@ function world() {
         if (jarvis.loseAck) { jarvis.loseAck = false; throw offline(); }
       }
       const answer = jarvis.state();
-      // A rotated result is listed again only for whoever sends that request once more.
+      // A rotated result is listed again only for whoever sends that request once more, marked when a later confirmed edit settled it.
       const past = operation === "groceryChange" && jarvis.answered.find(change => change.requestId === input.requestId);
-      if (past) answer.changes.push({ requestId: past.requestId, kind: past.kind, title: past.title, status: past.status });
+      if (past) answer.changes.push({ requestId: past.requestId, kind: past.kind, title: past.title, status: past.status, ...(past.superseded ? { superseded: true } : {}) });
       if (jarvis.hold) await jarvis.hold;
       return answer;
     },
@@ -393,6 +393,53 @@ test("an add that may have gone through stays warned after Jarvis stops listing 
   assert.deepEqual(jarvis.changes, []);
   assert.equal(new Set(jarvis.sent().map(change => change.requestId)).size, 2);
   again.close();
+});
+
+test("a replayed edit marked superseded retires its own warning, without resending it or calling it saved", async () => {
+  const jarvis = world(), store = await open(jarvis);
+  const warned = current => view(current).problems.map(problem => [problem.title, problem.message.includes("Changed in Apple")]);
+  jarvis.apple(MILK, { title: "Skyr" });
+  store.toggle(MILK);
+  await settle();
+  jarvis.phone();
+  store.setAddText("Eggs");
+  store.add();
+  await settle();
+  const eggs = jarvis.changes.find(change => change.title === "Eggs");
+  eggs.status = "uncertain";
+  await sync(store);
+  assert.deepEqual(warned(store), [["Skyr", true], ["Eggs", false]]);
+  // A later add of the same title is confirmed: Jarvis takes the original off its list.
+  jarvis.answered.push({ ...eggs, superseded: true });
+  jarvis.changes = jarvis.changes.filter(change => change !== eggs);
+  const asked = jarvis.sent().length;
+  await sync(store);
+  await sync(store);
+  assert.deepEqual(warned(store), [["Skyr", true]], "only the superseded warning is retired");
+  assert.deepEqual(jarvis.sent().slice(asked).map(change => change.requestId), [eggs.requestId], "asked once, with the same id");
+  assert.equal(jarvis.changes.some(change => change.title === "Eggs"), false, "nothing is queued again");
+  assert.equal(jarvis.items.some(item => item.title === "Eggs"), false, "nothing claims it was saved");
+  store.close();
+  // The copy on this PC, read while Jarvis is away, is clean too.
+  jarvis.online = false;
+  const again = await open(jarvis);
+  assert.deepEqual(warned(again), [["Skyr", true]]);
+  again.close();
+});
+
+test("an unconfirmed edit that leaves Jarvis' list unsettled is asked about once and stays warned", async () => {
+  const jarvis = world(), store = await open(jarvis);
+  jarvis.apple(MILK, { title: "Skyr" });
+  store.toggle(MILK);
+  await settle();
+  jarvis.phone();
+  await sync(store);
+  jarvis.rotate();
+  const asked = jarvis.sent().length;
+  for (let read = 0; read < 3; read++) await sync(store);
+  assert.deepEqual(view(store).problems.map(problem => problem.title), ["Skyr"]);
+  assert.equal(jarvis.sent().length, asked + 1);
+  store.close();
 });
 
 test("another owner starts clean and a late answer for the earlier one is dropped", async () => {

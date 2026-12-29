@@ -288,7 +288,7 @@ async function addEggs(pc: Pc) {
   return posts[0]!.body.requestId as string;
 }
 
-it('a late uncertain add stays warned after the replay, refreshes and a restart, and is never queued twice', async () => {
+it('a late uncertain add stays listed and warned through refreshes and a restart, and is never queued twice', async () => {
   target = app(); posts.length = 0;
   const phone = iphone(list(), id(20));
   await phone.link();
@@ -305,19 +305,19 @@ it('a late uncertain add stays warned after the replay, refreshes and a restart,
   pc = await windows(true);
   await pc.read();
   expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false]]);
-  // The reply that was lost, its replay and one lookup of the final answer: all the same request.
-  expect([sentIds(), posts.length]).toEqual([[requestId], 3]);
+  // Jarvis keeps it listed after 200 later edits, so only the lost send ever left this PC.
+  expect([sentIds(), posts.length]).toEqual([[requestId], 1]);
   expect((await phone.state()).changes.filter(change => change.status === 'pending')).toEqual([]);
   pc.store.dismiss(requestId);
   await pc.read(); pc.close();
   pc = await windows(true);
-  expect([warnings(pc), posts.length]).toEqual([[], 3]);
-  report('late uncertain add: warned through replay, refreshes and restart; dismissed for good; one request id, nothing queued again');
+  expect([warnings(pc), posts.length]).toEqual([[], 1]);
+  report('late uncertain add: stays listed and warned through refreshes and restart; dismissed for good; one POST, nothing queued again');
   pc.close();
 }, 60_000);
 
-it('an accepted add that settles and rotates away while this PC is not reading is looked up by its own id', async () => {
-  for (const [linkId, outcome, expected] of [[id(21), 'uncertain', [['Eggs', UNCERTAIN, false]]], [id(22), 'confirmed', []]] as const) {
+it('an accepted add that settles while this PC is not reading is warned from the list, or looked up once when confirmed and rotated', async () => {
+  for (const [linkId, outcome, expected, sends] of [[id(21), 'uncertain', [['Eggs', UNCERTAIN, false]], [200]], [id(22), 'confirmed', [], [200, 200]]] as const) {
     target = app(); posts.length = 0;
     const phone = iphone(list(), linkId);
     await phone.link();
@@ -331,12 +331,53 @@ it('an accepted add that settles and rotates away while this PC is not reading i
     expect(warnings(pc)).toEqual(expected);
     await pc.read();
     expect(warnings(pc)).toEqual(expected);
-    expect([sentIds(), posts.map(post => post.status)]).toEqual([[requestId], [200, 200]]);
+    expect([sentIds(), posts.map(post => post.status)]).toEqual([[requestId], sends]);
     expect((await phone.state()).changes.filter(change => change.status === 'pending')).toEqual([]);
     expect([...phone.apple.values()].filter(row => row.title === 'Eggs').length).toBe(outcome === 'confirmed' ? 1 : 0);
-    report(`accepted add, ${outcome} and rotated unseen: ${expected.length ? 'warned after one lookup' : 'cleared after one lookup'}`);
+    report(`accepted add, ${outcome}: ${expected.length ? 'still listed and warned, no lookup' : 'rotated and cleared after one lookup'}`);
     pc.close();
   }
+}, 60_000);
+
+it('an uncertain add that a later add of the same title settles is retired by one lookup, without resending or calling it saved', async () => {
+  target = app(); posts.length = 0;
+  const phone = iphone(list(), id(26));
+  await phone.link();
+  let pc = await windows();
+  const requestId = await addEggs(pc);
+  await phone.sync([{ requestId, status: 'uncertain' }]);
+  // An unrelated edit that did not happen stays warned throughout.
+  phone.apple.set(MILK, reminder(MILK, 'Skyr'));
+  await phone.sync();
+  pc.store.toggle(MILK); await wait();
+  await pc.read();
+  const skyr = ['Skyr', 'Changed in Apple first, so this was not applied.', true];
+  expect(warnings(pc)).toEqual([['Eggs', UNCERTAIN, false], skyr]);
+  // Chat, Voice or the iPhone adds the same title and Apple confirms it, then 200 later edits follow.
+  const later = await target.inject({ method: 'POST', url: '/groceries/changes', headers: { authorization: 'Bearer a.b.c' },
+    payload: { linkId: id(26), requestId: id(4000), kind: 'add', title: 'eggs ' } });
+  expect(later.statusCode).toBe(200);
+  await phone.apply();
+  await phone.later();
+  expect((await phone.state()).changes.some(change => change.requestId === requestId)).toBe(false);
+  posts.length = 0;
+  await pc.read(); await wait();
+  await pc.read(); await wait();
+  expect(warnings(pc)).toEqual([skyr]);
+  expect(posts.map(post => [post.status, post.body.requestId])).toEqual([[200, requestId]]);
+  expect([...phone.apple.values()].filter(row => row.title.trim().toLowerCase() === 'eggs').length).toBe(1);
+  expect((await phone.state()).changes.filter(change => change.status === 'pending')).toEqual([]);
+  // The copy on this PC is clean when read while the route is away, and nothing is asked again.
+  pc.close();
+  const serving = target;
+  target = app(false);
+  pc = await windows(true);
+  expect(warnings(pc)).toEqual([skyr]);
+  target = serving;
+  await pc.read(); await wait();
+  expect([warnings(pc), posts.length]).toEqual([[skyr], 1]);
+  report('uncertain add settled by a later confirmed add: one lookup retires it (superseded), nothing resent or called saved; unrelated warning stays, live and cached');
+  pc.close();
 }, 60_000);
 
 it('an uncertain add the phone later proves saved is cleared, also after it rotated away unseen', async () => {

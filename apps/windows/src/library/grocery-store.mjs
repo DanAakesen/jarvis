@@ -41,7 +41,8 @@ const queueFull = "The iPhone has too many changes waiting. This PC keeps the re
 /** Where one of this PC's edits stands after an answer from Jarvis: what is kept of it, if anything. */
 function followUp(entry, change, link) {
   if (change) {
-    if (change.status === "confirmed") return [];
+    // Settled by a later confirmed edit: nothing is left to warn about, and its own outcome is not called saved.
+    if (change.status === "confirmed" || change.superseded) return [];
     const held = { ...entry, sent: true, lookup: false };
     return [change.status === "pending" ? { ...held, phase: "accepted" } : { ...held, phase: "settled", status: change.status }];
   }
@@ -50,15 +51,16 @@ function followUp(entry, change, link) {
     const maybe = entry.phase === "accepted" || entry.sent && isUnsent(entry);
     return [maybe ? { ...entry, phase: "settled", status: link ? "moved" : "unlinked", lookup: false } : { ...entry, lookup: false }];
   }
-  // Only an answered edit leaves Jarvis' list, and an uncertain one may have been resolved before it did: ask.
-  return [entry.phase === "accepted" || entry.status === "uncertain" && !entry.final ? { ...entry, lookup: true } : entry];
+  // Only an answered edit leaves Jarvis' list, and one not confirmed may have been resolved or superseded as it left: ask once.
+  const unsettled = entry.phase === "settled" && ["conflict", "failed", "uncertain"].includes(entry.status);
+  return [entry.phase === "accepted" || unsettled && !entry.final ? { ...entry, lookup: true } : entry];
 }
 
 /** Items with their unconfirmed changes laid over them, adds still on their way, and the changes that are not confirmed. */
 export function groceryView({ data, outbox, hidden }) {
   const link = data?.link ?? null, items = data?.items ?? [];
   const known = new Set((data?.changes ?? []).map(change => change.requestId));
-  const server = (data?.changes ?? []).filter(change => change.status !== "confirmed" && !hidden.includes(change.requestId));
+  const server = (data?.changes ?? []).filter(change => change.status !== "confirmed" && !change.superseded && !hidden.includes(change.requestId));
   const local = outbox.filter(entry => !known.has(entry.requestId));
   const onThisList = entry => !data || entry.linkId === link?.id;
   // In Jarvis' queue order, with what it does not have yet after it: the last one for a row is the one a new edit follows.
