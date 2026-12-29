@@ -479,28 +479,22 @@ describe('pending retries', () => {
   });
 
   it.each([
-    ['deletes are disabled', { maxDeletes: 0 }, undefined, {
-      outcome: 'needs-attention', reason: 'guard-tripped', guardReasons: ['max-deletes-O'],
-      consecutiveFailures: 1, lastSuccessAt: null, deleted: 0, writtenBack: 0,
-      changedOnObsidian: 1, deletedOnObsidian: 1,
-    }],
     ['an earlier delete used the limit', { maxDeletes: 1 }, 'delete', {
       outcome: 'ok', deleted: 1, writtenBack: 0, changedOnObsidian: 2, deletedOnObsidian: 2,
     }],
     ['an earlier write used the limit', { maxChanged: 1 }, 'write', {
       outcome: 'ok', deleted: 0, writtenBack: 1, changedOnObsidian: 2, deletedOnObsidian: 1,
     }],
-  ] as const)('reports a held delete and finishes it once when %s', async (_name, limits, earlier, expected) => {
+  ] as const)('defers a held delete and finishes it once when %s', async (_name, limits, earlier, expected) => {
     const vault = await world();
-    const first: Files = earlier ? { 'Notes/First.md': 'first\n' } : {};
+    // Two deletions must stay within the 10% ratio together.
+    const wide = { ...stable, ...Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`Notes/more-${i}.md`, 'same\n'])) };
     await vault.seed({
-      disk: { ...stable, ...first, 'Notes/Gone.md': 'gone\n' },
-      git: { ...stable, ...(earlier === 'write' ? { 'Notes/First.md': 'newer\n' } : {}) },
-      base: { ...stable, ...first, 'Notes/Gone.md': 'gone\n' },
+      disk: { ...wide, 'Notes/First.md': 'first\n', 'Notes/Gone.md': 'gone\n' },
+      git: { ...wide, ...(earlier === 'write' ? { 'Notes/First.md': 'newer\n' } : {}) },
+      base: { ...wide, 'Notes/First.md': 'first\n', 'Notes/Gone.md': 'gone\n' },
       pending: {
-        ...(earlier ? {
-          'Notes/First.md': earlier === 'write' ? write('newer\n') : { kind: 'delete' } as const,
-        } : {}),
+        'Notes/First.md': earlier === 'write' ? write('newer\n') : { kind: 'delete' },
         'Notes/Gone.md': { kind: 'delete' },
       },
     });
@@ -523,6 +517,162 @@ describe('pending retries', () => {
     expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', deleted: 0 });
     expect(vault.uploads).toBe(uploads + 1);
     expect(vault.treeChanges).toEqual([]);
+  });
+
+  it('settles retries Obsidian already holds and reconciles changed or restored sources', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: {
+        ...stable, 'Notes/Landed.md': 'new\n', 'Notes/Then.md': 'v1\n',
+        'Notes/Due.md': 'v0\n', 'Notes/Back.md': 'keep\n',
+      },
+      git: {
+        ...stable, 'Notes/Landed.md': 'new\n', 'Notes/Then.md': 'v2\n',
+        'Notes/Due.md': 'v2\n', 'Notes/Back.md': 'keep\n',
+      },
+      base: {
+        ...stable, 'Notes/Landed.md': 'old\n', 'Notes/Then.md': 'v0\n',
+        'Notes/Due.md': 'v0\n', 'Notes/Back.md': 'keep\n', 'Notes/Gone.md': 'gone\n',
+      },
+      pending: {
+        'Notes/Landed.md': write('new\n'), 'Notes/Then.md': write('v1\n'), 'Notes/Due.md': write('v1\n'),
+        'Notes/Back.md': { kind: 'delete' }, 'Notes/Gone.md': { kind: 'delete' },
+      },
+    });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', pushed: 0, writtenBack: 2, deleted: 0, pendingWriteBack: 0,
+    });
+    const saved = await vault.saved();
+    expect(saved.disk).toMatchObject({
+      'Notes/Landed.md': 'new\n', 'Notes/Then.md': 'v2\n', 'Notes/Due.md': 'v2\n', 'Notes/Back.md': 'keep\n',
+    });
+    expect(saved.state.base['Notes/Landed.md']?.text).toBe('new\n');
+    expect(saved.state.base['Notes/Then.md']?.text).toBe('v2\n');
+    expect(saved.state.base['Notes/Gone.md']).toBeUndefined();
+    expect(saved.state.pendingWriteBack).toEqual({});
+    expect(vault.treeChanges).toEqual([]);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop' });
+    expect(vault.uploads).toBe(1);
+  });
+});
+
+describe('guards over retries and new work together', () => {
+  const earlier = '2026-01-01T00:00:00.000Z';
+  const waiting = {
+    disk: { ...stable, 'Notes/Mine.md': 'edited\n', 'Notes/Gone.md': 'gone\n' },
+    git: { ...stable, 'Notes/Mine.md': 'old\n', 'Notes/Theirs.md': 'theirs\n' },
+    base: { ...stable, 'Notes/Mine.md': 'old\n', 'Notes/Gone.md': 'gone\n' },
+    lastSuccessAt: earlier,
+  };
+  const heldDelete: Record<string, PendingWrite> = { 'Notes/Gone.md': { kind: 'delete' } };
+  const nothingWritten = { pushed: 0, writtenBack: 0, deleted: 0, lastSuccessAt: earlier };
+
+  async function expectUntouched(vault: World, pending: Record<string, PendingWrite>): Promise<void> {
+    expect(vault.treeChanges).toEqual([]);
+    expect(vault.uploads).toBe(0);
+    const saved = await vault.saved();
+    expect(saved.disk['Notes/Gone.md']).toBe('gone\n');
+    expect(saved.disk['Notes/Theirs.md']).toBeUndefined();
+    expect(saved.state.base['Notes/Gone.md']?.text).toBe('gone\n');
+    expect(saved.state.base['Notes/Mine.md']?.text).toBe('old\n');
+    expect(saved.state.pendingWriteBack).toEqual(pending);
+  }
+
+  async function expectAppliedOnce(vault: World): Promise<void> {
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', pushed: 1, writtenBack: 1, deleted: 1, pendingWriteBack: 0, consecutiveFailures: 0,
+    });
+    expect(vault.status?.lastSuccessAt).not.toBe(earlier);
+    expect((await vault.saved()).disk['Notes/Gone.md']).toBeUndefined();
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', deleted: 0 });
+    expect(vault.uploads).toBe(1);
+    expect(vault.treeChanges).toHaveLength(1);
+  }
+
+  it.each([['held', heldDelete], ['new', {}]] as const)(
+    'writes nothing for a %s delete while deletes are disabled', async (_name, pending) => {
+      const vault = await world();
+      await vault.seed({ ...waiting, pending });
+      for (const writeBack of ['dry-run', 'on'] as const) {
+        expect((await vault.run({ writeBack, maxDeletes: 0 })).status).toMatchObject({
+          outcome: 'needs-attention', reason: 'guard-tripped', guardReasons: ['max-deletes-O'],
+          pendingWriteBack: 2, ...nothingWritten,
+        });
+        await expectUntouched(vault, pending);
+      }
+      await expectAppliedOnce(vault);
+    });
+
+  it('never applies a pending delete on an incomplete pull', async () => {
+    const vault = await world();
+    await vault.seed({ ...waiting, pending: heldDelete });
+    let complete = false;
+    vault.onPull = async workingCopy => {
+      for (let i = 0; i < 4; i++) {
+        const path = join(workingCopy, 'Notes', `stable-${i}.md`);
+        if (complete) await writeFile(path, 'unchanged\n');
+        else await rm(path, { force: true });
+      }
+    };
+    const guarded = (await vault.run()).status;
+    expect(guarded).toMatchObject({ outcome: 'needs-attention', reason: 'guard-tripped', ...nothingWritten });
+    expect(guarded.guardReasons).toContain('missing-base-O');
+    await expectUntouched(vault, heldDelete);
+    complete = true;
+    await expectAppliedOnce(vault);
+  });
+
+  it('trips the deletion ratio on a held and a new delete together', async () => {
+    const vault = await world();
+    const both = { ...waiting, base: { ...waiting.base, 'Notes/Also.md': 'also\n' } };
+    await vault.seed({ ...both, disk: { ...waiting.disk, 'Notes/Also.md': 'also\n' }, pending: heldDelete });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', guardReasons: ['base-deletion-ratio'], ...nothingWritten,
+    });
+    await expectUntouched(vault, heldDelete);
+  });
+
+  it('reports what landed when an upload fails and retries only what did not', async () => {
+    const vault = await world();
+    await vault.seed({ ...waiting, pending: heldDelete });
+    vault.onUpload = workingCopy => put(workingCopy, 'Notes/Gone.md', 'gone\n');
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', reason: 'upload-failed', pushed: 1, writtenBack: 0, deleted: 0, lastSuccessAt: earlier,
+    });
+    const failed = await vault.saved();
+    expect(failed.state.base['Notes/Gone.md']?.text).toBe('gone\n');
+    expect(Object.keys(failed.state.pendingWriteBack).sort()).toEqual(['Notes/Gone.md', 'Notes/Theirs.md']);
+
+    delete vault.onUpload;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', pushed: 0, writtenBack: 0, deleted: 1, pendingWriteBack: 0,
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', deleted: 0 });
+    expect(vault.uploads).toBe(2);
+    expect(vault.treeChanges).toHaveLength(1);
+  });
+
+  it('keeps a retry through a lost lease and a guarded replan, then applies it once', async () => {
+    const vault = await world();
+    await vault.seed({ ...waiting, pending: heldDelete });
+    vault.onTree = () => { vault.loseLease = true; };
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', ...nothingWritten });
+    await expectUntouched(vault, heldDelete);
+
+    delete vault.onTree;
+    vault.loseLease = false;
+    vault.rejectRefUpdates = 1;
+    const complete = new Map(vault.git);
+    vault.onRejected = () => { for (let i = 0; i < 4; i++) vault.git.delete(`Notes/stable-${i}.md`); };
+    const replanned = (await vault.run()).status;
+    expect(replanned).toMatchObject({ outcome: 'needs-attention', ...nothingWritten });
+    expect(replanned.guardReasons).toContain('missing-base-G');
+    // The rejected ref update left only an unreferenced tree.
+    vault.treeChanges = [];
+    await expectUntouched(vault, heldDelete);
+
+    vault.git = complete;
+    await expectAppliedOnce(vault);
   });
 });
 

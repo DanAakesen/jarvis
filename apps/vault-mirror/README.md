@@ -34,9 +34,8 @@ infrastructure or the previous release was not accepted (a backend-only deploy
 after an accepted release skips it with a notice): it verifies the ten-minute
 schedule, waits for a fresh terminal execution and prints only the runner's
 fixed-count terminal JSON. An ordinary `needs-attention` is a warning, but
-`guard-tripped` is a readiness failure: a plan guard applied nothing, or a
-pending delete is blocked because `maxDeletes` is 0 (other work still applied).
-No execution, configuration drift, `failed` or missing logs also
+`guard-tripped` is a readiness failure because the all-or-nothing plan applied
+nothing. No execution, configuration drift, `failed` or missing logs also
 fails readiness. It starts no job and changes no secret, policy or state.
 
 ## Runtime
@@ -107,16 +106,17 @@ filter and are not converted into deletions. `dry-run` never switches to
 `bidirectional` and never writes planned changes to the working copy; status
 counts show pending write-back. In `on`, it writes planned local files through
 temporary files and atomic rename, verifies those paths, uploads, and returns to
-`pull-only`. A failed/unconfirmed upload remains pending in state and is retried
-before planning on the next `on` run. A retry is applied only if the current file
-still matches its saved base; an already-landed write/delete is cleared without
-another upload, and a newer edit drops the stale retry so normal planning can
-reconcile it. Retries and upload checks find a file by its NFC identity and keep
-its on-disk spelling. If two spellings of one note, or of a folder a retried new
-note needs, exist, the retry and its base are kept, nothing is written and the
-note is reported as a path collision. A retry upload runs only when a mutation
-was applied, and a completed retry counts in `writtenBack` or `deleted`. Fresh
-state suppresses all Obsidian writes even when configured `on`.
+`pull-only`. A failed/unconfirmed upload remains pending in state. The next `on`
+run does not replay it first: pending notes are planned and guarded together
+with new work before any write or upload, so a tripped guard changes neither
+side and keeps the base and pending entries. After the guards pass, a note
+Obsidian already holds is settled (that result becomes its base) without another
+upload for it; an unapplied write or delete whose Git source is unchanged is
+applied once; and a changed or restored Git source or a newer local edit is
+reconciled from current content, which replaces the old intent. Retries and
+upload checks find a file by its NFC identity and keep its on-disk spelling.
+Skipped notes, such as two spellings of one note or of a folder it needs, stay
+pending. Fresh state suppresses all Obsidian writes even when configured `on`.
 
 The optional vault password is passed to `ob sync-setup` through its argument
 array because the pinned CLI exposes no password environment-variable or stdin
@@ -247,17 +247,19 @@ write the same content to both. The code follows these explicit semantics.
 nonnegative integers within those maxima. Ordinary work is selected as whole
 paths up to each cap and the rest is deferred to the next ten-minute run; this
 prevents a normal backlog from becoming a permanent `guard-tripped` result.
-Pending retries spend the same Obsidian limits as the run's new plan and replan;
-retries over a limit (including any delete while `maxDeletes` is 0) keep their
-base, stay pending and are left out of planning. They are reported in
-`pendingWriteBack` and the Obsidian proposed and deferred counts. A delete held
-because `maxDeletes` is 0 cannot finish on its own, so the run reports
-`needs-attention` / `guard-tripped` with `max-deletes-O` and does not advance
-`lastSuccessAt`; other notes still sync.
+Pending retries are part of the same plan and every limit and guard, counted once
+per note and selected first. Retries over a positive limit are ordinary deferred
+work: they keep their base and pending entry. A due retried delete while
+`maxDeletes` is 0 trips `max-deletes-O` exactly like a new one, and nothing is
+applied on either side. In `dry-run` pending notes count toward the guards but
+get no action.
 Deleting more than 10% of distinct base paths across both directions, an empty
 side versus at least ten approved files, or more than 20% of base paths missing
 on either side still empties **all** actions, including base updates. Threshold
-equality is allowed. Proposed mutations are counted before write-back gating.
+equality is allowed. Proposed mutations are counted before write-back gating,
+and the missing-base and ratio checks use the inventories as the run found them,
+so held and new deletes add up. A held run stays held until the sources satisfy
+the guard again; nothing bypasses it.
 The runner status and production log carry any hard guard reason(s), proposed
 per-direction counts and deferred counts, so an operator can see batching
 separately from real safety protection without exposing a note path.
