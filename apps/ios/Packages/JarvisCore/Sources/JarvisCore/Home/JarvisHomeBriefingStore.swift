@@ -614,6 +614,10 @@ public final class JarvisHomeBriefingStore {
     /// Waits for the receipts on their way.
     func settleSeen() async { await seenSend?.value }
 
+    /// The sign-in the copies name, also while the app is starting in the background and has not connected yet. It is
+    /// nil once signed out.
+    public var signedInAccount: String? { account ?? savedSeen()?.account }
+
     private func sendSeen() {
         guard seenSend == nil, isConnected, let reader, !unsentSeen.isEmpty else { return }
         let current = session
