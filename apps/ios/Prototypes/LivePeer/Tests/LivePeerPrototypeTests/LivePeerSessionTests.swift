@@ -131,7 +131,7 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
     }
 
-    func testAReturnTheHostCannotGrantOffersTheWordsOnceAndOnlyDansNextStartIsANewCall() async {
+    func testAReturnTheHostCannotGrantOffersTheWordsOnceAndTheNextStartStillAsksToReturnUntilDansEnd() async throws {
         let rig = await Rig.live()
         rig.session.setDraft("keep these words")
         rig.session.transportLost()
@@ -140,12 +140,20 @@ final class LivePeerSessionTests: XCTestCase {
 
         XCTAssertEqual(rig.session.phase, .ended)
         XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
         XCTAssertEqual(handoffs(rig).map(\.conversationID), ["js-1"])
         XCTAssertEqual(rig.broker.offers.count, 2, "nothing starts by itself")
+        rig.session.confirmTypedHandoff(try XCTUnwrap(handoffs(rig).first).id)
 
+        // This broker cannot check for other calls, so another start must not be a new call.
+        rig.broker.replies = [.denied(.conversationUnavailable)]
+        await rig.session.start()
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1"])
+
+        rig.session.abandonResumption()
         rig.broker.replies = [Rig.ready(session: "js-2", grantId: "grant-2")]
         await rig.session.start()
-        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", nil])
+        XCTAssertEqual(rig.broker.resumes, [nil, "js-1", "js-1", nil])
         XCTAssertEqual(handoffs(rig).count, 1)
     }
 

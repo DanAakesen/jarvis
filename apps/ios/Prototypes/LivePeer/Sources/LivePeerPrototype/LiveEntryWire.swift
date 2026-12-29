@@ -56,7 +56,11 @@ public enum LiveEntryFrame: Equatable, Sendable {
     /// `reservesVideo` says the host takes `reserveVideo` on an offer (a video section kept with nothing shared); a host
     /// that does not send it would end the entry on that key, so the phone never writes it there.
     /// `homeBriefing` is the same for `homeBriefingRef` (`homeBriefingVersion: 1`): a host that can look up a Home message.
-    case entry(scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool, homeBriefing: Bool = false)
+    /// `onlyIfIdle` says the host can start a call only when no other one runs, when an offer asks it to; a host that does
+    /// not send it would end the entry on that key.
+    case entry(
+        scope: String, maxSdpChars: Int, shares: Set<LiveShareSource>, reservesVideo: Bool, homeBriefing: Bool = false,
+        onlyIfIdle: Bool = false)
     case ready(LiveReady)
     /// `denied` leaves the entry open for a corrected offer; `fallback` means no Live exists for this call.
     case refused(LiveEntryRefusal, reason: LiveCode)
@@ -90,7 +94,7 @@ enum LiveEntryWire {
             let shares = (object["shares"] as? [String] ?? []).compactMap(LiveShareSource.init(rawValue:))
             return .entry(
                 scope: scope, maxSdpChars: max, shares: Set(shares), reservesVideo: object["reserveVideo"] as? Bool == true,
-                homeBriefing: object["homeBriefingVersion"] as? Int == 1)
+                homeBriefing: object["homeBriefingVersion"] as? Int == 1, onlyIfIdle: object["onlyIfIdle"] as? Bool == true)
         case "jarvis.live.ready":
             guard let session = object["jarvisSessionId"] as? String, !session.isEmpty,
                   let grant = object["grantId"] as? String, !grant.isEmpty,
@@ -130,13 +134,14 @@ enum LiveEntryWire {
     /// only when true and only to a host whose entry advertised it. `homeBriefing` names the one Home message to discuss
     /// by id and revision (never its text); it is written only to a host that advertised `homeBriefingVersion: 1`, and
     /// only on the first offer of an entry socket (the client decides that), because the host ends the entry when a
-    /// later offer changes or adds it.
+    /// later offer changes or adds it. `onlyIfIdle` goes only with `resume` and only to a host that advertised it.
     static func offer(
         _ sdp: String, share: LiveShareSource? = nil, reserveVideo: Bool = false, homeBriefing: JarvisHomeBriefingRef? = nil,
-        resume: String? = nil
+        resume: String? = nil, onlyIfIdle: Bool = false
     ) throws -> String {
         var fields: [String: Any] = ["type": "jarvis.live.offer", "sdp": sdp]
         if let resume { fields["jarvisSessionId"] = resume }
+        if onlyIfIdle { fields["onlyIfIdle"] = true }
         if let share { fields["share"] = share.rawValue }
         if reserveVideo { fields["reserveVideo"] = true }
         if let homeBriefing { fields["homeBriefingRef"] = ["id": homeBriefing.id, "revision": homeBriefing.revision] }

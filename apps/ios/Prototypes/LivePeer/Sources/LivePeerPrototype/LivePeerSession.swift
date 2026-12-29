@@ -114,9 +114,14 @@ public protocol LiveBroker: AnyObject {
     /// holds the message answers `.denied(.staleBriefing)`. Neither is retried without the message or with another one.
     /// `resume` asks to return to the conversation a dropped call left open. A host that no longer holds it answers
     /// `.denied(.conversationUnavailable)` and starts nothing.
+    /// `onlyIfIdle` asks, with `resume`, for a new call in that conversation only if no other call runs. A broker whose
+    /// host cannot check that answers `.denied(.idleCheckUnsupported)` and nothing is offered.
     func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
     ) async -> LiveConnectOutcome
+    /// Whether the host of the open channel said it can check that no other call runs. The default says it cannot.
+    var canStartOnlyIfIdle: Bool { get }
     /// Closes the channel without ending the call there, so the host keeps its conversation for Dan's return. The
     /// default does nothing.
     func drop()
@@ -133,8 +138,10 @@ public protocol LiveBroker: AnyObject {
 }
 
 extension LiveBroker {
+    public var canStartOnlyIfIdle: Bool { false }
+
     public func connect(offerSDP: String) async -> LiveConnectOutcome {
-        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil, resume: nil)
+        await connect(offerSDP: offerSDP, share: nil, reserveVideo: false, homeBriefing: nil, resume: nil, onlyIfIdle: false)
     }
 
     public func drop() {}
@@ -484,6 +491,17 @@ public final class LivePeerSession {
         !endOffered && (phase == .ended || phase == .fellBack) ? knownSession : nil
     }
 
+    /// The conversation Dan's next `start()` asks to return to: a dropped call's, or one whose call ended without him
+    /// (a stopped service, a lost session, a failure, or a host that could not hand it back and cannot check for other
+    /// calls). A return never takes over a call on another device; only Dan's End or the host's word that it cannot be
+    /// continued makes the next start a new call.
+    public var continuableConversationID: String? {
+        resumableConversationID ?? (phase == .ended || phase == .fellBack ? continuationID : nil)
+    }
+
+    private var continuationID: String?
+    private static let endsContinuedAfter: Set<LiveCode> = ["shutdown", "session_lost", "failed"]
+
     /// Work the broker keeps running without a media session: after a lost or replaced peer, and until it finishes,
     /// is stopped, or Dan hangs up. A host lookup is kept past a hangup too (the broker does not stop it), until the next
     /// session says whether it still runs.
@@ -515,7 +533,8 @@ public final class LivePeerSession {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
         // A dropped call's conversation is asked for by name. A return that does not get through leaves it with the host
         // for Dan's next start; only the host saying it is gone (or revoked, or replaced) ends it.
-        let resume = resumableConversationID
+        let resume = continuableConversationID
+        var onlyIfIdle = false
         generation += 1
         callSerial += 1
         let mine = generation
@@ -547,7 +566,8 @@ public final class LivePeerSession {
             guard resume != nil else { return fallBack(reason) }
             homeBriefing = carriedBriefing
             homeBriefingStatus = carriedBriefingStatus
-            // A stopping service drops the call session, so there is nothing left to return to. Dan's conversation goes on.
+            // A stopping service drops the call session, so there is nothing left to hand back. Dan's words go to Chat, and
+            // his next start still asks for this conversation.
             let gone = reason == "shutdown"
             finish(LiveEnd(reason: reason, reconnectable: !gone), keeping: gone ? .none : .all)
         }
@@ -567,7 +587,7 @@ public final class LivePeerSession {
                 }
                 outcome = await broker.connect(
                     offerSDP: offer, share: withVideo ? declared : nil, reserveVideo: withVideo && reserving,
-                    homeBriefing: briefing, resume: resume)
+                    homeBriefing: briefing, resume: resume, onlyIfIdle: onlyIfIdle)
             } catch {
                 attempt.close()
                 if mine == generation { startFailed(.localFailure) }
@@ -579,6 +599,12 @@ public final class LivePeerSession {
                 attempt.close()
                 withVideo = false
                 if let declared { onEvent(.shareRefused(declared, .videoNotPermitted)) }
+            case .denied(.conversationUnavailable) where resume != nil && !onlyIfIdle && broker.canStartOnlyIfIdle:
+                // The host no longer holds that call. The same start asks, on a new socket, for a new one in the same
+                // conversation, only if no other call runs.
+                attempt.close()
+                broker.drop()
+                onlyIfIdle = true
             case let .denied(reason):
                 attempt.close()
                 let gone = reason == .revoked || reason == .conversationUnavailable
@@ -588,8 +614,12 @@ public final class LivePeerSession {
                     return startFailed(reason)
                 }
                 // A revoked grant or a conversation the host no longer holds keeps none of its work; any other refusal
-                // says nothing about it. This end is actual, so Dan's words go to their Chat once.
-                finish(LiveEnd(reason: reason, reconnectable: false), keeping: gone ? .none : .all)
+                // says nothing about it. This end is actual, so Dan's words go to their Chat once. A host that cannot
+                // check for other calls is still only asked to return next time.
+                let unchecked = reason == .conversationUnavailable && !onlyIfIdle
+                finish(
+                    LiveEnd(reason: reason, reconnectable: false), keeping: gone ? .none : .all,
+                    continuing: unchecked ? resume : nil)
                 return
             case let .fallback(reason):
                 attempt.close()
@@ -1104,10 +1134,21 @@ public final class LivePeerSession {
 
     /// The host gave up resuming this conversation (Dan left Voice, or nothing will start another call): that was the
     /// actual end. The unsent words and the uncertainty are offered once, as `.typedHandoff`. Nothing happens while a call
-    /// is running, when the end was already offered, or when there is nothing to hand over.
+    /// is running, when the end was already offered, or when there is nothing to hand over. Dan's next start is a new call.
     public func abandonResumption() {
+        guard !acceptsAudio, phase != .connecting else { return }
+        continuationID = nil
+        guard !endOffered else { return }
+        endOffered = true
+        offerTypedHandoff(for: knownSession)
+    }
+
+    /// The host dropped the call it was keeping for a return (a stopping service): the words go to Chat now, and Dan's
+    /// next start still asks for this conversation.
+    public func hostDroppedCall() {
         guard !acceptsAudio, phase != .connecting, !endOffered else { return }
         endOffered = true
+        continuationID = knownSession
         offerTypedHandoff(for: knownSession)
     }
 
@@ -1637,8 +1678,11 @@ public final class LivePeerSession {
         }
     }
 
-    private func finish(_ end: LiveEnd, keeping: Keeping = .none) {
+    private func finish(_ end: LiveEnd, keeping: Keeping = .none, continuing: String? = nil) {
         guard phase == .connecting || acceptsAudio else { return }
+        // Set before the end is reported, so whoever hears it knows whether the next start is a return.
+        continuationID = end.reconnectable
+            ? nil : continuing ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
         generation += 1
         media?.close()
         media = nil

@@ -689,7 +689,7 @@ final class LiveEntryTests: XCTestCase {
         if framed { socket.push(HostFrames.ended("shutdown")) } else { socket.hostStops() }
     }
 
-    func testAHostShutdownIsFinalOffersTheWordsOnceAndOneStartMakesANewCall() async throws {
+    func testAHostShutdownOffersTheWordsOnceAndTheNextStartAsksToReturn() async throws {
         for framed in [true, false] {
             let rig = await EntryRig.live()
             let id = try await rig.press("no flights before 9", on: rig.sockets[0])
@@ -705,6 +705,7 @@ final class LiveEntryTests: XCTestCase {
             XCTAssertEqual(end.offer?.handoff.text, "and an aisle seat")
             XCTAssertEqual(rig.session.draft, "and an aisle seat", "kept until Chat has it")
             XCTAssertNil(rig.session.resumableConversationID)
+            XCTAssertEqual(rig.session.continuableConversationID, "js-1")
             await drain()
             XCTAssertEqual(rig.sockets.count, 1, "nothing starts by itself")
             XCTAssertEqual(rig.medias.count, 1)
@@ -712,11 +713,238 @@ final class LiveEntryTests: XCTestCase {
             _ = rig.start()
             let second = await rig.untilSocket(2)
             await rig.untilSent(1, on: second)
-            XCTAssertNil(second.sentObject(0)["jarvisSessionId"], "one start is a new call, not a return to be refused")
+            XCTAssertEqual(second.sentObject(0)["jarvisSessionId"] as? String, "js-1", "a return never takes over a call")
+            XCTAssertNil(second.sentObject(0)["onlyIfIdle"])
             XCTAssertEqual(second.sentTypes, ["jarvis.live.offer"], "the press is not sent again")
             XCTAssertFalse(rig.events.contains { if case .typedHandoff = $0 { true } else { false } }, "offered once")
             rig.call.hangUp()
         }
+    }
+
+    // MARK: One Start that never takes over another call
+
+    /// A live, muted call with words and an unconfirmed press that was then lost: by a dropped socket, or a stopping
+    /// service.
+    private func lost(checksIdle: Bool, stopped: Bool = false) async throws -> (EntryRig, String) {
+        let rig = EntryRig()
+        rig.checksIdle = checksIdle
+        let task = rig.start()
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+        socket.push(HostFrames.ready())
+        await task.value
+        rig.session.setMuted(true)
+        let id = try await rig.press("no flights before 9", on: socket)
+        rig.session.setDraft("and an aisle seat")
+        if stopped { stopService(socket, framed: true) } else { socket.drop() }
+        await rig.until("ended") { rig.session.phase == .ended }
+        return (rig, id)
+    }
+
+    /// Dan's Start after a loss, up to the host's word that it no longer holds that call.
+    private func refusedReturn(_ rig: EntryRig) async -> (FakeLiveSocket, Task<Void, Never>) {
+        let before = rig.sockets.count
+        let task = rig.start()
+        let socket = await rig.untilSocket(before + 1)
+        await rig.untilSent(1, on: socket)
+        socket.push(HostFrames.refused("denied", "conversation_unavailable"))
+        return (socket, task)
+    }
+
+    private func checkedSocket(_ rig: EntryRig, after returning: FakeLiveSocket) async -> FakeLiveSocket {
+        let socket = await rig.untilSocket((rig.sockets.firstIndex { $0 === returning } ?? 0) + 2)
+        await rig.untilSent(1, on: socket)
+        return socket
+    }
+
+    /// Every offer of words to Chat, whether it came with the end or after it.
+    private func offered(_ rig: EntryRig) -> [LiveTypedHandoffOffer] {
+        rig.events.compactMap {
+            if case let .typedHandoff(offer) = $0 { return offer }
+            if case let .ended(_, offer) = $0 { return offer }
+            return nil
+        }
+    }
+
+    func testOneStartAfterALossContinuesTheSameConversationThroughTheIdleCheck() async throws {
+        for stopped in [false, true] {
+            let (rig, id) = try await lost(checksIdle: true, stopped: stopped)
+            XCTAssertEqual(rig.sockets.count, 1, "nothing starts by itself")
+
+            let (returning, task) = await refusedReturn(rig)
+            XCTAssertEqual(returning.sentObject(0)["jarvisSessionId"] as? String, "js-1")
+            XCTAssertNil(returning.sentObject(0)["onlyIfIdle"], "the first ask is an ordinary return")
+            let checked = await checkedSocket(rig, after: returning)
+            XCTAssertEqual(checked.sentObject(0)["jarvisSessionId"] as? String, "js-1")
+            XCTAssertEqual(checked.sentObject(0)["onlyIfIdle"] as? Bool, true)
+            XCTAssertFalse(returning.sentTypes.contains("jarvis.live.end"), "nothing is ended on the way")
+            checked.push(HostFrames.ready(grant: "grant-2"))
+            await task.value
+            await drain()
+
+            XCTAssertEqual(rig.session.phase, .live, "stopped \(stopped)")
+            XCTAssertEqual(rig.session.binding?.sessionId, "js-1")
+            XCTAssertEqual(rig.session.callGrantID, "grant-2")
+            XCTAssertTrue(rig.session.isMuted)
+            XCTAssertFalse(rig.media.microphoneCalls.contains(true))
+            XCTAssertEqual(rig.session.draft, "and an aisle seat", "the words stay where Dan can see them or in Chat")
+            XCTAssertEqual(checked.sentTypes, ["jarvis.live.offer"], "the press \(id) is not sent again")
+            XCTAssertEqual(offered(rig).count, stopped ? 1 : 0)
+            XCTAssertEqual(rig.sockets.count, 3)
+            rig.call.hangUp()
+            await drain()
+        }
+    }
+
+    func testAHostThatFindsAnotherCallOrCannotCheckStartsNothingAndTheNextStartOnlyAsksAgain() async throws {
+        for reason in ["call_active", "call_state_unknown"] {
+            let (rig, id) = try await lost(checksIdle: true)
+            let (returning, task) = await refusedReturn(rig)
+            let checked = await checkedSocket(rig, after: returning)
+            checked.push(HostFrames.refused("denied", reason))
+            await task.value
+            await drain()
+
+            XCTAssertEqual(rig.session.phase, .ended, reason)
+            XCTAssertEqual(rig.ends.last?.end.reason, LiveCode(rawValue: reason))
+            XCTAssertEqual(rig.session.continuableConversationID, "js-1")
+            XCTAssertEqual(rig.session.typedHolds.map(\.clientMessageID), [id])
+            XCTAssertEqual(rig.session.draft, "and an aisle seat")
+            XCTAssertTrue(rig.session.isMuted)
+            XCTAssertEqual(checked.sentTypes, ["jarvis.live.offer"], "nothing there is ended")
+            XCTAssertEqual(rig.sockets.count, 3, "no automatic retry")
+
+            let (again, second) = await refusedReturn(rig)
+            XCTAssertEqual(again.sentObject(0)["jarvisSessionId"] as? String, "js-1")
+            let checkedAgain = await checkedSocket(rig, after: again)
+            XCTAssertEqual(checkedAgain.sentObject(0)["onlyIfIdle"] as? Bool, true)
+            checkedAgain.push(HostFrames.ready(grant: "grant-2"))
+            await second.value
+            XCTAssertEqual(rig.session.phase, .live)
+            let laterOffers = rig.sockets.dropFirst().flatMap(\.sent).filter { $0.contains("jarvis.live.offer") }
+            XCTAssertTrue(laterOffers.allSatisfy { $0.contains("jarvisSessionId") }, "no offer can replace a call")
+            rig.call.hangUp()
+            await drain()
+        }
+    }
+
+    func testAConversationThatCannotBeContinuedEndsForGoodAndOnlyAFurtherStartIsANewCall() async throws {
+        let (rig, id) = try await lost(checksIdle: true)
+        let (returning, task) = await refusedReturn(rig)
+        let checked = await checkedSocket(rig, after: returning)
+        checked.push(HostFrames.refused("denied", "conversation_unavailable"))
+        await task.value
+        await drain()
+
+        XCTAssertEqual(rig.ends.last?.end.reason, .conversationUnavailable)
+        XCTAssertEqual(rig.ends.last?.end.reconnectable, false)
+        XCTAssertEqual(rig.ends.last?.offer?.holds.map(\.clientMessageID), [id])
+        XCTAssertNil(rig.session.continuableConversationID)
+        XCTAssertEqual(rig.sockets.count, 3, "no new call by itself")
+
+        _ = rig.start()
+        let fourth = await rig.untilSocket(4)
+        await rig.untilSent(1, on: fourth)
+        XCTAssertNil(fourth.sentObject(0)["jarvisSessionId"])
+        XCTAssertNil(fourth.sentObject(0)["onlyIfIdle"])
+        rig.call.hangUp()
+    }
+
+    func testAnOlderHostIsNeverSentTheFlagAndNoFurtherStartCanReplaceACall() async throws {
+        let (rig, id) = try await lost(checksIdle: false)
+        var (returning, task) = await refusedReturn(rig)
+        await task.value
+
+        XCTAssertEqual(rig.ends.last?.end.reason, .conversationUnavailable)
+        XCTAssertEqual(rig.ends.last?.offer?.holds.map(\.clientMessageID), [id])
+        XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
+        rig.session.confirmTypedHandoff(try XCTUnwrap(rig.ends.last?.offer).id)
+
+        for _ in 1...2 {
+            (returning, task) = await refusedReturn(rig)
+            await task.value
+            XCTAssertEqual(returning.sentObject(0)["jarvisSessionId"] as? String, "js-1")
+            XCTAssertNil(returning.sentObject(0)["onlyIfIdle"], "an older host ends an entry that sends it")
+        }
+        XCTAssertEqual(offered(rig).count, 1, "the words moved once")
+        XCTAssertEqual(rig.sockets.count, 4)
+
+        // Dan's End is the way out: only after it is the next Start a new call.
+        rig.call.abandonResumption()
+        XCTAssertNil(rig.session.continuableConversationID)
+        _ = rig.start()
+        let fifth = await rig.untilSocket(5)
+        await rig.untilSent(1, on: fifth)
+        XCTAssertNil(fifth.sentObject(0)["jarvisSessionId"])
+        rig.call.hangUp()
+    }
+
+    func testAHostThatStoppedCheckingIsSentNothingAndTheStartStaysAReturn() async throws {
+        let (rig, _) = try await lost(checksIdle: true)
+        rig.nextSockets = [
+            { FakeLiveSocket(greeting: HostFrames.entry(onlyIfIdle: true)) },
+            { FakeLiveSocket(greeting: HostFrames.entry()) },
+        ]
+        let (_, task) = await refusedReturn(rig)
+        await task.value
+
+        XCTAssertEqual(rig.sockets.count, 3)
+        XCTAssertEqual(rig.sockets[2].sent, [], "the flag is never sent where it is not advertised")
+        XCTAssertEqual(rig.ends.last?.end.reason, .idleCheckUnsupported)
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
+    }
+
+    func testASecondStartOrAnEndDuringTheIdleCheckSendsNothingMore() async throws {
+        let (rig, _) = try await lost(checksIdle: true)
+        let (returning, task) = await refusedReturn(rig)
+        let checked = await checkedSocket(rig, after: returning)
+
+        await rig.start().value
+        await drain()
+        XCTAssertEqual(rig.sockets.count, 3, "a second tap changes nothing")
+        XCTAssertEqual(checked.sent.count, 1)
+
+        rig.call.hangUp()
+        await task.value
+        checked.push(HostFrames.ready(grant: "grant-2"))
+        await drain()
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertEqual(checked.sentTypes, ["jarvis.live.offer", "jarvis.live.end"])
+        XCTAssertNil(rig.session.continuableConversationID, "Dan ended it")
+        XCTAssertEqual(rig.sockets.count, 3)
+    }
+
+    func testAProviderFailureOnTheIdleCheckStaysAReturn() async throws {
+        let (rig, _) = try await lost(checksIdle: true)
+        let (returning, task) = await refusedReturn(rig)
+        let checked = await checkedSocket(rig, after: returning)
+        checked.push(HostFrames.refused("fallback", "provider_unavailable"))
+        await task.value
+
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+        XCTAssertEqual(rig.sockets.count, 3)
+    }
+
+    func testOnlyAnEndDanOrAnotherDeviceMadeLetsTheNextStartBeANewCall() async throws {
+        for (reason, continues) in [("session_lost", true), ("failed", true), ("shutdown", true),
+                                    ("replaced", false), ("revoked", false), ("content", false), ("end", false)] {
+            let rig = await EntryRig.live()
+            rig.sockets[0].push(HostFrames.ended(reason))
+            await rig.until("ended") { rig.session.phase == .ended }
+            XCTAssertEqual(rig.session.continuableConversationID, continues ? "js-1" : nil, reason)
+
+            _ = rig.start()
+            let second = await rig.untilSocket(2)
+            await rig.untilSent(1, on: second)
+            XCTAssertEqual(second.sentObject(0)["jarvisSessionId"] as? String, continues ? "js-1" : nil, reason)
+            rig.call.hangUp()
+            await drain()
+        }
+        let rig = await EntryRig.live()
+        rig.call.hangUp()
+        XCTAssertNil(rig.session.continuableConversationID, "Dan's own End")
+        await drain()
     }
 
     func testAHostShutdownAfterAMediaDropEndsTheWaitToReturnButALostSessionDoesNot() async {
@@ -732,6 +960,7 @@ final class LiveEntryTests: XCTestCase {
             await drain()
             let final = reason == "shutdown"
             XCTAssertEqual(rig.session.resumableConversationID, final ? nil : "js-1", reason)
+            XCTAssertEqual(rig.session.continuableConversationID, "js-1", reason)
             XCTAssertEqual(rig.events.filter { if case .typedHandoff = $0 { true } else { false } }.count, final ? 1 : 0, reason)
             XCTAssertEqual(rig.session.draft, "keep these words", reason)
             XCTAssertEqual(rig.sockets.count, 1, reason)
@@ -755,6 +984,7 @@ final class LiveEntryTests: XCTestCase {
             XCTAssertEqual(rig.ends.last?.offer?.conversationID, "js-1")
             XCTAssertEqual(rig.ends.last?.offer?.handoff.text, "keep these words")
             XCTAssertNil(rig.session.resumableConversationID)
+            XCTAssertEqual(rig.session.continuableConversationID, "js-1")
         }
     }
 
@@ -770,6 +1000,7 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(rig.ends.last?.end.reason, "shutdown")
         XCTAssertEqual(rig.ends.last?.offer?.handoff.text, "keep these words")
         XCTAssertNil(rig.session.resumableConversationID)
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
     }
 
     func testAStoppingServiceHeardOnAnOldSocketLeavesALaterCallAlone() async {
@@ -869,7 +1100,7 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(rig.session.phase, .live)
     }
 
-    func testAReturnTheHostRefusesEndsTheSocketOffersThePressOnceAndTheNextStartIsANewCall() async throws {
+    func testAReturnTheHostRefusesEndsTheSocketAndOffersThePressOnce() async throws {
         let rig = await EntryRig.live()
         let id = try await rig.press("no flights before 9", on: rig.sockets[0])
         rig.sockets[0].drop()
@@ -887,12 +1118,6 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertEqual(rig.ends.last?.offer?.holds.map(\.clientMessageID), [id])
         await rig.until("End and close") { second.closeCodes == [1000] }
         XCTAssertEqual(second.sentTypes, ["jarvis.live.offer", "jarvis.live.end"])
-
-        _ = rig.start()
-        let third = await rig.untilSocket(3)
-        await rig.untilSent(1, on: third)
-        XCTAssertNil(third.sentObject(0)["jarvisSessionId"])
-        rig.call.hangUp()
     }
 
     func testAReturnWhoseAnswerCannotBeAppliedDropsTheSocketWithoutEndSoTheHostKeepsIt() async {
