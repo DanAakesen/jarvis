@@ -184,6 +184,9 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const shared=useSharedDraft(owner,renderDraft);
   const sharedRef=useRef(shared);sharedRef.current=shared;
   const loaded=useRef(false), reading=useRef(false), again=useRef(false);
+  // Replies too large to stream arrive as words only. Their ids wait here, with their conversation, until the saved rows are read.
+  const omitted=useRef(new Map<string,string>());
+  useEffect(()=>()=>omitted.current.clear(),[owner]);
   const checkpoint=useRef<string|null>(null);
   const conversation=useRef(state);
   conversation.current=state;
@@ -238,6 +241,15 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       loaded.current=true;
       // A press whose answer was lost may be stored by now; look for it by its own id once the conversation has been read again.
       if(!before){proveRef.current();proveVoice(rows,generation);void lookVoice(generation);}
+      // A later message can fill the latest page, so each omitted reply not among these rows is read by its id.
+      for(const [id,sessionId] of omitted.current){
+        if(!rows.some(row=>row.id===id)){
+          const saved=await api.workspace<{messages:OwnerMessage[]}>("history",{sessionId,limit:1,before:String(BigInt(id)+1n)});
+          if(activeOwner.current!==generation)return;
+          reduce({type:"native-history",sync:false,messages:saved.messages.filter(row=>row.id===id).map(row=>message(row,true))});
+        }
+        omitted.current.delete(id);
+      }
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
       if(again.current){again.current=false;void history();}}}
@@ -293,6 +305,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(["done","error","superseded"].includes(name))attempts=0;
       if(name==="user"||name==="continued"||name==="interrupted"||name==="done"){
         if(typeof data?.id!=="string"||typeof data.text!=="string")return;
+        if(data.detailOmitted===true&&typeof data.sessionId==="string"&&!conversation.current.messages.some((m:{id:string;blocks?:unknown[]})=>m.id===data.id&&m.blocks))omitted.current.set(data.id,data.sessionId);
         reduce({type:"native-message",message:message(data as OwnerMessage),continuing:name==="interrupted"||name==="continued"});
         if(name==="continued"||name==="interrupted"||name==="done")void history();
         if(name==="user"){
