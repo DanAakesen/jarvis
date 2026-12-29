@@ -86,6 +86,8 @@ Opened notes, task lists and previously read calendar ranges have encrypted copi
 this PC. Save note, task and calendar edits offline and Jarvis queues them for reconnect.
 If another device changes a note, its version stays available beside your draft.
 Queued calendar events survive a restart independently. Calendar conflicts retain the local edit for review or saving as a separate event.
+Grocery edits are sealed on this PC only until Jarvis accepts them (under one `requestId`, so a lost reply never adds twice) and are
+sent in order on reconnect. An edit made on one linked list is never sent to another. Signing out discards unsent ones.
 Chat drafts survive restarts. Sending a turn and live Voice require connectivity.
 The microphone can use the installed Handy Parakeet model for local Danish and English dictation.
 
@@ -152,6 +154,14 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
 - **Tasks** groups open tasks by date, filtered by Work and Personal or the search. A task opens inside the list with
   its date and time, priority, scope, source note, notes, delete and **Done**. **Add a task** is at the bottom.
 - Save with the Save button or Ctrl+Enter. Closing the widget, switching tabs and expanding the window preserve a draft.
+- **Groceries** (Tasks → Groceries, and the **Groceries** chip in the widget) is the shared Apple Reminders list linked on
+  the iPhone (Settings → Apple Reminders → Grocery list). Windows never touches Apple: it uses Jarvis' `GET /groceries`,
+  `POST /groceries/changes` and `POST /groceries/refresh` (`src/library/grocery-store.mjs`, `shared/groceries.mjs`), and
+  keeps the list apart from Vault tasks. Add, rename (click a title), check and uncheck. A change shows **Waiting for
+  iPhone** (hollow or dashed box) until Apple confirms it; further edits of that item stay possible and name the pending
+  change they follow (`afterRequestId`). Conflicts, failures and refusals are listed under **Not saved** with Apply again
+  or Dismiss; an add the iPhone could not confirm is never offered again. Lost access or a missing list turns editing off.
+- Settings → Apple Reminders shows the linked list, connection, last sync and waiting changes, and opens Groceries.
 
 Use `src/design/Buttons.tsx` for buttons, icon actions and dropdowns (`Button`, `IconButton`, `SelectField`), and the
 design system's classes (`jv-field`, `jv-chip`, `jv-seg`) for fields, pills and segmented controls. The earlier

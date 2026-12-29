@@ -8,6 +8,8 @@ import { useWorkspaceRead } from "./useWorkspaceRead";
 import type { AppearanceController } from "./useAppearance";
 import { checkModelChanges, homeRules, providerInfo, fieldsFor, getPath, optionsFor, settingsPatch, type Field, type ObjectTree, type Scalar, type SettingsReport } from "./settings-fields";
 import { AccountAccess, HealthUploads, SignOut } from "./AccountAccess";
+import { GrocerySettings } from "../library/GroceryList";
+import type { Groceries } from "../library/useGroceries";
 import { ModelDeployments } from "./ModelDeployments";
 import { ModelAssignments } from "./ModelAssignments";
 import { PiModelSettings } from "./PiModelSettings";
@@ -113,7 +115,7 @@ function ProfileHistory({entries,error,busy,onRetry,onRestore}:{
   </Section>;
 }
 
-export function DesktopSettings({controller}:{controller:AppearanceController}) {
+export function DesktopSettings({controller,groceries,openGroceries}:{controller:AppearanceController;groceries?:Groceries;openGroceries?:()=>void}) {
   const account=controller.account?.name??null;
   const remote=useWorkspaceRead(account,"settings",{},previewReport,valid);
   const [targetRefresh,setTargetRefresh]=useState(0);
@@ -175,12 +177,13 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       <button type="button" className="jv-btn" onClick={remote.refresh}>Retry</button></div>:<div className="jv-setwait"><Loading shape="form" rows={7}/></div>}</div>;
   const report=source, groups=fieldsFor(report), search=query.trim().toLocaleLowerCase();
   const allFields=Object.values(groups).flat();
-  const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories",...health,"Chart goals","Location","Account","Appearance"];
+  const health=["Training targets","Nutrition targets"], extras=["Windows","Model deployments","Saved memories",...health,"Chart goals","Location","Account","Appearance",...(groceries?["Apple Reminders"]:[])];
+  const grocerySearchText="grocery groceries shopping list apple reminders iphone";
   const matches=(f:Field)=>f.label.toLowerCase().includes(search);
   const piSearchText="models assignments pi decisions codex copilot vision image embedding voice transcription model reasoning effort chat legacy handoffs proactive background";
   const matchesPi=!search||piSearchText.includes(search);
   const voiceSearchText="voice model live realtime english cedar marin speed pause eagerness noise reduction interrupt greeting volume captions microphone speaker dictation wake word transcription minimize";
-  const shown=(name:string)=>(!!groups[name]||name==="Voice"||extras.includes(name))&&(name.toLowerCase().includes(search)||(name==="Voice"&&voiceSearchText.includes(search))||!!groups[name]?.some(matches));
+  const shown=(name:string)=>(!!groups[name]||name==="Voice"||extras.includes(name))&&(name.toLowerCase().includes(search)||(name==="Voice"&&voiceSearchText.includes(search))||(name==="Apple Reminders"&&grocerySearchText.includes(search))||!!groups[name]?.some(matches));
   const available=modelSections;
   const modelMatches=available.filter(name=>shown(name)||(name==="Models"&&piSearchText.includes(search))||modelTabs[modelSections.indexOf(name)].toLowerCase().includes(search));
   const menu=layout.map(part=>({...part,items:part.items.filter(name=>name==="Models"?!!modelMatches.length:shown(name))})).filter(part=>part.items.length);
@@ -331,6 +334,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
       report={report}
       onRefresh={()=>{setReceipt(null);remote.refresh();}}/>;
     if(visible==="Saved memories")return <SavedKnowledge key={account+visible} account={account}/>;
+    if(visible==="Apple Reminders"&&groceries)return <GrocerySettings groceries={groceries} open={openGroceries}/>;
     if(visible==="Appearance")return <AppearanceView controller={controller} embedded/>;
     if(health.includes(visible))return <HealthTargets key={account+visible+targetRefresh} draft={controller.drafts[visible===health[0]?"training":"nutrition"]} account={account} training={visible===health[0]}/>;
     if(visible==="Account")return <Pane footer={nothing}>
@@ -342,7 +346,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         {account&&<HealthUploads account={account}/>}
         {!account&&!report.credentials.length&&<Row plain label="No connections" help="Connections appear here when you are signed in."/>}
       </Section>
-      {account&&<SignOut controller={controller}/>}
+      {account&&<SignOut controller={controller} groceries={groceries}/>}
     </Pane>;
     // The save bar is always in view; the class marks it only while there is something to save.
     return <Pane onSubmit={save} footer={<div className={"jv-settings__bar"+(dirty?" settings-save":"")}>{saveBar}</div>}>
@@ -379,7 +383,7 @@ export function DesktopSettings({controller}:{controller:AppearanceController}) 
         busy={busy||!!dirty} onRetry={history.refresh} onRestore={entry=>void restoreProfile(entry)}/>}
     </Pane>;
   }
-  const ownRefresh=["Appearance","Windows","Model deployments","Saved memories"].includes(visible);
+  const ownRefresh=["Appearance","Windows","Model deployments","Saved memories","Apple Reminders"].includes(visible);
   return <div className="jv jv-page jv-settings-page">
     <header className="jv-pagehead"><h1>Settings</h1>
       {!window.jarvisWindow?<span className="jv-fresh is-stale">Sample data</span>

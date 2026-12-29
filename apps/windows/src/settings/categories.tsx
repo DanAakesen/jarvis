@@ -1,9 +1,9 @@
-import { Barbell, BowlFood, ChartBar, Desktop, Funnel, GitBranch, HardDrives, Lightning, MapPin, Microphone, PushPin, Sparkle, Stack, Sun, UserCircle, type Icon } from "@phosphor-icons/react";
+import { Barbell, BowlFood, ChartBar, Desktop, Funnel, GitBranch, HardDrives, Lightning, ListChecks, MapPin, Microphone, PushPin, Sparkle, Stack, Sun, UserCircle, type Icon } from "@phosphor-icons/react";
 import type { Head } from "./parts";
 
 /** The category list at the left, in the order it is shown. */
 export const layout: { group: string; items: string[] }[] = [
-  { group: "Jarvis", items: ["Instructions", "Voice", "Models", "Limits", "Memory", "Saved memories"] },
+  { group: "Jarvis", items: ["Instructions", "Voice", "Models", "Limits", "Memory", "Saved memories", "Apple Reminders"] },
   { group: "Factory", items: ["Project defaults"] },
   { group: "Health", items: ["Training targets", "Nutrition targets", "Chart goals"] },
   { group: "This PC", items: ["Windows", "Appearance", "Location", "Account"] },
@@ -11,6 +11,7 @@ export const layout: { group: string; items: string[] }[] = [
 
 type Category = Omit<Head, "title"> & { icon: Icon };
 export const categories: Record<string, Category> = {
+  "Apple Reminders": { icon: ListChecks, stored: "synced", text: "The grocery list you share in Apple Reminders. Your iPhone holds the connection." },
   Instructions: { icon: Sparkle, stored: "synced", text: "How Jarvis thinks, talks and what it knows about you. Jarvis can also update About me on its own; every change is kept below." },
   Voice: { icon: Microphone, stored: "synced", text: "How Jarvis sounds in Voice calls, plus this PC’s audio, captions, dictation and wake word." },
   Memory: { icon: Stack, stored: "synced", text: "What Jarvis remembers on its own and how it searches what it knows. Saved memories has the list." },

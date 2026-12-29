@@ -440,7 +440,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, mailPict
     if(!owner)throw Error("Sign in to load your data.");
     if(operation==="locationOnce")return locateDevice();
     if(operation==="loadLocal"||operation==="saveLocal"){
-      if(owner.name!==input?.owner||!(["calendar-edit","calendar-visibility","chat-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
+      if(owner.name!==input?.owner||!(["calendar-edit","calendar-visibility","chat-edit","grocery-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     if(operation==="keepOriginalEvent")return splitRecovery.keep(owner,input?.offer);
@@ -458,6 +458,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, mailPict
       : operation==="homeBriefing" ? [404,405,429,501,503] : operation==="homeBriefingStatus" ? [404,405,429,501,503] : operation==="homeBriefingFeedback"||operation==="homeBriefingRefresh" ? [400,404,405,409,429,503]
       // The ceiling is written once: a stale revision is a 409 the page answers with one read, and nothing here repeats the write.
       : operation==="homeBriefingSettings" ? [400,404,405,409,422,429,503]
+      // A grocery edit Jarvis refuses (stale link or item) is an answer the page shows; anything unanswered stays unconfirmed and is retried with the same requestId.
+      : operation==="groceries" ? [404,501] : operation==="groceryRefresh" ? [400,404,409,501,503] : operation==="groceryChange" ? [400,404,409,410,413,422,501]
       // An older server has no GitHub usage route; the page says so instead of showing a failure.
       : operation==="githubUsage" ? [404,405,501]
       // Owner controls an older server may not have yet. The page tells "not on this server" (404) from "try again" (503) from "not allowed" (403).

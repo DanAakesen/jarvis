@@ -1,7 +1,7 @@
 import { useReflow } from "../design/useReflow";
 import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
 import { ArrowUpRight, Bell, Book, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
@@ -15,6 +15,8 @@ import { localDate, type Library, type Note, type Scope, type Task } from "./use
 import { useNoteSearch } from "./useNoteSearch";
 import { isNoteDraftDirty } from "../control/note-commands.mjs";
 import "../design/library.css";
+import { GroceryList } from "./GroceryList";
+import { showsGroceries, type Groceries } from "./useGroceries";
 
 // A long vault is drawn a page at a time, so the widget opens Notes quickly.
 const page = 120;
@@ -298,9 +300,11 @@ function TaskCard({ library, task, existing, showSource }: { library: Library; t
 }
 
 /** Tasks in the widget: scope chips, the groups by due date, a task opened inside the list, and a field to add one. */
-export function WidgetTasks({ library, showSource }: { library: Library; showSource: (id: string) => void }) {
+export function WidgetTasks({ library, groceries, showSource }: { library: Library; groceries: Groceries; showSource: (id: string) => void }) {
   const { tasks, notes, scope, setScope, taskScope, toggleTask } = library;
   const { anchor, draft, query } = tasks;
+  const grocery = useSyncExternalStore(groceries.subscribe, groceries.snapshot);
+  const onGroceries = showsGroceries(grocery, draft?.id);
   const taskList = useReflow<HTMLDivElement>(tasks.items, ".jv-task");
   const today = localDate();
   const [searching, setSearching] = useState(!!query);
@@ -354,13 +358,16 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
 
   return <div ref={taskList} className="jv-wlib">
     <div className="jv-wg__sub">
-      {searching ? <Search label="Search tasks" query={query} change={text => { tasks.close(); tasks.setQuery(text); }} close={() => { tasks.setQuery(""); setSearching(false); }} /> : <>
+      {searching && !onGroceries ? <Search label="Search tasks" query={query} change={text => { tasks.close(); tasks.setQuery(text); }} close={() => { tasks.setQuery(""); setSearching(false); }} /> : <>
         <div className="jv-wg__chips" role="group" aria-label="Task scope">
-          {(["All", "Work", "Personal"] as Scope[]).map(value => <button type="button" className="jv-chip" key={value} aria-pressed={scope === value} onClick={() => { tasks.close(); setScope(value); }}>{value}</button>)}
+          {(["All", "Work", "Personal"] as Scope[]).map(value => <button type="button" className="jv-chip" key={value} aria-pressed={!onGroceries && scope === value}
+            onClick={() => { if (onGroceries) groceries.show("tasks"); else tasks.close(); setScope(value); }}>{value}</button>)}
+          <button type="button" className="jv-chip" aria-pressed={onGroceries} onClick={() => groceries.show("groceries", draft?.id ?? null)}>Groceries</button>
         </div>
-        <button type="button" className="jv-icon-btn" aria-label="Search tasks" title="Search tasks" onClick={() => setSearching(true)}><MagnifyingGlass size={15} aria-hidden="true" /></button>
+        {!onGroceries && <button type="button" className="jv-icon-btn" aria-label="Search tasks" title="Search tasks" onClick={() => setSearching(true)}><MagnifyingGlass size={15} aria-hidden="true" /></button>}
       </>}
     </div>
+    {onGroceries ? <GroceryList groceries={groceries} compact /> : <>
     <div className="jv-wg__scroll">
       {!!pending.length && <div role="group" aria-label="Unsaved changes"><div className="jv-wg__grp">Unsaved changes <span>{pending.length}</span></div>
         {pending.map(edit => <div className="jv-task" key={edit.draft.id}><PencilSimple className="jv-task__pin" aria-hidden="true" />
@@ -386,5 +393,6 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
       <input placeholder="Add a task" aria-label="New task title" maxLength={400} value={adding} onChange={event => setAdding(event.target.value)} />
       <button type="submit" className="jv-icon-btn" aria-label="New task" title={adding.trim() ? "Add the task" : "New task with details"} disabled={library.saving}><Plus size={15} weight="bold" aria-hidden="true" /></button>
     </form>
+    </>}
   </div>;
 }

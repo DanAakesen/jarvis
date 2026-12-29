@@ -1,0 +1,413 @@
+// Windows' side of the shared grocery list: Jarvis' last answer plus the edits this PC has not yet handed to Jarvis.
+// Jarvis owns the queue to the iPhone. This PC only keeps an edit until Jarvis has it, under one requestId, so a retry can never add twice.
+import { groceryChangeBody, parseGroceries } from "../../shared/groceries.mjs";
+
+/** @typedef {import("./grocery-types").GroceryState} GroceryState */
+/** @typedef {import("./grocery-types").GroceryEntry} GroceryEntry */
+/** @typedef {import("./grocery-types").GroceryKind} GroceryKind */
+/** @typedef {import("./grocery-types").GrocerySnapshot} GrocerySnapshot */
+
+const retryDelays = [3000, 10000, 30000, 60000];
+const sendable = entry => entry.phase === "waiting" || entry.phase === "unconfirmed";
+const body = ({ linkId, requestId, kind, itemId, title, expectedRevision, afterRequestId }) => ({ linkId, requestId, kind, ...(itemId ? { itemId } : {}),
+  ...(title !== undefined ? { title } : {}), ...(expectedRevision ? { expectedRevision } : {}), ...(afterRequestId ? { afterRequestId } : {}) });
+const messageOf = error => error instanceof Error && error.message ? error.message : "Jarvis could not be reached.";
+
+const problemText = {
+  conflict: "Changed in Apple first, so this was not applied.",
+  failed: "Apple Reminders did not save this.",
+  uncertain: "The iPhone could not confirm this.",
+};
+const staleLink = link => link ? "The linked list changed, so this was not sent." : "The list was unlinked, so this was not sent.";
+const brokenChain = "The change before it was not applied, so this was not sent.";
+function refusalText({ status, message }) {
+  if (status === 409 || status === 410 || status === 404) return "The list or item changed, so Jarvis did not take this.";
+  if (status === 413) return "Too large for Jarvis to take.";
+  return message && message.length > 3 ? message : "Jarvis did not accept this change.";
+}
+
+/** A follow-up edit is laid over the change it follows, whatever order they are listed in. */
+function inChainOrder(changes) {
+  const byId = new Map(changes.map(change => [change.requestId, change]));
+  const depth = (change, seen = new Set()) => {
+    const previous = byId.get(change.afterRequestId);
+    if (!previous || seen.has(change.requestId)) return 0;
+    seen.add(change.requestId);
+    return 1 + depth(previous, seen);
+  };
+  return changes.map(change => [depth(change), change]).sort((a, b) => a[0] - b[0]).map(([, change]) => change);
+}
+
+/** Items with their unconfirmed changes laid over them, adds still on their way, and the changes that did not happen. */
+export function groceryView({ data, outbox, hidden }) {
+  const link = data?.link ?? null, items = data?.items ?? [];
+  const known = new Set((data?.changes ?? []).map(change => change.requestId));
+  const server = (data?.changes ?? []).filter(change => change.status !== "confirmed" && !hidden.includes(change.requestId));
+  const local = outbox.filter(entry => !known.has(entry.requestId));
+  const active = [
+    ...server.filter(change => change.status === "pending").map(change => ({ ...change, phase: "pending" })),
+    ...local.filter(entry => entry.phase !== "refused" && (!data || entry.linkId === link?.id)),
+  ];
+  const rows = items.map(item => {
+    const chain = inChainOrder(active.filter(change => change.itemId === item.id));
+    let shownTitle = item.title, shownDone = item.completed;
+    for (const change of chain) {
+      if (change.kind === "rename") shownTitle = change.title ?? shownTitle;
+      else shownDone = change.kind === "complete";
+    }
+    // `change` is the newest one Dan sees; a further edit follows it.
+    return { ...item, change: chain.at(-1), checking: chain.some(change => change.kind === "complete" || change.kind === "reopen"), shownTitle, shownDone };
+  });
+  const titleOf = change => change.title ?? items.find(item => item.id === change.itemId)?.title ?? "";
+  const applicable = change => change.kind === "add" || items.some(item => item.id === change.itemId);
+  const problems = [
+    ...server.filter(change => change.status !== "pending").map(change => ({
+      requestId: change.requestId, kind: change.kind, title: titleOf(change),
+      message: change.status === "uncertain" && change.kind === "add" ? "The iPhone could not confirm this. Check Apple Reminders before adding it again." : problemText[change.status],
+      // Adding again after an unknown outcome could put the item on the list twice.
+      retry: link?.status === "linked" && applicable(change) && !(change.status === "uncertain" && change.kind === "add"),
+    })),
+    ...local.filter(entry => entry.phase === "refused" || !!data && entry.linkId !== link?.id).map(entry => ({
+      requestId: entry.requestId, kind: entry.kind, title: titleOf(entry),
+      message: entry.phase === "refused" && entry.reason ? entry.reason : staleLink(link),
+      list: entry.linkId !== link?.id ? entry.listName : undefined,
+      retry: link?.status === "linked" && entry.linkId === link.id && applicable(entry),
+    })),
+  ];
+  return {
+    open: rows.filter(row => !row.completed),
+    done: rows.filter(row => row.completed),
+    adds: active.filter(change => change.kind === "add"),
+    problems,
+    waiting: active.length,
+  };
+}
+
+/** True when the item being renamed now shows something Dan had not seen when he started, so saving needs his word. */
+export function editOutdated(state) {
+  const edit = state.edit;
+  if (!edit) return false;
+  const view = groceryView(state);
+  const row = [...view.open, ...view.done].find(candidate => candidate.id === edit.itemId);
+  return !!row && (row.shownTitle !== edit.title || !!row.change && row.change.requestId !== edit.after);
+}
+
+/** Restores the sealed copy of an earlier run. An edit that was on its way may or may not have arrived, so it is sent again with the same id. */
+function restored(saved) {
+  if (!saved || saved.v !== 1) return null;
+  const data = saved.data ? parseGroceries(saved.data) : null;
+  const outbox = (Array.isArray(saved.outbox) ? saved.outbox : []).flatMap(entry =>
+    entry && groceryChangeBody(body(entry)) && ["waiting", "sending", "unconfirmed", "refused"].includes(entry.phase)
+      ? [{ ...entry, phase: entry.phase === "sending" ? "unconfirmed" : entry.phase }] : []);
+  return { data, readAt: data ? Number(saved.readAt) || 0 : 0, outbox, hidden: (Array.isArray(saved.hidden) ? saved.hidden : []).filter(id => typeof id === "string") };
+}
+
+/**
+ * One store per signed-in owner. A store of an earlier owner is stopped and its late answers are dropped.
+ * @param {{account?: string|null, api?: {workspace: (operation: string, input?: Record<string, unknown>) => Promise<any>}|null, newId?: () => string, now?: () => number,
+ *   online?: () => boolean, hidden?: () => boolean, timers?: {setTimeout: (run: () => void, ms: number) => any, clearTimeout: (id: any) => void}}} [options]
+ */
+export function createGroceryStore({ account = null, api = null, newId = () => crypto.randomUUID(), now = () => Date.now(),
+  online = () => typeof navigator === "undefined" || navigator.onLine !== false,
+  hidden = () => typeof document !== "undefined" && document.hidden,
+  timers = { setTimeout: (run, ms) => setTimeout(run, ms), clearTimeout: id => clearTimeout(id) } } = {}) {
+  /** @type {GrocerySnapshot} */
+  let state = { available: !!api && !!account, loaded: false, data: null, readAt: 0, saved: false, reading: false, refreshing: false, error: "",
+    unsupported: false, outbox: [], hidden: [], unkept: false, view: "tasks", viewDraft: null, addText: "", addLinkId: null, edit: null };
+  const listeners = new Set();
+  let life = 0, issued = 0, applied = 0, watchers = 0, failures = 0, woke = -Infinity, again = false;
+  let reading = null, flushing = null, retryTimer, pollTimer;
+  let writing = Promise.resolve(), written = "", unreadable = false;
+
+  function set(patch) {
+    state = { ...state, ...patch };
+    listeners.forEach(run => run());
+  }
+  const patchEntry = (requestId, patch) => set({ outbox: state.outbox.map(entry => entry.requestId === requestId ? { ...entry, ...patch } : entry) });
+
+  function persist() {
+    if (!state.available || !state.loaded) return Promise.resolve();
+    // A copy that could not be read is not overwritten: it may still hold edits.
+    if (unreadable) { if (!state.unkept) set({ unkept: true }); return Promise.resolve(); }
+    const value = { v: 1, data: state.data, readAt: state.readAt, outbox: state.outbox, hidden: state.hidden };
+    const text = JSON.stringify(value);
+    if (text === written) return writing;
+    written = text;
+    writing = writing.then(() => api.workspace("saveLocal", { owner: account, key: "grocery-edit", value })).then(
+      () => { if (state.unkept) set({ unkept: false }); },
+      () => { written = ""; set({ unkept: true }); });
+    return writing;
+  }
+
+  /** An answer from Jarvis. Anything it lists is its responsibility now, so this PC lets go of it. */
+  function apply(data, order) {
+    if (order <= applied) return;
+    applied = order;
+    const listed = new Set(data.changes.map(change => change.requestId));
+    set({ data, readAt: now(), saved: false, error: "", unsupported: false,
+      outbox: state.outbox.filter(entry => !listed.has(entry.requestId)),
+      hidden: state.hidden.filter(id => listed.has(id)) });
+    void persist();
+  }
+
+  function retryLater() {
+    if (retryTimer !== undefined) return;
+    const epoch = life;
+    retryTimer = timers.setTimeout(() => {
+      retryTimer = undefined;
+      if (epoch === life && online()) void read();
+    }, retryDelays[Math.min(failures++, retryDelays.length - 1)]);
+  }
+
+  function read() {
+    if (!state.available || !state.loaded) return Promise.resolve();
+    if (reading) { again = true; return reading; }
+    const epoch = life, order = ++issued;
+    set({ reading: true });
+    reading = (async () => {
+      try {
+        const value = await api.workspace("groceries", {});
+        if (epoch !== life) return;
+        if (value?.refused) {
+          set({ unsupported: true, error: "" });
+          return;
+        }
+        const data = parseGroceries(value);
+        if (!data) throw new Error("Jarvis returned an incomplete grocery list. Refresh to try again.");
+        apply(data, order);
+        failures = 0;
+        void flush();
+      } catch (error) {
+        if (epoch !== life) return;
+        set({ error: messageOf(error), saved: !!state.data });
+        if (state.outbox.some(sendable)) retryLater();
+      } finally {
+        if (epoch === life) {
+          reading = null;
+          set({ reading: false });
+          if (again) { again = false; void read(); }
+        }
+      }
+    })();
+    return reading;
+  }
+
+  function flush() {
+    if (flushing) return flushing;
+    const epoch = life;
+    flushing = (async () => {
+      while (epoch === life && state.loaded && !state.unsupported && online()) {
+        const entry = state.outbox.find(sendable);
+        if (!entry) return;
+        const link = state.data?.link;
+        const previous = entry.afterRequestId && state.outbox.find(other => other.requestId === entry.afterRequestId);
+        const followed = state.data?.changes.find(change => change.requestId === entry.afterRequestId)?.status;
+        // Never retarget: an edit made on one list is not sent to another, and a follow-up is not sent past a change that did not happen.
+        const stopped = state.data && link?.id !== entry.linkId ? staleLink(link)
+          : previous && previous.phase === "refused" || ["conflict", "failed", "uncertain"].includes(followed) ? brokenChain : "";
+        if (stopped) {
+          patchEntry(entry.requestId, { phase: "refused", reason: stopped });
+          void persist();
+          continue;
+        }
+        patchEntry(entry.requestId, { phase: "sending" });
+        await persist(); // The requestId is on this PC before it can reach Jarvis.
+        if (epoch !== life) return;
+        try {
+          const value = await api.workspace("groceryChange", body(entry));
+          if (epoch !== life) return;
+          if (value?.refused) {
+            patchEntry(entry.requestId, { phase: "refused", reason: refusalText(value.refused) });
+            void persist();
+            void read();
+            continue;
+          }
+          const data = parseGroceries(value);
+          if (!data) throw new Error("Jarvis returned an incomplete answer.");
+          set({ outbox: state.outbox.filter(other => other.requestId !== entry.requestId) });
+          apply(data, ++issued);
+          void persist();
+          failures = 0;
+        } catch (error) {
+          if (epoch !== life) return;
+          patchEntry(entry.requestId, { phase: "unconfirmed", reason: messageOf(error) });
+          void persist();
+          retryLater();
+          return;
+        }
+      }
+    })().finally(() => { if (epoch === life) flushing = null; });
+    return flushing;
+  }
+
+  function schedulePoll() {
+    if (pollTimer !== undefined) timers.clearTimeout(pollTimer);
+    pollTimer = undefined;
+    if (!watchers) return;
+    const fast = groceryView(state).waiting > 0 || now() - woke < 30000;
+    const epoch = life;
+    pollTimer = timers.setTimeout(() => {
+      pollTimer = undefined;
+      if (epoch !== life) return;
+      void (hidden() ? Promise.resolve() : read()).then(() => { if (epoch === life) schedulePoll(); });
+    }, fast ? 5000 : 30000);
+  }
+
+  /** Asks the iPhone to sync (best effort), then reads what Jarvis has. */
+  async function refresh() {
+    const epoch = life, link = state.data?.link;
+    set({ refreshing: true });
+    if (link && state.available) {
+      woke = now();
+      try {
+        const value = await api.workspace("groceryRefresh", { linkId: link.id });
+        const data = value && !value.refused ? parseGroceries(value) : null;
+        if (epoch === life && data) apply(data, ++issued);
+      } catch { /* The read below says what is wrong with the connection. */ }
+    }
+    if (epoch !== life) return;
+    await read();
+    if (epoch !== life) return;
+    set({ refreshing: false });
+    schedulePoll();
+  }
+
+  /** An open view with a list not synced for a minute asks the iPhone once; otherwise it just keeps polling. */
+  function freshen() {
+    const link = state.data?.link;
+    if (watchers && link?.status === "linked" && !state.saved && now() - woke > 60000 && now() - (link.syncedAt ? Date.parse(link.syncedAt) : 0) > 60000) void refresh();
+    else schedulePoll();
+  }
+
+  function rowOf(itemId) {
+    const { open, done } = groceryView(state);
+    return [...open, ...done].find(row => row.id === itemId);
+  }
+
+  /**
+   * Records one edit against the exact linked list and last confirmed item revision, then hands it to Jarvis.
+   * An edit of an item that already shows a pending change follows that change, because it is what Dan saw.
+   */
+  function submit(kind, { itemId, title } = {}) {
+    const link = state.data?.link;
+    if (!state.loaded || !link || link.status !== "linked") return false;
+    let row;
+    if (kind !== "add") {
+      row = rowOf(itemId);
+      if (!row) return false;
+    }
+    /** @type {GroceryEntry} */
+    const entry = { requestId: newId(), linkId: link.id, listName: link.name, kind, phase: "waiting",
+      ...(row ? { itemId: row.id, expectedRevision: row.revision, ...(row.change ? { afterRequestId: row.change.requestId } : {}) } : {}),
+      ...(title !== undefined ? { title } : {}) };
+    if (!groceryChangeBody(body(entry))) return false;
+    set({ outbox: [...state.outbox, entry] });
+    void persist();
+    void flush();
+    schedulePoll();
+    return true;
+  }
+
+  return {
+    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    snapshot: () => state,
+    async start() {
+      const epoch = ++life;
+      reading = flushing = null;
+      if (!state.available) { set({ loaded: true }); return; }
+      if (!state.loaded) {
+        try {
+          const saved = restored(await api.workspace("loadLocal", { owner: account, key: "grocery-edit" }));
+          if (epoch !== life) return;
+          set({ loaded: true, ...(saved ? { ...saved, saved: !!saved.data } : {}) });
+        } catch {
+          if (epoch !== life) return;
+          unreadable = true;
+          set({ loaded: true, error: "Grocery changes saved on this PC could not be read." });
+        }
+      }
+      if (watchers || state.outbox.some(sendable)) await read();
+      if (epoch === life) freshen();
+    },
+    stop() {
+      life++;
+      reading = flushing = null;
+      again = false;
+      for (const timer of [retryTimer, pollTimer]) if (timer !== undefined) timers.clearTimeout(timer);
+      retryTimer = pollTimer = undefined;
+    },
+    /** While a grocery view is open the list is kept fresh. */
+    watch() {
+      watchers++;
+      const epoch = life;
+      void read().then(() => { if (epoch === life) freshen(); });
+      return () => { watchers--; if (!watchers) schedulePoll(); };
+    },
+    /** Something may have changed: the window came back, the network did, or a Chat or Voice turn ended. */
+    wake() {
+      if (watchers || state.outbox.some(sendable)) void read();
+    },
+    read,
+    refresh,
+    /** @param {"tasks"|"groceries"} view @param {string|null} [draftId] the task open on the Tasks page when the view was chosen */
+    show(view, draftId = null) { set({ view, viewDraft: draftId }); },
+    setAddText(addText) {
+      set({ addText, addLinkId: addText && state.addText ? state.addLinkId : state.data?.link?.id ?? null });
+    },
+    add() {
+      const title = state.addText.trim();
+      if (!title || !submit("add", { title })) return false;
+      set({ addText: "", addLinkId: null });
+      return true;
+    },
+    startEdit(itemId) {
+      const row = rowOf(itemId);
+      if (row && state.data?.link?.status === "linked") set({ edit: { itemId, linkId: state.data.link.id, text: row.shownTitle, title: row.shownTitle, after: row.change?.requestId } });
+    },
+    setEditText(text) { if (state.edit) set({ edit: { ...state.edit, text } }); },
+    cancelEdit() { set({ edit: null }); },
+    /** Saves the rename. Something newer than what Dan opened is only replaced when `replace` says he saw it. */
+    saveEdit(replace = false) {
+      const edit = state.edit, row = edit && rowOf(edit.itemId);
+      if (!edit || !row) return false;
+      const title = edit.text.trim();
+      if (edit.text === edit.title || title === row.shownTitle) { set({ edit: null }); return true; }
+      if (!title || editOutdated(state) && !replace) return false;
+      if (!submit("rename", { itemId: row.id, title })) return false;
+      set({ edit: null });
+      return true;
+    },
+    /** An item removed from this list while it was being renamed can still be kept, as a new item Dan asks for. */
+    addEdit() {
+      const title = state.edit?.text.trim();
+      if (!title || state.edit?.linkId !== state.data?.link?.id || !submit("add", { title })) return false;
+      set({ edit: null });
+      return true;
+    },
+    toggle(itemId) {
+      const row = rowOf(itemId);
+      return !!row && submit(row.shownDone ? "reopen" : "complete", { itemId });
+    },
+    /** A change that did not happen is tried again as a new request against what is on screen now. */
+    retry(requestId) {
+      const problem = groceryView(state).problems.find(candidate => candidate.requestId === requestId);
+      if (!problem?.retry) return false;
+      const change = state.outbox.find(entry => entry.requestId === requestId) ?? state.data?.changes.find(candidate => candidate.requestId === requestId);
+      const local = state.outbox.filter(entry => entry.requestId !== requestId);
+      const hiddenIds = [...state.hidden, requestId];
+      const before = { outbox: state.outbox, hidden: state.hidden };
+      set({ outbox: local, hidden: hiddenIds });
+      const sent = submit(change.kind, { itemId: change.itemId, ...(change.kind === "add" || change.kind === "rename" ? { title: change.title } : {}) });
+      if (!sent) set(before);
+      void persist();
+      return sent;
+    },
+    dismiss(requestId) {
+      const local = state.outbox.filter(entry => entry.requestId !== requestId);
+      set(local.length === state.outbox.length ? { hidden: [...state.hidden, requestId] } : { outbox: local });
+      void persist();
+    },
+    /** Edits that exist only on this PC and Jarvis has not accepted. */
+    unsent: () => state.outbox.filter(entry => entry.phase !== "refused").length,
+  };
+}
