@@ -2008,7 +2008,37 @@ export interface FactoryOverviewItem {
   stale: boolean;
   /** Ready for Dan's test: tone `needs_dan`, shown blue rather than as a red decision; sent with `include=tests`. */
   awaitingTest?: true;
+  /** What to try and the revision a verdict applies to; only on a test item, with `verdicts=1`. */
+  test?: { revision: string; try?: string; expect?: string; build?: string };
+  /** Dan's current verdict on handled work, with `verdicts=1`. */
+  testVerdict?: FactoryTestVerdict;
+  /** What Dan wrote with his current failed verdict. Owner responses only; never part of a shared snapshot. */
+  testFeedback?: { reasons: FactoryTestReason[]; note?: string };
 }
+export const factoryTestVerdicts: readonly ['approved', 'failed'];
+export const factoryTestReasons: readonly ['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow'];
+export const factoryTestDeviceKeys: readonly ['iphone', 'windows', 'watch', 'backend', 'other'];
+export const factoryWorkingStageKeys: readonly ['coding', 'checks', 'review', 'release', 'other'];
+export type FactoryTestVerdict = typeof factoryTestVerdicts[number];
+export type FactoryTestReason = typeof factoryTestReasons[number];
+export type FactoryTestDeviceCounts = Record<typeof factoryTestDeviceKeys[number], number>;
+export type FactoryWorkingStageCounts = Record<typeof factoryWorkingStageKeys[number], number>;
+export interface FactoryTestVerdictRequest {
+  project: string;
+  revision: string;
+  requestId: string;
+  verdict: FactoryTestVerdict;
+  reasons: FactoryTestReason[];
+  note?: string;
+}
+export interface FactoryTestVerdictReceipt {
+  requestId: string;
+  verdict: FactoryTestVerdict;
+  issue: number;
+  project: string;
+}
+export function isFactoryTestVerdictRequest(value: unknown): value is FactoryTestVerdictRequest;
+export function isFactoryTestVerdictReceipt(value: unknown): value is FactoryTestVerdictReceipt;
 export interface FactoryOverviewDrift {
   kind: 'task_issue' | 'task_pull_request' | 'missed_event';
   issue: number | null;
@@ -2023,6 +2053,12 @@ export interface FactoryOverview {
   doneWindowHours: number;
   /** `awaitingTest` is the part of `needsDan` that only waits for his test; sent with `include=tests`. */
   counts: { needsDan: number; working: number; queued: number; done: number; total: number; awaitingTest?: number };
+  /** Test items by device, counted before truncation; with `verdicts=1`. */
+  testDevices?: FactoryTestDeviceCounts;
+  /** Working items by stage, counted before truncation; with `verdicts=1`. */
+  workingStages?: FactoryWorkingStageCounts;
+  /** Working items with failing checks by stage, each item once; with `verdicts=1`. */
+  workingFailing?: FactoryWorkingStageCounts;
   items: FactoryOverviewItem[];
   truncated: boolean;
   drift: FactoryOverviewDrift[];

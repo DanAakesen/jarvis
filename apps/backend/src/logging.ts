@@ -193,6 +193,7 @@ const events = new Set([
   'foundry.json_completion_failed',
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
+  'factory.test_verdict', 'factory.test_verdict_failed', 'factory.test_verdict_recovery_failed',
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'budget_alert.checked',
@@ -705,6 +706,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         Number(input.version) <= 1_000_000_000) fields.version = input.version;
     if (input.scope === 'all_projects') fields.scope = input.scope;
     if (safeRequestId(input.reqId)) fields.reqId = input.reqId;
+    return fields;
+  }
+  if (input.msg === 'factory.test_verdict') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.projectId === 'string' && /^[1-9]\d{0,18}$/u.test(input.projectId)) fields.projectId = input.projectId;
+    if (input.verdict === 'approved' || input.verdict === 'failed') fields.verdict = input.verdict;
+    if (['saved', 'unchanged', 'unconfirmed', 'replaced', 'rejected'].includes(input.outcome as string)) fields.outcome = input.outcome;
+    if (Number.isSafeInteger(input.attempts) && Number(input.attempts) >= 0 && Number(input.attempts) <= 1_000) {
+      fields.attempts = input.attempts;
+    }
     return fields;
   }
   if (input.msg === 'visual.path') {

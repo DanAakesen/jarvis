@@ -60,6 +60,7 @@ import {
 } from './issues.js';
 import { enrichTasksWithIssueLabels, registerFactoryBoardRoute } from './board.js';
 import { registerFactoryOverview } from './overview-service.js';
+import { registerTestVerdicts } from './test-verdicts.js';
 import { registerFactoryCleanupRoute } from './cleanup.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
@@ -145,7 +146,7 @@ export const factoryModule: BackendModule = {
   registerRoutes: async (app) => {
     registerReleaseViewRoutes(app);
     registerFactoryBoardRoute(app);
-    registerFactoryOverview(app);
+    registerTestVerdicts(app, registerFactoryOverview(app));
     registerFactoryCleanupRoute(app);
     app.get<{ Querystring: { refresh?: boolean } }>('/factory/repositories', {
       schema: {
