@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Preserve the layout of an opened email ([#2940](https://github.com/DanAakesen/jarvis/pull/2940))
+
+Opening or expanding an email should show its layout and load its pictures automatically. A sender can learn that a message was opened. Lists, search previews, background sync and collapsed messages must make no remote image requests. Links and downloads require a tap.
+
+### 2026-12-29 · Make hands-free Windows control through Live 1.2 a P0 priority ([#2942](https://github.com/DanAakesen/jarvis/pull/2942))
+
+Dan can walk away from the laptop and direct Jarvis by voice while it works across apps. Jarvis verifies the result and reports back aloud. The first goal is for every requested action to work in under four seconds from the end of a spoken command to its correct visible effect. Keep full duplex voice control and defer dedicated Stop testing until ordinary actions work reliably.
+
 ### 2026-12-29 · Keep web retries and delayed replies with the original request ([#2932](https://github.com/DanAakesen/jarvis/pull/2932))
 
 Keep a browser draft and its attachments with the account and request that created them. When a reply is lost, read the saved answer before retrying. Keep the same request identity for an exact retry. If History confirms an earlier send owned a queued file, hold the changed question for its author and explain how to attach the file again. Preserve the saved upload. Allow unrelated queued messages to proceed.
