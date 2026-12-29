@@ -500,6 +500,8 @@ public final class LivePeerSession {
     }
 
     private var continuationID: String?
+    /// The conversation the start under way asked to return to.
+    private var returningTo: String?
     private static let endsContinuedAfter: Set<LiveCode> = ["shutdown", "session_lost", "failed"]
 
     /// Work the broker keeps running without a media session: after a lost or replaced peer, and until it finishes,
@@ -532,13 +534,15 @@ public final class LivePeerSession {
     ) async {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
         // A dropped call's conversation is asked for by name. A return that does not get through leaves it with the host
-        // for Dan's next start; only the host saying it is gone (or revoked, or replaced) ends it.
+        // for Dan's next start; only the host saying it is gone (or revoked) ends it.
         let resume = continuableConversationID
         var onlyIfIdle = false
         generation += 1
         callSerial += 1
         let mine = generation
         let call = callSerial
+        returningTo = resume
+        defer { if callSerial == call { returningTo = nil } }
         identity = nil
         grant = nil
         awaitingGrant = []
@@ -1680,9 +1684,11 @@ public final class LivePeerSession {
 
     private func finish(_ end: LiveEnd, keeping: Keeping = .none, continuing: String? = nil) {
         guard phase == .connecting || acceptsAudio else { return }
-        // Set before the end is reported, so whoever hears it knows whether the next start is a return.
+        // Set before the end is reported, so whoever hears it knows whether the next start is a return. A call that took
+        // the place of a return still being set up may be running, so the next start only asks to return.
+        let replacedReturn = end.reason == "replaced" ? returningTo : nil
         continuationID = end.reconnectable
-            ? nil : continuing ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
+            ? nil : continuing ?? replacedReturn ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
         generation += 1
         media?.close()
         media = nil
