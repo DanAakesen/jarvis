@@ -3,13 +3,13 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const kinds = ["add", "rename", "complete", "reopen"];
 const changeStatuses = ["pending", "confirmed", "conflict", "uncertain", "failed"];
 const linkStatuses = ["linked", "needsAccess", "missing"];
-export const groceryTitleLimit = 1000;
 
 const isId = value => typeof value === "string" && uuid.test(value);
 // UUIDs are lowercase on the wire, so the same key never compares unequal.
 const lower = value => value.toLowerCase();
-const isRevision = value => typeof value === "string" && value.length > 0 && value.length <= 200;
-const isTitle = value => typeof value === "string" && value.length <= groceryTitleLimit && value.trim().length > 0;
+// Lengths are the server's rule: Windows never cuts a title short or refuses a row the iPhone could read.
+const isRevision = value => typeof value === "string" && value.length > 0;
+const isTitle = value => typeof value === "string" && value.trim().length > 0;
 const isObject = value => !!value && typeof value === "object" && !Array.isArray(value);
 
 /**

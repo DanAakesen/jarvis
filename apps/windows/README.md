@@ -161,6 +161,8 @@ In the widget, notes and tasks are edited in place (`src/library/WidgetLibrary.t
   iPhone** (hollow or dashed box) until Apple confirms it; further edits of that item stay possible and name the pending
   change they follow (`afterRequestId`). Conflicts, failures and refusals are listed under **Not saved** with Apply again
   or Dismiss; an add the iPhone could not confirm is never offered again. Lost access or a missing list turns editing off.
+  Windows sets no title length of its own: long titles are shown and renamed whole, and a title Jarvis refuses as too
+  long stays in **Not saved**. A full queue (`429`) keeps the edit on this PC and sends it later.
 - Settings → Apple Reminders shows the linked list, connection, last sync and waiting changes, and opens Groceries.
 
 Use `src/design/Buttons.tsx` for buttons, icon actions and dropdowns (`Button`, `IconButton`, `SelectField`), and the

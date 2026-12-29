@@ -6,10 +6,14 @@
 .jv-grocery .jv-check:disabled, .jv-grocery .jv-task__open:disabled { opacity: .55; cursor: not-allowed; }
 .jv-grocery .jv-task__meta svg { flex: none; width: 12px; height: 12px; }
 .jv-grocery__edit { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; }
-.jv-grocery__edit .jv-field { min-width: 140px; }
+.jv-grocery__edit .jv-field { min-width: 140px; height: auto; min-height: var(--size-control); }
+.jv-grocery__edit textarea { flex: 1; min-width: 0; max-height: 8lh; padding: var(--space-1) 0; border: 0; outline: 0; background: transparent; color: var(--ink); font: inherit; font-size: 13px; resize: none; field-sizing: content; }
+/* A long title is shown whole. */
+.jv-grocery .jv-task .jv-task__title { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+.jv-grocery .jv-task__open { flex-direction: column; align-items: flex-start; justify-content: center; gap: 0; padding-block: var(--space-1); }
 .jv-grocery__slot { flex: none; width: 16px; height: 16px; display: grid; place-items: center; color: var(--ink-faint); }
 .jv-grocery__text { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: var(--space-1) 0; }
-.jv-grocery__why { font-size: 12px; color: var(--ink-muted); }
+.jv-grocery__why { font-size: 12px; color: var(--ink-muted); overflow-wrap: anywhere; }
 .jv-grocery__problem > svg { flex: none; width: 16px; height: 16px; color: var(--critical); }
 .jv-grocery__banner { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0; padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--ink-muted); }
 .jv-grocery__banner > svg { flex: none; width: 14px; height: 14px; color: var(--caution); }

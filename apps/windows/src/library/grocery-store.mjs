@@ -19,24 +19,14 @@ const problemText = {
   uncertain: "The iPhone could not confirm this.",
 };
 const staleLink = link => link ? "The linked list changed, so this was not sent." : "The list was unlinked, so this was not sent.";
-const brokenChain = "The change before it was not applied, so this was not sent.";
-function refusalText({ status, message }) {
-  if (status === 409 || status === 410 || status === 404) return "The list or item changed, so Jarvis did not take this.";
-  if (status === 413) return "Too large for Jarvis to take.";
-  return message && message.length > 3 ? message : "Jarvis did not accept this change.";
-}
-
-/** A follow-up edit is laid over the change it follows, whatever order they are listed in. */
-function inChainOrder(changes) {
-  const byId = new Map(changes.map(change => [change.requestId, change]));
-  const depth = (change, seen = new Set()) => {
-    const previous = byId.get(change.afterRequestId);
-    if (!previous || seen.has(change.requestId)) return 0;
-    seen.add(change.requestId);
-    return 1 + depth(previous, seen);
-  };
-  return changes.map(change => [depth(change), change]).sort((a, b) => a[0] - b[0]).map(([, change]) => change);
-}
+const brokenChain = "The change before it did not go through, so this was not sent.";
+const tooLong = "Too long for Jarvis, so it was not saved.";
+const refusals = {
+  grocery_link_changed: "The linked list changed, so this was not sent.",
+  grocery_payload_too_large: tooLong,
+};
+const refusalText = ({ status, message }) => refusals[message] ?? (status === 413 ? tooLong : "Jarvis did not accept this change.");
+const queueFull = "The iPhone has too many changes waiting. This PC keeps the rest and sends them when there is room.";
 
 /** Items with their unconfirmed changes laid over them, adds still on their way, and the changes that did not happen. */
 export function groceryView({ data, outbox, hidden }) {
@@ -44,12 +34,13 @@ export function groceryView({ data, outbox, hidden }) {
   const known = new Set((data?.changes ?? []).map(change => change.requestId));
   const server = (data?.changes ?? []).filter(change => change.status !== "confirmed" && !hidden.includes(change.requestId));
   const local = outbox.filter(entry => !known.has(entry.requestId));
+  // In Jarvis' queue order, with what it does not have yet after it: the last one for a row is the one a new edit follows.
   const active = [
     ...server.filter(change => change.status === "pending").map(change => ({ ...change, phase: "pending" })),
     ...local.filter(entry => entry.phase !== "refused" && (!data || entry.linkId === link?.id)),
   ];
   const rows = items.map(item => {
-    const chain = inChainOrder(active.filter(change => change.itemId === item.id));
+    const chain = active.filter(change => change.itemId === item.id);
     let shownTitle = item.title, shownDone = item.completed;
     for (const change of chain) {
       if (change.kind === "rename") shownTitle = change.title ?? shownTitle;
@@ -115,7 +106,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
   let state = { available: !!api && !!account, loaded: false, data: null, readAt: 0, saved: false, reading: false, refreshing: false, error: "",
     unsupported: false, outbox: [], hidden: [], unkept: false, view: "tasks", viewDraft: null, addText: "", addLinkId: null, edit: null };
   const listeners = new Set();
-  let life = 0, issued = 0, applied = 0, watchers = 0, failures = 0, woke = -Infinity, again = false;
+  let life = 0, issued = 0, applied = 0, watchers = 0, failures = 0, woke = -Infinity, again = false, held = false;
   let reading = null, flushing = null, retryTimer, pollTimer;
   let writing = Promise.resolve(), written = "", unreadable = false;
 
@@ -150,11 +141,14 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     void persist();
   }
 
-  function retryLater() {
+  /** `hold` keeps polls from resending before the back-off has passed, after a send was not taken. */
+  function retryLater(hold = false) {
+    held ||= hold;
     if (retryTimer !== undefined) return;
     const epoch = life;
     retryTimer = timers.setTimeout(() => {
       retryTimer = undefined;
+      held = false;
       if (epoch === life && online()) void read();
     }, retryDelays[Math.min(failures++, retryDelays.length - 1)]);
   }
@@ -169,13 +163,13 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
         const value = await api.workspace("groceries", {});
         if (epoch !== life) return;
         if (value?.refused) {
-          set({ unsupported: true, error: "" });
+          set({ unsupported: true, error: "", saved: !!state.data });
           return;
         }
         const data = parseGroceries(value);
         if (!data) throw new Error("Jarvis returned an incomplete grocery list. Refresh to try again.");
         apply(data, order);
-        failures = 0;
+        if (!state.outbox.some(sendable)) failures = 0;
         void flush();
       } catch (error) {
         if (epoch !== life) return;
@@ -196,7 +190,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     if (flushing) return flushing;
     const epoch = life;
     flushing = (async () => {
-      while (epoch === life && state.loaded && !state.unsupported && online()) {
+      while (epoch === life && state.loaded && !state.unsupported && !held && online()) {
         const entry = state.outbox.find(sendable);
         if (!entry) return;
         const link = state.data?.link;
@@ -217,6 +211,15 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
           const value = await api.workspace("groceryChange", body(entry));
           if (epoch !== life) return;
           if (value?.refused) {
+            const { status } = value.refused;
+            // A full queue, or a server without the route, stored nothing: the edit stays here and goes later.
+            if (status === 429 || status === 404 || status === 501) {
+              patchEntry(entry.requestId, { phase: "waiting", reason: status === 429 ? queueFull : "" });
+              if (status !== 429) set({ unsupported: true, saved: !!state.data });
+              void persist();
+              retryLater(true);
+              return;
+            }
             patchEntry(entry.requestId, { phase: "refused", reason: refusalText(value.refused) });
             void persist();
             void read();
@@ -232,7 +235,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
           if (epoch !== life) return;
           patchEntry(entry.requestId, { phase: "unconfirmed", reason: messageOf(error) });
           void persist();
-          retryLater();
+          retryLater(true);
           return;
         }
       }
@@ -256,6 +259,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
   /** Asks the iPhone to sync (best effort), then reads what Jarvis has. */
   async function refresh() {
     const epoch = life, link = state.data?.link;
+    held = false;
     set({ refreshing: true });
     if (link && state.available) {
       woke = now();
@@ -301,6 +305,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
       ...(row ? { itemId: row.id, expectedRevision: row.revision, ...(row.change ? { afterRequestId: row.change.requestId } : {}) } : {}),
       ...(title !== undefined ? { title } : {}) };
     if (!groceryChangeBody(body(entry))) return false;
+    held = false;
     set({ outbox: [...state.outbox, entry] });
     void persist();
     void flush();
@@ -314,6 +319,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     async start() {
       const epoch = ++life;
       reading = flushing = null;
+      held = false;
       if (!state.available) { set({ loaded: true }); return; }
       if (!state.loaded) {
         try {
@@ -345,6 +351,7 @@ export function createGroceryStore({ account = null, api = null, newId = () => c
     },
     /** Something may have changed: the window came back, the network did, or a Chat or Voice turn ended. */
     wake() {
+      held = false;
       if (watchers || state.outbox.some(sendable)) void read();
     },
     read,

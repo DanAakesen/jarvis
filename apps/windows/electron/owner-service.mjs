@@ -458,8 +458,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, mailPict
       : operation==="homeBriefing" ? [404,405,429,501,503] : operation==="homeBriefingStatus" ? [404,405,429,501,503] : operation==="homeBriefingFeedback"||operation==="homeBriefingRefresh" ? [400,404,405,409,429,503]
       // The ceiling is written once: a stale revision is a 409 the page answers with one read, and nothing here repeats the write.
       : operation==="homeBriefingSettings" ? [400,404,405,409,422,429,503]
-      // A grocery edit Jarvis refuses (stale link or item) is an answer the page shows; anything unanswered stays unconfirmed and is retried with the same requestId.
-      : operation==="groceries" ? [404,501] : operation==="groceryRefresh" ? [400,404,409,501,503] : operation==="groceryChange" ? [400,404,409,410,413,422,501]
+      // A grocery edit Jarvis refuses (stale link, too large, full queue) is an answer the page shows; anything unanswered stays unconfirmed and is retried with the same requestId.
+      : operation==="groceries" ? [404,501] : operation==="groceryRefresh" ? [400,404,409,501,503] : operation==="groceryChange" ? [400,404,409,413,429,501]
       // An older server has no GitHub usage route; the page says so instead of showing a failure.
       : operation==="githubUsage" ? [404,405,501]
       // Owner controls an older server may not have yet. The page tells "not on this server" (404) from "try again" (503) from "not allowed" (403).

@@ -27,7 +27,7 @@ function world() {
       jarvis.calls.push({ operation, input: structuredClone(input) });
       if (!jarvis.online) throw offline();
       if (operation === "groceryChange") {
-        if (input.linkId !== jarvis.link?.id) return { refused: { status: 409, message: "" } };
+        if (input.linkId !== jarvis.link?.id) return { refused: { status: 409, message: "grocery_link_changed" } };
         if (!jarvis.changes.some(change => change.requestId === input.requestId)) jarvis.changes.push({ ...input, status: "pending" });
         if (jarvis.loseAck) { jarvis.loseAck = false; throw offline(); }
       }
@@ -228,12 +228,48 @@ test("a refusal from Jarvis is shown, not repeated, and nothing that followed it
   await settle();
   jarvis.online = true;
   const real = jarvis.workspace;
-  jarvis.workspace = async (operation, input) => operation === "groceryChange" ? (jarvis.calls.push({ operation, input }), { refused: { status: 409, message: "" } }) : real(operation, input);
+  jarvis.workspace = async (operation, input) => operation === "groceryChange" ? (jarvis.calls.push({ operation, input }), { refused: { status: 409, message: "grocery_link_changed" } }) : real(operation, input);
   store.wake();
   await settle();
   assert.equal(jarvis.sent().length, 1);
-  assert.deepEqual(view(store).problems.map(problem => problem.message.split(" ").slice(0, 3).join(" ")), ["The list or", "The change before"]);
+  assert.deepEqual(view(store).problems.map(problem => problem.message.split(" ").slice(0, 3).join(" ")), ["The linked list", "The change before"]);
   assert.equal(row(store, MILK).change, undefined);
+  store.close();
+});
+
+test("a full queue keeps the edit on this PC and waits out the back-off before sending it again", async () => {
+  const jarvis = world(), store = await open(jarvis);
+  const real = jarvis.workspace;
+  let full = true;
+  jarvis.workspace = async (operation, input) => operation === "groceryChange" && full
+    ? (jarvis.calls.push({ operation, input }), { refused: { status: 429, message: "grocery_queue_full" } }) : real(operation, input);
+  store.toggle(MILK);
+  await settle();
+  await sync(store);
+  await sync(store);
+  assert.equal(jarvis.sent().length, 1, "a poll does not resend into a full queue");
+  assert.equal(row(store, MILK).change.phase, "waiting");
+  assert.match(row(store, MILK).change.reason, /too many changes waiting/);
+  assert.deepEqual(view(store).problems, []);
+  full = false;
+  store.timers.findLast(timer => timer.ms === 3000).run();
+  await settle();
+  assert.equal(jarvis.sent()[1].requestId, jarvis.sent()[0].requestId);
+  assert.equal(row(store, MILK).change.phase, "pending");
+  store.close();
+});
+
+test("a long title and a long revision are shown and edited whole, and the edit stays on its row", async () => {
+  const jarvis = world(), long = "Oat milk, the unsweetened one ".repeat(100).trim();
+  Object.assign(jarvis.items[0], { title: long, revision: "v".repeat(500) });
+  const store = await open(jarvis);
+  assert.equal(row(store, MILK).title, long);
+  store.startEdit(MILK);
+  store.setEditText(long + " (2 cartons)");
+  assert.equal(store.saveEdit(), true);
+  await settle();
+  const [sent] = jarvis.sent();
+  assert.deepEqual([sent.kind, sent.itemId, sent.expectedRevision, sent.title], ["rename", MILK, "v".repeat(500), long + " (2 cartons)"]);
   store.close();
 });
 

@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ArrowClockwise, Check, CheckCircle, Clock, Plus, ShoppingCart, WarningCircle } from "@phosphor-icons/react";
-import { groceryTitleLimit } from "../../shared/groceries.mjs";
 import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
 import { Pane, Row, Section } from "../settings/parts";
@@ -47,9 +46,13 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
   const { data, edit } = state;
   const link = data?.link ?? null;
   const view = groceryView(state);
-  const editable = state.loaded && link?.status === "linked";
+  const editable = state.loaded && link?.status === "linked" && !state.unsupported;
   const outdated = editOutdated(state);
   const orphan = edit && data && ![...view.open, ...view.done].some(row => row.id === edit.itemId) ? edit : null;
+  // The iPhone sends no rows for a list it cannot read, so waiting changes are counted instead.
+  const unreadable = !!link && link.status !== "linked";
+  const stillWaiting = view.waiting ? " " + view.waiting + (view.waiting === 1 ? " change is" : " changes are") + " still waiting." : "";
+  const blocked = state.outbox.find(entry => entry.phase === "waiting" && entry.reason)?.reason;
 
   // Saving or cancelling a rename returns the keyboard to its row.
   const edited = useRef(edit?.itemId);
@@ -68,13 +71,14 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
         <Check weight="bold" aria-hidden="true" /></button>
       {editing ? <form className="jv-grocery__edit" onSubmit={event => { event.preventDefault(); groceries.saveEdit(outdated); }}
         onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); groceries.cancelEdit(); } }}>
-        <label className="jv-field jv-grow"><input autoFocus aria-label={"New name for " + label} maxLength={groceryTitleLimit} value={editing.text} onChange={event => groceries.setEditText(event.target.value)} /></label>
+        <label className="jv-field jv-grow"><textarea autoFocus rows={1} aria-label={"New name for " + label} value={editing.text} onChange={event => groceries.setEditText(event.target.value)}
+          onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} /></label>
         {outdated && <span className="jv-grocery__why" role="status">{item.shownTitle !== editing.title ? "Now “" + named(item.shownTitle) + "”." : "Changed meanwhile."}</span>}
         <button type="submit" className="jv-btn jv-btn--sm jv-btn--primary" disabled={!editable || !editing.text.trim()}>{outdated ? "Replace" : "Save"}</button>
         <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => groceries.cancelEdit()}>Cancel</button>
       </form> : <button type="button" className="jv-task__open" data-grocery={item.id} disabled={!editable} aria-label={"Rename " + label} title="Rename" onClick={() => groceries.startEdit(item.id)}>
-        <span className="jv-task__title jv-trunc">{label}</span>
-        {item.shownTitle !== item.title && <span className="jv-task__meta jv-trunc">Apple has “{named(item.title)}”</span>}
+        <span className="jv-task__title">{label}</span>
+        {item.shownTitle !== item.title && <span className="jv-grocery__why">Apple has “{named(item.title)}”</span>}
       </button>}
       {change && !editing && <span className="jv-task__meta" id={meta}><Clock aria-hidden="true" />{phaseText[change.phase as keyof typeof phaseText]}</span>}
     </div>;
@@ -86,14 +90,15 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
   const list = <>
     {!state.available && <p className="jv-grocery__banner">Sign in from the Windows app to see your grocery list.</p>}
     {state.unsupported && <p className="jv-grocery__banner" role="status">This Jarvis server does not offer Apple Reminders yet.</p>}
-    {link?.status === "needsAccess" && <p className="jv-grocery__banner" role="status"><WarningCircle aria-hidden="true" />The iPhone cannot read Reminders. {chooseOnIphone} Editing is off until then.</p>}
-    {link?.status === "missing" && <p className="jv-grocery__banner" role="status"><WarningCircle aria-hidden="true" />“{link.name}” is no longer in Apple Reminders. {chooseOnIphone} Editing is off until then.</p>}
+    {link?.status === "needsAccess" && <p className="jv-grocery__banner" role="status"><WarningCircle aria-hidden="true" /><span>The iPhone cannot read Reminders. {chooseOnIphone} Editing is off until then.{stillWaiting}</span></p>}
+    {link?.status === "missing" && <p className="jv-grocery__banner" role="status"><WarningCircle aria-hidden="true" /><span>“{link.name}” is no longer in Apple Reminders. {chooseOnIphone} Editing is off until then.{stillWaiting}</span></p>}
+    {blocked && <p className="jv-grocery__banner" role="status"><Clock aria-hidden="true" /><span>{blocked}</span></p>}
     {state.error ? <div className="jv-grocery__banner" role="alert"><WarningCircle aria-hidden="true" /><span>{state.error}{state.saved ? " Showing the list as of " + at(state.readAt) + "." : ""}</span>
       <button type="button" className="jv-btn jv-btn--sm" disabled={state.reading} onClick={() => void groceries.read()}>Retry</button></div>
       : !online && state.available && <p className="jv-grocery__banner" role="status">Offline. Changes stay on this PC and are sent when you reconnect.</p>}
     {state.unkept && !!groceries.unsent() && <p className="jv-grocery__banner" role="alert">Changes could not be saved on this PC. Keep Jarvis open until they are sent.</p>}
-    {orphan && <div className="jv-grocery__banner" role="status"><span>{orphan.linkId !== link?.id ? "The linked list changed, so “" + named(orphan.title) + "” was not renamed." : "“" + named(orphan.title) + "” is no longer on the list."} You typed “{orphan.text}”.</span>
-      {orphan.linkId === link?.id && <button type="button" className="jv-btn jv-btn--sm" disabled={!editable} onClick={() => groceries.addEdit()}>Add as new item</button>}
+    {orphan && <div className="jv-grocery__banner" role="status"><span>{orphan.linkId !== link?.id ? "The linked list changed, so “" + named(orphan.title) + "” was not renamed." : unreadable ? "“" + named(orphan.title) + "” cannot be renamed until the list can be read." : "“" + named(orphan.title) + "” is no longer on the list."} You typed “{orphan.text}”.</span>
+      {orphan.linkId === link?.id && !unreadable && <button type="button" className="jv-btn jv-btn--sm" disabled={!editable} onClick={() => groceries.addEdit()}>Add as new item</button>}
       <button type="button" className="jv-btn jv-btn--sm jv-btn--ghost" onClick={() => groceries.cancelEdit()}>Cancel</button></div>}
     {!!view.problems.length && <div role="group" aria-label="Not saved"><div className="jv-ghead"><span>Not saved</span><span className="jv-count">{view.problems.length}</span></div>
       {view.problems.map(problem => <div className="jv-task jv-grocery__problem" key={problem.requestId}>
@@ -105,7 +110,7 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
       </div>)}</div>}
     {view.adds.map(change => <div className="jv-task is-pending" key={change.requestId}>
       <span className="jv-grocery__slot" aria-hidden="true"><Plus size={12} /></span>
-      <span className="jv-task__open"><span className="jv-task__title jv-trunc">{named(change.title ?? "")}</span></span>
+      <span className="jv-task__open"><span className="jv-task__title">{named(change.title ?? "")}</span></span>
       <span className="jv-task__meta"><Clock aria-hidden="true" />{phaseText[change.phase as keyof typeof phaseText]}</span>
     </div>)}
     {view.open.map(row)}
@@ -114,11 +119,11 @@ export function GroceryList({ groceries, compact = false }: { groceries: Groceri
       {(allDone ? view.done : view.done.slice(0, doneShown)).map(row)}</div>}
     {!state.loaded || !data && state.reading ? <Loading rows={4} />
       : data && !link ? <div className="jv-empty"><ShoppingCart aria-hidden="true" /><strong>No grocery list linked</strong><span>{chooseOnIphone}</span></div>
-      : link && !view.open.length && !view.done.length && !view.adds.length && <div className="jv-empty"><CheckCircle aria-hidden="true" /><strong>Nothing on the list</strong></div>}
+      : link?.status === "linked" && !view.open.length && !view.done.length && !view.adds.length && <div className="jv-empty"><CheckCircle aria-hidden="true" /><strong>Nothing on the list</strong></div>}
   </>;
   const moved = !!state.addText && !!link && state.addLinkId !== link.id;
   const canAdd = editable && !!state.addText.trim();
-  const input = <input placeholder={link ? "Add to " + link.name : "Add an item"} aria-label="New grocery item" maxLength={groceryTitleLimit} disabled={!editable}
+  const input = <input placeholder={link ? "Add to " + link.name : "Add an item"} aria-label="New grocery item" disabled={!editable}
     value={state.addText} onChange={event => groceries.setAddText(event.target.value)} />;
   const add = link && <>
     {moved && <p className="jv-lib-note" role="status">You typed this while another list was linked. Add puts it on “{link.name}”.</p>}
