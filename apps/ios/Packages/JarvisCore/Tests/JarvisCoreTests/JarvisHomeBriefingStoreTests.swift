@@ -1170,6 +1170,105 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(sent, [])
     }
 
+    /// What the app's lapsed sign-in does before the request that found it out throws: it disconnects the store.
+    private func lapse(_ store: JarvisHomeBriefingStore) -> @MainActor @Sendable () -> Void {
+        { [store] in store.disconnect() }
+    }
+
+    func testALapseFoundByTheStoresOwnRequestKeepsReceiptsForTheSameSignIn() async throws {
+        for foundByARead in [false, true] {
+            let (defaults, suite) = seenDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let required = JarvisClientError.signInRequired
+            let reader = FakeBriefingReader(
+                reads: [pair(), .failure(required)],
+                seeing: foundByARead ? [.failure(JarvisClientError.networkFailure)] : [.failure(required)])
+            let store = store(reader, defaults: defaults)
+            await store.reload()
+            let account = store.account
+            if foundByARead {
+                store.markSeen(ref("a"))
+                await store.settleSeen()
+                await reader.beforeNextAnswer(lapse(store))
+                await store.reload()
+            } else {
+                await reader.beforeNextAnswer(lapse(store))
+                store.markSeen(ref("a"))
+                await store.settleSeen()
+                await settle { !store.isConnected }
+                for _ in 0..<50 { await Task.yield() }
+            }
+            XCTAssertNil(store.signedInAccount, "signed out while lapsed")
+
+            // The app can start again without a session, and the Watch can still deliver what it queued.
+            store.disconnect()
+            let receipt = try XCTUnwrap(account.map { JarvisHomeSeenReceipt(account: $0, ref: ref("b")) })
+            await store.receive(receipt)
+
+            let back = FakeBriefingReader(reads: [pair()])
+            store.connect(back)
+            XCTAssertEqual(store.account, account)
+            await store.reload()
+            await store.settleSeen()
+            let sent = await back.seen
+            XCTAssertEqual(sent, [ref("a"), ref("b")], "found by a read: \(foundByARead)")
+        }
+    }
+
+    func testASignOutDiscardsWhatALapseOrAnEarlierOwnerLeft() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let reader = FakeBriefingReader(reads: [pair()], seeing: [.failure(JarvisClientError.signInRequired)])
+        let store = store(reader, defaults: defaults)
+        await store.reload()
+        await reader.beforeNextAnswer(lapse(store))
+        store.markSeen(ref("a"))
+        await settle { !store.isConnected }
+        for _ in 0..<50 { await Task.yield() }
+
+        // Back in, then signed out before anything could be sent: nothing waits for the next sign-in.
+        let offline = FakeBriefingReader(reads: [pair()], seeing: [.failure(JarvisClientError.networkFailure)])
+        store.connect(offline)
+        let account = store.account
+        await store.reload()
+        await store.settleSeen()
+        store.disconnect()
+        let next = FakeBriefingReader(reads: [pair()])
+        store.connect(next)
+        XCTAssertNotEqual(store.account, account)
+        await store.reload()
+        await store.settleSeen()
+        let sent = await next.seen
+        XCTAssertEqual(sent, [])
+    }
+
+    func testARefusedSignInKeepsTheReceiptWithoutRepeatingAndAnotherOwnerDropsIt() async {
+        let required = Result<JarvisHomeBriefingClient.Seeing, Error>.failure(JarvisClientError.signInRequired)
+        let reader = FakeBriefingReader(
+            reads: [pair(), pair(), pair()],
+            seeing: [required, required, .failure(JarvisClientError.notOwner)])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        var seen = await reader.seen
+        XCTAssertEqual(seen.count, 1, "kept, and not repeated until a read succeeds")
+
+        for _ in 0..<2 {
+            await store.reload()
+            await store.settleSeen()
+        }
+        seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a"), ref("a"), ref("a")])
+        await store.reload()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        seen = await reader.seen
+        XCTAssertEqual(seen.count, 3, "not the owner: dropped for good")
+    }
+
     func testAWatchReceiptCountsOnlyForTheSignInThatShowedItEvenWhileTheAppStarts() async throws {
         let (defaults, suite) = seenDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1558,8 +1657,19 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
 
     func holdReads() { readsOpen = false }
 
+    private var answering: (@MainActor @Sendable () -> Void)?
+
+    func beforeNextAnswer(_ run: @escaping @MainActor @Sendable () -> Void) { answering = run }
+
+    private func runBeforeAnswer() async {
+        guard let run = answering else { return }
+        answering = nil
+        await run()
+    }
+
     func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing {
         seen.append(JarvisHomeBriefingRef(id: id, revision: expectedRevision))
+        await runBeforeAnswer()
         return seeing.isEmpty ? .recorded : try seeing.removeFirst().get()
     }
 
@@ -1577,6 +1687,7 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
 
     func read() async throws -> JarvisHomeBriefingClient.Reading {
         readCount += 1
+        await runBeforeAnswer()
         if !readsOpen { await withCheckedContinuation { readGate.append($0) } }
         guard !reads.isEmpty else { throw JarvisClientError.networkFailure }
         return try reads.removeFirst().get()
