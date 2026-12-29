@@ -9,6 +9,7 @@ private actor FakeGmail: JarvisMailAdapter {
         var labels: Set<String>
         var from = "maja@example.com"
         var isPending = false
+        var at = "2026-12-28T09:24:00Z"
     }
 
     struct Conversation {
@@ -48,6 +49,34 @@ private actor FakeGmail: JarvisMailAdapter {
     private var failsLabels = false
     private var holdsNextLabels = false
     private var isHoldingLabels = false
+    /// Every list request in order, as "inbox:all" or "inbox:unread"; " gmail" for a direct read.
+    private(set) var listReads: [String] = []
+    private(set) var statusReads = 0
+    private var heldLists: Set<String> = []
+    private var failsLists = false
+
+    /// The named list answers with what was true when asked, once released.
+    func holdList(_ name: String) { heldLists.insert(name) }
+    func releaseList(_ name: String) { heldLists.remove(name) }
+    func failLists(_ value: Bool) { failsLists = value }
+    func clearListReads() { listReads = [] }
+
+    private func listed(_ name: String, _ answer: () throws -> JarvisMailPage) async throws -> JarvisMailPage {
+        listReads.append(name)
+        let page = try answer()
+        if failsLists { throw JarvisMailError(.server, message: "Mail could not be read.") }
+        let key = name.replacingOccurrences(of: " gmail", with: "")
+        while heldLists.contains(key) { try await Task.sleep(for: .milliseconds(5)) }
+        return page
+    }
+
+    private func name(_ place: JarvisMailPlace, _ unreadOnly: Bool) -> String {
+        let folder = switch place {
+        case .folder(let folder): folder.rawValue
+        case .label(let id): id
+        }
+        return folder + (unreadOnly ? ":unread" : ":all")
+    }
 
     /// Short list pages, to spread conversations over several of them.
     func paginate(_ size: Int) { rowsPerPage = size }
@@ -134,7 +163,7 @@ private actor FakeGmail: JarvisMailAdapter {
         let labels = Set(value.messages.flatMap(\.labels))
         let last = value.messages.last!
         return ["threadId": id, "messageId": last.id, "revision": revision(id, value), "subject": "Subject \(id)",
-                "snippet": "Hi", "from": ["email": last.from, "name": "Maja"], "at": "2026-12-28T09:24:00Z",
+                "snippet": "Hi", "from": ["email": last.from, "name": "Maja"], "at": last.at,
                 "labelIds": Array(labels), "unread": labels.contains("UNREAD"), "starred": labels.contains("STARRED"),
                 "important": false, "hasAttachments": false, "count": value.messages.count]
     }
@@ -188,6 +217,7 @@ private actor FakeGmail: JarvisMailAdapter {
     }
 
     func status() async throws -> JarvisMailStatus {
+        statusReads += 1
         try online()
         let all = ["read", "modify", "labels", "drafts", "send", "attachments", "assist"]
         return try decode(JarvisMailStatus.self, [
@@ -218,18 +248,25 @@ private actor FakeGmail: JarvisMailAdapter {
 
     func threads(_ query: JarvisMailThreadsQuery) async throws -> JarvisMailPage {
         try online()
-        return try page(conversations, query.place, unreadOnly: query.search == "is:unread", complete: false,
-                        cursor: query.cursor)
+        let unreadOnly = query.search == "is:unread"
+        return try await listed(name(query.place, unreadOnly) + " gmail") {
+            try page(conversations, query.place, unreadOnly: unreadOnly, complete: false, cursor: query.cursor)
+        }
     }
 
     func home(_ filter: JarvisMailHomeFilter, cursor: String?, limit: Int) async throws -> JarvisMailPage {
         try online()
-        return try page(conversations, .folder(.inbox), unreadOnly: filter == .unread, complete: false, cursor: cursor)
+        let unreadOnly = filter == .unread
+        return try await listed(name(.folder(.inbox), unreadOnly) + " gmail") {
+            try page(conversations, .folder(.inbox), unreadOnly: unreadOnly, complete: false, cursor: cursor)
+        }
     }
 
-    func savedPage(_ place: JarvisMailPlace, unreadOnly: Bool, cursor: String?) throws -> JarvisMailPage {
+    func savedPage(_ place: JarvisMailPlace, unreadOnly: Bool, cursor: String?) async throws -> JarvisMailPage {
         try online()
-        return try page(savedCopy ?? conversations, place, unreadOnly: unreadOnly, complete: true, cursor: cursor)
+        return try await listed(name(place, unreadOnly)) {
+            try page(savedCopy ?? conversations, place, unreadOnly: unreadOnly, complete: true, cursor: cursor)
+        }
     }
 
     func detail(threadId: String, messageId: String?) async throws -> JarvisMailDetail {
@@ -394,6 +431,20 @@ private actor FakeGmail: JarvisMailAdapter {
     }
 }
 
+private final class SavedInbox: JarvisMailSnapshotKeeping, @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: JarvisMailSnapshot?
+    func load() async -> JarvisMailSnapshot? { lock.withLock { snapshot } }
+    func save(_ value: JarvisMailSnapshot) async { lock.withLock { snapshot = value } }
+}
+
+private final class Clock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = Date()
+    var now: Date { lock.withLock { value } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { value.addTimeInterval(seconds) } }
+}
+
 private final class MemorySends: JarvisMailPendingSendStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [JarvisMailPendingSend] = []
@@ -431,6 +482,241 @@ final class JarvisMailStoreTests: XCTestCase {
 
     private func row(_ store: JarvisMailStore, _ id: String) throws -> JarvisMailRow {
         try XCTUnwrap(store.rows.first { $0.threadId == id })
+    }
+
+    private func unconnected(_ gmail: FakeGmail, clock: Clock = Clock(),
+                             snapshots: SavedInbox? = nil) -> JarvisMailStore {
+        let backend = JarvisMailBackend(status: { try await gmail.status() },
+                                        adapter: { $0 == gmail.accountId ? gmail : FakeGmail(accountId: $0) },
+                                        pendingSends: MemorySends(), followedSends: MemoryFollowed())
+        return JarvisMailStore(backend: backend, snapshots: snapshots, now: { clock.now },
+                               sleep: { _ in throw CancellationError() })
+    }
+
+    private func shown(_ store: JarvisMailStore) -> [String] { store.visibleRows.map(\.threadId) }
+
+    /// Waits until that many list reads have been asked for, so a held reply is really on its way.
+    private func listsAsked(_ gmail: FakeGmail, _ count: Int) async throws {
+        for _ in 0..<400 {
+            if await gmail.listReads.count >= count { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("the list was not asked for")
+    }
+
+    func testThePrefetchReadsOnceWithoutTouchingMailAndSwitchingOrReturningAsksNothing() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t0", [Message(id: "m0", labels: ["INBOX"])])
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        await gmail.setLayout("<img data-jarvis-src=\"https://images.example.test/a.png\">", of: "m1")
+        let clock = Clock()
+        let store = unconnected(gmail, clock: clock)
+
+        async let prefetch: Void = store.prepareForDisplay()
+        async let opening: Void = store.activate()
+        _ = await (prefetch, opening)
+        let status = await gmail.statusReads
+        let labels = await gmail.labelReads
+        var lists = await gmail.listReads
+        XCTAssertEqual(status, 1)
+        XCTAssertEqual(labels, 1)
+        XCTAssertEqual(lists.sorted(), ["inbox:all", "inbox:unread"])
+        XCTAssertEqual(store.headerInfo, "1 unread")
+
+        for _ in 0..<2 {
+            await store.setFilter(.unread)
+            XCTAssertEqual(shown(store), ["t1"])
+            await store.setFilter(.all)
+            XCTAssertEqual(shown(store), ["t0", "t1"])
+        }
+        await store.setFilter(.unread)
+        store.beginSearch()
+        XCTAssertEqual(shown(store), ["t0", "t1"], "search starts on the whole held list")
+        await store.endSearch()
+        await store.activate()
+        lists = await gmail.listReads
+        XCTAssertEqual(lists.count, 2, "held lists are shown without being read again")
+
+        clock.advance(JarvisMailStore.freshSeconds + 1)
+        await gmail.holdList("inbox:all")
+        let returning = Task { await store.activate() }
+        try await listsAsked(gmail, 3)
+        XCTAssertEqual(shown(store), ["t0", "t1"], "old rows stay up while they are read again")
+        XCTAssertFalse(store.isLoading)
+        await gmail.releaseList("inbox:all")
+        await returning.value
+
+        let actions = await gmail.actions
+        let layouts = await gmail.layoutReads
+        let sent = await gmail.sent
+        XCTAssertEqual(actions, [])
+        XCTAssertEqual(layouts, [])
+        XCTAssertEqual(sent, [])
+    }
+
+    func testALateReplyLandsInItsOwnListAndAnUnansweredOneIsNeverCalledEmpty() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t0", [Message(id: "m0", labels: ["INBOX"])])
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        await gmail.paginate(1)
+        let store = await connected(gmail)
+        XCTAssertEqual(shown(store), ["t0"], "the first page holds nothing unread")
+
+        await gmail.holdList("inbox:unread")
+        let unread = Task { await store.setFilter(.unread) }
+        try await listsAsked(gmail, 2)
+        XCTAssertTrue(store.isLoading, "not 'Nothing unread' from a partial All")
+        await store.setFilter(.all)
+        await gmail.releaseList("inbox:unread")
+        await unread.value
+        XCTAssertEqual(shown(store), ["t0"])
+        await store.setFilter(.unread)
+        XCTAssertEqual(shown(store), ["t1"])
+        let lists = await gmail.listReads
+        XCTAssertEqual(lists, ["inbox:all", "inbox:unread"])
+
+        // Dan empties a list with more behind it: the rest is read, not called empty.
+        await store.setFilter(.all)
+        await store.perform(.archive, on: ["t0"])?.value
+        XCTAssertEqual(shown(store), ["t1"])
+    }
+
+    func testDansChangesReachHeldListsAtOnceAndASlowerReadNeverUndoesThem() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"], at: "2026-12-28T11:00:00Z")])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"], at: "2026-12-28T10:00:00Z")])
+        let store = unconnected(gmail)
+        await store.prepareForDisplay()
+        await store.activate()
+
+        /// What a filter shows the moment it is tapped, before anything is read for it.
+        func tapped(_ filter: JarvisMailStore.Filter) async throws -> [String] {
+            let key = filter == .unread ? "inbox:unread" : "inbox:all"
+            await gmail.holdList(key)
+            let task = Task { await store.setFilter(filter) }
+            try await Task.sleep(for: .milliseconds(30))
+            let rows = shown(store)
+            await gmail.releaseList(key)
+            await task.value
+            return rows
+        }
+
+        await store.perform(.archive, on: ["t1"])?.value
+        var unread = try await tapped(.unread)
+        XCTAssertEqual(unread, [])
+        XCTAssertFalse(store.isLoading, "truly empty, not loading")
+        var all = try await tapped(.all)
+        XCTAssertEqual(all, ["t2"])
+
+        guard case .undo(let undo)? = store.notice?.action else { return XCTFail("no Undo") }
+        await store.undo(undo)?.value
+        XCTAssertEqual(shown(store), ["t1", "t2"])
+        unread = try await tapped(.unread)
+        XCTAssertEqual(unread, ["t1"])
+        all = try await tapped(.all)
+        XCTAssertEqual(all, ["t1", "t2"])
+
+        await store.perform(.unread, on: ["t2"])?.value
+        unread = try await tapped(.unread)
+        XCTAssertEqual(unread, ["t1", "t2"])
+        await store.perform(.read, on: ["t2"])?.value
+        _ = try await tapped(.all)
+
+        // A read of Unread asked before Dan archives answers afterwards.
+        store.invalidateLists()
+        await gmail.clearListReads()
+        await gmail.holdList("inbox:unread")
+        let slow = Task { await store.setFilter(.unread) }
+        try await listsAsked(gmail, 1)
+        await store.setFilter(.all)
+        await store.perform(.archive, on: ["t1"])?.value
+        await gmail.releaseList("inbox:unread")
+        await slow.value
+        XCTAssertEqual(shown(store), ["t2"])
+        unread = try await tapped(.unread)
+        XCTAssertEqual(unread, [])
+    }
+
+    func testMailChangedElsewhereShowsInTheOtherListAfterASync() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = unconnected(gmail)
+        await store.prepareForDisplay()
+
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX", "UNREAD"])])
+        await store.sync()
+        XCTAssertEqual(store.headerInfo, "2 unread")
+        await store.setFilter(.unread)
+        XCTAssertEqual(shown(store), ["t1", "t2"])
+    }
+
+    func testOfflineShowsWhatIsHeldAndSignOutDropsAPrefetchOnItsWay() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        let store = await connected(gmail)
+
+        await gmail.setOffline(true)
+        await store.setFilter(.unread)
+        XCTAssertEqual(store.phase, .failed("offline"), "never read, so not 'Nothing unread'")
+        await store.setFilter(.all)
+        XCTAssertEqual(store.phase, .ready)
+        XCTAssertEqual(shown(store), ["t1"])
+        await gmail.setOffline(false)
+        await store.setOnline(true)
+        await store.setFilter(.unread)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertEqual(shown(store), [])
+
+        store.reset()
+        await gmail.clearListReads()
+        await gmail.holdList("inbox:all")
+        let prefetch = Task { await store.prepareForDisplay() }
+        try await listsAsked(gmail, 1)
+        store.reset()
+        await gmail.releaseList("inbox:all")
+        await prefetch.value
+        XCTAssertEqual(store.phase, .idle)
+        XCTAssertEqual(store.rows, [])
+        XCTAssertEqual(store.unreadCounts, [:])
+        let lists = await gmail.listReads
+        XCTAssertEqual(lists, ["inbox:all"], "nothing more is read for the signed-out account")
+    }
+
+    func testASavedInboxStillShowsAfterAnOfflineStartAndThroughTheFilters() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        let written = SavedInbox()
+        await unconnected(gmail, snapshots: written).prepareForDisplay()
+        let inbox = await written.load()
+        let saved = try XCTUnwrap(inbox)
+        XCTAssertEqual(saved.rows.map(\.threadId), ["t1"])
+
+        await gmail.setOffline(true)
+        // The phone's cache is not bound yet when the prefetch runs.
+        let cache = SavedInbox()
+        let store = unconnected(gmail, snapshots: cache)
+        await store.prepareForDisplay()
+        await cache.save(saved)
+        await store.activate()
+        XCTAssertEqual(shown(store), ["t1"])
+        await store.setFilter(.unread)
+        await store.setFilter(.all)
+        XCTAssertEqual(store.phase, .ready)
+        XCTAssertEqual(shown(store), ["t1"])
+    }
+
+    func testEachListKeepsItsOwnPlace() async throws {
+        let gmail = FakeGmail()
+        for id in ["t1", "t2", "t3"] { await gmail.add(id, [Message(id: "m" + id, labels: ["INBOX", "UNREAD"])]) }
+        let store = await connected(gmail)
+        store.listPosition = "t2"
+        await store.setFilter(.unread)
+        XCTAssertNil(store.listPosition)
+        store.listPosition = "t3"
+        await store.setFilter(.all)
+        XCTAssertEqual(store.listPosition, "t2")
+        store.listPosition = "t1"
+        XCTAssertNil(store.listPosition, "at the top stays at the top when new mail arrives above")
     }
 
     func testOnlyDansOpenMarksReadOnceAndAManualUnreadSticks() async throws {
