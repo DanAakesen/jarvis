@@ -368,20 +368,21 @@ class RecoveryUnavailable extends Error {
 
 /** A finished turn's replay can be evicted; history still marks the reply that answered it. */
 async function savedReplyTo(getAccessToken: () => Promise<string>, config: PublicConfig,
-  sessionId: string, turnId: string): Promise<ChatMessage | undefined> {
+  sessionId: string, turnId: string, signal?: AbortSignal): Promise<ChatMessage | undefined> {
   let before: string | undefined;
-  for (let read = 0; read < 20; read += 1) {
+  for (;;) {
+    signal?.throwIfAborted();
     const page = await loadConversationHistory(getAccessToken, config, before, sessionId);
     const reply = page.messages.find((message) => message.role === 'jarvis' && message.replyToTurnId === turnId);
     if (reply) {
       const { id, role, text, model, at } = reply;
       return { id, sessionId, role, text, model, at };
     }
-    // The reply is newer than its turn, so reading past the turn cannot find it.
-    if (!page.nextCursor || page.messages.some((message) => BigInt(message.id) <= BigInt(turnId))) return undefined;
+    // Stop when nothing newer than the turn is left to read, or the cursor does not move back.
+    if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(turnId) + 1n ||
+        (before && BigInt(page.nextCursor) >= BigInt(before))) return undefined;
     before = page.nextCursor;
   }
-  return undefined;
 }
 
 async function recoveredChatResponse(getAccessToken: () => Promise<string>, config: PublicConfig,
@@ -421,7 +422,7 @@ export async function sendChatTurn(
   /** The reply from history once the finished turn can no longer be replayed. Nothing is sent again. */
   const evictedReply = async (error: unknown) => {
     if (!(error instanceof RecoveryUnavailable) || error.status !== 404 || !acceptedId) return undefined;
-    const reply = await savedReplyTo(getAccessToken, config, session.id, acceptedId).catch(() => undefined);
+    const reply = await savedReplyTo(getAccessToken, config, session.id, acceptedId, signal).catch(() => undefined);
     signal?.throwIfAborted();
     return reply;
   };

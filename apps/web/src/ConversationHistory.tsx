@@ -160,24 +160,8 @@ function olderId(a: string | null | undefined, b: string | null | undefined) {
   return !a || (b && BigInt(b) < BigInt(a)) ? b : a;
 }
 
-/**
- * A history page is cut at 8 MiB, so the latest one promises no particular row. Reads back on `nextCursor` until it
- * joins the rows already `shown` and reaches an ended `turn`. A first read reaches the message its newest reply answered.
- */
-async function loadLatestHistory(getAccessToken: () => Promise<string>, config: PublicConfig, shown: string | null, turn: string | null) {
-  let page = await loadConversationHistory(getAccessToken, config);
-  let messages = page.messages;
-  const target = olderId(olderId(shown, turn), shown ? null : [...messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId);
-  let failure: unknown;
-  for (let read = 1; read < 20 && target && page.nextCursor && messages[0] && BigInt(messages[0].id) > BigInt(target); read += 1) {
-    try { page = await loadConversationHistory(getAccessToken, config, page.nextCursor); } catch (error) {
-      failure = error;
-      break;
-    }
-    messages = [...page.messages, ...messages];
-  }
-  return { messages, nextCursor: page.nextCursor, failure };
-}
+/** Rows still to read back: those older than `before`, down to and including `through`. */
+interface UnreadSpan { before: string; through: string }
 
 function validTaskId(value: string | null): value is string {
   return value !== null && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxTaskId;
@@ -251,7 +235,7 @@ export function ConversationHistory({
   const { onVoiceActiveChange } = useVoiceWorkspace();
   const conversationIntents = useConversationIntents();
   const [messages, setMessages] = useState<ConversationHistoryMessage[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>();
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState('');
@@ -393,6 +377,20 @@ export function ConversationHistory({
   const newestRead = useRef<string | null>(null);
   /** The turn that just ended, until history has read its rows back. */
   const unreadTurn = useRef<string | null>(null);
+  const unreadSpans = useRef<UnreadSpan[]>([]);
+  // "Load older" continues below the oldest row read; null means the first message has been reached.
+  const reachedBack = useCallback((cursor: string | null) =>
+    setNextCursor((current) => current === null || cursor === null ? null : olderId(current, cursor)), []);
+  /** A token only for the account that started the work: a long read or turn never carries on as another. */
+  const ownerToken = useCallback(() => {
+    const account = () => (client.getActiveAccount?.() ?? client.getAllAccounts?.()?.[0])?.homeAccountId;
+    const owner = account();
+    return async () => {
+      const current = account();
+      if (owner && current && current !== owner) throw new Error('The signed-in account changed.');
+      return tokenProvider();
+    };
+  }, [client, tokenProvider]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
   const draftValue = useRef(draft);
@@ -759,19 +757,41 @@ export function ConversationHistory({
 
   useEffect(() => {
     let active = true;
-    const shown = newestRead.current;
-    const turn = unreadTurn.current;
-    void loadLatestHistory(tokenProvider, config, shown, turn).then((page) => {
+    const token = ownerToken();
+    const read = async (before?: string) => {
+      const page = await loadConversationHistory(token, config, before);
+      if (active) {
+        setMessages((current) => mergeMessages(current, page.messages));
+        reachedBack(page.nextCursor);
+      }
+      return page;
+    };
+    // A history page is cut at 8 MiB, so the latest one promises no particular row.
+    const readHistory = async () => {
+      const shown = newestRead.current;
+      const turn = unreadTurn.current;
+      const latest = await read();
       if (!active) return;
       setHistoryError('');
-      setMessages((current) => mergeMessages(current, page.messages));
-      // A read that joins what is shown leaves "Load older" where it was; otherwise older rows continue from this one.
-      if (!shown || !page.messages[0] || BigInt(page.messages[0].id) > BigInt(shown)) setNextCursor(page.nextCursor);
-      // An older page that failed is shown as a history error, and the next read goes back again.
-      if (page.failure) throw page.failure;
-      newestRead.current = page.messages.at(-1)?.id ?? shown;
+      // Read back to the rows already shown and an ended turn; a first read, to what its newest reply answered.
+      const through = olderId(shown ? String(BigInt(shown) + 1n)
+        : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn);
+      if (through && latest.nextCursor && BigInt(latest.nextCursor) > BigInt(through)) {
+        unreadSpans.current.unshift({ before: latest.nextCursor, through });
+      }
+      // An empty conversation is joined up to id 0, so whatever arrives later is read back to its start.
+      newestRead.current = latest.messages.at(-1)?.id ?? shown ?? (latest.nextCursor ? null : '0');
       if (unreadTurn.current === turn) unreadTurn.current = null;
-    }).catch((reason: unknown) => {
+      // A span shrinks as its pages arrive, so an interrupted read resumes without asking for them again.
+      for (let span = unreadSpans.current[0]; span; span = unreadSpans.current[0]) {
+        const page = await read(span.before);
+        if (!active) return;
+        if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(span.through)) unreadSpans.current.shift();
+        else if (BigInt(page.nextCursor) < BigInt(span.before)) unreadSpans.current[0] = { ...span, before: page.nextCursor };
+        else throw new Error('Jarvis returned an invalid conversation history response.');
+      }
+    };
+    void readHistory().catch((reason: unknown) => {
       if (!active) return;
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load conversation history.');
       setHistoryErrorSource('latest');
@@ -780,7 +800,7 @@ export function ConversationHistory({
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [tokenProvider, config, historyRefresh, voiceRefresh, reload]);
+  }, [ownerToken, reachedBack, config, historyRefresh, voiceRefresh, reload]);
 
   function retry() {
     setLoading(true);
@@ -795,7 +815,7 @@ export function ConversationHistory({
     try {
       const page = await loadConversationHistory(tokenProvider, config, nextCursor);
       setMessages((current) => mergeMessages(current, page.messages));
-      setNextCursor(page.nextCursor);
+      reachedBack(page.nextCursor);
     } catch (reason) {
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load older conversation history.');
       setHistoryErrorSource('older');
@@ -953,7 +973,7 @@ export function ConversationHistory({
       }
       const attachmentIds = queuedFiles.length ? queuedFiles.map((file) => file.id) : undefined;
       const assistant = await sendChatTurn(
-        tokenProvider,
+        ownerToken(),
         config,
         activeSession,
         text,
@@ -1036,7 +1056,7 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreTurn, tokenProvider, ensureChatSession]);
+  }, [session, config, camera, screenShare, restoreTurn, ownerToken, ensureChatSession]);
 
   useEffect(() => {
     if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0) return;

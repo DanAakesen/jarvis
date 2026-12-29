@@ -44,6 +44,7 @@ let stored: Row[];
 let afterSend: Row[];
 let turnStream: () => Response;
 let replay: () => Response;
+let historyFault: ((query: URLSearchParams) => Response | Promise<Response> | undefined) | undefined;
 let requests: Array<{ method: string; path: string; query: URLSearchParams }>;
 
 function historyPage(query: URLSearchParams) {
@@ -64,12 +65,13 @@ beforeEach(() => {
   stored = [earlier];
   requests = [];
   replay = () => new Response('{}', { status: 404 });
+  historyFault = undefined;
   vi.mocked(backendFetch).mockReset().mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     const method = init?.method ?? 'GET';
     requests.push({ method, path: url.pathname, query: url.searchParams });
     if (url.pathname === '/conversation/turns/active') return Response.json({ turns: [] });
-    if (url.pathname === '/conversation/history') return Response.json(historyPage(url.searchParams));
+    if (url.pathname === '/conversation/history') return historyFault?.(url.searchParams) ?? Response.json(historyPage(url.searchParams));
     if (url.pathname === '/conversation/sessions') return Response.json({ id: '7', channel: 'chat' });
     if (url.pathname.endsWith('/turns')) { stored = afterSend; return turnStream(); }
     if (url.pathname.endsWith('/events')) return replay();
@@ -81,8 +83,8 @@ const sends = () => requests.filter(({ method, path }) => method === 'POST' && p
 const taskLinks = (taskId: string) => screen.queryAllByRole('link', { name: `Task #${taskId}` });
 const shownOnce = (...texts: string[]) => { for (const text of texts) expect(screen.getAllByText(text), text).toHaveLength(1); };
 
-async function open() {
-  render(<MemoryRouter><ConversationHistory client={{} as PublicClientApplication}
+async function open(client: object = {}) {
+  return render(<MemoryRouter><ConversationHistory client={client as PublicClientApplication}
     config={{ backendUrl: 'https://backend.example' } as PublicConfig} getAccessToken={async () => 'fixture'} /></MemoryRouter>);
 }
 
@@ -165,4 +167,109 @@ it('reads one history page per refresh when the page is not trimmed', async () =
   await vi.waitFor(() => expect(taskLinks('900')).toHaveLength(1));
   shownOnce('Show the week', 'Both weeks');
   expect(requests.filter(({ path }) => path === '/conversation/history')).toHaveLength(2);
+});
+
+/** One row to a page: the rows `from` to `to`, all in one session. */
+const pages = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) =>
+  row(String(from + index), '7', 'jarvis', `Row ${from + index}`, 8));
+const reads = () => requests.filter(({ path }) => path === '/conversation/history').map(({ query }) => query.get('before') ?? 'latest');
+const comeBack = () => act(async () => { window.dispatchEvent(new Event('online')); });
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+const rowsShown = (from: number, to: number) => shownOnce(...Array.from({ length: to - from + 1 }, (_, index) => `Row ${from + index}`));
+
+it('reads back every row of a long gap, once, without leaving a silent hole', async () => {
+  stored = pages(1, 2);
+  await open();
+  await screen.findByText('Row 2');
+  stored = pages(1, 30);
+  await comeBack();
+
+  await screen.findByText('Row 3');
+  rowsShown(2, 30);
+  // Latest, then one page for each missing row; the row already shown is not asked for again.
+  expect(reads()).toHaveLength(1 + 28);
+  await comeBack();
+  await settle();
+  expect(reads()).toHaveLength(1 + 28 + 1);
+  fireEvent.click(screen.getByRole('button', { name: 'Load older history' }));
+  await screen.findByText('Row 1');
+  expect(reads().at(-1)).toBe('2');
+  expect(screen.queryByRole('button', { name: 'Load older history' })).toBeNull();
+  rowsShown(1, 30);
+});
+
+it('reads everything that arrived in a conversation that was empty', async () => {
+  stored = [];
+  await open();
+  await screen.findByText(/on your mind/);
+  await settle();
+  stored = pages(1, 3);
+  await comeBack();
+
+  await screen.findByText('Row 1');
+  rowsShown(1, 3);
+});
+
+it('continues a failed read from where it stopped', async () => {
+  stored = pages(1, 2);
+  await open();
+  await screen.findByText('Row 2');
+  stored = pages(1, 10);
+  let broken = true;
+  historyFault = (query) => broken && query.get('before') === '7' ? new Response('{}', { status: 500 }) : undefined;
+  await comeBack();
+  await screen.findByRole('button', { name: 'Retry' });
+  rowsShown(7, 10);
+
+  broken = false;
+  const before = reads().length;
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Retry' })); });
+  await screen.findByText('Row 3');
+  rowsShown(2, 10);
+  expect(reads().slice(before)).toEqual(['latest', '7', '6', '5', '4']);
+});
+
+it('stops when the cursor does not move', async () => {
+  stored = pages(1, 2);
+  await open();
+  await screen.findByText('Row 2');
+  stored = pages(1, 10);
+  historyFault = (query) => query.get('before') === '10'
+    ? Response.json({ messages: [pages(9, 9)[0]!.message], nextCursor: '10' }) : undefined;
+  await comeBack();
+
+  await screen.findByRole('button', { name: 'Retry' });
+  await settle();
+  expect(reads()).toEqual(['latest', 'latest', '10']);
+});
+
+it.each(['the page closes', 'another account signs in'])('stops reading back when %s', async (reason) => {
+  stored = pages(1, 2);
+  let account = 'dan';
+  const view = await open({ getActiveAccount: () => ({ homeAccountId: account }), getAllAccounts: () => [] });
+  await screen.findByText('Row 2');
+  stored = pages(1, 10);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  historyFault = (query) => query.get('before') === '9' ? held.then(() => Response.json(historyPage(query))) : undefined;
+  await comeBack();
+  await vi.waitFor(() => expect(reads().at(-1)).toBe('9'));
+
+  if (reason === 'the page closes') view.unmount(); else account = 'someone else';
+  await act(async () => { release(); });
+  await settle();
+  expect(reads().at(-1)).toBe('9');
+});
+
+it('finds an evicted reply however many newer rows there are, without sending again', async () => {
+  const answered = row('43', '7', 'jarvis', 'The answer', 8, { replyToTurnId: '42' });
+  afterSend = [earlier, question, answered, ...pages(44, 70)];
+  turnStream = () => events([accepted], 'close');
+  await open();
+  await send();
+
+  await screen.findByText('The answer', {}, { timeout: 8000 });
+  await settle();
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(sends()).toHaveLength(1);
 });

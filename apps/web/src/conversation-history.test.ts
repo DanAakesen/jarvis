@@ -208,4 +208,20 @@ describe('a chat turn on the web', () => {
     ]);
     expect(vi.mocked(backendFetch).mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
   });
+
+  it('stops looking for an evicted reply when the cursor does not move or the turn is dropped', async () => {
+    const stuck = () => history([saved('45', 'dan')], '45');
+    vi.mocked(backendFetch).mockResolvedValueOnce(new Response('{}', { status: 404 }))
+      .mockResolvedValueOnce(stuck()).mockResolvedValueOnce(stuck());
+    const resume = (signal?: AbortSignal) => sendChatTurn(async () => 'token', config, session, '', () => {}, () => {}, undefined,
+      undefined, undefined, signal, undefined, undefined, undefined, undefined, undefined, '42');
+    await expect(resume()).rejects.toThrow(clientFailureCopy.lost_track.chat);
+    expect(backendFetch).toHaveBeenCalledTimes(3);
+
+    const controller = new AbortController();
+    vi.mocked(backendFetch).mockReset().mockResolvedValueOnce(new Response('{}', { status: 404 }))
+      .mockImplementationOnce(async () => { controller.abort(); return stuck(); });
+    await expect(resume(controller.signal)).rejects.toThrow('aborted');
+    expect(backendFetch).toHaveBeenCalledTimes(2);
+  });
 });
