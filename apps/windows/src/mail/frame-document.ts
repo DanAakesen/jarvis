@@ -10,7 +10,9 @@ const unsafe = new Set(["srcset", "ping", "action", "formaction", "srcdoc", "tar
 const raster = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
 const policy = "default-src 'none'; img-src data: jarvis-artifact://mail-picture; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 // `:where` carries no weight, so the sender's own rules and widths win. The page never scrolls or grows by itself: the reader is the one scroller.
+// A sender that forces every element visible must not show style code as text; the `:not(#…)` outweighs any rule without an id.
 const base = "html{overflow:hidden!important}html,body{height:auto!important;min-height:0!important}" +
+  ":root:not(#jarvis) head,:root:not(#jarvis) style{display:none!important}" +
   ":where(html){color-scheme:light;color:#1f1f1f}" +
   ":where(body){margin:0;padding:12px;display:flow-root;font:14px/1.5 \"Segoe UI\",Arial,sans-serif;overflow-wrap:break-word}" +
   ":where(img:not([width]):not([height])){max-width:100%}";

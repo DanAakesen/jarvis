@@ -86,6 +86,15 @@ const colourMail = {
   narrow: sent('<body><p id="a">Dark only on a narrow reader</p></body>', '', '<style>@media (max-width:600px){body{background-color:#102a43}}</style>'),
 };
 
+// A sender who forces every element visible (#2944): neither its styles nor Jarvis's may show as text, and they still apply.
+const forced = (rule, body = '') => sent('<body' + body + '><style>.note{color:#336699}</style><h1>Your receipt</h1><p class="note">Total 188.00</p></body>', '', '<style>.x{margin:0}' + rule + '</style>');
+const forcing = {
+  '*{display:block}': forced('*{display:block}'),
+  'body *{display:block}': forced('body *{display:block}'),
+  'style,head{display:block!important}': forced('style,head{display:block!important}', ' bgcolor="#102a43"'),
+  ':root head,:root style{display:block!important}': forced(':root head,:root style{display:block!important}'),
+};
+
 const setup = `(async (pages) => {
   const { React: R, createRoot } = window.testRenderer;
   for (const sheet of ['tokens', 'components', 'polish', 'library']) await import('/src/design/' + sheet + '.css');
@@ -164,6 +173,24 @@ const setup = `(async (pages) => {
         images: [...d.images].map(i => { const b = i.getBoundingClientRect(); return [Math.round(b.width), Math.round(b.height), i.complete && i.naturalWidth > 0]; }),
         colours: ['.card td', 'a.button', '.amount', '.footer-text'].flatMap(s => { const e = d.querySelector(s); return e ? [[s, getComputedStyle(e).color, getComputedStyle(e).backgroundColor]] : []; }),
         columns: [...d.querySelectorAll('td.col')].slice(0, 3).map(e => Math.round(e.getBoundingClientRect().top)) };
+    },
+    code(d) {
+      return { text: d.documentElement.innerText.split('\\n').map(l => l.trim()).filter(Boolean), styles: [...d.querySelectorAll('head, style')].filter(e => e.getClientRects().length).length,
+        note: getComputedStyle(d.querySelector('.note')).color };
+    },
+    // The page as the frame gets it, before the reader has fitted or coloured it.
+    async raw(html) {
+      const { frameDocument } = await import('/src/mail/frame-document.ts');
+      const f = document.createElement('iframe');
+      f.setAttribute('sandbox', 'allow-same-origin');
+      f.style.width = '600px';
+      const loaded = new Promise(done => { f.onload = done; });
+      f.srcdoc = frameDocument(html);
+      document.body.append(f);
+      await loaded;
+      const seen = this.code(f.contentDocument);
+      f.remove();
+      return seen;
     },
     main(id) { const f = frame(id), d = f.contentDocument; return { width: Math.round(d.getElementById('main').getBoundingClientRect().width), frame: f.clientWidth, zoom: d.body.style.zoom, over: d.documentElement.scrollWidth - f.clientWidth }; },
     leave() { state.away = true; rerender(); },
@@ -455,6 +482,24 @@ void app.whenReady().then(async () => {
   layout = await run('fx.layout("t10m1")');
   assert.ok(Number(layout.zoom) > 0.3 && Number(layout.zoom) < 1 && layout.overflow <= 0 && layout.content <= layout.height + 1, JSON.stringify(layout));
   pass('a fixed 700px page is scaled to ' + Number(layout.zoom).toFixed(2) + ' on a narrow reader');
+
+  // Every state of a sender that forces all elements visible; no style text, and its styles still apply.
+  const styled = {}, wanted = { text: ['Your receipt', 'Total 188.00'], styles: 0, note: 'rgb(51, 102, 153)' };
+  for (const [name, page] of Object.entries(forcing)) {
+    styled[name] = { raw: await run('fx.raw(' + JSON.stringify(page) + ')') };
+    await mount({ width: 1440, override: { t02m3: page } });
+    const seen = async () => { await until('fx.shown("t02m3")', name); await sleep(400); return run('fx.code(fx.frame("t02m3").contentDocument)'); };
+    await run('fx.open("Quarterly planning notes")');
+    styled[name].fitted = await seen();
+    await run('fx.resize(420)'); await sleep(700);
+    styled[name].narrow = await seen();
+    await run('fx.open("Weekend letter")');
+    await until('fx.shown("t04m1")', 'another message');
+    await run('fx.open("Quarterly planning notes")');
+    styled[name].reopened = await seen();
+  }
+  assert.deepEqual(styled, Object.fromEntries(Object.keys(forcing).map(name => [name, { raw: wanted, fitted: wanted, narrow: wanted, reopened: wanted }])), JSON.stringify(styled));
+  pass('a sender forcing every element visible shows no style text before fitting, fitted, narrow or reopened; its styles still apply');
 
   // A hidden window reads nothing until it is visible.
   await mount();
