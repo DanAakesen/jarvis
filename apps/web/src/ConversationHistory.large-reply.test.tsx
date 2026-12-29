@@ -52,9 +52,10 @@ function historyPage(query: URLSearchParams) {
   const session = query.get('sessionId');
   const matching = stored.filter(({ message }) => (!before || BigInt(message.id) < BigInt(before)) && (!session || message.sessionId === session));
   const page: Row['message'][] = [];
+  const limit = Number(query.get('limit') ?? 50);
   let size = 0;
   for (const item of [...matching].reverse()) {
-    if (page.length && size + item.size > 8) break;
+    if (page.length && (page.length === limit || size + item.size > 8)) break;
     size += item.size;
     page.unshift(item.message);
   }
@@ -229,6 +230,25 @@ it('continues a failed read from where it stopped', async () => {
   expect(reads().slice(before)).toEqual(['latest', '7', '6', '5', '4']);
 });
 
+it('runs a refresh asked for while a read was failing, as its retry', async () => {
+  stored = pages(1, 2);
+  await open();
+  await screen.findByText('Row 2');
+  stored = pages(1, 10);
+  let fail!: () => void;
+  const held = new Promise<void>((resolve) => { fail = resolve; });
+  historyFault = (query) => query.get('before') === '7' ? held.then(() => new Response('{}', { status: 500 })) : undefined;
+  await comeBack();
+  await vi.waitFor(() => expect(reads().at(-1)).toBe('7'));
+  await comeBack();
+  historyFault = undefined;
+  await act(async () => { fail(); });
+
+  await screen.findByText('Row 3');
+  rowsShown(2, 10);
+  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+});
+
 it('stops when the cursor does not move', async () => {
   stored = pages(1, 2);
   await open();
@@ -272,4 +292,115 @@ it('finds an evicted reply however many newer rows there are, without sending ag
   await settle();
   expect(screen.queryByRole('alert')).toBeNull();
   expect(sends()).toHaveLength(1);
+});
+
+// The shape measured against a real backend: the evicted reply is 23 pages back, behind 22 newer rows.
+const asked = row('42', '7', 'dan', 'Show the week', 8, createdTask('900'));
+const answer = row('43', '7', 'jarvis', 'The answer', 8, { replyToTurnId: '42' });
+const newer = pages(44, 65).map((item) => item.message.id === '60'
+  ? { ...item, message: { ...item.message, replyToTurnId: '59' } } : item);
+const historyReads = () => requests.filter(({ path }) => path === '/conversation/history')
+  .map(({ query }) => `${query.get('limit') === '1' ? 'row ' : ''}${query.get('sessionId') ? 'session ' : ''}${query.get('before') ?? 'latest'}`);
+/** Latest and every page down to the question, the question's own row again, and the usual read after a turn. */
+const oneTraversal = ['latest', ...Array.from({ length: 23 }, (_, index) => String(65 - index)), 'row session 43', 'latest'];
+
+async function recoverEvicted(end: 'close' | 'open' = 'close') {
+  afterSend = [earlier, asked, answer, ...newer];
+  turnStream = () => events([frame('user', sent(asked.message))], end);
+  const view = await open();
+  await send();
+  return view;
+}
+
+function recovered() {
+  shownOnce('Earlier answer', 'Show the week', 'The answer');
+  rowsShown(44, 65);
+  expect(taskLinks('900')).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(sends()).toHaveLength(1);
+}
+
+/** Holds the page before `cursor` until the returned release is called. */
+function holdPage(cursor: string) {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  historyFault = (query) => query.get('before') === cursor && !query.get('sessionId')
+    ? held.then(() => Response.json(historyPage(query))) : undefined;
+  return () => act(async () => { historyFault = undefined; release(); });
+}
+
+it('recovers an evicted reply with one walk through history', async () => {
+  await recoverEvicted();
+  await screen.findByText('The answer', {}, { timeout: 8000 });
+  await settle();
+  recovered();
+  expect(historyReads().slice(1)).toEqual(oneTraversal);
+});
+
+it('uses the read already under way when Dan comes back to an evicted turn', async () => {
+  await recoverEvicted('open');
+  await screen.findByText('Show the week');
+  const release = holdPage('50');
+  await comeBack();
+  await vi.waitFor(() => expect(requests.some(({ path }) => path.endsWith('/events'))).toBe(true), { timeout: 8000 });
+  await settle();
+  await release();
+  await screen.findByText('The answer');
+  await settle();
+  recovered();
+  expect(historyReads().slice(1)).toEqual(oneTraversal);
+});
+
+it('resumes an interrupted recovery where it stopped and drops its failure once the reply is read', async () => {
+  let failed = false;
+  historyFault = (query) => {
+    if (failed || query.get('before') !== '50') return undefined;
+    failed = true;
+    return new Response('{}', { status: 500 });
+  };
+  await recoverEvicted();
+  await screen.findByText('The answer', {}, { timeout: 8000 });
+  await settle();
+  recovered();
+  const unfiltered = historyReads().slice(1).filter((read) => read !== 'latest');
+  // Only the page that failed was asked for twice.
+  expect(unfiltered.filter((read, index) => unfiltered.indexOf(read) !== index)).toEqual(['50']);
+});
+
+it('shows a message that arrives during recovery, at no extra read', async () => {
+  const release = holdPage('50');
+  await recoverEvicted();
+  await vi.waitFor(() => expect(historyReads()).toContain('50'), { timeout: 8000 });
+  stored = [...stored, ...pages(66, 66)];
+  await release();
+  await screen.findByText('Row 66');
+  await settle();
+  recovered();
+  shownOnce('Row 66');
+  expect(historyReads().slice(1)).toEqual(oneTraversal);
+});
+
+it('stops recovering under another account and resumes, without resending, when Dan returns', async () => {
+  let account = 'dan';
+  afterSend = [earlier, asked, answer, ...newer];
+  turnStream = () => events([frame('user', sent(asked.message))], 'close');
+  await open({ getActiveAccount: () => ({ homeAccountId: account }) });
+  const release = holdPage('50');
+  await send();
+  await vi.waitFor(() => expect(historyReads()).toContain('50'), { timeout: 8000 });
+
+  account = 'other';
+  await release();
+  await settle();
+  const stopped = historyReads().length;
+  expect(historyReads().at(-1)).toBe('50');
+  expect(screen.queryByText('Show the week')).toBeNull();
+
+  account = 'dan';
+  await comeBack();
+  await screen.findByText('The answer');
+  await settle();
+  recovered();
+  // The latest page, then on from where the other account's switch cut it off.
+  expect(historyReads().slice(stopped)).toEqual(['latest', '49', '48', '47', '46', '45', '44', '43']);
 });

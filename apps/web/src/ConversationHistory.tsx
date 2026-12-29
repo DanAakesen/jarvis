@@ -49,6 +49,7 @@ import {
   type ChatSession,
   type RuntimeTestSession,
   type ConversationHistoryMessage,
+  type ConversationHistoryPage,
   type ConversationHistoryToolCall,
 } from './conversation-history';
 
@@ -390,6 +391,86 @@ export function ConversationHistory({
   // "Load older" continues below the oldest row read; null means the first message has been reached.
   const reachedBack = useCallback((cursor: string | null) =>
     setNextCursor((current) => current === null || cursor === null ? null : olderId(current, cursor)), []);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  /** Each turn's final reply, as history has shown it. */
+  const answered = useRef(new Map<string, ConversationHistoryMessage>());
+  const showPage = useCallback((page: ConversationHistoryPage) => {
+    for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
+    setMessages((current) => mergeMessages(current, page.messages));
+    // A turn whose outcome this tab lost is settled once history holds its final reply.
+    setFailedTurns((current) => current.some((turn) => turn.messageId && answered.current.has(turn.messageId))
+      ? current.filter((turn) => !turn.messageId || !answered.current.has(turn.messageId)) : current);
+  }, []);
+  // A history page is cut at 8 MiB, so the latest one promises no particular row.
+  const readHistory = useCallback(async () => {
+    const read = async (before?: string) => {
+      const page = await loadConversationHistory(ownerToken, config, before);
+      if (mounted.current) {
+        showPage(page);
+        reachedBack(page.nextCursor);
+      }
+      return page;
+    };
+    const shown = newestRead.current;
+    const turn = unreadTurn.current;
+    const latest = await read();
+    if (!mounted.current) return;
+    setHistoryError('');
+    // Read back to the rows already shown and an ended turn; a first read, to what its newest reply answered.
+    const through = olderId(shown ? String(BigInt(shown) + 1n)
+      : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn);
+    if (through && latest.nextCursor && BigInt(latest.nextCursor) > BigInt(through)) {
+      unreadSpans.current.unshift({ before: latest.nextCursor, through });
+    }
+    // An empty conversation is joined up to id 0, so whatever arrives later is read back to its start.
+    newestRead.current = latest.messages.at(-1)?.id ?? shown ?? (latest.nextCursor ? null : '0');
+    if (unreadTurn.current === turn) unreadTurn.current = null;
+    // A span shrinks as its pages arrive, so an interrupted read resumes without asking for them again.
+    for (let span = unreadSpans.current[0]; span; span = unreadSpans.current[0]) {
+      const page = await read(span.before);
+      if (!mounted.current) return;
+      if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(span.through)) unreadSpans.current.shift();
+      else if (BigInt(page.nextCursor) < BigInt(span.before)) unreadSpans.current[0] = { ...span, before: page.nextCursor };
+      else throw new Error('Jarvis returned an invalid conversation history response.');
+    }
+  }, [ownerToken, config, showPage, reachedBack]);
+  const historyRead = useRef<Promise<void> | null>(null);
+  const historyAgain = useRef(false);
+  /** One history read runs at a time. A refresh asked for meanwhile is one more pass by it, so no page is read twice. */
+  const syncHistory = useCallback(() => {
+    historyAgain.current = true;
+    historyRead.current ??= (async () => {
+      try {
+        while (historyAgain.current && mounted.current) {
+          historyAgain.current = false;
+          // A refresh asked for while a read was failing is its retry.
+          await readHistory().catch((error: unknown) => { if (!historyAgain.current) throw error; });
+        }
+      } finally {
+        historyRead.current = null;
+      }
+    })();
+    return historyRead.current;
+  }, [readHistory]);
+  /** The reply of a turn whose replay was evicted, found by the chat's own history read. */
+  const findReply = useCallback(async (sessionId: string, turnId: string) => {
+    await historyRead.current?.catch(() => undefined);
+    if (!answered.current.has(turnId)) {
+      if (!newestRead.current) unreadTurn.current = olderId(unreadTurn.current, turnId) ?? turnId;
+      await syncHistory().catch(() => undefined);
+    }
+    const reply = answered.current.get(turnId);
+    if (reply?.sessionId !== sessionId) return undefined;
+    // The question may have been read mid-turn, before its tool results, so read exactly that row again.
+    await loadConversationHistory(ownerToken, config, String(BigInt(turnId) + 1n), sessionId, 1)
+      .then(showPage).catch(() => undefined);
+    const { id, role, text, model, at } = reply;
+    return { id, sessionId, role, text, model, at };
+  }, [ownerToken, config, showPage, syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
   const draftValue = useRef(draft);
@@ -765,40 +846,7 @@ export function ConversationHistory({
 
   useEffect(() => {
     let active = true;
-    const read = async (before?: string) => {
-      const page = await loadConversationHistory(ownerToken, config, before);
-      if (active) {
-        setMessages((current) => mergeMessages(current, page.messages));
-        reachedBack(page.nextCursor);
-      }
-      return page;
-    };
-    // A history page is cut at 8 MiB, so the latest one promises no particular row.
-    const readHistory = async () => {
-      const shown = newestRead.current;
-      const turn = unreadTurn.current;
-      const latest = await read();
-      if (!active) return;
-      setHistoryError('');
-      // Read back to the rows already shown and an ended turn; a first read, to what its newest reply answered.
-      const through = olderId(shown ? String(BigInt(shown) + 1n)
-        : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn);
-      if (through && latest.nextCursor && BigInt(latest.nextCursor) > BigInt(through)) {
-        unreadSpans.current.unshift({ before: latest.nextCursor, through });
-      }
-      // An empty conversation is joined up to id 0, so whatever arrives later is read back to its start.
-      newestRead.current = latest.messages.at(-1)?.id ?? shown ?? (latest.nextCursor ? null : '0');
-      if (unreadTurn.current === turn) unreadTurn.current = null;
-      // A span shrinks as its pages arrive, so an interrupted read resumes without asking for them again.
-      for (let span = unreadSpans.current[0]; span; span = unreadSpans.current[0]) {
-        const page = await read(span.before);
-        if (!active) return;
-        if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(span.through)) unreadSpans.current.shift();
-        else if (BigInt(page.nextCursor) < BigInt(span.before)) unreadSpans.current[0] = { ...span, before: page.nextCursor };
-        else throw new Error('Jarvis returned an invalid conversation history response.');
-      }
-    };
-    void readHistory().catch((reason: unknown) => {
+    void syncHistory().catch((reason: unknown) => {
       // A read refused because the account changed is not Dan's error to see when he returns.
       if (!active || !isOwner()) return;
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load conversation history.');
@@ -808,7 +856,7 @@ export function ConversationHistory({
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [isOwner, ownerToken, reachedBack, config, historyRefresh, voiceRefresh, reload]);
+  }, [isOwner, syncHistory, historyRefresh, voiceRefresh, reload]);
 
   function retry() {
     setLoading(true);
@@ -822,7 +870,7 @@ export function ConversationHistory({
     setHistoryError('');
     try {
       const page = await loadConversationHistory(ownerToken, config, nextCursor);
-      setMessages((current) => mergeMessages(current, page.messages));
+      showPage(page);
       reachedBack(page.nextCursor);
     } catch (reason) {
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load older conversation history.');
@@ -944,6 +992,7 @@ export function ConversationHistory({
     setFoodInvitation(null);
     let userMessageSaved = Boolean(queued.recovery);
     let messageId: string | undefined = queued.recovery?.messageId;
+    let soughtReply = false;
     let partialReply = '';
     let acknowledgment = '';
     let contextForTurn: string | undefined;
@@ -1028,12 +1077,17 @@ export function ConversationHistory({
           setStreamedText('');
           setStreamedAcknowledgment('');
         },
+        (turnId) => {
+          soughtReply = true;
+          return findReply(activeSession.id, turnId);
+        },
       );
       setMessages((current) => addStreamed(current.map(message => message.id === messageId && assistant.visualResult
         ? { ...message, visualResult: assistant.visualResult } : message), asHistoryMessage(assistant)));
       setStreamedText('');
       setStreamedAcknowledgment('');
-      unreadTurn.current ??= messageId ?? null;
+      // A reply found in history was read after its turn ended; anything else still needs that read.
+      if (!soughtReply) unreadTurn.current ??= messageId ?? null;
       setReload((value) => value + 1);
     } catch (reason) {
       const message = controller.signal.aborted
@@ -1049,7 +1103,7 @@ export function ConversationHistory({
       if (userMessageSaved) {
         setStreamedText('');
         setStreamedAcknowledgment('');
-        unreadTurn.current ??= messageId ?? null;
+        if (!soughtReply) unreadTurn.current ??= messageId ?? null;
         setReload((value) => value + 1);
       } else if (isOwner()) {
         // The composer's draft is not kept per account; otherwise the failed turn holds the message for Dan.
@@ -1065,7 +1119,7 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession]);
+  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply]);
 
   useEffect(() => {
     if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0 || !isOwner()) return;

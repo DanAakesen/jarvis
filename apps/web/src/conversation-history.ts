@@ -413,6 +413,8 @@ export async function sendChatTurn(
   onFoodInvitation?: (invitation: ChatFoodInvitation | null) => void,
   resumeMessageId?: string,
   onReplay?: () => void,
+  /** Finds an evicted turn's saved reply. A caller that already reads history does it, so no page is read twice. */
+  findReply?: (turnId: string) => Promise<ChatMessage | undefined>,
 ): Promise<ChatMessage> {
   if (visualContext !== undefined && screenContext !== undefined) {
     throw new Error('Send visual context or legacy screen context, not both.');
@@ -422,7 +424,8 @@ export async function sendChatTurn(
   /** The reply from history once the finished turn can no longer be replayed. Nothing is sent again. */
   const evictedReply = async (error: unknown) => {
     if (!(error instanceof RecoveryUnavailable) || error.status !== 404 || !acceptedId) return undefined;
-    const reply = await savedReplyTo(getAccessToken, config, session.id, acceptedId, signal).catch(() => undefined);
+    const reply = await (findReply?.(acceptedId) ?? savedReplyTo(getAccessToken, config, session.id, acceptedId, signal))
+      .catch(() => undefined);
     signal?.throwIfAborted();
     return reply;
   };
@@ -623,12 +626,13 @@ export async function loadConversationHistory(
   config: PublicConfig,
   before?: string,
   sessionId?: string,
+  limit = 50,
 ): Promise<ConversationHistoryPage> {
   const token = await accessToken(getAccessToken);
   if (!config.backendUrl) throw new Error('Conversation history unavailable. Try again.');
 
   const url = new URL(`${config.backendUrl.replace(/\/+$/, '')}/conversation/history`);
-  url.searchParams.set('limit', '50');
+  url.searchParams.set('limit', String(limit));
   if (before !== undefined) url.searchParams.set('before', before);
   if (sessionId !== undefined) url.searchParams.set('sessionId', sessionId);
 
