@@ -204,15 +204,6 @@ public struct WatchBodySparkline: Equatable, Sendable {
     }
 }
 
-/// The reading time the iPhone Home card gives the same message before it counts as seen.
-public extension WatchHomeMessage {
-    var readingTime: TimeInterval {
-        JarvisHomeBriefingSelection.dwell(for: JarvisHomeBriefingItem(
-            id: ref.id, revision: ref.revision, headline: headline, body: body ?? "", highlights: highlights,
-            expiresAt: expiresAt))
-    }
-}
-
 /// Dan's own notes, without the files that instruct coding agents.
 public enum WatchNoteFilter {
     private static let agentFiles: Set<String> = [

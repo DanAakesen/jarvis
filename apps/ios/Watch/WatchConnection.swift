@@ -25,6 +25,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var signOutGeneration = 0
     /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
     @Published private(set) var isSignedOut = false
+    /// The Home messages Dan pressed the eye for on this Watch.
+    @Published private(set) var sentSeen: Set<JarvisHomeBriefingRef> = []
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -230,15 +232,22 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         value.todayTasks = .init(tasks: list.tasks.filter { $0.id != taskID }, totalCount: max(0, list.totalCount - 1))
         saveDashboard(value)
     }
-    /// #2690's receipt for a message actually read on this Watch. The system delivers it, also later.
+    /// The eye on a Home message (#2690), for exactly the revision drawn. The system delivers the receipt, also later;
+    /// until the briefing says seen, the message reads as waiting.
     func sendSeen(_ receipt: JarvisHomeSeenReceipt) {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return }
+        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { sentSeen.insert(receipt.ref); return }
         #endif
         guard !isSignedOut, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
         let info = receipt.userInfo
         guard !info.isEmpty else { return }
+        sentSeen.insert(receipt.ref)
         WCSession.default.transferUserInfo(info)
+    }
+    /// A receipt the system could not deliver: the eye is offered again.
+    nonisolated func session(_ session: WCSession, didFinish userInfoTransfer: WCSessionUserInfoTransfer, error: Error?) {
+        guard error != nil, let receipt = JarvisHomeSeenReceipt(userInfo: userInfoTransfer.userInfo) else { return }
+        Task { @MainActor in self.sentSeen.remove(receipt.ref) }
     }
     func maintainConnection() async {
         #if DEBUG
@@ -407,7 +416,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil
+        snapshot = nil; dashboard = nil; sentSeen = []
         WatchSnapshotStore.appGroup()?.clear()
         WatchTaskDoneQueue.appGroup()?.clear()
         JarvisSharedThemeProfile.clear()

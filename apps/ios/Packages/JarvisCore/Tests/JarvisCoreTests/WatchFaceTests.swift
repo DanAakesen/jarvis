@@ -260,6 +260,20 @@ final class WatchFaceTests: XCTestCase {
         XCTAssertTrue(copy.messages(at: read.addingTimeInterval(86_400)).isEmpty)
     }
 
+    func testTheEyeFollowsExactlyTheRevisionDrawn() {
+        let read = date("2026-03-09T11:00:00Z")
+        var copy = WatchHomeBriefing(section: briefing(["a", "b"], read: read), sentAt: read)
+        let a = copy.messages(at: read)[0], b = copy.messages(at: read)[1]
+        XCTAssertEqual(b.seenState(sent: []), .unmarked)
+        XCTAssertEqual(b.seenState(sent: [b.ref]), .waiting)
+        XCTAssertEqual(a.seenState(sent: [b.ref]), .unmarked)
+        // A mark on an older revision does not carry over to the one now drawn.
+        XCTAssertEqual(b.seenState(sent: [.init(id: "b", revision: "0")]), .unmarked)
+        copy.bodies = [.init(id: "b", revision: "1", text: "B", seen: true)]
+        XCTAssertEqual(copy.messages(at: read)[1].seenState(sent: []), .seen)
+        XCTAssertEqual(copy.messages(at: read)[0].seenState(sent: []), .unmarked)
+    }
+
     func testFaceLinksRoundTrip() {
         for link in WatchAppLink.allCases {
             XCTAssertEqual(WatchAppLink(url: link.url), link)

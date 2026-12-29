@@ -2,7 +2,7 @@
 
 Approved design (#2949) from Dan's words: "It start directly in the session... scrolling a bit reveals the session messages. So simply and easy with a keyboard left and mic right. I like that. But also som how want to be able access more of Jarvis." And: "Taking the orb should start the liv voice mode."
 
-- **Session (root).** A big live filament orb; tap it to start live voice. Menu button top left, keyboard bottom left (write), mic bottom right (dictate into a draft; nothing sends by itself). No Talk button; the system time sits top right. Turning the crown reveals the conversation: the Home briefing as one card swiped sideways, then the latest messages, with a small Jarvis mark bottom centre that also starts voice.
+- **Session (root).** A big live filament orb; tap it to start live voice. Menu button top left, keyboard bottom left (write), mic bottom right (dictate into a draft; nothing sends by itself). No Talk button; the system time sits top right. Turning The crown reveals the conversation: the Home briefing as one card swiped sideways, then the latest messages, with a small Jarvis mark bottom centre that also starts voice. The card and the message page have an eye; only pressing it marks that message seen.
 - **Menu.** Three rows with one live line each: Today, Health, Notes. Back returns to the session.
 - **Today.** Next event (opens the read-only agenda), today's and late tasks with a circle to complete, Add task by voice or text, and Upcoming for later and undated tasks.
 - **Health.** Weight, body fat and lean mass with 30-day lines; steps against today's goal, gym and run; Log lift; Log muscles.

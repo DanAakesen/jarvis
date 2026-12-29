@@ -1201,6 +1201,24 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertNil(WatchHomeBriefing(section: .init(), sentAt: start).receipt(for: ref("a")))
     }
 
+    func testTheWatchEyeSendsTheDisplayedRevisionOnceAndBrowsingSendsNothing() async throws {
+        let reader = FakeBriefingReader(reads: [pair()])
+        let phone = store(reader, defaults: nil)
+        await phone.reload()
+        let watch = phone.watchBriefing(sentAt: start)
+        // Dan swipes to the second message and opens its page: the Watch has nothing to queue for that.
+        let shown = watch.messages(at: start)[1]
+        XCTAssertEqual(watch.page(opened: shown.ref, now: start), .current(shown))
+        // Then its eye. A second press, say after the Watch app restarted, is the same receipt.
+        for _ in 0..<2 {
+            let receipt = try XCTUnwrap(watch.receipt(for: shown.ref))
+            await phone.receive(try XCTUnwrap(JarvisHomeSeenReceipt(userInfo: receipt.userInfo)))
+        }
+        await phone.settleSeen()
+        let seen = await reader.seen
+        XCTAssertEqual(seen, [ref("b")])
+    }
+
     func testAStaleOrUnknownReceiptIsNotRepeatedOrMovedToAReplacement() async {
         let replaced = Result<JarvisHomeBriefingClient.Reading, Error>.success(.briefing(briefing(
             [item("a", revision: "r2", expires: 3_000), item("b", expires: 3_000)], generated: -30)))

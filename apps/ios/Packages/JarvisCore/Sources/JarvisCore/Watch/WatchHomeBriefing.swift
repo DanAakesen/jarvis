@@ -12,11 +12,14 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         public let id: String
         public let revision: String
         public let text: String
+        /// The server's seen flag for this revision; nil from a copy that does not carry it.
+        public var seen: Bool?
 
-        public init(id: String, revision: String, text: String) {
+        public init(id: String, revision: String, text: String, seen: Bool? = nil) {
             self.id = id
             self.revision = revision
             self.text = text
+            self.seen = seen
         }
     }
 
@@ -76,14 +79,15 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
     }
 
     private func message(_ entry: JarvisHomeBriefingWidgetData.Entry) -> WatchHomeMessage {
-        let text = bodies.first { $0.id == entry.id && $0.revision == entry.revision }?.text
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = bodies.first { $0.id == entry.id && $0.revision == entry.revision }
+        let text = body?.text.trimmingCharacters(in: .whitespacesAndNewlines)
         return WatchHomeMessage(
             ref: entry.ref, headline: entry.headline.trimmingCharacters(in: .whitespacesAndNewlines),
-            highlights: entry.highlights, body: text?.isEmpty == false ? text : nil, expiresAt: entry.expiresAt)
+            highlights: entry.highlights, body: text?.isEmpty == false ? text : nil, expiresAt: entry.expiresAt,
+            isSeen: body?.seen == true)
     }
 
-    /// What to queue to the iPhone when Dan opens this message; nil from a copy that names no sign-in.
+    /// What to queue to the iPhone when Dan marks this message as seen; nil from a copy that names no sign-in.
     public func receipt(for ref: JarvisHomeBriefingRef) -> JarvisHomeSeenReceipt? {
         section.value?.account.map { JarvisHomeSeenReceipt(account: $0, ref: ref) }
     }
@@ -113,11 +117,25 @@ public struct WatchHomeMessage: Equatable, Sendable {
     /// The full text, or nil when this copy of the briefing does not carry it.
     public let body: String?
     public let expiresAt: Date
+    public let isSeen: Bool
 
-    /// The headline and the text in plain and accented runs, by the rule the iPhone card uses.
+    /// What the eye says for this exact revision. `sent` are the ones Dan pressed it for on this Watch.
+    public func seenState(sent: Set<JarvisHomeBriefingRef>) -> WatchSeenState {
+        if isSeen { return .seen }
+        return sent.contains(ref) ? .waiting : .unmarked
+    }
     public var runs: (headline: [JarvisHomeBriefingSelection.Run], body: [JarvisHomeBriefingSelection.Run]) {
         JarvisHomeBriefingSelection.accents(headline: headline, body: body ?? "", highlights: highlights)
     }
+}
+
+/// What the eye on one exact message says. Reading, swiping or opening a message never changes it (#2690).
+public enum WatchSeenState: Equatable, Sendable {
+    case unmarked
+    /// Dan pressed the eye and the receipt is on its way; the briefing does not say seen yet.
+    case waiting
+    /// The briefing says this revision is seen.
+    case seen
 }
 
 /// What the page behind the glance's briefing shows. A message is never invented and never shown as current when the
