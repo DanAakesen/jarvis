@@ -29,6 +29,7 @@ import { AccountSettings } from './AccountSettings';
 import { ProjectsPage } from './factory/ProjectsPage';
 import { ThemePreferenceProvider } from './theme-preference';
 import { useSignIn, type SignInSession } from './useSignIn';
+import { forgetUnsettledCreates } from './tasks/unsettled-creates';
 import { backendFetch } from './backend-request';
 import { Workspace, PHONE_LAYOUT_MEDIA_QUERY, type WorkspaceController, type WorkspaceView } from './Workspace';
 import { ConversationWindowContext, conversationViewId } from './conversation-window-state';
@@ -995,6 +996,10 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
       stopScreenShare();
     }
   }, [signedIn, stopCamera, stopScreenShare]);
+
+  // Signing out ends what this app remembers of unsettled tasks; an account change does not.
+  const signingOut = session.state === 'signed-out' || session.state === 'signing-out';
+  useEffect(() => { if (signingOut) forgetUnsettledCreates(); }, [signingOut]);
 
   useEffect(() => {
     const root = document.documentElement;

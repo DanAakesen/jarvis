@@ -6,6 +6,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { backendFetch } from './backend-request';
+import { forgetUnsettledCreates } from './tasks/unsettled-creates';
 
 const auth = vi.hoisted(() => ({
   account: null as string | null,
@@ -88,9 +89,9 @@ let replay: () => Response;
 /** The next response to a send never arrives, though the server may have stored it. */
 let lost: boolean;
 let historyDown: boolean;
-/** Vault task requests; a create is answered by `failCreate`, as one whose outcome is unknown. */
+/** Vault task requests; `answerCreate` answers a create, with 503 as one whose outcome is unknown. */
 let vault: Array<{ method: string; authorization: string; text: string }>;
-let failCreate: () => Promise<void>;
+let answerCreate: (status: number) => Promise<void>;
 /** Lift writes wait here for the test to answer them. */
 let lifts: Array<{ authorization: string; body: string; answer: (status: number) => Promise<void> }>;
 const liftEntry = {
@@ -112,6 +113,7 @@ beforeEach(() => {
   historyDown = false;
   lifts = [];
   vault = [];
+  forgetUnsettledCreates();
   posted = [];
   bodies = [];
   session = '7';
@@ -163,7 +165,11 @@ beforeEach(() => {
       });
       if (!posting) return Response.json({ items: [], readAt: at, today: '2026-12-29', total: 0, truncated: false });
       return new Promise<Response>((resolve) => {
-        failCreate = () => act(async () => { resolve(Response.json({}, { status: 503 })); await new Promise((done) => setTimeout(done, 0)); });
+        answerCreate = (status) => act(async () => {
+          const written = { id: 'a'.repeat(64), path: 'Work/Tasks.md', line: 1, done: false, version: 'b'.repeat(64) };
+          resolve(Response.json(status === 200 ? written : {}, { status }));
+          await new Promise((done) => setTimeout(done, 0));
+        });
       });
     }
     if (url.pathname === '/health/capabilities') {
@@ -951,15 +957,6 @@ it('keeps an unsettled lift with Dan across sign-out and another account\'s sign
   await openWorkout();
   await saveSquat();
   await vi.waitFor(() => expect(lifts).toHaveLength(1));
-  const signInAs = async (account: string | null) => {
-    auth.account = account;
-    if (account) localStorage.setItem('jarvis.sign-in-device', '1');
-    else localStorage.removeItem('jarvis.sign-in-device');
-    await act(async () => {
-      window.dispatchEvent(new StorageEvent('storage', { key: 'jarvis.sign-in-device', newValue: account && '1' }));
-    });
-    await settle();
-  };
 
   await signInAs(null);
   await lifts[0]!.answer(500);
@@ -973,45 +970,112 @@ it('keeps an unsettled lift with Dan across sign-out and another account\'s sign
   expect(lifts).toHaveLength(1);
 });
 
+/** A sign-out, or a sign-in after one, made in another tab. */
+async function signInAs(account: string | null) {
+  auth.account = account;
+  if (account) localStorage.setItem('jarvis.sign-in-device', '1');
+  else localStorage.removeItem('jarvis.sign-in-device');
+  await act(async () => {
+    window.dispatchEvent(new StorageEvent('storage', { key: 'jarvis.sign-in-device', newValue: account && '1' }));
+  });
+  await settle();
+}
+
 const title = 'Dan private task';
+const warning = /could not confirm that “Dan private task” was saved/;
 const taskInput = () => screen.queryByPlaceholderText('New task') as HTMLInputElement | null;
 const panelButton = (name: string) => screen.queryByRole('button', { name });
 const clickIfShown = (name: string) => act(async () => { const button = panelButton(name); if (button) fireEvent.click(button); });
+const creates = () => vault.filter(({ method }) => method === 'POST');
+const workChoice = () => within(screen.getByRole('group', { name: 'Save to' })).getByRole('button', { name: 'Work' });
+const dueDate = () => screen.getByLabelText('Due date') as HTMLInputElement;
 
-it.each(['before the create fails', 'while the check waits for its token', 'after the check'])(
-  'keeps Dan\'s unconfirmed task with Dan when the account changes %s', async (when) => {
-    render(<Router path="/notes?tasks=1"><App config={config} /></Router>);
-    fireEvent.click(await screen.findByRole('button', { name: 'Add a task' }, { timeout: 8000 }));
-    fireEvent.change(taskInput()!, { target: { value: title } });
-    await clickIfShown('Add');
-    await vi.waitFor(() => expect(vault.filter(({ method }) => method === 'POST')).toHaveLength(1));
+/** Dan opens Notes with the task panel and adds a dated Work task, whose reply is still out. */
+async function addPrivateTask() {
+  render(<Router path="/notes?tasks=1"><App config={config} /></Router>);
+  fireEvent.click(await screen.findByRole('button', { name: 'Add a task' }, { timeout: 8000 }));
+  fireEvent.change(taskInput()!, { target: { value: title } });
+  fireEvent.click(workChoice());
+  fireEvent.change(dueDate(), { target: { value: '2026-12-31' } });
+  await clickIfShown('Add');
+  await vi.waitFor(() => expect(creates()).toHaveLength(1));
+}
 
-    if (when === 'while the check waits for its token') {
-      auth.tokens = [];
-      await failCreate();
-      await vi.waitFor(() => expect(auth.tokens).not.toHaveLength(0));
-    }
-    if (when === 'after the check') {
-      await failCreate();
-      await screen.findByRole('button', { name: 'Check again' });
-    }
-    await changeAccount('other');
-    if (when === 'before the create fails') await failCreate();
-    await act(async () => { auth.tokens?.splice(0).forEach((answer) => answer()); auth.tokens = null; });
-    // Dan's page is still up until the account is restored: its retries must not leave either.
-    await settle();
-    await clickIfShown('Check again');
-    await clickIfShown('Add again');
-    await settle();
-    await answerRestore();
-    await settle();
+async function switchAndRestore(account: string) {
+  await changeAccount(account);
+  await answerRestore();
+  await settle();
+}
 
-    const others = vault.filter(({ authorization }) => authorization !== 'Bearer token-dan');
-    expect(others.filter(({ method, text }) => method !== 'GET' || text.includes('private'))).toEqual([]);
-    expect(vault.filter(({ method }) => method === 'POST'), 'Dan\'s one create').toHaveLength(1);
-    expect(screen.queryByText(/private task/)).toBeNull();
-    expect(taskInput()?.value ?? '').toBe('');
-  });
+it.each([
+  'before the change', 'while the check waits for a token', 'before the new page loads',
+  'while the other account is shown', 'once Dan is back',
+])('keeps Dan\'s unconfirmed task for Dan alone, to another account and back: reply lost %s', async (lost) => {
+  await addPrivateTask();
+  if (lost === 'before the change') {
+    await answerCreate(503);
+    await screen.findByRole('button', { name: 'Check again' });
+  }
+  if (lost === 'while the check waits for a token') {
+    auth.tokens = [];
+    await answerCreate(503);
+    await vi.waitFor(() => expect(auth.tokens).not.toHaveLength(0));
+  }
+  await changeAccount('other');
+  if (lost === 'before the new page loads') await answerCreate(503);
+  await act(async () => { auth.tokens?.splice(0).forEach((answer) => answer()); auth.tokens = null; });
+  // Dan's page is still up until the account is restored: its retries must not leave either.
+  await settle();
+  await clickIfShown('Check again');
+  await clickIfShown('Add again');
+  await settle();
+  await answerRestore();
+  await settle();
+  if (lost === 'while the other account is shown') await answerCreate(503);
+
+  const others = vault.filter(({ authorization }) => authorization !== 'Bearer token-dan');
+  expect(others.filter(({ method, text }) => method !== 'GET' || text.includes('private'))).toEqual([]);
+  expect(screen.queryByText(/private task/)).toBeNull();
+  expect(taskInput()?.value ?? '').toBe('');
+
+  await switchAndRestore('dan');
+  if (lost === 'once Dan is back') {
+    expect(taskInput()!.disabled, 'still on its way, so it cannot be added again').toBe(true);
+    await answerCreate(503);
+  }
+  await screen.findByRole('button', { name: 'Check again' });
+  expect(screen.getByText(warning)).not.toBeNull();
+  expect(taskInput()!.value).toBe(title);
+  expect(workChoice().getAttribute('aria-pressed')).toBe('true');
+  expect(dueDate().value).toBe('2026-12-31');
+  expect(panelButton('Add again')).not.toBeNull();
+  expect(creates(), 'nothing is written by switching or returning').toHaveLength(1);
+
+  const before = vault.length;
+  await clickIfShown('Check again');
+  await vi.waitFor(() => expect(vault.slice(before))
+    .toContainEqual({ method: 'GET', authorization: 'Bearer token-dan', text: title }));
+  expect(creates()).toHaveLength(1);
+});
+
+it.each(['the create succeeded while Dan was away', 'Dan signed out'])('brings no old warning back when %s', async (what) => {
+  await addPrivateTask();
+  if (what === 'Dan signed out') {
+    await answerCreate(503);
+    await screen.findByRole('button', { name: 'Check again' });
+    await signInAs(null);
+    await signInAs('dan');
+  } else {
+    await switchAndRestore('other');
+    await answerCreate(200);
+    await switchAndRestore('dan');
+  }
+
+  await screen.findByRole('button', { name: 'Add a task' });
+  expect(screen.queryByText(warning)).toBeNull();
+  expect(taskInput()).toBeNull();
+  expect(creates()).toHaveLength(1);
+});
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {
   await openChat();

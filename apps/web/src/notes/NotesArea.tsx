@@ -299,6 +299,7 @@ export function NotesArea({ backendUrl, getAccessToken, accountKey, accountToken
         </div>
         {/* The task panel holds unsaved and unconfirmed tasks, so it belongs to one account. */}
         {tasksOpen && <TasksPanel key={`${accountKey} ${location.key}`} id={`${id}-tasks`} backendUrl={backendUrl} getAccessToken={accountToken}
+          accountKey={accountKey}
           initialQuery={tasksQuery} onOpenNote={openTaskNote} onClose={closeTasks} />}
         {treeOpen && client && <NotesTree id={`${id}-tree`} loadTree={loadTree} loadNotes={loadDirectory}
           {...(editorPath ? { selectedPath: editorPath } : {})} refreshKey={reload} onOpenNote={openTreeNote} onClose={closeTree} />}

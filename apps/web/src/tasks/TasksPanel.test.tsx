@@ -2,9 +2,10 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { TasksPanel } from './TasksPanel';
+import { forgetUnsettledCreates } from './unsettled-creates';
 
 vi.mock('../activity-context', () => ({ useJarvisActivity: () => ({ latestActivity: null }) }));
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => { vi.unstubAllGlobals(); forgetUnsettledCreates(); });
 
 const hex = (value: string) => value.repeat(64);
 const path = 'Personal/Tasks.md';

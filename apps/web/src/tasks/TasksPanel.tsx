@@ -7,6 +7,7 @@ import {
   addVaultTask, editVaultTask, loadVaultTasks, setVaultTaskDone, VaultTaskConflict, VaultTaskUnconfirmed, VaultTasksUnavailable, vaultTaskRecovery,
   type VaultTask, type VaultTaskRead, type VaultTaskWrite,
 } from './tasks-data';
+import { dropCreate, keepCreate, unsettledCreate, type UnsettledCreate } from './unsettled-creates';
 import './TasksPanel.css';
 
 type LoadState = 'loading' | 'loaded' | 'error';
@@ -238,14 +239,18 @@ function TaskGroup({ title, tasks, rows, showScope, onToggle, onOpenNote, edit }
  * Open tasks are listed by due date and filtered by an All / Personal / Work switch; completed tasks appear only in search results.
  * Ticking a box completes the task in the vault (with a short Undo) and "+" adds one to the Personal or Work Inbox note.
  */
-export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', onOpenNote, onClose }: {
+export function TasksPanel({ id, backendUrl, getAccessToken, accountKey, initialQuery = '', onOpenNote, onClose }: {
   id: string;
   backendUrl: string | null;
   getAccessToken: () => Promise<string>;
+  /** The account the panel is mounted for, which alone gets back what it left unsettled. */
+  accountKey?: string | undefined;
   initialQuery?: string;
   onOpenNote: (path: string) => void;
   onClose: () => void;
 }) {
+  const owner = JSON.stringify([backendUrl, accountKey]);
+  const [kept] = useState(() => unsettledCreate(owner));
   const panel = useRef<HTMLElement>(null);
   const [query, setQuery] = useState(() => initialQuery.slice(0, 200));
   const [scope, setScope] = useState<Scope>('all');
@@ -258,15 +263,18 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
   const [notice, setNotice] = useState('');
   const [fresh, setFresh] = useState<string | null>(null);
-  const [adding, setAdding] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [draftScope, setDraftScope] = useState<'personal' | 'work'>('personal');
-  const [draftDate, setDraftDate] = useState('');
-  const [draftTime, setDraftTime] = useState('');
-  const [addError, setAddError] = useState('');
-  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedTask | null>(null);
-  const attempts = useRef(0);
+  const [adding, setAdding] = useState(kept !== undefined);
+  const [saving, setSaving] = useState(kept !== undefined && kept.failure === undefined);
+  const [draft, setDraft] = useState(kept?.draft ?? '');
+  const [draftScope, setDraftScope] = useState<'personal' | 'work'>(kept?.attempt.scope ?? 'personal');
+  const [draftDate, setDraftDate] = useState(kept?.date ?? '');
+  const [draftTime, setDraftTime] = useState(kept?.attempt.time ?? '');
+  const [addError, setAddError] = useState(() => kept?.failure === undefined || kept.failure instanceof VaultTaskUnconfirmed
+    ? '' : failureMessage(kept.failure));
+  // It comes back unchecked, never as still checking.
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedTask | null>(() => kept?.failure instanceof VaultTaskUnconfirmed
+    ? { ...kept.attempt, check: 'unknown' } : null);
+  const attempts = useRef(kept?.attempt.attempt ?? 0);
   /** Changes whenever rows may have moved to other lines: a fresh read or a repeating completion. */
   const layout = useRef(0);
   const [editId, setEditId] = useState<string | null>(null);
@@ -543,25 +551,17 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
       })
       .catch(() => { if (!signal.aborted) settle('unknown'); });
   };
-  const submitAdd = (event: FormEvent) => {
-    event.preventDefault();
-    const text = draft.trim();
-    if (text.length < 2 || saving || checkingDraft) return;
-    const due = draftDate || (draftTime ? (result?.today ?? copenhagenDate()) : '');
+  /** Shows how a create ended, whether this panel sent it or came back to it. */
+  const follow = (create: UnsettledCreate) => {
     const { signal } = writes.current;
-    setSaving(true);
-    setAddError('');
-    setUnconfirmed(null);
-    void addVaultTask(backendUrl, getAccessToken, {
-      text, scope: draftScope, ...(due ? { due } : {}), ...(due && draftTime ? { time: draftTime } : {}),
-    }, signal)
+    void create.saved
       .then((created) => {
         if (signal.aborted) return;
         setDraft('');
         setDraftDate('');
         setDraftTime('');
         setFresh(created.id);
-        if (scope !== 'all') setScope(draftScope);
+        setScope((current) => current === 'all' ? current : create.attempt.scope);
         setAdding(false);
         addButton.current?.focus();
         quietReload.current = true;
@@ -570,12 +570,39 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
       .catch((cause: unknown) => {
         if (signal.aborted) return;
         if (cause instanceof VaultTaskUnconfirmed) {
-          checkUnconfirmed({ attempt: ++attempts.current, text: words(text), scope: draftScope, due, time: due ? draftTime : '' });
-        } else {
-          setAddError(failureMessage(cause));
+          checkUnconfirmed(create.attempt);
+          return;
         }
+        dropCreate(owner, create);
+        const earlier = unsettledCreate(owner);
+        if (earlier) setUnconfirmed({ ...earlier.attempt, check: 'unknown' });
+        setAddError(failureMessage(cause));
       })
       .finally(() => { if (!signal.aborted) setSaving(false); });
+  };
+  useEffect(() => {
+    if (!kept) return;
+    if (kept.failure === undefined) follow(kept);
+    // A refusal is on screen now; only a create that may be saved is worth coming back to again.
+    else if (!(kept.failure instanceof VaultTaskUnconfirmed)) dropCreate(owner, kept);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, for what the panel came back to
+  }, []);
+  const submitAdd = (event: FormEvent) => {
+    event.preventDefault();
+    const text = draft.trim();
+    if (text.length < 2 || saving || checkingDraft) return;
+    const due = draftDate || (draftTime ? (result?.today ?? copenhagenDate()) : '');
+    setSaving(true);
+    setAddError('');
+    setUnconfirmed(null);
+    // Not cancelled with the panel: an account change or closing it must not cut a create off from its outcome.
+    const saved = addVaultTask(backendUrl, getAccessToken, {
+      text, scope: draftScope, ...(due ? { due } : {}), ...(due && draftTime ? { time: draftTime } : {}),
+    }, new AbortController().signal);
+    const attempt = { attempt: ++attempts.current, text: words(text), scope: draftScope, due, time: due ? draftTime : '' };
+    const create = { attempt, draft, date: draftDate, saved };
+    keepCreate(owner, create);
+    follow(create);
   };
 
   const rows: RowState = { done: doneOverride, lingering, pending, fresh };
