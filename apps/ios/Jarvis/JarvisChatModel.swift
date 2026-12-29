@@ -1422,8 +1422,10 @@ final class JarvisChatModel: ObservableObject {
                   composer: composerDraft.value, attachmentIDs: pendingAttachments.map(\.id), sessionID: sessionID
               ) else { return }
         if step == .send {
+            // Only this automatic send waits for a lost reply's end; Dan's own Send does not.
             guard isReadyForHandoff, !lifecycle.isSending, !hasActiveSharedPreAckSubmission,
-                  !hasPendingDispatchedSubmission else { return }
+                  !hasPendingDispatchedSubmission,
+                  turnRecovery?.unsettledReply(epoch: sessionEpoch) == nil else { return }
         } else if step == .wait {
             return
         }
@@ -3890,8 +3892,10 @@ final class JarvisChatModel: ObservableObject {
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)
             finishActivePreAckSubmission(id: submissionRegistrationID)
-            // A waiting email question goes after this reply, so a reply the server still runs is followed again.
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: currentKeptRequests.contains(where: \.sendsWhenIdle))
+            // A waiting email question or armed Home question goes after this reply, so a reply the server still runs
+            // is followed again.
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive:
+                homeFollowUp?.armed != nil || currentKeptRequests.contains(where: \.sendsWhenIdle))
         }
     }
 
