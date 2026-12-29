@@ -19,12 +19,14 @@ export function createCallPresence(config: sql.config): CallPresence & { close()
     throw error;
   });
   const holds = new Set<CallPresenceHold>();
+  const entering = new Set<Promise<unknown>>();
+  let closed = false;
 
   async function take(owner: string, onlyIfIdle: boolean): Promise<sql.Transaction | 'busy'> {
     await connect();
     const transaction = new sql.Transaction(pool);
-    await transaction.begin();
     try {
+      await transaction.begin();
       const { recordset } = await new sql.Request(transaction)
         .input('gate', sql.NVarChar(255), `jarvis.call-gate:${owner}`)
         .input('calls', sql.NVarChar(255), `jarvis.calls:${owner}`)
@@ -54,45 +56,59 @@ export function createCallPresence(config: sql.config): CallPresence & { close()
     }
   }
 
-  return {
-    async enter(owner, onlyIfIdle) {
-      const first = await take(owner.toLowerCase(), onlyIfIdle);
-      if (first === 'busy') return 'busy';
-      let transaction: sql.Transaction | undefined = first;
-      let released = false;
-      let checking = Promise.resolve();
-      // Keeps the connection open, and finds one the service dropped so the running call's lock is taken again.
-      const keepAlive = setInterval(() => {
-        checking = checking.then(async () => {
-          if (released) return;
-          try {
-            if (!transaction) throw new Error('Call presence lost');
-            await new sql.Request(transaction).query('SELECT 1;');
-          } catch {
-            await transaction?.rollback().catch(() => {});
-            transaction = undefined;
-            const again = await take(owner.toLowerCase(), false).catch(() => undefined);
-            if (again && again !== 'busy') transaction = again;
-          }
-        });
-      }, KEEPALIVE_MS);
-      keepAlive.unref();
-      const hold: CallPresenceHold = {
-        async release() {
-          if (released) return;
-          released = true;
+  async function hold(owner: string, onlyIfIdle: boolean): Promise<CallPresenceHold | 'busy'> {
+    const first = await take(owner, onlyIfIdle);
+    if (first === 'busy') return 'busy';
+    if (closed) {
+      await first.rollback().catch(() => {});
+      throw new Error('Call presence closed');
+    }
+    let transaction: sql.Transaction | undefined = first;
+    let released: Promise<void> | undefined;
+    // Everything on the transaction runs one at a time: mssql refuses a rollback or a second request while one is in flight, and
+    // a refused rollback would leave the locks on a connection nothing returns.
+    let queue: Promise<unknown> = Promise.resolve();
+    const serial = <T>(work: () => Promise<T>): Promise<T> => {
+      const run = queue.then(work);
+      queue = run.catch(() => {});
+      return run;
+    };
+    // Ends the transaction, and so every lock it holds. One the server aborted has already given its connection back.
+    const drop = async () => {
+      const current = transaction;
+      transaction = undefined;
+      await current?.rollback().catch(() => {});
+    };
+    // Keeps the connection open, and finds one the service dropped so the running call's lock is taken again.
+    const keepAlive = setInterval(() => {
+      void serial(async () => {
+        if (released) return;
+        try {
+          if (!transaction) throw new Error('Call presence lost');
+          await new sql.Request(transaction).query('SELECT 1;');
+        } catch {
+          await drop();
+          const again = await take(owner, false).catch(() => undefined);
+          if (again && again !== 'busy') transaction = again;
+        }
+      });
+    }, KEEPALIVE_MS);
+    keepAlive.unref();
+    const held: CallPresenceHold = {
+      release() {
+        if (!released) {
           clearInterval(keepAlive);
-          holds.delete(hold);
-          await checking;
-          await transaction?.rollback().catch(() => {});
-        },
-        async alone() {
-          await checking;
-          if (released || !transaction) throw new Error('Call presence lost');
+          released = serial(drop).finally(() => { holds.delete(held); });
+        }
+        return released;
+      },
+      alone: () => serial(async () => {
+        if (released || !transaction) throw new Error('Call presence lost');
+        try {
           // An exclusive lock this transaction could take now means no other call holds one. The gate keeps entries out meanwhile.
           const { recordset } = await new sql.Request(transaction)
-            .input('gate', sql.NVarChar(255), `jarvis.call-gate:${owner.toLowerCase()}`)
-            .input('calls', sql.NVarChar(255), `jarvis.calls:${owner.toLowerCase()}`)
+            .input('gate', sql.NVarChar(255), `jarvis.call-gate:${owner}`)
+            .input('calls', sql.NVarChar(255), `jarvis.calls:${owner}`)
             .query<{ alone: number }>(`DECLARE @result int, @alone int;
               EXEC @result = sys.sp_getapplock @Resource=@gate, @LockMode='Exclusive', @LockOwner='Transaction', @LockTimeout=5000;
               IF @result < 0 THROW 51099, 'Call presence unavailable', 1;
@@ -100,13 +116,31 @@ export function createCallPresence(config: sql.config): CallPresence & { close()
               EXEC sys.sp_releaseapplock @Resource=@gate, @LockOwner='Transaction';
               SELECT @alone AS alone;`);
           return recordset[0]?.alone === 1;
-        },
-      };
-      holds.add(hold);
-      return hold;
+        } catch (error) {
+          // The failed batch may still hold the gate, which would keep every other call out.
+          await drop();
+          throw error;
+        }
+      }),
+    };
+    holds.add(held);
+    return held;
+  }
+
+  return {
+    enter(owner, onlyIfIdle) {
+      if (closed) return Promise.reject(new Error('Call presence closed'));
+      const run = hold(owner.toLowerCase(), onlyIfIdle);
+      entering.add(run);
+      const done = () => { entering.delete(run); };
+      void run.then(done, done);
+      return run;
     },
     async close() {
-      await Promise.allSettled([...holds].map(hold => hold.release()));
+      closed = true;
+      // An entry under way gives its lock back once it sees the close.
+      await Promise.allSettled([...entering]);
+      await Promise.allSettled([...holds].map(held => held.release()));
       // mssql cannot close a pool that is still connecting, so a pending connect settles first.
       await connected?.then(() => pool.close(), () => {});
     },
