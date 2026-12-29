@@ -1,11 +1,11 @@
 import XCTest
 @testable import JarvisCore
 
-/// The service's exact answer (backend ae19b4555) for a synthetic receipt with the structure of a real one (#2939):
+/// The service's exact answer (backend 1aea65f97) for a synthetic receipt with the structure of a real one (#2939):
 /// nine tables, four of them 700 wide inside full-width ones, a responsive style block, a hidden preheader, three
 /// hosted pictures (30%, fluid 700 and 120 wide) and a download link styled inline and by class. No real content.
 let jarvisMailReceiptFixture = """
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><style>:where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}:where(img,table,div,td,th,center){max-width:100%}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}:where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}:where(img[data-jarvis-wide]){height:auto!important}}</style><style>body{margin:0;padding:0;width:100%!important;min-width:100%;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%}
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><style>:where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}:where(img,table,div,td,th,center){max-width:100%}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}:where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}:where(img[data-jarvis-scale]){height:auto!important}}</style><style>body{margin:0;padding:0;width:100%!important;min-width:100%;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%}
 table{border-collapse:collapse;border-spacing:0}
 td{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif}
 img{border:0;line-height:100%;outline:none;text-decoration:none;-ms-interpolation-mode:bicubic}
