@@ -1316,10 +1316,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INNER JOIN @history AS h ON h.id = tc.message_id
           -- Nothing writes tool_calls.task_id. A confirmed create_task still proves its task: the one it returned, which the
           -- task store saved as created from this same message.
+          -- The tool test inside each CASE keeps these parses off every other tool's result, which can be large.
           LEFT JOIN dbo.tasks AS created ON tc.tool = N'create_task' AND tc.outcome = N'ok'
             AND created.origin_message_id = tc.message_id
-            AND created.id = TRY_CONVERT(bigint, JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.task.id'))
-            AND JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.outcomeUnknown') IS NULL
+            AND created.id = TRY_CONVERT(bigint, CASE WHEN tc.tool = N'create_task' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.task.id') END)
+            AND CASE WHEN tc.tool = N'create_task' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.outcomeUnknown') END IS NULL
           ORDER BY tc.message_id, tc.id;
 
           SELECT CONVERT(varchar(20), ca.message_id) AS message_id,
