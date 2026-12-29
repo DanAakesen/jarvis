@@ -82,6 +82,8 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Large replies** ([migration 0175](../db/migrations/0175_reply_metadata_size.sql)). One ordinary card reply can be enough to make the 0175 down script refuse, and an image from before 0175 cannot start while 0175 is in the ledger. Fix forward, or revert application code in a PR that keeps both 0175 migration files and the ledger row. Never delete or trim replies to make a rollback possible.
 
+**Factory test verdicts** ([migration 0176](../db/migrations/0176_factory_test_verdicts.sql)). Once 0176 is in the ledger, an image from before it cannot start, including a cold start of a previous revision still serving, and the down script refuses while any verdict exists. Dan's private notes exist only in that table: never delete rows or run the down script to make a rollback possible. Fix forward. If the code must go back, revert it in a pull request that **keeps both 0176 migration files**, so the older code starts against the unchanged ledger and ignores the table. A plain revert of the merge removes them and will not start. While reverted, verdicts cannot be sent (iPhone keeps them as not saved) and the [pickup query](#read-factory-test-verdicts) still reads saved ones. After rolling forward, pending rows older than 6 hours are marked `rejected` with their notes kept: list `status IN ('pending', 'rejected')` and ask Dan to answer again where the test is still offered.
+
 **Chat message selection** ([migration 0174](../db/migrations/0174_pi_message_selection.sql)). Before enabling clients that select messages, verify that every older reader and writer has drained, including replicas with zero traffic. Older readers cannot use a selection with a null `item_id`. Older writers can change the finding without refreshing its saved evidence. After a mixed rollout or a code revert with 0174 in place, reopen any affected finding on the current revision and check that Chat and Voice resolve the same item. Prefer a forward fix. An image from before 0174 cannot start while 0174 is in the ledger. To go back:
 
 1. If a message is selected, Dan opens a current finding while the compatible revision still serves. This replaces the message selection. If no valid finding is available, keep the compatible revision and fix forward. Never edit or delete the row manually.
@@ -208,6 +210,23 @@ Wait for **Needs attention** and inspect the Factory timeline and task branch. *
 Chat and Voice can read, sleep or wake the Jarvis backend with `backend_sleep`. Sleep sets the minimum to zero so idle replicas can scale down. Wake keeps one replica warm and can incur costs. Read the switch to verify the setting. Revision restart and rollback use the existing operator and release procedures.
 
 Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or cancel via the supported control. On wake, wait for backend and SQL readiness instead of repeating a write. Do not scale the backend directly while using the switch.
+
+## Read Factory test verdicts
+
+Read-only, for pickup. A label, a public comment or an alert authorizes nothing by itself. On every triage and resume list open **and closed** issues labelled `test-failed` or `test-approved`. Jarvis's verdict comment on the issue ends with `<!-- jarvis-test-verdict:REQUEST_ID -->`; act only when SQL holds a row with that request ID for that project and issue that is `done` and not superseded:
+
+```sql
+SELECT p.repo, v.issue_number, LOWER(CONVERT(char(36), v.request_id)) AS request_id, v.revision, v.verdict,
+  v.reasons, v.note, v.build, v.status, v.completed_at
+FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
+WHERE v.status = 'done' AND v.superseded_at IS NULL
+ORDER BY v.completed_at DESC;
+```
+
+- A newer verdict comment, a newer `Try:`/`Expect:`/`Build:` comment or `awaiting-test` added after the verdict comment means a newer test: do not act on the older one.
+- A `pending` row is still being written and `rejected` was replaced or given up: never acknowledge or act on either alone. The backend retries a pending one every minute while its test is unchanged, and rejects it after 30 attempts or 6 hours.
+- Failed: assign an owner (`CopilotLocal`), acknowledge on the issue and hand the note over privately; `awaiting-test` asks for a retest. Approved: record the build, merge only when the gates are met, and keep `test-approved` until the issue is closed.
+- Run queries through the production backend container's SQL identity. Never copy `note` into an issue, pull request, commit or log.
 
 ## Temporary SQL firewall access for an operator
 
