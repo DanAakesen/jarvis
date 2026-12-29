@@ -18,6 +18,8 @@ public enum JarvisCalendarSourceError: Error, Equatable, Sendable {
     case partlyChanged(String)
     /// The event is not where the owner saw it, so a move that was worked out from that place is not sent.
     case changed
+    /// The signed-in account may no longer read the calendar (401 or 403), so nothing read before is shown.
+    case accessLost
 }
 
 /// What a move changed, so it can be undone to the exact times it started from.
@@ -68,8 +70,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 method: .get, path: ["calendar", "calendars"], idempotent: true
             )
         } catch let error as JarvisClientError {
-            if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
-            throw JarvisTodayDataError.failed
+            throw Self.readFailure(error)
         }
         guard response.statusCode == 200, response.body.count <= 256 * 1024,
               let payload = try? JSONDecoder().decode(CalendarsPayload.self, from: response.body),
@@ -101,8 +102,7 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
                 method: .get, path: ["calendar", "events"], queryItems: items, headers: Self.seriesHeaders, idempotent: true
             )
         } catch let error as JarvisClientError {
-            if error == .networkFailure || error == .timedOut { throw JarvisTodayDataError.offline }
-            throw JarvisTodayDataError.failed
+            throw Self.readFailure(error)
         }
         guard response.statusCode == 200,
               response.body.count <= 1024 * 1024,
@@ -139,6 +139,14 @@ public struct JarvisBackendCalendarSource: JarvisTodayCalendarSource {
             throw JarvisTodayDataError.failed
         }
         return entry
+    }
+
+    private static func readFailure(_ error: JarvisClientError) -> any Error {
+        switch error {
+        case .networkFailure, .timedOut: JarvisTodayDataError.offline
+        case .notOwner, .signInRequired: JarvisCalendarSourceError.accessLost
+        default: JarvisTodayDataError.failed
+        }
     }
 
     fileprivate static func calendarQuery(_ calendarId: String?) -> [URLQueryItem] {

@@ -13,7 +13,10 @@ struct JarvisCalendarOpenRequest: Equatable {
 struct JarvisCalendarPage: View {
     let language: JarvisAppLanguage
 
-    @State private var model: JarvisCalendarModel
+    /// The session's model, when the caller keeps one, so leaving and coming back keeps what was read and shown.
+    private let sessionModel: JarvisCalendarModel?
+    @State private var ownModel: JarvisCalendarModel
+    private var model: JarvisCalendarModel { sessionModel ?? ownModel }
     /// A tapped event alert waiting to open its event; cleared once it has been opened.
     @Binding private var openRequest: JarvisCalendarOpenRequest?
     /// A quick action from Home (#2523): New event opens what this page's own + opens.
@@ -21,20 +24,27 @@ struct JarvisCalendarPage: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.scenePhase) private var scenePhase
 
+    init(model: JarvisCalendarModel, language: JarvisAppLanguage,
+         openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
+         quickAction: Binding<JarvisQuickAction?> = .constant(nil)) {
+        self.language = language
+        sessionModel = model
+        _ownModel = State(initialValue: model)
+        _openRequest = openRequest
+        _quickAction = quickAction
+    }
+
     init(source: JarvisBackendCalendarSource?, language: JarvisAppLanguage,
          openRequest: Binding<JarvisCalendarOpenRequest?> = .constant(nil),
          quickAction: Binding<JarvisQuickAction?> = .constant(nil),
          onChanged: @escaping () async -> Void) {
         self.language = language
+        sessionModel = nil
         _openRequest = openRequest
         _quickAction = quickAction
-        let created = JarvisCalendarModel(
+        _ownModel = State(initialValue: JarvisCalendarModel(
             source: source, language: language, calendar: JarvisHealthSyncWindow.calendar, onChanged: onChanged
-        )
-#if DEBUG && targetEnvironment(simulator)
-        created.applyLaunchMode(ProcessInfo.processInfo.arguments)
-#endif
-        _model = State(initialValue: created)
+        ))
     }
 
     var body: some View {
@@ -72,19 +82,18 @@ struct JarvisCalendarPage: View {
             quickAction = nil
             model.create(on: model.selectedDay)
         }
-        .onAppear { model.reloadDrafts() }
+        .onAppear {
+            model.followToday()
+            model.reloadDrafts()
+        }
         .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
             model.reloadDrafts()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { model.persistEditorDraft() }
-            if phase == .background {
-                model.stopLoading()
-                model.calendarsLoaded = false
-            }
+            if phase == .active { model.followToday() }
         }
         .onDisappear {
-            model.stopLoading()
             model.persistEditorDraft()
             Task { await model.closeEditor() }
         }

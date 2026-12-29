@@ -28,7 +28,8 @@ struct JarvisCalendarAgenda: View {
             .padding(.bottom, theme.spacing.xxLarge)
         }
         .scrollIndicators(.hidden)
-        .refreshable { await model.load() }
+        .refreshable { await model.load(force: true) }
+        .jarvisCalendarScrollMemory(model, .agenda)
         .accessibilityIdentifier("calendar.agenda")
     }
 

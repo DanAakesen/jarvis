@@ -28,7 +28,8 @@ struct JarvisCalendarMonth: View {
             .padding(.bottom, theme.spacing.xxLarge)
         }
         .scrollIndicators(.hidden)
-        .refreshable { await model.load() }
+        .refreshable { await model.load(force: true) }
+        .jarvisCalendarScrollMemory(model, .month)
         .accessibilityIdentifier("calendar.month")
     }
 

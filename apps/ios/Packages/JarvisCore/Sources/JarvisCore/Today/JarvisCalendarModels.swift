@@ -111,6 +111,19 @@ public struct JarvisCalendarWindow: Codable, Equatable, Sendable {
     public func matches(range: DateInterval, calendars: [String]) -> Bool {
         self.range == range && self.calendars == calendars
     }
+
+    /// Nothing in its days was cut off or failed to load.
+    var isComplete: Bool { !page.truncated && page.failedCalendarIds.isEmpty }
+
+    /// The events of the days inside this window, read at the same moment.
+    func clipped(to inner: DateInterval) -> JarvisCalendarWindow {
+        let entries = page.entries.filter {
+            $0.start < inner.end && ($0.end > inner.start || $0.start >= inner.start)
+        }
+        return JarvisCalendarWindow(
+            range: inner, calendars: calendars,
+            page: .init(entries: entries, truncated: false), readAt: readAt)
+    }
 }
 
 /// Maps a calendar's account colour onto the design's data colours. The design allows four hues plus a neutral, so
