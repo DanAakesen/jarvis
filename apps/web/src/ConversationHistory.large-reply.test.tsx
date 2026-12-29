@@ -407,18 +407,49 @@ it('stops recovering under another account and resumes, without resending, when 
   expect(historyReads().slice(stopped)).toEqual(['latest', '49', '48', '47', '46', '45', '44', '43']);
 });
 
+/** A row as a read made while its turn ran gives it: before the tool results. */
+const toolless = (item: Row) => ({ ...item, message: { ...item.message, toolCalls: [] } });
+let live: ReadableStreamDefaultController<Uint8Array>;
+/** A turn still running: its accepted message, and a stream the test closes. */
+const liveTurn = () => new Response(new ReadableStream({
+  start(controller) { live = controller; controller.enqueue(new TextEncoder().encode(accepted)); },
+}));
+const attempts = () => requests.filter(({ path }) => path.endsWith('/events')).length;
+
+it('has the task of a question read mid-turn after the walk to its reply fails and Dan comes back',
+  { timeout: 20_000 }, async () => {
+    afterSend = [earlier, toolless(asked)];
+    turnStream = liveTurn;
+    replay = liveTurn;
+    await open();
+    await send();
+    await screen.findByText('Show the week');
+    await comeBack();
+    await vi.waitFor(() => expect(attempts()).toBe(1), { timeout: 8000 });
+
+    // Large replies push the question behind the one that answered it, and a page on the way there fails.
+    stored = [earlier, asked, answer, ...newer];
+    let broken = true;
+    historyFault = (query) => broken && query.get('before') === '50' ? new Response('{}', { status: 500 }) : undefined;
+    replay = () => new Response('{}', { status: 404 });
+    await act(async () => { live.close(); });
+    await screen.findByRole('button', { name: 'Retry' }, { timeout: 8000 });
+    await settle();
+    expect(taskLinks('900')).toHaveLength(0);
+
+    broken = false;
+    await comeBack();
+    await screen.findByText('The answer', {}, { timeout: 8000 });
+    await settle();
+    recovered();
+  });
+
 it.each(['the evicted turn\'s recovery', 'an earlier refresh', 'a refresh after the stream was given up'])(
   'shows the task of a correction read mid-turn when %s is first to read the reply', { timeout: 20_000 }, async (reader) => {
-    const toolless = (item: Row) => ({ ...item, message: { ...item.message, toolCalls: [] } });
     const corrected = { ...followUp, message: { ...followUp.message, ...createdTask('902') } };
-    let live!: ReadableStreamDefaultController<Uint8Array>;
-    const stream = () => new Response(new ReadableStream({
-      start(controller) { live = controller; controller.enqueue(new TextEncoder().encode(accepted)); },
-    }));
-    const attempts = () => requests.filter(({ path }) => path.endsWith('/events')).length;
     afterSend = [earlier, toolless(question), toolless(followUp)];
-    turnStream = stream;
-    replay = stream;
+    turnStream = liveTurn;
+    replay = liveTurn;
     await open();
     await send();
     await screen.findByText('Show the week');
