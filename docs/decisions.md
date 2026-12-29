@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Keep each Factory verdict with its test request ([#2953](https://github.com/DanAakesen/jarvis/pull/2953))
+
+Each verdict belongs to one test request on one project and issue. Persist the request before GitHub writes and reconcile lost responses by request ID. Preserve later tests, feedback and new worker claims. Expose a saved result for Orchestrator pickup only when delivery is confirmed. Keep the issue open until the approved work meets its merge conditions.
+
 ### 2026-12-29 · Resume a lost Live call in the same conversation ([#2947](https://github.com/DanAakesen/jarvis/pull/2947))
 
 One deliberate Start may resume the same conversation only when the service can verify no other call is active. A dropped iPhone connection can still appear active. Check that it is the only call before replacing it and check again before declaring the new call ready. If another device has a call or the check fails, keep the conversation for the next Start. Share the partial reply with Voice without replaying the interrupted turn.
