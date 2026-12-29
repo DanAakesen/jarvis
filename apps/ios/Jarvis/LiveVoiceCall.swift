@@ -12,6 +12,10 @@ enum LiveVoiceFailure: Equatable {
     case stopped, replaced, dropped, ended
     /// The host no longer holds the dropped call's conversation, so nothing was started. Start again is a new call.
     case notRejoined
+    /// The same, from a host that cannot check for other calls: Start again only asks to return, so End comes first.
+    case cannotRejoin
+    /// The host started nothing: another call runs, or it cannot tell whether one does.
+    case callActive, callUnknown
     /// The host refused the Home message the call was opened for, before it created anything: the message changed, or it
     /// can no longer be found. No call started, and none starts by itself without the message.
     case briefingStale, briefingUnavailable
@@ -390,9 +394,9 @@ final class LiveVoiceCall {
         homeBriefing ref: JarvisHomeBriefingRef? = nil
     ) {
         guard canStart else { return }
-        // Start again after a drop returns to the same conversation: its captions and Dan's mute stay. A Home message,
-        // another sign-in or an actual end makes a new call, which starts clean.
-        let returns = ref == nil && call?.session.resumableConversationID != nil
+        // Start again after a loss asks for the same conversation: its captions and Dan's mute stay. A Home message,
+        // another sign-in or Dan's own End makes a new call, which starts clean.
+        let returns = ref == nil && call?.session.continuableConversationID != nil
             && epoch == VoiceScreenModel.shared.typedHandoffEpoch
         if returns {
             captionState.startSession()
@@ -637,7 +641,7 @@ final class LiveVoiceCall {
         case .ended(let end, let offer):
             endReported = true
             endVideo()
-            failure = Self.failure(ended: end)
+            failure = Self.failure(ended: end, stillReturns: call?.session.continuableConversationID != nil)
             if let offer { deliver(offer) } else if end.reconnectable { matchHolds() }
         case .typedHandoff(let offer):
             deliver(offer)
@@ -675,13 +679,15 @@ final class LiveVoiceCall {
         }
     }
 
-    private static func failure(ended end: LiveEnd) -> LiveVoiceFailure? {
+    private static func failure(ended end: LiveEnd, stillReturns: Bool) -> LiveVoiceFailure? {
         switch end.reason {
         case .hangup: nil
         case .revoked: .stopped
         case .staleBriefing: .briefingStale
         case .briefingUnavailable: .briefingUnavailable
-        case .conversationUnavailable: .notRejoined
+        case .conversationUnavailable: stillReturns ? .cannotRejoin : .notRejoined
+        case .callActive: .callActive
+        case .callStateUnknown, .idleCheckUnsupported: .callUnknown
         case "replaced": .replaced
         case .transportLost, .desynchronised, "shutdown": .dropped
         default: end.reconnectable ? .dropped : .ended

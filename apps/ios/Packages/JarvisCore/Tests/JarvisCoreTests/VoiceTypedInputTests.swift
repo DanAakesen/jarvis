@@ -1958,8 +1958,10 @@ final class VoiceTypedInputTests: XCTestCase {
         let paged = await log.pages
         XCTAssertTrue(paged.isEmpty, "The cursor reads the one message; no paging back")
 
-        // A row that is not exactly that Jarvis message in that conversation, or none, is storage only.
-        for other in [try row("90"), try row("89", role: "dan"), try row("89", session: "13")] {
+        // A row that is not exactly that Jarvis message in that conversation, or none, is storage only. Neither is a reply
+        // the service marked cut off: it shows as partial in Chat and is never counted as the answer.
+        let cutOff = try history([stored("89", role: "jarvis", text: "Done", ["interrupted": true])]).messages[0]
+        for other in [try row("90"), try row("89", role: "dan"), try row("89", session: "13"), cutOff] {
             let outcomes = await check([press], LookupLog(), lookup: { _ in .stored(found) }, messages: ["89": other])
             XCTAssertEqual(outcomes[press.clientMessageID], .stored(found.voiceReceipt, answerMessageID: nil))
         }

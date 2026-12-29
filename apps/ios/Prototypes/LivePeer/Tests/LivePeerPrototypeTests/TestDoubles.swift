@@ -101,7 +101,8 @@ final class FakeBroker: LiveBroker {
     var waitingCount: Int { waiting.count }
 
     func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
     ) async -> LiveConnectOutcome {
         offers.append(offerSDP)
         resumes.append(resume)

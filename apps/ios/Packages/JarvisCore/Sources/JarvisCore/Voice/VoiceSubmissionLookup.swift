@@ -276,9 +276,12 @@ public enum VoicePressCheck {
                 }
                 if let answerID = stored.answerMessageID {
                     // The link only names a message. It counts once that exact message is read back from the same
-                    // conversation as a Jarvis message, and even then it only locates it.
+                    // conversation as a finished Jarvis message, and even then it only locates it. A cut-off reply
+                    // (#2910) is shown as partial and is not the answer.
                     let located = await readMessage(stored.sessionID, answerID)
-                    let isAnswer = located.map { $0.id == answerID && $0.sessionId == stored.sessionID && $0.role == .jarvis }
+                    let isAnswer = located.map {
+                        $0.id == answerID && $0.sessionId == stored.sessionID && $0.role == .jarvis && !$0.interrupted
+                    }
                     outcomes[press.clientMessageID] = .stored(receipt, answerMessageID: isAnswer == true ? answerID : nil)
                 } else {
                     outcomes[press.clientMessageID] = stored.dispatch == .undispatched

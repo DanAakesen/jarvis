@@ -61,6 +61,12 @@ public struct LiveCode: RawRepresentable, Hashable, Sendable, ExpressibleByStrin
     public static let briefingUnavailable: LiveCode = "briefing_unavailable"
     /// The host's refusal of a return: it no longer holds that conversation for this sign-in. Nothing was created or ended.
     public static let conversationUnavailable: LiveCode = "conversation_unavailable"
+    /// The host's refusals of a new call in the same conversation: another call runs (or a dead one is not yet confirmed
+    /// gone), or the host cannot tell. Nothing was created or ended.
+    public static let callActive: LiveCode = "call_active"
+    public static let callStateUnknown: LiveCode = "call_state_unknown"
+    /// Raised on the device only: the host cannot check for another call, so the offer asking it to was not sent.
+    public static let idleCheckUnsupported: LiveCode = "idle_check_unsupported"
 }
 
 /// The ids the broker names calls with. Provider work has a `delegationId`. A lookup the host ran for a typed message

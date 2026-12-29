@@ -61,6 +61,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         /// The entry advertised `homeBriefingVersion: 1`: the host takes `homeBriefingRef`. An older one ends the entry as
         /// invalid on the unknown key, so the ref is never written there.
         var acceptsHomeBriefing = false
+        /// The entry advertised `onlyIfIdle`: the host can start a call only when no other one runs. Never written otherwise.
+        var acceptsOnlyIfIdle = false
         /// The offer in flight (or the one this call was answered for) carried `reserveVideo`.
         var sentReserve = false
         var stamp: LiveEntryStamp?
@@ -116,6 +118,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private var pendingReserve = false
     private var pendingHomeBriefing: JarvisHomeBriefingRef?
     private var pendingResume: String?
+    private var pendingOnlyIfIdle = false
     private var opening: Int?
     private var connectSerial = 0
 
@@ -137,8 +140,11 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     // MARK: LiveBroker
 
+    public var canStartOnlyIfIdle: Bool { link?.acceptsOnlyIfIdle == true }
+
     public func connect(
-        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?
+        offerSDP: String, share: LiveShareSource?, reserveVideo: Bool, homeBriefing: JarvisHomeBriefingRef?, resume: String?,
+        onlyIfIdle: Bool
     ) async -> LiveConnectOutcome {
         // The next offer only after the previous one was answered or refused (L3). A socket that Dan ended while it was still
         // opening is not an offer in flight: it closes itself when it comes up, and a Start made since is not held for it.
@@ -170,6 +176,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             pendingReserve = reserveVideo
             pendingHomeBriefing = homeBriefing
             pendingResume = resume
+            pendingOnlyIfIdle = onlyIfIdle
             deliverOffer(on: link)
         }
     }
@@ -324,6 +331,13 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingHomeBriefing = nil
         let resume = pendingResume
         pendingResume = nil
+        let onlyIfIdle = pendingOnlyIfIdle
+        pendingOnlyIfIdle = false
+        // An older host ends the entry on the unknown key, and without the check another call could be replaced.
+        if onlyIfIdle, !link.acceptsOnlyIfIdle {
+            resolve(.denied(.idleCheckUnsupported))
+            return
+        }
         // The Home message is Dan's explicit choice for this call, so it is never dropped and never sent where the host
         // would end the entry: only to a host that advertised it, in the host's token grammar, and only on the first offer
         // of a socket. An offer on a socket that already carries a call is a reconnect of that call, and the host ends the
@@ -348,7 +362,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         }
         guard sdp.utf16.count <= link.maxSdpChars,
               let text = try? LiveEntryWire.offer(
-                sdp, share: share, reserveVideo: reserve, homeBriefing: briefing, resume: resume)
+                sdp, share: share, reserveVideo: reserve, homeBriefing: briefing, resume: resume, onlyIfIdle: onlyIfIdle)
         else {
             resolve(.denied(.invalidOffer))
             return
@@ -388,12 +402,13 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             return false
         }
         switch frame {
-        case let .entry(_, max, shares, reservesVideo, homeBriefing):
+        case let .entry(_, max, shares, reservesVideo, homeBriefing, onlyIfIdle):
             guard link.phase == .awaitingEntry else { return true }
             link.maxSdpChars = max
             link.shares = shares
             link.reservesVideo = reservesVideo
             link.acceptsHomeBriefing = homeBriefing
+            link.acceptsOnlyIfIdle = onlyIfIdle
             link.phase = .idle
             deliverOffer(on: link)
         case let .ready(answered):
@@ -512,6 +527,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         pendingShare = nil
         pendingHomeBriefing = nil
         pendingResume = nil
+        pendingOnlyIfIdle = false
         continuation.resume(returning: outcome)
     }
 }

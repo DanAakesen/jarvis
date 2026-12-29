@@ -126,11 +126,16 @@ enum HostFrames {
     /// `shares` is what the host advertises it will take on an offer; nil is a host from before that frame existed.
     /// `reserveVideo` is whether it also takes an offer that reserves video with nothing shared; nil leaves the key out.
     /// `homeBriefing` is the advertised `homeBriefingVersion`; nil leaves the key out, a host from before the handoff.
-    static func entry(max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil) -> String {
+    /// `onlyIfIdle` says the host can start a call only if no other one runs; nil leaves the key out, an older host.
+    static func entry(
+        max: Int = 65_536, shares: [String]? = nil, reserveVideo: Bool? = nil, homeBriefing: Int? = nil,
+        onlyIfIdle: Bool? = nil
+    ) -> String {
         let advertised = shares.map { #","shares":[\#($0.map { "\"\($0)\"" }.joined(separator: ","))]"# } ?? ""
         let reserve = reserveVideo.map { #","reserveVideo":\#($0)"# } ?? ""
         let briefing = homeBriefing.map { #","homeBriefingVersion":\#($0)"# } ?? ""
-        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)}"#
+        let idle = onlyIfIdle.map { #","onlyIfIdle":\#($0)"# } ?? ""
+        return #"{"type":"jarvis.live.entry","experimental":true,"scope":"iphone","maxSdpChars":\#(max)\#(advertised)\#(reserve)\#(briefing)\#(idle)}"#
     }
 
     static func ready(session: String = "js-1", grant: String = "grant-1", epoch: Int = 1, video: Bool = false) -> String {
@@ -177,6 +182,8 @@ final class EntryRig {
     var holdsOffers = false
     var holdsApply = false
     var failsApply = false
+    /// Whether the host's entry says it can check that no other call runs. False is an older host.
+    var checksIdle = false
     /// While set, the entry's wait for the host to answer a hangup does not end by itself: the window in which the host
     /// has not answered yet, until `releaseHangupWait()` stands in for the wait running out.
     var holdsHangupWait = false
@@ -208,7 +215,9 @@ final class EntryRig {
                 return try await provide()
             },
             transport: { [unowned self] in
-                let made = nextSockets.isEmpty ? FakeLiveSocket() : nextSockets.removeFirst()()
+                let made = nextSockets.isEmpty
+                    ? FakeLiveSocket(greeting: HostFrames.entry(onlyIfIdle: checksIdle ? true : nil))
+                    : nextSockets.removeFirst()()
                 sockets.append(made)
                 return made
             },
