@@ -300,6 +300,13 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
+    /// True once a History page has been read, so having no conversation is known rather than unread. A waiting
+    /// question never opens a second conversation because History could not be read.
+    private var hasReadHistory = false {
+        didSet { if hasReadHistory && !oldValue { sendWaitingRequestIfIdle() } }
+    }
+    /// The reply followed once more after its followed stream was lost, so a failing stream is never chased in a loop.
+    private var refollowedTurn: ActiveChatTurn?
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
     /// Retry keeps what was sent, including its attachments.
@@ -1635,7 +1642,7 @@ final class JarvisChatModel: ObservableObject {
     /// take removes it, so it never goes twice.
     private func sendWaitingRequest() {
         guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
-              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission, sessionID != nil || hasReadHistory,
               let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
         refreshKeptRequests()
         startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
@@ -1646,6 +1653,11 @@ final class JarvisChatModel: ObservableObject {
     private func sendWaitingRequestIfIdle() {
         guard currentKeptRequests.contains(where: \.sendsWhenIdle) else { return }
         Task { @MainActor [weak self] in self?.sendWaitingRequest() }
+    }
+
+    /// A question that goes by itself once the running reply ends: Mail's, or an armed Home question.
+    private var hasQuestionAfterReply: Bool {
+        homeFollowUp?.armed != nil || currentKeptRequests.contains(where: \.sendsWhenIdle)
     }
 
     /// Who this Chat is, taken at the moment a call is started from it: the signed-in session and this conversation.
@@ -3894,8 +3906,7 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             // A waiting email question or armed Home question goes after this reply, so a reply the server still runs
             // is followed again.
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive:
-                homeFollowUp?.armed != nil || currentKeptRequests.contains(where: \.sendsWhenIdle))
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: hasQuestionAfterReply)
         }
     }
 
@@ -4296,7 +4307,10 @@ final class JarvisChatModel: ObservableObject {
         case .verifyHistory(let turn, let shouldDiscoverActive):
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: shouldDiscoverActive)
+            // A question waiting on this reply follows it once more; a further loss waits for the next read.
+            let followsAgain = hasQuestionAfterReply && refollowedTurn != turn
+            if followsAgain { refollowedTurn = turn }
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: shouldDiscoverActive || followsAgain)
         }
     }
 
@@ -4648,17 +4662,24 @@ final class JarvisChatModel: ObservableObject {
         do {
             let latest = try await client.history()
             var joined = latest
+            var catchUpFailure: (any Error)?
             // While the typed stream runs only Voice rows are taken, so nothing older is read for it.
             if !(refresh == .liveUpdate && isSending) {
-                joined = try await ChatHistoryPagingState.joiningShownRows(
-                    latest,
-                    existingServerIDs: historyPaging.joinIDs(
-                        shown: messages.filter { $0.sessionID != "local" }.map(\.id)
-                    )
-                ) { before in
-                    guard !Task.isCancelled, self.isSessionValid,
-                          self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
-                    return try await client.history(before: before)
+                do {
+                    joined = try await ChatHistoryPagingState.joiningShownRows(
+                        latest,
+                        existingServerIDs: historyPaging.joinIDs(
+                            shown: messages.filter { $0.sessionID != "local" }.map(\.id)
+                        )
+                    ) { before in
+                        guard !Task.isCancelled, self.isSessionValid,
+                              self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
+                        return try await client.history(before: before)
+                    }
+                } catch {
+                    // The latest page was read. It is shown beside the rows on screen, never in their place, and is not
+                    // recorded as joined, so the next read still closes the gap.
+                    catchUpFailure = error
                 }
             }
             let canApply = supersedingGeneration != nil
@@ -4670,7 +4691,7 @@ final class JarvisChatModel: ObservableObject {
             // A send that began meanwhile leaves the rows read back to the read after its turn.
             let page = voiceOnly ? latest : joined
             let existingServerIDs = messages.filter { $0.sessionID != "local" }.map(\.id)
-            let canReplace = !voiceOnly && optimisticMessageID == nil
+            let canReplace = !voiceOnly && optimisticMessageID == nil && catchUpFailure == nil
             let overlaps = ChatHistoryPagingState.latestPageOverlaps(
                 incomingIDs: page.messages.map(\.id),
                 incomingNextCursor: page.nextCursor,
@@ -4696,6 +4717,9 @@ final class JarvisChatModel: ObservableObject {
             if !voiceOnly {
                 historyError = nil
             }
+            if let catchUpFailure, let notice = refresh.failureNotice(message(for: catchUpFailure)) {
+                actionError = notice
+            }
             return page
         } catch {
             let canApply = supersedingGeneration != nil
@@ -4713,6 +4737,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     private func apply(_ page: ChatHistoryPage, replacing: Bool, older: Bool = false, voiceOnly: Bool = false) {
+        defer { hasReadHistory = true }
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)
