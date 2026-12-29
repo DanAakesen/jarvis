@@ -756,6 +756,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let presence: Pick<CallPresenceHold, 'release'> | undefined;
     // Whether a recovery's call is still the only one of Dan's, asked again when its grant is given.
     let idleCheck: (() => Promise<boolean>) | undefined;
+    // The conversation a return under way has proven to be this login's, and whether Dan ended this entry: his End during the
+    // proof ends it.
+    let proven: string | undefined;
+    let closedByDan = false;
     let recorded = false;
     let records = Promise.resolve();
     const recordCall = (write: (to: CallRecovery) => Promise<void>): void => {
@@ -1033,6 +1037,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // The broker takes the same snapshot inside a validated hang-up before cancelling the delegation.
       if (reason === 'end') captureBookingAnswers?.();
       finished = true;
+      // Only Dan's own end stops a recovery from going on in the conversation: a loss, a failed rejoin or another call taking its
+      // place does not.
+      const deliberate = hungUp || reason === 'end' || reason === 'hangup' || reason === 'content' || reason === 'revoked' ||
+        reason === 'invalid';
+      closedByDan = deliberate;
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
       // Only a lost connection or an unreachable provider can leave this conversation open for the owner's return.
       const retain = RETAINABLE.has(reason) && !hungUp && own !== undefined && (readySent || returned);
@@ -1079,10 +1088,6 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link and runs
       // are closed above and are never carried over.
       if (retain) slot.retained = { ...own!, store, log };
-      // Only Dan's own end stops a recovery from going on in the conversation: a loss, a failed rejoin or another call taking its
-      // place does not.
-      const deliberate = hungUp || reason === 'end' || reason === 'hangup' || reason === 'content' || reason === 'revoked' ||
-        reason === 'invalid';
       if (deliberate && own) {
         const ended = own.id;
         recordCall(to => to.end(ownerKey, scope, ended));
@@ -1305,11 +1310,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       return !!(calls?.presence && calls.records && store.reopenSession);
     };
 
-    // A recovery starts only where no call of Dan's runs anywhere, in a conversation this login lost. Idle is proven first, so
-    // `conversation_unavailable`, after which a client may start a new call, is never said while another call runs. It holds the
-    // presence it proved that with, and replaces nothing.
+    // A return that takes over no call starts only where no call of Dan's runs anywhere, in a conversation this login lost. Idle is
+    // proven first, so `conversation_unavailable`, after which a client may start a new call, is never said while another call runs.
+    // It holds the presence it proved that with, and replaces nothing.
     const claimIdle = async (wanted: string, retained: boolean): Promise<'call_active' | 'call_state_unknown' | 'conversation_unavailable' | undefined> => {
       if (slot.active) return 'call_active';
+      const kept = slot.retained;
+      if (retained) proven = wanted;
       const calls = options.calls!()!;
       let held: CallPresenceHold | undefined;
       try {
@@ -1319,24 +1326,29 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         const entered = await calls.presence!.enter(ownerKey, true);
         if (entered === 'busy') return 'call_active';
         held = entered;
-        // A call that began here while this one asked goes first.
         const refuse = async (reason: 'call_active' | 'conversation_unavailable') => {
           await held!.release();
           return reason;
         };
-        if (finished || slot.active) return await refuse('call_active');
-        if (!retained) {
-          const record = await calls.records!.read(ownerKey, scope);
-          if (!record || record.ended || record.jarvisSessionId !== wanted || record.login !== loginOf(connection.ownerSessionId)) {
-            return await refuse('conversation_unavailable');
-          }
+        // An End stands, also one made on another server. Otherwise this server kept it for this login, or the record says this
+        // login lost it.
+        const record = await calls.records!.read(ownerKey, scope);
+        if (record?.jarvisSessionId === wanted && record.ended) return await refuse('conversation_unavailable');
+        if (!retained && (record?.jarvisSessionId !== wanted || record.login !== loginOf(connection.ownerSessionId))) {
+          return await refuse('conversation_unavailable');
         }
+        proven = wanted;
+        // A call that began here while this one asked goes first.
+        if (finished || slot.active) return await refuse('call_active');
         // Said before reopening, so a server stopping meanwhile leaves the conversation open.
         await calls.records!.write(ownerKey, scope, {
           jarvisSessionId: wanted, login: loginOf(connection.ownerSessionId), holder: instance, ended: false,
         });
-        if (!await store.reopenSession!(wanted)) return await refuse('conversation_unavailable');
+        // A kept conversation is still open.
+        if (!retained && !await store.reopenSession!(wanted)) return await refuse('conversation_unavailable');
         if (finished || slot.active) return await refuse('call_active');
+        // A new call here that ran meanwhile ended what was kept.
+        if (retained && slot.retained !== kept) return await refuse('conversation_unavailable');
         const uncount = countCall(calls.presence!, ownerKey);
         presence = { release: async () => { await entered.release(); uncount(); } };
         idleCheck = async () => callsHere(calls.presence!, ownerKey) === 1 && entered.alone();
@@ -1345,6 +1357,17 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         await held?.release().catch(() => undefined);
         log.warn({ where: 'recovery', failure: safeFailure(error) }, 'voice.call_presence_failed');
         return 'call_state_unknown';
+      }
+    };
+
+    // Ends a conversation Dan ended while the return to it was still being let in, as once in it.
+    const giveUp = async (id: string): Promise<void> => {
+      if (slot.retained?.id === id) slot.retained = undefined;
+      recordCall(to => to.end(ownerKey, scope, id));
+      try {
+        await store.endSession(id, { allowWallClockFallback: false });
+      } catch (error) {
+        log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
       }
     };
 
@@ -1420,11 +1443,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           }
         }
         const source = wanted === undefined ? undefined : claimReturn(wanted);
-        // Dan's own half-open call is returned to as usual; anything else needs the recovery's proof of idle.
-        if (onlyIfIdle && source !== 'active') {
-          let refusal = await claimIdle(wanted!, source === 'retained');
-          if (finished) return;
-          // Nothing may have begun between that answer and this turn: a recovery never takes the slot from a call.
+        // A return to a call still half open replaces it. Any other one proves first that no call of Dan's runs, where that can be
+        // read, so a call elsewhere, as Windows Voice, is never joined by a second one.
+        if (wanted !== undefined && source !== 'active' && (onlyIfIdle || (source === 'retained' && canRecover()))) {
+          let refusal = await claimIdle(wanted, source === 'retained');
+          if (finished) {
+            if (closedByDan && proven === wanted) await giveUp(wanted);
+            return;
+          }
+          // Nothing may have begun between that answer and this turn: a return never takes the slot from a call.
           if (!refusal && slot.active) {
             await presence?.release();
             presence = undefined;

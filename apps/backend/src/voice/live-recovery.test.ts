@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { createMemoryCallDatabase } from '../core/call-presence.testkit.js';
+import type { CallPresence } from '../core/call-presence.js';
 import { connectLiveDevice } from './live-entry-client.testkit.js';
 import { LIVE_INTERRUPTED_STARTED } from './live-interrupted.js';
 import { closeParityWorlds, createParityWorld, parityOwner, savePressReplies, until, type ParityWorld, type WorldOptions } from './parity-world.testkit.js';
@@ -26,18 +27,47 @@ async function processOn(database: ReturnType<typeof createMemoryCallDatabase>, 
   return { world, crash: () => own.kill() };
 }
 
-/** Dan's offer on a new socket, under that device's first login unless told; resolves with `ready` or the refusal's reason. */
-async function offer(world: ParityWorld, jarvisSessionId: string, scope: 'iphone' | 'windows' = 'iphone', recover = true,
+/** Dan's offer on a new socket, under that device's first login unless told. */
+async function sendOffer(world: ParityWorld, jarvisSessionId: string, scope: 'iphone' | 'windows' = 'iphone', recover = true,
   login: string = scope) {
   const port = (world.app.server.address() as { port: number }).port;
   const device = connectLiveDevice({ port, path: `/voice/live?scope=${scope}`, owner: parityOwner, newId: () => crypto.randomUUID(),
     protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${ownerSessionTokenPrefix}${login}.session`] });
   await until(() => device.state() === 'entry', 'the entry');
   device.offer(sdp, { resume: jarvisSessionId, ...(recover ? { onlyIfIdle: true as const } : {}) });
+  return device;
+}
+
+/** The same, resolving with `ready` or the refusal's reason. */
+async function offer(...args: Parameters<typeof sendOffer>) {
+  const device = await sendOffer(...args);
   await until(() => device.of('jarvis.live.refused').length > 0 || device.of('jarvis.live.ready').length > 0, 'the answer');
   const refused = device.of('jarvis.live.refused')[0];
   return { device, answer: refused ? String(refused.reason) : 'ready',
     ready: device.of('jarvis.live.ready')[0] as { jarvisSessionId: string } | undefined };
+}
+
+/** A process whose next idle entry, or its grant-time check, waits until opened. */
+function gatedPresence(database: ReturnType<typeof createMemoryCallDatabase>, at: 'entry' | 'grant') {
+  const own = database.process();
+  const reached = Promise.withResolvers<void>();
+  const open = Promise.withResolvers<void>();
+  let armed = false;
+  const wait = async () => {
+    if (!armed) return;
+    armed = false;
+    reached.resolve();
+    await open.promise;
+  };
+  const presence: CallPresence = {
+    async enter(owner, onlyIfIdle) {
+      if (onlyIfIdle && at === 'entry') await wait();
+      const held = await own.presence.enter(owner, onlyIfIdle);
+      if (held === 'busy' || !onlyIfIdle || at !== 'grant') return held;
+      return { release: () => held.release(), alone: async () => { await wait(); return held.alone(); } };
+    },
+  };
+  return { own, presence, reached: reached.promise, open: () => open.resolve(), arm: () => { armed = true; } };
 }
 
 /** An iPhone call whose socket dropped, so its conversation is left open for Dan. */
@@ -325,5 +355,101 @@ describe('a recovery never takes over', () => {
     device.offer(sdp, { resume: sessionId, onlyIfIdle: true });
     await until(() => device.closedWith() !== undefined, 'the refusal to close');
     expect(device.of('jarvis.live.ready')).toEqual([]);
+  }, 90_000);
+});
+
+describe('a return without `onlyIfIdle`, the released phone\'s first ask, never runs beside another call', () => {
+  const plain = (world: ParityWorld, sessionId: string) => offer(world, sessionId, 'iphone', false);
+  const open = (world: ParityWorld, sessionId: string) => world.store.sessions.find(session => session.id === sessionId)?.endedAt === null;
+
+  /** A kept phone conversation on a host whose next idle proof waits at the gate. */
+  async function keptBehindGate(at: 'entry' | 'grant') {
+    const database = createMemoryCallDatabase();
+    const gate = gatedPresence(database, at);
+    const world = await createParityWorld({ live: true, continuity: true,
+      appOptions: { callPresence: gate.presence, settingsStore: gate.own.settings } });
+    const sessionId = await dropped(world);
+    await until(() => database.running() === 0, 'the dropped call released');
+    gate.arm();
+    return { database, gate, world, sessionId };
+  }
+
+  it.each(['a Windows Realtime call here', 'a call on another server'] as const)(
+    'is told %s runs, leaves it alone, and goes on in the conversation once it ends', async which => {
+      const database = createMemoryCallDatabase();
+      const host = await processOn(database);
+      const sessionId = await dropped(host.world);
+      await until(() => database.running() === 0, 'the dropped call released');
+      const voice = which === 'a Windows Realtime call here' ? await host.world.openVoice({ scope: 'windows' }) : undefined;
+      const elsewhere = voice ? undefined : await database.process().presence.enter(parityOwner, false);
+      const sessions = host.world.store.sessions.length;
+
+      expect((await plain(host.world, sessionId)).answer).toBe('call_active');
+      await until(() => database.running() === 1, 'only the other call');
+      expect(open(host.world, sessionId)).toBe(true);
+      expect(voice?.received.filter(event => event.type === 'jarvis.session.ended' || event.type === 'jarvis.session.failed') ?? [])
+        .toEqual([]);
+
+      await voice?.end();
+      if (elsewhere !== 'busy') await elsewhere?.release();
+      await until(() => database.running() === 0, 'the other call released');
+      const back = await plain(host.world, sessionId);
+      expect([back.answer, back.ready?.jarvisSessionId, host.world.store.sessions.length, database.running()])
+        .toEqual(['ready', sessionId, sessions, 1]);
+    }, 90_000);
+
+  it('is refused at the grant when a call starts elsewhere meanwhile, and keeps the conversation', async () => {
+    const { database, gate, world, sessionId } = await keptBehindGate('grant');
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    const elsewhere = database.process();
+    await elsewhere.presence.enter(parityOwner, false);
+    gate.open();
+    await until(() => device.of('jarvis.live.refused').length > 0, 'the refusal');
+    expect(device.of('jarvis.live.refused')[0]).toMatchObject({ reason: 'call_active' });
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    await until(() => database.running() === 1, 'only the other call');
+    elsewhere.kill();
+    expect((await plain(world, sessionId)).answer).toBe('ready');
+  }, 90_000);
+
+  it('gives up a conversation a new call here ended while it asked', async () => {
+    const { database, gate, world, sessionId } = await keptBehindGate('entry');
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    const windows = await world.openLive('windows');
+    await windows.end();
+    await until(() => database.running() === 0, 'the other call released');
+    gate.open();
+    await until(() => device.of('jarvis.live.refused').length > 0, 'the refusal');
+    expect(device.of('jarvis.live.refused')[0]).toMatchObject({ reason: 'conversation_unavailable' });
+    await until(() => database.running() === 0, 'nothing held');
+    expect(open(world, sessionId)).toBe(false);
+  }, 90_000);
+
+  it('a socket lost while it asks holds nothing, and the next tap goes on', async () => {
+    const { database, gate, world, sessionId } = await keptBehindGate('entry');
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    device.close();
+    await arrive();
+    gate.open();
+    await arrive();
+    expect([database.running(), open(world, sessionId)]).toEqual([0, true]);
+    const back = await plain(world, sessionId);
+    expect([back.answer, back.ready?.jarvisSessionId, database.running()]).toEqual(['ready', sessionId, 1]);
+  }, 90_000);
+
+  it('Dan\'s End while it asks ends the conversation', async () => {
+    const { database, gate, world, sessionId } = await keptBehindGate('entry');
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    device.end();
+    await arrive();
+    gate.open();
+    await until(() => !open(world, sessionId), 'the conversation ended');
+    await until(() => database.running() === 0, 'nothing held');
+    expect((await plain(world, sessionId)).answer).toBe('conversation_unavailable');
+    expect((await offer(world, sessionId)).answer).toBe('conversation_unavailable');
   }, 90_000);
 });
