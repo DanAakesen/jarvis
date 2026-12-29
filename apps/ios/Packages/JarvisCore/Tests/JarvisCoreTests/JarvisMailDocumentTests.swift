@@ -1,11 +1,11 @@
 import XCTest
 @testable import JarvisCore
 
-/// The service's exact answer (backend 1aea65f97) for a synthetic receipt with the structure of a real one (#2939):
+/// The service's exact answer (backend 792119c34) for a synthetic receipt with the structure of a real one (#2939):
 /// nine tables, four of them 700 wide inside full-width ones, a responsive style block, a hidden preheader, three
 /// hosted pictures (30%, fluid 700 and 120 wide) and a download link styled inline and by class. No real content.
 let jarvisMailReceiptFixture = """
-<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><style>:where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}:where(img,table,div,td,th,center){max-width:100%}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}:where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}:where(img[data-jarvis-scale]){height:auto!important}}</style><style>body{margin:0;padding:0;width:100%!important;min-width:100%;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%}
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer"><style>:where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}:where(img,table,div,td,th,center){max-width:100%}:where(img[height]:not([width])){object-fit:contain}:where(img[data-jarvis-scale]){height:auto}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}}@media (max-width:800px){:where(table:not([width]):has(table[width="700"],hr[width="700"])){width:min(700px,100%)}:where(table[width="700"],hr[width="700"]){width:min(700px,100%)}}</style><style>body{margin:0;padding:0;width:100%!important;min-width:100%;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%}
 table{border-collapse:collapse;border-spacing:0}
 td{font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif}
 img{border:0;line-height:100%;outline:none;text-decoration:none;-ms-interpolation-mode:bicubic}
@@ -13,8 +13,8 @@ a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important
 #outlook a{padding:0}
 .ExternalClass,.ExternalClass p,.ExternalClass td,.ExternalClass div{line-height:100%}
 .wrapper{width:100%;table-layout:fixed;background-color:#f6f9fc}
-.container{width:700px;max-width:700px;margin:0 auto;background-color:#ffffff}
-@media (max-width:700px){:where(.container){width:100%!important}}
+.container{width:700px;max-width:min(700px,100%);margin:0 auto;background-color:#ffffff}
+@media (max-width:800px){:where(table:not([width]):has(.container)){width:min(700px,100%)}.container:where(:not(img,td,th,col,colgroup,tr,thead,tbody,tfoot)){width:min(700px,100%)}}
 .header{padding-top:32px;padding-bottom:24px}
 .header-logo{display:block}
 .banner{display:block}
@@ -46,15 +46,15 @@ a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important
 .hide-mobile{display:none!important}}</style></head><body style="margin:0;padding:0;background-color:#f6f9fc">
 <div style="display:none;max-height:0;overflow:hidden;opacity:0">Your receipt from Example Shop #0000-0000</div>
 <table width="100%" cellpadding="0" cellspacing="0" border="0" class="wrapper"><tbody><tr><td align="center">
-<table width="700" cellpadding="0" cellspacing="0" border="0" class="container" data-jarvis-wide><tbody><tr><td class="pad header">
+<table width="700" cellpadding="0" cellspacing="0" border="0" class="container"><tbody><tr><td class="pad header">
 <img width="30%" alt="Example Shop" class="header-logo" data-jarvis-src="https://images.example.test/logo.png" referrerpolicy="no-referrer">
 </td></tr></tbody></table></td></tr></tbody></table>
 <table width="100%" cellpadding="0" cellspacing="0" border="0"><tbody><tr><td align="center">
-<table width="700" cellpadding="0" cellspacing="0" border="0" class="container" data-jarvis-wide><tbody><tr><td>
-<img width="700" style="width:100%;max-width:700px;height:auto" alt="" class="banner fluid" data-jarvis-wide data-jarvis-src="https://images.example.test/banner.png" referrerpolicy="no-referrer">
+<table width="700" cellpadding="0" cellspacing="0" border="0" class="container"><tbody><tr><td>
+<img width="700" style="width:100%;max-width:min(700px,100%);height:auto" alt="" class="banner fluid" data-jarvis-src="https://images.example.test/banner.png" referrerpolicy="no-referrer">
 </td></tr></tbody></table></td></tr></tbody></table>
 <table width="100%" cellpadding="0" cellspacing="0" border="0"><tbody><tr><td align="center">
-<table width="700" cellpadding="0" cellspacing="0" border="0" class="container stack" data-jarvis-wide>
+<table width="700" cellpadding="0" cellspacing="0" border="0" class="container stack">
 <tbody><tr><td class="pad section col"><div class="label">Amount paid</div><div class="amount">DKK 1,234.00</div></td>
 <td class="pad section col"><div class="label">Date paid</div><div class="value">28 December 2026</div></td>
 <td class="pad section col"><div class="label">Payment method</div><div class="value">Card ending 0000</div></td></tr>
@@ -62,7 +62,7 @@ a[x-apple-data-detectors]{color:inherit!important;text-decoration:none!important
 <a class="button" style="display:inline-block;padding:12px 24px;background-color:#635bff;color:#ffffff;border-radius:6px;text-decoration:none" href="https://pay.example.test/receipt/pdf" target="_blank" rel="noopener noreferrer">Download receipt</a>
 </td></tr></tbody></table></td></tr></tbody></table>
 <table width="100%" cellpadding="0" cellspacing="0" border="0"><tbody><tr><td align="center">
-<table width="700" cellpadding="0" cellspacing="0" border="0" class="container" data-jarvis-wide><tbody><tr><td class="pad section divider" align="center">
+<table width="700" cellpadding="0" cellspacing="0" border="0" class="container"><tbody><tr><td class="pad section divider" align="center">
 <table cellpadding="0" cellspacing="0" border="0"><tbody><tr><td align="center">
 <img width="120" alt="Powered by Example" data-jarvis-src="https://images.example.test/badge.png" referrerpolicy="no-referrer">
 <div class="footer-text">Questions? Contact us at help@example.test.</div>
@@ -84,6 +84,10 @@ final class JarvisMailDocumentTests: XCTestCase {
     }
 
     func testOnlyHostedHTTPSImagesWithoutASourceGetOne() {
+        // The service's markup for a picture it lets shrink, with a bare attribute before the source.
+        let scaled = #"<img width="400" height="30" alt="Banner" style="aspect-ratio:400/30" data-jarvis-scale data-jarvis-src="https://images.example.org/banner.png?v=2" referrerpolicy="no-referrer">"#
+        XCTAssertTrue(JarvisMailDocument.page(scaled)
+            .hasSuffix(scaled.replacingOccurrences(of: "data-jarvis-src", with: "src")))
         let edges = #"<IMG alt="Card > ending" data-jarvis-src='https://x.example.test/c.png'><img data-jarvis-src="http://insecure.example.test/p.gif">"#
         let loaded = JarvisMailDocument.page(edges)
         XCTAssertTrue(loaded.contains(#"<IMG alt="Card > ending" src='https://x.example.test/c.png'>"#))
