@@ -970,13 +970,129 @@ describe('a later Obsidian save wins over an unconfirmed upload', () => {
     expect([vault.server[plan], vault.git.get(plan), vault.server['Notes/Other.md']]).toEqual(['v1\n', 'v1\n', 'b\n']);
   });
 
-  it('retries as before when no record shows what was uploaded', async () => {
+  it.each([true, false])('gives an earlier release\'s pending upload the revision it last saw (saved since: %s)', async since => {
     const vault = await world();
-    // Pending entries from a release that kept no upload record.
     await vault.seed({ disk: before, git: jarvis, base: before, pending: { [plan]: write('v1\njarvis\n') } });
+    if (since) vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', pushed: since ? 1 : 0, writtenBack: since ? 0 : 1, pendingWriteBack: 0,
+    });
+    const text = since ? 'v1\n' : 'v1\njarvis\n';
+    expect([vault.git.get(plan), vault.server[plan]]).toEqual([text, text]);
+  });
+
+  it('keeps a note the server no longer had when an earlier release left its delete pending', async () => {
+    const vault = await world();
+    const base = { ...stable, [gone]: 'keep\n' };
+    await vault.seed({ disk: stable, git: stable, base, pending: { [gone]: { kind: 'delete' } } });
+    vault.save(gone, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, deleted: 0, pendingWriteBack: 0 });
+    expect([vault.git.get(gone), vault.server[gone]]).toEqual(['keep\n', 'keep\n']);
+  });
+
+  it('shows no later save while the server holds two spellings of the name', async () => {
+    const vault = await world();
+    const disk = { ...stable, [composed]: 'keep\n', [decomposed]: 'other\n' };
+    await vault.seed({ disk, git: stable, base: { ...stable, [composed]: 'keep\n' },
+      pending: { [composed]: { kind: 'delete' } } });
+    vault.save(composed, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', deleted: 0 });
+    expect((await vault.saved()).state.pendingWriteBack).toEqual({ [composed]: { kind: 'delete' } });
+    expect(vault.git.has(composed)).toBe(false);
+  });
+});
+
+describe('a later Obsidian save wins over a change still waiting', () => {
+  const plan = 'Notes/Plan.md';
+  const gone = 'Notes/Gone.md';
+  const other = 'Notes/Other.md';
+  const disk = { ...stable, [other]: 'a\n', [plan]: 'v1\n', [gone]: 'keep\n' };
+  const edited = { ...disk, [plan]: 'v1\njarvis\n' };
+
+  async function seeded(git: Files, server: Files = disk) {
+    const vault = await world();
+    await vault.seed({ disk: server, git, base: server });
+    return vault;
+  }
+
+  it.each([false, true])('keeps an update and a delete held by the upload pause (run cut short: %s)', async cut => {
+    const git: Files = { ...edited, [decomposed]: 'odd\n' };
+    delete git[gone];
+    const vault = await seeded(git, { ...disk, [decomposed]: 'odd\n' });
+    vault.save('Notes/New.md', 'from Obsidian\n');
+    if (cut) vault.rejectRefUpdates = 2;
+    expect((await vault.run()).status).toMatchObject(
+      cut ? { reason: 'push-rejected' } : { reason: 'upload-paused', pendingWriteBack: 2 });
+    expect(vault.uploads).toBe(0);
     vault.save(plan, 'v1\n');
+    vault.save(gone, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 0, deleted: 0, pendingWriteBack: 0 });
+    expect([vault.git.get(plan), vault.git.get(gone), vault.server[plan], vault.server[gone]])
+      .toEqual(['v1\n', 'keep\n', 'v1\n', 'keep\n']);
+  });
+
+  it('keeps a note saved again while the delete limit stops the run', async () => {
+    const git: Files = { ...disk };
+    delete git[gone];
+    const vault = await seeded(git);
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({ reason: 'guard-tripped' });
+    vault.save(gone, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, deleted: 0 });
+    expect([vault.git.get(gone), vault.server[gone]]).toEqual(['keep\n', 'keep\n']);
+  });
+
+  it('keeps a note saved again while the per-run cap defers its update', async () => {
+    const vault = await seeded({ ...edited, [other]: 'b\n' });
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({ writtenBack: 1, pendingWriteBack: 1 });
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, writtenBack: 0 });
+    expect([vault.git.get(plan), vault.server[plan], vault.server[other]]).toEqual(['v1\n', 'v1\n', 'b\n']);
+  });
+
+  it('keeps a restore made after a merge reached Git but not yet Obsidian', async () => {
+    const vault = await seeded({ ...disk, [plan]: 'jarvis\nv1\n', [decomposed]: 'odd\n' },
+      { ...disk, [decomposed]: 'odd\n' });
+    vault.save(plan, 'v1\ndan\n');
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused' });
+    expect(vault.git.get(plan)).toBe('jarvis\nv1\ndan\n');
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 0 });
+    expect([vault.git.get(plan), vault.server[plan]]).toEqual(['v1\n', 'v1\n']);
+  });
+
+  it('applies a Jarvis delete decided after an earlier one was undone', async () => {
+    const git: Files = { ...disk };
+    delete git[gone];
+    const vault = await seeded(git);
+    await vault.run({ maxDeletes: 0 });
+    vault.git.set(gone, 'keep\n');
+    await vault.run();
+    vault.save(gone, 'keep\n');
+    vault.git.delete(gone);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
+    expect(vault.server[gone]).toBeUndefined();
+  });
+
+  it('applies a waiting change once its note is renamed to lift the pause', async () => {
+    const vault = await world();
+    await vault.seed({
+      disk: { ...stable, [decomposed]: 'old\n' }, git: { ...stable, [composed]: 'jarvis\n' },
+      base: { ...stable, [composed]: 'old\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused', pendingWriteBack: 1 });
+    delete vault.server[decomposed];
+    vault.save(composed, 'old\n');
     expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
-    expect(vault.server[plan]).toBe('v1\njarvis\n');
+    expect(vault.server[composed]).toBe('jarvis\n');
+  });
+
+  it('deletes as usual when the only later save came before the delete was decided', async () => {
+    const vault = await seeded(disk);
+    vault.save(gone, 'keep\n');
+    await vault.run();
+    vault.git.delete(gone);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
+    expect(vault.server[gone]).toBeUndefined();
   });
 });
 

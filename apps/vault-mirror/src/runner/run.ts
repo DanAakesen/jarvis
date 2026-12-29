@@ -13,7 +13,7 @@ import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordF
 import { StateCorruptError } from './storage.js';
 import { holdUnplanned, serverByName } from './upload-scope.js';
 import { cliName, followServer, namesAtRisk } from './names.js';
-import { preferSaved, readUploads, savedAgain, sentContent, writeUploads, type UploadRecord } from './upload-record.js';
+import { gitCopy, preferSaved, readUploads, recordEarlierPending, revisionsByName, savedAgain, sentContent, writeUploads, type UploadRecord } from './upload-record.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
@@ -318,6 +318,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   const invalidPendingPaths = new Set<string>();
   let unconfirmed = new Set<string>();
   let uploads = new Map<string, UploadRecord>();
+  // Notes whose change may still reach Obsidian; before a plan exists, every recorded one.
+  let waiting: ReadonlySet<string> | undefined;
   let paused: string[] = [];
   let unsaved = false;
   const skippedCount = (plan?: Plan): number => {
@@ -417,7 +419,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     await assertLease();
     let archive: Uint8Array;
     try {
-      await writeUploads(workspace.configHome, uploads, state.pendingWriteBack);
+      await writeUploads(workspace.configHome, uploads, state.pendingWriteBack, waiting);
       archive = await encodeState(state, workspace.workingCopy, workspace.configHome);
     }
     catch {
@@ -506,7 +508,9 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       state.setupComplete = true;
     }
     // The server record before this pull, to tell which changes the pull failed to apply.
-    const previous = await obsidian.serverFiles().catch(() => new Map<string, string>());
+    const previous = await obsidian.serverFiles().catch(() => undefined);
+    const previousRevisions = previous && await obsidian.serverRevisions().catch(() => undefined);
+    if (previous && previousRevisions) recordEarlierPending(state, uploads, previous, previousRevisions);
     try { await obsidian.sync('pull-only', 'pull', assertLease); }
     catch (error) {
       if (error instanceof ObCommandError) throw new RunFailure(error.reason);
@@ -514,7 +518,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     }
     try {
       await followServer({
-        workingCopy: workspace.workingCopy, obsidian, previous,
+        workingCopy: workspace.workingCopy, obsidian, previous: previous ?? new Map(),
         excluded: secrets.policy.syncExcludedFolders, beforeWrite: assertLease,
       });
     } catch (error) {
@@ -528,7 +532,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       throw new RunFailure('state-corrupt');
     }
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
-    const serverFiles = [...(await obsidian.serverFiles()).keys()];
+    const held = await obsidian.serverFiles();
+    const serverFiles = [...held.keys()];
     const serverFolders = await obsidian.serverFolders();
     // Names the server holds twice, as the CLI compares them, are collisions: neither is written anywhere.
     const byCliName = new Map<string, string[]>();
@@ -542,14 +547,14 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
     unconfirmed = unconfirmedNotes(before, server, secrets.policy, collisions);
-    const revisions = new Map([...await obsidian.serverRevisions()]
-      .map(([path, revision]) => [normalizePath(path), revision]));
-    // Planned as if the rewrite were saved; it is saved only once the guards pass.
-    const kept = savedAgain(state, uploads, revisions, server).filter(path => !collisions.has(path));
-    const planning = structuredClone(state);
-    preferSaved(planning, kept);
+    const revisions = revisionsByName(held, await obsidian.serverRevisions());
     const githubSnapshot = await github.snapshot(signal);
+    let kept = new Map<string, StoredFile | undefined>();
     const planFor = async (snapshot: typeof githubSnapshot): Promise<Plan> => {
+      // Planned as if the later saves already won; the state follows only once the guards pass.
+      kept = savedAgain(state!, uploads, revisions, server, snapshot);
+      const planning = structuredClone(state!);
+      preferSaved(planning, kept);
       const planWith = (mode: RunOptions['config']['writeBack']): Promise<Plan> => planWithReaders(
         planning, mode, limits, secrets.policy, before, snapshot, now(), collisions,
       );
@@ -571,6 +576,19 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         throw new RunFailure('state-corrupt', 'needs-attention');
       }
       applyPlanCounters(planned);
+      // A change still waiting is recorded with the revision it was first planned against.
+      for (const path of planned.unwritten) {
+        const pending = state!.pendingWriteBack[path];
+        const now = revisions.get(path);
+        const change = pending ? undefined : gitCopy(snapshot, path);
+        if (now === undefined || change === null) continue;
+        const sent = pending ? sentContent(pending) : change?.hash ?? null;
+        const recorded = uploads.get(path);
+        if (recorded?.sent !== sent || recorded.name !== null && recorded.name !== now.name) {
+          uploads.set(path, { ...now, sent });
+        }
+      }
+      waiting = new Set([...planned.unwritten, ...planned.skipped.map(item => normalizePath(item.path)), ...kept.keys()]);
       return planned;
     };
     let plan = await planFor(githubSnapshot);
@@ -607,24 +625,32 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         counts.deleted = committedGithubActions.filter(action => action.kind === 'deleteOnG').length;
         const writesToObsidian = obActions(plan.actions);
         preferSaved(state, kept);
+        for (const path of kept.keys()) uploads.delete(path);
+        // A merge committed while Obsidian waits changes what Git holds, not when the change was first planned.
+        for (const action of committedGithubActions) {
+          const upload = uploads.get(action.path);
+          if (upload && waiting?.has(action.path) && !state.pendingWriteBack[action.path]) {
+            uploads.set(action.path, { ...upload, sent: 'record' in action ? action.record.hash : null });
+          }
+        }
         if (writeBack() === 'on') {
           // The guards passed. Retries Obsidian already holds are settled, and the plan replaces or
           // supersedes every other one it does not leave waiting. Unconfirmed notes stay pending.
           const settled = plan.settled.filter(action => !unconfirmed.has(action.path));
           for (const action of settled) delete state.pendingWriteBack[action.path];
           applyBaseActions(state, settled);
-          const waiting = new Set([...plan.unwritten, ...plan.skipped.map(item => item.path), ...unconfirmed]);
+          const stillOpen = new Set([...plan.unwritten, ...plan.skipped.map(item => item.path), ...unconfirmed]);
           for (const path of Object.keys(state.pendingWriteBack)) {
-            if (!waiting.has(normalizePath(path))) delete state.pendingWriteBack[path];
+            if (!stillOpen.has(normalizePath(path))) delete state.pendingWriteBack[path];
           }
         }
         for (const action of writesToObsidian) {
           const pending = pendingAction(action);
           if (!pending) continue;
           state.pendingWriteBack[action.path] = pending;
-          const revision = revisions.get(action.path);
-          if (revision === undefined) uploads.delete(action.path);
-          else uploads.set(action.path, { revision, sent: sentContent(pending) });
+          const now = revisions.get(action.path);
+          if (now === undefined) uploads.delete(action.path);
+          else uploads.set(action.path, { ...now, sent: sentContent(pending) });
         }
         if (writeBack() === 'on' && writesToObsidian.length > 0) {
           // Saved before anything changes: a run that dies mid-upload must still know what it sent.
