@@ -62,10 +62,10 @@ policy are part of the image or repository.
 
 The state container is `vault-mirror-state`; its `state.zip` blob holds the
 working copy, Headless Sync configuration, common-base content, pending
-write-back and change records. Runs take a blob lease, verify the archive
-checksum and 64 MiB cap, and upload state under the active lease, each save on
-the ETag of the one before; without one, no further save is made. A run that
-writes to Obsidian saves state before the upload and again at the end. The
+write-back, change records and late saves. Runs take a blob lease, verify the
+archive checksum and 64 MiB cap, and upload state under the active lease, each
+save on the ETag of the one before; without one, no further save is made. A run
+that writes to Obsidian saves state before the upload and again at the end. The
 archive is
 preflighted before GitHub or Obsidian writes. An oversized or corrupt archive
 reports the existing `state-corrupt` reason with `needs-attention`; the shared
@@ -190,13 +190,10 @@ listing the notes. The next run pulls those changes and plans again, where a sav
 of the old text wins as above. Changes to other notes do not stop the upload.
 
 Once connected, the CLI compares a late change by content, not revision, sends no
-expected revision and has no hook before it writes. The runner reads its log
-afterwards, also when the upload fails or times out. If the CLI reported a change
-to a planned note from another device, or a write or delete the run did not plan,
-the run lists it in `conflictPaths`; a run that would otherwise succeed is
-`needs-attention` / `conflict`, and a failed one keeps its own reason. That
-reports the write; it does not undo it, and the next run's status replaces the
-list. The CLI can still overwrite:
+expected revision and has no hook before it writes. Even after it has received a
+save, it sends its own copy of the note 10 to 30 seconds later, by size; only
+stopping it in that interval would prevent that, and the runner does not rely on
+it. The CLI can still overwrite:
 
 - a Markdown note re-saved with its old text, emptied, or saved while it is being
   sent;
@@ -205,10 +202,25 @@ list. The CLI can still overwrite:
   delete is being sent;
 - a new spelling, which it can rename or use to replace a twin's text.
 
-The earlier version is in Git history; Obsidian's version history may hold the
-rest (not verified). A connection that drops before the CLI has processed a
-change leaves no record of it, so that loss is not reported. The live service's
-message order is not verified either.
+The runner reads the CLI's log afterwards, also when the upload fails or times
+out. It lists each planned note another device saved under the upload, on every
+run as `needs-attention` / `conflict` (a failed run keeps its own reason), until
+Obsidian saves that note again.
+
+A failed or timed-out upload leaves the other save in the CLI's state, unless
+the CLI heard its own write back. The next run reads it before pulling and puts
+it back, to Git and Obsidian, as an ordinary planned change, so guards, limits,
+screening and the name pause apply. Text Obsidian held before replaces Jarvis's
+write; other text is merged with Git, and Obsidian wins what cannot be merged.
+Jarvis's replaced text stays in Git history, and that run lists the note. A
+deletion is never repeated over Jarvis's write; the note stays listed.
+
+Otherwise the note is only listed: after a confirmed upload the CLI no longer
+holds the save. Nothing at all is recorded when the connection drops before the
+CLI has processed the save, or when the failed run cannot save its state. A save
+with new text that was overwritten is in neither Git nor the runner's state;
+Obsidian's version history may hold it (not verified). The live service's message
+order and its download of a replaced revision are not verified.
 
 Retries and upload checks find a file by its NFC identity and keep its on-disk
 spelling. Skipped notes, such as two spellings of one note or of a folder it

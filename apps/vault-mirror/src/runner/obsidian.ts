@@ -7,7 +7,10 @@ import { basename, dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizePath } from '../engine/normalize.js';
 import { snapshotWorkspace } from './workspace.js';
-import type { ServerSnapshot } from './types.js';
+import type { ServerChange, ServerSnapshot } from './types.js';
+
+/** The name the CLI signs this job's changes with. */
+export const DEVICE_NAME = 'jarvis-vault-mirror';
 
 export type ObReason = 'auth' | 'pull-failed' | 'upload-failed' | 'timeout';
 
@@ -42,6 +45,24 @@ function readServer(databasePath: string): { path: string; folder: boolean; hash
       if (typeof record.path !== 'string' || !folder && typeof record.hash !== 'string') throw new TypeError();
       return [{ path: record.path, folder, hash: folder ? '' : record.hash as string, uid: record.uid }];
     });
+  } finally {
+    database.close();
+  }
+}
+
+/** Every file change in one of the CLI's state databases, applied or still queued. */
+function readChanges(databasePath: string): ServerChange[] {
+  const database = new DatabaseSync(databasePath);
+  try {
+    return database.prepare('SELECT data FROM server_files UNION ALL SELECT data FROM pending_files').all()
+      .flatMap(row => {
+        const record = String(row.data);
+        const { path, uid, hash, deleted, folder, device } = JSON.parse(record) as Record<string, unknown>;
+        return folder === true || typeof path !== 'string' || typeof uid !== 'number' ? [] : [{
+          path, uid, hash: typeof hash === 'string' ? hash : '', deleted: deleted === true,
+          device: typeof device === 'string' ? device : '', record,
+        }];
+      });
   } finally {
     database.close();
   }
@@ -255,10 +276,42 @@ export function createObsidianClient(options: ObOptions) {
       throw new ObCommandError(operation === 'upload' ? 'upload-failed' : 'pull-failed');
     }
   };
+  /** The bytes of these CLI records, downloaded through a throwaway state that queues nothing else. */
+  const download = async (
+    records: (database: DatabaseSync) => readonly { path: string; data: string }[],
+    beforeWrite: () => Promise<void>,
+  ): Promise<ReadonlyMap<string, Buffer>> => inScratch(async (copy, database, pull) => {
+    const hashes = new Map<string, string>();
+    const queue = new DatabaseSync(database);
+    try {
+      const wanted = records(queue);
+      queue.exec('DELETE FROM local_files; DELETE FROM pending_files');
+      const insert = queue.prepare('INSERT INTO pending_files (uid, path, data) VALUES (?, ?, ?)');
+      for (const { path, data } of wanted) {
+        const record = JSON.parse(data) as { uid: number; hash: string };
+        insert.run(record.uid, path, data);
+        hashes.set(path, record.hash);
+      }
+    } finally {
+      queue.close();
+    }
+    await beforeWrite();
+    await pull();
+    // Found by name: the CLI writes a file into whichever spelling of its folder it made first.
+    const written = [...(await snapshotWorkspace(copy)).bytes];
+    const files = new Map<string, Buffer>();
+    for (const [path, hash] of hashes) {
+      const found = written.filter(([name]) => normalizePath(name) === normalizePath(path));
+      if (found.length !== 1 || createHash('sha256').update(found[0]![1]).digest('hex') !== hash) {
+        throw new TypeError();
+      }
+      files.set(path, found[0]![1]);
+    }
+    return files;
+  });
   return {
     async setup(vault: string, beforeWrite: () => Promise<void>): Promise<void> {
-      const args = ['sync-setup', '--vault', vault, '--device-name', 'jarvis-vault-mirror',
-        ...common, '--json'];
+      const args = ['sync-setup', '--vault', vault, '--device-name', DEVICE_NAME, ...common, '--json'];
       if (options.password !== undefined) args.push('--password', options.password);
       await beforeWrite();
       await runOb(args, options, 'setup');
@@ -308,36 +361,20 @@ export function createObsidianClient(options: ObOptions) {
       paths: readonly string[],
       beforeWrite: () => Promise<void>,
     ): Promise<ReadonlyMap<string, Buffer>> {
-      return inScratch(async (copy, database, pull) => {
-        const hashes = new Map<string, string>();
-        const queue = new DatabaseSync(database);
-        try {
-          queue.exec('DELETE FROM local_files; DELETE FROM pending_files');
-          const select = queue.prepare('SELECT data FROM server_files WHERE path = ?');
-          const insert = queue.prepare('INSERT INTO pending_files (uid, path, data) VALUES (?, ?, ?)');
-          for (const path of paths) {
-            const data = String(select.get(path)!.data);
-            const record = JSON.parse(data) as { uid: number; hash: string };
-            insert.run(record.uid, path, data);
-            hashes.set(path, record.hash);
-          }
-        } finally {
-          queue.close();
-        }
-        await beforeWrite();
-        await pull();
-        // Found by name: the CLI writes a file into whichever spelling of its folder it made first.
-        const written = [...(await snapshotWorkspace(copy)).bytes];
-        const files = new Map<string, Buffer>();
-        for (const [path, hash] of hashes) {
-          const found = written.filter(([name]) => normalizePath(name) === normalizePath(path));
-          if (found.length !== 1 || createHash('sha256').update(found[0]![1]).digest('hex') !== hash) {
-            throw new TypeError();
-          }
-          files.set(path, found[0]![1]);
-        }
-        return files;
-      });
+      return download(database => {
+        const select = database.prepare('SELECT data FROM server_files WHERE path = ?');
+        return paths.map(path => ({ path, data: String(select.get(path)!.data) }));
+      }, beforeWrite);
+    },
+    async serverChanges(): Promise<readonly ServerChange[]> {
+      try {
+        return readChanges(resolve(dirname(await configFile()), 'state.db'));
+      } catch {
+        throw new ObCommandError('pull-failed');
+      }
+    },
+    async changeContent(change: ServerChange, beforeWrite: () => Promise<void>): Promise<Buffer> {
+      return (await download(() => [{ path: change.path, data: change.record }], beforeWrite)).get(change.path)!;
     },
   };
 }

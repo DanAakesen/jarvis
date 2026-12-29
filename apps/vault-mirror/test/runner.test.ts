@@ -10,7 +10,7 @@ import { validatePolicy } from '../src/engine/policy.js';
 import { preflight } from '../src/preflight.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
-import { createObsidianClient, ObCommandError, runOb } from '../src/runner/obsidian.js';
+import { createObsidianClient, DEVICE_NAME, ObCommandError, runOb } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
 import { decodeState, emptyState, encodeState, recordForState, type MirrorState, type PendingWrite } from '../src/runner/state.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
@@ -103,12 +103,22 @@ class World {
   private revision = 0;
   private revisions = new Map<string, number>();
   private seenRevisions = new Map<string, number>();
+  /** Every save the server has taken, by revision, and those the CLI heard of during an upload but never applied. */
+  private readonly history = new Map<number, { path: string; text: string | null; device: string }>();
+  private queued: number[] = [];
 
   constructor(private readonly root: string) {}
 
-  save(path: string, text: string): void {
-    this.server[path] = text;
+  save(path: string, text: string | null, device = 'phone'): void {
+    if (text === null) delete this.server[path];
+    else this.server[path] = text;
     this.revisions.set(path, ++this.revision);
+    this.history.set(this.revision, { path, text, device });
+  }
+
+  private change(uid: number) {
+    const { path, text, device } = this.history.get(uid)!;
+    return { path, uid, hash: text === null ? '' : sha256(text), deleted: text === null, device, record: String(uid) };
   }
 
   async seed(options: {
@@ -170,11 +180,12 @@ class World {
       if (text === undefined) await rm(resolve(workingCopy, ...path.split('/')), { force: true });
       else {
         await put(workingCopy, path, text);
-        this.save(path, text);
+        if (this.history.get(this.revisions.get(path)!)?.text !== text) this.save(path, text);
       }
     }
     this.seen = { ...this.server };
     this.seenRevisions = new Map(this.revisions);
+    this.queued = [];
     if (!this.onPull) return;
     // What a test changes here stands for server changes arriving with the pull.
     const before = await readNotes(workingCopy);
@@ -192,17 +203,27 @@ class World {
   private async upload(workingCopy: string): Promise<void> {
     this.uploads++;
     if (this.failUpload === 'drop') throw new ObCommandError(this.uploadError);
+    const connected = this.revision;
     await this.onUpload?.(workingCopy);
     const local = await readNotes(workingCopy);
     if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
     // The CLI takes server changes first, so it never deletes a note it has only just heard of.
     for (const [path, text] of Object.entries(this.server)) if (!Object.hasOwn(this.seen, path)) local[path] ??= text;
-    for (const [path, text] of Object.entries(local)) if (this.server[path] !== text) this.save(path, text);
-    this.server = local;
+    const heard = [...this.history].filter(([uid]) => uid > connected).map(([uid]) => uid);
+    const sent = new Set<string>();
+    for (const [path, text] of Object.entries(local)) {
+      if (this.server[path] !== text) { this.save(path, text, DEVICE_NAME); sent.add(path); }
+    }
+    for (const path of Object.keys(this.server)) {
+      if (!Object.hasOwn(local, path)) { this.save(path, null, DEVICE_NAME); sent.add(path); }
+    }
     const present = await Promise.all(this.folders.map(folder =>
       readdir(resolve(workingCopy, ...folder.split('/'))).then(() => true, () => false)));
     this.folders = this.folders.filter((_, index) => present[index]);
+    // Hearing its own write back clears what the CLI had queued for that note.
+    this.queued.push(...heard);
     if (this.failUpload === 'lose-ack') throw new ObCommandError(this.uploadError);
+    this.queued = this.queued.filter(uid => !sent.has(this.history.get(uid)!.path));
     this.seen = { ...local };
     this.seenRevisions = new Map(this.revisions);
   }
@@ -252,6 +273,11 @@ class World {
         serverFolders: async () => this.folders,
         serverRevisions: async () =>
           new Map([...this.seenRevisions].filter(([path]) => Object.hasOwn(this.seen, path))),
+        serverChanges: async () => [...this.seenRevisions.values(), ...this.queued].map(uid => this.change(uid)),
+        changeContent: async change => {
+          if (this.failCopies) throw new ObCommandError('pull-failed');
+          return Buffer.from(this.history.get(change.uid)!.text!);
+        },
         serverNow: async () => ({
           files: new Map(Object.entries(this.server).map(([path, text]) => [path, sha256(text)])),
           revisions: new Map([...this.revisions].filter(([path]) => Object.hasOwn(this.server, path))),
@@ -1286,6 +1312,121 @@ describe('name preflight', () => {
   });
 });
 
+describe('a save under an unconfirmed upload is put back', () => {
+  const plan = 'Notes/Plan.md';
+  const gone = 'Notes/Gone.md';
+  const made = 'Notes/Made.md';
+  const text = (...lines: string[]): string => `${lines.join('\n')}\n`;
+  const common = text('one', 'two', 'three');
+  const edit = text('one', 'two', 'three', 'jarvis');
+  const held = { ...stable, [plan]: common, [gone]: 'keep\n' };
+
+  /** Jarvis's change lands without an acknowledgement, after another device saved while the upload was open. */
+  async function under(git: Files, others: () => [string, string | null][], reason = 'upload-failed' as const) {
+    const vault = await world();
+    await vault.seed({ disk: held, git, base: held });
+    vault.failUpload = 'lose-ack';
+    vault.uploadError = reason;
+    vault.onUpload = async () => { for (const [path, saved] of others()) vault.save(path, saved); };
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason });
+    delete vault.failUpload;
+    delete vault.onUpload;
+    return vault;
+  }
+  const both = (vault: World, path: string) => [vault.server[path], vault.git.get(path)];
+
+  it.each([
+    ['the old text', common, common, 'upload-failed'],
+    ['the old text before a timeout', common, common, 'timeout'],
+    ['the old text with mixed endings', 'one\r\ntwo\nthree\n', common, 'upload-failed'],
+    ['another edit', text('one dan', 'two', 'three'), text('one dan', 'two', 'three', 'jarvis'), 'upload-failed'],
+    ['a clashing edit', text('one', 'two', 'three', 'dan'), text('one', 'two', 'three', 'dan'), 'upload-failed'],
+  ] as const)('keeps %s saved during the upload', async (_name, saved, expected, reason) => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, saved]], reason as 'upload-failed');
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', conflictPaths: [plan], pendingWriteBack: 0,
+    });
+    expect(both(vault, plan)).toEqual([expected, expected]);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', conflictPaths: [] });
+  });
+
+  it('merges a Git edit made since with the text put back', async () => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, text('one dan', 'two', 'three')]]);
+    vault.git.set(plan, text('one', 'two', 'three', 'jarvis', 'later'));
+    await vault.run();
+    const merged = text('one dan', 'two', 'three', 'jarvis', 'later');
+    expect(both(vault, plan)).toEqual([merged, merged]);
+  });
+
+  it('recreates a note saved again while its delete was open', async () => {
+    const git: Files = { ...held };
+    delete git[gone];
+    const vault = await under(git, () => [[gone, 'keep\n']]);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [gone], writtenBack: 1 });
+    expect(both(vault, gone)).toEqual(['keep\n', 'keep\n']);
+  });
+
+  it('keeps what another device created under the name Jarvis created', async () => {
+    const vault = await under({ ...held, [made]: 'from jarvis\n' }, () => [[made, 'from dan\n']]);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [made] });
+    expect(both(vault, made)).toEqual(['from dan\n', 'from dan\n']);
+  });
+
+  it('never repeats a deletion, and lists the note until Obsidian changes it', async () => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, null]]);
+    for (let run = 0; run < 2; run++) {
+      expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', conflictPaths: [plan] });
+      expect(both(vault, plan)).toEqual([edit, edit]);
+    }
+    vault.save(plan, null);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [], deleted: 1 });
+    expect(both(vault, plan)).toEqual([undefined, undefined]);
+  });
+
+  it('puts the save in Git while uploads are paused and in Obsidian once they resume', async () => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, common]]);
+    vault.save(decomposed, 'odd\n');
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused', pendingWriteBack: 1 });
+    expect(both(vault, plan)).toEqual([edit, common]);
+    vault.save(decomposed, null);
+    await vault.run();
+    expect(both(vault, plan)).toEqual([common, common]);
+  });
+
+  it('retries, staying listed, while the save cannot be downloaded', async () => {
+    const saved = text('one dan', 'two', 'three');
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, saved]]);
+    vault.failCopies = true;
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [plan] });
+    expect(both(vault, plan)).toEqual([edit, edit]);
+    vault.failCopies = false;
+    await vault.run();
+    expect(vault.server[plan]).toBe(text('one dan', 'two', 'three', 'jarvis'));
+  });
+
+  it('keeps a save the Git screening refuses out of Git and listed', async () => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, 'synthetic-sensitive\n']]);
+    expect((await vault.run()).status).toMatchObject({ reason: 'secret-match', conflictPaths: [plan] });
+    expect(both(vault, plan)).toEqual([edit, edit]);
+  });
+
+  it('lists nothing once the save is already part of what Jarvis wrote', async () => {
+    const both3 = text('ONE', 'two', 'THREE');
+    const vault = await under({ ...held, [plan]: both3 }, () => [[plan, text('ONE', 'two', 'three')]]);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', conflictPaths: [] });
+    expect(both(vault, plan)).toEqual([both3, both3]);
+  });
+
+  it('waits for the delete limit guard before putting anything back', async () => {
+    const vault = await under({ ...held, [plan]: edit }, () => [[plan, common]]);
+    vault.git.delete(gone);
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({ reason: 'guard-tripped' });
+    expect(both(vault, plan)).toEqual([edit, edit]);
+    await vault.run();
+    expect(both(vault, plan)).toEqual([common, common]);
+  });
+});
+
 describe('changes that reach the server after the plan', () => {
   const plan = 'Notes/Plan.md';
   const gone = 'Notes/Gone.md';
@@ -1352,7 +1493,7 @@ describe('changes that reach the server after the plan', () => {
 
   it.each(['upload-failed', 'timeout'] as const)('keeps a known conflict when the upload then ends in %s', async reason => {
     const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
-    // Another device saves the note during the upload, Jarvis's write lands and the run never hears it did.
+    // Reported by the CLI, but with no record of the save left to put back.
     vault.uploadLog = [`Uploading file ${plan}`, `Push: ${plan} (updated)`];
     vault.failUpload = 'lose-ack';
     vault.uploadError = reason;
@@ -1361,8 +1502,10 @@ describe('changes that reach the server after the plan', () => {
     });
     expect(JSON.stringify(vault.logs)).not.toContain('Plan');
     delete vault.failUpload;
-    expect((await vault.run()).status).toMatchObject({ pendingWriteBack: 0, conflictPaths: [] });
-    expect([vault.server[plan], vault.git.get(plan)]).toEqual(['v1\njarvis\n', 'v1\njarvis\n']);
+    vault.uploadLog = [];
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', pendingWriteBack: 0, conflictPaths: [plan],
+    });
   });
 
   it('lists nothing when an upload fails without another device saving', async () => {
@@ -1372,6 +1515,32 @@ describe('changes that reach the server after the plan', () => {
     expect((await vault.run()).status).toMatchObject({
       outcome: 'failed', reason: 'upload-failed', pendingWriteBack: 1, conflicts: 0, conflictPaths: [],
     });
+    delete vault.failUpload;
+    expect((await vault.run()).status).toMatchObject({ pendingWriteBack: 0, conflictPaths: [] });
+    expect(vault.server[plan]).toBe('v1\njarvis\n');
+  });
+
+  it('keeps a note the CLI reported as replaced listed until Obsidian saves it again', async () => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    vault.uploadLog = [`Push: ${plan} (updated)`, `Rejected server change ${plan}`, `Uploading file ${plan}`];
+    await vault.run();
+    vault.uploadLog = [];
+    for (let run = 0; run < 2; run++) {
+      expect((await vault.run()).status).toMatchObject({
+        outcome: 'needs-attention', reason: 'conflict', conflicts: 1, conflictPaths: [plan],
+      });
+    }
+    vault.save(plan, 'v1\njarvis\ndan\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflictPaths: [] });
+    expect(vault.git.get(plan)).toBe('v1\njarvis\ndan\n');
+  });
+
+  it('does not list a save the CLI merged into its upload', async () => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    vault.uploadLog = [`Push: ${plan} (updated)`, `Merge successful ${plan}`, `Uploading file ${plan}`];
+    await vault.run();
+    vault.uploadLog = [];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop', conflictPaths: [] });
   });
 
   it('accepts its own writes, folders and a deletion both sides made', async () => {

@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { contentHash, contentSize, normalizeContent, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
+import type { LateSave } from './late-saves.js';
 import { noteName } from './names.js';
 import type { MirrorState } from './state.js';
-import type { GitHubSnapshot } from './types.js';
+import type { GitHubSnapshot, ServerChange } from './types.js';
 import type { WorkspaceSnapshot } from './workspace.js';
 
 /**
@@ -30,35 +31,53 @@ const sha256 = (value: string | Uint8Array): string => createHash('sha256').upda
 const checkpoint = (state: MirrorState): string => sha256(JSON.stringify(state));
 const hashOrNull = (value: unknown): boolean => value === null || typeof value === 'string';
 
-export async function readUploads(configHome: string, state: MirrorState): Promise<Map<string, UploadRecord>> {
+const validSave = (save: ServerChange | undefined): boolean => save === undefined ||
+  typeof save.path === 'string' && Number.isSafeInteger(save.uid) && typeof save.hash === 'string' &&
+  typeof save.deleted === 'boolean' && typeof save.device === 'string' && typeof save.record === 'string';
+
+export interface Uploads {
+  readonly records: Map<string, UploadRecord>;
+  readonly late: Map<string, LateSave>;
+}
+
+export async function readUploads(configHome: string, state: MirrorState): Promise<Uploads> {
+  const none = (): Uploads => ({ records: new Map(), late: new Map() });
   let text: string;
   try { text = await readFile(resolve(configHome, file), 'utf8'); }
   catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map();
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return none();
     throw error;
   }
-  const saved = JSON.parse(text) as { checkpoint?: unknown; records?: Record<string, UploadRecord> };
+  const saved = JSON.parse(text) as {
+    checkpoint?: unknown; records?: Record<string, UploadRecord>; late?: Record<string, LateSave>;
+  };
   // A released run after a rollback saves new state and carries this file through; nothing in it still holds.
-  if (saved.checkpoint !== checkpoint(state)) return new Map();
-  const entries = Object.entries(saved.records ?? {});
-  if (entries.some(([, record]) => !Number.isSafeInteger(record?.revision) || !hashOrNull(record.name) ||
-    !hashOrNull(record.heldBytes) || !hashOrNull(record.heldText) || !hashOrNull(record.change))) {
+  if (saved.checkpoint !== checkpoint(state)) return none();
+  const records = Object.entries(saved.records ?? {});
+  const late = Object.entries(saved.late ?? {});
+  if (records.some(([, record]) => !Number.isSafeInteger(record?.revision) || !hashOrNull(record.name) ||
+    !hashOrNull(record.heldBytes) || !hashOrNull(record.heldText) || !hashOrNull(record.change)) ||
+    late.some(([, entry]) => !hashOrNull(entry?.sent) || !hashOrNull(entry.held) || !validSave(entry.save))) {
     throw new TypeError('Corrupt upload record');
   }
-  return new Map(entries);
+  return { records: new Map(records), late: new Map(late) };
 }
 
-/** Keeps the records of pending uploads and of the notes still waiting; all of them when that is not yet known. */
+/**
+ * Keeps every late save still listed, and the records of pending uploads and of the notes still waiting; all of
+ * them when that is not yet known.
+ */
 export async function writeUploads(
   configHome: string,
   state: MirrorState,
-  uploads: ReadonlyMap<string, UploadRecord>,
+  { records, late }: Uploads,
   waiting?: ReadonlySet<string>,
 ): Promise<void> {
-  const current = [...uploads].filter(([path]) =>
+  const current = [...records].filter(([path]) =>
     !waiting || waiting.has(path) || Object.hasOwn(state.pendingWriteBack, path));
-  await writeFile(resolve(configHome, file),
-    JSON.stringify({ checkpoint: checkpoint(state), records: Object.fromEntries(current) }), { mode: 0o600 });
+  await writeFile(resolve(configHome, file), JSON.stringify({
+    checkpoint: checkpoint(state), records: Object.fromEntries(current), late: Object.fromEntries(late),
+  }), { mode: 0o600 });
 }
 
 /** The server's copy of each note it holds under one name only: twin names show nothing about either. */
@@ -131,7 +150,10 @@ export function savedAgain(
 }
 
 /** The later save wins: the change it overrides becomes the base, so Obsidian's text is the newer one. */
-export function preferSaved(state: MirrorState, saved: Iterable<readonly [string, UploadRecord]>): void {
+export function preferSaved(
+  state: MirrorState,
+  saved: Iterable<readonly [string, Pick<UploadRecord, 'change'>]>,
+): void {
   for (const [path, { change }] of saved) {
     if (change === null) delete state.base[path];
     else state.base[path] = { hash: contentHash(change), size: contentSize(change), mode: '100644', text: change };

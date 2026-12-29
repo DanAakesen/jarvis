@@ -61,6 +61,17 @@ export interface MirrorStorage {
   writeStatus(status: VaultMirrorStatus, signal: AbortSignal): Promise<void>;
 }
 
+/** A file change the CLI heard of, applied to its server record or still queued. */
+export interface ServerChange {
+  readonly path: string;
+  readonly uid: number;
+  readonly hash: string;
+  readonly deleted: boolean;
+  readonly device: string;
+  /** The CLI's own record, from which the bytes can be downloaded. */
+  readonly record: string;
+}
+
 /** What the server holds: files and folders spelled exactly, with file hashes and revision ids. */
 export interface ServerSnapshot {
   readonly files: ReadonlyMap<string, string>;
@@ -83,6 +94,10 @@ export interface ObsidianClient {
   serverFiles(): Promise<ReadonlyMap<string, string>>;
   serverFolders(): Promise<readonly string[]>;
   serverRevisions(): Promise<ReadonlyMap<string, number>>;
+  /** Every file change in the CLI's state, deletions and still queued ones included. */
+  serverChanges(): Promise<readonly ServerChange[]>;
+  /** The bytes one change saved, without touching the working copy or sync state. */
+  changeContent(change: ServerChange, beforeWrite: () => Promise<void>): Promise<Buffer>;
   /** What the server holds now, without applying changes to the working copy or sync state. */
   serverNow(beforeWrite: () => Promise<void>): Promise<ServerSnapshot>;
   /** The server's bytes of these files, without touching the working copy or sync state. */

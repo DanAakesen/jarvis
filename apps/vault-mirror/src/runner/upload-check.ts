@@ -21,9 +21,19 @@ export function changedSince(actions: readonly Action[], planned: Copies, now: C
   return actions.map(action => action.path).filter(path => before.get(noteName(path)) !== after.get(noteName(path)));
 }
 
-// The pinned CLI logs every change it receives from another device and every file it writes or deletes.
+// The pinned CLI logs every change it receives from another device and every file it merges, writes or deletes.
 const received = /^Push: (.+) \((updated|deleted)\)$/u;
+const merged = /^Merge successful (.+)$/u;
 const sent = /^(Uploading file|Deleting remote file|Deleting remote folder) (.+)$/u;
+
+/** Planned changes another device's save arrived under, without the CLI merging that save in. */
+export function replacedSaves(lines: readonly string[], actions: readonly Action[]): Action[] {
+  return actions.filter(action => {
+    const name = noteName(action.path);
+    const after = lines.reduce((last, line, at) => noteName(merged.exec(line)?.[1] ?? '') === name ? at + 1 : last, 0);
+    return uploadSurprises(lines.slice(after), [action]).some(path => noteName(path) === name);
+  });
+}
 
 /**
  * What an upload did that the run did not plan: a file or folder the CLI changed on the server without being asked,
