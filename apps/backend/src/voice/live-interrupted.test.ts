@@ -244,6 +244,51 @@ describe('a service restart keeps the one conversation', () => {
   }, 90_000);
 });
 
+describe('a reply a lost connection cut off is partial, and the call that goes on knows it', () => {
+  const appended = (live: { sideband(): Array<Record<string, unknown>> }) => live.sideband()
+    .filter(frame => frame.type === 'session.thinking.append').map(frame => JSON.parse(String(frame.content)));
+
+  it('before any tool: the words are stored as partial and both the returned call and PI are told, with nothing run', async () => {
+    const world = await createParityWorld({ live: true, continuity: true });
+    const live = await world.openLive();
+    live.hear('Tell me about the trip.');
+    live.transcript('The trip starts on Monday and');
+    await arrive();
+    live.device.close();
+    await until(() => world.store.messages.some(message => message.interrupted), 'the partial reply');
+    expect(world.store.messages.map(message => [message.role, message.text, message.interrupted])).toEqual([
+      ['dan', 'Tell me about the trip.', false], ['jarvis', 'The trip starts on Monday and', true]]);
+
+    const back = await world.openLive(live.sessionId);
+    await until(() => appended(back).length === 1, 'the quiet context');
+    expect(appended(back)[0]).toEqual({ jarvis_live_interrupted: {
+      dan: 'Tell me about the trip.', jarvis: ['The trip starts on Monday and'] } });
+    expect(turns(world)).toBe(0);
+
+    world.foundry.enqueue({ steps: [{ say: 'On Monday.' }] });
+    back.say('What were you saying?');
+    await until(() => turns(world) === 1, 'the follow-up');
+    const sent = world.foundry.requests.find(request => request.kind === 'turn')!;
+    expect(sent.text).toContain('Jarvis (voice direct / gpt-live-1.2, cut off): "The trip starts on Monday and"');
+  }, 90_000);
+
+  it('a finished reply is not partial, and a return with nothing cut off is told nothing', async () => {
+    const clock = manualClock();
+    const world = await createParityWorld({ live: true, liveClock: clock });
+    const live = await world.openLive();
+    live.hear('Tell me about the trip.');
+    live.transcript('The trip starts on Monday.');
+    await arrive();
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await until(() => replies(world, live.sessionId).length === 1, 'the finished reply');
+    live.device.close();
+    const back = await world.openLive(live.sessionId);
+    await arrive();
+    expect(world.store.messages.some(message => message.interrupted)).toBe(false);
+    expect(appended(back)).toEqual([]);
+  }, 90_000);
+});
+
 describe('the lost-connection line', () => {
   const call = (callId: string, extra: Partial<LiveLedgerEntry> = {}): LiveLedgerEntry => ({ epoch: 1, callId, delegationId: callId,
     tool: 'control_windows', outcome: 'running', lateResultWithheld: false, dispatched: true, ...extra });

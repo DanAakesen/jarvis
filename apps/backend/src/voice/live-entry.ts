@@ -28,7 +28,7 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
-import { tellInterrupted, type LiveSpokenRequest } from './live-interrupted.js';
+import { interruptedTurn, tellInterrupted, type LiveSpokenRequest } from './live-interrupted.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
 import {
@@ -325,6 +325,8 @@ LiveTransportOptions,
    * that is stopping and will not hear the rest.
    */
   readonly historyWritten?: (everything: boolean) => Promise<unknown>;
+  /** The connection is being lost: what Jarvis is still saying is stored as cut off. Resolves once it is in History. */
+  readonly cutOffSpeech?: () => Promise<unknown>;
 };
 
 export interface LiveEntryBindContext {
@@ -646,8 +648,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
   const slot: { active: ActiveCall | undefined; retained: RetainedConversation | undefined } = { active: undefined, retained: undefined };
   const settling = new Set<Promise<void>>();
 
-  // Notices of work a lost connection or a service stop cut off still being written; a conversation is not ended under one.
-  const notices = new Set<Promise<void>>();
+  // Writes of what a lost connection cut off still under way; a conversation is not ended under one.
+  const notices = new Set<Promise<unknown>>();
 
   const endRetained = async (): Promise<void> => {
     const retained = slot.retained;
@@ -736,6 +738,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // Cancels the typed turns still unfinished when Dan's Live Stop applies (`createLiveTypedWorkspace`).
     let stopTyped: ReturnType<typeof createLiveTypedWorkspace>['stop'] | undefined;
     let historyWritten: ((everything: boolean) => Promise<unknown>) | undefined;
+    let cutOffSpeech: (() => Promise<unknown>) | undefined;
     // Set with the transport: tell what a lost connection cut off (`live-interrupted.ts`).
     let tellCutOff: ((calls: (entry: LiveLedgerEntry) => boolean, typed: boolean) => Promise<void>) | undefined;
     // The Windows origin this call's first offer named and the host verified, with the offer's own words for it (`key`), so a reconnect
@@ -999,6 +1002,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // not. Read before anything is aborted or closed, which would end it like any other work of the session.
       const lost = !hungUp && (RETAINABLE.has(reason) || reason === 'shutdown' || (reason === 'replaced' && handedOver));
       const cutOff = lost ? tellCutOff?.(entry => entry.outcome === 'running' || entry.outcome === 'detached' || entry.outcome === 'answered', true) : undefined;
+      // The reply cut off now is stored once Dan's words before it are; a call that goes on here waits for it.
+      const written = lost ? cutOffSpeech?.().catch(() => undefined) : undefined;
+      if (written) {
+        notices.add(written);
+        void written.finally(() => notices.delete(written));
+      }
       // A conversation that ends takes no reply, so the line is written under Dan's words first.
       teardown = retain ? Promise.resolve() : handedOver ? cutOff ?? Promise.resolve()
         : cutOff ? cutOff.then(() => endConversation(reason)) : endConversation(reason);
@@ -1134,6 +1143,16 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       }
     };
 
+    const shareCutOff = async (active: LiveTransport, sessionId: string, epoch: number): Promise<void> => {
+      try {
+        await Promise.allSettled([...notices]);
+        const content = await interruptedTurn(store, sessionId);
+        if (content && !finished && active.snapshot().epoch === epoch) active.appendContext(content, `jarvis-cut-off-${epoch}`);
+      } catch (error) {
+        log.warn({ where: 'interrupted_context', failure: safeFailure(error) }, 'voice.live_entry.error');
+      }
+    };
+
     const connect = async (sdp: string, video: OfferVideo): Promise<void> => {
       const active = transport;
       if (!active || finished) return;
@@ -1178,6 +1197,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           video: result.video,
         });
         release();
+        // A new provider session on this conversation is told, quietly, what the lost connection cut off.
+        if (returned || result.epoch > 1) void shareCutOff(active, result.jarvisSessionId, result.epoch);
         return;
       }
       log.info({ outcome: result.status, reason: result.reason }, 'voice.live_entry.offer');
@@ -1371,8 +1392,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             cancel(identity, tool, epoch);
           };
         }
-        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, spokenRequest, historyWritten: written, ...transportBindings } = bindings;
+        const { observeProvider, onLifecycle: observeLifecycle, pendingAnswers: pendingSpoken, beforeTypedSave: saidFirst, typedAnswerStored: answerNamed, typedMessageSent, typedAnswerHandedOff, spokenRequest, historyWritten: written, cutOffSpeech: cutSpeech, ...transportBindings } = bindings;
         historyWritten = written;
+        cutOffSpeech = cutSpeech;
         pendingAnswers = pendingSpoken;
         captureBookingAnswers = bindings.captureBookingAnswers;
         beforeTypedSave = saidFirst;

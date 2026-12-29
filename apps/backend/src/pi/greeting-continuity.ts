@@ -1047,8 +1047,10 @@ function preferBookingReceipts(
 // Replies the voice model gave itself, as stored: Realtime's and Live's (#2910).
 const DIRECT_VOICE_MODELS: ReadonlySet<string> = new Set([GPT_REALTIME_DEPLOYMENT, LIVE_TRIAL_IDENTITY.model]);
 
-function channelLabel(channel: ConversationChannel, model: string | null): string {
-  if (channel === 'voice' && model !== null && DIRECT_VOICE_MODELS.has(model)) return `voice direct / ${model}`;
+function channelLabel(channel: ConversationChannel, model: string | null, interrupted = false): string {
+  // A Live reply is stored as interrupted only when a lost connection cut it off.
+  const cut = interrupted && model === LIVE_TRIAL_IDENTITY.model ? ', cut off' : '';
+  if (channel === 'voice' && model !== null && DIRECT_VOICE_MODELS.has(model)) return `voice direct / ${model}${cut}`;
   return channel;
 }
 
@@ -1233,7 +1235,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         const clean = sanitizePlainText(message.text);
         if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;
         const speaker = message.role === 'jarvis'
-          ? `Jarvis (${channelLabel(message.channel, message.model)})`
+          ? `Jarvis (${channelLabel(message.channel, message.model, message.interrupted)})`
           : `Dan (${message.channel})`;
         if (quotedIds.has(message.id)) {
           leftOut = true;

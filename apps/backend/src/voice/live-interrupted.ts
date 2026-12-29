@@ -15,6 +15,27 @@ export const LIVE_INTERRUPTED_STARTED =
 export const LIVE_INTERRUPTED_NOT_STARTED =
   'The connection dropped before I started this, so nothing was done. Ask again if you still want it.';
 
+const CUT_CHARACTERS = 500;
+
+/**
+ * The turn a lost connection cut off, for the Live model of a call that goes on in the conversation: what Dan had said and what
+ * Jarvis had said of its reply, as quiet data that asks for nothing. Nothing when the conversation's last reply was not cut off.
+ */
+export async function interruptedTurn(store: ConversationStore, sessionId: string): Promise<string | undefined> {
+  const { messages } = await store.getHistory({ limit: 8, sessionId, excludeLiveTranscripts: true });
+  const cut = (row: (typeof messages)[number]) => row.role === 'jarvis' &&
+    (row.interrupted || row.text === LIVE_INTERRUPTED_STARTED || row.text === LIVE_INTERRUPTED_NOT_STARTED);
+  const last = [...messages].reverse().find(row => row.role === 'jarvis');
+  if (!last || !cut(last)) return undefined;
+  const asked = messages.find(row => row.id === last.replyToTurnId)
+    ?? messages.slice(0, messages.indexOf(last)).reverse().find(row => row.role === 'dan');
+  const replies = messages.slice(asked ? messages.indexOf(asked) + 1 : messages.indexOf(last)).filter(cut);
+  const clip = (text: string) => text.slice(0, CUT_CHARACTERS);
+  return JSON.stringify({ jarvis_live_interrupted: {
+    ...(asked ? { dan: clip(asked.text) } : {}), jarvis: replies.map(row => clip(row.text)),
+  } });
+}
+
 /** Dan's stored words for a spoken request and the key its one reply is saved under. */
 export interface LiveSpokenRequest {
   readonly messageId: string;

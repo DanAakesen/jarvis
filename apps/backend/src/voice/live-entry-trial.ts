@@ -423,6 +423,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           model: speech.deployment,
           sourceItemId: said.source + createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex'),
           allowEndedSession: true,
+          ...(said.interrupted ? { interrupted: true } : {}),
         });
         if (!message) throw new Error('live_trial_speech_not_stored');
         app.log.info({ outcome: 'stored' }, 'voice.live_entry.speech_stored');
@@ -535,6 +536,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       }
     },
     pendingAnswers: () => [...answered.values()],
+    cutOffSpeech: () => replies.cut().then(() => writes),
     historyWritten: everything => {
       if (everything) replies.flush();
       return writes;
