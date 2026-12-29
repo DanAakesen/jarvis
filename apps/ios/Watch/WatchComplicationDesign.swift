@@ -616,7 +616,7 @@ struct WatchNextTaskCardView: View {
                     .buttonStyle(.plain)
                 }
             case .waiting(let state):
-                status(state == .uncertain ? "Not confirmed yet. Jarvis retries." : "Not sent yet. Sends when Jarvis runs.",
+                status(state == .uncertain ? "Sent. Not confirmed yet." : "Not sent yet. Sends when Jarvis runs.",
                        color: palette.inkMuted)
             case .unconfirmed: stopped("Couldn't confirm. Check Tasks.", color: palette.caution)
             case .failed: stopped("Not done. Check Tasks.", color: palette.critical)

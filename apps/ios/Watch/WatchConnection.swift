@@ -68,17 +68,20 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self; WCSession.default.activate()
     }
-    func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil) async throws -> WatchReply {
+    /// `leaving` runs once nothing but the send itself is left; if it throws, nothing is sent.
+    func request(_ request: WatchRequest, waitForReadiness: Bool = true, timeout: Duration? = nil,
+                 leaving: (@MainActor () throws -> Void)? = nil) async throws -> WatchReply {
         let epoch = cacheGeneration
         do {
-            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout)
+            return try await send(request, waitForReadiness: waitForReadiness, timeout: timeout, leaving: leaving)
         } catch let failure as WatchFailure where failure == .signInRequired {
             // A sign-in failure from an earlier account (the epoch moved on) has already been handled.
             if epoch == cacheGeneration && !isSignedOut { signOut() }
             throw failure
         }
     }
-    private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?) async throws -> WatchReply {
+    private func send(_ request: WatchRequest, waitForReadiness: Bool, timeout: Duration?,
+                      leaving: (@MainActor () throws -> Void)?) async throws -> WatchReply {
         guard request.isValid else { throw WatchFailure.invalidRequest }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return try WatchPreview.reply(to: request) }
@@ -95,6 +98,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard pending[request.id] == nil else { throw WatchFailure.busy }
         let epoch = cacheGeneration
         let data = try WatchCodec.encode(WatchWire.request(request))
+        try leaving?()
         let reply: WatchReply = try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -193,35 +197,40 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         _ = await (health, dashboard)
         await flushTaskQueue()
     }
-    /// Sends completions tapped in the Smart Stack, only once the iPhone has confirmed it is signed in. An unanswered
-    /// one is sent again with its request id; the server takes it only while the tapped line is unchanged.
+    /// Sends completions tapped in the Smart Stack, only once the iPhone has confirmed it is signed in. Each leaves the
+    /// Watch at most once; one that has not left yet waits for the next connection.
     func flushTaskQueue() async {
         guard !flushingQueue, reachable, sessionConfirmed, !isSignedOut, let queue = WatchTaskDoneQueue.appGroup() else { return }
         flushingQueue = true
         defer { flushingQueue = false }
         let epoch = cacheGeneration
-        var completed = false
+        var settled = false
         for entry in queue.entries() where entry.isPending {
             guard epoch == cacheGeneration, reachable else { break }
-            guard let request = try? entry.request() else { queue.remove(entry.id); continue }
-            // Marked before sending: a send cut off by the system is then treated as unconfirmed.
-            var sending = entry
-            sending.state = .uncertain
-            try? queue.save(sending)
-            WidgetCenter.shared.reloadAllTimelines()
-            let result: Result<WatchReply, Error>
-            do { result = .success(try await self.request(request)) } catch { result = .failure(error) }
+            // Its own task: the wrist going down must not drop the answer to a tap that cannot be sent again.
+            let next = await Task {
+                await queue.deliver(entry) { request, leaving in
+                    try await self.request(request) {
+                        // A sign-out while the link woke cleared the queue: the earlier account's tap is not sent.
+                        guard epoch == self.cacheGeneration else { throw WatchFailure.signInRequired }
+                        try leaving()
+                        WidgetCenter.shared.reloadAllTimelines()
+                    }
+                }
+            }.value
             guard epoch == cacheGeneration else { return }
-            if let next = entry.after(WatchTaskDoneResult.classify(result, task: entry.task)) {
+            if next?.state == .queued { continue }
+            settled = true
+            if let next {
                 try? queue.save(next)
             } else {
                 queue.remove(entry.id)
                 removeFromPreview(entry.id)
-                completed = true
             }
             WidgetCenter.shared.reloadAllTimelines()
         }
-        if completed {
+        // Also after an unconfirmed tap: the next card must come from what the server holds now.
+        if settled {
             async let health: Void = refreshHealth()
             async let dashboard: Void = refreshDashboard()
             _ = await (health, dashboard)

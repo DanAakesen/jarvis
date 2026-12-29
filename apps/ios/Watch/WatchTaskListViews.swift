@@ -219,7 +219,8 @@ struct WatchTasksView: View {
                 await load()
                 if tasks.contains(where: { $0.id == task.id }) { tickFailures[task.id] = message }
             } else {
-                tickFailures[task.id] = message + " Tap the circle to try again."
+                let refused = detail?.outcomeUnknown == false && detail?.retryable == false
+                tickFailures[task.id] = refused ? message : message + " Tap the circle to try again."
             }
         }
     }

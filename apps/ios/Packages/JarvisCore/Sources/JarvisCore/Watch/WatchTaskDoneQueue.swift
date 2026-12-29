@@ -1,11 +1,10 @@
 import Foundation
 
 /// A task completion tapped in the Smart Stack. The widget extension has no sign-in and no phone link, so it only
-/// records the tap; the Watch app sends it, with the same request id, until the iPhone gives a confirmed answer.
+/// records the tap; the Watch app hands it to the iPhone at most once.
 public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
-    /// `queued`: not sent yet. `uncertain`: sent without a confirmed answer, so the same request is sent again.
-    /// `unconfirmed`: the server no longer takes the tapped line, so whether the task was completed is unknown and
-    /// nothing more is sent. `failed`: the request never left the iPhone.
+    /// `queued`: has not left the Watch, the only state that is sent. `uncertain`: handed to the iPhone, no answer yet.
+    /// `unconfirmed`: whether the task was completed is unknown. `failed`: known not to be completed by this tap.
     public enum State: String, Codable, Sendable { case queued, uncertain, unconfirmed, failed }
 
     /// Exactly the version that was tapped, so the server refuses it if the task changed since.
@@ -15,7 +14,7 @@ public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
     public var state: State
 
     public var id: String { task.id }
-    /// True while the Watch app still has to send it.
+    /// True while the Watch app still has to send it or get its answer.
     public var isPending: Bool { state == .queued || state == .uncertain }
 
     public init(task: VaultTask, requestID: UUID = UUID(), tappedAt: Date, state: State = .queued) {
@@ -26,32 +25,29 @@ public struct WatchTaskDoneEntry: Codable, Equatable, Sendable, Identifiable {
         .init(action: .completeWatchTask, itemID: task.id, data: try WatchCodec.encode(task), flag: true, id: requestID)
     }
 
-    /// The entry after a send, nil only when completion is confirmed. The server knows a task by its note and line, so
-    /// an id that is gone from the open list, or taken by another line, proves nothing either way.
+    /// The entry after its one send, nil only when completion is confirmed. The server knows a task by its note and line,
+    /// so an id that is gone from the open list, or taken by another line, proves nothing either way.
     public func after(_ result: WatchTaskDoneResult) -> Self? {
         var next = self
         switch result {
-        case .confirmed:
-            return nil
-        case .changed:
-            next.state = .unconfirmed
-        case .refused:
-            next.state = state == .uncertain ? .unconfirmed : .failed
-        case .uncertain:
-            next.state = .uncertain
+        case .confirmed: return nil
+        case .refused: next.state = .failed
+        case .uncertain: next.state = .unconfirmed
         }
         return next
     }
 }
 
 public enum WatchTaskDoneResult: Equatable, Sendable {
-    case confirmed, changed, refused, uncertain
+    case confirmed, refused, uncertain
 
     /// Whether the server's answer to this exact tick shows it done. A repeating task's completed line is written one
-    /// below the tapped one, where its next occurrence now stands, so its id differs.
+    /// below the tapped one, under its next occurrence, which then holds the tapped id; the answer must show both.
     public static func confirms(_ write: VaultTaskWrite, _ task: VaultTask) -> Bool {
-        write.done && write.path == task.path &&
-            (write.line == task.line && write.id == task.id || write.line == task.line + 1)
+        guard write.done, write.path == task.path else { return false }
+        if write.line == task.line { return write.id == task.id }
+        guard write.line == task.line + 1, write.text == task.text, let next = write.nextTask else { return false }
+        return next.id == task.id && next.line == task.line && !next.done
     }
 
     public static func classify(_ result: Result<WatchReply, Error>, task: VaultTask) -> Self {
@@ -68,9 +64,9 @@ public enum WatchTaskDoneResult: Equatable, Sendable {
         }
     }
 
+    /// A conflict can mean the task was already ticked elsewhere, so it is not called undone.
     private static func classify(_ failure: WatchTaskMutationFailure) -> Self {
-        if failure.code == "task_conflict" || failure.code == "http_409" { return .changed }
-        return !failure.outcomeUnknown && !failure.retryable ? .refused : .uncertain
+        failure.outcomeUnknown || failure.code == "task_conflict" ? .uncertain : .refused
     }
 }
 
@@ -137,10 +133,11 @@ public struct WatchTaskDoneQueue: Sendable {
         entries().first { $0.id == taskID }
     }
 
-    /// Records a tap once per task: a second tap while the first waits changes nothing. A stopped one starts again.
+    /// Records a tap once per task. Only one known not to be done can be tapped again: a waiting or unconfirmed one may
+    /// already have completed the task, so it stays until Dan has dismissed it.
     @discardableResult
     public func enqueue(_ task: VaultTask, now: Date = Date(), requestID: UUID = UUID()) throws -> WatchTaskDoneEntry {
-        if let existing = entry(task.id), existing.isPending { return existing }
+        if let existing = entry(task.id), existing.state != .failed { return existing }
         let entry = WatchTaskDoneEntry(task: task, requestID: requestID, tappedAt: now)
         try save(entry)
         return entry
@@ -154,6 +151,29 @@ public struct WatchTaskDoneQueue: Sendable {
         #else
         try data.write(to: url(entry.id), options: .atomic)
         #endif
+    }
+
+    /// Sends one waiting tap and says what it becomes, nil only when completion is confirmed. `send` calls `leaving` just
+    /// before the request leaves the Watch. Nothing past the iPhone knows the request id, so from then on the tap is never
+    /// sent again: a replay can tick an identical line that has moved into the tapped one's place.
+    @MainActor
+    public func deliver(
+        _ entry: WatchTaskDoneEntry,
+        send: @MainActor (WatchRequest, _ leaving: @escaping @MainActor () throws -> Void) async throws -> WatchReply
+    ) async -> WatchTaskDoneEntry? {
+        // Still marked from a send the system cut off.
+        guard entry.state == .queued else { return entry.after(.uncertain) }
+        var sending = entry
+        sending.state = .uncertain
+        let result: Result<WatchReply, Error>
+        do {
+            let request = try entry.request()
+            result = .success(try await send(request) { try save(sending) })
+        } catch { result = .failure(error) }
+        let outcome = WatchTaskDoneResult.classify(result, task: entry.task)
+        // It never left, so it waits for the next connection, unless it can never be sent.
+        if case .failure = result, outcome != .refused, self.entry(entry.id)?.state == .queued { return entry }
+        return entry.after(outcome)
     }
 
     public func remove(_ taskID: String) {
