@@ -55,7 +55,8 @@ public struct JarvisMailRow: Codable, Equatable, Hashable, Identifiable, Sendabl
             return labelIds.contains(id) && !trash && !spam
         case .folder(let folder):
             switch folder {
-            case .inbox, .needsReply: return inbox && !trash && !spam
+            // A message in the Inbox is never also in Trash or Spam, so one binned beside it keeps the row here.
+            case .inbox, .needsReply: return inbox
             case .archive: return !inbox && !trash && !spam
             case .trash: return trash
             case .spam: return spam && !trash
@@ -65,6 +66,29 @@ public struct JarvisMailRow: Codable, Equatable, Hashable, Identifiable, Sendabl
             case .drafts: return !trash
             }
         }
+    }
+}
+
+extension JarvisMailPlace {
+    /// Whether an unread message makes a row of this place unread: the service's own rule for list rows.
+    func showsUnread(_ message: JarvisMailMessage) -> Bool {
+        let labels = Set(message.labelIds)
+        let own: String? = switch self {
+        case .label(let id): id
+        case .folder(let folder):
+            switch folder {
+            case .inbox, .needsReply: "INBOX"
+            case .starred: "STARRED"
+            case .sent: "SENT"
+            case .drafts: "DRAFT"
+            case .spam: "SPAM"
+            case .trash: "TRASH"
+            case .archive, .waiting: nil
+            }
+        }
+        guard message.isUnread, own.map({ labels.contains($0) }) ?? true,
+              self != .folder(.archive) || !labels.contains("INBOX") else { return false }
+        return own == "TRASH" || (!labels.contains("TRASH") && (own == "SPAM" || !labels.contains("SPAM")))
     }
 }
 

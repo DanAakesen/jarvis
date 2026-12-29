@@ -107,6 +107,18 @@ private actor FakeGmail: JarvisMailAdapter {
     func labels(of thread: String) -> Set<String> {
         Set(conversations[thread]?.messages.flatMap(\.labels) ?? [])
     }
+    func messageLabels(_ id: String) -> Set<String> {
+        conversations.values.flatMap(\.messages).first { $0.id == id }?.labels ?? []
+    }
+    /// Read on another device: one message, not its conversation.
+    func readElsewhere(_ id: String) {
+        for (thread, var value) in conversations {
+            guard let index = value.messages.firstIndex(where: { $0.id == id }) else { continue }
+            value.messages[index].labels.remove("UNREAD")
+            value.version += 1
+            conversations[thread] = value
+        }
+    }
 
     private func online() throws {
         if isOffline { throw JarvisMailError(.network, message: "offline") }
@@ -141,18 +153,24 @@ private actor FakeGmail: JarvisMailAdapter {
     /// A row speaks for its folder; the conversation detail for every message.
     private func page(_ source: [String: Conversation], _ place: JarvisMailPlace, unreadOnly: Bool,
                       complete: Bool, cursor: String?) throws -> JarvisMailPage {
+        let own: String? = switch place {
+        case .folder(.inbox): "INBOX"
+        case .folder(.spam): "SPAM"
+        case .folder(.trash): "TRASH"
+        default: nil
+        }
         let items = order.compactMap { id -> [String: Any]? in
             guard let value = source[id] else { return nil }
             let labels = Set(value.messages.flatMap(\.labels))
             let row = JarvisMailLabelChange().applied(to: labels)
-            let matches = switch place {
-            case .folder(.inbox): row.contains("INBOX") && !row.contains("TRASH")
-            case .folder(.archive): !row.contains("INBOX") && !row.contains("TRASH")
-            case .folder(.trash): row.contains("TRASH")
-            default: false
+            let matches = if let own {
+                row.contains(own) && (own != "SPAM" || !row.contains("TRASH"))
+            } else {
+                place == .folder(.archive) && !row.contains("INBOX") && !row.contains("TRASH")
             }
-            let isUnread = value.messages.contains {
-                $0.labels.contains("UNREAD") && (place != .folder(.inbox) || $0.labels.contains("INBOX"))
+            let isUnread = value.messages.contains { message in
+                message.labels.contains("UNREAD")
+                    && (own.map { message.labels.contains($0) } ?? !message.labels.contains("INBOX"))
             }
             guard matches, !unreadOnly || isUnread else { return nil }
             var item = summary(id, value)
@@ -430,6 +448,64 @@ final class JarvisMailStoreTests: XCTestCase {
         actions = await gmail.actions
         XCTAssertEqual(actions, ["read t1", "unread t1"])
         XCTAssertTrue(try row(store, "t1").isUnread)
+    }
+
+    func testOpeningARowShownReadLeavesAMessageUnreadInAnotherFolder() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "spam", labels: ["SPAM", "UNREAD"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX", "UNREAD"]), Message(id: "filed", labels: ["UNREAD"]),
+                               Message(id: "binned", labels: ["TRASH"])])
+        await gmail.add("t3", [Message(id: "m3", labels: ["INBOX"])])
+        let store = await connected(gmail)
+        XCTAssertFalse(try row(store, "t1").isUnread)
+        await store.open(try row(store, "t1")).value
+        var actions = await gmail.actions
+        XCTAssertEqual(actions, [])
+        var spam = await gmail.messageLabels("spam")
+        XCTAssertTrue(spam.contains("UNREAD"))
+        let reads = await gmail.labelReads
+        XCTAssertEqual(reads, 1, "nothing changed, nothing counted again")
+
+        // A conversation unread here is read whole, as before, and stays in the Inbox beside its binned message.
+        await store.open(try row(store, "t2")).value
+        let filed = await gmail.messageLabels("filed")
+        XCTAssertFalse(filed.contains("UNREAD"))
+        XCTAssertFalse(try row(store, "t2").isUnread)
+
+        // New mail in the folder that the row does not show yet is read by the open too.
+        await gmail.deliver("t3", Message(id: "new", labels: ["INBOX", "UNREAD"]))
+        await store.open(try row(store, "t3")).value
+        actions = await gmail.actions
+        XCTAssertEqual(actions, ["read t2", "read t3"])
+
+        // Opened from the folder that holds it, the message is read.
+        await store.show(.folder(.spam))
+        await store.open(try row(store, "t1")).value
+        spam = await gmail.messageLabels("spam")
+        XCTAssertFalse(spam.contains("UNREAD"))
+    }
+
+    func testASavedCopyBehindOrAnAccountSwitchNeverClearsAMessageUnreadElsewhere() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"]),
+                               Message(id: "spam", labels: ["SPAM", "UNREAD"])])
+        let store = await connected(gmail)
+        await gmail.freezeSavedCopy()
+        await gmail.readElsewhere("m1")
+        await store.open(try row(store, "t1")).value
+        var spam = await gmail.messageLabels("spam")
+        XCTAssertTrue(spam.contains("UNREAD"), "the fresh read shows nothing unread in the Inbox")
+
+        store.closeConversation()
+        await gmail.holdDetail()
+        let opening = store.open(try row(store, "t1"))
+        try await Task.sleep(for: .milliseconds(30))
+        await gmail.switchAccount()
+        await store.connect()
+        await gmail.releaseDetail()
+        await opening.value
+        spam = await gmail.messageLabels("spam")
+        XCTAssertTrue(spam.contains("UNREAD"))
     }
 
     func testAnOfflineOrFailedOpenLeavesItUnreadWithoutReplaying() async throws {
@@ -828,15 +904,10 @@ final class JarvisMailStoreTests: XCTestCase {
         var reads = await gmail.labelReads
         XCTAssertEqual(reads, 1, "pages ask nothing more")
 
-        // Its only unread message is outside the Inbox: opening reads the conversation, the Inbox is as it was.
-        XCTAssertFalse(try row(store, "t6").isUnread)
-        await store.open(try row(store, "t6")).value
-        XCTAssertFalse(try row(store, "t6").isUnread)
-        XCTAssertEqual(store.headerInfo, "13 unread")
         await store.open(try row(store, "t1")).value
         XCTAssertEqual(store.headerInfo, "10 unread", "three messages read, not one conversation")
         reads = await gmail.labelReads
-        XCTAssertEqual(reads, 3)
+        XCTAssertEqual(reads, 2)
 
         // Two changes on their way are counted once, after the last.
         let second = store.perform(.read, on: ["t2"])
@@ -845,7 +916,7 @@ final class JarvisMailStoreTests: XCTestCase {
         await third?.value
         XCTAssertEqual(store.headerInfo, "4 unread")
         reads = await gmail.labelReads
-        XCTAssertEqual(reads, 4)
+        XCTAssertEqual(reads, 3)
 
         await gmail.paginate(100)
         await store.perform(.archive, on: ["t4"])?.value
