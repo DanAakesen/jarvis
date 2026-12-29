@@ -425,6 +425,8 @@ final class LiveVoiceCall {
     /// that up, so what he typed and any press without a confirmed outcome reach Chat now.
     func end() {
         captionState = LiveCaptions()
+        // Also after a relaunch, when no call object exists to give the conversation up.
+        VoiceLiveRecovery().save(nil)
         if isPreparing {
             leave()
             return
@@ -612,6 +614,7 @@ final class LiveVoiceCall {
             },
             typedOwner: Self.typedOwner,
             typedOwnerEpoch: epoch,
+            recovery: VoiceLiveRecovery(),
             onEvent: { [weak self] event in self?.receive(event, serial: mine) }
         )
         call = created

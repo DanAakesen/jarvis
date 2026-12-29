@@ -398,6 +398,8 @@ public final class LivePeerSession {
     private let typedOwner: String?
     // The signed-in session the press scope is made under. Without it no press has a scope, so none can be matched.
     private let typedOwnerEpoch: Int?
+    // The conversation kept past this process, for a relaunched app.
+    private let recovery: VoiceLiveRecovery?
     private var typedDraft = LiveTypedComposer()
     // The press most recently sent: the one the core is waiting on while `typed.isSending`.
     private var typedLastSubmitted: String?
@@ -458,6 +460,7 @@ public final class LivePeerSession {
     /// `typedOwner` is the signed-in owner `reconcileTyped` proof must name; without one no proof is ever accepted.
     /// `typedOwnerEpoch` is the signed-in session of that owner: a press is scoped by it and the conversation it was made
     /// in, and only proof read for that same session settles it. Without one no press has a scope, so none is matched.
+    /// `recovery` keeps the conversation a relaunched app's next plain start returns to; without it nothing is kept.
     public init(
         makeMedia: @escaping @MainActor () -> any LiveMedia,
         broker: any LiveBroker,
@@ -465,6 +468,7 @@ public final class LivePeerSession {
         requestIDs: (@MainActor () -> String)? = nil,
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
+        recovery: VoiceLiveRecovery? = nil,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
         self.makeMedia = makeMedia
@@ -473,6 +477,7 @@ public final class LivePeerSession {
         self.requestIDs = requestIDs
         self.typedOwner = typedOwner
         self.typedOwnerEpoch = typedOwnerEpoch
+        self.recovery = recovery
         self.onEvent = onEvent
     }
 
@@ -535,7 +540,13 @@ public final class LivePeerSession {
         guard phase == .idle || phase == .ended || phase == .fellBack else { return }
         // A dropped call's conversation is asked for by name. A return that does not get through leaves it with the host
         // for Dan's next start; only the host saying it is gone (or revoked) ends it.
-        let resume = continuableConversationID
+        var resume = continuableConversationID
+        // A relaunched app holds nothing in memory: it returns to the saved conversation instead of replacing whatever
+        // runs. A Home message opens its own new conversation.
+        if resume == nil, briefing == nil, let saved = recovery?.conversationID {
+            knownSession = saved
+            resume = saved
+        }
         var onlyIfIdle = false
         generation += 1
         callSerial += 1
@@ -665,6 +676,7 @@ public final class LivePeerSession {
                 // From here the call's end, if resumable, stays open until the host gives up resuming.
                 endOffered = false
                 knownSession = ready.jarvisSessionId
+                recovery?.save(ready.jarvisSessionId)
                 identity = (ready.jarvisSessionId, ready.epoch)
                 grant = ready.grantId
                 videoNegotiated = ready.video
@@ -1142,6 +1154,7 @@ public final class LivePeerSession {
     public func abandonResumption() {
         guard !acceptsAudio, phase != .connecting else { return }
         continuationID = nil
+        recovery?.save(nil)
         guard !endOffered else { return }
         endOffered = true
         offerTypedHandoff(for: knownSession)
@@ -1689,6 +1702,10 @@ public final class LivePeerSession {
         let replacedReturn = end.reason == "replaced" ? returningTo : nil
         continuationID = end.reconnectable
             ? nil : continuing ?? replacedReturn ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
+        // A new call that never opened decides nothing about the conversation saved before it, unless Dan ended it.
+        if end.reason == .hangup || identity != nil || returningTo != nil {
+            recovery?.save(continuationID ?? (end.reconnectable ? knownSession : nil))
+        }
         generation += 1
         media?.close()
         media = nil
