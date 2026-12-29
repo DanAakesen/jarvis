@@ -196,6 +196,18 @@ final class ChatToolKindTests: XCTestCase {
         XCTAssertTrue(linked.unanswered.isEmpty)
     }
 
+    func testACutOffSpokenReplyLeavesTheRequestsFinishedToolsOnTheRequestAndShowsNoRunningWork() {
+        let send = ChatHistoryToolCall(id: "1", tool: "mail_send", outcome: .ok, taskId: nil, artifactId: nil)
+        let placement = ChatToolPlacement(messages: [
+            .init(id: "1", sessionID: "7", channel: .voice, role: .dan, tools: [send]),
+            .init(id: "2", sessionID: "7", channel: .voice, role: .jarvis, tools: [], interrupted: true, replyToTurnID: "1"),
+        ])
+        XCTAssertEqual(placement.unanswered, ["1": [send]], "what ran stays visible under Dan's words")
+        XCTAssertTrue(placement.replies.isEmpty, "the cut-off note is not credited with it")
+        XCTAssertNil(placement.spokenWork(sessionID: nil, events: []).current)
+        XCTAssertTrue(placement.spokenWork(sessionID: nil, events: []).steps.isEmpty)
+    }
+
     func testStoppedSendStaysOnItsRequestWhenAnotherDeviceAnswersAndSteers() {
         let send = ChatHistoryToolCall(id: "1", tool: "mail_send", outcome: .ok, taskId: nil, artifactId: nil)
         let lookup = ChatHistoryToolCall(id: "2", tool: "calendar_list_events", outcome: .ok, taskId: nil, artifactId: nil)
