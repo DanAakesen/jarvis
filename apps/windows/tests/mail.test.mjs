@@ -671,6 +671,20 @@ test("open: a conversation that moved before the mark is checked again, so a mes
   }
 });
 
+test("open: from Archive, an unread Sent or Draft message beside a read archived one writes nothing", async () => {
+  for (const sibling of [["SENT", "UNREAD"], ["DRAFT", "UNREAD"]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = []; t.messages[1].labelIds = [...sibling]; t.labelIds.delete("INBOX"); t.unread = true;
+    await store.init();
+    await store.setPlace({ kind: "folder", id: "archive" });
+    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, false, sibling.join());
+    await r.opened("t08"); await flush();
+    assert.deepEqual(sent, [], sibling.join());
+    assert.deepEqual(t.messages[1].labelIds, sibling);
+  }
+});
+
 test("open: an unread row, or Home's Waiting row showing it unread, still marks the whole conversation once", async () => {
   for (const [inbox, folder] of [[true, undefined], [false, "waiting"]]) {
     const r = openRig(), { fx, store, sent } = r;

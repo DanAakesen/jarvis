@@ -178,7 +178,7 @@ export function createFixture(options: FixtureOptions = {}) {
   // The service's rule: a row is unread only for an unread message of its folder.
   const unreadHere = (t: Thr, folder: string, labelId?: string) => {
     const own = folder === "label" ? labelId : ({ inbox: "INBOX", needs_reply: "INBOX", starred: "STARRED", sent: "SENT", drafts: "DRAFT", spam: "SPAM", trash: "TRASH" } as Record<string, string>)[folder];
-    return t.messages.some(({ labelIds: l }) => l.includes("UNREAD") && (!own || l.includes(own)) && (folder !== "archive" || !l.includes("INBOX")) && (own === "TRASH" || (!l.includes("TRASH") && (own === "SPAM" || !l.includes("SPAM")))));
+    return t.messages.some(({ labelIds: l }) => l.includes("UNREAD") && (!own || l.includes(own)) && (folder !== "archive" || !["INBOX", "SENT", "DRAFT"].some(x => l.includes(x))) && (own === "TRASH" || (!l.includes("TRASH") && (own === "SPAM" || !l.includes("SPAM")))));
   };
   const inFolder = (t: Thr, folder: string, labelId?: string) => {
     if (t.messages.length && ["inbox", "sent", "archive", "spam", "trash", "label"].includes(folder)) return t.messages.some(m => messageIn(m.labelIds, folder, labelId));
@@ -236,14 +236,14 @@ export function createFixture(options: FixtureOptions = {}) {
     const system = [["INBOX", "Inbox"], ["STARRED", "Starred"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
     return [...system, ...[...state.labels.values()].map(l => ({ id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision }))];
   };
-  // The mirror's folder query works on the conversation's labels, every message's together; an Inbox one keeps a binned sibling.
+  // The mirror's folder query works on the conversation's labels, every message's together; Archive is per message, and a binned sibling hides neither an Inbox nor a Waiting conversation.
   const mirrorHolds = (t: Thr, folder: string, labelId?: string) => {
     const h = (l: string) => has(t, l) || t.messages.some(m => m.labelIds.includes(l)), gone = h("TRASH") || h("SPAM");
     switch (folder) {
       case "inbox": return h("INBOX");
       case "sent": return h("SENT") && !gone;
-      case "archive": return !h("INBOX") && !h("SENT") && !h("DRAFT") && !gone;
       case "label": return !!labelId && h(labelId) && !gone;
+      case "waiting": return t.suggest === "waiting";
       default: return inFolder(t, folder, labelId);
     }
   };

@@ -10,10 +10,14 @@ export const hasUnread = (labelIds: readonly string[]) => labelIds.includes("UNR
 /** The label a folder's unread message must carry, as the service decides it (`unreadIn` in the backend's mail-read.ts). */
 const folderLabel: Partial<Record<string, string>> = { inbox: "INBOX", needs_reply: "INBOX", starred: "STARRED", sent: "SENT", drafts: "DRAFT", spam: "SPAM", trash: "TRASH" };
 
-/** A row is unread only for an unread message of its folder, the same messages the folder's count covers. */
+/** A message is in Archive when it has none of these labels, as the service files it. */
+export const inArchive = (labelIds: readonly string[]) => !["INBOX", "SENT", "DRAFT", "TRASH", "SPAM"].some(l => labelIds.includes(l));
+
+/** A row is unread only for an unread message of its folder, the same messages the folder's count covers. Waiting is whole conversations. */
 export function unreadIn(messages: readonly (readonly string[])[], folder: string, labelId?: string): boolean {
+  if (folder === "archive") return messages.some(l => hasUnread(l) && inArchive(l));
   const own = folder === "label" ? labelId : folderLabel[folder];
-  return messages.some(l => hasUnread(l) && (!own || l.includes(own)) && (folder !== "archive" || !l.includes("INBOX")) && (own === "TRASH" || (!l.includes("TRASH") && (own === "SPAM" || !l.includes("SPAM")))));
+  return messages.some(l => hasUnread(l) && (!own || l.includes(own)) && (own === "TRASH" || (!l.includes("TRASH") && (own === "SPAM" || !l.includes("SPAM")))));
 }
 
 /** What an Unread view shows: only conversations whose own flag says unread, whatever the page that brought them held. */

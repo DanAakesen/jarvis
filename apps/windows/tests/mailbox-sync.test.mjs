@@ -921,8 +921,8 @@ for(const sync of [true,false])test(`folders: a read Inbox message with an unrea
     const row=async(mail,folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
     const check=async(mail,when)=>{
       assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox "+when);
-      // The mirror files a conversation that has an Inbox message only there; Gmail's own search also lists it in Archive.
-      assert.equal((await row(mail,"archive"))?.unread,sync?undefined:true,"Archive "+when);
+      // The service files Archive per message, so a conversation with an Inbox message is listed there too.
+      assert.equal((await row(mail,"archive"))?.unread,true,"Archive "+when);
       assert.equal((await mail.detail("t08")).thread.unread,true,"the conversation "+when);
       assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox after the open conversation "+when);
       assert.ok(!(await row(mail,"inbox")).labelIds.includes("UNREAD"),when);
@@ -937,6 +937,31 @@ for(const sync of [true,false])test(`folders: a read Inbox message with an unrea
     await durable.release();
     r.fx.controls.offline=true;
     await check(r.open().adapterFor("acct-a"),"offline");
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`folders: a mixed conversation the service listed stays in the saved Archive view through a label, Mark read and a restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const archived=async mail=>(await mail.threads({folder:"archive",limit:50})).items.find(x=>x.threadId==="t08");
+    const act=async(action,labelId)=>{
+      const mail=durable.adapterFor("acct-a"),[done]=await mail.act([{threadId:"t08",expectedRevision:"t"+r.fx.thread("t08").revision}],action,labelId);
+      assert.equal(done.status,"applied",action);
+      const at=(await archived(mail))?.unread;
+      for(let i=0;i<20;i++)await new Promise(done=>setTimeout(done,5));
+      return [at,(await archived(mail))?.unread];
+    };
+    assert.equal((await archived(durable.adapterFor("acct-a")))?.unread,true);
+    assert.deepEqual(await act("add_label","L-home"),[true,true],"a label changes no folder");
+    assert.deepEqual(await act("read"),[false,false],"marking read moves nothing");
+    await durable.release();
+    durable=r.open();
+    assert.equal((await archived(durable.adapterFor("acct-a")))?.unread,false,"after a restart");
+    await durable.release();
   }finally{await r.done();}
 });
 

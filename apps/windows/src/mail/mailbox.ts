@@ -7,7 +7,7 @@
  * `dr.<hash>` (one saved draft). Only validated content is written (`isThread`, `isDetail`), and a file that does not open is a miss.
  */
 import type { Attachment, ContentGap, Detail, Draft, Label, Message, Status, Thread, ThreadsQuery } from "./mail-types.ts";
-import { flagged, unreadIn } from "./mail-unread.ts";
+import { flagged, inArchive, unreadIn } from "./mail-unread.ts";
 
 export type Blobs = {
   begin(): Promise<{ lease: string; owner: string }>;
@@ -146,10 +146,12 @@ export function scoped(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId">): T
   const listed = row.f?.[folderKey(q)];
   return flagged(row.t, listed ?? (row.m?.length ? unreadIn(row.m, q.folder, q.labelId) : row.t.unread));
 }
-/** Whether this folder's list holds the conversation: the service listed it there, or its conversation-wide labels say so. */
+/** Whether this folder's list holds the conversation: the service listed it there, else its messages (Archive) or combined labels say so. */
 export function shows(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId" | "q">): boolean {
   if (splitUnread(q.q).unread && !scoped(row, q).unread) return false;
-  return row.f?.[folderKey(q)] !== undefined || inView(row.t, { ...q, q: undefined });
+  if (row.f?.[folderKey(q)] !== undefined) return true;
+  if (q.folder === "archive" && row.m?.length) return row.m.some(inArchive);
+  return inView(row.t, { ...q, q: undefined });
 }
 /** The distinct label sets of a conversation's messages, enough to answer unread for any folder. */
 const labelSets = (messages: readonly { labelIds: string[] }[]) => [...new Map(messages.map(m => { const set = [...m.labelIds].sort(); return [set.join(" "), set] as const; })).values()];
@@ -355,9 +357,12 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
       const row = rows.get(id)!;
       if (row.m) row.m = row.m.map(set => applyAction({ ...row.t, labelIds: set }, action, labelId).labelIds);
       if (row.f && (action === "read" || action === "unread")) row.f = Object.fromEntries(Object.keys(row.f).map(k => [k, action === "unread"]));
-      // A move changes which folders hold it; the next list says so again.
-      else if (!["star", "unstar", "important", "unimportant"].includes(action)) delete row.f;
-      else if (action === "unstar") delete row.f?.starred;
+      // What a folder's list said stands unless the action can take the conversation out of it; a move into or out of Trash or Spam changes every folder.
+      else if (row.f) {
+        const out = action === "archive" ? ["inbox", "needs_reply"] : action === "inbox" ? ["archive"] : action === "unstar" ? ["starred"]
+          : action === "remove_label" ? [folderKey({ folder: "label", labelId })] : ["trash", "restore", "spam", "unspam"].includes(action) ? Object.keys(row.f) : [];
+        for (const k of out) delete row.f[k];
+      }
       return true;
     },
     /** A change made here (an action, a removal): it outranks every network read that began earlier. */
