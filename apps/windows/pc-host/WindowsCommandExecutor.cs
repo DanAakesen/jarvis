@@ -327,15 +327,31 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     {
         var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken, heldTabs);
         using var picture = source;
-        var (targetWidth, targetHeight) = size ?? FrameSize(picture.Width, picture.Height);
+        // A picture only compared with is never sent: its pixels are handed over at the size asked for, unencoded.
+        if (size is { } asked)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var scaled = Scaled(picture, asked.Width, asked.Height);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return FrontFrame(handle, rect, asked.Width, asked.Height, [], lastInput, sameTabs)
+                    with { Picture = scaled };
+            }
+            catch
+            {
+                scaled.Dispose();
+                throw;
+            }
+        }
+        var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
 
         byte[] png;
         for (;;)
         {
             cancellationToken.ThrowIfCancellationRequested();
             png = ScaledPng(picture, targetWidth, targetHeight);
-            // A picture only compared with is never sent, so it keeps the size asked for.
-            if (size is not null || png.Length <= MaxCapturePngBytes) break;
+            if (png.Length <= MaxCapturePngBytes) break;
             Array.Clear(png);
             targetWidth = (int)(targetWidth * 0.8);
             targetHeight = (int)(targetHeight * 0.8);
@@ -380,14 +396,26 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
     }
 
-    private static byte[] ScaledPng(Bitmap picture, int width, int height)
+    internal static Bitmap Scaled(Bitmap picture, int width, int height)
     {
-        using var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-        using (var graphics = Graphics.FromImage(target))
+        var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        try
         {
+            using var graphics = Graphics.FromImage(target);
             graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
             graphics.DrawImage(picture, 0, 0, width, height);
         }
+        catch
+        {
+            target.Dispose();
+            throw;
+        }
+        return target;
+    }
+
+    internal static byte[] ScaledPng(Bitmap picture, int width, int height)
+    {
+        using var target = Scaled(picture, width, height);
         using var stream = new MemoryStream();
         target.Save(stream, ImageFormat.Png);
         return stream.ToArray();

@@ -31,7 +31,9 @@ public sealed record WindowCaptureFrame(
     WindowIdentity Identity = default,
     Func<bool>? SameTabs = null,
     uint? LastInput = null,
-    IReadOnlyList<WindowTextWord>? Words = null);
+    IReadOnlyList<WindowTextWord>? Words = null,
+    // The pixels of a second picture, which is only compared and so is never encoded. Whoever takes it disposes them.
+    Bitmap? Picture = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
@@ -68,8 +70,8 @@ public interface IWindowCaptureProvider
     // The window a picture would be of, asked without waiting for its app.
     IntPtr FrontWindow => default;
     WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false);
-    // A second picture, only to compare with the first one and never sent, at its size. It is taken around the tabs
-    // that one held, when it held any.
+    // A second picture, only to compare with the first one and never sent, at its size. It may hand over its pixels
+    // instead of a PNG. It is taken around the tabs that one held, when it held any.
     WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height, CancellationToken cancellationToken) =>
         Capture(cancellationToken);
     // The same window, read as words on this PC. Its frame carries the picture they were read from, only to compare
@@ -235,7 +237,11 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
                 DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime)
                 throw new WindowCaptureRefusedException("stale");
         }
-        finally { Array.Clear(current.Png); }
+        finally
+        {
+            current.Picture?.Dispose();
+            Array.Clear(current.Png);
+        }
     }
 
     // The bridge preview omits later words. Only a single matching segment at the requested point is proof.
@@ -291,8 +297,10 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
 
     private static byte[] Fingerprints(WindowCaptureFrame frame, Rectangle? region = null)
     {
-        using var stream = new MemoryStream(frame.Png, writable: false);
-        using var bitmap = new Bitmap(stream);
+        // A PNG keeps every pixel, so pixels handed over as they are give the same fingerprints.
+        using var stream = frame.Picture is null ? new MemoryStream(frame.Png, writable: false) : null;
+        using var decoded = stream is null ? null : new Bitmap(stream);
+        var bitmap = frame.Picture ?? decoded!;
         if (bitmap.Width != frame.Width || bitmap.Height != frame.Height) throw new WindowCaptureRefusedException("stale");
         var area = region ?? new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var hashes = new byte[Tiles(area.Width) * Tiles(area.Height) * Digest];

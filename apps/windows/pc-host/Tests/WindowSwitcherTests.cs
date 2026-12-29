@@ -3389,6 +3389,144 @@ public sealed partial class WindowSwitcherTests
         Assert.Equal(2, sent);
     }
 
+    // Every channel random, with fully transparent pixels that still carry colour among them.
+    private static Bitmap Noise(int width, int height)
+    {
+        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(new Rectangle(System.Drawing.Point.Empty, bitmap.Size), ImageLockMode.WriteOnly,
+            PixelFormat.Format32bppArgb);
+        var bytes = new byte[data.Stride * height];
+        new Random(width * 31 + height).NextBytes(bytes);
+        for (var alpha = 3; alpha < bytes.Length; alpha += 20) bytes[alpha] = 0;
+        Marshal.Copy(bytes, 0, data.Scan0, bytes.Length);
+        bitmap.UnlockBits(data);
+        return bitmap;
+    }
+
+    private static byte[] Pixels(Bitmap bitmap)
+    {
+        var data = bitmap.LockBits(new Rectangle(System.Drawing.Point.Empty, bitmap.Size), ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        var bytes = new byte[data.Stride * data.Height];
+        Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+        bitmap.UnlockBits(data);
+        return bytes;
+    }
+
+    // The second picture is compared from its pixels, which its PNG would have given back unchanged.
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(17, 33, 17, 33)]
+    [InlineData(301, 199, 151, 99)]
+    [InlineData(1921, 1083, 1277, 719)]
+    public void AScaledPictureHasTheSamePixelsAsItsPng(int width, int height, int toWidth, int toHeight)
+    {
+        using var source = Noise(width, height);
+        using var scaled = WindowsCommandExecutor.Scaled(source, toWidth, toHeight);
+        using var stream = new MemoryStream(WindowsCommandExecutor.ScaledPng(source, toWidth, toHeight));
+        using var decoded = new Bitmap(stream);
+        Assert.Equal(Pixels(scaled), Pixels(decoded));
+    }
+
+    // A change of one pixel, at the edges of the tiles compared around the point, decides the same either way.
+    [Theory]
+    [InlineData(50, 40, -1, -1, true)]
+    [InlineData(50, 40, 50, 40, false)]
+    [InlineData(50, 40, 32, 16, false)]
+    [InlineData(50, 40, 31, 40, true)]
+    [InlineData(50, 40, 79, 63, false)]
+    [InlineData(50, 40, 80, 40, true)]
+    [InlineData(100, 66, 100, 66, false)]
+    [InlineData(100, 66, 79, 66, true)]
+    [InlineData(0, 0, 31, 31, false)]
+    [InlineData(0, 0, 32, 0, true)]
+    public void PixelsHandedOverDecideAClickAsTheirPngWould(int x, int y, int changedX, int changedY, bool sends)
+    {
+        using var first = Noise(101, 67);
+        using var second = (Bitmap)first.Clone();
+        if (changedX >= 0)
+        {
+            // Only the alpha differs, the hardest difference to keep.
+            var colour = second.GetPixel(changedX, changedY);
+            second.SetPixel(changedX, changedY, Color.FromArgb((colour.A + 1) % 256, colour));
+        }
+        foreach (var asPixels in new[] { false, true })
+        {
+            var provider = new TwoPictures(first, second, asPixels);
+            var executor = new WindowCaptureExecutor(provider);
+            var id = executor.Capture(default).SnapshotId;
+
+            var ended = Record.Exception(() => executor.ActAt(id, x, y, WindowPointAction.Click, default));
+
+            Assert.Equal(sends ? null : "stale", (ended as WindowCaptureRefusedException)?.Code);
+            Assert.Equal(sends ? 1 : 0, provider.Sent);
+            if (asPixels) Assert.True(Disposed(provider.Handed!));
+        }
+    }
+
+    [Fact]
+    public void AStoppedComparisonStillLetsGoOfThePixels()
+    {
+        using var picture = Noise(101, 67);
+        using var stop = new CancellationTokenSource();
+        var provider = new TwoPictures(picture, picture, asPixels: true) { Recaptured = stop.Cancel };
+        var executor = new WindowCaptureExecutor(provider);
+        var id = executor.Capture(default).SnapshotId;
+
+        Assert.ThrowsAny<OperationCanceledException>(
+            () => executor.ActAt(id, 50, 40, WindowPointAction.Click, stop.Token));
+
+        Assert.Equal(0, provider.Sent);
+        Assert.True(SpinWait.SpinUntil(() => provider.Handed is { } handed && Disposed(handed),
+            TimeSpan.FromSeconds(5)));
+    }
+
+    private static bool Disposed(Bitmap bitmap)
+    {
+        try
+        {
+            _ = bitmap.Width;
+            return false;
+        }
+        catch (ArgumentException) { return true; }
+        // Still being compared on another thread.
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private sealed class TwoPictures(Bitmap first, Bitmap second, bool asPixels) : IWindowCaptureProvider
+    {
+        public Bitmap? Handed { get; private set; }
+        public int Sent { get; private set; }
+        public Action Recaptured { get; init; } = () => { };
+
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+            Frame(Png(first), null);
+
+        public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+            CancellationToken cancellationToken)
+        {
+            Recaptured();
+            return asPixels ? Frame([], Handed = (Bitmap)second.Clone()) : Frame(Png(second), null);
+        }
+
+        public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+            CancellationToken cancellationToken) => null;
+
+        public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
+            CancellationToken cancellationToken, Action? stillTargeted = null) => Sent++;
+
+        private static byte[] Png(Bitmap bitmap)
+        {
+            using var stream = new MemoryStream();
+            bitmap.Save(stream, ImageFormat.Png);
+            return stream.ToArray();
+        }
+
+        private WindowCaptureFrame Frame(byte[] png, Bitmap? picture) => new(
+            "editor", "7", 0, 0, first.Width, first.Height, first.Width, first.Height, png,
+            new WindowIdentity(7, 70, 1), Picture: picture);
+    }
+
     [Fact]
     public async Task ScrollPoint_TakesASecondPictureOnlyAfterAPictureWithWords()
     {

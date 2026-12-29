@@ -62,8 +62,8 @@ it; a picture stays valid. Chrome, a command without a `windowId` and an older h
 
 `click_point` takes a second picture and compares the area around the point with the first, whether that was a
 `window_capture`, with or without words, or a `window_text` read, which keeps the picture its words were read from only
-as fingerprints. The second picture has the first one's size and is never sent. Both are checked against the tabs held
-for the first, so the window is not searched for them again.
+as fingerprints. The second picture has the first one's size, is compared from its pixels without being encoded, and is
+never sent. Both are checked against the tabs held for the first, so the window is not searched for them again.
 
 The held tabs include what each tab control reports as selected, read from that control. .NET Windows Forms lists no
 selected tab among its items, so this is what stops typing or a click after a switch between two identical tabs.
