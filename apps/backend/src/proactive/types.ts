@@ -136,6 +136,8 @@ export interface ProactiveSettings {
 
 export interface SourceContext {
   admittedWake?: boolean;
+  /** A look that may not act (Home): the sections keep their data and leave out the instructions to change anything. */
+  readOnly?: boolean;
   /** A scheduled look: where its list of the mail that arrived since the previous look starts (#2412). */
   mailSince?: Date;
   /** Bounded untrusted summaries/snippets from the current wake's incoming events for matching relevant open tasks. */

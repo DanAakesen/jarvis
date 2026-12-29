@@ -51,7 +51,7 @@ type Document = {
   pending: boolean;
   requestedAt: number;
   entries: Entry[];
-  /** Versions a publication took off Home. A follow-up or read of the card Dan chose still lands while it is still true. */
+  /** Versions a publication or a vote replaced. A follow-up or read of the card Dan chose still lands while it is still true. */
   replaced?: Entry[];
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
@@ -435,7 +435,7 @@ export function createHomeBriefing(options: Options) {
       state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt,
       items: ordered(state, entries).map(e => e.item),
     });
-    // The exact version named, shown now or replaced by a publication, while its evidence and permissions still hold.
+    // The exact version named, shown now or since replaced, while its evidence and permissions still hold.
     const find = async ({ id, revision }: HomeBriefingRef) => {
       const named = (entry: Entry) => entry.item.id === id && entry.item.revision === revision;
       const shown = entries.find(named);
@@ -499,7 +499,9 @@ export function createHomeBriefing(options: Options) {
       if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
       if (isSeen(snap.state, target)) return 'seen';
       const history = snap.state.responses ?? [];
-      const responses = target.item.feedback === null ? remember(history, id, recordOf(snap, target, 'seen')) : history;
+      // A vote on this card outlasts a read of an earlier version of it.
+      const responses = target.item.feedback === null && !history.some(r => r.id === id && r.vote !== 'seen')
+        ? remember(history, id, recordOf(snap, target, 'seen')) : history;
       const read = [...(snap.state.seen ?? []), versionKey(target)].slice(-seenHistory);
       if (await snap.save({ ...snap.state, seen: read, responses })) return 'seen';
     }
@@ -521,6 +523,8 @@ export function createHomeBriefing(options: Options) {
         next.replaced = (next.replaced ?? []).filter(e => e.item.id !== id);
         if (snap.entries.length === 1) next.closed = 'dismissed';
       } else {
+        // A question already quoted from this card names the version before the vote, so that one stays answerable.
+        next.replaced = [...(next.replaced ?? []), { ...target }].slice(-replacedHistory);
         target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
       }
       if (await snap.save(next)) return read(signal);
@@ -621,7 +625,12 @@ export function createHomeBriefing(options: Options) {
       },
       async publish(publicationSignal) {
         if (!staged) return 'skipped';
-        const cards = staged.flatMap(slot => slot.entry ?? []);
+        // A read can finish after the cards were staged: screen them again, so a card quoting it drops out like any failing one.
+        const quoted = ({ item }: Entry) => evidence.matches(item.headline, unmarked(item.body));
+        const slots = staged.map(slot => slot.entry && quoted(slot.entry) ? { ref: slot.ref, entry: undefined } : slot);
+        const cards = slots.flatMap(slot => slot.entry ?? []);
+        // Nothing usable in a non-empty reply keeps the feed as it is, as at staging.
+        if (slots.length && !cards.length) return 'skipped';
         for (let attempt = 0; attempt < 4; attempt++) {
           if (publicationSignal.aborted) return 'skipped';
           const latest = await boundedRead(publicationSignal, async () => {
@@ -636,7 +645,7 @@ export function createHomeBriefing(options: Options) {
           if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
           if (cards.length && !cards.some(latest.valid)) return 'superseded';
-          const replacements = staged.map(({ entry }) => {
+          const replacements = slots.map(({ entry }) => {
             if (!entry || !latest.valid(entry)) return undefined;
             const prior = latest.entries.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
@@ -647,11 +656,12 @@ export function createHomeBriefing(options: Options) {
               : { ...entry.item, id: prior.item.id, feedback: prior.item.feedback } };
           });
           const fresh = replacements.flatMap(entry => entry ?? []);
-          // A failed replacement keeps the current card for its subject, in the same place in the ranking.
-          const ranked = staged.flatMap(({ ref }, i) => replacements[i] ?? latest.entries.filter(old => old.refIds[0] === ref &&
-            !fresh.some(e => e.item.id === old.item.id || e.refIds[0] === ref || sameCard(e, old))));
+          // A failed replacement keeps the current card for its subject, in the same place in the ranking, unless that card
+          // quotes what was read since.
+          const ranked = slots.flatMap(({ ref }, i) => replacements[i] ?? latest.entries.filter(old => old.refIds[0] === ref &&
+            !quoted(old) && !fresh.some(e => e.item.id === old.item.id || e.refIds[0] === ref || sameCard(e, old))));
           // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
-          const entries = !staged.length ? latest.entries : [...new Set(ranked)].slice(0, 7);
+          const entries = !slots.length ? latest.entries : [...new Set(ranked)].slice(0, 7);
           try {
             const kept: Document = { ...latest.state };
             delete kept.closed;

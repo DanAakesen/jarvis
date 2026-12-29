@@ -503,6 +503,58 @@ it('keeps the version Dan chose through reorder, renewal and rewording, and neve
   expect(await f.service.resolve(ref(walk!), signal)).toBe('stale');
 });
 
+it('screens staged cards against reads that finish later and never brings a rejected one back', async () => {
+  const f = await calendarReplay();
+  const sentence = 'Your walk leaves from the north boathouse at nine.';
+  const quoting = { ...f.walk, body: sentence };
+  const headlines = async () => (await f.feed()).map(i => i.headline);
+  const stageThenRead = async (items: unknown[]) => {
+    await f.service.refresh(signal);
+    const assessment = (await f.prepare(true))!;
+    expect(assessment.stage({ items })).toBe(true);
+    assessment.evidence.read('mail_search', { messages: [{ id: '18c2f0aa11bb22cc', body: 'Hello. ' + sentence }] });
+    return assessment.publish(signal);
+  };
+  expect(await f.assess([quoting, f.dinner])).toBe('published');
+
+  f.set('2026-07-14T05:46:00Z');
+  expect(await stageThenRead([quoting])).toBe('skipped');
+  expect(await headlines()).toEqual([quoting.headline, f.dinner.headline]);
+
+  // Beside a usable card the rejected one drops out, and the same words already on Home do not come back in its place.
+  f.set('2026-07-14T06:02:00Z');
+  expect(await stageThenRead([quoting, f.dinner])).toBe('published');
+  expect(await headlines()).toEqual([f.dinner.headline]);
+});
+
+it('keeps the quoted version answerable after a vote from another client, until it is dismissed or its evidence changes', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.walk, f.dinner])).toBe('published');
+  const [walk, dinner] = await f.feed();
+  const ref = { id: walk!.id, revision: walk!.revision };
+  await f.vote(f.walk.headline, 'down');
+  expect((await f.feed())[0]!.revision).not.toBe(walk!.revision);
+  expect(await f.service.resolve(ref, signal)).toMatchObject({ headline: walk!.headline, body: walk!.body });
+  await f.events('Walk moved to 15');
+  expect(await f.service.resolve(ref, signal)).toBe('stale');
+  await f.events();
+
+  // Reading the version from before the vote does not turn "wrong" into merely read.
+  expect(await f.service.seen(walk!.id, walk!.revision, signal)).toBe('seen');
+  f.set('2026-07-14T05:46:00Z');
+  expect(await f.assess([f.dinner])).toBe('published');
+  expect(await f.service.resolve(ref, signal)).toMatchObject({ headline: walk!.headline });
+  f.set('2026-07-14T06:02:00Z');
+  await f.service.refresh(signal);
+  const prior = JSON.parse((await f.prepare(true))!.prompt).prior as unknown[][];
+  expect(prior.filter(entry => entry[0] === f.walkRef)).toEqual([[f.walkRef, f.walk.headline, 'down']]);
+
+  const before = { id: dinner!.id, revision: dinner!.revision };
+  await f.vote(f.dinner.headline, 'up');
+  await f.vote(f.dinner.headline, 'dismiss');
+  expect(await f.service.resolve(before, signal)).toBe('stale');
+});
+
 it('trims old dismissals so a full feed still fits its column', async () => {
   const f = await fixture();
   let saved: Parameters<BriefingStore['save']>[1] | undefined;

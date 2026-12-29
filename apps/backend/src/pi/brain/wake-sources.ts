@@ -104,7 +104,8 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
     })(),
     // The whole-days calendar replaces the calendar sample; the mail section and the comparison follow it.
     google && (allowed.calendar || allowed.mail)
-      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }, settingsStore, briefing).then(parts => parts.join('\n'))
+      ? readComingUp(google, context.now, context.signal, { calendar: allowed.calendar, mail: allowed.mail }, settingsStore, briefing,
+        context.readOnly).then(parts => parts.join('\n'))
       : '',
     // A scheduled look also lists the mail since the previous look, which event wakes now mostly leave quiet.
     google && allowed.mail && context.mailSince ? readMailSinceLook(google, context.mailSince, context.signal, briefing) : '',
@@ -163,7 +164,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
 
 const xWatchNotification = /^Inbox\/\d{4}-\d{2}-\d{2} X post \d{1,20}\.md$/u;
 
-export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: AbortSignal): Promise<string[]> {
+export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: AbortSignal, readOnly = false): Promise<string[]> {
   const rows = await inbox.rows(signal);
   const items = rows.filter(({ path }) => path && !xWatchNotification.test(path) && !hasCredentialMarker(path))
     .sort((left, right) => (left.lastNudgedAt?.getTime() ?? 0) - (right.lastNudgedAt?.getTime() ?? 0) ||
@@ -172,7 +173,7 @@ export async function readLooseEnds(inbox: Pick<InboxIndex, 'rows'>, signal: Abo
     .map(({ itemId, path, lastNudgedAt }) => ({ itemId, path, lastNudgedAt: lastNudgedAt?.toISOString() ?? null }));
   const sections = items.length ? [
     `Open Loose Ends (index hints, source data): ${JSON.stringify(items)}`,
-    'Use inbox_items and existing Inbox follow-up tools only for one of these returned Inbox items.',
+    ...(readOnly ? [] : ['Use inbox_items and existing Inbox follow-up tools only for one of these returned Inbox items.']),
   ] : [];
   return sections;
 }

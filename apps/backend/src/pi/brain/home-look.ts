@@ -40,10 +40,10 @@ export function createPiHomeModel(options: PiHomeLookOptions): HomeModel {
     const { notes, memory } = settings.sources;
     const { readWakeSources, readIndexedContext, readLooseEnds } = options.readers;
     const [sources, maps, looseEnds, told, conversation, recall] = await Promise.all([
-      readWakeSources?.({ settings, now: at, signal: bounded, admittedWake: true }, undefined, evidence)
+      readWakeSources?.({ settings, now: at, signal: bounded, admittedWake: true, readOnly: true }, undefined, evidence)
         .catch(() => [unavailable('Current source context')]),
       notes ? readIndexedContext?.(bounded).catch(() => unavailable('Vault maps')) : undefined,
-      notes ? readLooseEnds?.(bounded).catch(() => [unavailable('Inbox context')]) : undefined,
+      notes ? readLooseEnds?.(bounded, true).catch(() => [unavailable('Inbox context')]) : undefined,
       options.recentOutreach?.(at, bounded).then(alreadyToldSection, () => alreadyToldSection(undefined)),
       options.recentConversation?.().then(messages => {
         const rows = messages.filter(message => !hasCredentialMarker(message.text)).map(message => ({

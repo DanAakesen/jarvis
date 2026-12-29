@@ -717,7 +717,7 @@ describe('Home cards from a direct wake', () => {
     expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
   });
 
-  it('screens the mail and calendar PI reads itself mid-wake, keeping calendar titles quotable', async () => {
+  it.each(['before', 'after'] as const)('screens the mail and calendar PI reads itself %s it stages, keeping calendar titles quotable', async order => {
     const read = (name: string, result: unknown): JarvisTool => ({
       name, description: `Probe ${name}. Keyword: probe.`, sensitive: true, execution: { defaultEffect: 'read' },
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => result,
@@ -729,17 +729,20 @@ describe('Home cards from a direct wake', () => {
       read('calendar_list_events', { events: [{ id: 'evt9x8w7v6u5t4s3r2q', subject: 'Guided lake walk' }] }),
     ] });
     const home = homeFor(t, clock);
-    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
-    const card = (headline: string, body: string, word: string) => ({ ...homeCard(walk!, headline, word), body });
+    const [meet, booking, entry, lake] = await home.observe('calendar',
+      { Meet: 'Walk at 14', Booking: 'Booking desk at 15', Entry: 'Entry at 16', Lake: 'Lake at 17' });
+    const card = (ref: string, headline: string, body: string, word: string) => ({ ...homeCard(ref, headline, word), body });
+    const reads = [call('call_tool', { name: 'mail_search', arguments: {} }),
+      call('call_tool', { name: 'calendar_list_events', arguments: {} })];
+    const stage = call('call_tool', { name: 'stage_home_briefing', arguments: { items: [
+      card(meet!, 'The walk has a meeting point', 'It leaves from the north boathouse at nine.', 'walk'),
+      card(booking!, 'Your walk booking', 'Your booking is confirmed for the walk.', 'walk'),
+      card(entry!, 'Check the walk entry', 'See evt9x8w7v6u5t4s3r2q before the walk.', 'walk'),
+      card(lake!, 'Guided lake walk is coming up', 'Guided lake walk: pack water.', 'water'),
+    ] } });
     replies.push(() => answered([call('find_tools', { query: 'mail_search calendar_list_events stage_home_briefing' })]),
-      () => answered([call('call_tool', { name: 'mail_search', arguments: {} }),
-        call('call_tool', { name: 'calendar_list_events', arguments: {} })]),
-      () => stageHome([
-        card('The walk has a meeting point', 'It leaves from the north boathouse at nine.', 'walk'),
-        card('Your walk booking', 'Your booking is confirmed for the walk.', 'walk'),
-        card('Check the walk entry', 'See evt9x8w7v6u5t4s3r2q before the walk.', 'walk'),
-        card('Guided lake walk is coming up', 'Guided lake walk: pack water.', 'water'),
-      ]), () => answered([say('Done.')]));
+      ...(order === 'before' ? [() => answered(reads), () => answered([stage])] : [() => answered([stage, ...reads])]),
+      () => answered([say('Done.')]));
     await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
     expect(await home.feed()).toEqual(['Guided lake walk is coming up']);
   });
@@ -758,7 +761,10 @@ describe('Home cards from a direct wake', () => {
     const model = createPiHomeModel({
       gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
       route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true },
-      readers: { readWakeSources: async () => ['Current priorities from vault p0.md: more walks.'] },
+      readers: {
+        readWakeSources: async context => [`Current priorities from vault p0.md: more walks. readOnly=${context.readOnly}`],
+        readLooseEnds: async (_signal, readOnly) => [`Open Loose Ends readOnly=${readOnly}`],
+      },
       recentConversation: async () => [{ id: '1', sessionId: '1', role: 'dan', channel: 'voice', model: null,
         text: 'I want to walk more.', at: clock() }],
       recall: async () => 'Saved memory: Dan likes the lake path.',
@@ -770,7 +776,8 @@ describe('Home cards from a direct wake', () => {
       authorize, holdsLease: async () => true }, signal);
     expect(result).toMatchObject({ dispatch: 'sent', publication: 'published', usage: { inputTokens: 4000 } });
     const { text } = (t.sent[0]!.body.input[0]!.content as Array<{ text: string }>)[0]!;
-    for (const part of ['source=home', 'more walks', 'I want to walk more.', 'lake path', 'This wake is only for Home', '"candidates"']) {
+    for (const part of ['source=home', 'more walks. readOnly=true', 'Loose Ends readOnly=true', 'I want to walk more.', 'lake path',
+      'This wake is only for Home', '"candidates"']) {
       expect(text).toContain(part);
     }
     expect(outputs(t.sent[2]!.body)[1]).toContain('A Home check only reads');

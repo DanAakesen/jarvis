@@ -2630,7 +2630,8 @@ try {
     readWakeSources: (context, recordPriority, evidence) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore, evidence),
     takeLiveSourceContext: liveXContext.take,
     ...(activeXWatches ? { readXWatchlist: activeXWatches } : {}),
-    ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
+    ...(config.inboxEnabled && inboxIndex
+      ? { readLooseEnds: (signal: AbortSignal, readOnly?: boolean) => readLooseEnds(inboxIndex, signal, readOnly) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
     ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {

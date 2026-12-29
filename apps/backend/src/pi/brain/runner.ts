@@ -324,7 +324,7 @@ export interface BrainOptions {
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
     recordPriority?: (evidence: PiProactiveEvidence) => void, briefingEvidence?: BriefingEvidence) => Promise<string[]>;
-  readonly readLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
+  readonly readLooseEnds?: (signal: AbortSignal, readOnly?: boolean) => Promise<string[]>;
   readonly takeLiveSourceContext?: (events: readonly QueuedEvent[]) => string[];
   readonly isLiveSourceTextUnavailable?: (event: QueuedEvent) => boolean;
   /** True when this wake was given the event's live source text: the positive record that a review could read it (#2226). */
