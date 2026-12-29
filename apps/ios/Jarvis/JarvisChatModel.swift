@@ -300,6 +300,11 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
+    /// True while an accepted reply whose stream was lost may still be running, so a waiting email question does not
+    /// go yet. The history confirming it, the server no longer listing it, following it again or Dismiss ends this.
+    private var replyMayBeRunning = false {
+        didSet { if oldValue && !replyMayBeRunning { sendWaitingRequestIfIdle() } }
+    }
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
     /// Retry keeps what was sent, including its attachments.
@@ -1633,7 +1638,7 @@ final class JarvisChatModel: ObservableObject {
     /// take removes it, so it never goes twice.
     private func sendWaitingRequest() {
         guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
-              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission, !replyMayBeRunning,
               let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
         refreshKeptRequests()
         startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
@@ -2614,6 +2619,7 @@ final class JarvisChatModel: ObservableObject {
 
     func dismissTurnNotice() {
         unconfirmedTurnID = nil
+        replyMayBeRunning = false
         turnNotice = nil
         // Keep unresolved pending-submission recovery intact when the user dismisses an offline/unconfirmed banner
         // so the next foreground or reconnect pass still reconciles the dispatched turn without losing state.
@@ -3887,7 +3893,8 @@ final class JarvisChatModel: ObservableObject {
             streamingText = ""
             turnRecovery?.clearRememberedTurn(matching: turn, epoch: sessionEpoch)
             finishActivePreAckSubmission(id: submissionRegistrationID)
-            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
+            // A waiting email question goes after this reply, so a reply the server still runs is followed again.
+            await resolveUnconfirmedTurn(turn, shouldDiscoverActive: currentKeptRequests.contains(where: \.sendsWhenIdle))
         }
     }
 
@@ -4294,6 +4301,8 @@ final class JarvisChatModel: ObservableObject {
 
     private func resolveUnconfirmedTurn(_ turn: ActiveChatTurn, shouldDiscoverActive: Bool) async {
         guard isSessionValid else { return }
+        // Set before the first wait, so the waiting question cannot be taken while this reply is checked.
+        replyMayBeRunning = true
         if await refreshHistoryConfirmingTurn(turn.messageId, sessionID: turn.sessionId) {
             guard isSessionValid else { return }
             dismissTurnNotice()
@@ -4359,6 +4368,8 @@ final class JarvisChatModel: ObservableObject {
                         return .noActiveTurn
                     }
                     let targetSessionID = preferredSessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
+                    // Also counts a turn this screen no longer follows: the server would still refuse another beside it.
+                    if !active.contains(where: { $0.sessionId == targetSessionID }) { replyMayBeRunning = false }
                     turn = ActiveChatTurnSelection.select(
                         turns: active,
                         forSessionID: targetSessionID,
@@ -4377,6 +4388,8 @@ final class JarvisChatModel: ObservableObject {
             turnRecovery?.remember(turn, epoch: sessionEpoch)
             sessionID = turn.sessionId
             turnMessageIDs = [turn.messageId]
+            // Following it now, so its end frees Chat in the usual way.
+            replyMayBeRunning = false
             resetTurnActivities()
             turnStartedAt = nil
             streamingText = ""
