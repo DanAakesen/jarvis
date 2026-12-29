@@ -123,6 +123,9 @@ public struct ChatHomeFollowUp: Equatable, Sendable {
     /// The composer words this message travels with, as Chat last left them. A saved draft with other words steps in.
     public var words = ""
     public var armed: Armed?
+    /// Set when the server said this card changed or cannot be taken. The words keep it, and they go only after Dan
+    /// removes it or chooses it again on Home: never without it and never with another card.
+    public var refusal: ChatHomeFollowUpRefusal?
 
     public init(ref: JarvisHomeBriefingRef, headline: String) {
         self.ref = ref
@@ -131,6 +134,18 @@ public struct ChatHomeFollowUp: Equatable, Sendable {
 
     /// The message alone, as a request carries it.
     public var chosen: ChatHomeFollowUp { ChatHomeFollowUp(ref: ref, headline: headline) }
+
+    /// The composer's line after Dan chose `followUp` on Home while `current` was shown. Beside other words it waits
+    /// for Add to message; the same card chosen again stays with the words it is already about.
+    public static func selecting(
+        _ followUp: ChatHomeFollowUp, over current: ChatHomeFollowUp?, composerIsFree: Bool, words: String
+    ) -> ChatHomeFollowUp {
+        var line = followUp.chosen
+        let sameCardAttached = current.map { !$0.awaitsDraft && $0.ref.id == followUp.ref.id } ?? false
+        line.awaitsDraft = !composerIsFree && !sameCardAttached
+        line.words = words
+        return line
+    }
 
     /// What the armed Send does now, or nil when none is armed.
     public func armedStep(composer: ComposerDraft, attachmentIDs: [UUID], sessionID: String?) -> ArmedStep? {
@@ -196,10 +211,33 @@ public struct ChatHeldPress: Equatable, Sendable {
         ChatHeldPress(id: .mint(), attempts: [], homeFollowUp: homeFollowUp, mailSelection: mailSelection)
     }
 
-    /// The press to keep once the server refused its Home message: without the message it is another request, so it
-    /// gets a new id and no earlier post can prove it stored.
+    /// The press to keep once Dan removed the Home message from a request: without the message it is another request,
+    /// so it gets a new id and no earlier post can prove it stored.
     public func releasingHomeFollowUp() -> ChatHeldPress {
         homeFollowUp == nil ? self : .begin()
+    }
+
+    /// The press a Send from the composer carries while `followUp` is shown: this one while it already names that card
+    /// unrefused, so an explicit retry keeps its id, else a new press for the card now shown.
+    public func sending(_ followUp: ChatHomeFollowUp?) -> ChatHeldPress {
+        guard let followUp, !followUp.awaitsDraft else { return self }
+        if let held = homeFollowUp, held.ref == followUp.ref, held.refusal == nil { return self }
+        return .begin(homeFollowUp: followUp.chosen)
+    }
+
+    /// After the server refused the Home message before storing anything, the request keeps it. A real change marks it,
+    /// so it is not sent again as it is; an unreadable moment changes nothing and Retry sends the same press.
+    public func refused(_ refusal: ChatHomeFollowUpRefusal) -> ChatHeldPress {
+        guard refusal.blocksResend, var followUp = homeFollowUp else { return self }
+        followUp.refusal = refusal
+        return ChatHeldPress(id: id, attempts: attempts, homeFollowUp: followUp, mailSelection: mailSelection)
+    }
+
+    /// Dan chose the same card again on Home: a refused request takes the card as it is now, as a new press. Nil when
+    /// this request was not refused or is about another card.
+    public func choosingAgain(_ followUp: ChatHomeFollowUp) -> ChatHeldPress? {
+        guard let held = homeFollowUp, held.refusal != nil, held.ref.id == followUp.ref.id else { return nil }
+        return .begin(homeFollowUp: followUp.chosen, mailSelection: mailSelection)
     }
 
     /// The press for the same words once their files changed: a new request that still continues the same Home message

@@ -5,7 +5,7 @@ import SwiftUI
 // 1. The first time a card or section opens, the missing part is drawn in the shape of what is coming and breathes
 //    quietly (an opacity pulse of about 1.5 s); values already known show at once.
 // 2. Every later refresh keeps the old data on screen, dimmed, with a thin accent line running along its top.
-// 3. No "Loading…" text rows: text appears only after about 5 s ("Still loading…") or on failure, in the body.
+// 3. No "Loading…" text rows, however long it takes (#2957): text appears only on failure, in the body.
 // 5. Reduce Motion: no pulse and no running line; the placeholders and the dimmed state stay.
 
 /// The quiet opacity pulse of a placeholder. Still with Reduce Motion, offscreen and in the background.
@@ -90,8 +90,7 @@ enum JarvisPlaceholderShape {
     case block
 }
 
-/// Rule 1 and 3 in one component: the shaped placeholder, "Still loading…" after about 5 s, and one announcement for
-/// VoiceOver in place of the shapes.
+/// Rule 1 and 3 in one component: the shaped placeholder and one announcement for VoiceOver in place of the shapes.
 struct JarvisLoadingPlaceholder: View {
     var shape: JarvisPlaceholderShape = .rows(3)
     /// What is loading, read by VoiceOver; never drawn.
@@ -100,28 +99,17 @@ struct JarvisLoadingPlaceholder: View {
     var isInset = false
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
-    @State private var isSlow = false
     private let hairline: CGFloat = 1
 
     var body: some View {
-        JarvisThemeVStack(alignment: .leading, spacing: .medium) {
-            shapeView.jarvisBreathing()
-            if isSlow {
-                Text("Still loading…")
-                    .jarvisType(.caption)
-                    .foregroundStyle(design.palette.inkMuted)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .jarvisPadding(isInset ? .all : [], .large)
-        .allowsHitTesting(false)
-        .task {
-            try? await Task.sleep(for: .seconds(5))
-            if !Task.isCancelled { isSlow = true }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(isSlow ? "Still loading" : (label ?? "Loading"))
-        .accessibilityIdentifier("jarvis.loading")
+        shapeView
+            .jarvisBreathing()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .jarvisPadding(isInset ? .all : [], .large)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(label ?? "Loading")
+            .accessibilityIdentifier("jarvis.loading")
     }
 
     @ViewBuilder

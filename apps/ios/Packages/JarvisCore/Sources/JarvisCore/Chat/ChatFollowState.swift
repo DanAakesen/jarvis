@@ -427,6 +427,11 @@ public struct ChatFollowState: Equatable, Sendable {
         olderFocus = .none
     }
 
+    /// A rebuilt transcript returns to the reader's earlier place: ordinary following stays off until they go back down.
+    public mutating func readingPlaceRestored() {
+        olderMessagesPrepended()
+    }
+
     /// The keyboard came up under the composer: the owner is writing, so the latest message must stay in view.
     public mutating func keyboardOpened() {
         messageSent()

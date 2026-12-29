@@ -1216,7 +1216,7 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertEqual(posted.homeFollowUp?.ref, ref, "a retry of a posted press still continues the same message")
 
         let released = posted.releasingHomeFollowUp()
-        XCTAssertNil(released.homeFollowUp, "a retry after a refusal never repeats the refused message")
+        XCTAssertNil(released.homeFollowUp, "after Dan removes the message, a retry sends the words without it")
         XCTAssertNotEqual(released.id, press.id, "without the message it is another request")
         XCTAssertTrue(released.attempts.isEmpty)
         let ordinary = ChatHeldPress.begin().posted(.init(kind: .turn, sessionID: "12"))
@@ -1261,6 +1261,89 @@ final class ChatSubmissionPressTests: XCTestCase {
         XCTAssertEqual(
             JarvisChatClientError.serverEvent(code: "briefing_unavailable", message: nil).homeFollowUpRefusal, .unavailable)
         XCTAssertNil(JarvisChatClientError.serverEvent(code: "stopped", message: nil).homeFollowUpRefusal)
+    }
+
+    /// #2690: the chosen Home message goes with his question through Send, a passing refusal and Retry, leaving Chat,
+    /// a changed card, choosing it again and removing it. It is never dropped or swapped silently.
+    func testTheChosenHomeMessageStaysWithItsQuestionThroughSendRefusalRetryAndReselection() async throws {
+        let card = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r7"), headline: "Leave at 14:10")
+        let newer = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-1", revision: "r8"), headline: "Leave at 14:20")
+        let other = ChatHomeFollowUp(ref: JarvisHomeBriefingRef(id: "brief-2", revision: "r1"), headline: "Rain")
+        var composer = ComposerDraft()
+        composer.edit("What is this?", revision: composer.revision)
+
+        // Home → Chat attaches to the free composer; leaving Chat keeps it in the session.
+        let line = ChatHomeFollowUp.selecting(card, over: nil, composerIsFree: true, words: "")
+        XCTAssertFalse(line.awaitsDraft)
+        var ledger = ChatTurnRecoveryLedger<String>()
+        ledger.reset(toEpoch: 1)
+        ledger.setHomeFollowUp(line, epoch: 1)
+        XCTAssertEqual(ledger.homeFollowUp, line)
+
+        func refused(_ status: Int, _ code: String) -> Result<HTTPResponse, any Error> {
+            .success(HTTPResponse(statusCode: status, body: Data("{\"error\":\"\(code)\"}".utf8)))
+        }
+        let transport = ScriptedTransport([
+            refused(503, "briefing_unavailable"), refused(409, "stale_briefing"),
+            .success(HTTPResponse(statusCode: 200)), .success(HTTPResponse(statusCode: 200)),
+        ])
+        let client = try pressChat(transport)
+        func send(_ press: ChatHeldPress) async -> ChatHomeFollowUpRefusal? {
+            do {
+                _ = try await client.sendTurn(
+                    sessionId: "12", text: "What is this?", submissionId: press.id,
+                    homeBriefingRef: press.homeFollowUp?.ref)
+                return nil
+            } catch {
+                return (error as? JarvisChatClientError)?.homeFollowUpRefusal
+            }
+        }
+
+        // Send, then Retry after the card could not be read for a moment: the same press with the same card.
+        let first = ChatHeldPress.begin().sending(line)
+        let unavailable = await send(first)
+        XCTAssertEqual(unavailable, .unavailable)
+        let retry = first.refused(.unavailable)
+        XCTAssertEqual(retry, first)
+        let restored = ChatPressClaim(press: retry, composer: composer, attachmentIDs: [])
+        XCTAssertTrue(restored.holds(composer: composer, attachmentIDs: []))
+        XCTAssertEqual(restored.press.sending(line), first, "an unchanged Send keeps its id, so nothing is stored twice")
+
+        // The card changed: the question keeps it, marked, and Retry has nothing it may send.
+        let stale = await send(retry)
+        XCTAssertEqual(stale, .stale)
+        let kept = retry.refused(.stale)
+        XCTAssertEqual(kept.homeFollowUp?.ref, card.ref)
+        XCTAssertEqual(kept.homeFollowUp?.refusal, .stale)
+        XCTAssertNil(kept.choosingAgain(other), "another card never takes its place")
+
+        // Choosing it again on Home takes the card as it is now, as a new press, both in Retry and in the composer.
+        let again = try XCTUnwrap(kept.choosingAgain(newer))
+        XCTAssertNotEqual(again.id, first.id)
+        let sent = await send(again)
+        XCTAssertNil(sent)
+        var refusedLine = kept.homeFollowUp
+        refusedLine?.words = "What is this?"
+        let reselected = ChatHomeFollowUp.selecting(newer, over: refusedLine, composerIsFree: false, words: "What is this?")
+        XCTAssertFalse(reselected.awaitsDraft)
+        XCTAssertNil(reselected.refusal)
+        XCTAssertEqual(kept.sending(reselected).homeFollowUp?.ref, newer.ref)
+        XCTAssertNotEqual(kept.sending(card).id, kept.id, "the same card chosen again never resends the refused press")
+        XCTAssertTrue(
+            ChatHomeFollowUp.selecting(other, over: refusedLine, composerIsFree: false, words: "What is this?").awaitsDraft,
+            "a different card waits for Add to message")
+
+        // Only Dan's removal sends the words without it, as a new request.
+        let bare = kept.releasingHomeFollowUp()
+        XCTAssertNil(bare.homeFollowUp)
+        XCTAssertNotEqual(bare.id, kept.id)
+        let removed = await send(bare)
+        XCTAssertNil(removed)
+
+        let bodies = try await transport.requests().map { try sentBody($0) }
+        XCTAssertEqual(
+            bodies.map { ($0["homeBriefingRef"] as? [String: String])?["revision"] }, ["r7", "r7", "r8", nil])
+        XCTAssertEqual(bodies.map { $0["submissionId"] as? String }, [first.id, first.id, again.id, bare.id].map(\.rawValue))
     }
 }
 

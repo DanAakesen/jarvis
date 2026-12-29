@@ -475,6 +475,9 @@ public enum ChatHomeFollowUpRefusal: String, Equatable, Sendable {
     case stale = "stale_briefing"
     case unavailable = "briefing_unavailable"
     case unsupported = "invalid_briefing_request"
+
+    /// Sending the same reference again cannot succeed. An unreadable moment passes, so Retry keeps it.
+    public var blocksResend: Bool { self != .unavailable }
 }
 
 public enum JarvisChatClientError: Error, Equatable, Sendable {

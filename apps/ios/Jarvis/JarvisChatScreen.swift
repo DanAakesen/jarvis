@@ -83,6 +83,9 @@ struct JarvisChatScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
     @StateObject private var model: JarvisChatModel
+    /// What survives leaving Chat: the model above and the reader's place.
+    private let page: JarvisChatPageState
+    @State private var rowPositions = ChatRowPositions()
     @State private var presentedSheet: ChatSheet?
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
@@ -118,7 +121,7 @@ struct JarvisChatScreen: View {
     @State private var readingHistory = false
     /// Reading earlier messages away from the latest, and whether there are enough to scroll away from it.
     @State private var awayFromLatest = false
-    @State private var transcriptOverflows = false
+    @State private var transcriptOverflows: Bool
     @State private var synapseRowHeight = SynapseDesign.headerRowHeight
     private let onVoiceEnded: () -> Void
     private let onOpenLiveUsage: () -> Void
@@ -150,18 +153,24 @@ struct JarvisChatScreen: View {
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
         mailName: @escaping @MainActor (JarvisMailSelection) -> String? = { _ in nil },
         onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in },
+        page: JarvisChatPageState,
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
-        let chatModel = JarvisChatModel(
-            client: client,
-            fixtureMode: fixtureMode,
-            startupError: startupError,
-            replyTarget: replyTarget,
-            turnRecovery: turnRecovery,
-            sessionEpoch: sessionEpoch,
-            onHomeFollowUpRefused: onHomeFollowUpRefused
-        )
-        _model = StateObject(wrappedValue: chatModel)
+        // An alert opened while Chat was away is a new open for the kept conversation.
+        let opensTargetOnReturn = replyTarget != nil && page.existingModel(epoch: sessionEpoch)?.hasLoaded == true
+        _model = StateObject(wrappedValue: page.model(epoch: sessionEpoch) {
+            JarvisChatModel(
+                client: client,
+                fixtureMode: fixtureMode,
+                startupError: startupError,
+                replyTarget: replyTarget,
+                turnRecovery: turnRecovery,
+                sessionEpoch: sessionEpoch,
+                onHomeFollowUpRefused: onHomeFollowUpRefused
+            )
+        })
+        self.page = page
+        _transcriptOverflows = State(initialValue: page.transcriptOverflows)
         dictationClient = client
         self.initialActivitySheet = fixtureMode ? initialActivitySheet : nil
         self.notificationContextError = notificationContextError
@@ -178,7 +187,7 @@ struct JarvisChatScreen: View {
         _handoff = handoff
         self.mailName = mailName
         _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
-            initialReplyRevision: replyOpenRevision,
+            initialReplyRevision: opensTargetOnReturn ? replyOpenRevision &- 1 : replyOpenRevision,
             initialProactiveRevision: proactiveOpenRevision
         ))
         _warmOpenContext = State(initialValue: ChatWarmOpenLiveContext(
@@ -348,6 +357,11 @@ struct JarvisChatScreen: View {
             let context = warmOpenContext
             let chatModel = model
             let orchestrator = warmOpenOrchestrator
+            if chatModel.hasLoaded {
+                orchestrator.noteReplyRevision(context.replyOpenRevision, hasTarget: context.replyTarget != nil)
+            } else {
+                chatModel.setInitialReplyTarget(context.replyTarget)
+            }
             let shouldContinue = await orchestrator.runActiveResume(
                 isActiveSession: { context.isActiveSession },
                 isObservationSuspended: { chatModel.isObservationSuspended },
@@ -589,7 +603,7 @@ struct JarvisChatScreen: View {
         warmOpenOrchestrator.teardown()
         dictation.stop()
         model.leaveHomeQuestion()
-        model.suspendObservation()
+        model.leaveScreen()
         model.stopLiveStream()
         // A running call keeps the share it is watching when Chat is left; sign-out ends it for both.
         if isScreenSharing, voiceModel?.watchesSharedScreen != true || model.isSessionInvalidated { stopScreenSharing() }
@@ -795,7 +809,8 @@ struct JarvisChatScreen: View {
                                         presentedSheet = .nativeResult(result)
                                     },
                                     loadAttachment: { try await model.attachmentImageData($0) },
-                                    timeString: timeString
+                                    timeString: timeString,
+                                    positions: rowPositions
                                 )
                                 .id(row.message.id)
                             }
@@ -859,7 +874,15 @@ struct JarvisChatScreen: View {
                     awayFromLatest: $awayFromLatest,
                     overflows: $transcriptOverflows,
                     headerRowHeight: synapseRowHeight,
-                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary()
+                    header: chatHeaderSpace(reservesStage: !transcriptOverflows).jarvisTypeBoundary(),
+                    rows: rowPositions,
+                    // An alert goes to its own message instead of the earlier place.
+                    returnsTo: replyTarget == nil ? keptReadingPlace : nil,
+                    onReadingPlaceChange: { place in
+                        guard navigation.currentDestination == .chat || navigation.currentDestination == .voice else { return }
+                        page.readingPlace = place
+                        page.transcriptOverflows = transcriptOverflows
+                    }
                 ))
                 .onChange(of: readingHistory) { _, _ in inspectedTurn = nil }
                 .onChange(of: model.isSending) { _, sending in
@@ -869,6 +892,13 @@ struct JarvisChatScreen: View {
                     if focused { keyboardRevision += 1 }
                 }
             }
+        }
+    }
+
+    /// The kept place, while its message is still in the transcript.
+    private var keptReadingPlace: ChatReadingPlace? {
+        page.readingPlace.flatMap { place in
+            model.renderedRows.contains { $0.id == place.messageID } ? place : nil
         }
     }
 
@@ -1023,6 +1053,9 @@ struct JarvisChatScreen: View {
                             .jarvisPadding(.horizontal, .large)
                             .accessibilityLabel("About the email: \(email)")
                     }
+                    if let followUp = model.retryHomeFollowUp {
+                        retryHomeFollowUpLine(followUp).jarvisTypeBoundary()
+                    }
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
@@ -1103,6 +1136,11 @@ struct JarvisChatScreen: View {
                     Text(followUp.headline)
                         .lineLimit(stacked ? 2 : 1)
                         .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+                    if let refusal = followUp.refusal {
+                        Text(copy(refusal == .stale ? .homeFollowUpChanged : .homeFollowUpNotTaken))
+                            .foregroundStyle(design.palette.critical)
+                            .fixedSize()
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if followUp.awaitsDraft {
@@ -1125,6 +1163,27 @@ struct JarvisChatScreen: View {
         .padding(.bottom, meetsField ? -JarvisChatScreenMetrics.chatComposerTextInset : 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.homeFollowUp")
+    }
+
+    /// The Home message that goes with the question Retry holds, with Dan's own removal of it.
+    private func retryHomeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+                .accessibilityHidden(true)
+            Text(followUp.headline)
+                .lineLimit(2)
+                .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+            Spacer(minLength: 0)
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.retryHomeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
+            ) { model.removeRetryHomeFollowUp() }
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .jarvisPadding(.horizontal, .large)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.retryHomeFollowUp")
     }
 
     /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole
@@ -1379,6 +1438,11 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
+        if model.holdsRefusedHomeFollowUp {
+            // Only says why; nothing is sent, so there is no send moment.
+            model.send()
+            return
+        }
         // While a reply runs only the text joins it, without a live frame, and dictation keeps listening.
         if model.isSending {
             model.send()
@@ -1676,6 +1740,7 @@ struct JarvisChatTranscriptRow: View {
     var onOpenNativeResult: (ChatNativeResult) -> Void = { _ in }
     let loadAttachment: (ChatHistoryAttachment) async throws -> Data
     let timeString: (String) -> String
+    var positions: ChatRowPositions?
 
     private func copy(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: appLanguage)
@@ -1691,6 +1756,11 @@ struct JarvisChatTranscriptRow: View {
             if !holdsOnlyLiveVisual { messageRow }
             if !row.unansweredTools.isEmpty && !hideOpenSummary { completedTools(row.unansweredTools) }
         }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .scrollView).minY }) {
+            positions?.moved(row.id, top: Double($0))
+        }
+        .onAppear { positions?.appeared(row.id) }
+        .onDisappear { positions?.disappeared(row.id) }
     }
 
     @ViewBuilder
@@ -1703,6 +1773,9 @@ struct JarvisChatTranscriptRow: View {
         let receipts = blocks.compactMap { calendarReceipt($0) }
         let textBesideMenu = singleResult && hasText && receipts.isEmpty
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
+            if let quote = row.message.homeQuote {
+                homeQuoteLine(quote)
+            }
             if hasText && !textBesideMenu {
                 messageText
             }
@@ -1774,6 +1847,20 @@ struct JarvisChatTranscriptRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    /// The Home message this question was sent about, drawn like the composer's line.
+    private func homeQuoteLine(_ quote: String) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+            Text(quote)
+                .lineLimit(2)
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(copy(.homeFollowUp)): \(quote)")
+        .accessibilityIdentifier("chat.homeQuote.\(row.id)")
     }
 
     /// A calendar write's list drawn as words and its action; only where the action can be offered.
@@ -1882,6 +1969,7 @@ struct JarvisChatMessageBubble: View {
         JarvisChatScreen(
             client: try? JarvisFixtureScenario.makeClient(),
             fixtureMode: true,
+            page: JarvisChatPageState(),
             onNavigate: { _ in }
         )
     }

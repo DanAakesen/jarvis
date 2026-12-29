@@ -25,6 +25,7 @@ struct ContentView: View {
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
     @State private var dictateRequested = false
+    @State private var mailRefresh: Task<Void, Never>?
     @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
     @State private var alertRequest: UUID?
@@ -240,6 +241,10 @@ struct ContentView: View {
             }
         }
         .task { await JarvisAppCache.bindIfNeeded() }
+        .task(id: warmsUp ? sessionEpoch : nil) {
+            guard warmsUp, sessionDependencies.warmedEpoch != sessionEpoch else { return }
+            await warmUp()
+        }
         .task {
             voiceModel.beforeVoiceRead = { [weak controls = ownerControls] in try await controls?.finishVoiceSave() }
         }
@@ -295,6 +300,7 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
+        .modifier(JarvisWriteReceiptRefresh(receipts: sessionDependencies.receipts, refresh: refreshShownPage))
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
@@ -392,6 +398,7 @@ struct ContentView: View {
                                 handoff: $chatHandoff,
                                 mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                                 onHomeFollowUpRefused: rereadHomeBriefing,
+                                page: sessionDependencies.chatPage,
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id(sessionEpoch)
@@ -430,6 +437,7 @@ struct ContentView: View {
                         pendingNotePath = nil
                         mailLink = nil
                         sessionDependencies.mailStore?.reset()
+                        sessionDependencies.releaseContent(otherThan: sessionEpoch)
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -668,12 +676,10 @@ struct ContentView: View {
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
-                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                model: sessionDependencies.calendarModel(epoch: sessionEpoch, language: language), language: language,
                 openRequest: $calendarOpenRequest,
                 quickAction: $quickAction
-            ) {
-                await JarvisAppCache.invalidateAll(.calendar)
-            }
+            )
         } else if destination == .mail, let mailStore = sessionDependencies.mailStore {
             JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink) { request in
                 // A confirmation that arrives after Dan left Mail never pulls him into Chat.
@@ -698,6 +704,7 @@ struct ContentView: View {
                 handoff: $chatHandoff,
                 mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                 onHomeFollowUpRefused: rereadHomeBriefing,
+                page: sessionDependencies.chatPage,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -802,6 +809,54 @@ struct ContentView: View {
         }
     }
 
+    /// A page already on screen shows a confirmed change at once; any other page reads when Dan opens it.
+    private func refreshShownPage(after area: ConfirmedWriteLedger.Area) {
+        switch area {
+        case .calendar:
+            // The page on screen reloads for this; a page elsewhere loads anyway when it opens.
+            sessionDependencies.keptCalendarModel?.refreshStamp += 1
+        case .mail:
+            guard navigation.currentDestination == .mail, scenePhase == .active, !backgroundPaused,
+                  !JarvisComposition.accountAccessSuspended, let mail = sessionDependencies.mailStore else { return }
+            mailRefresh?.cancel()
+            // Changes that arrive together are read once. A later one cancels only the wait, never a read under way.
+            mailRefresh = Task {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                Task { await mail.activate() }
+            }
+        }
+    }
+
+    /// Signed in, unlocked, in front and with this session's state reset.
+    private var warmsUp: Bool {
+        !fixtureMode && scenePhase == .active && !backgroundPaused && appliedSessionEpoch == sessionEpoch
+    }
+
+    /// Reads the pages Dan opens next, behind the page on screen, so they open on their content. Reads only: nothing is
+    /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The three run independently, so a
+    /// slow service never holds back the others; leaving the foreground or locking cancels them.
+    private func warmUp() async {
+        // The launch page draws and starts its own reads first.
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        await JarvisAppCache.bindIfNeeded()
+        let epoch = sessionEpoch
+        let chat = sessionDependencies.chatPage.model(epoch: epoch) {
+            JarvisChatModel(
+                client: chatClient, fixtureMode: fixtureMode, startupError: startupError,
+                turnRecovery: chatTurnRecovery, sessionEpoch: epoch, onHomeFollowUpRefused: rereadHomeBriefing
+            )
+        }
+        let calendar = sessionDependencies.calendarModel(epoch: epoch, language: language)
+        let mail = sessionDependencies.mailStore
+        async let chatRead: Void = chat.prepareForDisplay()
+        async let calendarRead: Void = calendar.prepareForDisplay()
+        async let mailRead: Void? = mail?.prepareForDisplay()
+        _ = await (chatRead, calendarRead, mailRead)
+        guard !Task.isCancelled else { return }
+        sessionDependencies.warmedEpoch = epoch
+    }
+
     private var themeColorScheme: ColorScheme? {
         switch storedTheme {
         case "light": .light
@@ -841,6 +896,7 @@ struct ContentView: View {
 
     private func openNotification(_ notification: JarvisNotificationTarget) {
         alertRequest = nil
+        sessionDependencies.chatPage.existingModel(epoch: sessionEpoch)?.discardPreparedHistory()
         switch notification {
         case .proactive(let itemID):
             openProactiveNotification(itemID: itemID)
@@ -1260,6 +1316,14 @@ struct ContentView: View {
         let todayModel: JarvisTodayModel
         /// Lives above the Mail page, so its folder, open draft and sends survive visits elsewhere.
         let mailStore: JarvisMailStore?
+        /// Chat's conversation and reading place, kept while Dan is elsewhere.
+        let chatPage = JarvisChatPageState()
+        /// Confirmed Calendar and Mail writes from Chat and Voice.
+        let receipts: JarvisWriteReceipts
+        /// Calendar's model, kept so a return shows the same view and events at once.
+        private var calendar: (epoch: Int, language: JarvisAppLanguage, model: JarvisCalendarModel)?
+        /// The session whose next pages have been read ahead.
+        var warmedEpoch: Int?
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
         /// Observed by the Factory page alone, and kept so a return finds the same project and rows.
@@ -1283,8 +1347,31 @@ struct ContentView: View {
                                 snapshots: JarvisMailCacheSnapshots(cache: JarvisAppCache.shared),
                                 drafts: JarvisMailDraftFiles())
             }
+            receipts = JarvisWriteReceipts(mailStore: mailStore)
+            chatPage.receipts = receipts
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
+            workspaceRuntime.onToolActivity = { [weak receipts = self.receipts] tool in receipts?.observe(tool) }
+        }
+
+        func calendarModel(epoch: Int, language: JarvisAppLanguage) -> JarvisCalendarModel {
+            if let calendar, calendar.epoch == epoch, calendar.language == language { return calendar.model }
+            let model = JarvisCalendarModel(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                calendar: JarvisHealthSyncWindow.calendar, onChanged: { await JarvisAppCache.invalidateAll(.calendar) }
+            )
+            calendar = (epoch, language, model)
+            return model
+        }
+
+        /// Calendar's model if one was made this session.
+        var keptCalendarModel: JarvisCalendarModel? { calendar?.model }
+
+        /// Drops what an earlier session kept.
+        func releaseContent(otherThan epoch: Int) {
+            receipts.reset()
+            if chatPage.existingModel(epoch: epoch) == nil { chatPage.reset() }
+            if calendar?.epoch != epoch { calendar = nil }
         }
 
         static func make(
