@@ -1351,7 +1351,7 @@ struct ContentView: View {
             chatPage.receipts = receipts
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
-            workspaceRuntime.onToolActivity = { [weak receipts] tool in receipts?.observe(tool) }
+            workspaceRuntime.onToolActivity = { [weak receipts = self.receipts] tool in receipts?.observe(tool) }
         }
 
         func calendarModel(epoch: Int, language: JarvisAppLanguage) -> JarvisCalendarModel {
