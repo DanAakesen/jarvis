@@ -150,29 +150,30 @@ private actor FakeGmail: JarvisMailAdapter {
         }]
     }
 
-    /// A row speaks for its folder; the conversation detail for every message.
+    /// A row speaks for its folder; the conversation detail for every message. A conversation is listed when any of
+    /// its messages is in the folder, as Gmail searches.
     private func page(_ source: [String: Conversation], _ place: JarvisMailPlace, unreadOnly: Bool,
                       complete: Bool, cursor: String?) throws -> JarvisMailPage {
-        let own: String? = switch place {
-        case .folder(.inbox): "INBOX"
-        case .folder(.spam): "SPAM"
-        case .folder(.trash): "TRASH"
-        default: nil
+        func isListed(_ labels: Set<String>) -> Bool {
+            let isBinned = labels.contains("TRASH") || labels.contains("SPAM")
+            return switch place {
+            case .folder(.inbox): labels.contains("INBOX")
+            case .folder(.spam): labels.contains("SPAM") && !labels.contains("TRASH")
+            case .folder(.trash): labels.contains("TRASH")
+            case .folder(.archive): !isBinned && labels.isDisjoint(with: ["INBOX", "SENT", "DRAFT"])
+            case .folder(.waiting): !isBinned && labels.contains("SENT")
+            default: false
+            }
         }
         let items = order.compactMap { id -> [String: Any]? in
-            guard let value = source[id] else { return nil }
-            let labels = Set(value.messages.flatMap(\.labels))
-            let row = JarvisMailLabelChange().applied(to: labels)
-            let matches = if let own {
-                row.contains(own) && (own != "SPAM" || !row.contains("TRASH"))
-            } else {
-                place == .folder(.archive) && !row.contains("INBOX") && !row.contains("TRASH")
-            }
+            guard let value = source[id], value.messages.contains(where: { isListed($0.labels) }) else { return nil }
+            // Waiting speaks for the whole conversation; every other folder for its own messages.
             let isUnread = value.messages.contains { message in
                 message.labels.contains("UNREAD")
-                    && (own.map { message.labels.contains($0) } ?? !message.labels.contains("INBOX"))
+                    && (place == .folder(.waiting) ? message.labels.isDisjoint(with: ["TRASH", "SPAM"])
+                        : isListed(message.labels))
             }
-            guard matches, !unreadOnly || isUnread else { return nil }
+            guard !unreadOnly || isUnread else { return nil }
             var item = summary(id, value)
             item["unread"] = isUnread
             return item
@@ -506,6 +507,40 @@ final class JarvisMailStoreTests: XCTestCase {
         await opening.value
         spam = await gmail.messageLabels("spam")
         XCTAssertTrue(spam.contains("UNREAD"))
+    }
+
+    func testArchiveAndWaitingReadOnlyTheirOwnUnreadMailAndKeepMixedRows() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("a1", [Message(id: "filed", labels: []), Message(id: "reply", labels: ["SENT", "UNREAD"]),
+                               Message(id: "unsent", labels: ["DRAFT", "UNREAD"])])
+        await gmail.add("a2", [Message(id: "old", labels: ["UNREAD"]), Message(id: "back", labels: ["INBOX"])])
+        await gmail.add("w1", [Message(id: "asked", labels: ["SENT"]), Message(id: "answer", labels: ["UNREAD"]),
+                               Message(id: "junk", labels: ["TRASH"])])
+        let store = await connected(gmail)
+        await store.show(.folder(.archive))
+        XCTAssertFalse(try row(store, "a1").isUnread)
+        await store.open(try row(store, "a1")).value
+        await store.retryOpen()?.value
+        var actions = await gmail.actions
+        XCTAssertEqual(actions, [], "unread sent and draft mail are not the Archive's")
+
+        await store.open(try row(store, "a2")).value
+        actions = await gmail.actions
+        XCTAssertEqual(actions, ["read a2"])
+        XCTAssertFalse(try row(store, "a2").isUnread, "the Inbox message beside it keeps the row")
+
+        // An older list neither brings the dot back nor drops the row.
+        await store.perform(.unread, on: ["a2"])?.value
+        await gmail.freezeSavedCopy()
+        await store.perform(.read, on: ["a2"])?.value
+        await store.reload()
+        XCTAssertFalse(try row(store, "a2").isUnread)
+
+        await store.show(.folder(.waiting))
+        await store.open(try row(store, "w1")).value
+        actions = await gmail.actions
+        XCTAssertEqual(actions.last, "read w1")
+        XCTAssertFalse(try row(store, "w1").isUnread, "a binned message beside it keeps the row")
     }
 
     func testAnOfflineOrFailedOpenLeavesItUnreadWithoutReplaying() async throws {
