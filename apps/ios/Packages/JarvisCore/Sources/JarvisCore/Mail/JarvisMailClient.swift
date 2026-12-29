@@ -109,6 +109,15 @@ public final class JarvisMailClient: JarvisMailAdapter {
         try await download(["messages", messageId, "attachments", attachmentId], messageId, attachmentId)
     }
 
+    public func presentation(messageId: String, threadId: String) async throws -> String? {
+        try Self.require(Self.validID(messageId) && Self.validID(threadId))
+        struct Presentation: Decodable { let messageId: String; let threadId: String; let html: String? }
+        let value = try await get(Presentation.self, ["messages", messageId, "presentation"],
+                                  query: [URLQueryItem(name: "threadId", value: threadId)], timeout: .seconds(30))
+        guard value.messageId == messageId, value.threadId == threadId else { throw Self.unexpected() }
+        return value.html
+    }
+
     public func send(draftId: String, revision: String, key: String) async throws -> JarvisMailReceipt {
         try Self.require(Self.validID(draftId) && Self.validID(revision))
         let data = try await call(.post, ["drafts", draftId, "send"],

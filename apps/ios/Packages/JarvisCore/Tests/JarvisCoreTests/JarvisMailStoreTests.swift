@@ -8,6 +8,7 @@ private actor FakeGmail: JarvisMailAdapter {
         var id: String
         var labels: Set<String>
         var from = "maja@example.com"
+        var isPending = false
     }
 
     struct Conversation {
@@ -36,6 +37,23 @@ private actor FakeGmail: JarvisMailAdapter {
     private var isHoldingSend = false
     private var isHoldingDetail = false
     private var nextUncertain = false
+    /// The message layouts the service holds; a message without one has only text.
+    private var layouts: [String: String] = [:]
+    private(set) var layoutReads: [String] = []
+    private var failsLayouts = false
+    private var isHoldingLayout = false
+
+    func setLayout(_ html: String, of messageId: String) { layouts[messageId] = html }
+    func failLayouts(_ value: Bool) { failsLayouts = value }
+    func holdLayout() { isHoldingLayout = true }
+    func releaseLayout() { isHoldingLayout = false }
+
+    func presentation(messageId: String, threadId: String) async throws -> String? {
+        layoutReads.append(messageId)
+        while isHoldingLayout { try await Task.sleep(for: .milliseconds(5)) }
+        if failsLayouts { throw JarvisMailError(.notFound, message: "-", status: 404) }
+        return layouts[messageId]
+    }
 
     func add(_ thread: String, _ messages: [Message]) {
         order.append(thread)
@@ -95,7 +113,9 @@ private actor FakeGmail: JarvisMailAdapter {
     }
 
     private func body(_ id: String, _ value: Conversation) throws -> [String: Any] {
-        ["thread": summary(id, value), "messages": value.messages.map { message -> [String: Any] in
+        ["thread": summary(id, value), "bodyStates": value.messages.filter(\.isPending).map { message -> [String: Any] in
+            ["messageId": message.id, "state": "pending"]
+        }, "messages": value.messages.map { message -> [String: Any] in
             ["threadId": id, "messageId": message.id, "revision": "\(message.id)-\(value.version)",
              "subject": "Subject \(id)", "from": ["email": message.from, "name": "Maja"], "at": "2026-12-28T09:24:00Z",
              "labelIds": Array(message.labels), "to": [["email": "dan@example.com"]], "cc": [], "replyTo": [],
@@ -643,6 +663,75 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertEqual(sent.count, 1, "the retry went out once, with its key")
         XCTAssertNil(store.sendNotice, "its result is not shown on the other account")
         XCTAssertEqual(store.accountId, "other")
+    }
+
+    func testOnlyTheExpandedMessageAsksForItsLayoutOnceAndPicturesAreAllowedPerOpening() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "m2", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m3", labels: ["INBOX"])])
+        await gmail.setLayout(#"<img data-jarvis-src="https://images.example.test/logo.png">"#, of: "m2")
+        let store = await connected(gmail)
+        await store.reload()
+        var reads = await gmail.layoutReads
+        XCTAssertEqual(reads, [], "a list never asks")
+
+        await store.open(try row(store, "t1")).value
+        let older = try XCTUnwrap(store.conversation?.messages.first)
+        let latest = try XCTUnwrap(store.conversation?.latest)
+        XCTAssertNil(store.requestPresentation(of: older), "a folded message never asks")
+        await store.requestPresentation(of: latest)?.value
+        XCTAssertNil(store.requestPresentation(of: latest), "asked once")
+        store.loadPictures(of: "m2")
+        XCTAssertEqual(store.picturesAllowed, ["m2"])
+
+        store.toggleExpanded("m1")
+        await store.requestPresentation(of: older)?.value
+        XCTAssertEqual(store.presentations["m1"], JarvisMailPresentation(html: nil, hasRemotePictures: false))
+        store.loadPictures(of: "m1")
+        store.closeConversation()
+        await store.open(try row(store, "t1")).value
+        XCTAssertNil(store.requestPresentation(of: latest))
+        XCTAssertEqual(store.picturesAllowed, [], "reopened, pictures are off again")
+        reads = await gmail.layoutReads
+        XCTAssertEqual(reads, ["m2", "m1"])
+
+        await gmail.add("t3", [Message(id: "m4", labels: ["INBOX"], isPending: true)])
+        await store.reload()
+        await store.open(try row(store, "t3")).value
+        let pending = try XCTUnwrap(store.conversation?.latest)
+        await store.requestPresentation(of: pending)?.value
+        XCTAssertNil(store.presentations["m4"], "a body still being read is asked about at the next opening")
+        await store.open(try row(store, "t3")).value
+        XCTAssertNotNil(store.requestPresentation(of: pending))
+    }
+
+    func testAFailedOfflineOrLateLayoutLeavesTheText() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.setLayout("<p>Hello</p>", of: "m1")
+        let store = await connected(gmail)
+        await store.open(try row(store, "t1")).value
+        var message = try XCTUnwrap(store.conversation?.latest)
+
+        await gmail.failLayouts(true)
+        await store.requestPresentation(of: message)?.value
+        XCTAssertNil(store.presentations["m1"])
+        XCTAssertNil(store.requestPresentation(of: message), "no retry loop")
+        XCTAssertNotNil(store.conversation?.messages.first?.text)
+
+        await gmail.failLayouts(false)
+        await store.setOnline(false)
+        store.retryOpen()
+        XCTAssertNil(store.requestPresentation(of: message), "offline asks nothing")
+        await store.setOnline(true)
+
+        await gmail.holdLayout()
+        message = try XCTUnwrap(store.conversation?.latest)
+        let late = try XCTUnwrap(store.requestPresentation(of: message))
+        store.reset()
+        await gmail.releaseLayout()
+        await late.value
+        XCTAssertEqual(store.presentations, [:], "an answer after sign-out is dropped")
     }
 
     func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {

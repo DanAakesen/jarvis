@@ -105,6 +105,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public internal(set) var sendNotice: JarvisMailNotice?
     public private(set) var conversation: JarvisMailConversation?
     public internal(set) var composer: JarvisMailComposer?
+    /// The sender's layout of opened messages, by message id. Memory only.
+    public internal(set) var presentations: [String: JarvisMailPresentation] = [:]
+    /// Messages whose hosted pictures Dan asked for while this conversation is open.
+    public internal(set) var picturesAllowed: Set<String> = []
     /// Opened or read while the Unread view was up; they stay until Dan leaves that filter.
     private var keep: Set<String> = []
     private var nextCursor: String?
@@ -140,6 +144,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored var watchedSends: [String: JarvisMailComposer] = [:]
     /// Sends shown as in progress during this run.
     @ObservationIgnored var trackedSends: Set<String> = []
+    @ObservationIgnored var presentationOrder: [String] = []
+    @ObservationIgnored var presentationReads: Set<String> = []
+    /// Layout reads that failed; the text stays until Dan opens the mail again or the connection returns.
+    @ObservationIgnored var presentationFailures: Set<String> = []
 
     public init(backend: JarvisMailBackend, snapshots: (any JarvisMailSnapshotKeeping)? = nil,
                 drafts: (any JarvisMailDraftKeeping)? = nil, now: @escaping @Sendable () -> Date = { Date() },
@@ -240,6 +248,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             isOffline = true
         } else if isOffline {
             isOffline = false
+            presentationFailures = []
             await activate()
         }
     }
@@ -737,6 +746,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                                           isLoading: true, error: nil, expanded: [])
         if let latest = next.latest { next.expanded = [latest.messageId] }
         conversation = next
+        picturesAllowed = []
+        presentationFailures = []
         let task = Task { await load(opening) }
         loading = task
         return task
@@ -747,6 +758,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         guard let current = conversation else { return nil }
         conversation?.error = nil
         conversation?.isLoading = true
+        presentationFailures = []
         let task = Task { await load(current.id) }
         loading = task
         return task
@@ -754,6 +766,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     public func closeConversation() {
         conversation = nil
+        picturesAllowed = []
     }
 
     public func toggleExpanded(_ messageId: String) {
@@ -766,6 +779,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         do {
             let result = try await adapter.mirror.refreshThread(current.threadId)
             if result.result == .deferred { show("Jarvis will read it again shortly.") }
+            forgetPresentations(of: current.messages.map(\.messageId))
             await load(current.id)
         } catch {
             show(Self.message(error))
@@ -1046,6 +1060,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         details = [:]
         detailOrder = []
         readIntents = [:]
+        presentations = [:]
+        presentationOrder = []
+        presentationReads = []
+        presentationFailures = []
+        picturesAllowed = []
     }
 
     private func clearList() {

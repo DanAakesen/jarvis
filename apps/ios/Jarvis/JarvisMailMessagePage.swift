@@ -12,7 +12,7 @@ private enum JarvisMailMessageMetrics {
 }
 
 /// One conversation: earlier messages folded, the newest open, attachments, Reply with Jarvis and Summarize.
-/// Remote images are never loaded; the service sends plain text.
+/// An opened message shows the sender's layout when there is one; hosted pictures load only when Dan asks.
 struct JarvisMailMessagePage: View {
     let store: JarvisMailStore
     let conversation: JarvisMailConversation
@@ -188,16 +188,20 @@ struct JarvisMailMessagePage: View {
         } else if message.bodyState == .unavailable || message.contentGap.map({ $0.status != .alternative }) == true {
             gap("Part of this message cannot be shown.")
         }
-        if !message.text.isEmpty {
-            Text(JarvisMailBody.linked(message.text))
-                .jarvisType(.body)
-                .foregroundStyle(tone)
-                .tint(design.palette.accentInk)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, JarvisMailMessageMetrics.inset)
-                .padding(.top, theme.spacing.medium)
+        JarvisMailBodyView(store: store, message: message) {
+            if !message.text.isEmpty {
+                Text(JarvisMailBody.linked(message.text))
+                    .jarvisType(.body)
+                    .foregroundStyle(tone)
+                    .tint(design.palette.accentInk)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, JarvisMailMessageMetrics.inset)
+                    .padding(.top, theme.spacing.medium)
+            }
         }
+        // A newer message in the same place starts from its own text.
+        .id(message.messageId)
         ForEach(message.attachments) { attachment in
             attachmentRow(attachment, of: message)
         }

@@ -69,6 +69,8 @@ public protocol JarvisMailAdapter: Sendable {
                     key: String) async throws -> JarvisMailDraft
     func upload(_ file: JarvisMailUpload, key: String) async throws -> JarvisMailAttachment
     func download(messageId: String, attachmentId: String) async throws -> Data
+    /// The sender's layout of one message as an inert page for display, or `nil` when the message has none.
+    func presentation(messageId: String, threadId: String) async throws -> String?
 
     /// Queues the reviewed revision. Persist the key first (`JarvisMailSendCoordinator` does).
     func send(draftId: String, revision: String, key: String) async throws -> JarvisMailReceipt
