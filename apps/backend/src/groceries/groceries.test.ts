@@ -440,7 +440,7 @@ describe('shared grocery list routes', () => {
     const big = Array.from({ length: 2_200 }, (_, n) => item(n + 1, 'x'.repeat(4_000)));
     expect(JSON.stringify(big).length).toBeGreaterThan(groceryPhoneBodyLimit);
     expect((await f.sync({ items: big })).body.error).toBe('grocery_payload_too_large');
-    expect((await f.sync({ items: [item(1, 'Eggs', false, 'r'.repeat(201))] })).body.error).toBe('grocery_payload_invalid');
+    expect((await f.sync({ items: [item(1, 'Eggs', false, 'r'.repeat(501))] })).body.error).toBe('grocery_payload_invalid');
     expect((await f.sync({ items: [milk, milk] })).body.error).toBe('grocery_change_invalid');
     expect((await f.call('POST', '/groceries/link', { linkId: linkB, name: 'G', items: [] }, { 'x-grocery-key': keyB })).body.error)
       .toBe('grocery_payload_invalid');

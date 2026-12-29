@@ -40,7 +40,7 @@ export function createGroceryWake({ store, sender, logger, now = Date.now }: Gro
 
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' } as const;
 /** Titles and names have no length cap: only the request body limits bound them, so a long Apple row stays editable. */
-const revision = { type: 'string', minLength: 1, maxLength: 200 } as const;
+const revision = { type: 'string', minLength: 1, maxLength: 500 } as const;
 const object = <Properties extends Record<string, unknown>>(properties: Properties, optional: readonly string[] = []) => ({
   type: 'object', additionalProperties: false, properties,
   required: Object.keys(properties).filter(key => !optional.includes(key)),
