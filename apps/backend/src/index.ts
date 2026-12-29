@@ -2738,6 +2738,7 @@ try {
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           // Any stored route this build cannot run, or an unreadable one, claims nothing.
           route: piBrain.route,
+          ownerWork: app.ownerWork,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection: piBrain.judgmentWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
@@ -2783,6 +2784,10 @@ try {
     const generator = homeGenerator;
     app.addHook('onReady', async () => { generator.start(); });
     app.addHook('onClose', async () => { generator.stop(); });
+    app.ownerWork.add({
+      gap: { key: 'home', en: 'the Home briefing', da: 'Home-briefingen' },
+      stop: owner => (owner === config.auth.ownerObjectId.toLowerCase() ? generator.stopRunning() : 0),
+    });
   }
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,

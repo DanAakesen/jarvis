@@ -53,7 +53,7 @@ export function jobFor(run: PiBrainRun, tool: string, args: Record<string, unkno
 
 /** A source handle in the existing queue survives a crash even if the original read came from a scheduled look.
  * Never store the arguments. A later wake must reread the source and reconcile the destination before resuming. */
-export function jobQueue(queue: EventQueueStore, now: () => Date) {
+export function jobQueue(queue: EventQueueStore, now: () => Date, started?: (id: string) => void) {
   return async (job: WakeJob) => {
     const at = now();
     const { source, identity } = job.basis;
@@ -67,6 +67,7 @@ export function jobQueue(queue: EventQueueStore, now: () => Date) {
         ref: identity, tool: job.tool, item: job.item },
       signals: { ownerDirect: true },
     }, at);
+    started?.(id);
     return async () => {
       await queue.settle([{ id, outcome: 'action reconciled', reopenable: true }], now());
       return id;
