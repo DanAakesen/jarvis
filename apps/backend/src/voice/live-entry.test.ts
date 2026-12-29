@@ -53,7 +53,7 @@ import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './settings.js';
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenReplies, LIVE_HEARD_QUIET_MS, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
-import { createLiveSpokenWords } from './live-spoken-words.js';
+import { createLiveSpokenWords, LIVE_STOP_CLOSED_MS, LIVE_STOP_OPEN_MS } from './live-spoken-words.js';
 import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
@@ -3861,7 +3861,7 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
   it.each([
     ['stop all work', { kind: 'all_work' }],
     ['that delegation\'s Stop', { kind: 'work', delegationId: 'delegation-1' }],
-  ])('%s ends the scroll a finished Live call left running, and leaves Dan\'s other scroll alone', async (_name, target) => {
+  ])('%s ends the scroll a finished Live call left running; only Stop all also ends one started elsewhere', async (_name, target) => {
     const w = await world();
     const device = windowsDevice(w.harness);
     const live = await enter(w.harness, device);
@@ -3885,17 +3885,21 @@ describe('Live entry: a device stop reaches Live through the app\'s own Windows 
     expect(w.app.frames).toHaveLength(2);
 
     const stop = device.control('jarvis.live.stop', { target });
-    await until(() => w.app.frames.length === 3, 'the stop command to reach the app');
+    // Stop all is owner-wide (#2762): the unrelated scroll gets its own single stop, and a targeted stop leaves it moving.
+    const all = target.kind === 'all_work';
+    await until(() => w.app.frames.length === (all ? 4 : 3), 'the stop command to reach the app');
     expect(w.app.frames[2]).toMatchObject({ kind: 'act', tabId: m1.tabId, input: { action: 'scroll', mode: 'stop' } });
+    if (all) expect(w.app.frames[3]).toMatchObject({ kind: 'act', tabId: loose, input: { action: 'scroll', mode: 'stop' } });
     await device.waitFor(() => device.results.has(stop), 'the stop result');
     // Nothing of the call was still running; only the app's receipt says the page stopped.
     expect(effects(device)).toEqual([]);
     expect(await post(w.harness, w.app, String(w.app.frames[2]!.id), m1.tabId, true, stoppedReceipt)).toBe(204);
+    if (all) expect(await post(w.harness, w.app, String(w.app.frames[3]!.id), loose, true, stoppedReceipt)).toBe(204);
     await device.waitFor(() => effects(device).length === 1, 'the effect frame');
     expect(effects(device)[0]).toMatchObject({ callId: 'call-1', effect: 'device_stopped', receiptId: String(w.app.frames[2]!.id) });
     await quiet();
-    expect(w.app.frames).toHaveLength(3);
-    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(true);
+    expect(w.app.frames).toHaveLength(all ? 4 : 3);
+    expect(w.channel.scrollState(ownerId, w.app.sessionId, loose, SHARE)?.continuousScrollActive).toBe(!all);
     expect(device.closedWith()).toBeUndefined();
   });
 
@@ -7560,7 +7564,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it.each([
     ['Okay.', 'on time'], ['Stop.', 'on time'], ['Okay.', 'late'], ['Stop.', 'late'], [undefined, 'late'],
   ] as const)('gives a delegation after a typed hand-off only %j, never the older unanswered words whose transcript came %s', async (said, transcript) => {
-    const { service, provider, device, sessionId, commentary } = await startTrialCall();
+    const { service, provider, device, sessionId, commentary, clock } = await startTrialCall();
     const live = speaker(service, sessionId);
     const old = () => live.dan('Delete the old file.', 1_000);
     if (transcript === 'on time') old();
@@ -7574,7 +7578,9 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     if (said) live.dan(said, 5_200);
     live.handoff(1, 6_000);
     live.toolCall(1);
-    if (said) {
+    if (said === 'Stop.') {
+      await stoppedInstead(provider, service, sessionId, clock);
+    } else if (said) {
       await until(() => provider.runs.length === 2, 'the new words');
       expect(provider.runs[1]!.text).toBe(said);
     } else {
@@ -7593,15 +7599,24 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     const long = 'Long answer. '.repeat(150).trim();
     provider.runs[0]!.finish(long);
     await until(() => store.messages.some(message => message.text === long), 'the typed answer stored');
-    live.dan('Stop.', 5_200);
+    live.dan('Okay.', 5_200);
     live.handoff(1, 6_000);
     live.toolCall(1);
     await until(() => provider.runs.length === 2, 'the new words');
     expect(commentary()).toEqual([]);
-    expect(provider.runs[1]!.text).toBe('Stop.');
+    expect(provider.runs[1]!.text).toBe('Okay.');
   });
 
   type TrialCall = Awaited<ReturnType<typeof startTrialCall>>;
+  /** A standalone "Stop" is Stop all: after it settles the call is answered as cancelled and nothing more reaches PI. */
+  const stoppedInstead = async (provider: TrialCall['provider'], service: TrialCall['service'], sessionId: string, clock: TrialCall['clock']) => {
+    const runs = provider.runs.length;
+    await quiet(200);
+    clock.advance(LIVE_STOP_CLOSED_MS);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('cancelled_before_dispatch'), 'the stopped call answered');
+    await quiet();
+    expect(provider.runs).toHaveLength(runs);
+  };
   const sendTyped = async ({ device, provider }: TrialCall) => {
     await device.waitFor(() => device.typed.view().ready, 'typed ready');
     device.sendTyped('What is next?');
@@ -7636,7 +7651,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   it.each(Object.keys(unspoken).flatMap(how => [[how, 'Stop.'], [how, undefined]] as const))(
     'carries nothing said before a typed message that %s into a later delegation (newer words: %j)', async (how, said) => {
       const call = await startTrialCall();
-      const { service, provider, sessionId, commentary } = call;
+      const { service, provider, sessionId, commentary, clock } = call;
       const live = speaker(service, sessionId);
       live.dan('Delete the old file.', 1_000);
       await quiet();
@@ -7647,8 +7662,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       live.handoff(1, 6_000);
       live.toolCall(1);
       if (said) {
-        await until(() => provider.runs.length === runs + 1, 'the new words');
-        expect(provider.runs.at(-1)!.text).toBe(said);
+        await stoppedInstead(provider, service, sessionId, clock);
       } else {
         await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
         expect(provider.runs).toHaveLength(runs);
@@ -7657,11 +7671,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     });
 
   it.each([
-    ['says Stop while it runs', 'Delete the old file.', 'Stop.', 'Stop.'],
+    ['says Stop while it runs', 'Delete the old file.', 'Stop.', undefined],
     ['says no more, so that the late delegation of what he just said still runs', 'Check my calendar.', undefined, 'Check my calendar.'],
   ] as const)('after a typed message, when Dan %s', async (_name, before, after, asked) => {
     const call = await startTrialCall();
-    const { service, provider, sessionId } = call;
+    const { service, provider, sessionId, clock } = call;
     const live = speaker(service, sessionId);
     live.dan(before, 1_000);
     await quiet();
@@ -7670,6 +7684,11 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     live.handoff(1, 6_000);
     live.toolCall(1);
     await quiet(200);
+    if (asked === undefined) {
+      await stoppedInstead(provider, service, sessionId, clock);
+      expect(turn.aborted).toBe(true);
+      return;
+    }
     turn.fail('upstream is gone');
     await until(() => provider.runs.length === 2, 'the spoken turn');
     expect(provider.runs[1]!.text).toBe(asked);
@@ -7698,14 +7717,14 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
   // The same events in the same order; only where the first words sit on the session timeline differs from the 3 s of audio at Send.
   it.each([
-    ['transcribes words said before Send', 1_000, ' Stop.', ['Stop.']],
+    ['transcribes words said before Send', 1_000, ' Stop.', []],
     ['transcribes words said before Send', 1_000, undefined, []],
-    ['hears the same words said after Send', 4_000, ' Stop.', ['Delete the old file. Stop.']],
+    ['hears the same words said after Send', 4_000, ' Stop.', []],
     ['hears the same words said after Send', 4_000, undefined, ['Delete the old file.']],
   ] as const)('after an unspoken typed message, when Live late %s (at %i ms) and then %j', async (_name, at, more, asked) => {
     const logs: string[] = [];
     const call = await startTrialCall({ logs });
-    const { service, provider, sessionId } = call;
+    const { service, provider, sessionId, clock } = call;
     const live = speaker(service, sessionId);
     service.emit(sessionId, reflectedAudio(3_000));
     await quiet(200);
@@ -7717,15 +7736,17 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await quiet(200);
     live.handoff(1, 6_000);
     live.toolCall(1);
-    if (asked.length > 0) await until(() => provider.runs.length === 2, 'the spoken turn');
+    if (more) await stoppedInstead(provider, service, sessionId, clock);
+    else if (asked.length > 0) await until(() => provider.runs.length === 2, 'the spoken turn');
     else await until(() => JSON.stringify(service.received(sessionId)).includes('typed_answer_only'), 'the refusal handed back to the model');
     expect(provider.runs.slice(1).map(run => run.text)).toEqual(asked);
     expect(logs.filter(line => line.includes('"msg":"voice.live_entry.typed_boundary"') && line.includes('"outcome":"audio"'))).toHaveLength(1);
   });
 
-  it.each(['runs', 'has ended unanswered'])('keeps a Stop that starts before where the audio stood at Send, while the typed message %s', async state => {
+  // Where the transcript lags Send, the host cannot tell which came first, so the late Stop also stops that typed turn.
+  it.each(['runs', 'has ended unanswered'])('takes a late Stop that starts before where the audio stood at Send as Stop all, while the typed message %s', async state => {
     const call = await startTrialCall();
-    const { service, provider, sessionId } = call;
+    const { service, provider, sessionId, clock } = call;
     const live = speaker(service, sessionId);
     service.emit(sessionId, reflectedAudio(3_000));
     await quiet(200);
@@ -7735,10 +7756,127 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     live.dan(' Stop.', 2_500);
     live.handoff(1, 4_000);
     live.toolCall(1);
+    await stoppedInstead(provider, service, sessionId, clock);
+    expect(turn.aborted).toBe(state === 'runs');
+  });
+
+  // Spoken Stop (#2762). iPhone and Windows share this sideband path; only the Windows scroll differs.
+  const stopOutputs = (service: TrialCall['service'], sessionId: string) => service.received(sessionId)
+    .filter(frame => frame.type === 'response.item.create' && (frame.item as { type?: string }).type === 'function_call_output')
+    .map(frame => JSON.parse((frame.item as { output: string }).output) as Record<string, unknown>);
+  const sayStop = async (live: ReturnType<typeof speaker>, clock: TrialCall['clock'], at: number, words = ' Stop.') => {
+    live.dan(words, at);
     await quiet(200);
-    if (state === 'runs') turn.fail('upstream is gone');
-    await until(() => provider.runs.length === 2, 'the spoken turn');
-    expect(provider.runs[1]!.text).toBe('Stop.');
+    clock.advance(LIVE_STOP_OPEN_MS);
+  };
+
+  it('a spoken Stop ends all running work at once, unrelated tasks included, runs nothing again, keeps the call and runs what he asks next', async () => {
+    const { service, provider, device, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Find the flights.', 1_000);
+    live.handoff(1, 2_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first task');
+    // An unrelated spoken task and a typed one wait behind it.
+    live.dan(' Add milk to the list.', 4_000);
+    live.handoff(2, 5_000);
+    live.toolCall(2);
+    await device.waitFor(() => device.typed.view().ready, 'typed ready');
+    device.sendTyped('What is next?');
+    await device.waitFor(() => device.of('jarvis.live.work.started').length === 3, 'three items listed');
+
+    await sayStop(live, clock, 8_000);
+    await device.waitFor(() => device.of('jarvis.live.work.finished').length === 3, 'every item ended');
+    expect(device.of('jarvis.live.work.finished').map(frame => frame.outcome)).toEqual(['stopped', 'stopped', 'stopped']);
+    expect(provider.runs[0]!.aborted).toBe(true);
+    // Honest: the dispatched one may have had an effect, the queued one never started.
+    expect(stopOutputs(service, sessionId).map(output => output.status)).toEqual(['interrupted_after_dispatch', 'cancelled_before_dispatch']);
+
+    // The model asks again for what was stopped: nothing runs, and the model is not continued for it.
+    live.handoff(3, 9_500);
+    live.toolCall(3);
+    await until(() => stopOutputs(service, sessionId).length === 3, 'the repeat answered');
+    expect(stopOutputs(service, sessionId)[2]).toMatchObject({ status: 'cancelled_before_dispatch' });
+    await quiet();
+    expect(service.received(sessionId).some(frame => frame.type === 'response.create')).toBe(false);
+    expect(provider.runs).toHaveLength(1);
+    expect(device.state()).toBe('live');
+    expect(device.of('jarvis.live.control.result')).toEqual([]);
+
+    live.dan(' Check my calendar.', 12_000);
+    live.handoff(4, 13_000);
+    live.toolCall(4);
+    await until(() => provider.runs.length === 2, 'the work asked after Stop');
+    expect(provider.runs[1]!.text).toBe('Check my calendar.');
+    expect(provider.runs[1]!.aborted).toBe(false);
+  });
+
+  it('decides a Stop still being waited out before a call that would run its request, so it never dispatches', async () => {
+    const { service, provider, sessionId, clock } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan('Send the mail.', 1_000);
+    live.dan(' Stop.', 2_000);
+    live.handoff(1, 2_900);
+    live.toolCall(1);
+    await quiet(200);
+    expect(provider.runs).toHaveLength(0);
+    clock.advance(LIVE_STOP_CLOSED_MS);
+    await until(() => stopOutputs(service, sessionId).length === 1, 'the call answered');
+    expect(stopOutputs(service, sessionId)[0]).toMatchObject({ status: 'cancelled_before_dispatch' });
+    expect(provider.runs).toHaveLength(0);
+  });
+
+  it.each(['Don’t stop.', 'Stop the timer.', 'Stop ikke.', 'Stop musikken.', 'Find the bus stop.'])(
+    'keeps running work when Dan says %j', async said => {
+      const { service, provider, device, sessionId, clock } = await startTrialCall();
+      const live = speaker(service, sessionId);
+      live.dan('Find the flights.', 1_000);
+      live.handoff(1, 2_000);
+      live.toolCall(1);
+      await until(() => provider.runs.length === 1, 'the task');
+      await sayStop(live, clock, 5_000, ` ${said}`);
+      await quiet();
+      expect(provider.runs[0]!.aborted).toBe(false);
+      expect(device.of('jarvis.live.work.finished')).toEqual([]);
+    });
+
+  it('stops the scroll running on a shared Windows tab once, whoever started it, with the lookup behind it', async () => {
+    const shared = { tabId: `web-${randomUUID()}`, grant: randomUUID(), frames: [] as WindowsBrowserFrame[] };
+    const { service, provider, sessionId, windows, clock } = await startTrialCall({ scope: 'windows', windowsApp: { commands: [], shared } });
+    await windows!.scroll!();
+    const live = speaker(service, sessionId);
+    live.dan('Who organized yesterday\'s meeting?', 1_000);
+    live.handoff(1, 2_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the running lookup');
+    await sayStop(live, clock, 5_000);
+    await until(() => shared.frames.length === 2, 'the scroll stop');
+    await quiet();
+    expect(shared.frames.map(frame => frame.kind === 'act' && frame.input.mode)).toEqual(['continuous', 'stop']);
+    expect(provider.runs[0]!.aborted).toBe(true);
+  });
+
+  it.each(['a spoken Stop', 'a tapped Stop all'])('%s ends a waiting watch on what Dan shares', async how => {
+    const { service, sessionId, device, clock } = await startTrialCall({
+      shareCamera: true,
+      reflexClassifier: { classify: async () => ({ addressed: false, intent: 'question', confidence: 0, needsConfirmation: false, wholeRequest: false, target: null }) },
+    });
+    const live = speaker(service, sessionId);
+    const callTool = (n: number, offset: number, name: string, args: Record<string, unknown>) => {
+      service.emit(sessionId, { type: 'session.delegation.created', offset_ms: offset, delegation: { id: `delegation-${n}`, type: 'delegation', target: 'responses', response_id: `resp_${n}` } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: `call-${n}`, name, arguments: JSON.stringify(args) } } });
+      service.emit(sessionId, { type: 'response.event', delegation_id: `delegation-${n}`, event: { type: 'response.completed' } });
+    };
+    live.dan('Tell me when the light turns green.', 1_000);
+    callTool(1, 2_000, LIVE_TOOL_WATCH_FOR_CHANGE, { source: 'camera', then: 'respond' });
+    await until(() => stopOutputs(service, sessionId).length === 1, 'the watch');
+    expect(stopOutputs(service, sessionId)[0]).toMatchObject({ status: 'armed' });
+    if (how === 'a spoken Stop') await sayStop(live, clock, 5_000);
+    else await device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
+    await quiet();
+    callTool(2, 8_000, LIVE_TOOL_REPORT_OBSERVATION, { source: 'camera', observation: 'The light is green.' });
+    await until(() => stopOutputs(service, sessionId).length === 2, 'the report');
+    expect(stopOutputs(service, sessionId)[1]).toEqual({ ok: true, status: 'noted' });
   });
 
   it('keeps the boundary where a typed message was first sent when its frame arrives twice', async () => {
@@ -9771,7 +9909,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await held.device.waitFor(() => held.device.results.has(id), 'the stop result');
       held.decide();
       await quiet();
-      expect(held.modes()).toEqual(['continuous']);
+      // Stop all itself stops the running scroll (#2762); the typed stop sends none of its own.
+      expect(held.modes()).toEqual(['continuous', 'stop']);
       expect(held.provider.runs).toEqual([]);
       expect(messages(held)).toEqual([['dan', 'Stop scrolling.']]);
     });
@@ -9797,7 +9936,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       await until(() => held.provider.runs.length === 2, 'the next Jarvis turn');
       held.device.control('jarvis.live.stop', { target: { kind: 'all_work' } });
       await until(() => held.provider.runs[1]!.aborted, 'the stopped turn');
-      expect(held.modes()).toEqual(['continuous']);
+      await until(() => held.modes().length === 2, 'the running scroll to be stopped');
+      expect(held.modes()).toEqual(['continuous', 'stop']);
     });
 
     it('never dispatches a typed message Dan stopped after the call reconnected under it', async () => {
@@ -10104,7 +10244,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       held.decide();
       await quiet();
       expect(held.provider.runs).toEqual([]);
-      expect(held.modes()).toEqual(['continuous']);
+      expect(held.modes()).toEqual(['continuous', 'stop']);
       expect(held.store.messages.map(message => [message.role, message.text])).toEqual([['dan', 'Open the first result.'], ['dan', 'Then open Notes.']]);
     });
 

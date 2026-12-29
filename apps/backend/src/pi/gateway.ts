@@ -632,7 +632,7 @@ function argumentsOf(item: Record<string, unknown>): string {
 }
 
 /** Bound provider I/O even when its transport does not react to abort. */
-async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+export async function untilAborted<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
   signal.throwIfAborted();
   let abort!: () => void;
   const aborted = new Promise<never>((_resolve, reject) => {

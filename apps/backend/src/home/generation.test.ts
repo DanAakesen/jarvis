@@ -9,6 +9,7 @@ import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, type BriefingStore } from './briefing.js';
 import {
   createHomeGenerationStore, createHomeGenerator, createMemoryHomeBackend, homeFailureBlock, nilRevision, type HomeModel,
+  type HomeQuote,
 } from './generation.js';
 
 const signal = new AbortController().signal;
@@ -50,14 +51,14 @@ async function fixture(start = '2026-12-19T05:30:00Z') {
     text: JSON.stringify({ items: [{ ...item, expiresAt: new Date(at.getTime() + 6 * 60 * minute).toISOString() }] }), dispatch: 'sent',
     usage: { inputTokens: 5000, outputTokens: 500, costDkk: 0.02 },
   });
-  const complete = vi.fn<(prompt: string) => Promise<Reply>>(async () => reply());
+  const complete = vi.fn<(prompt: string, quote: HomeQuote, abort: AbortSignal) => Promise<Reply>>(async () => reply());
   const model = {
     busy: vi.fn(() => false),
     quote: vi.fn<HomeModel['quote']>(async () => ({ worstCaseDkk: 0.05 })),
     complete,
     // Stands in for PI's look: the reply's items are what PI stages with its tool, published as the gateway does.
-    look: vi.fn<HomeModel['look']>(async ({ assessment }, abort) => {
-      const { text, ...result } = await complete(assessment.prompt);
+    look: vi.fn<HomeModel['look']>(async ({ assessment, quote }, abort) => {
+      const { text, ...result } = await complete(assessment.prompt, quote, abort);
       if (text === undefined) return result;
       return { ...result, publication: assessment.stage(JSON.parse(text)) ? await assessment.publish(abort) : 'skipped' };
     }),
@@ -99,6 +100,59 @@ it('generates the first assessment when PI daily allowance is already spent, and
   f.advance(30 * minute);
   expect((await generator.tick()).result).toBe('skipped');
   expect(f.model.complete).toHaveBeenCalledTimes(1);
+});
+
+it('ends the run Dan stops before it publishes, and runs it again at the next window or when the material changes', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  let signalled: AbortSignal | undefined;
+  f.model.complete.mockImplementationOnce(async (_prompt, _quote, abort) => {
+    signalled = abort;
+    await new Promise<void>(resolve => abort.addEventListener('abort', () => resolve(), { once: true }));
+    return f.reply();
+  });
+  const running = generator.tick();
+  await vi.waitFor(() => expect(signalled).toBeDefined());
+  expect(await generator.stopRunning()).toBe(1);
+  expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+  expect((await f.briefing.read(signal)).items).toEqual([]);
+  // The paid request is still recorded as spend, and nothing is backing off.
+  expect(await f.home()).toBeCloseTo(0.02, 4);
+  f.advance(20 * minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+  expect(await generator.stopRunning()).toBe(0);
+  await f.observe('The trail opening moved to the day after tomorrow.');
+  expect((await generator.tick()).result).toBe('published');
+
+  // Unchanged material still gets the next planned window.
+  const g = await fixture();
+  const second = g.generator();
+  let stopping: Promise<unknown> | undefined;
+  g.model.complete.mockImplementationOnce(async () => { stopping = Promise.resolve(second.stopRunning()); return g.reply(); });
+  expect(await second.tick()).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+  await stopping;
+  g.set('2026-12-19T10:00:00Z');
+  expect((await second.tick()).result).toBe('published');
+});
+
+it('does not restart the due window look straight after Dan stops a refresh, and runs his next request', async () => {
+  const f = await fixture();
+  const generator = f.generator();
+  await generator.tick();
+  f.set('2026-12-19T10:05:00Z');
+  f.model.complete.mockImplementationOnce(async (_prompt, _quote, abort) => {
+    await new Promise<void>(resolve => abort.addEventListener('abort', () => resolve(), { once: true }));
+    return f.reply();
+  });
+  expect(await f.briefing.refresh(signal)).toMatchObject({ outcome: 'queued' });
+  await vi.waitFor(() => expect(f.model.complete).toHaveBeenCalledTimes(2));
+  expect(await generator.stopRunning()).toBe(1);
+  f.advance(minute);
+  expect(await generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+  f.advance(20 * minute);
+  expect(await f.briefing.refresh(signal)).toMatchObject({ outcome: 'queued' });
+  await vi.waitFor(async () => expect(generator.lastResult()).toEqual({ result: 'published', trigger: 'manual' }));
+  expect(f.model.complete).toHaveBeenCalledTimes(3);
 });
 
 it('refreshes on a material change, renews after expiry and reports dismissal, expiry and empty states', async () => {

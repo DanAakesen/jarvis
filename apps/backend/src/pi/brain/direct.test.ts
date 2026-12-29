@@ -60,7 +60,7 @@ interface Body {
   readonly input: Array<Record<string, unknown>>;
   readonly tools: Array<{ name: string; parameters: { properties?: Record<string, unknown> } }>;
 }
-type Reply = (body: Body) => Response | Promise<Response>;
+type Reply = (body: Body, signal: AbortSignal) => Response | Promise<Response>;
 
 const call = (name: string, args: unknown, callId: string = randomUUID()) =>
   ({ type: 'function_call', call_id: callId, name, arguments: JSON.stringify(args) });
@@ -107,7 +107,7 @@ async function setup(replies: Reply[] = [], options: {
     sent.push({ url, body });
     const next = replies.shift() ?? options.fallback;
     if (!next) throw new Error('unexpected model request');
-    return next(body);
+    return next(body, init.signal!);
   });
   const composed = options.compose?.(modelFetch as unknown as typeof fetch, store);
   let door: PiDoorFactory | undefined;
@@ -787,7 +787,8 @@ describe('Home cards from a direct wake', () => {
     { id: '2', text: 'Path by the lake is clear', created_at: '2026-11-16T07:00:00Z' },
   ] });
   /** One Home look as production runs it: the real scheduler, budget, gateway, tool door and search tools. */
-  async function homeLook(replies: Reply[], search: { web: WebSearchProvider; x: typeof fetch }, ceiling?: number) {
+  async function homeLook(replies: Reply[], search: { web: WebSearchProvider; x: typeof fetch }, ceiling?: number,
+    readers: Parameters<typeof createPiHomeModel>[0]['readers'] = {}) {
     const signal = new AbortController().signal;
     const t = await setup(replies, { now: clock, brainTools: true, search });
     // X is off until Dan switches it on in Proactive; a Home look honours that switch like any wake.
@@ -800,7 +801,7 @@ describe('Home cards from a direct wake', () => {
       briefing: home.briefing, store: createHomeGenerationStore(backend), now: clock,
       model: createPiHomeModel({
         gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
-        route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true }, readers: {},
+        route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true }, readers,
       }),
     });
     const spent = () => t.proactive.spend.monthTotalOfKind('2026-11', 'home');
@@ -871,6 +872,49 @@ describe('Home cards from a direct wake', () => {
     expect(await t.generator.tick()).toMatchObject({ result: 'published' });
     expect(x).toHaveBeenCalledTimes(2);
     expect(await t.spent()).toBeCloseTo(t.modelDkk() + webSearchCreditDkk + 10 * xPostReadDkk, 3);
+  });
+
+  it('ends a look Dan stops mid-request: nothing published, sent work and lookups charged, no backoff, and a new request runs', async () => {
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web: { search: vi.fn<WebSearchProvider['search']>() }, x });
+    let hanging: AbortSignal | undefined;
+    replies.push(findSearch, lookups(['search_x', 'lake trail']), (_body, abort) => new Promise<Response>((_resolve, reject) => {
+      hanging = abort;
+      abort.addEventListener('abort', () => reject(abort.reason), { once: true });
+    }));
+    const running = t.generator.tick();
+    await vi.waitFor(() => expect(hanging).toBeDefined());
+    expect(await t.generator.stopRunning()).toBe(1);
+    expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+    expect(hanging!.aborted).toBe(true);
+    expect(t.home.saves).toEqual([]);
+    // Two answered requests, the estimate for the one cut off and the X posts already read.
+    const charged = await t.spent();
+    expect(charged).toBeCloseTo(t.modelDkk() + 2 * xPostReadDkk, 3);
+    expect(charged).toBeGreaterThan(2 * xPostReadDkk);
+    expect(await t.generator.status(t.signal)).toMatchObject({ run: 'idle', reservedDkk: 0 });
+    expect(await t.generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+    expect(t.sent).toHaveLength(3);
+
+    await t.home.briefing.refresh(t.signal);
+    replies.push(findSearch, () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toEqual({ result: 'published', trigger: 'manual' });
+    expect(t.home.saves.at(-1)).toEqual(['Time for the walk']);
+  });
+
+  it('records no spend or reservation when Stop arrives before the look sends anything', async () => {
+    let gathering = false;
+    const t = await homeLook([], { web: { search: vi.fn<WebSearchProvider['search']>() }, x: vi.fn<typeof fetch>() }, undefined,
+      { readIndexedContext: () => { gathering = true; return new Promise<never>(() => {}); } });
+    const running = t.generator.tick();
+    await vi.waitFor(() => expect(gathering).toBe(true));
+    expect(await t.generator.stopRunning()).toBe(1);
+    expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+    expect(t.sent).toHaveLength(0);
+    expect(t.home.saves).toEqual([]);
+    expect(await t.spent()).toBe(0);
+    expect(await t.generator.status(t.signal)).toMatchObject({ run: 'idle', spentDkk: 0, reservedDkk: 0 });
   });
 
   it('leaves an ordinary wake’s searches unmetered and its Home invitation unable to cite them', async () => {

@@ -180,7 +180,15 @@ export function createInboxNudgeHook(options: {
     const finished = (outcome: { status: string; reason?: string } | undefined) =>
       outcome?.status === 'done' || outcome?.reason === 'nothing_to_review';
 
-    const slot = await stage('review', () => options.pass(context).run(signal, 'slot'));
+    // Dan's Stop before anything was written leaves the review owed; after a write it is never replayed.
+    let wrote = false;
+    let slot: { ok: boolean; value?: Awaited<ReturnType<InboxNudgePass['run']>> };
+    try {
+      slot = await stage('review', () => options.pass(context).run(signal, 'slot', { onWrite: () => { wrote = true; } }));
+    } catch (error) {
+      if (context.ownerStop?.aborted && !wrote) return 'deferred';
+      throw error;
+    }
     if (slot.value?.status === 'uncertain') return 'uncertain';
     if (!slot.ok || !finished(slot.value)) return 'deferred';
     const result = slot.value?.status === 'done' ? 'done' : 'empty';

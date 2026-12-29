@@ -212,6 +212,17 @@ export type TaskControlResult =
 
 export interface TaskController {
   control(taskId: string, command: TaskControlCommand): Promise<TaskControlResult>;
+  /** For Dan's "Stop" (#2762): marks work already starting to be paused, and tells it apart from starts that begin later. */
+  pauseStarting?(): StartsAtStop;
+}
+
+export interface StartsAtStop {
+  /** Tasks whose start is under way; each is paused once it has a session. */
+  readonly starting: readonly string[];
+  /** The task returned by a queue claim under way at the Stop, or null when it returned none. It is paused too. */
+  readonly claimed: Promise<string | null>;
+  /** True for a task whose start began after the Stop, such as a queued one that took a freed slot. */
+  startedSince(taskId: string): boolean;
 }
 
 export type TaskEventHub = EventHub<TaskEventMessage>;

@@ -9,6 +9,7 @@ import { validateHtmlApp } from './html-artifact-validation.js';
 import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
+import { toolCancel } from './windows-origin.js';
 import { chatReplySession, deliverChatWindow, finalizeChatBlock, isCarPlayVisualTurn } from './chat-blocks.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
@@ -718,6 +719,9 @@ export function createWeatherModule(
         return { ...data, issuedAt, confirmation: `${shown}${gapNote(data)}` };
       }
       const sessionId = await chatReplySession(request);
+      // That lookup yields: a closed request or a stopped turn during it starts no job and saves nothing.
+      signal.throwIfAborted();
+      if (toolCancel.getStore()?.aborted) throw new ToolRefusal('This turn was stopped before the report started. Nothing was saved.');
       const ownerId = request.server.ownerObjectId;
       if (!workspaceItems) throw new ToolFailure('Weather result storage is unavailable.');
       const title = (location ? `Weather in ${location}` : 'Home weather forecast').slice(0, 80);

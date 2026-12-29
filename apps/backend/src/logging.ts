@@ -1022,6 +1022,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
       'daily_cap', 'paced', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'rejected', 'error', 'timeout',
       'internal', 'published', 'superseded', 'skipped', 'stale_before_dispatch', 'wake_running', 'not_staged', 'failed', 'cancelled',
+      'owner_stopped',
     ])) fields.reason = input.reason;
     if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
     if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {

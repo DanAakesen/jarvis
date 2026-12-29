@@ -25,6 +25,7 @@ export const isBrainFailureDetail = (value: unknown): value is string =>
 export const brainTickOutcomes = [
   'off', 'paused', 'no_sources', 'empty', 'spaced', 'daily_budget', 'daily_cap', 'paced', 'budget_exhausted', 'quiet_hours',
   'policy_changed', 'filtered', 'watches_unavailable', 'digest_reserved', 'waiting', 'route_blocked', 'claim_lost', 'done', 'reflected', 'failed',
+  'stopped',
 ] as const;
 export type BrainTickOutcome = (typeof brainTickOutcomes)[number];
 
@@ -52,6 +53,7 @@ export const brainLogReasons = [
   'action_receipt_stored', 'action_receipt_delivery_failed', 'action_receipt_abandoned',
   'held_outreach_returned', 'held_notice_sent', 'held_notice_failed', 'x_unread_notice_sent', 'x_unread_notice_failed',
   'claim_lost', 'reservation_release_failed', 'route_blocked', 'route_unreadable', 'route_paused', 'route_unsupported', 'route_changed', 'aborted', 'legacy_effect_unresolved',
+  'owner_stopped',
 ] as const;
 export type BrainLogReason = (typeof brainLogReasons)[number];
 

@@ -5,6 +5,7 @@ import { createConversationStore } from '../database/conversation-store.js';
 import { manualClock } from './live-foundry-fake.testkit.js';
 import { LIVE_INTERRUPTED_NOT_STARTED, LIVE_INTERRUPTED_STARTED, tellInterrupted, type LiveInterruption } from './live-interrupted.js';
 import { LIVE_SPEECH_QUIET_MS } from './live-spoken-replies.js';
+import { LIVE_STOP_CLOSED_MS } from './live-spoken-words.js';
 import type { LiveLedgerEntry } from './live-webrtc.js';
 import { closeParityWorlds, createParityWorld, savePressReplies, until, type ParityWorld } from './parity-world.testkit.js';
 
@@ -132,18 +133,9 @@ describe('a service restart keeps the one conversation', () => {
   it.each(['iPhone Live', 'Chat'] as const)('an action still running at the stop runs once, and %s is told it ran', async from => {
     const gate = Promise.withResolvers<void>();
     let runs = 0;
-    const slow = {
-      name: 'slow_action', description: 'Cancel the gym booking.',
-      inputSchema: { type: 'object' as const, properties: {}, additionalProperties: false },
-      execution: { defaultEffect: 'action' as const },
-      execute: async () => { runs += 1; await gate.promise; return { status: 'done' }; },
-    };
     const world = await createParityWorld({ live: true, continuity: true,
-      modules: () => [{ id: 'slow', tools: [slow], registerRoutes: async () => {} }] });
-    world.foundry.enqueue({ steps: [
-      { mcp: { tool: 'find_tools', args: { query: 'gym' } } },
-      { mcp: { tool: 'call_tool', args: { name: 'slow_action', arguments: {} } } },
-      { say: 'Cancelled.' }] });
+      modules: slowAction(async () => { runs += 1; await gate.promise; }) });
+    world.foundry.enqueue({ steps: act });
     const live = await world.openLive();
     live.say('Cancel the gym booking.');
     await until(() => runs === 1, 'the action');
@@ -162,6 +154,41 @@ describe('a service restart keeps the one conversation', () => {
     expect(sent.text).toContain('tools already run: slow_action:ok');
     expect(sent.text).toContain(LIVE_INTERRUPTED_STARTED);
     expect(runs).toBe(1);
+  }, 90_000);
+
+  it.each(['Windows Live', 'Chat'] as const)('an action Dan\'s Stop reached stays saved once through a restart, and %s is told it ran', async from => {
+    const clock = manualClock();
+    const gate = Promise.withResolvers<void>();
+    let runs = 0;
+    const world = await createParityWorld({ live: true, continuity: true, liveClock: clock,
+      modules: slowAction(async () => { runs += 1; await gate.promise; }) });
+    // History is replayed once it holds a reply of Jarvis's.
+    world.foundry.enqueue({ steps: [{ say: 'Noon.' }] });
+    world.foundry.enqueue({ steps: act });
+    const live = await world.openLive();
+    live.say('What time is it?');
+    await until(() => replies(world, live.sessionId).length === 1, 'the earlier answer');
+    live.say('Cancel the gym booking.');
+    await until(() => runs === 1, 'the action');
+    live.hear(' Stop.');
+    await until(() => { clock.advance(LIVE_STOP_CLOSED_MS); return live.outputs().length === 2; }, 'the Stop');
+    expect(live.device.state()).toBe('live');
+    gate.resolve();
+    await until(() => world.store.toolCalls.length === 1, 'the receipt');
+    await world.app.close();
+
+    const next = await createParityWorld({ live: true, continuity: true, restartOf: world });
+    next.foundry.enqueue({ steps: [{ say: 'It did.' }] });
+    if (from === 'Chat') await next.chat.turn('Did that go through?');
+    else (await next.openLive('windows')).say('Did that go through?');
+    await until(() => turns(next) === 1, 'the follow-up');
+    await arrive();
+
+    const sent = next.foundry.requests.find(request => request.kind === 'turn')!;
+    expect(sent.text).toContain('Dan (voice): "Cancel the gym booking." [tools already run: slow_action:ok]');
+    expect(sent.text).toContain('Dan (voice): "Stop."');
+    expect(sent.text).not.toContain(LIVE_INTERRUPTED_STARTED);
+    expect([runs, world.store.toolCalls.length, turns(next)]).toEqual([1, 1, 1]);
   }, 90_000);
 
   it.each(['iPhone Live', 'Windows Live', 'Chat'] as const)('keeps what was just said and marks what it cut off, for a follow-up from %s', async from => {

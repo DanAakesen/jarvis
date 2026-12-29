@@ -4,7 +4,7 @@ import type { PaidLookup } from '../../core/paid-lookup.js';
 import type { BriefingEvidence } from '../../home/briefing-evidence.js';
 import type { HomeModel, HomeQuote } from '../../home/generation.js';
 import type { ProactiveSettings } from '../../proactive/types.js';
-import type { PiBrainSelection, PiGateway } from '../gateway.js';
+import { untilAborted, type PiBrainSelection, type PiGateway } from '../gateway.js';
 import { directRequestBoundDkk, PI_WAKE_PREFLIGHT_USAGE, verifiedPiCostDkk, verifiedPiWakePreflightDkk } from '../pricing.js';
 import type { BrainRouteGate, BrainRoutePin } from './route.js';
 import type { BrainOptions } from './runner.js';
@@ -78,7 +78,12 @@ export function createPiHomeModel(options: PiHomeLookOptions): HomeModel {
       if (!pinned) return { dispatch: 'none' };
       const { pin, selection, pricingModel } = pinned;
       const at = options.now();
-      const sections = await context(at, assessment.evidence, signal);
+      const sections = await untilAborted(() => context(at, assessment.evidence, signal), signal).catch((error: unknown) => {
+        if (signal.aborted) return undefined;
+        throw error;
+      });
+      // Nothing has been sent while the context is gathered, so a look cancelled here costs nothing.
+      if (!sections) return { dispatch: 'none' };
       const budget = lookBudget(quote.worstCaseDkk, authorize);
       const result = await options.gateway.runBrain({
         runId, route: pin.route, ...(selection ? { directSelection: selection } : {}),

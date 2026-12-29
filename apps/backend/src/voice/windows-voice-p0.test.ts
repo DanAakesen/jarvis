@@ -912,7 +912,7 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     }
   });
 
-  it('never runs speculative pre-stop on transcription deltas during active scroll, and executes one-shot scroll stop when control_windows is selected', async () => {
+  it.each(['Stop scrolling', 'Stop'])('never runs speculative pre-stop on transcription deltas during active scroll, and stops it once when the final words are %j', async said => {
     const tabId = 'web-11111111-1111-4111-8111-111111111111';
     const grant = '44444444-4444-4444-8444-444444444444';
     const browserActs: Array<Record<string, unknown>> = [];
@@ -1003,12 +1003,12 @@ describe('P0 #2581 Windows Voice relay integration', () => {
     expect(classifyCalls).toBe(0);
     expect(browserActs).toHaveLength(0);
 
-    // Explicit control_windows call executes one-shot validated scroll stop and emits completed timing.
+    // A targeted stop is the model's control_windows call; a bare "Stop" is Stop all (#2762), so the host stops the scroll itself.
     harness.mai.send(JSON.stringify({
       type: 'conversation.item.input_audio_transcription.completed',
       event_id: 'itm-scroll-done',
       item_id: 'item-scroll',
-      transcript: 'Stop',
+      transcript: said,
     }));
     harness.upstream.send(JSON.stringify({
       type: 'response.done',
@@ -1025,6 +1025,16 @@ describe('P0 #2581 Windows Voice relay integration', () => {
         }],
       },
     }));
+    if (said === 'Stop') {
+      await until(() => harness.upstreamEvents.some(e => (e.item as { call_id?: string } | undefined)?.call_id === 'call-scroll'), 'control call answered');
+      await until(() => browserActs.length === 1, 'scroll stop executed');
+      expect(classifyCalls).toBe(0);
+      expect(browserActs).toEqual([{ tabId, snapshotId: 'snap-scroll-1', action: 'scroll', mode: 'stop' }]);
+      const answered = harness.upstreamEvents.find(e => (e.item as { call_id?: string } | undefined)?.call_id === 'call-scroll')!;
+      expect(JSON.parse((answered.item as { output: string }).output)).toMatchObject({ status: 'cancelled_before_dispatch' });
+      expect(harness.piTurns).toHaveLength(0);
+      return;
+    }
     await until(() => browserActs.length === 1 && harness.received.some((e) => e.type === 'jarvis.voice.control_timing'), 'scroll stop executed');
 
     expect(classifyCalls).toBe(1);
