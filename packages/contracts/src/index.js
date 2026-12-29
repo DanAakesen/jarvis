@@ -2771,9 +2771,60 @@ const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none']
 const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
 const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
 
+export const factoryTestVerdicts = Object.freeze(['approved', 'failed']);
+export const factoryTestReasons = Object.freeze(['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow']);
+export const factoryTestDeviceKeys = Object.freeze(['iphone', 'windows', 'watch', 'backend', 'other']);
+export const factoryWorkingStageKeys = Object.freeze(['coding', 'checks', 'review', 'release', 'other']);
+const testRevisionPattern = /^[A-Za-z0-9_-]{8,64}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function hasExactKeys(value, keys, optional = []) {
   return isObject(value) && keys.every((key) => Object.hasOwn(value, key)) &&
     Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
+}
+
+function isTestReasons(value) {
+  return Array.isArray(value) && value.length <= factoryTestReasons.length &&
+    value.every((reason) => factoryTestReasons.includes(reason)) && new Set(value).size === value.length;
+}
+
+function isOverviewTest(value) {
+  return hasExactKeys(value, ['revision'], ['try', 'expect', 'build']) && testRevisionPattern.test(value.revision) &&
+    (value.try === undefined || boundedString(value.try, 500, 1)) &&
+    (value.expect === undefined || boundedString(value.expect, 500, 1)) &&
+    (value.build === undefined || boundedString(value.build, 60, 1));
+}
+
+function isTestFeedback(value) {
+  return hasExactKeys(value, ['reasons'], ['note']) && isTestReasons(value.reasons) &&
+    (value.note === undefined || boundedString(value.note, 2000, 1)) &&
+    (value.reasons.length > 0 || value.note !== undefined);
+}
+
+function isCountRecord(value, keys) {
+  return hasExactKeys(value, keys) && keys.every((key) =>
+    Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 10_000);
+}
+
+const sumOf = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
+
+/** A verdict on one tested revision. Failed needs a reason or a note; approved takes neither. */
+export function isFactoryTestVerdictRequest(value) {
+  if (!hasExactKeys(value, ['project', 'revision', 'requestId', 'verdict', 'reasons'], ['note'])) return false;
+  if (!isTaskEventId(value.project) || typeof value.revision !== 'string' || !testRevisionPattern.test(value.revision) ||
+      typeof value.requestId !== 'string' || !uuidPattern.test(value.requestId) ||
+      !factoryTestVerdicts.includes(value.verdict) || !isTestReasons(value.reasons) ||
+      (value.note !== undefined && !boundedString(value.note, 2000))) return false;
+  return value.verdict === 'approved'
+    ? value.reasons.length === 0 && value.note === undefined
+    : value.reasons.length > 0 || (value.note ?? '').trim().length > 0;
+}
+
+export function isFactoryTestVerdictReceipt(value) {
+  return hasExactKeys(value, ['requestId', 'verdict', 'issue', 'project']) &&
+    typeof value.requestId === 'string' && uuidPattern.test(value.requestId) &&
+    factoryTestVerdicts.includes(value.verdict) && Number.isSafeInteger(value.issue) && value.issue > 0 &&
+    isTaskEventId(value.project);
 }
 
 function isOverviewStep(value, index) {
@@ -2795,9 +2846,13 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ], ['awaitingTest'])) return false;
+  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback'])) return false;
   // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
   if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
+  if (value.test !== undefined && (value.awaitingTest !== true || !isOverviewTest(value.test))) return false;
+  if (value.testVerdict !== undefined &&
+      (value.awaitingTest !== undefined || !factoryTestVerdicts.includes(value.testVerdict))) return false;
+  if (value.testFeedback !== undefined && (value.testVerdict !== 'failed' || !isTestFeedback(value.testFeedback))) return false;
   const { issue, pr, area } = value;
   return hasExactKeys(issue, ['number', 'url', 'title']) &&
     Number.isSafeInteger(issue.number) && issue.number > 0 &&
@@ -2831,7 +2886,7 @@ export function isFactoryOverview(value) {
   if (!hasExactKeys(value, [
     'project', 'generatedAt', 'reconciledAt', 'reason', 'stale', 'doneWindowHours', 'counts', 'items',
     'truncated', 'drift',
-  ])) return false;
+  ], ['testDevices', 'workingStages', 'workingFailing'])) return false;
   const { project, counts } = value;
   return hasExactKeys(project, ['id', 'repo']) &&
     isTaskEventId(project.id) &&
@@ -2848,6 +2903,14 @@ export function isFactoryOverview(value) {
     // The tests are part of needsDan; the rest of it are decisions.
     (counts.awaitingTest === undefined ||
       Number.isSafeInteger(counts.awaitingTest) && counts.awaitingTest >= 0 && counts.awaitingTest <= counts.needsDan) &&
+    // Totals by device and by stage are counted before the item list is cut.
+    (value.testDevices === undefined || isCountRecord(value.testDevices, factoryTestDeviceKeys) &&
+      sumOf(value.testDevices) === (counts.awaitingTest ?? 0)) &&
+    (value.workingStages === undefined || isCountRecord(value.workingStages, factoryWorkingStageKeys) &&
+      sumOf(value.workingStages) === counts.working) &&
+    (value.workingFailing === undefined || value.workingStages !== undefined &&
+      isCountRecord(value.workingFailing, factoryWorkingStageKeys) &&
+      factoryWorkingStageKeys.every((key) => value.workingFailing[key] <= value.workingStages[key])) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
