@@ -551,14 +551,16 @@ export class PcDispatcher {
 
   servesDesktop(command: PcCommand['name']): boolean { return this.desktop?.serves(command) === true; }
 
-  async execute(command: PcCommand, signal: AbortSignal, logger: PcTimingLogger): Promise<Record<string, unknown>> {
+  async execute(
+    command: PcCommand, signal: AbortSignal, logger: PcTimingLogger, windowOnly?: true,
+  ): Promise<Record<string, unknown>> {
     const startedAt = performance.now();
     let outcome: 'ok' | 'refused' | 'error' = 'error';
     // The older tray app is a different PC host, so a request from the Windows app never falls back to it.
     const host = this.desktop?.serves(command.name) ? 'desktop'
       : !windowsTurn.getStore() && this.legacy?.connected ? 'bridge' : undefined;
     try {
-      const result = await this.run(host, command, signal);
+      const result = await this.run(host, command, signal, windowOnly);
       outcome = 'ok';
       const turn = pcTurn.getStore();
       if (turn && sendsInput(command) && !scrolls(command)) (turn.inputs ??= []).push(typedText(command));
@@ -577,7 +579,9 @@ export class PcDispatcher {
     }
   }
 
-  private async run(host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal): Promise<Record<string, unknown>> {
+  private async run(
+    host: 'desktop' | 'bridge' | undefined, command: PcCommand, signal: AbortSignal, windowOnly?: true,
+  ): Promise<Record<string, unknown>> {
     this.desktop?.assertSameHost();
     // A request from the Windows app acts only on that computer: never on another PC host or the older tray app.
     const origin = windowsTurn.getStore();
@@ -598,7 +602,7 @@ export class PcDispatcher {
     if (ledger && (command.name === 'close_app' ||
         (command.name === 'browser_act' && command.arguments.action !== 'wait'))) ledger.runWindow = undefined;
     const reply = await desktop.request(
-      command.name, command.arguments, signal, actsOnPc(command) ? ledger?.userInputSince : undefined);
+      command.name, command.arguments, signal, actsOnPc(command) ? ledger?.userInputSince : undefined, windowOnly);
     if (isRecord(reply)) {
       if (typeof reply.userInput === 'number' && Number.isSafeInteger(reply.userInput) && reply.userInput >= 0)
         ledger?.observeUserInput(reply.userInput);
@@ -1857,9 +1861,11 @@ async function readWindowsObservation(
   onChromeTab?: (tab: { id: string; url: string; alone: boolean }) => void,
   // A run that goes on without a window id needs the whole list, to know whether only one tab can be in front.
   everyPage = onChromeTab !== undefined && !windowId,
+  // Only the app is wanted: the PC need not list the controls, and nothing else of the answer is kept.
+  windowOnly?: true,
 ): Promise<Record<string, unknown> & { application: string }> {
   const result = await pc.execute(
-    { name: source, arguments: windowId ? { windowId } : {} }, signal, logger);
+    { name: source, arguments: windowId ? { windowId } : {} }, signal, logger, windowOnly);
   try {
     if (typeof result.application !== 'string' ||
         !(source === 'uia_snapshot' ? validUiAutomationSnapshot(result) : validWindowCapture(result)))
@@ -1872,7 +1878,7 @@ async function readWindowsObservation(
       const tab = await readBrowserTarget(pc, undefined, signal, logger, everyPage);
       onChromeTab?.(tab);
     }
-    return source === 'window_capture' ? { application } : { ...result, application };
+    return source === 'window_capture' || windowOnly ? { application } : { ...result, application };
   } finally {
     if (source === 'window_capture' && typeof result.png === 'string') {
       Buffer.from(result.png, 'base64').fill(0);
@@ -1977,14 +1983,14 @@ function guardedPcActBridge(
   let shown: { id: string; url: string; alone: boolean } | undefined;
   let tab: string | undefined;
   let loneTab: string | undefined;
-  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal, takeover = true) =>
+  const read = (source: 'uia_snapshot' | 'window_capture', signal: AbortSignal, takeover = true, windowOnly?: true) =>
     readWindowsObservation(pc, source, signal, logger, windowId, strict() ? (found) => {
       shown = found;
       tab = found.id;
       startTab ??= found.id;
       if (found.id === startTab) startUrl = found.url;
       loneTab = found.alone ? found.id : undefined;
-    } : undefined, strict() && (!windowId || (!sent && expectedTab !== undefined))).then((result) => {
+    } : undefined, strict() && (!windowId || (!sent && expectedTab !== undefined)), windowOnly).then((result) => {
       seenWindow ||= windowId !== undefined;
       return result;
     }, (error: unknown) => refuseMoved(error, takeover));
@@ -2007,7 +2013,10 @@ function guardedPcActBridge(
   };
   // Each recheck uses the other native snapshot store, preserving the action's original binding.
   const checkWindow = async (signal: AbortSignal, source: 'uia_snapshot' | 'window_capture' = 'window_capture') => {
-    const current = await read(source, signal);
+    // A check uses only the app, so a named window not known to be Chrome need not list its controls.
+    const windowOnly = source === 'uia_snapshot' && isWindowId(windowId) && observedApplication !== undefined &&
+      observedApplication !== 'chrome' ? true : undefined;
+    const current = await read(source, signal, true, windowOnly);
     if (!observedApplication || current.application !== observedApplication) refuseApplication();
     await verifyDocument(current.application, signal);
     // One Chrome window shows many tabs, so the tab this run started on has to still be showing.

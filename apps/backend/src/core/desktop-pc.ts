@@ -57,7 +57,8 @@ export type DesktopPcFrame =
     event: 'pc-command';
     data: {
       id: string; command: string; arguments: Record<string, unknown>; expiresAt: number;
-      windowIdentity: true; tabIdentity: true; controlIdentity?: true; userInput: true; inputSince?: number;
+      windowIdentity: true; tabIdentity: true; controlIdentity?: true; windowOnly?: true; userInput: true;
+      inputSince?: number;
     };
   }
   | { event: 'pc-cancel'; data: { id: string } }
@@ -169,9 +170,12 @@ export class DesktopPcChannel {
 
   /**
    * Sends one command and resolves with the app's raw receipt body (`{type:'result',…}` or `{type:'error',…}`).
-   * With `inputSince` the app refuses it once Dan has used his mouse or keyboard after that count.
+   * With `inputSince` the app refuses it once Dan has used his mouse or keyboard after that count. `windowOnly` marks
+   * a `uia_snapshot` whose controls will be discarded; an app that ignores it lists them as usual.
    */
-  request(command: string, args: Record<string, unknown>, signal: AbortSignal, inputSince?: number): Promise<unknown> {
+  request(
+    command: string, args: Record<string, unknown>, signal: AbortSignal, inputSince?: number, windowOnly?: true,
+  ): Promise<unknown> {
     const blocked = windowsActionsBlockedTurn.getStore();
     if (blocked && (!this.host || this.host.owner.toLowerCase() === blocked.ownerId.toLowerCase())) {
       assertWindowsActionsAllowed(blocked.ownerId);
@@ -187,7 +191,9 @@ export class DesktopPcChannel {
       event: 'pc-command',
       data: {
         id, command, arguments: args, expiresAt: Date.now() + this.timeoutMs, windowIdentity: true, tabIdentity: true,
+        // Kept beside windowOnly, so an app that ignores that one keeps its memory of same-name controls.
         ...(command === 'uia_snapshot' ? { controlIdentity: true as const } : {}),
+        ...(windowOnly ? { windowOnly } : {}),
         userInput: true, ...(inputSince === undefined ? {} : { inputSince }),
       },
     };
