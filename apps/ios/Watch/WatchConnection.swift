@@ -191,15 +191,15 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         _ = await (health, dashboard)
         await flushTaskQueue()
     }
-    /// Sends completions tapped in the Smart Stack, only once the iPhone has confirmed it is signed in. Each keeps its
-    /// request id until a confirmed answer, so the iPhone's duplicate check never completes a task twice.
+    /// Sends completions tapped in the Smart Stack, only once the iPhone has confirmed it is signed in. An unanswered
+    /// one is sent again with its request id; the server takes it only while the tapped line is unchanged.
     func flushTaskQueue() async {
         guard !flushingQueue, reachable, sessionConfirmed, !isSignedOut, let queue = WatchTaskDoneQueue.appGroup() else { return }
         flushingQueue = true
         defer { flushingQueue = false }
         let epoch = cacheGeneration
         var completed = false
-        for entry in queue.entries() where entry.state != .failed {
+        for entry in queue.entries() where entry.isPending {
             guard epoch == cacheGeneration, reachable else { break }
             guard let request = try? entry.request() else { queue.remove(entry.id); continue }
             // Marked before sending: a send cut off by the system is then treated as unconfirmed.
@@ -210,12 +210,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             let result: Result<WatchReply, Error>
             do { result = .success(try await self.request(request)) } catch { result = .failure(error) }
             guard epoch == cacheGeneration else { return }
-            let outcome = WatchTaskDoneResult.classify(result, task: entry.task)
-            var stillOpen: Bool?
-            if outcome == .changed && entry.state == .uncertain {
-                do { stillOpen = try await loadTask(id: entry.id) != nil } catch { stillOpen = nil }
-            }
-            if let next = entry.after(outcome, stillOpen: stillOpen) {
+            if let next = entry.after(WatchTaskDoneResult.classify(result, task: entry.task)) {
                 try? queue.save(next)
             } else {
                 queue.remove(entry.id)

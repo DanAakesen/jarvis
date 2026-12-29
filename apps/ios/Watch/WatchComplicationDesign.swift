@@ -618,14 +618,8 @@ struct WatchNextTaskCardView: View {
             case .waiting(let state):
                 status(state == .uncertain ? "Not confirmed yet. Jarvis retries." : "Not sent yet. Sends when Jarvis runs.",
                        color: palette.inkMuted)
-            case .failed:
-                HStack(spacing: FaceMetrics.itemGap) {
-                    status("Not done. Check Tasks.", color: palette.critical)
-                    if let task = card.task {
-                        Button(intent: WatchTaskFailureDismissIntent(taskID: task.id)) { WatchCardButtonLabel(title: "OK") }
-                            .buttonStyle(.plain)
-                    }
-                }
+            case .unconfirmed: stopped("Couldn't confirm. Check Tasks.", color: palette.caution)
+            case .failed: stopped("Not done. Check Tasks.", color: palette.critical)
             case .nothing:
                 status("No tasks due", color: palette.inkMuted)
             case .unknown:
@@ -644,6 +638,17 @@ struct WatchNextTaskCardView: View {
 
     private func status(_ text: String, color: Color) -> some View {
         Text(text).font(WatchGlanceType.text(11)).foregroundStyle(color).lineLimit(2)
+    }
+
+    /// A tap that will not be sent again, until Dan has seen it.
+    private func stopped(_ text: String, color: Color) -> some View {
+        HStack(spacing: FaceMetrics.itemGap) {
+            status(text, color: color)
+            if let task = card.task {
+                Button(intent: WatchTaskFailureDismissIntent(taskID: task.id)) { WatchCardButtonLabel(title: "OK") }
+                    .buttonStyle(.plain)
+            }
+        }
     }
 }
 
