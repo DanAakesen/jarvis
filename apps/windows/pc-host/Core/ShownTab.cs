@@ -21,8 +21,10 @@ internal interface ITabbedWindow<T>
     // no place among their children, such as .NET Windows Forms.
     Func<string>? Selection(T tabList) => null;
     // Tab controls that are windows of their own, at any depth. Some apps list a page only inside its tab, where the
-    // search does not go, such as .NET Framework.
-    IEnumerable<T> TabListWindows => [];
+    // search does not go, such as .NET Framework. Not all when they could not be found in time.
+    (IEnumerable<T> Lists, bool All) TabListWindows(CancellationToken cancellationToken) => ([], true);
+    // The tab controls on the page inside a shown tab of a list, where the page is no window, such as WPF's.
+    (IEnumerable<T> Lists, bool All) TabListsIn(T tabList, T tab, CancellationToken cancellationToken) => ([], true);
     string Identify(T element);
 }
 
@@ -65,7 +67,9 @@ internal static class ShownTab
         {
             try
             {
-                foreach (var tabList in window.TabListWindows) AddSelection(window, tabList, lists, listed);
+                var (windows, all) = window.TabListWindows(cancellationToken);
+                partial |= !all;
+                foreach (var tabList in windows) AddSelection(window, tabList, lists, listed, cancellationToken);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -79,7 +83,19 @@ internal static class ShownTab
             try
             {
                 var kind = window.Kind(item.Element);
-                if (kind == TabElement.Tab) tabs.Add((item.Element, window.IsSelected(item.Element)));
+                if (kind == TabElement.Tab)
+                {
+                    var selected = window.IsSelected(item.Element);
+                    tabs.Add((item.Element, selected));
+                    // The page the shown tab has inside it can hold tabs of its own, where the search does not go.
+                    if (selected && readTabLists)
+                    {
+                        var (inside, all) = window.TabListsIn(item.Parent, item.Element, cancellationToken);
+                        partial |= !all;
+                        foreach (var tabList in inside)
+                            AddSelection(window, tabList, lists, listed, cancellationToken);
+                    }
+                }
                 else if (kind == TabElement.Document)
                 {
                     // Directly under the window are the documents of tabs that are not showing.
@@ -87,7 +103,8 @@ internal static class ShownTab
                 }
                 else if (kind != TabElement.TabList || readTabLists)
                 {
-                    if (kind == TabElement.TabList) AddSelection(window, item.Element, lists, listed);
+                    if (kind == TabElement.TabList)
+                        AddSelection(window, item.Element, lists, listed, cancellationToken);
                     foreach (var child in window.Children(item.Element))
                     {
                         if (queued == MaxSearched || window.OutOfTime)
@@ -109,12 +126,16 @@ internal static class ShownTab
     }
 
     private static void AddSelection<T>(ITabbedWindow<T> window, T tabList,
-        List<(Func<string> Read, string Held)> lists, ISet<string> listed)
+        List<(Func<string> Read, string Held)> lists, ISet<string> listed, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            if (listed.Add(window.Identify(tabList)) && window.Selection(tabList) is { } read)
-                lists.Add((read, read()));
+            var id = window.Identify(tabList);
+            if (listed.Contains(id) || window.Selection(tabList) is not { } read) return;
+            lists.Add((read, read()));
+            // Only a list that was read counts, so one that failed is tried again where it is met again.
+            listed.Add(id);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {

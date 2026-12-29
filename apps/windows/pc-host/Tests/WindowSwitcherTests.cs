@@ -2118,15 +2118,107 @@ public sealed partial class WindowSwitcherTests
         var second = new Element { IsTab = true };
         var shown = first;
         var inner = new Element(children: [first, second]) { IsTabList = true, Selection = () => [shown] };
-        var outer = new Element(children: [inner]) { IsTab = true, Selected = true };
-        Element root = new(children: [new(children: [outer]) { IsTabList = true, Selection = () => [outer] }]);
-        var window = new FakeTabbedWindow(() => "Editor") { OutOfTime = outOfTime, TabListWindows = [inner] };
+        var page = new Element(children: [inner]);
+        var outer = new Element(children: [page]) { IsTab = true, Selected = true };
+        Element root = new(children:
+            [new(children: [outer]) { IsTabList = true, IsWindow = true, Selection = () => [outer] }]);
+        var window = new FakeTabbedWindow(() => "Editor") { OutOfTime = outOfTime, Windows = [inner] };
         var held = ShownTab.Hold(window, root, default)!;
 
         if (switched) shown = second;
 
         Assert.Equal(!switched, held());
     }
+
+    // WPF has the page inside the shown tab and no window for it.
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("inner switched", false)]
+    [InlineData("deeper switched", false)]
+    [InlineData("outer switched", false)]
+    public void ShownTab_TabControlsInsideTheShownPage_AreHeld(string change, bool same)
+    {
+        var deep = new Element { IsTab = true };
+        var deeper = new Element { IsTab = true };
+        var deepShown = deep;
+        var deepest = new Element(children: [deep, deeper]) { IsTabList = true, Selection = () => [deepShown] };
+        var first = new Element(children: [new(children: [deepest])]) { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        var innerShown = first;
+        var inner = new Element(children: [first, second]) { IsTabList = true, Selection = () => [innerShown] };
+        var outer = new Element(children: [new(), new(children: [inner])]) { IsTab = true, Selected = true };
+        var other = new Element { IsTab = true };
+        var outerShown = outer;
+        Element root = new(children:
+            [new(children: [outer, other]) { IsTabList = true, Selection = () => [outerShown] }]);
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), root, default)!;
+
+        if (change == "inner switched") innerShown = second;
+        if (change == "deeper switched") deepShown = deeper;
+        if (change == "outer switched") outerShown = other;
+
+        Assert.Equal(same, held());
+    }
+
+    [Fact]
+    public void ShownTab_WhenAPageCannotBeAskedInTime_HoldsTheTitle()
+    {
+        var tab = new Element { IsTab = true, Selected = true };
+        Element root = new(children: [new(children: [tab]) { IsTabList = true }]);
+        var title = "Editor";
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => title) { SlowPages = true }, root, default)!;
+
+        title = "Editor - 2";
+
+        Assert.False(held());
+    }
+
+    [Fact]
+    public void ShownTab_ATabListThatFailedToReadIsReadWhereItIsMetAgain()
+    {
+        var first = new Element { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        var shown = first;
+        var reads = 0;
+        var list = new Element(children: [first, second])
+        {
+            IsTabList = true,
+            Selection = () => reads++ == 0 ? throw new InvalidOperationException("Not yet.") : [shown],
+        };
+        var held = ShownTab.Hold(
+            new FakeTabbedWindow(() => "Editor") { Windows = [list] }, new Element(children: [list]), default)!;
+        Assert.True(held());
+
+        shown = second;
+
+        Assert.False(held());
+    }
+
+    [Theory]
+    // Out of time already, so listing the whole desktop for a zero handle would show as not all read.
+    [InlineData("no window", true)]
+    [InlineData("desktop", false)]
+    public void TabWindows_AreOnlySoughtInsideAGivenWindowAndInTime(string root, bool all)
+    {
+        var (handles, read) = WindowsUiAutomationProvider.TabWindows(
+            root == "no window" ? IntPtr.Zero : GetDesktopWindow(), () => true, default);
+
+        Assert.Empty(handles);
+        Assert.Equal(all, read);
+    }
+
+    [Fact]
+    public void TabWindows_StopsWhenCancelled()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            WindowsUiAutomationProvider.TabWindows(GetDesktopWindow(), () => false, stop.Token));
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetDesktopWindow();
 
     [Fact]
     public void ShownTab_ATabControlFoundByItsWindowAndBySearch_IsReadOnce()
@@ -2135,7 +2227,7 @@ public sealed partial class WindowSwitcherTests
         var tab = new Element { IsTab = true, Selected = true };
         var list = new Element(children: [tab]) { IsTabList = true, Selection = () => { reads++; return [tab]; } };
         var held = ShownTab.Hold(
-            new FakeTabbedWindow(() => "Editor") { TabListWindows = [list] }, new Element(children: [list]), default)!;
+            new FakeTabbedWindow(() => "Editor") { Windows = [list] }, new Element(children: [list]), default)!;
         Assert.Equal(1, reads);
 
         Assert.True(held());
@@ -2149,7 +2241,7 @@ public sealed partial class WindowSwitcherTests
         Element root = new(children: [new(children: [tab]) { IsTabList = true }]);
         var gone = Enumerable.Range(0, 1)
             .Select<int, Element>(_ => throw new InvalidOperationException("The window is gone."));
-        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor") { TabListWindows = gone }, root, default)!;
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor") { Windows = gone }, root, default)!;
 
         tab.Selected = false;
 
@@ -2213,6 +2305,8 @@ public sealed partial class WindowSwitcherTests
         public bool Closed { get; set; }
         public bool IsTab { get; init; }
         public bool IsTabList { get; init; }
+        // A tab control that is a window of its own, as in .NET Framework.
+        public bool IsWindow { get; init; }
         // What a tab list says is selected, when it says anything.
         public Func<Element[]>? Selection { get; init; }
         // Set for a "new tab" button: what pressing it does.
@@ -2270,7 +2364,18 @@ public sealed partial class WindowSwitcherTests
             ? () => string.Join(',', selected().Select(item => item.Id))
             : null;
         public string Identify(Element element) => element.Id;
-        public IEnumerable<Element> TabListWindows { get; init; } = [];
+        public IEnumerable<Element> Windows { get; init; } = [];
+        public (IEnumerable<Element> Lists, bool All) TabListWindows(CancellationToken cancellationToken) =>
+            (Windows, true);
+        // Set when the page inside a tab cannot be asked in time.
+        public bool SlowPages { get; init; }
+        public (IEnumerable<Element> Lists, bool All) TabListsIn(
+            Element tabList, Element tab, CancellationToken cancellationToken) =>
+            SlowPages ? ([], false)
+            : tabList.IsWindow ? ([], true)
+            : (Inside(tab).Where(element => element.IsTabList), true);
+        private static IEnumerable<Element> Inside(Element element) =>
+            element.Children.SelectMany(child => Inside(child).Prepend(child));
     }
 
     // Notepad's window: its tabs, the "new tab" button and the one editor in sight, which shows the selected tab.

@@ -32,7 +32,10 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
             ScrollPattern.Pattern]);
     private static readonly CacheRequest TabFacts = Fetching(
         [AutomationElement.ControlTypeProperty, AutomationElement.AutomationIdProperty,
-            AutomationElement.IsOffscreenProperty], []);
+            AutomationElement.IsOffscreenProperty, AutomationElement.NativeWindowHandleProperty,
+            AutomationElement.RuntimeIdProperty], []);
+    // Holds taken for pictures and readings share it, so at most one app at a time is left to answer late.
+    private static readonly BoundedCall TabQueries = new();
 
     // A window's own element is identified by that window's handle. Its fragments carry more than the handle.
     private static string? OwnWindow(AutomationElement element) =>
@@ -174,36 +177,65 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
         public string Identify(AutomationElement element) => string.Join('.', element.GetRuntimeId());
 
-        // Only those in sight: one on a page that is not showing cannot change what shows.
-        public IEnumerable<AutomationElement> TabListWindows
+        public (IEnumerable<AutomationElement> Lists, bool All) TabListWindows(CancellationToken cancellationToken)
         {
-            get
+            var (handles, all) = TabWindows(
+                new IntPtr(window.Current.NativeWindowHandle), () => OutOfTime, cancellationToken);
+            var lists = new List<AutomationElement>();
+            foreach (var handle in handles)
             {
-                var found = new List<IntPtr>();
-                var name = new StringBuilder(128);
-                _ = EnumChildWindows(window.Current.NativeWindowHandle, (child, _) =>
+                cancellationToken.ThrowIfCancellationRequested();
+                if (OutOfTime) return (lists, false);
+                try
                 {
-                    // The common tab control, also under the class names Windows Forms gives it.
-                    if (GetClassName(child, name, name.Capacity) > 0 &&
-                        name.ToString().Contains("SysTabControl32", StringComparison.Ordinal) && IsWindowVisible(child))
-                        found.Add(child);
-                    return true;
-                }, IntPtr.Zero);
-                foreach (var handle in found)
+                    lists.Add(AutomationElement.FromHandle(handle));
+                }
+                catch (ElementNotAvailableException)
                 {
-                    AutomationElement element;
-                    try
-                    {
-                        element = AutomationElement.FromHandle(handle);
-                    }
-                    catch (ElementNotAvailableException)
-                    {
-                        continue;
-                    }
-                    yield return element;
                 }
             }
+            return (lists, all);
         }
+
+        public (IEnumerable<AutomationElement> Lists, bool All) TabListsIn(
+            AutomationElement tabList, AutomationElement tab, CancellationToken cancellationToken)
+        {
+            // A tab control that is a window has windows for pages, so its pages' tab controls are among the windows.
+            if (!ReferenceEquals(tabList, window) && Facts(tabList).ControlType == ControlType.Tab &&
+                OwnWindow(tabList) is not null)
+                return ([], true);
+            var left = TabSearchLimit - _started.Elapsed;
+            if (left <= TimeSpan.Zero) return ([], false);
+            // One request, which a WPF app answers from within its own process.
+            var found = TabQueries.Try(() => tab.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Tab))
+                .Cast<AutomationElement>().ToArray(), left, cancellationToken);
+            return found is null ? ([], false) : (found, true);
+        }
+    }
+
+    /// <summary>
+    /// The visible common tab controls inside a window, also under the class names Windows Forms gives them. Only those
+    /// in sight: one on a page that is not showing cannot change what shows. Not all when time ran out.
+    /// </summary>
+    internal static (IReadOnlyList<IntPtr> Handles, bool All) TabWindows(
+        IntPtr root, Func<bool> outOfTime, CancellationToken cancellationToken)
+    {
+        // Without a window of its own, zero would list every window on the desktop.
+        if (root == IntPtr.Zero) return ([], true);
+        var found = new List<IntPtr>();
+        var name = new StringBuilder(128);
+        var all = true;
+        _ = EnumChildWindows(root, (child, _) =>
+        {
+            if (cancellationToken.IsCancellationRequested || outOfTime()) return all = false;
+            if (GetClassName(child, name, name.Capacity) > 0 &&
+                name.ToString().Contains("SysTabControl32", StringComparison.Ordinal) && IsWindowVisible(child))
+                found.Add(child);
+            return true;
+        }, IntPtr.Zero);
+        cancellationToken.ThrowIfCancellationRequested();
+        return (found, all);
     }
 
     private UiAutomationView? Read(CancellationToken cancellationToken, bool holdTabs)
