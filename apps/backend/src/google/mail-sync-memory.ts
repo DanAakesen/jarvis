@@ -17,6 +17,8 @@ const clone = <T>(value: T): T => structuredClone(value);
 export function matchesThread(thread: MirrorThread, query: ThreadQuery): boolean {
   const labels = new Set(thread.summary.labelIds);
   if (!query.labels.every(l => labels.has(l)) || query.notLabels.some(l => labels.has(l))) return false;
+  const without = query.anyMessageWithout;
+  if (without && !thread.messages.some(m => !m.labelIds.some(l => without.includes(l)))) return false;
   if (query.needsReply !== undefined && thread.needsReply !== query.needsReply) return false;
   if (query.waiting !== undefined && thread.waiting !== query.waiting) return false;
   if (query.hasAttachment !== undefined && thread.summary.hasAttachments !== query.hasAttachment) return false;
@@ -72,6 +74,13 @@ export function memoryMailSyncStore(): MailSyncStore {
           messages: new Map(t.messages.map(m => [m.messageId, { historyId: m.historyId, state: m.state }])) });
       }
       return out;
+    },
+    async unreadLabels(id, ids) {
+      const a = need(id);
+      return new Map(ids.flatMap(threadId => {
+        const unread = a.threads.get(threadId)?.messages.map(m => m.labelIds).filter(l => l.includes('UNREAD')) ?? [];
+        return unread.length ? [[threadId, clone(unread)] as const] : [];
+      }));
     },
     async stamp(id, ids, sweep) { const a = need(id); for (const t of ids) { const row = a.threads.get(t); if (row) row.sweep = sweep; } },
     async put(id, thread, sweep) { const a = need(id); a.threads.set(thread.threadId, { ...clone(thread), sweep }); log(a, thread.threadId, false); },
