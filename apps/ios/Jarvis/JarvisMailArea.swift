@@ -80,7 +80,7 @@ struct JarvisMailArea: View {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: JarvisMailAreaMetrics.refreshEvery)
-                if !Task.isCancelled { await store.reload() }
+                if !Task.isCancelled { await store.sync() }
             }
         }
         .task {

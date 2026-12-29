@@ -93,6 +93,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public private(set) var isPartialSearch = false
     public private(set) var savedAt: Date?
     public private(set) var labels: [JarvisMailLabel] = []
+    /// Unread messages per label as Gmail counts them. A label it could not count is absent, never zero.
     public private(set) var unreadCounts: [String: Int] = [:]
     public private(set) var needsReplyCount: Int?
     /// Summarize is confirming the shown message before it goes to Chat.
@@ -135,6 +136,14 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var detailOrder: [String] = []
     @ObservationIgnored private var markedOpening: UUID?
     @ObservationIgnored private var readIntents: [String: Int] = [:]
+    /// Moves when a change of Dan's settles or the account changes; a counts read asked before that is dropped.
+    @ObservationIgnored private var countsVersion = 0
+    /// The read on its way for `countsVersion`, shared by everything that asks meanwhile.
+    @ObservationIgnored private var labelsRead: (version: Int, task: Task<Void, Never>)?
+    /// Changes of Dan's that move counts and have not settled.
+    @ObservationIgnored private var countingChanges: Set<UUID> = []
+    /// A change has settled since the counts were read, so those held are wrong until a read succeeds.
+    @ObservationIgnored private var countsOutdated = false
     /// The load of the open conversation, including its read mark.
     @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored var heldComposers: [String: JarvisMailComposer] = [:]
@@ -192,10 +201,15 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if adapter == nil {
             await connect()
         } else {
-            await reload()
+            await sync()
             await recoverSends()
             await flushDrafts()
         }
+    }
+
+    /// The open page's sync: the list, then Gmail's own unread counts, so a change made elsewhere shows.
+    public func sync() async {
+        if await reload() { await loadLabels() }
     }
 
     public func connect() async {
@@ -368,13 +382,53 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         await reload()
     }
 
+    /// Folder and label names, and the unread messages Gmail counts for each. A read asked before a change of Dan's
+    /// settled is dropped.
     public func loadLabels() async {
         guard let adapter else { return }
+        if let read = labelsRead, read.version == countsVersion { return await read.task.value }
+        let version = countsVersion
         let run = generation
-        guard let list = try? await adapter.labels(), run == generation else { return }
+        let task = Task { @MainActor [weak self] in
+            let list = try? await adapter.labels()
+            guard let self, run == self.generation, version == self.countsVersion else { return }
+            self.land(list)
+        }
+        labelsRead = (version, task)
+        await task.value
+        if labelsRead?.task == task { labelsRead = nil }
+    }
+
+    private func land(_ list: [JarvisMailLabel]?) {
+        guard let list else {
+            // A number from before Dan's change would be wrong, so none is shown.
+            if countsOutdated { unreadCounts = [:] }
+            return
+        }
+        countsOutdated = false
         labels = list.filter { $0.type == .user }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         unreadCounts = Dictionary(list.compactMap { label in label.unread.map { (label.id, $0) } },
                                   uniquingKeysWith: { _, new in new })
+    }
+
+    /// Changes that move Gmail's unread counts.
+    private static let countedActions: Set<JarvisMailAction> = [
+        .read, .unread, .archive, .inbox, .spam, .unspam, .trash, .restore,
+    ]
+
+    /// Reads Gmail's counts once, when the last change on its way has settled. They are never worked out from the
+    /// rows, which hold conversations, not messages.
+    private func recounting(_ change: Task<Void, Never>) -> Task<Void, Never> {
+        let id = UUID()
+        countingChanges.insert(id)
+        return Task { @MainActor [weak self] in
+            await change.value
+            // Gone after sign-out or an account switch.
+            guard let self, self.countingChanges.remove(id) != nil else { return }
+            self.countsVersion += 1
+            self.countsOutdated = true
+            if self.countingChanges.isEmpty { await self.loadLabels() }
+        }
     }
 
     /// Only a complete answer is counted; otherwise no number is shown.
@@ -455,9 +509,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         for target in targets { record(change, on: target.row) }
         apply(change, to: Set(threads))
         selection = nil
-        return enqueue(threads) { [weak self] in
+        let committed = enqueue(threads) { [weak self] in
             await self?.commit(action, labelId: labelId, targets: targets, adapter: adapter)
         }
+        return Self.countedActions.contains(action) ? recounting(committed) : committed
     }
 
     /// Reverses one change with exactly the revisions its results returned. A later change is never overwritten.
@@ -470,9 +525,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             effects[target.row.threadId] = nil
             reinsert(target)
         }
-        return enqueue(record.targets.map(\.row.threadId)) { [weak self] in
+        return recounting(enqueue(record.targets.map(\.row.threadId)) { [weak self] in
             await self?.commitUndo(record, adapter: adapter)
-        }
+        })
     }
 
     private func commitUndo(_ record: Undo, adapter: any JarvisMailAdapter) async {
@@ -700,17 +755,12 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     private func apply(_ change: JarvisMailLabelChange, to threads: Set<String>) {
-        var unreadDelta = 0
         rows = rows.compactMap { row in
             guard threads.contains(row.threadId) else { return row }
             var next = row
             next.labelIds = change.applied(to: row.labelIds)
-            let wasCounted = row.isUnread && row.labelIds.contains("INBOX")
-            let isCounted = next.isUnread && next.labelIds.contains("INBOX")
-            if wasCounted != isCounted { unreadDelta += isCounted ? 1 : -1 }
             return next.belongs(to: place) ? next : nil
         }
-        if unreadDelta != 0, let unread = unreadCounts["INBOX"] { unreadCounts["INBOX"] = max(0, unread + unreadDelta) }
         if let current = conversation, threads.contains(current.threadId) {
             conversation?.row.labelIds = change.applied(to: current.row.labelIds)
         }
@@ -839,7 +889,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     private func markRead(_ detail: JarvisMailDetail, authoritative: Bool, adapter: any JarvisMailAdapter) async {
         let id = detail.thread.threadId
         let intent = readIntents[id, default: 0]
-        await enqueue([id]) { [weak self] in
+        await recounting(enqueue([id]) { [weak self] in
             guard let self, self.readIntents[id, default: 0] == intent else { return }
             let row = self.conversation?.threadId == id ? self.conversation!.row : JarvisMailRow(detail.thread)
             var expected = detail.thread.revision
@@ -872,7 +922,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 if Self.isNetwork(error) { self.isOffline = true }
                 if (error as? JarvisMailError)?.outcomeUnknown == true { self.outdated.insert(id) }
             }
-        }.value
+        }).value
     }
 
     private func confirmRead(_ row: JarvisMailRow, intent: Int) {
@@ -1037,6 +1087,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         query = nil
         labels = []
         unreadCounts = [:]
+        countsVersion += 1
+        labelsRead = nil
+        countingChanges = []
+        countsOutdated = false
         needsReplyCount = nil
         savedAt = nil
         notice = nil
