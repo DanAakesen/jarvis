@@ -1221,11 +1221,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset.map((row) => row.text);
     },
 
-    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, excludeLiveTranscripts = false, submissionOwner, maxBytes }) {
+    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, excludeLiveTranscripts = false, submissionOwner, maxBytes,
+      omitBlocks = false }) {
       if (sessionId !== undefined) validateRuntimeSessionId(sessionId);
       const result = await databaseReadRequest(pool)
         .input('take', sql.Int, limit + 1)
         .input('maxBytes', sql.BigInt, maxBytes ?? null)
+        .input('omitBlocks', sql.Bit, omitBlocks)
         .input('beforeId', sql.BigInt, before === undefined ? null : BigInt(before))
         .input('sessionId', sql.BigInt, sessionId === undefined ? null : BigInt(sessionId))
         .input('excludeRuntimeTests', sql.Bit, excludeRuntimeTests)
@@ -1270,7 +1272,13 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           INSERT INTO @history (id, session_id, channel, language, role, live_transcript, source_item_id, text, model, interrupted, voice_minutes, metadata, at)
           SELECT m.id, m.jarvis_session_id, s.channel, COALESCE(m.language, s.language) AS language,
             m.role, kept.live_transcript, m.source_item_id, m.text, m.model, m.interrupted,
-            voice_usage.voice_minutes, m.metadata, m.at
+            voice_usage.voice_minutes,
+            -- Only the two top-level keys go; a JSON NULL removes a key. Everything else in metadata is kept as stored.
+            -- CK_messages_metadata already guarantees JSON, and ISJSON here would parse every large row a second time.
+            CASE WHEN @omitBlocks = 1 AND (@excludeLiveTranscripts = 0 OR s.channel <> N'voice')
+              THEN JSON_MODIFY(JSON_MODIFY(m.metadata, '$.blocks', NULL), '$.nativeResults', NULL)
+              ELSE m.metadata END,
+            m.at
           FROM @page AS kept
           INNER JOIN dbo.messages AS m ON m.id = kept.id
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id

@@ -1099,7 +1099,7 @@ async function previousMessageId(
 ): Promise<string | undefined> {
   const store = request.server?.conversationStore;
   if (!store) return undefined;
-  const { messages: [previous] } = await store.getHistory({ sessionId, before: messageId, limit: 1 });
+  const { messages: [previous] } = await store.getHistory({ sessionId, before: messageId, limit: 1, omitBlocks: true });
   return previous?.id;
 }
 

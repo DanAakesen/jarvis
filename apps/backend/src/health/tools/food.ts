@@ -284,7 +284,7 @@ async function resolveInteractivePhotoTarget(
   }
   let historyMessages: readonly ConversationMessage[];
   try {
-    const history = await request.server.conversationStore.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+    const history = await request.server.conversationStore.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20, omitBlocks: true });
     historyMessages = history?.messages ?? [];
   } catch (error) {
     if (signal.aborted || (error instanceof Error && error.name === 'AbortError')) throw error;
@@ -568,7 +568,8 @@ export function healthFoodTool(
         if (!interactivePi) {
           let previousPhoto: FoodSourceMessage | undefined;
           if (!photoSource && !energyTextPattern.test(source.text)) {
-            const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+            const history = await request.server.conversationStore?.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20,
+              omitBlocks: true });
             const previous = (history?.messages ?? [])
               .filter(m => m.role === 'dan' && m.sessionId === source.sessionId && /^[1-9]\d{0,18}$/u.test(m.id) && BigInt(m.id) < BigInt(source.id))
               .sort((a, b) => BigInt(a.id) < BigInt(b.id) ? 1 : -1)[0];

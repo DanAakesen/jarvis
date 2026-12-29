@@ -446,6 +446,100 @@ describe('conversation blocks in the message store', () => {
     expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
   });
 
+  it('gives internal readers the same History without blocks and native results, which SQL does not send', async () => {
+    const owner = randomUUID();
+    const store = createConversationStore(pool);
+    const sent: { metadata: string | null }[] = [];
+    const reader = createConversationStore({ request: () => {
+      const request = pool.request();
+      const query = request.query.bind(request) as (command: string) => Promise<sql.IResult<unknown>>;
+      request.query = (async (command: string) => {
+        const result = await query(command);
+        sent.splice(0, sent.length, ...(result.recordsets as unknown as typeof sent[])[0]!);
+        return result;
+      }) as typeof request.query;
+      return request;
+    } } as unknown as sql.ConnectionPool);
+
+    const voice = await store.createSession({ channel: 'voice', language: 'en', ownerObjectId: owner });
+    const booking = (await store.addMessage({ sessionId: voice.id, role: 'dan', text: 'Book both events', model: null }))!;
+    await createToolCallStore(pool).record({ messageId: booking.id, tool: 'calendar_create_events', arguments: {},
+      result: { activityStatus: 'partial' }, outcome: 'error' });
+    const app = { ownerObjectId: owner, conversationStore: store, nowEventHub: { publish: () => {} } };
+    await archiveVoiceWindow({ app: app as never, turnId: booking.id }, 'google-' + booking.id,
+      { version: 1, title: 'Confirmed events only', renderer: 'list', data: { items: [{ title: 'Training' }] },
+        source: { id: 'now', status: 'partial', reason: 'Dinner failed.', updatedAt: new Date().toISOString() } },
+      { kind: 'calendar', events: [{ eventId: 'ev-a', calendarId: 'primary', readOnly: false }] });
+    const card = (await store.getHistory({ sessionId: voice.id, limit: 10 })).messages.at(-1)!;
+    // A row with blocks is not an answer, whatever its key says. Continuity must still see that.
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Training confirmed.', model: 'pi',
+      replyToTurnId: booking.id, sourceItemId: `live-answer:${'a'.repeat(64)}`, blocks: card.blocks! });
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Dinner failed.', model: 'pi',
+      replyToTurnId: booking.id, sourceItemId: `realtime-answer:${booking.id}` });
+    await store.addMessage({ sessionId: voice.id, role: 'dan', text: 'Try again later', model: null });
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Maybe booked now', model: 'pi',
+      sourceItemId: `live-speech:unverified:${booking.id}:${'b'.repeat(64)}` });
+
+    const chat = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const question = (await store.addMessage({ sessionId: chat.id, role: 'dan', text: 'Show the week', model: null,
+      visualContext: { source: 'camera', capturedAt: new Date().toISOString(), description: 'A wall calendar.' },
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash('Show the week') } }))!;
+    await createToolCallStore(pool).record({ messageId: question.id, tool: 'vault_search', arguments: {}, result: {}, outcome: 'ok' },
+      { activityId: randomUUID(), startedAt: 1, endedAt: 2, itemNames: ['Week plan'] });
+    await store.addMessage({ sessionId: chat.id, role: 'jarvis', text: 'Here is the week.', model: 'pi',
+      replyToTurnId: question.id, blocks: card.blocks!, nativeResults: card.nativeResults! });
+    const reminder = (await store.addMessage({ sessionId: chat.id, role: 'jarvis', text: 'Reminder: Training', model: null,
+      blocks: card.blocks! }))!;
+    await pool.request().input('id', sql.BigInt, BigInt(reminder.id)).input('item', sql.NVarChar(36), randomUUID())
+      .query("UPDATE dbo.messages SET metadata = JSON_MODIFY(metadata, '$.reminderItemId', @item) WHERE id = @id");
+
+    const full = await store.getHistory({ sessionId: chat.id, limit: 20, submissionOwner: owner });
+    expect(full.messages).toMatchObject([
+      { id: question.id, metadata: { visualContext: { source: 'camera' } }, submissionKind: 'turn',
+        toolCalls: [{ tool: 'vault_search', itemNames: ['Week plan'] }] },
+      { replyToTurnId: question.id, blocks: card.blocks, nativeResults: card.nativeResults },
+      { id: reminder.id, reminderItemId: expect.any(String), blocks: card.blocks },
+    ]);
+
+    const reads = [
+      { sessionId: chat.id, limit: 20, submissionOwner: owner },
+      { sessionId: chat.id, before: reminder.id, limit: 1 },
+      { sessionId: voice.id, limit: 3 },
+      { limit: 20 },
+      { limit: 1, excludeRuntimeTests: true },
+      // PI continuity: voice rows keep their cards, which its booking receipts and answer markers read.
+      { sessionId: voice.id, limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true },
+      { limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true },
+    ];
+    for (const read of reads) {
+      const whole = await store.getHistory(read);
+      expect(await reader.getHistory({ ...read, omitBlocks: true })).toEqual({ ...whole, messages: whole.messages.map(message => {
+        if (read.excludeLiveTranscripts && message.channel === 'voice') return message;
+        const rest = { ...message };
+        Reflect.deleteProperty(rest, 'blocks');
+        Reflect.deleteProperty(rest, 'nativeResults');
+        return rest;
+      }) });
+    }
+
+    const sentKeys = () => sent.map(row => Object.keys(JSON.parse(row.metadata ?? '{}') as object)
+      .map(key => key.replace(/^work_\d+$/u, 'work')).sort());
+    await reader.getHistory({ sessionId: chat.id, limit: 20, omitBlocks: true });
+    expect(sentKeys()).toEqual([['visualContext', 'work'], ['replyToTurnId'], ['reminderItemId']]);
+    await reader.getHistory({ sessionId: voice.id, limit: 20, omitBlocks: true });
+    expect(sentKeys().flat()).not.toContain('blocks');
+    expect(sentKeys().flat()).not.toContain('nativeResults');
+    await reader.getHistory({ sessionId: voice.id, limit: 20, omitBlocks: true, excludeLiveTranscripts: true });
+    expect(sentKeys().filter(keys => keys.includes('blocks'))).toHaveLength(2);
+    await reader.getHistory({ sessionId: chat.id, limit: 20 });
+    expect(sentKeys()[1]).toEqual(['blocks', 'nativeResults', 'replyToTurnId']);
+    const continuity = await store.getHistory({ sessionId: voice.id, limit: 20, excludeLiveTranscripts: true });
+    expect(continuity.messages.map(message => [message.text, !!message.blocks, !!message.liveAnswer, !!message.realtimeAnswer]))
+      .toEqual([['Book both events', false, false, false], ['Confirmed events only', true, false, false],
+        ['Training confirmed.', true, false, false], ['Dinner failed.', false, false, true], ['Try again later', false, false, false]]);
+    expect(continuity.liveTranscriptQuotes).toHaveLength(1);
+  });
+
   it('keeps the archived HTML revision readable after an edit', async () => {
     const owner = randomUUID(), signal = new AbortController().signal;
     const artifacts = new WorkspaceHtmlArtifactStore(pool);
