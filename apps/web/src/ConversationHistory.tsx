@@ -468,9 +468,12 @@ export function ConversationHistory({
     if (restored) {
       hold();
       // With a file added or removed since, what is in the composer is a new draft.
-      if (holdsExactFiles((restored.attachments ?? []).map((file) => file.id))) {
+      const files = (restored.attachments ?? []).map((file) => file.id);
+      if (holdsExactFiles(files)) {
         draftValue.current = '';
         setDraft('');
+        // It was sent as it stands, so its files leave with its words and nothing needs saying.
+        releaseFiles(files);
       }
     }
     setFailedTurns((current) => current.flatMap((turn) => {
@@ -480,15 +483,15 @@ export function ConversationHistory({
       // and a turn being followed now needs no warning.
       return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
     }));
-  }, [hold, holdsExactFiles]);
+  }, [hold, holdsExactFiles, releaseFiles]);
   /** A stored message owns its uploads: no other unsent message may carry them. One that did is kept for Dan instead
    * of being sent, changed, without him. The same press keeps them, so an exact retry stays exact. */
   const releaseStored = useCallback((rows: readonly ConversationHistoryMessage[]) => {
     const owners = new Map(rows.flatMap((row) =>
       (row.attachments ?? []).map((file) => [file.id, row.submissionId] as const)));
     if (!owners.size) return;
-    // Words still in the composer after `settle` are a draft Dan is writing.
-    releaseFiles([...owners.keys()], draftValue.current ? removedFromDraft : undefined);
+    // `settle` has taken the files of a message that was simply sent, so a chip still here is one Dan meant to send.
+    releaseFiles([...owners.keys()], removedFromDraft);
     const withhold = (turn: QueuedMessage): FailedTurn | null => {
       const taken = (turn.attachments ?? []).filter((file) => owners.has(file.id) &&
         !(turn.submissionId !== undefined && owners.get(file.id) === turn.submissionId));

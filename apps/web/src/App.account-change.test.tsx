@@ -763,6 +763,24 @@ it('releases a sent file once history confirms the message, even after Dan edite
   expect(auth.deleted).toEqual([]);
 });
 
+it.each(['cleared the restored words', 'changed nothing'])(
+  'keeps Dan informed of a sent file when history confirms it and he has %s', async (state) => {
+    await loseSendWithFile();
+    const cleared = state === 'cleared the restored words';
+    if (cleared) await type('', 'draft');
+    await historyConfirms();
+
+    expect(composer().value + fileList()).toBe('');
+    // Only a file taken from something he was still writing needs saying; a message that was simply sent does not.
+    expect(shows(draftDetached)).toBe(cleared ? 1 : 0);
+    expect(sends, 'confirmation posts nothing').toHaveLength(1);
+    await type('What does the file say?');
+    await vi.waitFor(() => expect(sends).toHaveLength(2));
+    expect(bodies[1]!.attachmentIds).toBeUndefined();
+    expect(pressIds[1]).not.toBe(pressIds[0]);
+    expect(auth.deleted).toEqual([]);
+  });
+
 it.each(['before', 'after'])('never deletes a sent file Dan removes %s history settles', async (when) => {
   await loseSendWithFile();
   await type('About the file, please', 'draft');
