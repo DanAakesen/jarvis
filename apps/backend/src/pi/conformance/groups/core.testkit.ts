@@ -12,6 +12,9 @@ import { createGithubWebhookModule } from '../../../github/webhook.js';
 import { createNotesPreferencesModule } from '../../../vault/notes-preferences.js';
 import { createNotesPreferencesFake } from '../../../vault/notes-preferences.testkit.js';
 import { createNotesFolderOrderModule } from '../../../vault/folder-order.js';
+import { createGroceriesModule } from '../../../groceries/index.js';
+import { createMemoryGroceryStore } from '../../../groceries/groceries.testkit.js';
+import { emptyGroceryRecord, groceryKeyHash } from '../../../groceries/state.js';
 import type { SystemStatusProbe } from '../../../system-status.js';
 import type { GroupFactory, ToolCase } from '../types.testkit.js';
 import {
@@ -93,11 +96,27 @@ export const coreGroup: GroupFactory = (context) => {
       });
     },
   };
+  const groceries = createMemoryGroceryStore(context.owner);
+  const groceryItem = (suffix: string, title: string, completed = false) =>
+    ({ id: `00000000-0000-4000-8000-0000000000${suffix}`, title, completed, revision: '1' });
+  groceries.rows.set(`grocery.list.${context.owner.toLowerCase()}`, JSON.stringify({
+    ...emptyGroceryRecord(),
+    link: { id: '00000000-0000-4000-8000-000000000041', name: 'Groceries', status: 'linked', syncedAt: new Date().toISOString(), keyHash: groceryKeyHash('k'.repeat(32)) },
+    items: [groceryItem('01', 'Milk'), groceryItem('02', 'Bread'), groceryItem('03', 'Coffee', true), groceryItem('04', 'Apples')],
+  }));
   const conversation: BackendModule = { ...createConversationModule(), registerServices: (app) => installConversationSearch(app.conversationStore) };
 
   const isoSecondsAgo = (seconds: number) => new Date(Date.now() - seconds * 1_000).toISOString();
 
   const cases: Record<string, readonly ToolCase[]> = {
+    grocery_list: [
+      { label: 'read the linked list', arguments: { operation: 'read' }, check: (result) => expectList(result, 'items') },
+      { label: 'add an item', arguments: { operation: 'add', titles: ['Eggs'] }, check: (result) => expectFields(result, { queued: true, added: ['Eggs'] }) },
+      { label: 'add an item already on the list', arguments: { operation: 'add', titles: ['Milk'] }, check: (result) => expectFields(result, { status: 'already_exists' }) },
+      { label: 'tick an item off', arguments: { operation: 'complete', item: 'Bread' }, check: (result) => expectFields(result, { queued: true }) },
+      { label: 'untick an item', arguments: { operation: 'reopen', item: 'Coffee' }, check: (result) => expectFields(result, { queued: true }) },
+      { label: 'rename an item', arguments: { operation: 'rename', item: 'Apples', title: 'Green apples' }, check: (result) => expectFields(result, { queued: true }) },
+    ],
     backend_sleep: [
       { label: 'read backend minimum replicas', arguments: { operation: 'read' }, check: (result) => expectFields(result, { minimumReplicas: 1 }) },
       { label: 'keep the backend awake', arguments: { operation: 'wake' }, check: (result) => expectFields(result, { status: 'requested', requestedMinimumReplicas: 1 }) },
@@ -278,9 +297,10 @@ export const coreGroup: GroupFactory = (context) => {
 
   return {
     id: 'core',
-    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder', 'notesPreferences'],
+    covers: ['core', 'conversation', 'sleep', 'recipes', 'backendLogs', 'phoneStatus', 'githubWebhook', 'notesFolderOrder', 'notesPreferences', 'groceries'],
     modules: [
       core,
+      createGroceriesModule({ store: groceries.store }),
       conversation,
       createSleepModule(scaler),
       createRecipeModule(),

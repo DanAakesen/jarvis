@@ -72,6 +72,7 @@ export const intentAliases: readonly IntentAlias[] = [
   { stems: ['drev', 'drevet', 'gdrive'], phrases: ['google drive', 'google drev', 'my drive', 'mit drev'], terms: ['drive'] },
   { stems: ['vedhæft*', 'vedhaeft*', 'attachment*', 'bilag*'], also: ['drive', 'drev', 'drevet', 'gdrive'], terms: ['drive', 'save', 'attachment'] },
   { stems: ['task', 'tasks', '*opgave*', 'grocer*', '*liste', '*listen'], phrases: ['shopping list', 'grocery list'], terms: ['task'] },
+  { stems: ['grocer*', 'indkøbs*', 'handleliste*'], phrases: ['shopping list', 'grocery list', 'indkøbsliste'], terms: ['grocery'] },
   { stems: ['todo*', 'dos', 'huskeliste*', 'checklist*'], phrases: ['to-do', 'to do'], terms: ['task', 'vault', 'search'] },
   { stems: ['due', 'overdue', 'deadline*', 'forfald*'],
     phrases: ['skal jeg have lavet', 'skal jeg lave', 'skal jeg nå', 'have to do', 'need to do', 'on my list', 'på min liste'], terms: ['vault', 'search'] },

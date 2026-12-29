@@ -249,6 +249,8 @@ import { createNotesFolderOrderModule } from './vault/folder-order.js';
 import { createNotesPreferencesModule } from './vault/notes-preferences.js';
 import { createNotesPreferencesStore } from './database/notes-preferences-store.js';
 import { createNotesFolderOrderStore } from './database/notes-folder-order-store.js';
+import { createGroceriesModule } from './groceries/index.js';
+import { createGroceryStore } from './groceries/store.js';
 import { createWeatherModule } from './core/weather.js';
 import {
   assessVaultIndex, createSystemStatusReader, type SystemStatusReader,
@@ -1654,6 +1656,7 @@ try {
       ],
     }),
   };
+  const groceryStore = settingsStore ? createGroceryStore(settingsStore, config.auth.ownerObjectId) : undefined;
   const modules: BackendModule[] = createProductionModules({
     core: coreModule,
     memory: memoryModule,
@@ -1687,6 +1690,11 @@ try {
     workspacePins: workspacePinsModule,
     notesFolderOrder: notesFolderOrderModule,
     notesPreferences: notesPreferencesStore ? createNotesPreferencesModule(notesPreferencesStore) : undefined,
+    groceries: groceryStore ? createGroceriesModule({
+      store: groceryStore,
+      ...(approvalNotifications ? { sender: approvalNotifications.sender } : {}),
+      logger,
+    }) : undefined,
     screenVision: screenVisionModule,
     visionWatch: visionWatchModule,
     voiceRelay: voiceRelayModule,

@@ -1,0 +1,310 @@
+import { createHash, randomUUID } from 'node:crypto';
+import type { FastifyRequest } from 'fastify';
+import { receiptName } from '../core/tool-receipt.js';
+import { type JarvisTool, ToolRefusal } from '../core/tool-registry.js';
+import {
+  GroceryError, groceryView, requestGroceryChange,
+  type GroceryChange, type GroceryChangeKind, type GroceryItem, type GroceryRecord, type GroceryState,
+} from './state.js';
+import type { GroceryStore } from './store.js';
+
+type Operation = 'read' | GroceryChangeKind;
+interface Input {
+  operation: Operation; titles?: string[]; title?: string; item?: string; itemId?: string; allowDuplicate?: boolean;
+  afterRequestId?: string;
+}
+
+/** The dispatcher refuses results over 1 MiB, so a huge checked-off history is left out, and the result says how much. */
+const maxReadCharacters = 700_000;
+const maxNames = 8;
+const staleAfterMs = 60_000;
+
+const notLinked = 'No shared grocery list is linked, so handle this with ordinary tasks (vault_task_create) as before.';
+const intents: Readonly<Record<GroceryChangeKind, string>> = {
+  add: 'add to the grocery list', complete: 'tick an item off the grocery list',
+  reopen: 'untick an item on the grocery list', rename: 'rename an item on the grocery list',
+};
+
+const normalize = (value: string) => value.normalize('NFC').replace(/\s+/gu, ' ').trim().toLocaleLowerCase('da');
+/** Apple allows a reminder without a title; it is shown as Untitled and never written back that way. */
+const displayTitle = (title: string) => receiptName(title, 40) ?? 'Untitled';
+const uuidPattern = '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$';
+
+/** The same words in the same turn name the same change, so a retried or repeated call never adds a second item. */
+function requestIdFor(request: FastifyRequest, linkId: string, kind: GroceryChangeKind, target: string): string {
+  const header = request.headers?.['x-jarvis-message-id'];
+  const messageId = typeof header === 'string' ? header : request.jarvisMemorySourceMessageId;
+  if (!messageId) return randomUUID();
+  const hex = createHash('sha256').update(JSON.stringify([linkId, messageId, kind, target])).digest('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+const listNames = (names: readonly string[]) => {
+  const shown = names.slice(0, maxNames).map(name => `"${displayTitle(name)}"`);
+  return names.length > maxNames ? `${shown.join(', ')} and ${names.length - maxNames} more` : shown.join(', ');
+};
+
+const unavailableNote = (state: GroceryState) => state.link?.status === 'needsAccess'
+  ? ' Your iPhone needs access to Reminders first.'
+  : state.link?.status === 'missing' ? ' The linked list is not found on your iPhone; choose it again in iPhone Settings.' : '';
+
+const changeWords = (kind: GroceryChangeKind, what: string) => kind === 'add' ? `adding ${what} to`
+  : kind === 'complete' ? `ticking off ${what} on` : kind === 'reopen' ? `unticking ${what} on` : `renaming ${what} on`;
+
+const queuedSentence = (kind: GroceryChangeKind, names: readonly string[], list: string) =>
+  `Queued ${changeWords(kind, listNames(names))} "${list}".`;
+
+const itemTitle = (items: readonly GroceryItem[], change: GroceryChange) =>
+  change.title ?? items.find(item => item.id === change.itemId)?.title;
+
+function readResult(record: GroceryRecord) {
+  const { link, items, changes } = groceryView(record);
+  const open = items.filter(item => !item.completed);
+  const done = items.filter(item => item.completed);
+  const entry = ({ id, title, completed }: GroceryItem) => ({ itemId: id, title, completed });
+  const waiting = changes.filter(change => change.status === 'pending' || change.status === 'uncertain');
+  const refused = changes.filter(change => change.status === 'conflict' || change.status === 'failed').slice(-10);
+  const result = {
+    status: 'ok',
+    list: link!.name, access: link!.status, lastSyncedAt: link!.syncedAt,
+    items: [...open, ...done].map(entry),
+    // Edits Apple has not confirmed: pending ones are still on their way, the others need Dan's attention.
+    unconfirmed: [...refused, ...waiting].map(change => ({
+      requestId: change.requestId, kind: change.kind, itemId: change.itemId, title: itemTitle(items, change), status: change.status,
+      ...(change.afterRequestId ? { afterRequestId: change.afterRequestId } : {}),
+    })),
+  };
+  if (JSON.stringify(result).length <= maxReadCharacters) return result;
+  return { ...result, items: open.map(entry), checkedOffItemsNotIncluded: done.length };
+}
+
+/** A repeat of a change already made reports what became of it and writes nothing. */
+function replayResult(change: GroceryChange, name: string, list: string) {
+  const what = listNames([name]);
+  if (change.status === 'confirmed') {
+    return { status: 'already_done', replayed: true, confirmation: `${what} is already saved on "${list}" in Apple Reminders.` };
+  }
+  if (change.status === 'pending') {
+    return {
+      replayed: true, requestId: change.requestId,
+      confirmation: `${what} is already queued for "${list}" and waiting for your iPhone.`,
+    };
+  }
+  if (change.status === 'uncertain') {
+    return {
+      status: 'unverified', replayed: true,
+      confirmation: `I could not confirm whether the change to ${what} was saved. Check "${list}" before trying again.`,
+    };
+  }
+  return {
+    status: change.status, replayed: true,
+    confirmation: change.status === 'conflict'
+      ? `${what} was not changed because it changed on the list meanwhile.`
+      : `${what} was not saved in Apple Reminders.`,
+  };
+}
+
+async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
+  const titles = (input.titles ?? (input.title === undefined ? [] : [input.title]))
+    .map(title => title.replace(/\s+/gu, ' ').trim()).filter(Boolean);
+  if (!titles.length) throw new ToolRefusal('Say which items to add in titles.');
+  // Each run of the transition recomputes its outcome, so a retried write never reports a stale one.
+  let outcome = { list: '', queued: [] as string[], onList: [] as string[], waiting: [] as string[], unsure: [] as string[], access: '' };
+  let replays: { change: GroceryChange; title: string }[] = [];
+  const record = await store.apply(current => {
+    const link = current.link;
+    if (!link) return current;
+    outcome = { list: link.name, queued: [], onList: [], waiting: [], unsure: [], access: unavailableNote(groceryView(current)) };
+    replays = [];
+    let next = current;
+    for (const title of titles) {
+      const key = normalize(title);
+      const requestId = requestIdFor(request, link.id, 'add', key);
+      const replay = next.changes.find(change => change.requestId === requestId);
+      if (replay) { if (!outcome.queued.includes(title)) replays.push({ change: replay, title }); continue; }
+      const open = next.changes.find(change => change.kind === 'add' && normalize(change.title!) === key &&
+        (change.status === 'pending' || change.status === 'uncertain'));
+      // A possibly saved add is never sent again.
+      if (open && !input.allowDuplicate) { (open.status === 'pending' ? outcome.waiting : outcome.unsure).push(title); continue; }
+      if (!input.allowDuplicate && next.items.some(item => !item.completed && normalize(item.title) === key)) {
+        outcome.onList.push(title); continue;
+      }
+      next = requestGroceryChange(next, { linkId: link.id, requestId, kind: 'add', title });
+      outcome.queued.push(title);
+    }
+    return next;
+  });
+  if (!record.link) return { status: 'not_configured', message: notLinked };
+  const nothingElse = !outcome.queued.length && !outcome.onList.length && !outcome.waiting.length && !outcome.unsure.length;
+  if (nothingElse && replays.length === 1) return replayResult(replays[0]!.change, replays[0]!.title, outcome.list);
+  const notes = [
+    ...(outcome.queued.length ? [`${queuedSentence('add', outcome.queued, outcome.list)} Waiting for your iPhone to save it in Apple Reminders.${outcome.access}`] : []),
+    ...(outcome.waiting.length ? [`${listNames(outcome.waiting)} already waiting to be added.`] : []),
+    ...(outcome.unsure.length ? [`${listNames(outcome.unsure)} may already be saved; check the list before adding it again.`] : []),
+    ...(outcome.onList.length ? [`${listNames(outcome.onList)} already on "${outcome.list}".`] : []),
+    ...(replays.length ? [`${listNames(replays.map(entry => entry.title))} already handled.`] : []),
+  ];
+  return {
+    ...(outcome.queued.length ? { queued: true } : { status: outcome.unsure.length ? 'unverified' : 'already_exists' }),
+    list: outcome.list,
+    added: outcome.queued, alreadyWaiting: outcome.waiting, alreadyOnList: outcome.onList,
+    confirmation: notes.join(' '),
+  };
+}
+
+type Target = { item: GroceryItem } | { result: Record<string, unknown> };
+
+function targetOf(record: GroceryRecord, input: Input): Target {
+  if (input.itemId) {
+    const item = record.items.find(entry => entry.id === input.itemId);
+    return item ? { item } : { result: { status: 'not_found', message: 'That item is no longer on the list. Read the list again.' } };
+  }
+  const name = input.item?.trim();
+  if (!name) throw new ToolRefusal('Name the item (item) or give its itemId from a read.');
+  const key = normalize(name);
+  let matches = record.items.filter(entry => normalize(entry.title) === key);
+  if (!matches.length) {
+    // A new name still waiting for the iPhone names the same item.
+    const renamed = new Set(record.changes.filter(change => change.kind === 'rename' && change.status === 'pending' &&
+      normalize(change.title!) === key).map(change => change.itemId));
+    matches = record.items.filter(entry => renamed.has(entry.id));
+  }
+  const preferred = matches.filter(entry => entry.completed === (input.operation === 'reopen'));
+  const candidates = preferred.length ? preferred : matches;
+  if (candidates.length === 1) return { item: candidates[0]! };
+  if (candidates.length > 1) {
+    return { result: {
+      status: 'needs_choice', message: `Several items are called ${listNames([name])}. Ask which one.`,
+      candidates: candidates.map(({ id, title, completed }) => ({ itemId: id, title, completed })),
+    } };
+  }
+  const queued = record.changes.some(change => change.kind === 'add' && change.status === 'pending' && normalize(change.title!) === key);
+  return { result: {
+    status: 'not_found',
+    message: queued ? `${listNames([name])} is still waiting to be saved by your iPhone, so it cannot be changed yet.`
+      : `There is no ${listNames([name])} on the list.`,
+  } };
+}
+
+async function change(store: GroceryStore, input: Input, request: FastifyRequest) {
+  const kind = input.operation as Exclude<GroceryChangeKind, 'add'>;
+  const title = kind === 'rename' ? input.title?.replace(/\s+/gu, ' ').trim() : undefined;
+  if (kind === 'rename' && !title) throw new ToolRefusal('Give the new name in title.');
+  const after = input.afterRequestId;
+  let result: Record<string, unknown> = {};
+  const record = await store.apply(current => {
+    const link = current.link;
+    if (!link) return current;
+    const requestId = requestIdFor(request, link.id, kind,
+      JSON.stringify([input.itemId ?? normalize(input.item ?? ''), title ?? null, after ?? null]));
+    const replay = current.changes.find(entry => entry.requestId === requestId);
+    if (replay) {
+      result = replayResult(replay, itemTitle(current.items, replay) ?? input.item ?? '', link.name);
+      return current;
+    }
+    const target = targetOf(current, input);
+    if ('result' in target) { result = target.result; return current; }
+    const { item } = target;
+    const waiting = [...current.changes].reverse().find(entry => entry.status === 'pending' && entry.itemId === item.id);
+    if (waiting && waiting.kind === kind && waiting.title === title) {
+      result = replayResult(waiting, item.title, link.name);
+      return current;
+    }
+    if (!after && waiting) {
+      result = {
+        status: 'needs_previous_change', afterRequestId: waiting.requestId,
+        message: `The earlier edit (${changeWords(waiting.kind, listNames([item.title]))} "${link.name}") is still waiting for ` +
+          'the iPhone. If Dan\'s new edit builds on it, call again with this afterRequestId.',
+      };
+      return current;
+    }
+    const unchanged = kind === 'complete' ? item.completed : kind === 'reopen' ? !item.completed : item.title === title;
+    if (!after && unchanged) {
+      const already = kind === 'complete' ? 'already ticked off' : kind === 'reopen' ? 'not ticked off' : 'already called that';
+      result = { status: 'unchanged', confirmation: `${listNames([item.title])} is ${already} on "${link.name}".` };
+      return current;
+    }
+    const next = requestGroceryChange(current, {
+      linkId: link.id, requestId, kind, itemId: item.id, expectedRevision: item.revision,
+      ...(title ? { title } : {}), ...(after ? { afterRequestId: after } : {}),
+    });
+    const stored = next.changes.at(-1)!;
+    result = stored.status === 'conflict'
+      ? { status: 'conflict', confirmation: `${listNames([item.title])} was not changed because that earlier edit no longer applies. Read the list again.` }
+      : {
+        queued: true, requestId, list: link.name, itemId: item.id, title: title ?? item.title,
+        confirmation: `${queuedSentence(kind, [item.title], link.name)} Waiting for your iPhone to save it in Apple Reminders.` +
+          unavailableNote(groceryView(current)),
+      };
+    return next;
+  });
+  return record.link ? result : { status: 'not_configured', message: notLinked };
+}
+
+function readout(result: unknown, input: unknown, language?: 'da' | 'en'): string | undefined {
+  const read = result as { status?: unknown; list?: unknown; items?: { title: string; completed: boolean }[]; unconfirmed?: { status: string }[] } | null;
+  if ((input as Input | null)?.operation !== 'read' || read?.status !== 'ok' || typeof read.list !== 'string' || !Array.isArray(read.items)) return;
+  const open = read.items.filter(item => !item.completed).map(item => displayTitle(item.title));
+  const waiting = read.unconfirmed?.filter(entry => entry.status === 'pending').length ?? 0;
+  const da = language === 'da';
+  const more = open.length > maxNames ? (da ? ` og ${open.length - maxNames} mere` : ` and ${open.length - maxNames} more`) : '';
+  const head = open.length ? `${read.list}: ${open.slice(0, maxNames).join(', ')}${more}.`
+    : da ? `${read.list} har ingen manglende varer.` : `Nothing left to buy on ${read.list}.`;
+  return waiting ? `${head} ${da ? `${waiting} ændring(er) venter på iPhonen.` : `${waiting} change(s) waiting for the iPhone.`}` : head;
+}
+
+export function createGroceryTool(store: GroceryStore, wake: () => unknown, now: () => number = Date.now): JarvisTool {
+  return {
+    name: 'grocery_list',
+    description: 'Dan\'s shared grocery and shopping list, the Apple Reminders list he picked in iPhone Settings. ' +
+      'Use it for every grocery or shopping-list request in English or Danish (indkøbsliste, indkøb, handleliste): ' +
+      'read what is on it, add items, tick off, untick (reopen) or rename an item. Edits are queued until Dan\'s iPhone ' +
+      'saves them in Apple Reminders, so say they are waiting, never saved, until a read shows them confirmed. ' +
+      'When Dan changes his mind about an edit that is still waiting, pass its requestId as afterRequestId. ' +
+      'When the result says no list is linked, use ordinary tasks instead. Never put other tasks or reminders on it.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['operation'],
+      properties: {
+        operation: { type: 'string', enum: ['read', 'add', 'complete', 'reopen', 'rename'] },
+        titles: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string', minLength: 1, maxLength: 500 }, description: 'add: the item names.' },
+        item: { type: 'string', minLength: 1, maxLength: 500, description: 'complete, reopen, rename: the item\'s current name.' },
+        itemId: { type: 'string', pattern: uuidPattern, description: 'complete, reopen, rename: an itemId from a read, instead of item.' },
+        title: { type: 'string', minLength: 1, maxLength: 500, description: 'rename: the new name.' },
+        allowDuplicate: { type: 'boolean', description: 'add: add even though an unticked or waiting item has the same name.' },
+        afterRequestId: { type: 'string', pattern: uuidPattern, description: 'complete, reopen, rename: the waiting edit of this item that this one builds on.' },
+      },
+    },
+    execution: {
+      defaultEffect: 'unclassified',
+      operation: { field: 'operation', effects: { read: 'read', add: 'action', complete: 'action', reopen: 'action', rename: 'action' } },
+    },
+    // The list is shared and only the current link's record holds it; audits keep the outcome, never item names.
+    sensitive: true,
+    receipt: {
+      intent: (input) => intents[(input as Partial<Input>).operation as GroceryChangeKind] ?? 'change the grocery list',
+      changed: (result) => result.queued === true && typeof result.confirmation === 'string' ? result.confirmation : undefined,
+    },
+    readout,
+    async execute(raw, request) {
+      const input = raw as Input;
+      try {
+        if (input.operation === 'read') {
+          const record = await store.read();
+          if (!record.link) return { status: 'not_configured', message: notLinked };
+          if (now() - Date.parse(record.link.syncedAt) > staleAfterMs || record.changes.some(entry => entry.status === 'pending')) wake();
+          return readResult(record);
+        }
+        const result = input.operation === 'add' ? await add(store, input, request) : await change(store, input, request);
+        if ('queued' in result && result.queued === true) wake();
+        return result;
+      } catch (error) {
+        if (error instanceof GroceryError && error.code === 'grocery_queue_full') {
+          throw new ToolRefusal('Too many grocery changes are already waiting for the iPhone. Open Jarvis on the iPhone first.');
+        }
+        throw error;
+      }
+    },
+  };
+}

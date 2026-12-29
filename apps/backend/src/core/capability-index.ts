@@ -14,6 +14,7 @@ const exact = (...names: string[]) => (name: string) => names.includes(name);
 
 // First match wins, so order narrows from specific to broad. Tools no category claims land in "Other".
 const categories: readonly Category[] = [
+  { label: 'Shared grocery or shopping list (Apple Reminders)', matches: exact('grocery_list'), examples: ['grocery_list'] },
   { label: 'Tasks and reminders', matches: (name) => name.startsWith('vault_task_') || name === 'owner_reminders',
     examples: ['vault_task_create', 'vault_task_complete', 'vault_task_edit', 'owner_reminders'] },
   { label: 'Jarvis Inbox for ideas or loose thoughts Dan explicitly asks to save there', matches: prefix('inbox_'),

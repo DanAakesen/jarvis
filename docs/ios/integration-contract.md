@@ -818,3 +818,42 @@ To create an appointment, `POST /calendar/events` with a stable 32-character low
 To edit or delete, first read the selected occurrence or series. Send its ETag in `If-Match` to `PATCH` or `DELETE /calendar/events/:id`. Schedule edits for the entire series use the master's ID and dates. A missing ETag requires a new read. A conflict requires reading the same ID and reconciling the draft before retrying.
 
 **Event alerts.** With the Settings value `calendar.eventAlerts` on (`PATCH /settings` with `{settings:{calendar:{eventAlerts:true}}}`, or `update_settings` in Chat; default `false`), the backend sends an alert before each event itself, at the event's own pop-up reminder times. The alert is an APNs push in the `jarvis.proactive` category with `kind: "owner_reminder"`, the usual `proactiveItemID` and `ownerReminderID`, and two more keys: `calendarEventID` (the occurrence's event id, the same id `GET /calendar/events/:id` takes) and `calendarID` (the calendar it is on; left out for the main calendar, whose id is the owner's address, so nil means main). Its title is the event's title and its body says when it starts and where, for example `Starts at 11:00 · Room 4`. A tap with `calendarEventID` opens that event in Calendar: the app reads it with `GET /calendar/events/:id?calendarId=…` and opens it as a tap in the agenda would; an event that has gone shows a short notice. An app without this support ignores the two keys and opens the alert in Chat, like a task reminder. The Watch has no Calendar screen and opens the app as for any other proactive push.
+
+## 16. Shared grocery list (Apple Reminders)
+
+Contract v1. Apple Reminders is authoritative and only the linked iPhone reads or writes it. Jarvis keeps one owner record: the linked list's name and access state, each row's title, completion and opaque revision, and the queued edits. No EventKit identifiers or other reminder fields are sent. All routes need the owner's sign-in (others get 403), use camelCase JSON and lowercase UUIDs on the wire (send `uuidString.lowercased()`), and return the full state:
+
+```json
+{ "link": { "id": "…", "name": "Groceries", "status": "linked | needsAccess | missing", "syncedAt": "…Z" },
+  "items": [{ "id": "…", "title": "Milk", "completed": false, "revision": "…" }],
+  "changes": [{ "requestId": "…", "kind": "add | rename | complete | reopen", "itemId": "…", "title": "…",
+    "expectedRevision": "…", "afterRequestId": "…", "status": "pending | confirmed | conflict | uncertain | failed" }] }
+```
+
+Without a link, `link` is `null` and both arrays are empty.
+
+**Any client**
+
+- `GET /groceries` reads the state. It never proves a phone.
+- `POST /groceries/changes {linkId, requestId, kind, itemId?, title?, expectedRevision?, afterRequestId?}` queues an edit. `add` takes `title`; `rename` takes `itemId`, `expectedRevision` and `title`; `complete` and `reopen` take `itemId` and `expectedRevision`. Repeating a `requestId` with the same body changes nothing; a different body gets `409 grocery_request_reused`. A stale revision is stored as `conflict`. Rows stay editable while an edit is pending.
+- `afterRequestId` marks an edit of an existing row made on top of a waiting edit the user saw, such as unticking a row whose tick is still pending. `expectedRevision` stays the last confirmed row's revision (the current one, or the predecessor's). The predecessor must be the latest edit of the same row in this link that can still reach Apple (`pending` or `confirmed`); otherwise the edit is stored as `conflict`. Edits without it are independent and never chained.
+- `POST /groceries/refresh {linkId}` sends the silent hint and returns the state.
+
+**Linked iPhone only**, with header `X-Grocery-Key`: a random secret of 32–256 base64 or hex characters that the phone creates for each link and keeps in protected storage. Only its hash is stored, and it is never returned or logged. A wrong or missing key gets `409 grocery_key_rejected`; a stale or unknown link gets `409 grocery_link_changed`. Keep a valid link after network errors, 401 or 5xx.
+
+- `POST /groceries/link {linkId, previousLinkId, name, items, apnsToken?}` links the chosen list with a fresh `linkId` and key. `previousLinkId` is always sent, `null` when there is none, and must equal the current link. A replaced or removed `linkId` is never accepted again. Repeating the same `linkId` and key returns the state.
+- `POST /groceries/sync {linkId, name, status, items, receipts: [{requestId, status}], apnsToken?}` replaces the cached list. Send every open and completed reminder of the selected list, never a slice. A blank title stays `""` (show Untitled, never write it into Apple). `revision` must change on every Apple modification, including a change and back, and stay the same across unchanged reads. When `status` is not `linked`, the cached rows are removed and `syncedAt` keeps the last complete read. Receipts move only `pending` or `uncertain` edits; a `conflict` or `failed` receipt also conflicts the pending edits built on it.
+- `POST /groceries/unlink {linkId}` removes the cached list and queued edits. Keep the key and retry until acknowledged: without it, the link can only be replaced by linking again.
+
+**How the iPhone applies edits**
+
+1. Apply `pending` edits oldest first, one sync at a time, only for the current link.
+2. Without `afterRequestId`, apply only when the fresh Apple revision equals `expectedRevision`.
+3. With `afterRequestId`, apply only when that edit was confirmed on this phone and the fresh revision equals the revision stored from its verified readback, also when the two arrive in different syncs. Keep that per-request result durably.
+4. Otherwise leave Apple unchanged and report `conflict`. Report `confirmed` only after reading the change back. Never retry an add that may have been applied; report `uncertain`.
+
+**Limits.** A phone request is at most 8 MiB and 20,000 rows, with row titles up to 4,000 characters; new titles are up to 500 and at most 500 edits wait at once (`429 grocery_queue_full`). Oversized requests get `413 grocery_payload_too_large` and malformed ones `400 grocery_payload_invalid`; the last complete sync stays.
+
+**Silent hint.** APNs `{"aps":{"content-available":1},"groceries":true}` with push type `background`, priority 5, topic `com.danaakesen.jarvis` and collapse ID `jarvis.groceries`. It carries no grocery data and goes only to this link's `apnsToken` (hex), which the phone sends on link and sync and again when it rotates. Registering for remote notifications needs no notification permission; the alert registration is separate and unchanged. The hint is sent when APNs is configured for approval notifications and after client edits, Chat or Voice edits and refresh. Without a token or delivery, the phone catches up when opened. A token APNs rejects is dropped until the next sync.
+
+Chat and Voice use the same queue through the `grocery_list` tool: it adds, ticks, unticks, renames and reads, and says an edit is waiting until the iPhone confirms it. With no link it hands the request back to ordinary tasks.
