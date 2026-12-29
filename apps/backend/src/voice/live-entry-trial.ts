@@ -335,9 +335,17 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const transcripts = new Map<number, LiveSpokenWords>();
   const wordsIn = (epoch: number): LiveSpokenWords => {
     let words = transcripts.get(epoch);
-    if (!words) transcripts.set(epoch, words = createLiveSpokenWords());
+    if (!words) {
+      transcripts.set(epoch, words = createLiveSpokenWords({
+        stop: {
+          clock: speech.clock, onStop: () => context.spokenStop(epoch), saidElsewhere: context.saidElsewhere,
+          onUnclear: () => context.unclearStop(epoch),
+        },
+      }));
+    }
     return words;
   };
+  context.signal.addEventListener('abort', () => { for (const words of transcripts.values()) words.end(); }, { once: true });
   const makeCues = (epoch: number) => createLiveSpeechCues(wordsIn(epoch), () => {
     const origin = context.windowsOrigin?.();
     return { origin, mail: context.mail?.(), motion: origin ? scrollMotionAtCue(request, origin) : undefined };
@@ -525,6 +533,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       piTurns.cancel(identity.delegationId === undefined ? identity.callId : liveTurnId(epoch, identity.delegationId));
     },
     observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
+    stopPending: () => { sharedView.conditions.stopAll(); },
+    flushSpokenStop: () => { for (const words of transcripts.values()) words.flushStop(); },
+    cutHeard: () => { for (const words of transcripts.values()) words.cutHeard(); },
+    saysStop: () => [...transcripts.values()].some(words => words.saysStop()),
     captureBookingAnswers() {
       for (const run of activeAsks) {
         if (!run.isCurrent() || run.signal.aborted || run.replyStopped?.()) continue;
@@ -572,10 +584,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
+        // A "Stop" still being waited out is decided first, so nothing it covers is dispatched.
+        const waiting = wordsIn(call.epoch).pendingStop();
+        if (waiting) await waiting;
         // A delegation can precede the end of the sentence. Include its already received continuation
         // before storing the request and choosing a control, just as for PI. Live emits no turn-final event.
         const finish = call.tool === VOICE_TOOL_ASK_JARVIS || call.tool === VOICE_TOOL_CONTROL_WINDOWS;
         const heard = wordsIn(call.epoch).read(delegationId, finish);
+        if (heard.status === 'stopped') return { kind: 'stopped' };
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };

@@ -102,6 +102,7 @@ import type { PiAuth } from './auth/pi-credential.js';
 import { ChatBlockBuffer } from './core/chat-blocks.js';
 import { WorkContext } from './core/work-context.js';
 import { DraftHandoffs } from './core/draft-handoff.js';
+import { addBackgroundOwnerWork, createOwnerWork, type OwnerWorkRegistry } from './core/owner-work.js';
 import type { CallPresence } from './core/call-presence.js';
 import { NativeResultBuffer } from './core/native-results.js';
 
@@ -291,6 +292,7 @@ declare module 'fastify' {
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
+    ownerWork: OwnerWorkRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     onCalendarWorkMirrorChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     onFactoryColoursChanged: (() => void) | null;
@@ -518,6 +520,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('chatBlocks', new ChatBlockBuffer());
   app.decorate('workContext', new WorkContext());
   app.decorate('draftHandoffs', new DraftHandoffs());
+  app.decorate('ownerWork', createOwnerWork());
+  addBackgroundOwnerWork(app);
   // Every confirmed Windows scroll stop reaches the owner's work context, including one a Voice command made that no Chat turn saw.
   workspaceCommands.windowsBrowser.onScrollStopped = ({ owner, motion, stopId, evidence }) => {
     app.workContext.recordScrollStop(owner, { motion, stopId, ...(evidence ? { evidence } : {}) });

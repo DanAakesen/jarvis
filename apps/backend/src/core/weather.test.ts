@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { FastifyRequest } from 'fastify';
 import { createWeatherModule } from './weather.js';
+import { toolCancel } from './windows-origin.js';
 import { ToolFailure } from './tool-registry.js';
 
 const hours = Array.from({ length: 48 }, (_, index) => `2026-11-${index < 24 ? '16' : '17'}T${String(index % 24).padStart(2, '0')}:00`);
@@ -472,6 +473,28 @@ describe('weather report path', () => {
     const run = (signal: AbortSignal, input: object = { location: 'Copenhagen', days: 2 }) => weather.execute(input, req, signal);
     return { logs, calls, tracker, create, record, run };
   }
+
+  it.each(['a closed request', 'a stopped turn'])('starts no report after %s during the Chat session lookup (#2913 BA-424)', async (stop) => {
+    let release!: () => void;
+    const looking = new Promise<void>(resolve => { release = resolve; });
+    const getSession = vi.fn(async () => { await looking; return { channel: 'chat' }; });
+    const start = vi.fn();
+    const req = {
+      headers: { 'x-jarvis-message-id': '5' },
+      server: { ownerObjectId: 'owner', backgroundJobs: { start }, conversationStore: { getMessageSessionId: async () => '7', getSession } },
+      log: { info: () => undefined },
+    } as unknown as FastifyRequest;
+    const weather = createWeatherModule({ create: async () => { throw new Error('no artifact'); } },
+      (async () => { throw new Error('no fetch'); }) as unknown as typeof fetch, { record: vi.fn() }, quick).tools[0]!;
+    const request = new AbortController();
+    const turn = new AbortController();
+    const pending = toolCancel.run(turn.signal, async () => weather.execute({ location: 'Copenhagen' }, req, request.signal));
+    await vi.waitFor(() => expect(getSession).toHaveBeenCalled());
+    (stop === 'a closed request' ? request : turn).abort();
+    release();
+    await expect(pending).rejects.toThrow();
+    expect(start).not.toHaveBeenCalled();
+  });
 
   it('states the asked period and its gaps in a dated report, with current conditions marked as now', async () => {
     const { create, run } = reporting({});

@@ -8,6 +8,7 @@ import { nextReleaseAt, releasedBy } from '../proactive/pacing.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey, nextCopenhagenDayStart, resolveCopenhagenLocalInstant } from '../proactive/time.js';
 import { findingCategories } from '../proactive/types.js';
+import type { StopReport } from '../core/owner-work.js';
 
 /*
  * Independent Home assessment generation.
@@ -109,6 +110,11 @@ const automaticRuns = homeRunsPerDay - 1;
 /** Automatic runs beyond one per planned window; these are spread over the day. */
 const spreadRuns = automaticRuns - homeWindowStarts.length;
 
+/** When the next planned window opens after `at`. */
+const nextWindowAt = (at: Date): number =>
+  homeWindowStarts.map(start => resolveCopenhagenLocalInstant(dayKey(at), start).getTime()).find(open => open > at.getTime()) ??
+  resolveCopenhagenLocalInstant(dayKey(nextCopenhagenDayStart(at)), homeWindowStarts[0]).getTime();
+
 /**
  * Keeps a changing night from spending the day. Each planned window gets its first refresh at once and adds one run when it
  * opens; the rest follow the day's pace. A failed window refresh keeps its place for the backoff retry.
@@ -121,9 +127,7 @@ function pace(run: HomeRun, at: Date, planned: boolean): { reason: 'paced'; retr
   const opens = homeWindowStarts.map(start => resolveCopenhagenLocalInstant(dayKey(at), start).getTime());
   const opened = opens.filter(open => open <= at.getTime()).length;
   if (used < (planned && !tried ? automaticRuns : opened + releasedBy(spreadRuns, at, morning))) return undefined;
-  const nextWindow = opens.find(open => open > at.getTime()) ??
-    resolveCopenhagenLocalInstant(dayKey(nextCopenhagenDayStart(at)), morning).getTime();
-  return { reason: 'paced', retryAt: Math.min(nextWindow, nextReleaseAt(spreadRuns, used - opened, at, morning).getTime()) };
+  return { reason: 'paced', retryAt: Math.min(nextWindowAt(at), nextReleaseAt(spreadRuns, used - opened, at, morning).getTime()) };
 }
 
 /** The one admission rule, used to claim a run and to describe one read-only. */
@@ -354,6 +358,9 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
   let lastLogged = '';
   let last: HomeTickResult | undefined;
   let lastStatus: HomeBriefingStatus | undefined;
+  // The pass under way, which Dan's "Stop" can reach (#2762).
+  let current: Pass | undefined;
+  interface Pass { readonly stop: AbortController; working: boolean; published: boolean; readonly ended: Promise<void> }
 
   const note = (fields: Record<string, unknown>, level: 'info' | 'warn' = 'info') => {
     const key = JSON.stringify(fields);
@@ -376,7 +383,9 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     probe = { dkk: settlementCeiling(quote.worstCaseDkk), at: now().getTime() };
   }
 
-  async function run(signal: AbortSignal): Promise<HomeTickResult> {
+  async function run(signal: AbortSignal, pass: Pass): Promise<HomeTickResult> {
+    const stopped = () => pass.stop.signal.aborted;
+    const owned = AbortSignal.any([signal, pass.stop.signal]);
     const plan = await briefing.plan(signal);
     if (plan.kind === 'skip') {
       note({ result: 'skipped', reason: plan.reason });
@@ -387,15 +396,29 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (!manual && hold && hold.basis === plan.basis && hold.until > at.getTime()) {
       return { result: 'skipped', reason: 'held' };
     }
+    // What Dan stopped is not run again: his request is closed, and unchanged material waits for the next planned window.
+    const drop = async (): Promise<HomeTickResult> => {
+      if (manual) await briefing.clearRequest(plan.requestedAt, AbortSignal.timeout(10_000)).catch(() => false);
+      else hold = { basis: plan.basis, until: nextWindowAt(at) };
+      note({ result: 'skipped', reason: 'owner_stopped', trigger: plan.trigger });
+      return { result: 'skipped', reason: 'owner_stopped' };
+    };
+    if (stopped()) return drop();
     if (plan.kind === 'empty') {
       // Nothing to say is a fact, not a failure, and costs nothing: no model call and no reservation.
+      pass.working = true;
       const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
+      pass.published ||= published === 'published';
       note({ result: published === 'published' ? 'empty' : published, trigger: plan.trigger });
       return published === 'published'
         ? { result: 'empty', trigger: plan.trigger }
         : { result: published === 'superseded' ? 'superseded' : 'skipped_stale', trigger: plan.trigger };
     }
-    const quote = await model.quote(plan.assessment.prompt, signal);
+    const quote = await model.quote(plan.assessment.prompt, owned).catch((error: unknown) => {
+      if (stopped()) return undefined;
+      throw error;
+    });
+    if (quote === undefined || stopped()) return drop();
     modelMissing = quote === 'unavailable';
     if (quote === 'unavailable') {
       note({ result: 'skipped', reason: 'model_unavailable' }, 'warn');
@@ -421,6 +444,7 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       note({ result: 'refused', reason: claim.reason, trigger: plan.trigger });
       return { result: 'refused', reason: claim.reason };
     }
+    pass.working = true;
     hold = undefined;
     let outcome: SettleInput['outcome'] = 'failed';
     let reason: string;
@@ -431,8 +455,10 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       if (!await plan.assessment.current(AbortSignal.timeout(20_000))) {
         outcome = 'skipped';
         reason = 'stale_before_dispatch';
+      } else if (stopped()) {
+        reason = 'owner_stopped';
       } else {
-        const callSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
+        const callSignal = AbortSignal.any([owned, AbortSignal.timeout(90_000)]);
         let result: HomeModelResult;
         try {
           result = await model.complete(plan.assessment.prompt, quote, callSignal);
@@ -445,23 +471,28 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
         else if (result.dispatch === 'sent' || result.dispatch === 'unknown') spend = { inputTokens: 0, outputTokens: 0, costDkk: worstCaseDkk };
         let parsed: unknown;
         try { parsed = result.text === undefined ? undefined : JSON.parse(result.text); } catch { parsed = undefined; }
-        if (parsed === undefined) {
+        if (stopped()) reason = 'owner_stopped';
+        else if (parsed === undefined) {
           reason = result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'rejected' ? 'rejected'
             : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result';
         } else if (!plan.assessment.stage(parsed)) reason = 'invalid_output';
         else {
           const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
           outcome = published === 'published' ? 'published' : published;
+          pass.published ||= published === 'published';
           reason = published;
         }
       }
     } catch {
       reason = 'error';
     } finally {
+      // A run Dan stopped is neither a success nor a failure to back off from; its spend is still recorded.
+      if (stopped() && outcome !== 'published') outcome = 'skipped';
       const settleSignal = AbortSignal.timeout(10_000);
       const settled = await store.settle({ runId, now: now(), outcome, basis: plan.basis, ...(spend ? { spend } : {}) }, settleSignal);
       if (settled === 'lost') note({ result: 'lost_lease', trigger: plan.trigger }, 'warn');
     }
+    if (stopped() && outcome !== 'published') return drop();
     if (outcome === 'failed' && manual) await briefing.clearRequest(plan.requestedAt, AbortSignal.timeout(10_000)).catch(() => false);
     note({ result: outcome, reason, trigger: plan.trigger, costDkk: round4(spend?.costDkk ?? 0) }, outcome === 'failed' ? 'warn' : 'info');
     if (outcome === 'published') return { result: 'published', trigger: plan.trigger };
@@ -475,11 +506,16 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (running) { nudged = true; return { result: 'busy' }; }
     if (faultUntil > now().getTime()) return { result: 'skipped', reason: 'fault_backoff' };
     running = true;
+    let end!: () => void;
+    const pass: Pass = {
+      stop: new AbortController(), working: false, published: false, ended: new Promise<void>(done => { end = done; }),
+    };
+    current = pass;
     try {
       do {
         nudged = false;
         try {
-          last = await run(AbortSignal.timeout(150_000));
+          last = await run(AbortSignal.timeout(150_000), pass);
         } catch (error) {
           faultUntil = now().getTime() + 5 * 60_000;
           last = { result: 'skipped', reason: 'error' };
@@ -487,10 +523,14 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
           break;
         }
         // A request that arrived mid-pass is answered at once, but only when this pass did real work.
-      } while (nudged && last.result !== 'skipped' && last.result !== 'refused');
+      } while (nudged && !pass.stop.signal.aborted && last.result !== 'skipped' && last.result !== 'refused');
       return last!;
     } finally {
       running = false;
+      current = undefined;
+      end();
+      // A request made while a stopped pass was ending is new work.
+      if (pass.stop.signal.aborted && nudged) { nudged = false; void tick(); }
     }
   }
 
@@ -536,6 +576,15 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       void tick();
     },
     stop() { if (timer) clearInterval(timer); timer = undefined; },
+    /** Dan's "Stop" (#2762): ends the run under way before it publishes. A publish already under way completes. */
+    async stopRunning(): Promise<StopReport> {
+      const pass = current;
+      if (!pass || pass.stop.signal.aborted) return 0;
+      pass.stop.abort();
+      await pass.ended;
+      if (!pass.working) return 0;
+      return pass.published ? { stopped: 0, partial: 1 } : 1;
+    },
     /** Read-only precheck for a manual request. Never calls a model. */
     async admission(at: Date): Promise<'ok' | 'budget' | 'unavailable'> {
       const signal = AbortSignal.timeout(5000);

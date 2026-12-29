@@ -2082,9 +2082,17 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
 
     it('gates Chat /conversation/sessions/:sessionId/turns "save that" against checked target/revision without affecting ordinary non-draft Chat turns', async () => {
       const chatAgentCalls: ConversationAgentInput[] = [];
+      let answer!: () => void;
+      const pendingWord = new Promise<void>(resolve => { answer = resolve; });
+      let holding = false;
       const agent: ConversationAgent = {
         async *stream(input) {
           chatAgentCalls.push(input);
+          if (holding) {
+            await pendingWord;
+            yield 'Still saving.';
+            return;
+          }
           input.onToolActivity?.({ state: 'started', id: 'chat-tc-1' });
           input.onToolActivity?.({ state: 'finished', id: 'chat-tc-1' });
           input.onWriteReceipts?.([{
@@ -2264,6 +2272,50 @@ describe('Contextual Jarvis UI navigation & Voice control backend (#2611)', () =
       expect(dupRes.statusCode).toBe(200);
       expect(dupRes.body).toMatch(/already saved|nothing was written again/iu);
       expect(chatAgentCalls).toHaveLength(3);
+
+      // 6. A stop while PI's next word is pending never settles as completed: the write may still be in flight (#2913 BA-107).
+      expect(app.uiNavigation.publishContext(OWNER_ID, makeSnapshot({
+        sessionId: 'chat-ui-1',
+        sequence: 2,
+        draftState: {
+          field: 'priority_text', targetRef: 'rem_102', revision: 'draft_rev_0003', hasUnsavedEdits: true, canUndo: false, charCount: 10,
+        },
+      }), chatBinding).ok).toBe(true);
+      const second = app.uiNavigation.dispatchCommand(OWNER_ID, {
+        sessionId: 'chat-ui-1',
+        turnId: 'chat-stage-2',
+        action: 'fill_draft',
+        draft: {
+          field: 'priority_text', targetRef: 'rem_102', text: 'Book the dentist', mode: 'stage_only', preserveUnsavedEdits: true,
+          undoable: true, expectedDraftRevision: 'draft_rev_0003',
+        },
+      });
+      app.uiNavigation.acknowledgeReceipt(OWNER_ID, {
+        version: 1,
+        commandId: (sent.at(-1) as { kind: 'command'; command: UiNavigationCommand }).command.commandId,
+        sessionId: 'chat-ui-1',
+        deviceInstanceId: 'ios-device-01',
+        outcome: 'applied',
+        draftStatus: 'draft_filled',
+        draftRevision: 'draft_rev_0004',
+        canUndo: true,
+        receivedAt: '2026-12-15T08:00:03.000Z',
+      }, chatBinding);
+      await second;
+      holding = true;
+      const settle = vi.spyOn(app.uiNavigation, 'settlePiDraftSaveFromReceipts');
+      const stoppedSave = app.inject({
+        method: 'POST',
+        url: '/conversation/sessions/55/turns',
+        headers: { ...chatBoundHeaders, [uiNavigationHeaders.draftRevision]: 'draft_rev_0004', [uiNavigationHeaders.targetRef]: 'rem_102' },
+        payload: { text: 'save that' },
+      });
+      await vi.waitFor(() => expect(chatAgentCalls).toHaveLength(4));
+      await app.ownerWork.stopAll(OWNER_ID);
+      answer();
+      await stoppedSave;
+      expect(settle).toHaveBeenCalledExactlyOnceWith(expect.any(String), [], { turnCompleted: false });
+      expect(settle.mock.results[0]!.value).toBe('uncertain');
     });
   });
 

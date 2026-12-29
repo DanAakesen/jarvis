@@ -10,7 +10,7 @@ import {
 import type { RunningSandbox, SandboxHeartbeat } from './heartbeat.js';
 import type { RecoveryClaimResult, TaskRecoveryStore } from './recovery-store.js';
 import type {
-  TaskControlCommand, TaskControlResult, TaskController, TaskDetail, TaskEventHub, TaskEventMessage, TaskRecord,
+  TaskControlCommand, TaskControlResult, TaskController, StartsAtStop, TaskDetail, TaskEventHub, TaskEventMessage, TaskRecord,
   TaskRuntimeVersion, TaskStore,
 } from './task-store.js';
 
@@ -33,6 +33,16 @@ export type DispatchClaimResult =
   | { kind: 'claimed'; task: DispatchClaim }
   | { kind: 'idle'; nextAttemptAt: string | null };
 
+/** Why a stopped start is held: reasons that keep the task's Retry available. */
+export type StartHoldReason = 'credential_unavailable' | 'foundry_start_rejected';
+
+interface Start {
+  readonly taskId: string;
+  pause: boolean;
+  /** Set when the claim would go back to the queue, from where it would start again by itself. */
+  hold?: () => Promise<void>;
+}
+
 export interface StaleRunningTask extends RunningSandbox {
   taskId: string;
   sessionStatus: 'Active' | 'Ended';
@@ -45,6 +55,8 @@ export interface DispatcherStore {
   recordHeartbeat(sandboxSessionId: string, invocationId: string, invocationCompleted: boolean): Promise<void>;
   deferClaim(owner: string, task: DispatchClaim, delayMs: number): Promise<void>;
   failStart(owner: string, task: DispatchClaim, retryAt: string | null, reason: string): Promise<void>;
+  /** Moves this claim, or the retry it just queued, to NeedsAttention, so only Dan's Retry starts it (#2762). */
+  holdStart(owner: string, task: DispatchClaim, reason: StartHoldReason): Promise<void>;
   recordStarted(owner: string, task: DispatchClaim, agentName: string, accepted: {
     sessionId: string;
     invocationId: string;
@@ -201,6 +213,13 @@ export class TaskDispatcher implements TaskController {
   private reconciliationCursor: string | undefined;
   private reconciliationRetryPending = false;
   private unsubscribe: (() => void) | undefined;
+  /** Starts under way, from claim or resume until the session is recorded: they cannot be paused yet (#2762). */
+  private readonly starts = new Set<Start>();
+  /** The order in which starts began, so Dan's "Stop" can tell work under way from work that starts afterwards. */
+  private startCount = 0;
+  private readonly lastStart = new Map<string, number>();
+  /** A queue claim not answered yet is work already starting. */
+  private claiming: { pause: boolean; readonly claimed: Promise<string | null> } | undefined;
 
   constructor(
     private readonly store: DispatcherStore,
@@ -427,6 +446,39 @@ export class TaskDispatcher implements TaskController {
     });
   }
 
+  pauseStarting(): StartsAtStop {
+    for (const start of this.starts) start.pause = true;
+    const claim = this.claiming;
+    if (claim) claim.pause = true;
+    const mark = this.startCount;
+    return {
+      starting: [...new Set([...this.starts].map(start => start.taskId))],
+      claimed: claim?.claimed ?? Promise.resolve(null),
+      startedSince: taskId => (this.lastStart.get(taskId) ?? 0) > mark,
+    };
+  }
+
+  /** Opens a start; `finish` closes it and, if Dan's "Stop" came while it was starting, holds or pauses the task. */
+  private beginStart(taskId: string, stopped = false): { readonly start: Start; finish(started?: boolean): Promise<void> } {
+    const start: Start = { taskId, pause: stopped };
+    this.starts.add(start);
+    this.lastStart.set(taskId, ++this.startCount);
+    return {
+      start,
+      finish: async (started = true) => {
+        this.starts.delete(start);
+        if (!start.pause) return;
+        if (start.hold) await start.hold().catch(this.onError);
+        else if (started) await this.control(taskId, { action: 'pause' }).catch(this.onError);
+      },
+    };
+  }
+
+  private async whileStarting<T>(taskId: string, work: (start: Start) => Promise<T>, stopped = false): Promise<T> {
+    const { start, finish } = this.beginStart(taskId, stopped);
+    try { return await work(start); } finally { await finish(); }
+  }
+
   async control(taskId: string, command: TaskControlCommand): Promise<TaskControlResult> {
     let task = await this.tasks.get(taskId, 1, 0);
     if (!task) return { kind: 'not-found' };
@@ -518,23 +570,26 @@ export class TaskDispatcher implements TaskController {
 
     if (command.action === 'resume') {
       if (!pausedSession || !target) return { kind: 'invalid-transition' };
-      const resumed = await this.tasks.transition(taskId, 'Running');
-      if (resumed.kind !== 'ok') return transitionResult(resumed.kind);
-      let accepted: InvocationAccepted | undefined;
-      try {
-        accepted = await this.clientFor(target.agentName).resume(
-          target.foundrySessionId,
-          await this.taskRequest(taskId, { ...task, ...target }),
-        );
-        const running = await this.store.recordResumedTurn(target, accepted);
-        this.heartbeat.track(running);
-        this.scheduleReconciliation(this.reconciliationIntervalMs);
-        return { kind: 'ok', task: resumed.task };
-      } catch {
-        if (accepted) await this.clientFor(target.agentName).cancel(accepted.invocationId).catch(this.onError);
-        await this.tasks.transition(taskId, 'NeedsAttention').catch(this.onError);
-        return { kind: 'failed' };
-      }
+      const session = target;
+      return this.whileStarting(taskId, async (): Promise<TaskControlResult> => {
+        const resumed = await this.tasks.transition(taskId, 'Running');
+        if (resumed.kind !== 'ok') return transitionResult(resumed.kind);
+        let accepted: InvocationAccepted | undefined;
+        try {
+          accepted = await this.clientFor(session.agentName).resume(
+            session.foundrySessionId,
+            await this.taskRequest(taskId, { ...task, ...session }),
+          );
+          const running = await this.store.recordResumedTurn(session, accepted);
+          this.heartbeat.track(running);
+          this.scheduleReconciliation(this.reconciliationIntervalMs);
+          return { kind: 'ok', task: resumed.task };
+        } catch {
+          if (accepted) await this.clientFor(session.agentName).cancel(accepted.invocationId).catch(this.onError);
+          await this.tasks.transition(taskId, 'NeedsAttention').catch(this.onError);
+          return { kind: 'failed' };
+        }
+      });
     }
 
     if (task.state !== 'Ready' && task.state !== 'Running' && task.state !== 'Paused' &&
@@ -652,6 +707,17 @@ export class TaskDispatcher implements TaskController {
 
   private async recover(task: TaskDetail, steering?: string): Promise<TaskControlResult> {
     if (task.state !== 'NeedsAttention') return { kind: 'invalid-transition' };
+    // Counted from here, so a recovery under way at Dan's "Stop" is paused once it has claimed the task and started it.
+    const { finish } = this.beginStart(task.id);
+    let claimed = false;
+    try {
+      return await this.startRecovery(task, () => { claimed = true; }, steering);
+    } finally {
+      await finish(claimed);
+    }
+  }
+
+  private async startRecovery(task: TaskDetail, onClaimed: () => void, steering?: string): Promise<TaskControlResult> {
     const recoveryStore = this.recoveryStore;
     const workspaceFor = this.workspaceFor;
     if (!recoveryStore || !workspaceFor) return { kind: 'unavailable' };
@@ -662,6 +728,7 @@ export class TaskDispatcher implements TaskController {
     const failure = recoveryFailureResult(claimResult);
     if (failure) return failure;
     if (claimResult.kind !== 'claimed') return { kind: 'unavailable' };
+    onClaimed();
     const claim = claimResult.task;
     let accepted: InvocationAccepted | undefined;
     try {
@@ -832,13 +899,23 @@ export class TaskDispatcher implements TaskController {
 
   private async pump(): Promise<void> {
     while (this.started) {
-      const result = await this.store.claimNext(this.owner, this.leaseSeconds, this.maxAttempts);
+      let settle!: (taskId: string | null) => void;
+      const claim = { pause: false, claimed: new Promise<string | null>(resolve => { settle = resolve; }) };
+      this.claiming = claim;
+      let result: DispatchClaimResult | undefined;
+      try {
+        result = await this.store.claimNext(this.owner, this.leaseSeconds, this.maxAttempts);
+      } finally {
+        this.claiming = undefined;
+        settle(result?.kind === 'claimed' ? result.task.taskId : null);
+      }
       if (result.kind === 'idle') {
         this.schedule(result.nextAttemptAt);
         return;
       }
+      const { task } = result;
       try {
-        await this.startClaim(result.task);
+        await this.whileStarting(task.taskId, start => this.startClaim(task, start), claim.pause);
       } catch (error) {
         this.onError(error);
         this.schedule(new Date(this.now() + this.leaseSeconds * 1000).toISOString());
@@ -847,17 +924,24 @@ export class TaskDispatcher implements TaskController {
     }
   }
 
-  private async startClaim(task: DispatchClaim): Promise<void> {
+  /** Puts a claim back in the queue, unless Dan's "Stop" reached it: then `finish` holds it for his Retry (#2762). */
+  private async requeue(task: DispatchClaim, start: Start, reason: StartHoldReason, queue: () => Promise<void>): Promise<void> {
+    start.hold = () => this.store.holdStart(this.owner, task, reason);
+    if (!start.pause) await queue();
+  }
+
+  private async startClaim(task: DispatchClaim, start: Start): Promise<void> {
     const transition = await this.tasks.transition(task.taskId, 'Running');
     if (transition.kind !== 'ok') {
       const kind: string = transition.kind;
+      const defer = () => this.store.deferClaim(this.owner, task, firstRetryDelayMs);
       if (isCredentialWait(kind)) {
-        await this.store.deferClaim(this.owner, task, firstRetryDelayMs);
+        await this.requeue(task, start, 'credential_unavailable', defer);
       } else if (isCredentialFailure(kind)) {
         await this.store.failStart(this.owner, task, null, 'credential_unavailable');
         this.onStartFailure({ taskId: task.taskId, reason: 'credential_unavailable' });
       } else {
-        await this.store.deferClaim(this.owner, task, firstRetryDelayMs);
+        await this.requeue(task, start, 'foundry_start_rejected', defer);
       }
       return;
     }
@@ -866,7 +950,7 @@ export class TaskDispatcher implements TaskController {
     try {
       request = await this.taskRequest(task.taskId, task);
     } catch (error) {
-      await this.fail(task, error, true);
+      await this.fail(task, start, error, true);
       return;
     }
 
@@ -875,7 +959,7 @@ export class TaskDispatcher implements TaskController {
     try {
       accepted = await this.clientFor(runnerName).startTask(request);
     } catch (error) {
-      await this.fail(task, error, retryableStartFailure(error));
+      await this.fail(task, start, error, retryableStartFailure(error));
       return;
     }
 
@@ -974,13 +1058,15 @@ export class TaskDispatcher implements TaskController {
     return request;
   }
 
-  private async fail(task: DispatchClaim, error: unknown, retryable: boolean): Promise<void> {
+  private async fail(task: DispatchClaim, start: Start, error: unknown, retryable: boolean): Promise<void> {
     if (retryable && task.attemptCount < this.maxAttempts) {
       const delay = Math.min(firstRetryDelayMs * 2 ** (task.attemptCount - 1), maxRetryDelayMs);
       const retryAt = new Date(this.now() + delay).toISOString();
-      await this.store.failStart(this.owner, task, retryAt, 'foundry_start_rejected');
+      await this.requeue(task, start, 'foundry_start_rejected', async () => {
+        await this.store.failStart(this.owner, task, retryAt, 'foundry_start_rejected');
+        this.schedule(retryAt);
+      });
       this.onStartFailure({ taskId: task.taskId, reason: 'foundry_start_rejected' });
-      this.schedule(retryAt);
     } else {
       const refused = error instanceof FoundryClientError &&
         (error.kind === 'auth' || (error.kind === 'http' && error.statusCode !== undefined &&

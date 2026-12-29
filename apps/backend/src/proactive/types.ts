@@ -160,6 +160,8 @@ export interface FindingsStoredContext {
   trigger: RunSummary['trigger'];
   now: Date;
   signal: AbortSignal;
+  /** Aborted only by Dan's "Stop"; `signal` aborts with it and for a shutdown too. */
+  ownerStop?: AbortSignal;
   findings: {
     modelGenerated?: boolean;
     itemId: string;
