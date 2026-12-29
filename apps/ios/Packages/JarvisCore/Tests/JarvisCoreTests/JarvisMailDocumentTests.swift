@@ -121,6 +121,13 @@ final class JarvisMailDocumentTests: XCTestCase {
                        .load)
     }
 
+    func testThePageGivesTheMailNoColoursOfItsOwn() {
+        let mail = ##"<body bgcolor="#102a43">Receipt</body>"##
+        let own = JarvisMailDocument.page(mail).replacingOccurrences(of: mail, with: "")
+        XCTAssertFalse(own.contains("background"), "it would outrank the sender's bgcolor")
+        XCTAssertFalse(own.contains("color:"), "it would outrank the sender's text colour")
+    }
+
     func testThePageControlsItsOwnViewport() {
         let page = JarvisMailDocument.page(jarvisMailReceiptFixture)
         XCTAssertEqual(page.components(separatedBy: #"name="viewport""#).count, 2, "the sender's is removed")
@@ -167,9 +174,10 @@ final class JarvisMailDocumentTests: XCTestCase {
 
     func testAMeasureComesOnlyFromTheFitScriptsAnswer() {
         let answer: [String: Any] = ["viewport": NSNumber(value: 440), "natural": NSNumber(value: 700),
-                                     "height": NSNumber(value: 812)]
+                                     "height": NSNumber(value: 812),
+                                     "paper": [NSNumber(value: 16), NSNumber(value: 42), NSNumber(value: 67)]]
         XCTAssertEqual(JarvisMailDocumentMeasure(answer),
-                       JarvisMailDocumentMeasure(viewport: 440, natural: 700, height: 812))
+                       JarvisMailDocumentMeasure(viewport: 440, natural: 700, height: 812, paper: [16, 42, 67]))
         XCTAssertNil(JarvisMailDocumentMeasure(NSNull()), "still parsing")
     }
 }
