@@ -38,6 +38,7 @@ public final class LiveEntryCall {
         requestIDs: (@MainActor () -> String)? = nil,
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
+        recovery: VoiceLiveRecovery? = nil,
         hangupWait: @escaping LiveEntryClient.HangupWait = LiveEntryClient.defaultHangupWait,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
@@ -49,6 +50,7 @@ public final class LiveEntryCall {
             requestIDs: requestIDs,
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
+            recovery: recovery,
             onEvent: { [weak self] event in
                 self?.observe(event)
                 onEvent(event)

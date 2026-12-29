@@ -204,7 +204,8 @@ final class EntryRig {
         waiting.forEach { $0.resume() }
     }
 
-    init(owner: String = "owner-1", epoch: Int = 7) {
+    /// `recovery` stands for what the app keeps on the phone: a second rig on the same one is the app opened again.
+    init(owner: String = "owner-1", epoch: Int = 7, recovery: VoiceLiveRecovery? = nil) {
         call = LiveEntryCall(
             baseURL: Self.base,
             token: { [unowned self] in
@@ -231,6 +232,7 @@ final class EntryRig {
             },
             typedOwner: owner,
             typedOwnerEpoch: epoch,
+            recovery: recovery,
             hangupWait: { [unowned self] in await self.waitForHangup() },
             onEvent: { [unowned self] in events.append($0) })
     }

@@ -568,6 +568,7 @@ private final class JarvisGateModel: ObservableObject {
             JarvisNativeAppearance.shared.resetSession()
             JarvisSharedChatDraft.clearAccount()
             JarvisTrainingLocalData.clear()
+            VoiceLiveRecovery().save(nil)
             JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
