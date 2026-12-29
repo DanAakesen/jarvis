@@ -11,7 +11,7 @@ import { mergeThreeWay } from './merge.js';
 import { ObCommandError } from './obsidian.js';
 import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordForState, type MirrorState, type PendingWrite, type StoredFile } from './state.js';
 import { StateCorruptError } from './storage.js';
-import { holdUnplanned } from './upload-scope.js';
+import { holdUnplanned, serverByName } from './upload-scope.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
@@ -103,21 +103,29 @@ const sha256 = (value: string | Uint8Array): string => createHash('sha256').upda
 
 /** The server's file hashes by note identity. */
 async function serverNotes(obsidian: ReturnType<RunDependencies['createObsidian']>): Promise<Map<string, string>> {
-  return new Map([...await obsidian.serverFiles()].map(([path, hash]) => [normalizePath(path), hash]));
+  return new Map([...serverByName(await obsidian.serverFiles())].map(([name, { hash }]) => [name, hash]));
 }
 
 /**
- * Approved notes whose working copy differs from what Obsidian's server last reported. Only the runner writes the
- * working copy, so the server never received that change. Limited to the types the CLI always syncs.
+ * Approved notes whose working copy differs from what Obsidian's server last reported: only the runner writes the
+ * working copy, so the server never received that change. A name held twice on either side always differs.
+ * Limited to the types the CLI always syncs.
  */
 function unconfirmedNotes(
   copy: WorkspaceSnapshot,
   server: ReadonlyMap<string, string>,
   policy: ValidatedPolicy,
+  serverCollisions: ReadonlySet<string>,
 ): Set<string> {
-  const local = new Map([...copy.bytes].map(([path, bytes]) => [normalizePath(path), sha256(bytes)]));
+  const local = new Map<string, string>();
+  const doubled = new Set(serverCollisions);
+  for (const [path, bytes] of copy.bytes) {
+    const name = normalizePath(path);
+    if (local.has(name)) doubled.add(name);
+    local.set(name, sha256(bytes));
+  }
   return new Set([...local.keys(), ...server.keys()].filter(path => /\.(?:md|canvas|base)$/iu.test(path) &&
-    isApprovedPath(policy, path) && local.get(path) !== server.get(path)));
+    isApprovedPath(policy, path) && (doubled.has(path) || local.get(path) !== server.get(path))));
 }
 
 /**
@@ -178,12 +186,14 @@ async function planWithReaders(
   ours: WorkspaceSnapshot,
   github: Awaited<ReturnType<ReturnType<RunDependencies['createGitHub']>['snapshot']>>,
   now: number,
+  serverCollisions: ReadonlySet<string>,
 ): Promise<Plan> {
   const input: ReconcileInput = {
     policy,
     writeBack,
     limits,
     now,
+    serverCollisions,
     baseFreshlyInitialized: !state.initialized,
     O: new Map([...ours.files].map(([path, file]) => [path, file.record])),
     G: github.files,
@@ -492,17 +502,21 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       throw new RunFailure('state-corrupt');
     }
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
+    // Names the server holds twice are collisions; any upload also deletes a decomposed spelling.
+    const serverNames = spellingsByIdentity((await obsidian.serverFiles()).keys());
+    const collisions = new Set([...serverNames].filter(([, held]) => held.length > 1).map(([name]) => name));
+    const decomposed = [...serverNames].filter(([name, held]) => held.some(path => path !== name)).map(([name]) => name);
     const server = await serverNotes(obsidian);
     if (options.config.writeBack === 'on') {
       const pulled = await snapshotWorkspace(workspace.workingCopy);
       await undoUndelivered(workspace.workingCopy, state, pulled, server,
-        unconfirmedNotes(pulled, server, secrets.policy));
+        new Set([...unconfirmedNotes(pulled, server, secrets.policy, collisions)].filter(path => !collisions.has(path))));
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
-    unconfirmed = unconfirmedNotes(before, server, secrets.policy);
+    unconfirmed = unconfirmedNotes(before, server, secrets.policy, collisions);
     const githubSnapshot = await github.snapshot(signal);
     let plan = await planWithReaders(
-      state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(),
+      state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(), collisions,
     );
     ownedPlan = plan;
     try {
@@ -528,7 +542,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           if (!(error instanceof GitHubMirrorError) || error.reason !== 'push-rejected') throw error;
           const retrySnapshot = await github.snapshot(signal);
           plan = await planWithReaders(
-            state, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(),
+            state, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(), collisions,
           );
           ownedPlan = plan;
           try {
@@ -627,6 +641,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           for (const action of writesToObsidian) {
             delete state.pendingWriteBack[action.path];
             unconfirmed.delete(action.path);
+          }
+          // The upload also re-spelled or removed these names; say so in the run that did it.
+          const planned = actionPaths(writesToObsidian);
+          for (const name of decomposed) {
+            if (!planned.has(name) && isApprovedPath(secrets.policy, name)) unconfirmed.add(name);
           }
           reportConflicts(plan);
           counts.writtenBack = writesToObsidian.filter(action =>

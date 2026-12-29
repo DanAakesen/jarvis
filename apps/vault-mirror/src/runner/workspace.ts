@@ -133,6 +133,11 @@ export async function ensureWorkspaceFolders(root: string, paths: readonly strin
   }
 }
 
+/** Removes exactly this spelling; `deleteWorkspaceFile` refuses a name the copy holds twice. */
+export async function removeSpelling(root: string, path: string): Promise<void> {
+  await rm(await ensureParent(root, path, true, true), { force: true });
+}
+
 /** Removes the empty folders `removable` accepts, deepest first; an upload would create them on the server. */
 export async function pruneEmptyFolders(root: string, removable: (path: string) => boolean): Promise<void> {
   const folders = new Set<string>();

@@ -438,7 +438,7 @@ describe('note identity', () => {
 
   it.each([
     ['deleted note survives', {}, decomposed],
-    ['second spelling appears', { [composed]: 'new\n' }, composed],
+    ['second spelling appears', { [composed]: 'new\n' }, decomposed],
   ] as const)('does not confirm an upload when a %s', async (_name, git, extra) => {
     const vault = await world();
     await vault.seed({
@@ -876,15 +876,58 @@ describe('an upload changes only what the run planned', () => {
     expect(vault.folders).toEqual(['Notes', 'Notes/Empty']);
   });
 
-  it('never drops a note the server spells decomposed', async () => {
+  it('never drops a note the server spells decomposed, and says it was re-spelled', async () => {
     const vault = await world();
     const notes = { ...stable, [composed]: 'body\n' };
     await vault.seed({
       disk: notes, git: { ...notes, 'Notes/stable-1.md': 'update\n' }, base: notes,
       server: { ...stable, [decomposed]: 'body\n' },
     });
-    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', conflictPaths: [composed], writtenBack: 1,
+    });
     expect(identity(Object.keys(vault.server), composed).map(path => vault.server[path])).toEqual(['body\n']);
+  });
+
+  it('uploads two spellings of a folder as one, so the CLI sees every note in it', async () => {
+    const vault = await world();
+    const composedFolder = 'Notes/Caf\u00e9/plain.md';
+    const decomposedFolder = 'Notes/Cafe\u0301/only.md';
+    const notes = { ...stable, [composedFolder]: 'plain\n', [decomposedFolder]: 'only\n' };
+    await vault.seed({ disk: notes, git: { ...notes, 'Notes/stable-1.md': 'update\n' }, base: notes });
+    let sent: string[] = [];
+    vault.onUpload = async workingCopy => { sent = Object.keys(await readNotes(workingCopy)); };
+    expect((await vault.run()).status).toMatchObject({ writtenBack: 1 });
+    expect(sent.filter(path => path !== path.normalize('NFC'))).toEqual([]);
+    expect(sent).toContain('Notes/Caf\u00e9/only.md');
+    expect((await vault.saved()).disk).toEqual({ ...notes, 'Notes/stable-1.md': 'update\n' });
+  });
+
+  it('keeps two server spellings of one note apart and sends only the composed copy', async () => {
+    // Either both spellings reached the working copy, or the CLI's pull merged them into one file.
+    const copies: Files[] = [
+      { [composed]: 'composed\n', [decomposed]: 'decomposed\n' },
+      { [decomposed]: 'composed\n' },
+    ];
+    for (const copy of copies) {
+      const vault = await world();
+      const git = { ...stable, 'Notes/stable-1.md': 'update\n' };
+      await vault.seed({
+        disk: { ...stable, ...copy }, git, base: stable,
+        server: { ...stable, [composed]: 'composed\n', [decomposed]: 'decomposed\n' },
+      });
+      let sent: string[] = [];
+      vault.onUpload = async workingCopy => {
+        const local = await readNotes(workingCopy);
+        sent = identity(Object.keys(local), composed).map(path => local[path]!);
+      };
+      expect((await vault.run()).status).toMatchObject({
+        outcome: 'needs-attention', reason: 'conflict', conflictPaths: [composed], skipped: 1, pushed: 0,
+      });
+      expect(sent).toEqual(['composed\n']);
+      expect(vault.git).toEqual(new Map(Object.entries(git)));
+      expect((await vault.saved()).disk).toEqual({ ...stable, 'Notes/stable-1.md': 'update\n', ...copy });
+    }
   });
 });
 

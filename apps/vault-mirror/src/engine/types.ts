@@ -32,6 +32,8 @@ export interface ReconcileInput {
   readonly B: ReadonlyMap<string, BaseRecord>;
   /** Files that exist on a side but are not listed above; they only block colliding note paths. */
   readonly occupiedPaths?: Iterable<string>;
+  /** Names Obsidian's server holds in two spellings, which the working copy may show as one note. */
+  readonly serverCollisions?: Iterable<string>;
   /** Folders on each live side, in that side's spelling; a new note needs exactly one place to go. */
   readonly folders?: { readonly O: Iterable<string>; readonly G: Iterable<string> };
   /**

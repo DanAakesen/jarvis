@@ -64,6 +64,7 @@ export function planReconcile(input: ReconcileInput): Plan {
     const path = normalizePath(occupied);
     if (isSafePath(path)) filePaths.add(foldPath(path));
   }
+  for (const path of input.serverCollisions ?? []) collisions.add(foldPath(path));
   for (const path of filePaths) {
     const segments = path.split('/');
     for (let end = 1; end < segments.length; end++) {

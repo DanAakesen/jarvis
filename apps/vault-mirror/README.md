@@ -119,11 +119,13 @@ later run compares against Obsidian's content and retries under every guard and
 limit; a write that did land arrives with the next pull.
 
 Only the run's planned notes may change on the server, but the CLI sends every
-difference in the working copy. Before an upload the runner therefore recreates
-the server folders that the files-only state archive cannot keep, puts the
-server's own copy (downloaded into a throwaway copy of the CLI state) over every
-other note that differs or is missing, and removes notes the server does not
-have; it puts its copy back afterwards. If the download fails, nothing is sent.
+difference in the working copy, and it keys files and folders by composed (NFC)
+name, reading only one folder per name. Before an upload the runner therefore
+leaves it one file per name, at its composed path: the server's own copy
+(downloaded into a throwaway copy of the CLI state) of every other note that
+differs or is missing, and none for a note the server does not have. It also
+recreates the server folders that the files-only state archive cannot keep, and
+puts its copy back afterwards. If the download fails, nothing is sent.
 A pending write that an earlier version left applied in the working copy is
 undone while the server still holds the base, and retried under the limits. A
 note that still differs, such as one an earlier version recorded as synced, is
@@ -343,10 +345,19 @@ server's own record in `pending_files` of a copy of `state.db` and runs
 `pull-failed` if they cannot be used.
 
 One change cannot be held back. The CLI keys local files in composed (NFC) form,
-so any upload deletes a name the server holds decomposed (NFD) and re-creates it
-composed, even with `VAULT_MIRROR_MAX_DELETES` 0. If the server holds both
-spellings of one name, the decomposed note is removed. Excluding its folder only
-defers this to the next upload that includes the folder. The production job has
+so any upload deletes a name the server holds decomposed (NFD), even with
+`VAULT_MIRROR_MAX_DELETES` 0, and re-creates it composed unless the server also
+holds that spelling. Its only exclusion matches folders, not files, and a
+skipped folder is sent by the next upload that includes it.
+
+A name the server holds in both spellings is a path collision: neither text is
+written to Git or Obsidian, and only the composed copy is shown to an upload, so
+its text is unchanged. The upload still removes the decomposed note, whose text
+then remains only in Obsidian's version history (and in the runner's copy when
+the pull kept both files). Any run whose upload removed or re-spelled a note it
+did not plan to change lists it with the conflicts. A file and a folder whose
+names differ only in form stop the pull itself (`pull-failed`), as before. The
+production job has
 run these interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.

@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, resolve, sep } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizePath } from '../engine/normalize.js';
+import { snapshotWorkspace } from './workspace.js';
 
 export type ObReason = 'auth' | 'pull-failed' | 'upload-failed' | 'timeout';
 
@@ -272,13 +274,15 @@ export function createObsidianClient(options: ObOptions) {
         }
         await beforeWrite();
         await runOb(['sync', '--path', copy], { ...options, configHome: scratch, workingCopy: copy }, 'pull');
+        // Found by name: the CLI writes a file into whichever spelling of its folder it made first.
+        const written = [...(await snapshotWorkspace(copy)).bytes];
         const files = new Map<string, Buffer>();
         for (const [path, hash] of hashes) {
-          const target = resolve(copy, ...path.split('/'));
-          if (!target.startsWith(`${copy}${sep}`)) throw new TypeError();
-          const bytes = await readFile(target);
-          if (createHash('sha256').update(bytes).digest('hex') !== hash) throw new TypeError();
-          files.set(path, bytes);
+          const found = written.filter(([name]) => normalizePath(name) === normalizePath(path));
+          if (found.length !== 1 || createHash('sha256').update(found[0]![1]).digest('hex') !== hash) {
+            throw new TypeError();
+          }
+          files.set(path, found[0]![1]);
         }
         return files;
       } catch (error) {
