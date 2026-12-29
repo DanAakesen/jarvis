@@ -558,9 +558,6 @@ export function createPiSettingsService(options: PiSettingsServiceOptions): PiSe
           effort: input.reasoningEffort,
         },
       };
-      if (readProtectedBlockStrict(nextDefinition.instructions) !== protectedContract) {
-        throw new PiSettingsError(503, 'unavailable', 'Unable to preserve the protected PI tool contract.');
-      }
 
       const preWrite = readFoundrySelection(await request(token, basePath, signal));
       if (!isDeepStrictEqual(preWrite, state)) {

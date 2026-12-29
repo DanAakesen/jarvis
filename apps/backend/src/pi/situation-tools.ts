@@ -22,7 +22,6 @@ function grant(registry: PiTurnRegistry, request: FastifyRequest) {
 }
 
 function failure(error: unknown): never {
-  if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
   if (error instanceof PiSituationError) {
     if (error.code === 'unavailable') throw new ToolFailure(error.message);
     throw new ToolRefusal(error.message);

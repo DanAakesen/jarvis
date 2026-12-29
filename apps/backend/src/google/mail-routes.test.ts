@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
 import { mailDetailSchema, mailStatusSchema } from '@jarvis/contracts';
@@ -8,10 +9,23 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { bodyState, buildMime, envelope, gmailMessage, inertHtml, readMessage } from './mail-mime.js';
-import { changes, matchesView } from './mail-read.js';
+import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
+import { createQuota } from './mail-throttle.js';
+import { changes, matchesView, summarize } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
+import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
+import { loadConfig } from '../config.js';
+import type { ConversationAgent, ConversationAgentInput } from '../core/chat-agent.js';
+import { createConversationModule } from '../core/conversation.js';
+import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
+import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { coreModule } from '../core/index.js';
+import { windowsOriginForMessage } from '../core/windows-origin.js';
+import { WorkspaceCommandBroker } from '../core/workspace-commands.js';
+import { createGoogleModule } from './tools.js';
 
 const owner = randomUUID();
 const profile = { emailAddress:'owner@example.org',historyId:'1234' };
@@ -84,6 +98,7 @@ function memory() {
     async find(_,key) { return ops.get(key); },
     async upload() { throw Error('missing'); },
     async complete(_,key,replay) { locks.delete(key); ops.get(key)!.replay = replay!; },
+    async unlock(_,key) { locks.delete(key); },
     async release(_,key) { locks.delete(key); ops.delete(key); },
     async source(_,id,value) {
       if (value !== undefined) sources.set(id,value);
@@ -505,6 +520,264 @@ describe('owner Mail', () => {
   });
 });
 
+describe('the message open on iPhone', () => {
+  const config = loadConfig({STATIC_WEB_APP_ORIGIN:'https://fixture.azurestaticapps.net'});
+  const dan = config.auth.ownerObjectId;
+  const bearer = (value: string) => `${['Bear','er'].join('')} ${value}`;
+  async function phone() {
+    const service = fake();
+    const original = service.call.getMockImplementation()!;
+    let current = mail();
+    service.call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1'
+      ? structuredClone(current) : original(path,options));
+    const box = await openMailbox(service.google,dan,signal);
+    const selection = {accountId:digest('mail',dan,profile.emailAddress),threadId:'t1',messageId:'m1',
+      revision:envelope(current,box).revision};
+    const messages: ConversationMessage[] = [];
+    const receipts = new Map<string,SubmissionReceipt>();
+    let unseen = false;
+    const store = {
+      getSession: async (id: string) => ({id,channel:'chat',language:'en',startedAt:new Date(),endedAt:null}),
+      readSubmission: async (_owner: string,id: string) => unseen ? null : receipts.get(id) ?? null,
+      // Claims the ID in the same step as the message, as the SQL store does in its transaction.
+      addMessage: async (input: {sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null;
+        submission?: {id: string; kind: SubmissionReceipt['kind']; payloadHash: string; turnId?: string}}) => {
+        const {submission} = input;
+        if (submission) {
+          const decision = decideSubmission(receipts.get(submission.id),submission.payloadHash);
+          if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
+          if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
+        }
+        const message = {id:String(messages.length + 41),sessionId:input.sessionId,role:input.role,text:input.text,
+          model:input.model,at:new Date()};
+        messages.push(message);
+        if (submission) receipts.set(submission.id,{kind:submission.kind,payloadHash:submission.payloadHash,
+          sessionId:input.sessionId,messageId:message.id,turnId:submission.turnId ?? message.id});
+        return message;
+      },
+      getHistory: async () => ({messages:[...messages],hasMore:false}),
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    let onTurn: (input: ConversationAgentInput, signal: AbortSignal) => Promise<void> = async () => {};
+    const agent: ConversationAgent = { stream: async function* (input,_authorization,turnSignal) {
+      await onTurn(input,turnSignal);
+      yield 'Done.';
+    } };
+    const auth = createPiAuth(config.auth.tenantId,'A'.repeat(43));
+    const record = vi.fn(async () => {});
+    const broker = new WorkspaceCommandBroker();
+    const app = buildApp(config,undefined,{
+      modules:[coreModule,createConversationModule(),createGoogleModule(service.google,{timeZone:'Europe/Copenhagen'}),
+        {id:'mail-fixture',tools:[],registerServices:server => { server.decorate('mailService',{google:service.google}); },
+          registerRoutes:async () => {}}],
+      auth:async token => ({objectId:token === 'stranger.token.fixture' ? randomUUID() : dan,tenantId:config.auth.tenantId,displayName:'Owner'}),
+      conversationStore:store,piAgent:agent,workspaceCommands:broker,piAuth:auth,toolCallStore:{record},
+    });
+    apps.push(app);
+    app.addHook('preHandler',async request => {
+      const id = request.headers['x-test-session'];
+      if (typeof id === 'string') request.ownerSession = {id,prefix:id.slice(0,8)};
+    });
+    const post = (path: string, payload: object, session: string | null = 'phone-session', token = 'owner.token.fixture',
+      extra: Record<string,string> = {}) => app.inject({method:'POST',url:'/conversation/sessions/7/' + path,payload,
+      headers:{authorization:bearer(token),...(session ? {'x-test-session':session} : {}),...extra}});
+    const read = async (messageId: string, pi = 'turn') => (await app.inject({method:'POST',url:'/tools/mail_search',
+      payload:{threadId:'selected'},headers:{authorization:bearer(auth.dispatch.token),'x-jarvis-message-id':messageId,
+        'x-jarvis-pi':pi}})).json() as {outcome: string; result: {threadId?: string; messages?: Record<string,unknown>[]}};
+    return {box,selection,messages,record,broker,post,read,receipts,ownerWork:app.ownerWork,
+      /** Another replica whose lookup ran before the first write was visible. */
+      otherReplica:() => { unseen = true; },
+      ask:(extra: object = {}) => post('turns',{text:'Summarize this email',mailSurface:'iphone',mailSelection:selection,...extra}),
+      onTurn:(work: typeof onTurn) => { onTurn = work; },
+      gmail:(next: ReturnType<typeof mail>) => { current = next; }};
+  }
+
+  it('is read by the PI turn that carried it and by no wake, other message or later turn',async () => {
+    const h = await phone();
+    let input!: ConversationAgentInput;
+    let during: Awaited<ReturnType<typeof h.read>>[] = [];
+    h.onTurn(async current => {
+      input = current;
+      during = [await h.read(current.messageId),await h.read(current.messageId,'wake'),await h.read('99')];
+    });
+    expect((await h.ask()).statusCode).toBe(200);
+    expect(during[0]).toMatchObject({outcome:'ok',result:{threadId:'t1',messages:[{id:'m1',subject:'Plans',
+      body:expect.stringContaining('Dinner?')}]}});
+    expect(during.slice(1).map(answer => answer.outcome)).toEqual(['refused','refused']);
+    expect(input.mailNote).toContain('mail_search');
+    expect(input.windowsSurface).toBeUndefined();
+    for (const secret of ['Plans','Dinner',h.selection.revision]) expect(JSON.stringify(input)).not.toContain(secret);
+    expect((await h.read(input.messageId)).outcome).toBe('refused');
+    let later!: ConversationAgentInput;
+    let laterRead!: Awaited<ReturnType<typeof h.read>>;
+    h.onTurn(async current => { later = current; laterRead = await h.read(current.messageId); });
+    expect((await h.post('turns',{text:'And what did it say?'})).statusCode).toBe(200);
+    expect(later.mailNote).toBeUndefined();
+    expect(laterRead.outcome).toBe('refused');
+    expect(JSON.stringify(h.record.mock.calls.map(call => (call as unknown[])[0]))).not.toMatch(/Plans|Dinner/u);
+  });
+
+  it('refuses a thread revision, the one from before mark-read and another conversation or account, and marks a partial read',async () => {
+    const h = await phone();
+    const answers: Awaited<ReturnType<typeof h.read>>[] = [];
+    h.onTurn(async input => { answers.push(await h.read(input.messageId)); });
+    const unread = envelope({...mail(),labelIds:['INBOX','UNREAD']},h.box).revision;
+    const thread = summarize(h.box,[mail()]).revision;
+    for (const wrong of [{revision:unread},{revision:thread},{threadId:'t2'},{accountId:'f'.repeat(64)}]) {
+      expect((await h.ask({mailSelection:{...h.selection,...wrong}})).statusCode).toBe(200);
+    }
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused','refused','refused','refused']);
+    expect(JSON.stringify(answers)).not.toContain('Dinner');
+    const damaged = mail();
+    damaged.payload.parts[0]!.body.size += 7;
+    h.gmail(damaged);
+    await h.ask();
+    expect(answers.at(-1)).toMatchObject({outcome:'ok',result:{messages:[{contentGap:expect.anything(),
+      contentWarnings:expect.any(Array)}]}});
+  });
+
+  it('ends with a stop and is never carried into a steered follow-up',async () => {
+    const h = await phone();
+    let original = '';
+    let followUp: {read: string; earlier: string; note: string | undefined} | undefined;
+    h.onTurn(async input => {
+      if (input.steering) {
+        followUp = {read:(await h.read(input.messageId)).outcome,earlier:(await h.read(original)).outcome,note:input.mailNote};
+        return;
+      }
+      original = input.messageId;
+      const header = {'x-jarvis-turn-id':input.messageId};
+      expect((await h.post('steer',{text:'Also the next one',mailSelection:h.selection,mailSurface:'iphone'},
+        'phone-session','owner.token.fixture',header)).statusCode).toBe(400);
+      expect((await h.post('steer',{text:'Also the next one'},'phone-session','owner.token.fixture',header)).statusCode).toBe(202);
+    });
+    expect((await h.ask()).statusCode).toBe(200);
+    expect(followUp).toEqual({read:'refused',earlier:'refused',note:undefined});
+    let stopped: string | undefined;
+    let cancel: ReturnType<typeof h.post> | undefined;
+    h.onTurn(async (input,turnSignal) => {
+      cancel = h.post('turns/' + input.messageId + '/cancel',{});
+      void cancel.then(() => {});
+      if (!turnSignal.aborted) await new Promise(resolve => turnSignal.addEventListener('abort',resolve,{once:true}));
+      stopped = (await h.read(input.messageId)).outcome;
+    });
+    await h.ask();
+    await cancel;
+    expect(stopped).toBe('refused');
+  });
+
+  it('ends with Dan\'s Stop all, and a retry of the same press runs nothing',async () => {
+    const h = await phone();
+    let asked = 0;
+    let read: string | undefined;
+    h.onTurn(async (input,turnSignal) => {
+      asked++;
+      void h.ownerWork.stopAll(dan);
+      if (!turnSignal.aborted) await new Promise(resolve => turnSignal.addEventListener('abort',resolve,{once:true}));
+      read = (await h.read(input.messageId)).outcome;
+    });
+    const submissionId = randomUUID();
+    await h.ask({submissionId});
+    expect(read).toBe('refused');
+    expect((await h.ask({submissionId})).json()).toMatchObject({code:'submission_received'});
+    expect([asked,h.messages.length]).toEqual([1,1]);
+  });
+
+  it('is bound only for the owner iPhone session, with no Windows origin and a whole selection',async () => {
+    const h = await phone();
+    const clientId = randomUUID();
+    const desktop = h.broker.connect(dan,() => true,false,clientId,undefined,'windows-session');
+    h.broker.updateSnapshot(dan,desktop.sessionId,{device:{kind:'desktop'},contextPanelOpen:false,windows:[]},clientId);
+    const windowsOrigin = {sessionId:desktop.sessionId,surface:'desktop'};
+    for (const refused of [
+      h.ask({mailSelection:undefined}),
+      h.ask({windowsOrigin}),
+      h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},null),
+      h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},'windows-session'),
+      h.post('turns',{text:'x',mailSelection:h.selection}),
+    ]) {
+      const answer = await refused;
+      expect([answer.statusCode,answer.json()]).toEqual([409,{error:'Mail selection unavailable',code:'mail_selection_unavailable'}]);
+    }
+    expect((await h.ask({mailSurface:'windows'})).statusCode).toBe(400);
+    expect((await h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},'phone-session','stranger.token.fixture'))
+      .statusCode).toBeGreaterThanOrEqual(400);
+    expect(h.messages).toEqual([]);
+  });
+
+  it('clears a Windows selection at a steered follow-up and leaves that message its window',async () => {
+    const h = await phone();
+    const clientId = randomUUID();
+    const connected = h.broker.connect(dan,() => true,false,clientId);
+    h.broker.updateSnapshot(dan,connected.sessionId,{device:{kind:'desktop'},contextPanelOpen:true,windows:[]},clientId);
+    const press = {submissionId:randomUUID(),mailSurface:undefined,
+      windowsOrigin:{sessionId:connected.sessionId,surface:'desktop'}};
+    let original = '';
+    const seen: unknown[] = [];
+    h.onTurn(async input => {
+      if (input.steering) {
+        const kept = windowsOriginForMessage(dan,original);
+        seen.push({read:(await h.read(input.messageId)).outcome,earlier:(await h.read(original)).outcome,
+          surface:kept?.surface,clientId:kept?.clientId,mail:kept?.mail});
+        return;
+      }
+      original = input.messageId;
+      seen.push((await h.read(original)).outcome);
+      expect((await h.post('steer',{text:'Also the next one'},'phone-session','owner.token.fixture',
+        {'x-jarvis-turn-id':original})).statusCode).toBe(202);
+    });
+    expect((await h.ask(press)).statusCode).toBe(200);
+    expect(seen).toEqual(['ok',{read:'refused',earlier:'refused',surface:'desktop',clientId,mail:undefined}]);
+    expect((await h.ask(press)).json().code).toBe('submission_received');
+    expect((await h.ask({...press,mailSelection:{...h.selection,messageId:'m2'}})).json().code).toBe('submission_conflict');
+  });
+
+  it('replays a press only for the exact email it asked about',async () => {
+    const h = await phone();
+    let asked = 0;
+    h.onTurn(async () => { asked++; });
+    const id = randomUUID();
+    expect((await h.ask({submissionId:id})).statusCode).toBe(200);
+    const stored = h.messages.length;
+    const receipt = [409,expect.objectContaining({code:'submission_received',kind:'turn',messageId:'41',sourceTurnId:'41'})];
+    const conflict = [409,{error:expect.any(String),code:'submission_conflict',submissionId:id}];
+    const answer = async (extra: object) => {
+      const response = await h.ask({submissionId:id,...extra});
+      return [response.statusCode,response.json()];
+    };
+    const reordered = Object.fromEntries(Object.entries(h.selection).reverse());
+    for (const exact of [{},{mailSelection:reordered}]) expect(await answer(exact)).toEqual(receipt);
+    const others = [{messageId:'m2'},{revision:'after-a-star'},{threadId:'t2'},{accountId:'f'.repeat(64)}]
+      .map(change => ({mailSelection:{...h.selection,...change}}));
+    for (const other of [...others,{mailSelection:undefined},{mailSelection:undefined,mailSurface:undefined}]) {
+      expect(await answer(other)).toEqual(conflict);
+    }
+    const steer = await h.post('steer',{text:'Summarize this email',submissionId:id});
+    expect([steer.statusCode,steer.json()]).toEqual(conflict);
+    h.otherReplica();
+    expect(await answer(others[0]!)).toEqual(conflict);
+    expect(await answer({})).toEqual(receipt);
+    expect([asked,h.messages.length,h.receipts.size]).toEqual([1,stored,1]);
+    expect(JSON.stringify([...h.receipts.values()])).not.toContain(h.selection.revision);
+  });
+
+  it('keeps words-only receipts as they were and refuses a selected replay of one',async () => {
+    const h = await phone();
+    const id = randomUUID();
+    // As stored before selections were part of a press: the words and attachments alone.
+    const payloadHash = createHash('sha256')
+      .update(JSON.stringify({text:'Summarize this email',attachmentIds:[]})).digest('hex');
+    h.receipts.set(id,{kind:'turn',payloadHash,sessionId:'7',messageId:'12',turnId:'12'});
+    const plain = await h.post('turns',{text:'Summarize this email',submissionId:id});
+    expect(plain.json()).toMatchObject({code:'submission_received',messageId:'12'});
+    expect((await h.ask({submissionId:id})).json()).toEqual(
+      {error:expect.any(String),code:'submission_conflict',submissionId:id});
+    expect(h.messages).toEqual([]);
+  });
+});
+
 describe('reply suggestion', () => {
   const reply = {text:'Hi Maria,\n\nThanks, I will come back to you tomorrow.'};
   const modelPort = () => vi.fn<ReplySuggestionPorts['model']>(async () => JSON.stringify(reply));
@@ -701,5 +974,323 @@ describe('reply suggestion', () => {
     expect(call.mock.calls.filter(([path]) => String(path).includes('/modify'))).toEqual([]);
     expect(call.mock.calls.some(([path]) => String(path).includes('UNREAD'))).toBe(false);
     expect(store).toBeDefined();
+  });
+});
+
+describe('mail action revisions', () => {
+  type Stored = { id: string; threadId: string; historyId: string; labelIds: string[] };
+  const minimalThread = '/threads/t1?format=minimal&fields=id,messages(id,threadId,historyId,labelIds)';
+  /** A sparse Gmail: a write changes labels and history, and replies with id, threadId and labelIds only. */
+  async function mailbox(tuning?: Parameters<typeof setup>[1]) {
+    const ctx = await setup(undefined,tuning);
+    let history = 100;
+    const unread = ['INBOX','UNREAD','CATEGORY_PERSONAL'];
+    const messages: Stored[] = [{id:'m1',threadId:'t1',historyId:'4',labelIds:[...unread]},
+      {id:'m2',threadId:'t1',historyId:'5',labelIds:[...unread]}];
+    const relabel = (m: Stored, add: string[], remove: string[]) => {
+      const next = [...new Set([...m.labelIds,...add])].filter(l => !remove.includes(l));
+      if (next.length === m.labelIds.length && next.every(l => m.labelIds.includes(l))) return;
+      m.labelIds = next;
+      m.historyId = String(++history);
+    };
+    // Gmail leaves out an empty label list.
+    const minimal = (m: Stored): Record<string,unknown> | undefined =>
+      ({id:m.id,threadId:m.threadId,historyId:m.historyId,...(m.labelIds.length ? {labelIds:[...m.labelIds]} : {})});
+    const gmail = {
+      writing: () => {}, written: (() => {}) as (threadId: string) => void, minimal,
+      held: (() => Promise.resolve()) as (threadId: string) => Promise<void>,
+      reply: ({id,threadId,labelIds}: Stored): Record<string,unknown> => ({id,threadId,labelIds:[...labelIds]}),
+      arrive: () => { messages.push({id:'m3',threadId:'t1',historyId:String(++history),labelIds:['INBOX','UNREAD']}); },
+      star: () => relabel(messages[0]!,['STARRED'],[]),
+    };
+    const original = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (path,options) => {
+      const [route = '',query = ''] = path.split('?');
+      if (route === '/labels/Label_1') return {id:'Label_1',name:'Work',type:'user'};
+      const [,kind,id,verb] = /^\/(threads|messages)\/(\w+)(?:\/(modify|trash|untrash))?$/u.exec(route) ?? [];
+      if (!kind) return original(path,options);
+      const found = () => messages.filter(m => (kind === 'threads' ? m.threadId : m.id) === id);
+      if (verb) {
+        gmail.writing();
+        const change = options!.body as {addLabelIds: string[]; removeLabelIds: string[]};
+        for (const m of found()) {
+          if (verb === 'modify') relabel(m,change.addLabelIds,change.removeLabelIds);
+          else relabel(m,verb === 'trash' ? ['TRASH'] : [],[verb === 'trash' ? 'INBOX' : 'TRASH']);
+        }
+        const reply = found().map(gmail.reply);
+        gmail.written(id!);
+        return kind === 'threads' ? {id,messages:reply} : reply[0]!;
+      }
+      if (query.includes('format=minimal')) await gmail.held(id!);
+      const view = query.includes('format=minimal') ? gmail.minimal : (m: Stored) => ({...mail(m.id),...m,labelIds:[...m.labelIds]});
+      const list = found().map(view).filter(m => m !== undefined);
+      return kind === 'threads' ? {id,messages:list} : list[0]!;
+    });
+    const detail = async () => (await ctx.app.inject({url:'/mail/threads/t1',headers})).json();
+    const revision = async () => (await detail()).thread.revision as string;
+    const post = async (action: string, items: object[], key: string = randomUUID(), labelId?: string) => (await ctx.app.inject({method:'POST',
+      url:'/mail/actions',headers:{...headers,'idempotency-key':key},payload:{action,items,...(labelId ? {labelId} : {})}})).json().results;
+    const act = async (action: string, expectedRevision: string, key?: string) =>
+      (await post(action,[{threadId:'t1',expectedRevision}],key))[0];
+    const proofs = () => ctx.call.mock.calls.map(([path]) => path).filter(path => path.includes('format=minimal'));
+    const writes = () => ctx.call.mock.calls.filter(([,options]) => options?.method);
+    const at = (threadId: string) => ({threadId,expectedRevision:threadRevision(ctx.box,threadId,messages.filter(m => m.threadId === threadId))});
+    const add = (id: string, threadId: string, labelIds = [...unread]) => { messages.push({id,threadId,historyId:'6',labelIds}); };
+    return {...ctx,messages,gmail,detail,revision,post,act,proofs,writes,at,add};
+  }
+
+  it('carries Read, Archive and Undo forward without a client read or message bodies',async () => {
+    const {revision,act,call,proofs,messages} = await mailbox();
+    let current = await revision();
+    call.mockClear();
+    for (const action of ['read','archive','inbox']) {
+      const result = await act(action,current);
+      expect(result).toMatchObject({status:'applied',revision:expect.any(String)});
+      current = result.revision;
+    }
+    expect(proofs()).toEqual(Array(3).fill(minimalThread));
+    expect(call.mock.calls.some(([path]) => path.includes('format=full'))).toBe(false);
+    expect(messages.map(m => m.labelIds)).toEqual(Array(2).fill(['CATEGORY_PERSONAL','INBOX']));
+    expect(current).toBe(await revision());
+  });
+
+  it('proves Trash and restore against the current conversation',async () => {
+    const {revision,act,messages} = await mailbox();
+    const trashed = await act('trash',await revision());
+    expect(trashed).toMatchObject({status:'applied',revision:await revision()});
+    const restored = await act('restore',trashed.revision);
+    expect(restored).toMatchObject({status:'applied',revision:await revision()});
+    expect(messages.every(m => m.labelIds.includes('INBOX') && !m.labelIds.includes('TRASH'))).toBe(true);
+  });
+
+  it('keeps a message action on its own message revision',async () => {
+    const {detail,post,proofs,messages} = await mailbox();
+    const target = async () => ({threadId:'t1',messageId:'m1',expectedRevision:(await detail()).messages[0].revision});
+    const [read] = await post('read',[await target()]);
+    const [archived] = await post('archive',[{threadId:'t1',messageId:'m1',expectedRevision:read.revision}]);
+    expect(archived).toMatchObject({status:'applied',revision:(await target()).expectedRevision});
+    expect(proofs()).toEqual(Array(2).fill('/messages/m1?format=minimal&fields=id,threadId,historyId,labelIds'));
+    expect(messages[1]!.labelIds).toContain('INBOX');
+  });
+
+  it('uses a write reply that already carries history IDs without another read',async () => {
+    const {revision,act,gmail,proofs,store} = await mailbox();
+    const unlock = vi.spyOn(store,'unlock');
+    gmail.reply = m => ({...m});
+    const result = await act('read',await revision());
+    expect(proofs()).toEqual([]);
+    expect(unlock).not.toHaveBeenCalled();
+    expect(result).toMatchObject({status:'applied',revision:await revision()});
+  });
+
+  type Gmail = Awaited<ReturnType<typeof mailbox>>['gmail'];
+  const change = (patch: Record<string,unknown>) => (gmail: Gmail) => {
+    const real = gmail.minimal;
+    gmail.minimal = m => ({...real(m),...patch});
+  };
+  it.each<[string,(gmail: Gmail) => void]>([
+    ['no history ID',change({historyId:undefined})],
+    ['an old history ID on a changed message',change({historyId:'1'})],
+    ['omitted labels',change({labelIds:undefined})],
+    ['another thread',change({threadId:'t2'})],
+    ['a missing message',gmail => { const real = gmail.minimal; gmail.minimal = m => m.id === 'm2' ? undefined : real(m); }],
+    ['a failed read',gmail => { gmail.minimal = () => { throw new GoogleApiError('unavailable'); }; }],
+    ['a message arriving before the write',gmail => { gmail.writing = gmail.arrive; }],
+    ['a message arriving after the write',gmail => { gmail.written = gmail.arrive; }],
+    ['a label changed elsewhere',gmail => { gmail.written = gmail.star; }],
+  ])('reports the write as applied without a revision after %s, and replays that answer',async (_name,arrange) => {
+    const {revision,act,gmail,writes} = await mailbox();
+    const before = await revision();
+    arrange(gmail);
+    const key = randomUUID();
+    const result = await act('archive',before,key);
+    expect(result).toEqual({threadId:'t1',status:'applied'});
+    expect(await act('archive',before,key)).toEqual(result);
+    expect(await act('inbox',before)).toMatchObject({status:'conflict'});
+    expect(writes()).toHaveLength(1);
+  });
+
+  it('keeps conflicts and uncertain writes free of revisions in mixed bulk and replay',async () => {
+    const {detail,revision,post,act,gmail,proofs,writes} = await mailbox();
+    const [first,second] = (await detail()).messages;
+    const results = await post('read',[{threadId:'t1',messageId:'m1',expectedRevision:first.revision},
+      {threadId:'t1',messageId:'m2',expectedRevision:'stale'}]);
+    expect(results).toMatchObject([{status:'applied',revision:expect.any(String)},{status:'conflict'}]);
+    expect(results[1]).not.toHaveProperty('revision');
+    expect(second.revision).not.toBe(results[0].revision);
+    const current = await revision();
+    gmail.written = () => { throw new GoogleApiError('uncertain'); };
+    const key = randomUUID();
+    const lost = await act('archive',current,key);
+    expect(lost).toEqual({threadId:'t1',status:'uncertain',error:'uncertain'});
+    expect(await act('archive',current,key)).toEqual(lost);
+    expect(await act('archive',current)).toMatchObject({status:'conflict'});
+    expect(writes()).toHaveLength(2);
+    expect(proofs()).toHaveLength(1);
+  });
+
+  it('writes even when the reader budget has no room to prove the revision',async () => {
+    const {box,messages,act,proofs} = await mailbox({quota:createQuota(80)});
+    expect(await act('read',threadRevision(box,'t1',messages))).toEqual({threadId:'t1',status:'applied'});
+    expect(proofs()).toEqual([]);
+  });
+
+  it('never reads a missing label list as no labels',async () => {
+    const {revision,act,messages,gmail,proofs} = await mailbox();
+    messages.forEach(m => { m.labelIds = ['INBOX','UNREAD']; });
+    // History IDs in the reply do not make up for the list Gmail omits once no label is left.
+    gmail.reply = ({labelIds,...m}) => labelIds.length ? {...m,labelIds} : m;
+    const read = await act('read',await revision());
+    expect(read).toMatchObject({status:'applied',revision:await revision()});
+    expect(await act('archive',read.revision)).toEqual({threadId:'t1',status:'applied'});
+    expect(proofs()).toHaveLength(1);
+  });
+
+  // The opposite action each client Undo sends (apps/windows/src/mail/mail-store.ts).
+  const inverse: Record<string,string> = {read:'unread',unread:'read',star:'unstar',important:'unimportant',archive:'inbox',
+    inbox:'archive',spam:'unspam',unspam:'spam',trash:'restore',restore:'trash',add_label:'remove_label',remove_label:'add_label'};
+  it.each<[string,string[],string[],boolean]>([
+    ['read',['UNREAD'],['UNREAD'],true], ['read',['UNREAD'],[],false],
+    ['unread',[],[],true], ['unread',['UNREAD'],[],false],
+    ['star',[],['STARRED'],false], ['important',[],['IMPORTANT'],false],
+    ['archive',['INBOX'],['INBOX'],true], ['archive',['INBOX'],['SENT'],false],
+    ['inbox',[],[],true], ['inbox',['INBOX'],[],false],
+    ['spam',['INBOX'],['INBOX'],true], ['spam',['INBOX'],['SENT'],false],
+    ['unspam',['SPAM'],['SPAM'],true], ['unspam',['SPAM'],['INBOX'],false],
+    ['trash',['INBOX'],['INBOX'],true], ['trash',[],[],false], ['trash',['INBOX'],[],false],
+    ['restore',['TRASH'],['TRASH'],true], ['restore',['TRASH'],['INBOX'],false],
+    ['add_label',[],[],true], ['add_label',[],['Label_1'],false],
+    ['remove_label',['Label_1'],['Label_1'],true], ['remove_label',['Label_1'],[],false],
+  ])('%s on %j and %j carries a revision only if Undo restores both: %s',async (action,first,second,restores) => {
+    const {revision,post,messages} = await mailbox();
+    [first,second].forEach((labels,index) => { messages[index]!.labelIds = [...labels,'CATEGORY_PERSONAL']; });
+    const labels = () => messages.map(m => [...m.labelIds].sort());
+    const before = labels();
+    const labelId = action.endsWith('_label') ? 'Label_1' : undefined;
+    const [result] = await post(action,[{threadId:'t1',expectedRevision:await revision()}],undefined,labelId);
+    expect(result.status).toBe('applied');
+    expect('revision' in result).toBe(restores);
+    await post(inverse[action]!,[{threadId:'t1',expectedRevision:result.revision ?? await revision()}],undefined,labelId);
+    expect(isDeepStrictEqual(labels(),before)).toBe(restores);
+  });
+
+  it('waits once and briefly for a batch of optional reads, then ignores late answers',async () => {
+    const {box,messages,gmail,post,proofs,writes} = await mailbox();
+    for (const id of ['m3','m4','m5','m6']) messages.push({...messages[0]!,id,labelIds:[...messages[0]!.labelIds]});
+    const items = messages.map(m => ({threadId:'t1',messageId:m.id,expectedRevision:messageRevision(box,m)}));
+    let answer = () => {};
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = () => blocked;
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const key = randomUUID();
+    const pending = post('read',items,key);
+    await vi.waitFor(() => expect(proofs()).toHaveLength(4));
+    await vi.advanceTimersByTimeAsync(2000);
+    const results = await pending;
+    expect(results).toEqual(messages.map(m => ({threadId:'t1',messageId:m.id,status:'applied'})));
+    answer();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(proofs()).toHaveLength(4);
+    expect(await post('read',items,key)).toEqual(results);
+    expect(writes()).toHaveLength(6);
+  });
+
+  // Archive four conversations: two change, one is already archived and one is stale.
+  async function bulk() {
+    const ctx = await mailbox();
+    ctx.add('m3','t2');
+    ctx.add('m4','t3',['CATEGORY_PERSONAL']);
+    ctx.add('m5','t4');
+    const items = () => [ctx.at('t1'),ctx.at('t2'),ctx.at('t3'),{threadId:'t4',expectedRevision:'stale'}];
+    const labels = () => ctx.messages.map(m => [...m.labelIds].sort());
+    return {...ctx,items,labels};
+  }
+  // What the installed client does: Undo exactly the applied results that carry a revision.
+  const undoItems = (results: {threadId: string; status: string; revision?: string}[]) =>
+    results.filter(r => r.status === 'applied' && r.revision).map(r => ({threadId:r.threadId,expectedRevision:r.revision}));
+
+  it('undoes a fully proven bulk action on exactly the changed conversations',async () => {
+    const {items,labels,post} = await bulk();
+    const before = labels();
+    const results = await post('archive',items());
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied','applied','unchanged','conflict']);
+    const undo = undoItems(results);
+    expect(undo.map(item => item.threadId)).toEqual(['t1','t2']);
+    expect(await post('inbox',undo)).toMatchObject([{status:'applied'},{status:'applied'}]);
+    expect(labels()).toEqual(before);
+  });
+
+  type Bulk = Awaited<ReturnType<typeof bulk>>;
+  const lostFor = (patch: Record<string,unknown>) => ({gmail}: Bulk) => {
+    const real = gmail.minimal;
+    gmail.minimal = m => ({...real(m),...(m.threadId === 't2' ? patch : {})});
+  };
+  const unknownWrite = ({gmail}: Bulk) => {
+    gmail.written = threadId => { if (threadId === 't2') throw new GoogleApiError('uncertain'); };
+  };
+  const completeReplies = ({gmail}: Bulk) => { gmail.reply = m => ({...m}); };
+  it.each<[string,(ctx: Bulk) => void,string]>([
+    ['one lost history ID',lostFor({historyId:undefined}),'applied'],
+    ['one lost label list',lostFor({labelIds:undefined}),'applied'],
+    ['one failed read',({gmail}) => { const real = gmail.minimal; gmail.minimal = m => {
+      if (m.threadId === 't2') throw new GoogleApiError('unavailable');
+      return real(m);
+    }; },'applied'],
+    ['one unknown write',unknownWrite,'uncertain'],
+    ['one unknown write after complete replies',ctx => { completeReplies(ctx); unknownWrite(ctx); },'uncertain'],
+    ['one conversation with a sent reply',ctx => { ctx.add('m6','t2',['SENT']); },'applied'],
+    ['one sent reply after complete replies',ctx => { completeReplies(ctx); ctx.add('m6','t2',['SENT']); },'applied'],
+  ])('offers no bulk Undo at all after %s',async (_name,arrange,second) => {
+    const ctx = await bulk();
+    arrange(ctx);
+    const items = ctx.items(), key = randomUUID();
+    const results = await ctx.post('archive',items,key);
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied',second,'unchanged','conflict']);
+    expect(undoItems(results)).toEqual([]);
+    expect(results[2]).toMatchObject({revision:items[2]!.expectedRevision});
+    expect(await ctx.post('archive',items,key)).toEqual(results);
+    expect(ctx.writes()).toHaveLength(2);
+  });
+
+  it('spends no read once Undo is already ruled out',async () => {
+    const {add,items,post,proofs} = await bulk();
+    add('m6','t2',['SENT']);
+    await post('archive',items());
+    expect(proofs()).toEqual([]);
+  });
+
+  it('withholds a proven revision when another read in the batch is late',async () => {
+    const {gmail,items,post,proofs} = await bulk();
+    let answer = () => {};
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = threadId => threadId === 't2' ? blocked : Promise.resolve();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const request = items(), key = randomUUID();
+    const pending = post('archive',request,key);
+    await vi.waitFor(() => expect(proofs()).toHaveLength(2));
+    await vi.advanceTimersByTimeAsync(2000);
+    const results = await pending;
+    expect(results.map((r: {status: string}) => r.status)).toEqual(['applied','applied','unchanged','conflict']);
+    expect(undoItems(results)).toEqual([]);
+    answer();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(await post('archive',request,key)).toEqual(results);
+  });
+
+  it('lets the next action write while the first is still being proved',async () => {
+    const {add,at,gmail,post,proofs,writes} = await mailbox();
+    add('m3','t2');
+    let answer = () => {};
+    const blocked = new Promise<void>(resolve => { answer = resolve; });
+    gmail.held = threadId => threadId === 't1' ? blocked : Promise.resolve();
+    vi.useFakeTimers({toFake:['setTimeout','clearTimeout']});
+    const stale = at('t1');
+    const first = post('archive',[at('t1')]);
+    await vi.waitFor(() => expect(proofs()).toHaveLength(1));
+    expect(await post('archive',[at('t2')])).toMatchObject([{status:'applied',revision:expect.any(String)}]);
+    expect(await post('read',[stale])).toMatchObject([{status:'conflict'}]);
+    answer();
+    expect(await first).toMatchObject([{status:'applied',revision:expect.any(String)}]);
+    expect(writes()).toHaveLength(2);
   });
 });

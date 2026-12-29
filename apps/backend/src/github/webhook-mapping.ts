@@ -90,6 +90,8 @@ type WorkflowRunMapping = {
   readonly repository: string;
   readonly id: number;
   readonly name: string;
+  /** The name kept on the run record where it must differ from `name`, so that only a proven upload reads as one. */
+  readonly recordedName?: string;
   readonly deploymentWorkflow?: boolean;
   readonly event: string;
   readonly branch: string;
@@ -356,20 +358,31 @@ export function mapGithubWebhook(event: string, value: unknown): GithubWebhookMa
     const headSha = sha(workflowRun?.head_sha);
     const runNumber = number(workflowRun?.run_number);
     const status = runStatus(workflowRun?.status);
-    const result = conclusion(workflowRun?.conclusion);
+    const path = text(workflowRun?.path, 512) ?? '';
+    // GitHub calls these successful, but none of them shows that anything was deployed, uploaded or released.
+    const delivery = /deploy|\/ios-testflight\.ya?ml/iu.test(path) || name === 'Release';
+    const raw = workflowRun?.conclusion;
+    const result = delivery && (raw === 'skipped' || raw === 'neutral' || raw === 'stale') ? null
+      : delivery && raw === 'startup_failure' ? 'failure' : conclusion(raw);
     const startedAt = workflowRun?.run_started_at == null ? null : timestamp(workflowRun.run_started_at);
     const completionTime = workflowRun?.completed_at ?? (status === 'completed' ? workflowRun?.updated_at : null);
     const completedAt = completionTime == null ? null : timestamp(completionTime);
     if (!id || !name || !eventName || !branch || !headSha || !runNumber || !status || result === undefined ||
         startedAt === undefined || completedAt === undefined) return undefined;
+    // ios-testflight.yml titles an upload after its own run number; a receipt check names the older build it reads.
+    const uploadTitle = `Upload TestFlight build ${runNumber}`;
+    const upload = /^\.github\/workflows\/ios-testflight\.ya?ml(?:@.*)?$/iu.test(path) &&
+      eventName === 'workflow_dispatch' && [name, text(workflowRun?.display_title, 255)].includes(uploadTitle);
+    const recordedName = upload ? uploadTitle
+      : /^Upload TestFlight build \d+$/iu.test(name)
+        ? text(object(payload.workflow)?.name, 255) || path || 'Unnamed workflow' : name;
     return {
       kind: 'workflow_run',
       repository: repo,
       id,
       name,
-      deploymentWorkflow: /^\.github\/workflows\/deploy[^/]*\.ya?ml(?:@.*)?$/iu.test(
-        text(workflowRun?.path, 512) ?? '',
-      ),
+      ...(recordedName !== name ? { recordedName } : {}),
+      deploymentWorkflow: /^\.github\/workflows\/deploy[^/]*\.ya?ml(?:@.*)?$/iu.test(path),
       event: eventName,
       branch,
       headSha,

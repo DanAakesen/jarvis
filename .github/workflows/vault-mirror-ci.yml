@@ -1,6 +1,5 @@
 name: Vault mirror CI
 
-# Qualification only; vault mirror has no production deployment yet.
 on:
   workflow_call:
 

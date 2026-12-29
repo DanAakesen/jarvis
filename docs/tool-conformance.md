@@ -21,15 +21,15 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 177 |
-| Visible to chat and voice | 165 |
+| Registered tools | 178 |
+| Visible to chat and voice | 166 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 3 |
-| Static contract ok | 177 |
-| Discoverable, top 3 | 174 |
+| Static contract ok | 178 |
+| Discoverable, top 3 | 175 |
 | Discoverable, listed (callable by name) | 0 |
-| Callable: ok | 168 |
+| Callable: ok | 169 |
 | Callable: refusal | 4 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
@@ -126,6 +126,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `github_capabilities` | factory | chat and voice | unclassified | ok | "Read my GitHub App installation permission map and the operations tho…" (derived, #1) | ok (2 calls) | 96 |  |
 | `github_read` | factory | chat and voice | unclassified | ok | "show issue 12 on github" (en, #1) | ok (17 calls) | 337 |  |
 | `github_write` | factory | chat and voice | action | ok | "merge pull requesten" (da, #2) | ok (13 calls) | 590 |  |
+| `grocery_list` | core | chat and voice | unclassified | ok | "add milk to my shopping list" (en, #1) | ok (6 calls) | 248 |  |
 | `gym_lifts` | health | chat and voice | action | ok | "log a bench press of 80 kg for 5 reps" (en, #1) | ok (10 calls, 3 typed refusals or failures proven) | 233 |  |
 | `gym_sessions` | health | chat and voice | action | ok | "log a 45 minute running workout" (en, #1) | ok (8 calls, 2 typed refusals or failures proven) | 279 |  |
 | `health_coach_status` | health | chat and voice | unclassified | ok | "am I recovered" (en, #1) | ok (7 calls, 1 typed refusals or failures proven) | 204 |  |
@@ -216,7 +217,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
 | `situation_patch` | pi | activation turn | action | ok | "Apply one bounded, evidence-linked patch to the server-initialized PI…" (derived, #1) | ok (2 calls) | 104 |  |
 | `situation_read` | pi | activation turn | read | ok | "Read my compact, owner-scoped PI situational state and its revision, …" (derived, #1) | ok | 16 |  |
-| `stage_home_briefing` | pi | background wake | action | ok | "Stage a complete Windows Home briefing only when invited by this wake" (derived, #1) | ok | 271 |  |
+| `stage_home_briefing` | pi | background wake | action | ok | "Stage a complete Home briefing only when invited by this wake" (derived, #1) | ok | 278 |  |
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |

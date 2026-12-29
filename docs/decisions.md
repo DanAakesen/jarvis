@@ -21,6 +21,96 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Keep each Factory verdict with its test request ([#2953](https://github.com/DanAakesen/jarvis/pull/2953))
+
+Each verdict belongs to one test request on one project and issue. Persist the request before GitHub writes and reconcile lost responses by request ID. Preserve later tests, feedback and new worker claims. Expose a saved result for Orchestrator pickup only when delivery is confirmed. Keep the issue open until the approved work meets its merge conditions.
+
+### 2026-12-29 · Resume a lost Live call in the same conversation ([#2947](https://github.com/DanAakesen/jarvis/pull/2947))
+
+One deliberate Start may resume the same conversation only when the service can verify no other call is active. A dropped iPhone connection can still appear active. Check that it is the only call before replacing it and check again before declaring the new call ready. If another device has a call or the check fails, keep the conversation for the next Start. Share the partial reply with Voice without replaying the interrupted turn.
+
+### 2026-12-29 · Windows Vision follows the continuous Live screen feed ([#2948](https://github.com/DanAakesen/jarvis/pull/2948))
+
+Dan directs Windows by voice while watching the screen or walking away. All contributors, including the Orchestrator, must base screen decisions on the continuously updated screen feed sent to Live 1.2. The resulting view verifies the effect and supplies the spoken result. Only Dan can authorize a different approach. The [Windows Vision architecture](vision-architecture.md) excludes screenshots, including for verification.
+
+### 2026-12-29 · Preserve the layout of an opened email ([#2940](https://github.com/DanAakesen/jarvis/pull/2940))
+
+Opening or expanding an email should show its layout and load its pictures automatically. A sender can learn that a message was opened. Lists, search previews, background sync and collapsed messages must make no remote image requests. Links and downloads require a tap.
+
+### 2026-12-29 · Make hands-free Windows control through Live 1.2 a P0 priority ([#2942](https://github.com/DanAakesen/jarvis/pull/2942))
+
+Dan can walk away from the laptop and direct Jarvis by voice while it works across apps. Jarvis verifies the result and reports back aloud. The first goal is for every requested action to work in under four seconds from the end of a spoken command to its correct visible effect. Keep full duplex voice control and defer dedicated Stop testing until ordinary actions work reliably.
+
+### 2026-12-29 · Keep web retries and delayed replies with the original request ([#2932](https://github.com/DanAakesen/jarvis/pull/2932))
+
+Keep a browser draft and its attachments with the account and request that created them. When a reply is lost, read the saved answer before retrying. Keep the same request identity for an exact retry. If History confirms an earlier send owned a queued file, hold the changed question for its author and explain how to attach the file again. Preserve the saved upload. Allow unrelated queued messages to proceed.
+
+Keep pending task, workout and memory updates with the item acted on. Report uncertain task saves accurately. Stop cancels a pending Voice connection even during sign-in.
+
+### 2026-12-29 · Skip unused Windows control scans before input ([#2935](https://github.com/DanAakesen/jarvis/pull/2935))
+
+When `pc_act` only needs to check the application in a known non-Chrome window, it can request `windowOnly` before the first input. Older hosts still return the full list of controls. Preserve the picture used to locate the target. Resume full checks as soon as any tool dispatches input for that request, even if its reply is lost or the bridge is rebuilt. Skipping scans after input made a simulated delayed result arrive too late for verification.
+
+### 2026-12-29 · Recover the original Factory task link ([#2930](https://github.com/DanAakesen/jarvis/pull/2930))
+
+When a Chat reply disconnects, History should link a confirmed `create_task` call to the Factory task it created. The tool result and the stored task must agree on the task ID and originating message. Preserve existing explicit links. Keep failed, uncertain, unrelated and redacted results without a derived link. This lookup only inspects `create_task` results. It cannot derive links for code requests sent through `create_issue` or for selected Mail turns whose results are redacted. This is a read-only projection with no data migration or new action.
+
+### 2026-12-29 · Read a single owner message for internal lookups ([#2929](https://github.com/DanAakesen/jarvis/pull/2929))
+
+An internal lookup of the owner's exact request should not load the contents of up to 19 surrounding replies. Read one candidate immediately before the next ID, omit the paging lookahead payload and still require an exact ID and the owner role. Leave the direct request path and abort handling intact.
+
+Internal readers that only need text and other metadata can omit display blocks and native results in SQL. Voice continuity still needs its booking cards and answer markers, so those Voice rows retain the full metadata. No changes to stored data, public History, visible cards, or pagination for Windows, iPhone, Watch or web.
+
+### 2026-12-29 · Preserve large replies and original profile text ([#2926](https://github.com/DanAakesen/jarvis/pull/2926))
+
+Keep large structured Chat replies readable when the conversation is opened again. Continue to enforce the existing application limits. A rollback of profile migration 0128 must respect text the owner already had, even if it matches the passage the migration appended.
+
+### 2026-12-29 · Keep a Mail question tied to its selected message ([#2928](https://github.com/DanAakesen/jarvis/pull/2928))
+
+An iPhone Mail question can refer to the exact Gmail message open when the owner pressed Send. The shared conversation receives message identifiers and the revision after marking read. Only that turn can retrieve the selection. The existing Mail instructions are unchanged.
+
+Retries include the account, thread, message and revision in the existing submission fingerprint when an email was selected. A retry about a different message cannot reuse the original receipt. Messages without Mail use the existing fingerprint. Windows and iPhone keep their own origin checks.
+
+### 2026-12-29 · Show recorded deployment outcomes in Factory ([#2927](https://github.com/DanAakesen/jarvis/pull/2927))
+
+Show the change title and the outcome that recorded deployments support in Factory. Most pushes were labelled Building indefinitely even though no deployment was running. Use the first line of the change, tag or TestFlight build where available. Let clients use the date when no title is available. Preserve existing fields for older clients.
+
+### 2026-12-28 · Remove verified web and deployment duplicates ([#2920](https://github.com/DanAakesen/jarvis/pull/2920))
+
+Remove verified duplicates and unused code in the web client and its supporting tools. Keep existing service contracts, the web deployment, supported entry points and the rollback paths. Limit infrastructure editing to one duplicated environment variable. The TestFlight helper goes through this normal PR to main, separate from the signing branch.
+
+### 2026-12-28 · Use verified Gmail revisions for Undo ([#2924](https://github.com/DanAakesen/jarvis/pull/2924))
+
+Offer Undo only when Gmail confirms the new revision and reversing the action would restore every affected message. Preserve the existing applied result when proof is missing. Both clients must read the latest state before a new edit and must never substitute a later revision for Undo.
+
+### 2026-12-28 · Recover interrupted Inbox captures ([#2919](https://github.com/DanAakesen/jarvis/pull/2919))
+
+Recover Inbox captures from the notes that actually landed, using each stable item ID. A retry of an interrupted multi-note capture keeps the existing notes and fills the missing first position with the original words. It skips a second model pass that could split the words differently. Include renamed and closed notes in the result without resurfacing a closed note in the active index. Release the attempt's empty reservation after failure, with checks for an intervening completion, nudge, feedback or replacement.
+
+After a lost write acknowledgment, Chat and Voice read the item back by ID. If the read also fails, tell the caller the note may already exist. The Shortcut and MCP routes give accurate retry guidance as well. Keep the existing schema, IDs and client contracts.
+
+### 2026-12-28 · Remove reviewed backend duplicates ([#2925](https://github.com/DanAakesen/jarvis/pull/2925))
+
+Apply the 137 reviewed backend removals from the saved findings. Preserve application behavior, configuration, model placement and entry points. Keep the meaningful wire-size, tone and action checks in the two narrowed cases. Leave the stopped full-source audit stopped.
+
+### 2026-12-28 · Align daily costs and the monthly alert ([#2914](https://github.com/DanAakesen/jarvis/pull/2914))
+
+Use the same daily amounts for the Azure budget monitor and the Usage screen. Add the charges for each UTC day before rounding the day to millionths of a currency unit. Accumulate those days for the monthly total and compare against the threshold before display rounding. Keep the daily values on the server when restoring a saved bill. Preserve the existing one-alert-per-month rule, thresholds, permissions and cost query count.
+
+### 2026-12-28 · Read Tasks again after a vault write ([#2909](https://github.com/DanAakesen/jarvis/pull/2909))
+
+Share an in-flight task scan only across reads that see the same vault write revision. A settled backend write advances the revision even when its reply is lost. A later read starts a new scan and an older scan cannot replace its parsed-file cache. Keep reuse for unchanged files and concurrent reads with no intervening write. This uses the existing single backend replica. No new endpoints or storage.
+
+### 2026-12-28 · Keep saved Factory model selections readable ([#2908](https://github.com/DanAakesen/jarvis/pull/2908))
+
+Keep GitHub Copilot Sonnet 5.6 Extra High as the T3 development default set in #2907. Retire three obsolete entries from the Factory Copilot list. The pinned Factory CLI cannot confirm Sonnet 5.6 and could run paid work on another model, so wait to offer it there until the runner can verify it. Preserve all other models, defaults, reasoning levels and saved selections. Users with an unavailable saved selection can still read it and must select a supported model to change effort.
+
+Client tests use synthetic examples. Audio behavior and the app runtimes are unchanged.
+
+### 2026-12-28 · Use Sonnet 5.6 Extra High for development ([#2907](https://github.com/DanAakesen/jarvis/pull/2907))
+
+Dan chose GitHub Copilot Sonnet 5.6 at Extra High for developer tasks unless he explicitly requests another model. Keep the existing independent review rule and separate the Claude Code usage and attribution guidance from GitHub Copilot.
+
 ### 2026-12-28 · Verify uncertain Chrome opens without repeating the search ([#2899](https://github.com/DanAakesen/jarvis/pull/2899))
 
 Treat Chrome’s generic failure to acknowledge an external URL open as uncertain. For an explicit external browser request, check once whether the single focused tab showed the exact requested address, including its query and fragment. Share the bounded tab scan across overlapping and repeated browser calls. Report only what was visible at the time, without returning addresses or titles, claiming creation or page contents, or sending follow-on input. Keep the uncertain result per message and full normalized URL so retries through either browser or PC tools do not open a second tab. Preserve fresh requests, other URLs, confirmed opens, refusals and the internal browser.
@@ -471,42 +561,6 @@ Chat and Voice share recent owner context. An alert can identify an open task. P
 
 Use the public subject for X topic matching and keep the owner's reasons available to PI. Reuse billing message receipts to prevent duplicate reports. During throttling, label earlier readings with their observation time and allow one recovery update.
 
-### 2026-12-14 · Alert feedback and meal portions in Chat and Voice ([#2567](https://github.com/DanAakesen/jarvis/issues/2567))
-
-In [#2568](https://github.com/DanAakesen/jarvis/pull/2568) (`6da792c36`), PI interprets the authenticated owner's direct request once. A second intent check could veto an ordinary request to snooze an alert or log a favorite. The server still verifies the owner, target and write. For alerts it compares the most recent prior recall with the item opened by the owner, checks that the finding is unchanged and allows one operation per message. Reopening refreshes the snapshot. A restart can require another open or recall.
-
-For exact meals, PI identifies the food and supplies the label column, consumed quantity and unit in `label.basis`, with package size, item count, quoted portion and attachment reference as applicable. The server checks the owner's words and the selected photo, keeps each quantity with its food and verifies the arithmetic against one label column. It distinguishes stated consumption from label definitions and questions. A rejected fraction cannot be reused as a shorter quote or silently become a full package. A missing portion prompts a question. Estimates still require confirmation of the specific proposal.
-
-The photo follow-up lasts up to ten minutes within the same session and the last 20 messages. A new photo, history truncation or a restart can require an explicit reference. Offline tests reproduced two incorrect saves before the final fix. All 43 food request tests passed afterward, including a positive control for the photo reader and a check that uncertain portions skip image reads. Real label transcription and live Chat and Voice behavior still need owner verification.
-
-### 2026-12-14 · Jarvis interprets direct task requests once ([#2565](https://github.com/DanAakesen/jarvis/issues/2565))
-
-A second model could refuse a task after Jarvis had already understood it. At the owner's request, [#2566](https://github.com/DanAakesen/jarvis/pull/2566) (`2f75e6803`) gives PI the same responsibility for ordinary Chat and Voice tasks as for standalone reminders. Creating, editing and completing tasks, including timed reminders and follow-ups, no longer requires a second interpretation of the conversation. The server verifies the active owner turn, target, version and write result. Tests exercised direct creation and edits with the secondary interpreter unavailable.
-
-This supersedes the [7 December export rule](#2026-12-07--private-memory-and-vault-export-intent) only for direct interactive task writes. Private note exports and background continuations using an earlier owner message retain their checks. Permanent deletion still requires confirmation. The unused task edit verifier was removed. Remaining JSON-mode requests explicitly ask for JSON and log only approved failure metadata.
-
-### 2026-12-14 · Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
-
-[PR #2562](https://github.com/DanAakesen/jarvis/pull/2562) (`3dacee9a4`, [deployed on 14 December](https://github.com/DanAakesen/jarvis/actions/runs/49259001112)) lets Windows Voice change its tab, surface and share mid-call only through `jarvis.voice.windows.context`. Each message is a full replacement with a strictly increasing per-socket revision; it applies to the next utterance only and never retargets an utterance already heard. Any replaced, dropped, refused, cross-tab-reused or ended grant is revoked immediately (including on graceful `jarvis.session.end`), cancelling pending browser reads and rejecting already-revoked grants. When `windowsVoiceContextUpdates` is advertised, the client binds first audio without a grant and sends revision 1 with the grant; the server's `applied` result gates the client's shared indicator.
-
-On Windows desktop turns with no originating browser tab, plain web opens in both the Decision fast path and PI reuse the first `web-<uuid>` entry in the originating app's own `snapshot.windows` (`create: false`, unshared, no cross-app fallback, no fake browser origin). Default `create: true` requires a verified absence of web tabs below the 32-window snapshot cap; `tab_unavailable` refuses without creating a duplicate. Explicit `newTab: true` always creates a fresh unshared tab (`create: true`) in the originating app without navigating or inheriting the current tab. On Windows turns, PI receives the originating `controlContext.surface` (authoritative over legacy `view.page`) and only its listed `select` controls, and reports a screen or page open only from an `applied` acknowledgement. All 15 CI checks and an independent review re-check passed on `00ead4c60`; live Windows Voice acceptance with signed build `31EE09CBE87F` remains open.
-
-### 2026-12-14 · Open a named website directly in Windows Chat and Voice ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
-
-[The server](https://github.com/DanAakesen/jarvis/pull/2560) can finish a simple website request from the Windows browser receipt. This avoids starting PI for a single open, which the owner reported could take 10–20 seconds. Offer the shortcut only for a plain English or Danish request with one destination and no user attachment or chosen picture. Use a verified address for YouTube or Orca, or the explicit web address the owner supplied. Decision selects the action and must score it at least 0.9 as the whole request. Neither the model nor page content supplies the address.
-
-Open and read once, then stop. A shared tab now navigates under its existing grant. Tasks on the current page keep their separate route. Report the observed result, including a sign-in or consent page. The next PI turn for the same owner, channel and session can use the latest receipt once. The note expires after 30 minutes and is lost on restart or a different replica. An interruption before the Voice reply can lose the open ([review follow-up](https://github.com/DanAakesen/jarvis/issues/2246)).
-
-[Offline tests](https://github.com/DanAakesen/jarvis/actions/runs/49234852917/job/151467370636) exercised both channels with and without tab sharing. Eligible cases ran Decision, one open and one read with no PI start. A deliberately mistaken Decision caused no website opens in 43 excluded requests. Device timing remains a separate check.
-
-### 2026-12-14 · Keep a valid X post when the optional long text fails ([#2527](https://github.com/DanAakesen/jarvis/issues/2527))
-
-Revision `0000993` rejected a post before PI because only its optional long-text field failed validation. [Use the post’s own validated ordinary text](https://github.com/DanAakesen/jarvis/pull/2558) when the long text is absent or unusable. Apply the same rule to the stream, catch-up and quoted posts. Keep all required fields and reference checks strict. A shortened post can omit a topic or an exclusion word. Record uses of the fallback as `noteFallback`, without post content or identifiers. The [automated tests](https://github.com/DanAakesen/jarvis/actions/runs/49177274405) cover the input cases. The owner confirmed [one ordinary push](https://github.com/DanAakesen/jarvis/issues/2527) and the matching X link in Chat on 14 December.
-
-### 2026-12-14 · Stop after opening a web address on Windows ([#2553](https://github.com/DanAakesen/jarvis/issues/2553))
-
-The original [direct opening rule](https://github.com/DanAakesen/jarvis/pull/2555), extended by [#2560](https://github.com/DanAakesen/jarvis/pull/2560) above, required one explicit web address (`http://`, `https://` or `www.`). Without a shared tab, the server let the internal browser open and read the page once. It stopped before any click or typing, even after a redirect or sign-in prompt. The receipt described what the app actually saw. At this stage, site names, bare domains, requests for Chrome, compact widget turns and compound tasks stayed with PI. This avoids guessing a destination or using a signed-in browser by mistake.
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -517,6 +571,12 @@ The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance.
 - <a name="2026-12-07--local-development-workers-orchestrator-merge-and-approvals-that-stay"></a> 7 December — [Local development workers, Orchestrator merge and approvals that stay (#2210)](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L1307-L1311).
 - <a name="2026-12-07--private-memory-and-vault-export-intent"></a> 7 December — [Private Memory and Vault export intent](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L1337-L1339).
 
+<a name="2026-12-14--alert-feedback-and-meal-portions-in-chat-and-voice-2567"></a>
+<a name="2026-12-14--jarvis-interprets-direct-task-requests-once-2565"></a>
+<a name="2026-12-14--mid-call-windows-voice-tab-sharing-default-selected-tab-reuse-explicit-new-tabs-and-pi-screen-controls-2553"></a>
+<a name="2026-12-14--open-a-named-website-directly-in-windows-chat-and-voice-2553"></a>
+<a name="2026-12-14--keep-a-valid-x-post-when-the-optional-long-text-fails-2527"></a>
+<a name="2026-12-14--stop-after-opening-a-web-address-on-windows-2553"></a>
 <a name="2026-12-13--count-why-x-posts-fail-validation-2527"></a>
 <a name="2026-12-13--keep-valid-x-posts-when-optional-data-is-malformed-2527"></a>
 <a name="2026-12-13--use-the-focused-windows-screen-for-chat-and-voice-2553"></a>

@@ -172,7 +172,6 @@ jobs:
           sleep 1; kill -INT "$RECORDING" 2>/dev/null; wait "$RECORDING" || true
       - name: Capture measured opening progress
         if: ${{ !cancelled() && env.CAPTURE == 'true' }}
-        # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 4
         run: |
@@ -191,7 +190,6 @@ jobs:
 
       - name: Capture iPhone orb gallery
         if: ${{ !cancelled() && env.CAPTURE == 'true' }}
-        # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 5
         run: |
@@ -220,7 +218,6 @@ jobs:
 
       - name: Capture Home widget layouts
         if: ${{ !cancelled() && env.CAPTURE == 'true' }}
-        # Screenshots are evidence, not a gate: a slow simulator must not turn the build red (the compile steps stay strict).
         continue-on-error: true
         timeout-minutes: 4
         run: |

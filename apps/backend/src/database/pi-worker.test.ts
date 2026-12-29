@@ -23,6 +23,7 @@ function mutations(pool: sql.ConnectionPool) {
     reserve: () => index.reserve(itemId, signal),
     remove: () => index.remove([itemId], signal),
     guarded: () => index.removeIfUnchanged(itemId, { path, sha, lastFeedback: 'down', lastFeedbackAt: at }, signal),
+    release: () => index.releaseReservation(itemId, at, signal),
     upsert: () => index.upsert(item, signal),
     batch: () => index.upsertMany([item], signal),
     nudge: () => index.markNudged(itemId, at, signal),

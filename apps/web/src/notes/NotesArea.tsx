@@ -33,7 +33,7 @@ const withoutTaskParams = (search: string) => {
   return params.toString();
 };
 
-export function NotesArea({ backendUrl, getAccessToken }: AreaProps) {
+export function NotesArea({ backendUrl, getAccessToken, accountKey, accountToken = getAccessToken }: AreaProps) {
   const id = useId();
   const client = useMemo(() => backendUrl ? createNotesClient(backendUrl, getAccessToken) : null, [backendUrl, getAccessToken]);
   const [reload, setReload] = useState(0);
@@ -176,7 +176,6 @@ export function NotesArea({ backendUrl, getAccessToken }: AreaProps) {
         const latest = await client.read(current.path, controller.signal);
         if (!alive.current) return;
         if (latest.content !== current.draft) {
-          setEditor({ ...current, original: current.draft, created: false, revisionMissing: true });
           setConflict(new NoteConflict(latest.sha, latest.content));
           setFeedback('');
         } else {
@@ -298,7 +297,9 @@ export function NotesArea({ backendUrl, getAccessToken }: AreaProps) {
             <ShellIcon name="notes_tree" />
           </button>
         </div>
-        {tasksOpen && <TasksPanel key={location.key} id={`${id}-tasks`} backendUrl={backendUrl} getAccessToken={getAccessToken}
+        {/* The task panel holds unsaved and unconfirmed tasks, so it belongs to one account. */}
+        {tasksOpen && <TasksPanel key={`${accountKey} ${location.key}`} id={`${id}-tasks`} backendUrl={backendUrl} getAccessToken={accountToken}
+          accountKey={accountKey}
           initialQuery={tasksQuery} onOpenNote={openTaskNote} onClose={closeTasks} />}
         {treeOpen && client && <NotesTree id={`${id}-tree`} loadTree={loadTree} loadNotes={loadDirectory}
           {...(editorPath ? { selectedPath: editorPath } : {})} refreshKey={reload} onOpenNote={openTreeNote} onClose={closeTree} />}

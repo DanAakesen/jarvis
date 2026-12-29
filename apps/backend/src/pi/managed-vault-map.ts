@@ -122,7 +122,6 @@ export function splitManagedVaultMapForIndex(content: string): {
 export function parseManagedVaultMap(content: string): string | undefined {
   const starts = content.split(startMarker).length - 1;
   const ends = content.split(endMarker).length - 1;
-  if (starts === 0 && ends === 0) return undefined;
   if (starts !== 1 || ends !== 1) return undefined;
   const start = content.indexOf(startMarker) + startMarker.length;
   const end = content.indexOf(endMarker);

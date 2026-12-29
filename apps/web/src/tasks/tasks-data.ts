@@ -135,6 +135,13 @@ export async function loadVaultTasks(
 /** The vault no longer holds the task the owner saw (edited elsewhere or written at the same moment), so the list is stale. */
 export class VaultTaskConflict extends Error {}
 
+/** The write may or may not have reached the vault, so it must never be presented as a plain retry. */
+export class VaultTaskUnconfirmed extends Error {
+  constructor() {
+    super('Jarvis could not confirm that this was saved. Check the task list before trying again.');
+  }
+}
+
 export interface VaultTaskWrite {
   id: string;
   path: string;
@@ -142,6 +149,8 @@ export interface VaultTaskWrite {
   done: boolean;
   /** Fingerprint of the line as written, for the next change to the same task. */
   version: string;
+  /** The next occurrence a repeating task left on the completed line's old position. */
+  nextTask?: VaultTask;
 }
 
 function readTaskWrite(value: unknown): VaultTaskWrite {
@@ -152,7 +161,12 @@ function readTaskWrite(value: unknown): VaultTaskWrite {
       typeof body.version !== 'string' || !/^[0-9a-f]{64}$/u.test(body.version)) {
     throw new Error('Jarvis returned an invalid task confirmation.');
   }
-  return { id: body.id, path: body.path, line: Number(body.line), done: body.done, version: body.version };
+  // An unreadable successor must not turn a committed write into a failure; the list is then read again.
+  const nextTask = task(body.nextTask);
+  return {
+    id: body.id, path: body.path, line: Number(body.line), done: body.done, version: body.version,
+    ...(nextTask ? { nextTask } : {}),
+  };
 }
 
 async function writeVaultTask(
@@ -164,17 +178,23 @@ async function writeVaultTask(
 ): Promise<VaultTaskWrite> {
   if (!backendUrl) throw new VaultTasksUnavailable('not_connected');
   const token = await getAccessToken();
-  const response = await backendFetch(`${backendUrl.replace(/\/+$/u, '')}/vault/tasks`, {
-    method,
-    headers: {
-      Authorization: `${['Bear', 'er'].join('')} ${token}`,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-    cache: 'no-store',
-    signal,
-  });
+  const unconfirmed = (error: unknown) => signal.aborted ? error : new VaultTaskUnconfirmed();
+  let response: Response;
+  try {
+    response = await backendFetch(`${backendUrl.replace(/\/+$/u, '')}/vault/tasks`, {
+      method,
+      headers: {
+        Authorization: `${['Bear', 'er'].join('')} ${token}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+      signal,
+    });
+  } catch (error) {
+    throw unconfirmed(error);
+  }
   if (!response.ok) {
     let message: unknown;
     try { message = object(await response.json())?.error; } catch { /* The status remains available without a body. */ }
@@ -182,9 +202,14 @@ async function writeVaultTask(
     const text = typeof message === 'string' && message.length <= 200 ? message : '';
     if (response.status === 401 || response.status === 403) throw new Error('Sign in again to change tasks in your vault.');
     if (response.status === 409) throw new VaultTaskConflict(text || 'This task changed in the vault.');
+    if (response.status === 408 || response.status >= 500) throw new VaultTaskUnconfirmed();
     throw new Error(response.status === 400 && text ? text : 'The task could not be saved. Try again.');
   }
-  return readTaskWrite(await response.json());
+  try {
+    return readTaskWrite(await response.json());
+  } catch (error) {
+    throw unconfirmed(error);
+  }
 }
 
 /** Ticks or unticks one vault task. The backend checks the line is still exactly the one that was read (text and version) before it commits. */

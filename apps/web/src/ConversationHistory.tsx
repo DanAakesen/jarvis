@@ -1,6 +1,6 @@
 import { RuntimeTestSelector, type RuntimeTestAvailability } from './RuntimeTestSelector';
 import { RuntimeTestConversation } from './RuntimeTestConversation';
-import { conversationRecoveryKey, readConversationRecovery, saveConversationRecovery } from './conversation-recovery';
+import { conversationDraftKey, conversationRecoveryKey, readConversationRecovery, saveConversationRecovery } from './conversation-recovery';
 import { copySendDiagnostic, observeSendDiagnostic } from './send-diagnostic';
 import { ReviewSummary } from './ReviewSummary';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
@@ -43,12 +43,14 @@ import {
   loadConversationHistory,
   sendChatTurn,
   steerChatTurn,
+  AlreadyReceived,
   waitForChatSetup,
   type ChatMessage,
   type ChatFoodInvitation,
   type ChatSession,
   type RuntimeTestSession,
   type ConversationHistoryMessage,
+  type ConversationHistoryPage,
   type ConversationHistoryToolCall,
 } from './conversation-history';
 
@@ -77,19 +79,32 @@ type DictationWindow = Window & {
   webkitSpeechRecognition?: new () => DictationRecognition;
 };
 
-type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[] };
+type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[]; submissionId?: string };
 const followThreshold = 32;
-const draftKey = 'jarvis.chat.draft';
+/** The iPhone's words for a press the server had already stored. */
+const alreadySent = 'This draft was already sent. Nothing was sent twice.';
+/** Why files left an unsent message: a stored message of Dan's already holds them. */
+const sentEarlier = (names: readonly string[]) =>
+  `${names.map((name) => `“${name}”`).join(' and ')} already went with your earlier message`;
+const removedFromDraft = (names: readonly string[]) =>
+  `Removed from this draft: ${sentEarlier(names)}. Attach ${names.length > 1 ? 'them' : 'it'} again to ask about ${names.length > 1 ? 'them' : 'it'}.`;
+const heldBack = (names: readonly string[]) =>
+  `Not sent: ${sentEarlier(names)}. Restore this to attach ${names.length > 1 ? 'them' : 'it'} again or send it without.`;
 
-/** The unsent message survives moving between pages in this tab; it is never sent anywhere. */
-function readDraft(): string {
-  try { return sessionStorage.getItem(draftKey) ?? ''; } catch { return ''; }
+/** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere.
+ * `holds` names the failed message those words were restored from: one entry, so a failed write cannot separate them. */
+function readDraft(key: string): { text: string; holds?: unknown } {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? '') as { text: string; holds?: unknown };
+    if (typeof saved.text === 'string') return saved;
+  } catch { /* Nothing readable was saved. */ }
+  return { text: '' };
 }
 
-function writeDraft(value: string) {
+function writeDraft(key: string, text: string, holds: number | undefined) {
   try {
-    if (value) sessionStorage.setItem(draftKey, value);
-    else sessionStorage.removeItem(draftKey);
+    if (text) sessionStorage.setItem(key, JSON.stringify({ text, holds }));
+    else sessionStorage.removeItem(key);
   } catch { /* The draft then lasts only while the page is open. */ }
 }
 
@@ -148,6 +163,27 @@ function mergeMessages(current: ConversationHistoryMessage[], incoming: Conversa
   const messages = new Map(current.map((message) => [message.id, message]));
   for (const message of incoming) messages.set(message.id, message);
   return [...messages.values()].sort((a, b) => a.id.localeCompare(b.id, 'en', { numeric: true }));
+}
+
+/** A stream copy never replaces a shown row: a replayed one can hold less than history already gave it. */
+function addStreamed(current: ConversationHistoryMessage[], message: ConversationHistoryMessage) {
+  return current.some((shown) => shown.id === message.id) ? current : mergeMessages(current, [message]);
+}
+
+/** The lower of two message ids, ignoring an absent one. */
+function olderId(a: string | null | undefined, b: string | null | undefined) {
+  return !a || (b && BigInt(b) < BigInt(a)) ? b : a;
+}
+
+/** Rows still to read back: those older than `before`, down to and including `through`. `since` is the newest row read
+ * before this span's read began. */
+interface UnreadSpan { before: string; through: string; since: string | null }
+
+/** A reply newer than `since` ends a turn whose rows may have been read while it ran, so reading reaches back to it. */
+function reachEndedTurns(page: ConversationHistoryPage, since: string | null, through: string | null | undefined) {
+  if (since === null) return through;
+  return page.messages.reduce((reach, row) => row.replyToTurnId && BigInt(row.id) > BigInt(since)
+    ? olderId(reach, row.replyToTurnId) : reach, through);
 }
 
 function validTaskId(value: string | null): value is string {
@@ -222,13 +258,14 @@ export function ConversationHistory({
   const { onVoiceActiveChange } = useVoiceWorkspace();
   const conversationIntents = useConversationIntents();
   const [messages, setMessages] = useState<ConversationHistoryMessage[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [nextCursor, setNextCursor] = useState<string | null>();
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [historyErrorId, setHistoryErrorId] = useState(0);
   const [historyErrorSource, setHistoryErrorSource] = useState<'latest' | 'older'>('latest');
   const [reload, setReload] = useState(0);
+  const [reattach, setReattach] = useState(0);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [runtimeSelectorOpen, setRuntimeSelectorOpen] = useState(false);
   const [runtimeAvailability, setRuntimeAvailability] = useState<RuntimeTestAvailability>({});
@@ -252,12 +289,25 @@ export function ConversationHistory({
     }).finally(() => { if (!controller.signal.aborted) setRuntimeChecking(false); });
     return () => controller.abort();
   }, [config, runtimeSelectorOpen, runtimeCheck, tokenProvider]);
+  // JarvisPage keys this chat by the active account but remounts it only when it next renders, and replies can
+  // still arrive until then. Its rows, pending messages and requests stay with the account it was mounted for.
+  const accountId = useCallback(() => client.getActiveAccount?.()?.homeAccountId ?? 'owner', [client]);
+  const [owner] = useState(accountId);
+  const isOwner = useCallback(() => accountId() === owner, [accountId, owner]);
+  const ownerToken = useCallback(async () => {
+    const assertOwner = () => { if (!isOwner()) throw new Error('The signed-in account changed.'); };
+    assertOwner();
+    const token = await tokenProvider();
+    // The account can change while the token is on its way.
+    assertOwner();
+    return token;
+  }, [isOwner, tokenProvider]);
   const sessionSetup = useRef<{ controller: AbortController; promise: Promise<ChatSession> } | null>(null);
   const ensureChatSession = useCallback((): Promise<ChatSession> => {
     if (session) return Promise.resolve(session);
     if (sessionSetup.current) return sessionSetup.current.promise;
     const controller = new AbortController();
-    const promise = createChatSession(tokenProvider, config, controller.signal).then((created) => {
+    const promise = createChatSession(ownerToken, config, controller.signal).then((created) => {
       controller.signal.throwIfAborted();
       setSession(created);
       return created;
@@ -267,7 +317,7 @@ export function ConversationHistory({
     });
     sessionSetup.current = { controller, promise };
     return promise;
-  }, [config, session, tokenProvider]);
+  }, [config, session, ownerToken]);
   useEffect(() => () => { sessionSetup.current?.controller.abort(); sessionSetup.current = null; }, []);
 
   const { latestActivity, workText } = useJarvisActivity();
@@ -287,21 +337,47 @@ export function ConversationHistory({
       });
     }
   }
-  const [draft, setDraft] = useState(readDraft);
   const [sending, setSending] = useState(false);
-  const recoveryKey = conversationRecoveryKey(config.backendUrl, client.getActiveAccount?.()?.homeAccountId ?? 'owner');
+  const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
+  const draftKey = conversationDraftKey(config.backendUrl, owner);
+  const [saved] = useState(() => readDraft(draftKey));
+  const [draft, setDraft] = useState(saved.text);
+  const draftValue = useRef(draft);
   const [recovered] = useState(() => readConversationRecovery(recoveryKey));
   const [queue, setQueue] = useState<QueuedMessage[]>(recovered.queue);
   const [queuePaused, setQueuePaused] = useState(recovered.queue.length > 0);
   const [recoveryUnavailable, setRecoveryUnavailable] = useState(false);
   const [activeMessage, setActiveMessage] = useState<QueuedMessage | null>(null);
+  /** Corrections sent to the running reply that the server has not confirmed yet. */
+  const [steers, setSteers] = useState<QueuedMessage[]>([]);
   const [failedTurns, setFailedTurns] = useState<FailedTurn[]>(recovered.failedTurns);
+  const failedRef = useRef(failedTurns);
+  const queueRef = useRef(queue);
+  // The restored message the composer still holds, only if the record agrees: either write can have failed.
+  const [held, setHeld] = useState(() => recovered.failedTurns.find((turn) =>
+    turn.id === saved.holds && turn.text === saved.text && !turn.messageId)?.id);
+  const heldRef = useRef(held);
+  /** The failed message whose words were put back and not edited since. Its files are compared when that matters. */
+  const hold = useCallback((id?: number) => {
+    heldRef.current = id;
+    setHeld(id);
+  }, []);
+  const editDraft = (value: string) => {
+    if (value !== draftValue.current) hold();
+    draftValue.current = value;
+    setDraft(value);
+  };
+  /** The message the running reply answers. */
+  const turnRoot = useRef<string | null>(null);
   useLayoutEffect(() => {
-    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns });
+    failedRef.current = failedTurns;
+    queueRef.current = queue;
+    const pending = activeMessage ? [activeMessage, ...steers] : steers;
+    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns, pending });
     let active = true;
     queueMicrotask(() => { if (active) setRecoveryUnavailable(unavailable); });
     return () => { active = false; };
-  }, [failedTurns, queue, recoveryKey]);
+  }, [activeMessage, failedTurns, queue, recoveryKey, steers]);
   const [streamedText, setStreamedText] = useState('');
   const [streamedAcknowledgment, setStreamedAcknowledgment] = useState('');
   const [foodInvitation, setFoodInvitation] = useState<ChatFoodInvitation | null>(null);
@@ -347,8 +423,9 @@ export function ConversationHistory({
   const fileInput = useRef<HTMLInputElement>(null);
   const dragDepth = useRef(0);
   const [fileDrag, setFileDrag] = useState(false);
-  const attachments = useChatAttachments(tokenProvider, config);
-  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles } = attachments;
+  const attachments = useChatAttachments(ownerToken, config);
+  const { ready: readyFiles, uploading: uploadingFiles, take: takeFiles, restore: restoreFiles, discard: discardFiles, add: addFiles, isEmpty: noFiles,
+    clearProblems: clearFileProblems } = attachments;
   const transcript = useRef<HTMLDivElement>(null);
   const followedTranscript = useRef<HTMLDivElement | null>(null);
   const inputBar = useRef<HTMLDivElement>(null);
@@ -361,15 +438,173 @@ export function ConversationHistory({
   const followLatest = useRef(true);
   const wasBusy = useRef(false);
   const hasFocusedInput = useRef(false);
-  const hasLoadedOlder = useRef(false);
+  const newestRead = useRef<string | null>(null);
+  /** The turn that just ended, until history has read its rows back. */
+  const unreadTurn = useRef<string | null>(null);
+  const unreadSpans = useRef<UnreadSpan[]>([]);
+  /** The cursor below the oldest row read; null once the first message is reached, undefined before any read. */
+  const oldestCursor = useRef<string | null>(undefined);
+  // "Load older" continues below the oldest row read.
+  const reachedBack = useCallback((cursor: string | null) => {
+    oldestCursor.current = oldestCursor.current === null || cursor === null ? null : olderId(oldestCursor.current, cursor);
+    setNextCursor(oldestCursor.current);
+  }, []);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  /** Each turn's final reply, as history has shown it. */
+  const answered = useRef(new Map<string, ConversationHistoryMessage>());
+  const releaseFiles = attachments.release;
+  const holdsExactFiles = attachments.holdsExactly;
+  /** A press the server holds is no longer unsent, nor are its words if the composer still holds them unchanged. */
+  const settle = useCallback((rows: readonly Pick<ConversationHistoryMessage, 'id' | 'submissionId' | 'submissionKind'>[]) => {
+    const stored = new Map(rows.flatMap((row) => row.submissionId ? [[row.submissionId, row] as const] : []));
+    const receipt = (turn: FailedTurn) => !turn.messageId && turn.submissionId ? stored.get(turn.submissionId) : undefined;
+    const sent = failedRef.current.filter(receipt);
+    if (!sent.length) return;
+    const restored = sent.find((turn) => turn.id === heldRef.current);
+    if (restored) {
+      hold();
+      // With a file added or removed since, what is in the composer is a new draft.
+      const files = (restored.attachments ?? []).map((file) => file.id);
+      if (holdsExactFiles(files)) {
+        draftValue.current = '';
+        setDraft('');
+        // It was sent as it stands, so its files leave with its words and nothing needs saying.
+        releaseFiles(files);
+      }
+    }
+    setFailedTurns((current) => current.flatMap((turn) => {
+      const row = receipt(turn);
+      if (!row) return [turn];
+      // Until the reply is read the warning stays under the stored message. A correction has no reply of its own,
+      // and a turn being followed now needs no warning.
+      return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
+    }));
+  }, [hold, holdsExactFiles, releaseFiles]);
+  /** A stored message owns its uploads: no other unsent message may carry them. One that did is kept for Dan instead
+   * of being sent, changed, without him. The same press keeps them, so an exact retry stays exact. */
+  const releaseStored = useCallback((rows: readonly ConversationHistoryMessage[]) => {
+    const owners = new Map(rows.flatMap((row) =>
+      (row.attachments ?? []).map((file) => [file.id, row.submissionId] as const)));
+    if (!owners.size) return;
+    // `settle` has taken the files of a message that was simply sent, so a chip still here is one Dan meant to send.
+    releaseFiles([...owners.keys()], removedFromDraft);
+    const withhold = (turn: QueuedMessage): FailedTurn | null => {
+      const taken = (turn.attachments ?? []).filter((file) => owners.has(file.id) &&
+        !(turn.submissionId !== undefined && owners.get(file.id) === turn.submissionId));
+      if (!taken.length) return null;
+      return {
+        ...turn, attachments: turn.attachments!.filter((file) => !taken.includes(file)),
+        // Without them it is another message, so another press.
+        submissionId: crypto.randomUUID(),
+        error: heldBack(taken.map((file) => file.name)), partialReply: '', acknowledgment: '',
+      };
+    };
+    const held = queueRef.current.flatMap((turn) => withhold(turn) ?? []);
+    if (held.length) {
+      setQueue((current) => current.filter((turn) => !held.some((entry) => entry.id === turn.id)));
+      if (held.length === queueRef.current.length) setQueuePaused(false);
+    }
+    setFailedTurns((current) => {
+      const next = current.map((turn) => (turn.messageId ? null : withhold(turn)) ?? turn);
+      const added = held.filter((entry) => !current.some((turn) => turn.id === entry.id));
+      return added.length || next.some((turn, index) => turn !== current[index]) ? [...next, ...added] : current;
+    });
+  }, [releaseFiles]);
+  const showPage = useCallback((page: ConversationHistoryPage) => {
+    for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
+    setMessages((current) => mergeMessages(current, page.messages));
+    settle(page.messages);
+    releaseStored(page.messages);
+    // A turn whose outcome this tab lost is settled once history holds its final reply.
+    setFailedTurns((current) => current.some((turn) => turn.messageId && answered.current.has(turn.messageId))
+      ? current.filter((turn) => !turn.messageId || !answered.current.has(turn.messageId)) : current);
+  }, [settle, releaseStored]);
+  // A history page is cut at 8 MiB, so the latest one promises no particular row.
+  const readHistory = useCallback(async () => {
+    const read = async (before?: string) => {
+      const page = await loadConversationHistory(ownerToken, config, before);
+      if (mounted.current) {
+        showPage(page);
+        reachedBack(page.nextCursor);
+      }
+      return page;
+    };
+    const shown = newestRead.current;
+    const turn = unreadTurn.current;
+    const latest = await read();
+    if (!mounted.current) return;
+    setHistoryError('');
+    // Read back to the rows already shown and an ended turn; a first read, to what its newest reply answered.
+    const through = reachEndedTurns(latest, shown, olderId(shown ? String(BigInt(shown) + 1n)
+      : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn));
+    if (through && latest.nextCursor && BigInt(latest.nextCursor) > BigInt(through)) {
+      unreadSpans.current.unshift({ before: latest.nextCursor, through, since: shown });
+    }
+    // An empty conversation is joined up to id 0, so whatever arrives later is read back to its start.
+    newestRead.current = latest.messages.at(-1)?.id ?? shown ?? (latest.nextCursor ? null : '0');
+    if (unreadTurn.current === turn) unreadTurn.current = null;
+    // A span shrinks as its pages arrive, so an interrupted read resumes without asking for them again.
+    for (let span = unreadSpans.current[0]; span; span = unreadSpans.current[0]) {
+      const page = await read(span.before);
+      if (!mounted.current) return;
+      const reach = reachEndedTurns(page, span.since, span.through) ?? span.through;
+      if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(reach)) unreadSpans.current.shift();
+      else if (BigInt(page.nextCursor) < BigInt(span.before)) {
+        unreadSpans.current[0] = { ...span, before: page.nextCursor, through: reach };
+      } else throw new Error('Jarvis returned an invalid conversation history response.');
+    }
+  }, [ownerToken, config, showPage, reachedBack]);
+  const historyRead = useRef<Promise<void> | null>(null);
+  const historyAgain = useRef(false);
+  /** One history read runs at a time. A refresh asked for meanwhile is one more pass by it, so no page is read twice. */
+  const syncHistory = useCallback(() => {
+    historyAgain.current = true;
+    historyRead.current ??= (async () => {
+      try {
+        while (historyAgain.current && mounted.current) {
+          historyAgain.current = false;
+          // A refresh asked for while a read was failing is its retry.
+          await readHistory().catch((error: unknown) => { if (!historyAgain.current) throw error; });
+        }
+      } finally {
+        historyRead.current = null;
+      }
+    })();
+    return historyRead.current;
+  }, [readHistory]);
+  /** The reply of a turn whose replay was evicted, found by the chat's own history read. */
+  const findReply = useCallback(async (sessionId: string, turnId: string) => {
+    await historyRead.current?.catch(() => undefined);
+    const below = oldestCursor.current;
+    // A reply or question not read yet: read back to the turn. A read that already showed the reply refreshed its rows.
+    if (!answered.current.has(turnId) || (below && BigInt(below) > BigInt(turnId))) {
+      unreadTurn.current = olderId(unreadTurn.current, turnId) ?? turnId;
+      await syncHistory().catch(() => undefined);
+    }
+    const reply = answered.current.get(turnId);
+    if (reply?.sessionId !== sessionId) return undefined;
+    const { id, role, text, model, at } = reply;
+    return { id, sessionId, role, text, model, at };
+  }, [syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
+  // Uploads that have been part of a send, or came back from a saved message. They are never deleted from here.
+  const sentFiles = useRef(new Set([...recovered.queue, ...recovered.failedTurns]
+    .flatMap((turn) => turn.attachments ?? []).map((file) => file.id)));
+  /** The server already had this press. Say so beside Dan's words until history shows how it was answered. */
+  const noteReceived = useCallback((turn: QueuedMessage, sourceTurnId: string) => {
+    setFailedTurns((current) => [...current, { ...turn, error: alreadySent, partialReply: '', acknowledgment: '' }]);
+    unreadTurn.current ??= sourceTurnId;
+    setReload((value) => value + 1);
+  }, []);
   const turnInFlight = useRef(false);
-  const draftValue = useRef(draft);
-  useEffect(() => { writeDraft(draft); }, [draft]);
+  useEffect(() => { writeDraft(draftKey, draft, held); }, [draftKey, draft, held]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
   const steeringWrite = useRef(Promise.resolve());
-  const turnRoot = useRef<string | null>(null);
   const turnSession = useRef<ChatSession | null>(null);
 
   useEffect(() => () => { turnController.current?.abort(); }, []);
@@ -405,6 +640,15 @@ export function ConversationHistory({
     setDictating(false);
     recognition?.abort();
   }, []);
+  // A chat hidden for another account drops its voice controls; end what they and dictation started.
+  const hidden = !isOwner();
+  useLayoutEffect(() => {
+    if (!hidden) return;
+    queueMicrotask(() => {
+      stopDictation();
+      updateVoiceActive(false);
+    });
+  }, [hidden, stopDictation, updateVoiceActive]);
   const toggleDictation = () => {
     if (dictationRecognition.current) {
       if (!dictationStopRequested.current) {
@@ -453,8 +697,7 @@ export function ConversationHistory({
         // Results are a session snapshot: replace interim hypotheses instead of
         // appending them again when they become final or are replayed.
         rendered = `${base}${base && text && !/\s$/u.test(base) ? ' ' : ''}${text}`.slice(0, 20_000);
-        draftValue.current = rendered;
-        setDraft(rendered);
+        editDraft(rendered);
       };
       recognition.onerror = (event) => {
         if (dictationRecognition.current !== recognition) return;
@@ -574,13 +817,11 @@ export function ConversationHistory({
       measure();
       schedule();
     };
-    measure();
     element.addEventListener('animationstart', animationChanged);
     element.addEventListener('animationend', animationChanged);
     element.addEventListener('animationcancel', animationChanged);
     element.addEventListener('scroll', schedule, { passive: true });
     const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
-    resize?.observe(element);
     const watchChildren = () => {
       resize?.disconnect();
       resize?.observe(element);
@@ -730,13 +971,9 @@ export function ConversationHistory({
 
   useEffect(() => {
     let active = true;
-    void loadConversationHistory(tokenProvider, config).then((page) => {
-      if (!active) return;
-      setHistoryError('');
-      setMessages((current) => mergeMessages(current, page.messages));
-      if (!hasLoadedOlder.current) setNextCursor(page.nextCursor);
-    }).catch((reason: unknown) => {
-      if (!active) return;
+    void syncHistory().catch((reason: unknown) => {
+      // A read refused because the account changed is not Dan's error to see when he returns.
+      if (!active || !isOwner()) return;
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load conversation history.');
       setHistoryErrorSource('latest');
       setHistoryErrorId((value) => value + 1);
@@ -744,7 +981,7 @@ export function ConversationHistory({
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [tokenProvider, config, historyRefresh, voiceRefresh, reload]);
+  }, [isOwner, syncHistory, historyRefresh, voiceRefresh, reload]);
 
   function retry() {
     setLoading(true);
@@ -757,10 +994,9 @@ export function ConversationHistory({
     setLoadingOlder(true);
     setHistoryError('');
     try {
-      const page = await loadConversationHistory(tokenProvider, config, nextCursor);
-      hasLoadedOlder.current = true;
-      setMessages((current) => mergeMessages(current, page.messages));
-      setNextCursor(page.nextCursor);
+      const page = await loadConversationHistory(ownerToken, config, nextCursor);
+      showPage(page);
+      reachedBack(page.nextCursor);
     } catch (reason) {
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load older conversation history.');
       setHistoryErrorSource('older');
@@ -782,48 +1018,63 @@ export function ConversationHistory({
       setTurnError('Enable video in More before asking Jarvis to inspect a frame.');
       return;
     }
+    if (withFiles) clearFileProblems();
     const files = hasFiles ? takeFiles() : [];
     draftValue.current = '';
     setDraft('');
     setTurnError('');
+    const sent = files.map((file) => file.id).join();
+    // Only the composer still holding a restored message, unchanged, is that press again. Anything else is a new one,
+    // even with the same words and files.
+    const restored = failedTurns.find((turn) => withFiles && turn.id === heldRef.current && turn.text === text &&
+      (turn.attachments ?? []).map((file) => file.id).join() === sent);
+    const submissionId = restored?.submissionId ?? crypto.randomUUID();
+    if (restored) setFailedTurns((current) => current.filter((turn) => turn.id !== restored.id));
+    hold();
     setHasSent(true);
     setSentCount((count) => count + 1);
     // A new message needs its reply visible: bring history back and follow the latest content.
     followLatest.current = true;
     setAtLatest(true);
     revealHistory();
-    const queued: QueuedMessage = { id: ++nextQueueId.current, text, ...(files.length ? { attachments: files } : {}) };
+    const queued: QueuedMessage = { id: ++nextQueueId.current, text, submissionId, ...(files.length ? { attachments: files } : {}) };
     const activeSession = turnSession.current;
     const rootId = turnRoot.current;
     // Steering carries text only, so a message with files waits in the queue instead.
     const visualRequest = cameraRequest || screenRequest || (screenShare?.sharing && isSharedBrowserRequest(text));
     if (sending && !queueOnly && activeSession && rootId && files.length === 0 && !visualRequest) {
       setSteering(true);
+      setSteers((current) => [...current, queued]);
       const target = turnController.current;
       steeringWrite.current = steeringWrite.current.then(async () => {
         if (target !== turnController.current) {
           setQueue((current) => [...current, queued]);
           return;
         }
-        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId);
+        const message = await steerChatTurn(ownerToken, config, activeSession, text, rootId, undefined, submissionId);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
+        if (reason instanceof AlreadyReceived) {
+          noteReceived(queued, reason.sourceTurnId);
+          return;
+        }
         const error = reason instanceof Error ? reason.message : 'Jarvis could not steer the active reply.';
         if (error.includes('No active chat turn to steer')) {
           setQueue((current) => [...current, queued]);
         } else {
-          setTurnError(error);
+          setFailedTurns((current) => [...current, { ...queued, error, partialReply: '', acknowledgment: '' }]);
           if (!draftValue.current) {
             draftValue.current = text;
             setDraft(text);
+            if (noFiles()) hold(queued.id);
           }
         }
-      });
+      }).finally(() => setSteers((current) => current.filter((item) => item !== queued)));
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, tokenProvider, uploadingFiles, voiceActive]);
+  }, [camera, config, clearFileProblems, failedTurns, hold, noFiles, noteReceived, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];
@@ -841,9 +1092,33 @@ export function ConversationHistory({
     submitText(draftValue.current, false, true);
   }
 
+  /** An unsaved turn's words and files return together, and only to an untouched composer. */
+  const restoreTurn = useCallback((turn: QueuedMessage) => {
+    if (draftValue.current || !noFiles()) return;
+    draftValue.current = turn.text;
+    setDraft(turn.text);
+    restoreFiles(turn.attachments ?? []);
+    hold(turn.id);
+  }, [hold, noFiles, restoreFiles]);
+
+  // Files live only in the mounted composer: after a reload a restored message gets its files back, so it is whole.
+  useEffect(() => {
+    const turn = failedRef.current.find((entry) => entry.id === heldRef.current);
+    if (turn?.attachments && turn.text === draftValue.current) restoreFiles(turn.attachments);
+  }, [restoreFiles]);
+
+  /** A file that was ever part of a send may belong to a stored message, so it is only detached, as on iPhone.
+   * The server removes unsent uploads after a day. */
+  const removeFile = (key: number) => {
+    const id = attachments.items.find((item) => item.key === key)?.id;
+    if (id && sentFiles.current.has(id)) releaseFiles([id]);
+    else attachments.remove(key);
+  };
+
   const runTurn = useCallback(async (queued: QueuedMessage) => {
     const { text } = queued;
     const queuedFiles = queued.attachments ?? [];
+    for (const file of queuedFiles) sentFiles.current.add(file.id);
     const controller = new AbortController();
     turnController.current = controller;
     turnRoot.current = queued.recovery?.messageId ?? null;
@@ -859,6 +1134,7 @@ export function ConversationHistory({
     setFoodInvitation(null);
     let userMessageSaved = Boolean(queued.recovery);
     let messageId: string | undefined = queued.recovery?.messageId;
+    let soughtReply = false;
     let partialReply = '';
     let acknowledgment = '';
     let contextForTurn: string | undefined;
@@ -896,7 +1172,7 @@ export function ConversationHistory({
       }
       const attachmentIds = queuedFiles.length ? queuedFiles.map((file) => file.id) : undefined;
       const assistant = await sendChatTurn(
-        tokenProvider,
+        ownerToken,
         config,
         activeSession,
         text,
@@ -905,6 +1181,7 @@ export function ConversationHistory({
           messageId = message.id;
           turnRoot.current = message.id;
           setActiveMessage(null);
+          settle([message]);
           setMessages((current) => current.some(saved => saved.id === message.id) ? current
             : mergeMessages(current, [asHistoryMessage(message, queuedFiles)]));
         },
@@ -922,10 +1199,7 @@ export function ConversationHistory({
           partialReply = '';
           acknowledgment = '';
           setStreamedAcknowledgment('');
-          setMessages((current) => mergeMessages(current, [{
-            ...asHistoryMessage(message),
-            interrupted,
-          }]));
+          setMessages((current) => addStreamed(current, { ...asHistoryMessage(message), interrupted }));
           setStreamedText('');
           setSteering(false);
           setFoodInvitation(null);
@@ -946,13 +1220,26 @@ export function ConversationHistory({
           setStreamedText('');
           setStreamedAcknowledgment('');
         },
+        (turnId) => {
+          soughtReply = true;
+          return findReply(activeSession.id, turnId);
+        },
+        queued.submissionId,
       );
-      setMessages((current) => mergeMessages(current.map(message => message.id === messageId && assistant.visualResult
-        ? { ...message, visualResult: assistant.visualResult } : message), [asHistoryMessage(assistant)]));
+      setMessages((current) => addStreamed(current.map(message => message.id === messageId && assistant.visualResult
+        ? { ...message, visualResult: assistant.visualResult } : message), asHistoryMessage(assistant)));
       setStreamedText('');
       setStreamedAcknowledgment('');
+      // A reply found in history was read after its turn ended; anything else still needs that read.
+      if (!soughtReply) unreadTurn.current ??= messageId ?? null;
       setReload((value) => value + 1);
     } catch (reason) {
+      if (reason instanceof AlreadyReceived) {
+        // An earlier try of this press got through: show what was stored. Nothing was sent again.
+        noteReceived(queued, reason.sourceTurnId);
+        if (reason.running) setReattach((value) => value + 1);
+        return;
+      }
       const message = controller.signal.aborted
         ? failureCopy.stopped.chat
         : reason instanceof Error ? reason.message : failureCopy.cut_off.chat;
@@ -966,13 +1253,11 @@ export function ConversationHistory({
       if (userMessageSaved) {
         setStreamedText('');
         setStreamedAcknowledgment('');
+        if (!soughtReply) unreadTurn.current ??= messageId ?? null;
         setReload((value) => value + 1);
-      } else {
-        if (!draftValue.current) {
-          draftValue.current = text;
-          setDraft(text);
-        }
-        restoreFiles(queuedFiles);
+      } else if (isOwner()) {
+        // Files only live in this mounted composer, so under another account the failed turn holds the whole message.
+        restoreTurn(queued);
       }
 
     } finally {
@@ -984,14 +1269,14 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreFiles, tokenProvider, ensureChatSession]);
+  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply, settle, noteReceived]);
 
   useEffect(() => {
-    if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0) return;
+    if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0 || !isOwner()) return;
     const next = queue[0]!;
     setQueue((current) => current.filter((message) => message.id !== next.id));
     void runTurn(next);
-  }, [queue, queuePaused, sending, voiceActive, runTurn]);
+  }, [queue, queuePaused, sending, voiceActive, runTurn, isOwner]);
 
   useEffect(() => {
     let active = true;
@@ -999,7 +1284,7 @@ export function ConversationHistory({
       if (document.visibilityState === 'hidden') return;
       if (turnInFlight.current) return;
       void loadActiveChatTurns(tokenProvider, config).then(turns => {
-        if (!active || turnInFlight.current || !turns[0]) return;
+        if (!active || turnInFlight.current || !turns[0] || !isOwner()) return;
         const turn = turns[0];
         void runTurn({ id: Date.now(), text: '', recovery: turn });
       }).catch(() => { /* History remains available; never resubmit a turn. */ });
@@ -1017,11 +1302,12 @@ export function ConversationHistory({
       window.removeEventListener('online', onReturn);
       document.removeEventListener('visibilitychange', onReturn);
     };
-  }, [tokenProvider, config, runTurn]);
+  }, [tokenProvider, config, runTurn, isOwner, reattach]);
 
   function failedTurnFeedback(turn: FailedTurn) {
-    // Dan's own Stop ends a turn; it is not a failure, so it is a status and not an alert.
-    const stopped = turn.error === failureCopy.stopped.chat;
+    // Dan's own Stop, and a press the server already had, are not failures, so they are a status and not an alert.
+    const received = turn.error === alreadySent;
+    const quiet = received || turn.error === failureCopy.stopped.chat;
     return (
       <li className="conversation-message" data-speaker="jarvis" key={turn.id} tabIndex={0}>
         <strong className="message-author visually-hidden">Jarvis</strong>
@@ -1030,12 +1316,20 @@ export function ConversationHistory({
           <p>Partial reply, interrupted:</p>
           <MarkdownContent source={turn.partialReply} gfm />
         </div>}
-        {stopped
+        {quiet
           ? <p className="chat-status" role="status">{turn.error}</p>
           : <p className="chat-error" role="alert">{turn.error}</p>}
+        {!turn.messageId && !received && !voiceActive && !composerHolds(turn) && <>
+          <button className="secondary-button" type="button" disabled={composerInUse}
+            onClick={() => { restoreTurn(turn); input.current?.focus(); }}>Restore message</button>
+          {composerInUse && <p className="chat-status">Send or clear your current draft to restore this message.</p>}
+        </>}
       </li>
     );
   }
+
+  const composerInUse = Boolean(draft) || attachments.items.length > 0;
+  const composerHolds = (turn: FailedTurn) => turn.id === held;
 
   const displayedVoiceUsage = new Set<string>();
   // Only Jarvis's newest reply carries the settled rim glow; while a turn runs, the live bubble has the running light.
@@ -1264,6 +1558,7 @@ export function ConversationHistory({
             <li className="conversation-message" data-speaker="dan" tabIndex={0}>
               <strong className="message-author visually-hidden">Dan</strong>
               <p>{turn.text}</p>
+              {turn.attachments?.length ? <p className="queued-state">{`${turn.attachments.length} ${turn.attachments.length === 1 ? 'file' : 'files'} attached`}</p> : null}
             </li>
             {failedTurnFeedback(turn)}
           </ol>
@@ -1339,7 +1634,8 @@ export function ConversationHistory({
                 <button className="queue-remove" type="button"
                   aria-label={`Remove queued message: ${message.text}`}
                   onClick={() => {
-                    discardFiles((message.attachments ?? []).map((file) => file.id));
+                    discardFiles((message.attachments ?? []).map((file) => file.id)
+                      .filter((id) => !sentFiles.current.has(id)));
                     if (queue.length === 1) setQueuePaused(false);
                     setQueue((current) => current.filter((item) => item.id !== message.id));
                   }}>
@@ -1356,6 +1652,10 @@ export function ConversationHistory({
     </>
   );
 
+  // Every request is refused for another account, so anything arriving late is this account's own. None of it is
+  // shown to another; if the account returns first, the chat is as it was.
+  if (hidden) return null;
+
   return (
     <section className="conversation-history" data-turn-active={sending || undefined} aria-label="Conversation"
       data-history-hosted={hosted || undefined} data-file-drag={fileDrag || undefined} {...fileDragHandlers}>
@@ -1363,10 +1663,10 @@ export function ConversationHistory({
         checking={runtimeChecking} onRefresh={refreshRuntimeAvailability}
         disabledReason={runtimeAvailabilityError || (sending || voiceActive ? 'Finish the current reply or voice conversation before opening a test.' : undefined)}
         onClose={() => setRuntimeSelectorOpen(false)} onStart={async runtime => {
-          const created = await createChatSession(tokenProvider, config, undefined, runtime);
+          const created = await createChatSession(ownerToken, config, undefined, runtime);
           setTestSession({ ...created, runtimeTest: runtime });
         }} />}
-      {testSession && <RuntimeTestConversation session={testSession} config={config} getAccessToken={tokenProvider}
+      {testSession && <RuntimeTestConversation session={testSession} config={config} getAccessToken={ownerToken}
         onClose={() => setTestSession(null)} />}
       {/* Hosted history lives in the shared workspace window; this element keeps the overview mounted in place. */}
       <div ref={hosted ? undefined : transcript} className={hosted ? 'conversation-dock' : 'conversation-transcript'}
@@ -1440,7 +1740,7 @@ export function ConversationHistory({
         }}
         onSubmit={(event) => void sendMessage(event)}>
         <label className="visually-hidden" htmlFor="message">Message Jarvis</label>
-        <ComposerAttachments items={attachments.items} problems={attachments.problems} showErrors={false} onRemove={attachments.remove}
+        <ComposerAttachments items={attachments.items} problems={attachments.problems} showErrors={false} onRemove={removeFile}
           getAccessToken={tokenProvider} config={config} />
         <textarea
           ref={input}
@@ -1452,8 +1752,7 @@ export function ConversationHistory({
           value={draft}
           onChange={(event) => {
             if (!draftValue.current && event.target.value) showLatest();
-            draftValue.current = event.target.value;
-            setDraft(event.target.value);
+            editDraft(event.target.value);
           }}
           onFocus={showLatest}
           onPaste={(event) => {

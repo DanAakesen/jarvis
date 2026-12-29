@@ -20,6 +20,7 @@ These files describe the project **as it is now**, not its history (Git and `doc
 | `ui.md` | The screen map: every destination on iPhone, Watch, widgets and web, what it shows today and what is still open. |
 | `docs/ui/style-guide.md` | The older look (web and Watch) and where the iPhone design tokens and components live. For iPhone and Windows read the `jarvis-design` skill first, then `DESIGN.md`. |
 | `docs/architecture.md` | Stack and versions, components, data flows, deployment, invariants and known limits. |
+| [Windows Vision architecture](../docs/vision-architecture.md) | Target design and acceptance for hands-free Windows control through Live 1.2. |
 | `docs/agent-context.md` | Agent context and log entry points, setup, commands, development workflow, merge, TestFlight and repository hygiene. |
 | `docs/decisions.md` | Dated decisions and learnings with rationale and evidence, newest first; older ones are indexed in `docs/archive/`. Check it before a change that may conflict with an earlier choice. |
 | `docs/runbook.md` | Production operations: deploy, rollback, key rotation and incident steps. |
@@ -50,6 +51,8 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 - **Merging `docs/decisions.md` and `PLAN.md`.** Only the Orchestrator edits these two files, after a merge. `.gitattributes` sets `merge=union` on both, so a local `git merge`, rebase or cherry-pick keeps lines added by both sides without a conflict. Catch: entries can land in a different order than intended, and a true edit of the same line keeps both versions with no conflict marker, so re-read both files after such a merge. GitHub's own merge, squash merge and "Update branch" ignore the setting and still report a conflict; resolve those locally.
 
 ## Work and communication
+
+**Windows Vision is binding.** Before planning, delegating, cleaning up, changing or reviewing Windows Vision, read the [Windows Vision architecture](../docs/vision-architecture.md). Every contributor, including the Orchestrator and all subagents, must follow it. Include the document in every Vision brief. Verify that decisions use the continuously updated screen feed sent to Live 1.2 and that the subsequent view proves the outcome. Reject a divergent implementation. If blocked, report the gap to Dan. Only Dan can change this direction.
 
 Dan authorizes the Orchestrator to publish approved changes to repository working instructions and role guides promptly in a focused PR and merge into `main` as soon as required checks and reviews pass. Do not wait for a feature release or ask for separate publication approval. Changes to Jarvis runtime instructions remain subject to the Product Constitution.
 

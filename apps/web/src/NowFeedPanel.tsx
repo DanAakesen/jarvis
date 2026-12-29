@@ -166,19 +166,15 @@ export function NowFeedPanel({
               }
             }
             if (!isCurrentSession()) return;
-            try {
-              await acknowledgeWorkspaceCommand(
-                config.backendUrl,
-                command.commandId,
-                commandSessionId,
-                applied,
-                getAccessToken,
-                applied ? undefined : outcome,
-                reason,
-              );
-            } catch {
-              if (!active) return;
-            }
+            await acknowledgeWorkspaceCommand(
+              config.backendUrl,
+              command.commandId,
+              commandSessionId,
+              applied,
+              getAccessToken,
+              applied ? undefined : outcome,
+              reason,
+            );
           }).catch(() => {});
         },
         onWorkspaceCancel: (commandId) => {

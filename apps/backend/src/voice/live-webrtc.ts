@@ -74,7 +74,8 @@ import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
  *     is the `context` event and never ends the call. It is disabled: it has no proven production caller and no host handles a refused
  *     write, so a refusal would be lost without a trace. It is turned on only with a caller and verified handling of a refusal, and
  *     then only once Dan approves the text.
- *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback.
+ *  W5 There is no way to cut model speech from the server. A spoken stop is the device silencing its own playback; ending work on a
+ *     spoken "Stop" is the host's (W8).
  *  W6 How fast `session.close` ends media and the provider session is unknown, so `revoke` is immediate on the server side and bounded
  *     only by what Foundry does after it.
  *  W6a No documented endpoint reads, lists or deletes a Foundry session, so nothing here can ask whether one is still open. Closed
@@ -84,7 +85,8 @@ import { handOffToPi, serializeAskJarvis } from './tool-policy.js';
  *  W7 A new Foundry session has no memory of an old one, so an old call id is never answered into it.
  *  W8 A spoken command never reaches `fromClient`. Dan's words go to the model, which selects a tool (`control_windows`, `ask_jarvis`,
  *     ...); the existing server route interprets them, and this module reads no word of them. `jarvis.live.stop` comes only from a
- *     tap or typed control. Silencing the device's own playback on barge-in is local to the device and is not a stop of work.
+ *     tap or typed control. The one spoken exception is the host's: it reads Dan's standalone "Stop" from his transcript and calls
+ *     `stopAllWork` (#2762). Silencing the device's own playback on barge-in is local to the device and is not a stop of work.
  *  W9 Only a device receipt proves a device stopped (Track A's `windows-device-receipt` contract). The server answering a stop, or
  *     aborting a call, proves nothing about motion: a stopped call that was dispatched is `unconfirmed` until the host reports a
  *     receipt through `reportEffect`. The host, not this module, can name the Live call a receipt answers.
@@ -681,6 +683,11 @@ export interface LiveTransport {
   connect(offer: LiveOffer): Promise<LiveConnectResult>;
   /** One `jarvis.live.*` control frame from the device. Always answered with one `jarvis.live.control.result` frame as well. */
   fromClient(frame: Readonly<Record<string, unknown>>): LiveControlResult;
+  /**
+   * Stop all for the host's own trusted signal, Dan's standalone spoken "Stop" (#2762): what `all_work` stops, with no control
+   * frame and no `control.result`. The device learns of each stopped item from its `work.finished`.
+   */
+  stopAllWork(): LiveControlResult;
   /** Dan's grant is withdrawn: immediate, final, later connects are denied, and work kept past a lost session stops too. */
   revoke(): void;
   /** One shared source is withdrawn. Work that depends on it stops; other work and the audio stay. */
@@ -1495,14 +1502,14 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       mark('stop.applied', epoch);
       return { status: 'applied', stoppedCallIds: [], receipt: { scope: 'playback', workTouched: false, calls: [] } };
     }
-    let delegationId: string | undefined;
-    if (target?.kind === 'work') {
-      if (typeof target.delegationId !== 'string' || !ID_PATTERN.test(target.delegationId)) return rejected('malformed');
-      if (!epoch.known.has(target.delegationId)) return rejected('unknown_work');
-      delegationId = target.delegationId;
-    } else if (target?.kind !== 'all_work') {
-      return rejected('malformed');
-    }
+    if (target?.kind === 'all_work') return stopWorkIn(epoch);
+    if (target?.kind !== 'work' || typeof target.delegationId !== 'string' || !ID_PATTERN.test(target.delegationId)) return rejected('malformed');
+    if (!epoch.known.has(target.delegationId)) return rejected('unknown_work');
+    return stopWorkIn(epoch, target.delegationId);
+  };
+
+  // Stops one delegation's work or, without one, everything (Stop all, tapped or spoken).
+  const stopWorkIn = (epoch: Epoch, delegationId?: string): LiveControlResult => {
     mark('stop.received', epoch);
     // A settled delegation can still have an answer in storage. Withhold its retry without changing the work receipt.
     for (const entry of ledger.values()) {
@@ -1721,6 +1728,11 @@ export function createLiveTransport(options: LiveTransportOptions): LiveTranspor
       const outcome = decide(frame, type);
       if (typeof requestId === 'string' && outcome.status !== 'rejected') rememberRequest(requestId, print, outcome);
       return result(frame, outcome);
+    },
+
+    stopAllWork() {
+      if (revoked) return rejected('revoked');
+      return current ? stopWorkIn(current) : { status: 'nothing_running' };
     },
 
     revoke() {

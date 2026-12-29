@@ -527,6 +527,88 @@ describe('real SQL Server migration contract', () => {
     }
   });
 
+  it('rolls back only the passage migration 0128 appended and refuses when an identical one makes it ambiguous', async () => {
+    const migrations = new URL('../../../../db/migrations/', import.meta.url);
+    const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
+    const history = await readFile(new URL('0119_profile_history.sql', migrations), 'utf8');
+    const up = await readFile(new URL('0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const down = await readFile(new URL('down/0128_retire_legacy_soul_style.sql', migrations), 'utf8');
+    const fold = (style: string) => `\n\nHow I sound\n- ${style}\n- Direct, concise and focused on the answer.`;
+    const style = 'Use Danish now and then.';
+    // The original already holds the exact passage, with other text after it.
+    const repeated = `I am Jarvis 🌱.${fold(style)}\n\nKeep this last.  `;
+    const plain = 'I am Jarvis.  ';
+    // Longer than the 8000 bytes CHARINDEX can search for.
+    const longStyle = `Keep ${'🌱'.repeat(1_995)}`;
+    const cases: { original?: string; style?: string; edit?: (migrated: string) => string; expected: string | null }[] = [
+      { original: repeated, expected: repeated },
+      { original: repeated, edit: migrated => `${migrated}\nLater.`, expected: `${repeated}\nLater.` },
+      { original: repeated, edit: () => repeated, expected: repeated },
+      { original: repeated, edit: migrated => `Edited. ${migrated}`, expected: null },
+      { original: plain, edit: migrated => migrated.replace('Danish', 'English'), expected: `${plain}${fold(style)}`.replace('Danish', 'English') },
+      { original: plain, edit: () => `New.${fold(style)}${fold(style)}`, expected: null },
+      { expected: '' },
+      { original: plain, style: longStyle, expected: plain },
+      { style: longStyle, expected: '' },
+      // Only emoji are left, which the database's default collation compares equal to an empty string.
+      { edit: migrated => `${migrated}🌱`, expected: '🌱' },
+      // Each remaining refusal: no original with two copies, and a passage too long to search for after an edit before it.
+      { edit: migrated => `${migrated}${migrated}x`, expected: null },
+      { original: plain, style: longStyle, edit: migrated => `Edited. ${migrated}`, expected: null },
+    ];
+    await pool.request().batch(core);
+    try {
+      await pool.request().batch(history);
+      const read = async (key: string) => (await pool.request().input('key', sql.NVarChar(100), key)
+        .query<{ value: string }>("SELECT value FROM dbo.settings WHERE scope=N'global' AND [key]=@key;")).recordset[0]?.value;
+      const readSoul = async () => JSON.parse(await read('identity.description') ?? '""') as string;
+      const readHistory = async () => (await pool.request()
+        .query<{ content: string }>('SELECT content FROM dbo.profile_history ORDER BY revision;')).recordset.map(row => row.content);
+      const write = (key: string, value: string) => pool.request().input('key', sql.NVarChar(100), key)
+        .input('value', sql.NVarChar(sql.MAX), JSON.stringify(value)).query(`UPDATE dbo.settings SET value=@value
+          WHERE scope=N'global' AND [key]=@key;
+          IF @@ROWCOUNT = 0 INSERT dbo.settings (scope, [key], value) VALUES (N'global', @key, @value);`);
+
+      for (const [index, scenario] of cases.entries()) {
+        const label = `case ${index}`;
+        const notes = scenario.style ?? style;
+        await pool.request().batch('DROP TABLE IF EXISTS dbo.soul_style_retirement_0128; DELETE dbo.settings; DELETE dbo.profile_history;');
+        if (scenario.original !== undefined) await write('identity.description', scenario.original);
+        await write('personality.tone', 'direct');
+        await write('personality.custom_instructions', notes);
+        await pool.request().batch(up);
+        const migrated = await readSoul();
+        expect(migrated, label).toBe(`${scenario.original ?? ''}${fold(notes)}`);
+        const current = scenario.edit?.(migrated) ?? migrated;
+        if (current !== migrated) await write('identity.description', current);
+        const before = await readHistory();
+
+        if (scenario.expected === null) {
+          await expect(pool.request().batch(down), label).rejects.toThrow(/cannot tell which passage.*soul_value/u);
+          expect(await readSoul(), label).toBe(current);
+          expect(await readHistory(), label).toEqual(before);
+          expect(await read('personality.tone'), label).toBeUndefined();
+          expect((await pool.request().query('SELECT id FROM dbo.soul_style_retirement_0128;')).recordset, label).toHaveLength(1);
+          // The advised recovery, followed as written: restore the snapshot's original, then retry.
+          await pool.request().batch(`UPDATE dbo.settings SET value=ISNULL((SELECT soul_value FROM dbo.soul_style_retirement_0128), N'""')
+            WHERE scope=N'global' AND [key]=N'identity.description';`);
+          await pool.request().batch(down);
+          expect(await readSoul(), label).toBe(scenario.original ?? '');
+          expect(await read('personality.custom_instructions'), label).toBe(JSON.stringify(notes));
+          continue;
+        }
+        await pool.request().batch(down);
+        expect(await readSoul(), label).toBe(scenario.expected);
+        expect(await read('identity.description') === undefined, label).toBe(scenario.original === undefined && scenario.expected === '');
+        expect(await read('personality.tone'), label).toBe(JSON.stringify('direct'));
+        expect(await read('personality.custom_instructions'), label).toBe(JSON.stringify(notes));
+        expect(await readHistory(), label).toEqual(scenario.expected === current ? before : [...before, scenario.expected]);
+      }
+    } finally {
+      await cleanupSoulStyleMigrationFixture();
+    }
+  });
+
   it('refuses to truncate a Unicode Soul that exceeds the limit after folding legacy style', async () => {
     const migrations = new URL('../../../../db/migrations/', import.meta.url);
     const core = await readFile(new URL('0001_core_tables.sql', migrations), 'utf8');
@@ -1381,6 +1463,15 @@ describe('real SQL Server migration contract', () => {
         expect(await store.get('ffffffff', signal)).toBeNull();
         await store.remove(['eeeeeeee'], signal);
         await store.remove(['aaaaaaaa', 'cccccccc'], signal);
+        // A reservation is released only as made: not a newer one, not one that gained a rating or a location.
+        const { row: held } = await store.reserve('ffffffff', signal);
+        expect(await store.releaseReservation('ffffffff', new Date(held.createdAt.getTime() - 1), signal)).toBe(false);
+        expect(await store.releaseReservation('ffffffff', held.createdAt, signal)).toBe(true);
+        const { row: rated } = await store.reserve('ffffffff', signal);
+        expect(await store.setFeedback('ffffffff', 'up', at, signal)).toBe(true);
+        expect(await store.releaseReservation('ffffffff', rated.createdAt, signal)).toBe(false);
+        expect(await store.releaseReservation('bbbbbbbb', (await store.get('bbbbbbbb', signal))!.createdAt, signal)).toBe(false);
+        await store.remove(['ffffffff'], signal);
         expect((await store.all(signal)).map((row) => row.itemId)).toEqual(['bbbbbbbb']);
       } finally {
         await pool.request().batch(nudgeDown);

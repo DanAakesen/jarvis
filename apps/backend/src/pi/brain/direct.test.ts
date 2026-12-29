@@ -2,7 +2,7 @@ import { deliveryCovers, workKeys, type WakeWorkStore, type WorkReference } from
 import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
@@ -14,6 +14,13 @@ import type { SettingsStore } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
+import { createHomeGenerationStore, createHomeGenerator, createMemoryHomeBackend, nilRevision } from '../../home/generation.js';
+import { createMemoryWebSearchStore, createWebSearchModule, WebSearchProviderError, type WebSearchProvider } from '../../core/web-search.js';
+import { webSearchCreditDkk, xPostReadDkk } from '../../core/paid-lookup.js';
+import { settlementCeiling } from '../../core/usage-pricing.js';
+import { searchRecentX } from '../../proactive/sources/x.js';
+import { createXSearchTool } from '../x-search-tool.js';
+import { createPiHomeModel } from './home-look.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
@@ -53,7 +60,7 @@ interface Body {
   readonly input: Array<Record<string, unknown>>;
   readonly tools: Array<{ name: string; parameters: { properties?: Record<string, unknown> } }>;
 }
-type Reply = (body: Body) => Response | Promise<Response>;
+type Reply = (body: Body, signal: AbortSignal) => Response | Promise<Response>;
 
 const call = (name: string, args: unknown, callId: string = randomUUID()) =>
   ({ type: 'function_call', call_id: callId, name, arguments: JSON.stringify(args) });
@@ -71,8 +78,12 @@ async function setup(replies: Reply[] = [], options: {
   beforeEffect?: () => void;
   /** Adds the PI-only wake tools, which the composed backend registers beside the gateway. */
   brainTools?: boolean;
+  /** Adds the real web and X search tools, over fake providers. */
+  search?: { web: WebSearchProvider; x: typeof fetch };
   /** Makes each probe's definition as long as a real tool's. */
   probeDetail?: string;
+  /** More local tools beside the probes. */
+  tools?: JarvisTool[];
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -96,7 +107,7 @@ async function setup(replies: Reply[] = [], options: {
     sent.push({ url, body });
     const next = replies.shift() ?? options.fallback;
     if (!next) throw new Error('unexpected model request');
-    return next(body);
+    return next(body, init.signal!);
   });
   const composed = options.compose?.(modelFetch as unknown as typeof fetch, store);
   let door: PiDoorFactory | undefined;
@@ -122,10 +133,19 @@ async function setup(replies: Reply[] = [], options: {
     recordUsage: async (record) => { usage.push({ ...record }); }, log: (event, fields) => { logs.push([event, fields]); },
     onRuntimeTurn: runtime, ...(options.transport === false ? {} : { directBrain }),
   });
+  const search = options.search;
   const app = buildApp(config, undefined, {
-    modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, {
-      id: 'pi', tools: options.brainTools
-        ? createBrainTools({ registry, comms: {} as never, proactive, area: createPiArea({ vault: memoryVault() }), now }) : [],
+    modules: [coreModule, { id: 'probe', tools: [...probes, ...options.tools ?? []], registerRoutes: async () => {} }, ...(search ? [createWebSearchModule({
+      provider: search.web, store: createMemoryWebSearchStore(now), monthlyCreditCap: 2000, now,
+    })] : []), {
+      id: 'pi', tools: [
+        ...(options.brainTools
+          ? createBrainTools({ registry, comms: {} as never, proactive, area: createPiArea({ vault: memoryVault() }), now }) : []),
+        ...(search ? [createXSearchTool({
+          registry, settings: proactive.settings, now,
+          search: (query, at, signal) => searchRecentX(query, 'fixture', { now: at, signal }, search.x),
+        })] : []),
+      ],
       registerRoutes: createPiRoutes({
         gateway, registry, auth, monthlyCapDkk: 20, situation, actionReceipts: options.actionReceipts,
         onDoor: composed?.onDoor ?? ((factory) => { door = factory; }),
@@ -695,6 +715,228 @@ describe('Home cards from a direct wake', () => {
     expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
     expect(home.saves).toEqual(published ? [['Time for the walk']] : []);
     expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
+  });
+
+  it.each(['before', 'after'] as const)('screens the mail and calendar PI reads itself %s it stages, keeping calendar titles quotable', async order => {
+    const read = (name: string, result: unknown): JarvisTool => ({
+      name, description: `Probe ${name}. Keyword: probe.`, sensitive: true, execution: { defaultEffect: 'read' },
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => result,
+    });
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true, tools: [
+      read('mail_search', { messages: [{ id: '18c2f0aa11bb22cc', threadId: '18c2f0aa11bb22cd', subject: 'Your booking is confirmed',
+        body: 'Hello. The guided lake walk leaves from the north boathouse at nine. Bring water.' }] }),
+      read('calendar_list_events', { events: [{ id: 'evt9x8w7v6u5t4s3r2q', subject: 'Guided lake walk' }] }),
+    ] });
+    const home = homeFor(t, clock);
+    const [meet, booking, entry, lake] = await home.observe('calendar',
+      { Meet: 'Walk at 14', Booking: 'Booking desk at 15', Entry: 'Entry at 16', Lake: 'Lake at 17' });
+    const card = (ref: string, headline: string, body: string, word: string) => ({ ...homeCard(ref, headline, word), body });
+    const reads = [call('call_tool', { name: 'mail_search', arguments: {} }),
+      call('call_tool', { name: 'calendar_list_events', arguments: {} })];
+    const stage = call('call_tool', { name: 'stage_home_briefing', arguments: { items: [
+      card(meet!, 'The walk has a meeting point', 'It leaves from the north boathouse at nine.', 'walk'),
+      card(booking!, 'Your walk booking', 'Your booking is confirmed for the walk.', 'walk'),
+      card(entry!, 'Check the walk entry', 'See evt9x8w7v6u5t4s3r2q before the walk.', 'walk'),
+      card(lake!, 'Guided lake walk is coming up', 'Guided lake walk: pack water.', 'water'),
+    ] } });
+    replies.push(() => answered([call('find_tools', { query: 'mail_search calendar_list_events stage_home_briefing' })]),
+      ...(order === 'before' ? [() => answered(reads), () => answered([stage])] : [() => answered([stage, ...reads])]),
+      () => answered([say('Done.')]));
+    await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    expect(await home.feed()).toEqual(['Guided lake walk is coming up']);
+  });
+
+  it('runs a Home look on PI that reads, stages and changes nothing, with PI’s context in the message', async () => {
+    const signal = new AbortController().signal;
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    const plan = await home.briefing.plan(signal);
+    if (plan.kind !== 'run') throw new Error(plan.kind);
+    replies.push(findStage,
+      () => answered([call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } })]),
+      () => stageHome([homeCard(walk!, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    const model = createPiHomeModel({
+      gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
+      route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true },
+      readers: {
+        readWakeSources: async context => [`Current priorities from vault p0.md: more walks. readOnly=${context.readOnly}`],
+        readLooseEnds: async (_signal, readOnly) => [`Open Loose Ends readOnly=${readOnly}`],
+      },
+      recentConversation: async () => [{ id: '1', sessionId: '1', role: 'dan', channel: 'voice', model: null,
+        text: 'I want to walk more.', at: clock() }],
+      recall: async () => 'Saved memory: Dan likes the lake path.',
+    });
+    const quote = await model.quote(signal);
+    if (quote === 'unavailable') throw new Error(quote);
+    const authorize = vi.fn(async () => true);
+    const result = await model.look({ runId: randomUUID(), trigger: 'scheduled', assessment: plan.assessment, quote,
+      authorize, holdsLease: async () => true }, signal);
+    expect(result).toMatchObject({ dispatch: 'sent', publication: 'published', usage: { inputTokens: 4000 } });
+    const { text } = (t.sent[0]!.body.input[0]!.content as Array<{ text: string }>)[0]!;
+    for (const part of ['source=home', 'more walks. readOnly=true', 'Loose Ends readOnly=true', 'I want to walk more.', 'lake path',
+      'This wake is only for Home', '"candidates"']) {
+      expect(text).toContain(part);
+    }
+    expect(outputs(t.sent[2]!.body)[1]).toContain('A Home check only reads');
+    expect(t.ran).toEqual([]);
+    expect(home.saves).toEqual([['Time for the walk']]);
+    expect(authorize).toHaveBeenCalledTimes(4);
+    expect(t.store.turns).toMatchObject([{ kind: 'brain', activationSource: 'home', actionCount: 0, activationResult: 'silence' }]);
+  });
+
+  const webRef = 'web-source:' + createHash('sha256').update('https://example.org/lake-trail').digest('hex');
+  const webHits = { hits: [{ title: 'Lake trail guide', url: 'https://example.org/lake-trail', snippet: 'The lake trail reopens this week.' }], credits: 1 };
+  const xPosts = () => Response.json({ meta: { result_count: 2 }, data: [
+    { id: '1', text: 'Lake trail opens tomorrow', created_at: '2026-11-16T08:00:00Z' },
+    { id: '2', text: 'Path by the lake is clear', created_at: '2026-11-16T07:00:00Z' },
+  ] });
+  /** One Home look as production runs it: the real scheduler, budget, gateway, tool door and search tools. */
+  async function homeLook(replies: Reply[], search: { web: WebSearchProvider; x: typeof fetch }, ceiling?: number,
+    readers: Parameters<typeof createPiHomeModel>[0]['readers'] = {}) {
+    const signal = new AbortController().signal;
+    const t = await setup(replies, { now: clock, brainTools: true, search });
+    // X is off until Dan switches it on in Proactive; a Home look honours that switch like any wake.
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    const backend = createMemoryHomeBackend(t.proactive);
+    if (ceiling !== undefined) await backend.patchSettings(nilRevision, ceiling, signal);
+    const generator = createHomeGenerator({
+      briefing: home.briefing, store: createHomeGenerationStore(backend), now: clock,
+      model: createPiHomeModel({
+        gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
+        route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true }, readers,
+      }),
+    });
+    const spent = () => t.proactive.spend.monthTotalOfKind('2026-11', 'home');
+    const modelDkk = () => t.store.turns.filter(turn => turn.kind === 'brain').reduce((sum, turn) => sum + turn.costDkk, 0);
+    return { ...t, home, walk: walk!, generator, spent, modelDkk, signal };
+  }
+  const lookups = (...calls: Array<[string, string]>) => () => answered(calls.map(([name, query]) =>
+    call('call_tool', { name, arguments: { query } })));
+  const findSearch = () => answered([call('find_tools', { query: 'stage_home_briefing search_x search_web' })]);
+
+  it('meters web and X lookups inside Home’s budget and lets a card cite what they found', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>()
+      .mockRejectedValueOnce(new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true }))
+      .mockResolvedValue(webHits) };
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web, x });
+    const trail = { headline: 'The lake trail reopens this week', body: 'A good loop for your walk.', highlights: ['lake trail'],
+      expiresAt: '2026-11-16T20:00:00Z', category: 'suggestion', scope: 'personal', refIds: [webRef] };
+    const path = { ...trail, headline: 'People say the lake path is clear', highlights: ['lake path'], refIds: ['x:post:2', t.walk] };
+    replies.push(findSearch,
+      lookups(['search_web', 'lake trail opening'], ['search_x', 'lake trail']),
+      lookups(['search_x', 'Lake  trail']),
+      () => stageHome([trail, path]), () => answered([say('Done.')]));
+
+    expect(await t.generator.tick()).toEqual({ result: 'published', trigger: 'never' });
+    // The retried web search is two credits; the repeated X question is answered from the first read.
+    expect(web.search).toHaveBeenCalledTimes(2);
+    expect(x).toHaveBeenCalledTimes(1);
+    expect(await t.spent()).toBeCloseTo(t.modelDkk() + 2 * webSearchCreditDkk + 2 * xPostReadDkk, 3);
+    expect(t.ran).toEqual([]);
+    const items = (await t.home.briefing.read(t.signal)).items;
+    expect(items.map(i => i.headline)).toEqual([trail.headline, path.headline]);
+    expect(await t.home.briefing.resolve(items[0]!, t.signal)).toMatchObject({ grounding: [{
+      source: 'news', ref: webRef, label: 'Lake trail guide', url: 'https://example.org/lake-trail', text: 'The lake trail reopens this week.',
+    }] });
+    // A switched-off source retires what rests on it.
+    await t.proactive.settings.patch({ sources: { news: false } });
+    expect((await t.home.briefing.read(t.signal)).items.map(i => i.headline)).toEqual([path.headline]);
+  });
+
+  it('refuses a lookup the Home ceiling cannot cover, sends nothing and still finishes the feed', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>().mockResolvedValue(webHits) };
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    // Room for the model and no more: one request's worst case plus ten X posts is over it.
+    const t = await homeLook(replies, { web, x }, settlementCeiling(verifiedPiWakePreflightDkk(terra.underlyingModel)!));
+    replies.push(findSearch, lookups(['search_x', 'lake trail']),
+      () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toMatchObject({ result: 'published' });
+    expect(x).not.toHaveBeenCalled();
+    expect(web.search).not.toHaveBeenCalled();
+    expect(outputs(t.sent[2]!.body)[1]).toContain('cannot cover another web or X lookup');
+    expect(await t.spent()).toBeCloseTo(t.modelDkk(), 3);
+  });
+
+  it('charges an unknown lookup at its worst case and a refused one not at all', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>()
+      .mockRejectedValue(new WebSearchProviderError('provider_error', { retryable: false, mayHaveCharged: true })) };
+    const x = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('socket closed'))
+      .mockResolvedValue(new Response(null, { status: 402 }));
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web, x });
+    replies.push(findSearch,
+      lookups(['search_web', 'lake trail'], ['search_x', 'lake trail'], ['search_x', 'lake path']),
+      () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toMatchObject({ result: 'published' });
+    expect(x).toHaveBeenCalledTimes(2);
+    expect(await t.spent()).toBeCloseTo(t.modelDkk() + webSearchCreditDkk + 10 * xPostReadDkk, 3);
+  });
+
+  it('ends a look Dan stops mid-request: nothing published, sent work and lookups charged, no backoff, and a new request runs', async () => {
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web: { search: vi.fn<WebSearchProvider['search']>() }, x });
+    let hanging: AbortSignal | undefined;
+    replies.push(findSearch, lookups(['search_x', 'lake trail']), (_body, abort) => new Promise<Response>((_resolve, reject) => {
+      hanging = abort;
+      abort.addEventListener('abort', () => reject(abort.reason), { once: true });
+    }));
+    const running = t.generator.tick();
+    await vi.waitFor(() => expect(hanging).toBeDefined());
+    expect(await t.generator.stopRunning()).toBe(1);
+    expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+    expect(hanging!.aborted).toBe(true);
+    expect(t.home.saves).toEqual([]);
+    // Two answered requests, the estimate for the one cut off and the X posts already read.
+    const charged = await t.spent();
+    expect(charged).toBeCloseTo(t.modelDkk() + 2 * xPostReadDkk, 3);
+    expect(charged).toBeGreaterThan(2 * xPostReadDkk);
+    expect(await t.generator.status(t.signal)).toMatchObject({ run: 'idle', reservedDkk: 0 });
+    expect(await t.generator.tick()).toEqual({ result: 'skipped', reason: 'held' });
+    expect(t.sent).toHaveLength(3);
+
+    await t.home.briefing.refresh(t.signal);
+    replies.push(findSearch, () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toEqual({ result: 'published', trigger: 'manual' });
+    expect(t.home.saves.at(-1)).toEqual(['Time for the walk']);
+  });
+
+  it('records no spend or reservation when Stop arrives before the look sends anything', async () => {
+    let gathering = false;
+    const t = await homeLook([], { web: { search: vi.fn<WebSearchProvider['search']>() }, x: vi.fn<typeof fetch>() }, undefined,
+      { readIndexedContext: () => { gathering = true; return new Promise<never>(() => {}); } });
+    const running = t.generator.tick();
+    await vi.waitFor(() => expect(gathering).toBe(true));
+    expect(await t.generator.stopRunning()).toBe(1);
+    expect(await running).toEqual({ result: 'skipped', reason: 'owner_stopped' });
+    expect(t.sent).toHaveLength(0);
+    expect(t.home.saves).toEqual([]);
+    expect(await t.spent()).toBe(0);
+    expect(await t.generator.status(t.signal)).toMatchObject({ run: 'idle', spentDkk: 0, reservedDkk: 0 });
+  });
+
+  it('leaves an ordinary wake’s searches unmetered and its Home invitation unable to cite them', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>().mockResolvedValue(webHits) };
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true, search: { web, x: vi.fn<typeof fetch>() } });
+    const home = homeFor(t, clock);
+    await home.observe('calendar', { Walk: 'Walk at 14' });
+    replies.push(findSearch, lookups(['search_web', 'lake trail']),
+      () => stageHome([{ ...homeCard(webRef, 'The lake trail reopens', 'Your') }]), () => answered([say('Done.')]));
+    await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    expect(web.search).toHaveBeenCalledTimes(1);
+    expect(outputs(t.sent[3]!.body).at(-1)).toContain('refused');
+    expect(home.saves).toEqual([]);
+    expect(await t.proactive.spend.monthTotalOfKind('2026-11', 'home')).toBe(0);
   });
 
   it.each(['claim', 'cancel'] as const)('publishes nothing after losing its %s once cards are staged', async gate => {

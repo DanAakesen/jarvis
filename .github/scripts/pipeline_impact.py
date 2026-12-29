@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 
 PARTS = ("infra", "backend", "web", "agent")
@@ -193,7 +192,6 @@ def main() -> None:
         if result.returncode == 0:
             changed = git("diff", "--name-only", "--no-renames", args.base, "HEAD").splitlines()
     selected = selection(changed)
-    Path("ci-selection.json").write_text(json.dumps(selected), encoding="utf-8")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         for key, value in selected.items():
             output.write(f"{key}={str(value).lower()}\n")

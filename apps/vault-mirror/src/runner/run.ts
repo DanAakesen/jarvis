@@ -394,10 +394,6 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       stateCorrupt = true;
       throw new RunFailure('state-corrupt');
     }
-    if (archive.byteLength > MAX_ARCHIVE_BYTES) {
-      stateCorrupt = true;
-      throw new RunFailure('state-corrupt');
-    }
     await lease.upload(archive, checksum(archive), signal);
   };
 

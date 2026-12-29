@@ -298,8 +298,6 @@ class ManagedPolicyClient(AzureOpenAIResponsesClient):
                     async for chunk in stream:
                         yield chunk
                 success = True
-            except (asyncio.CancelledError, GeneratorExit):
-                raise
             except ManagedChatError as error:
                 if (self._tools.calls == calls_before
                         and (not turn.inference_attempted

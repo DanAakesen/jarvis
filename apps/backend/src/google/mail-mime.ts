@@ -33,7 +33,7 @@ export function inertHtml(input: string) {
   return { html: html.join(''), text: text.join('').trim() };
 }
 
-interface Part {
+export interface Part {
   mimeType?: string; filename?: string; headers?: {name: string; value: string}[];
   body?: {size?: number; attachmentId?: string; data?: string}; parts?: Part[];
 }
@@ -88,11 +88,16 @@ function unknownSender(value: string): MailUnknownSender {
 }
 /** Whether a sender is a verified address that a reply may be sent to. */
 export const verified = (from: MailSender): from is MailAddress => !('unknown' in from);
+type Versioned = Pick<RawMessage, 'id' | 'threadId' | 'historyId' | 'labelIds'>;
+export const messageRevision = (box: Mailbox, m: Versioned) =>
+  digest(box.accountId, m.threadId, m.id, m.historyId, [...m.labelIds].sort());
+export const threadRevision = (box: Mailbox, threadId: string, entries: Versioned[]) =>
+  digest(box.accountId, threadId, entries.map(m => [m.id, m.historyId, [...m.labelIds].sort()]));
 export function envelope(raw: RawMessage, box: Mailbox) {
   const field = (name: string) => header(raw.payload, name);
   const from: MailSender = addresses(field('from'))[0] ?? (raw.labelIds.includes('DRAFT') ? { email: box.email } : unknownSender(field('from')));
   return { messageId: raw.id, threadId: raw.threadId, labelIds: raw.labelIds,
-    revision: digest(box.accountId, raw.threadId, raw.id, raw.historyId, [...raw.labelIds].sort()),
+    revision: messageRevision(box, raw),
     at: new Date(Number(raw.internalDate)).toISOString(), subject: decodeWords(field('subject')), from,
     to: addresses(field('to')), cc: addresses(field('cc')), replyTo: addresses(field('reply-to')) };
 }
@@ -145,31 +150,13 @@ type GapReason = 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large'
 const gapReasons: Record<string, GapReason> = { incomplete_content: 'incomplete', invalid_content: 'invalid',
   unsupported_encoding: 'unsupported_encoding', too_large: 'too_large' };
 /** The gap reason for damage that a retry cannot change. Anything else (a throttle, Gmail down) is not damage and must propagate. */
-function damage(error: unknown) {
+export function damage(error: unknown) {
   const failure = fault(error);
   return failure.code === 422 || (failure.code === 413 && failure.reason === 'too_large') ? gapReasons[failure.reason] : undefined;
 }
-/**
- * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
- * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
- * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
- * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
- */
-export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
-  const head = envelope(raw, box);
-  const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
-    contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
-  let layout: ReturnType<typeof parts>;
-  try {
-    layout = parts(raw);
-    check(layout.bodies.length <= 64, 413, 'too_large');
-  } catch (error) {
-    const reason = damage(error);
-    if (!reason) throw error;
-    return unreadable(reason);
-  }
-  const { files, bodies, alternatives } = layout;
-  const kindOf = (part: Part) => part.mimeType?.toLowerCase() === 'text/html' ? 'html' : 'text';
+export const kindOf = (part: Part) => part.mimeType?.toLowerCase() === 'text/html' ? 'html' : 'text';
+/** Decodes each body part on its own within 2 MiB. Damaged parts are returned; a throttle or an unavailable Gmail rejects. */
+export async function decodeBodies(box: Mailbox, raw: RawMessage, bodies: Part[]) {
   const decoded = new Map<Part, string>();
   const failed: { part: Part; kind: 'text' | 'html'; reason: GapReason }[] = [];
   let remaining = 2 * MiB;
@@ -194,6 +181,29 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
       failed.push({ part, kind: kindOf(part), reason });
     }
   }
+  return { decoded, failed };
+}
+/**
+ * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
+ * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
+ * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
+ * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
+ */
+export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
+  const head = envelope(raw, box);
+  const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
+    contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
+  let layout: ReturnType<typeof parts>;
+  try {
+    layout = parts(raw);
+    check(layout.bodies.length <= 64, 413, 'too_large');
+  } catch (error) {
+    const reason = damage(error);
+    if (!reason) throw error;
+    return unreadable(reason);
+  }
+  const { files, bodies, alternatives } = layout;
+  const { decoded, failed } = await decodeBodies(box, raw, bodies);
   const whole = (kind: 'text' | 'html') => !failed.some(f => f.kind === kind);
   const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
   const html = content('html');

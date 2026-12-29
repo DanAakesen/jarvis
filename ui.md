@@ -46,7 +46,7 @@ Not yet checked on a device: the small Software Factory widget (Needs you, Await
 
 ## Web
 
-`apps/web` is the browser surface: a centred Jarvis stage for Chat and Voice, plus **Notes**, **Software Factory** (kanban, tasks, releases), **Usage**, **Status** and **Settings**. **Health** and **Proactive** are feature-gated. With push on but Proactive off, the Proactive item route opens only test items. `/daily` redirects to Health, `/knowledge` to Notes and `/tasks` to the task list in Notes.
+`apps/web` is the browser surface: a centred Jarvis stage for Chat and Voice, plus **Notes**, **Software Factory** (kanban, tasks, releases), **Usage**, **Status** and **Settings**. **Health** and **Proactive** are feature-gated. With push on but Proactive off, the Proactive item route opens only test items. `/daily` redirects to Health, `/knowledge` to Notes and `/tasks` to the task list in Notes. Retries and late replies stay with the item Dan acted on: an unsaved Chat message keeps its own files (**Restore message** brings both back to an empty composer), an unconfirmed task add is checked against the vault before another is suggested, a lift save survives leaving the page, and Stop ends a Voice start that is still signing in.
 
 ## Windows
 

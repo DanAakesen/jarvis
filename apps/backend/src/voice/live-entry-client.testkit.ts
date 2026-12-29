@@ -61,7 +61,7 @@ export interface LiveDevice {
    * shared so he can start a source later in the call; a client sends either only when the entry says `shares` and `reserveVideo`.
    * `homeBriefingRef` is the Home card Dan opened Live from, on a first offer only and only when the entry says `homeBriefingVersion: 1`.
    */
-  offer(sdp: string, options?: { readonly resume?: string; readonly windowsOrigin?: unknown; readonly windowsTabGrant?: unknown; readonly homeBriefingRef?: unknown; readonly share?: unknown; readonly reserveVideo?: unknown }): void;
+  offer(sdp: string, options?: { readonly resume?: string; readonly onlyIfIdle?: true; readonly windowsOrigin?: unknown; readonly windowsTabGrant?: unknown; readonly homeBriefingRef?: unknown; readonly share?: unknown; readonly reserveVideo?: unknown }): void;
   end(): void;
   /** A control stamped from the current binding. `override` replaces fields to send a deliberately wrong one. */
   control(type: 'jarvis.live.stop' | 'jarvis.live.share' | 'jarvis.live.hangup', fields?: Frame, override?: Frame): string;
@@ -155,6 +155,7 @@ export function connectLiveDevice(options: LiveDeviceOptions): LiveDevice {
         type: 'jarvis.live.offer',
         sdp,
         ...(options?.resume !== undefined ? { jarvisSessionId: options.resume } : {}),
+        ...(options?.onlyIfIdle !== undefined ? { onlyIfIdle: options.onlyIfIdle } : {}),
         ...(options?.windowsOrigin !== undefined ? { windowsOrigin: options.windowsOrigin } : {}),
         ...(options?.windowsTabGrant !== undefined ? { windowsTabGrant: options.windowsTabGrant } : {}),
         ...(options?.homeBriefingRef !== undefined ? { homeBriefingRef: options.homeBriefingRef } : {}),

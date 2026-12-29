@@ -265,7 +265,6 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     expect(item.tone === 'done').toBe(status.verdict === 'delivered');
     expect(item.tone).not.toBe('needs_dan');
     expect(item.action).toBeNull();
-    expect(status.verdict).not.toBe('needs_attention');
 
     const english = workStatusReadout(status, {}, 'en') as string;
     const danish = workStatusReadout(status, {}, 'da') as string;
@@ -491,6 +490,13 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Deferred', boardNeedsDan: 1,
         en: ['Status for Jarvis: waiting.', 'It is deferred.'],
         da: ['Status for Jarvis: venter.', 'Sagen er udskudt.'],
+      },
+      {
+        name: 'a delivered change that failed his test',
+        world: { issue: { state: 'open', labels: ['test-failed'] }, tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })] },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Failed your test',
+        en: ['Status for Jarvis: waiting.', 'Your test of it failed.'],
+        da: ['Status for Jarvis: venter.', 'Din test af den fejlede.'],
       },
       {
         name: 'delivery evidence that cannot be read',

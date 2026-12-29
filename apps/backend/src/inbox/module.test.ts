@@ -1,5 +1,8 @@
 import type { FastifyRequest } from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
+import { coreModule } from '../core/index.js';
 import { ToolFailure, ToolRefusal, createToolRegistry, isWakeTool, type JarvisTool } from '../core/tool-registry.js';
 import { capabilityIndex } from '../core/capability-index.js';
 import { VaultWriteConflictError, type VaultFile, type VaultTreeFile } from '../vault/github-client.js';
@@ -78,7 +81,7 @@ function fixture(options: { files?: Record<string, string>; messages?: Record<st
     log: { warn: vi.fn(), info: vi.fn() },
     ...overrides,
   }) as unknown as FastifyRequest;
-  return { ...memory, store, index, indexStore, tool, request };
+  return { ...memory, module, store, index, indexStore, tool, request };
 }
 
 describe('inbox tools', () => {
@@ -208,13 +211,48 @@ describe('inbox tools', () => {
     expect(agent).toMatchObject({ created: true });
   });
 
-  it('says it was not saved when the vault fails, with no private text in the message', async () => {
+  it('reports a failed save as unconfirmed, with no private text in the message', async () => {
     const { tool, request, vault } = fixture();
     vault.write = async () => { throw new Error('GitHub 503 for Inbox/2026-11-14 Private title.md'); };
     const failure = await tool('inbox_capture').execute({ title: 'Private title', note: 'private' }, request(), signal).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(ToolFailure);
-    expect((failure as Error).message).toMatch(/Nothing is confirmed as saved/u);
+    expect(failure).toMatchObject({ outcomeUnknown: true, message: expect.stringMatching(/not confirmed/u) });
     expect((failure as Error).message).not.toContain('Private title');
+  });
+
+  it('keeps a Chat or Voice retry of one message honest when the save acknowledgment is lost', async () => {
+    const { module, vault, files } = fixture();
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, module],
+      auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      toolCallStore: { record: async () => {} },
+    });
+    const capture = async (title: string) => (await app.inject({
+      method: 'POST', url: '/tools/inbox_capture', payload: { title, note: 'x' },
+      headers: { authorization: ['Bearer', 'a.b.c'].join(' '), 'x-jarvis-message-id': '42' },
+    })).json() as { outcome: string; result: Record<string, unknown>; confirmation: string };
+    const { write, tree } = vault;
+    const loseAcknowledgment = (then = () => {}) => {
+      vault.write = async (...args) => { await write(...args); then(); throw new Error('acknowledgment lost'); };
+    };
+
+    loseAcknowledgment();
+    expect(await capture('Padel night')).toMatchObject({ outcome: 'ok', result: { created: true } });
+
+    loseAcknowledgment(() => { vault.tree = async () => { throw new Error('store down'); }; });
+    const unknown = await capture('Tax thing');
+    expect(unknown).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+    expect(unknown.confirmation).toBe(unknown.result.error);
+    expect(unknown.confirmation).not.toMatch(/Not done|not saved|duplicate/iu);
+
+    Object.assign(vault, { write, tree });
+    expect(await capture('Tax Thing')).toMatchObject({ result: { created: false } });
+    expect(files.size).toBe(2);
+    // Known limit: the title is part of the item's identity, so a reworded retry is a new item.
+    expect(await capture('Sort out tax')).toMatchObject({ result: { created: true } });
+    expect(files.size).toBe(3);
+    await app.close();
   });
 
   it('lists live items with the nudge facts, filters, and reads one in full', async () => {
@@ -295,7 +333,6 @@ describe('inbox tools', () => {
     expect(tool.validateInput?.({ operation: 'issue' })).toBe(false);
     expect(tool.validateInput?.({ operation: 'revoke', id: 'zz' })).toBe(false);
     expect(tool.sensitive).toBe(true);
-    expect(fixture().tool).toBeDefined();
     expect(createInboxModule({ store: createInboxStore({ vault: memory.vault }), memoryStore: { getSourceMessage: async () => null } })
       .tools.some((entry) => entry.name === 'inbox_capture_credential')).toBe(false);
   });

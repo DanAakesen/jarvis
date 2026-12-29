@@ -82,6 +82,8 @@ export interface TermFilter { kind: TokenKind; token: string; exact: boolean; no
 export interface ThreadQuery {
   labels: string[];
   notLabels: string[];
+  /** At least one message of the thread carries none of these labels. */
+  anyMessageWithout?: string[];
   needsReply?: boolean;
   waiting?: boolean;
   hasAttachment?: boolean;
@@ -120,6 +122,8 @@ export interface MailSyncStore {
   accounts(owner: string): Promise<string[]>;
 
   known(account: string, ids: string[]): Promise<Map<string, KnownThread>>;
+  /** For each thread, the labels of each of its unread messages; a thread with none is absent. */
+  unreadLabels(account: string, ids: string[]): Promise<Map<string, string[][]>>;
   /** Stamps threads a listing confirmed, without rewriting them. */
   stamp(account: string, ids: string[], sweep: number): Promise<void>;
   put(account: string, thread: MirrorThread, sweep: number): Promise<void>;

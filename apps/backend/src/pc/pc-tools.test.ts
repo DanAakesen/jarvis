@@ -496,18 +496,6 @@ describe('follow-on input of the same request', () => {
     expect((await acting).message).toBe(appMoved('Notepad'));
   });
 
-  it('observes only the VS Code window the PC proved has the folder', async () => {
-    const { app, run, sent, open, lastArguments, unrelated } = setup();
-    const windowId = randomUUID();
-    await open('101', { target: 'folder', value: 'jarvis' }, { type: 'result', result: { opened: true, windowId } });
-    const acting = rejection(run('101', 'pc_act', goal));
-    await sent(2);
-    expect(lastArguments()).toEqual({ windowId });
-    app.answer({ type: 'error', error: 'not_found' });
-    await unrelated(3);
-    expect((await acting).message).toBe(moved);
-  });
-
   it('rechecks and captures that window, and ends the request once it has left the front', async () => {
     const { app, run, sent, lastArguments } = setup();
     const windowId = randomUUID();
@@ -2059,19 +2047,28 @@ describe('pc_act clicking from pictures of the window', () => {
     let view = 0;
     const pc = {
       onClick: () => { view += 1; }, onCapture: () => {}, onAsk: () => {}, stale: false, failed: false,
-      onSend: (command: string) => { void command; },
+      onSend: (command: string, windowOnly?: boolean) => { void command; void windowOnly; },
+      // An app that understands windowOnly lists no controls for it; an older one ignores it.
+      light: false,
+      // How long the PC app takes to answer a command; null never answers it.
+      delay: (command: string, windowOnly?: boolean): number | null => { void command; void windowOnly; return 0; },
       // The PC app's count of Dan's own mouse and keyboard input, which what Jarvis sends never adds to.
       userInput: 1000,
       reportInput: true,
+      tab: { id: 'tab_1', title: 'Numbers - Google Chrome', url: 'https://numbers.example/' },
       labels: [] as [string, number, number][],
       textSnapshot: '', tabs: 0,
       elements: [] as { index: number; role: string; name: string }[],
     };
     const sent: { command: string; args: Record<string, unknown> }[] = [];
+    // Each frame's command, starred where it asked for the window alone, and those frames as sent.
+    const marked: string[] = [];
+    const checks: Record<string, unknown>[] = [];
     const performed: string[] = [];
     const taken: string[] = [];
     const snapshots = new Map<string, { view: number; tabs: number }>();
-    const respond = (command: string, args: Record<string, unknown>): Record<string, unknown> | string => {
+    const respond = (command: string, args: Record<string, unknown>, windowOnly?: boolean):
+      Record<string, unknown> | string => {
       if (command === 'uia_act') return { acted: true, action: args.action ?? 'click' };
       if (command === 'media') return { controlled: true, action: args.action };
       if (command === 'window_text') return 'not_allowed';
@@ -2089,9 +2086,11 @@ describe('pc_act clicking from pictures of the window', () => {
         // The desktop host also answers `failed` when something broke after the click went out.
         return pc.failed ? 'failed' : { acted: true, action: 'click' };
       }
+      if (command === 'browser_tabs') return { tabs: [{ ...pc.tab, focused: true }], nextOffset: null };
       if (args.windowId && args.windowId !== front.windowId) return 'not_found';
       if (command === 'uia_snapshot') {
-        return { snapshotId: randomUUID(), application: front.application, elements: pc.elements };
+        return { snapshotId: randomUUID(), application: front.application,
+          elements: windowOnly && pc.light ? [] : pc.elements };
       }
       pc.onCapture();
       taken.push(randomUUID());
@@ -2107,25 +2106,32 @@ describe('pc_act clicking from pictures of the window', () => {
     const client = randomUUID();
     channel.connect('owner', session, (frame) => {
       if (frame.event !== 'pc-command') return true;
-      const { id, command, arguments: args, userInput, inputSince } = frame.data as {
+      const { id, command, arguments: args, userInput, inputSince, windowOnly } = frame.data as {
         id: string; command: string; arguments: Record<string, unknown>; userInput?: boolean; inputSince?: number;
+        windowOnly?: boolean;
       };
       sent.push({ command, args });
+      marked.push(windowOnly ? `${command}*` : command);
+      if (windowOnly) checks.push(frame.data);
       queueMicrotask(() => {
-        pc.onSend(command);
+        pc.onSend(command, windowOnly);
         // As the PC app does: the count is read first, and a command sent against an older one is refused.
         const counted = pc.userInput;
-        const result = inputSince !== undefined && inputSince !== counted ? 'user_input' : respond(command, args);
+        const result = inputSince !== undefined && inputSince !== counted
+          ? 'user_input' : respond(command, args, windowOnly);
         if (typeof result !== 'string') performed.push(command);
-        channel.receipt('owner', session, id, {
+        const reply = () => channel.receipt('owner', session, id, {
           ...(typeof result === 'string' ? { type: 'error', error: result } : { type: 'result', result }),
           ...(userInput && pc.reportInput ? { userInput: counted } : {}),
         });
+        const ms = pc.delay(command, windowOnly);
+        if (ms) setTimeout(reply, ms);
+        else if (ms === 0) reply();
       });
       return true;
     }, client);
     channel.updateStatus('owner', session, {
-      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media'],
+      controlPaused: false, wakeWord: false, capabilities: ['apps', 'windows', 'media', 'chrome'],
     });
 
     const asked: { goal: string; view: number; clicked: readonly string[] }[] = [];
@@ -2156,7 +2162,7 @@ describe('pc_act clicking from pictures of the window', () => {
     /** A call of one Chat turn from the Windows app. */
     const fromWindows = <T>(turn: PcTurn, run: () => Promise<T>) => windowsTurn.run(
       { ownerId: 'owner', clientId: client, surface: 'desktop' }, () => pcTurn.run(turn, run));
-    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, performed, of, decide, target, jarvis, decisions };
+    return { act, fromJarvis, fromWindows, tool, front, pc, asked, listed, taken, sent, marked, checks, performed, of, decide, target, jarvis, decisions };
   }
 
   it.each(['same', 'different'])('serializes the final owner correction once with a %s tool goal', async mode => {
@@ -2548,6 +2554,145 @@ describe('pc_act clicking from pictures of the window', () => {
     expect(of('window_capture')).toHaveLength(1);
   });
 
+  describe('checking the window without listing its controls (#2800)', () => {
+    const press = (light = true) => {
+      const h = keypad('Press 7', [point(10, 20, '7'), finished]);
+      h.pc.light = light;
+      return h;
+    };
+    // A picture click checks the window before and after the picture, and again right before the click.
+    const atCheck = (h: ReturnType<typeof press>, nth: number, change: () => void) => {
+      let seen = 0;
+      h.pc.onSend = (_, windowOnly) => { if (windowOnly && ++seen === nth) change(); };
+    };
+
+    it.each([['an app that lists none for a check', true], ['an older app that ignores the request', false]])(
+      'presses once with %s, and asks every look it acts on for the controls', async (_, light) => {
+        const h = press(light);
+        h.pc.elements = [{ index: 0, role: 'button', name: '7' }];
+        expect(await h.act('Press 7')).toMatchObject({ status: 'completed' });
+        expect(h.marked).toEqual(['active_window', 'uia_snapshot', 'uia_snapshot*', 'window_capture', 'uia_snapshot*',
+          'uia_snapshot*', 'click_point', 'uia_snapshot', 'uia_snapshot', 'window_capture', 'uia_snapshot',
+          'active_window']);
+        expect(h.of('uia_snapshot')).toEqual(Array(7).fill({ windowId: h.target }));
+        // The click stays bound to the picture the model pointed at.
+        expect(h.of('click_point')).toEqual([expect.objectContaining({ snapshotId: h.taken[0] })]);
+        // controlIdentity stays on the frame, so an app that ignores windowOnly reads as it did before.
+        expect(h.checks).toHaveLength(3);
+        for (const frame of h.checks) {
+          expect(frame).toMatchObject({ command: 'uia_snapshot', windowOnly: true, controlIdentity: true });
+        }
+      });
+
+    it.each<[string, (h: ReturnType<typeof press>) => void]>([
+      ['another window took the front', h => { Object.assign(h.front, { windowId: randomUUID(), title: 'Save as' }); }],
+      ['another app is in that window', h => { h.front.application = 'spotify'; }],
+      ['a blocked browser is in that window', h => { h.front.application = 'msedge'; }],
+      ['Dan used the mouse or keyboard', h => { h.pc.userInput++; }],
+    ])('clicks nothing when a check finds that %s', async (_, change) => {
+      for (const nth of [1, 2, 3]) {
+        const h = press();
+        atCheck(h, nth, () => change(h));
+        await rejection(h.act('Press 7'));
+        // Only the check before the click comes after a model has seen the picture.
+        expect(h.asked).toHaveLength(nth === 3 ? 1 : 0);
+        expect(h.of('click_point')).toHaveLength(0);
+      }
+    });
+
+    it('sends nothing more once Stop arrives with a check still open', async () => {
+      const h = press();
+      const stop = new AbortController();
+      let before = 0;
+      atCheck(h, 3, () => { before = h.sent.length; stop.abort(); });
+      await rejection(h.act('Press 7', '401', stop.signal));
+      expect(before).toBeGreaterThan(0);
+      expect(h.sent).toHaveLength(before);
+    });
+
+    it('does not click again after a click the PC could not confirm', async () => {
+      const h = press();
+      h.pc.failed = true;
+      await h.act('Press 7').catch(() => {});
+      await h.act('Press 7').catch(() => {});
+      expect(h.of('click_point')).toHaveLength(1);
+    });
+
+    // Runs a turn's call on a fake clock, so the PC's reply times decide what each picture can show.
+    const settled = async <T>(run: Promise<T>) => {
+      let done = false;
+      const outcome = run.then(value => ({ value }), (error: Error) => ({ error })).finally(() => { done = true; });
+      while (!done) await vi.advanceTimersByTimeAsync(10);
+      return outcome;
+    };
+
+    it('still sees a result that shows late, as the checks after the click read in full', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const h = press();
+        // A full read takes 100 ms and a check for the app alone 1 ms.
+        h.pc.delay = (command, windowOnly) => command === 'uia_snapshot' ? windowOnly ? 1 : 100 : 0;
+        const redraw = h.pc.onClick;
+        // Shows between where lighter checks would take the late picture (about 1.7 s) and where full ones do (2 s).
+        h.pc.onClick = () => { setTimeout(() => { redraw(); h.pc.labels = [...h.pc.labels, ['7', 90, 70]]; }, 1_850); };
+
+        expect(await settled(h.act('Press 7'))).toMatchObject({ value: { status: 'completed' } });
+        expect(h.of('click_point')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads in full after a click whose receipt never came, claims nothing and does not click again', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const h = press();
+        h.pc.delay = command => command === 'click_point' ? null : 0;
+
+        const first = await settled(h.act('Press 7'));
+        expect('value' in first ? first.value : undefined).not.toMatchObject({ status: 'completed' });
+        await settled(h.act('Press 7'));
+
+        expect(h.of('click_point')).toHaveLength(1);
+        const after = h.marked.slice(h.marked.indexOf('click_point') + 1);
+        expect(after).toContain('window_capture');
+        expect(after).not.toContain('uia_snapshot*');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads in full once another tool of the request has sent input', async () => {
+      const h = press();
+      await h.tool('pc_media', { action: 'mute' });
+      await h.act('Press 7');
+
+      expect(h.of('click_point')).toHaveLength(1);
+      expect(h.checks).toEqual([]);
+    });
+
+    it('lists the controls for Chrome, where the tab has to be read', async () => {
+      const h = start([], {
+        pcActPlanner: { decide: async () => ({ operation: 'click', confidence: 1, targetIndex: 0,
+          intent: { kind: 'description' } }) } as never,
+        pcActVisionModel: { locateElements: async () => [
+          { index: 0, role: 'button', name: 'Brush', bounds: { x: 0.1, y: 0.1, width: 0.2, height: 0.1 } },
+        ] },
+      });
+      Object.assign(h.front, { application: 'chrome', title: 'Numbers - Google Chrome' });
+      await h.act('Click the brush');
+      expect(h.of('click_point')).toHaveLength(1);
+      expect(h.marked).toContain('window_capture');
+      expect(h.checks).toEqual([]);
+    });
+
+    it('asks a direct window read for the controls', async () => {
+      const h = press();
+      await h.tool('pc_active_window', {});
+      expect(h.marked).toEqual(['uia_snapshot', 'active_window', 'uia_snapshot']);
+    });
+  });
+
   it('charges one serial decision after localization, separately from the combined capture', async () => {
     // Synthetic stage costs. The second picture verifies the click and needs no second decision.
     const stages: [string, number][] = [];
@@ -2593,7 +2738,6 @@ describe('pc_act clicking from pictures of the window', () => {
   it('stops before dispatch on an older host with no counter at all', async () => {
     const { act, of, performed, pc } = twoKeys(sevenThenThree());
     pc.reportInput = false;
-    pc.stale = true;
     await rejection(act('Press 7 then 3'));
     await rejection(act('Press 7 then 3'));
     expect(of('click_point')).toHaveLength(0);

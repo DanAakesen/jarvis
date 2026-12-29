@@ -2907,13 +2907,6 @@ function decodeShowDataPlan(
           'Filtering training by muscle is not available on the current Windows screen.',
         );
       }
-      if (rawMuscle === 'other_muscle') {
-        return terminalError(
-          'unsupported',
-          'muscle_not_supported',
-          'Please specify one of the supported training muscle groups.',
-        );
-      }
       canonicalMuscle = resolveCanonicalWindowsMuscle(rawMuscle);
       if (canonicalMuscle === null) {
         return terminalError(
@@ -3336,7 +3329,6 @@ function decodeControlPlan(
 
       if (
         resolvedMatch.fromOwnerText &&
-        resolvedText.fromOwnerText &&
         resolvedMatch.start !== undefined &&
         resolvedMatch.end !== undefined &&
         resolvedText.start !== undefined &&

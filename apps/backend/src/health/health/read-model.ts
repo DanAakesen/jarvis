@@ -92,7 +92,6 @@ interface HistoricalWorkout {
 }
 
 interface ClassifiedWorkout {
-  id: string;
   row: HistoricalWorkout;
   category: CountedWorkoutCategory | null;
   startedMs: number | null;
@@ -105,7 +104,6 @@ interface ClassifiedWorkout {
 export function monthlyTraining(rows: HistoricalWorkout[]) {
   const months = new Map<string, { days: Set<string>; total: number; kcal: number; measured: number }>();
   const classified: ClassifiedWorkout[] = rows.map(row => ({
-    id: row.id,
     row,
     category: row.manual
       ? classifyManualWorkout({ sessionType: row.kind, title: row.title })

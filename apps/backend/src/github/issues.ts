@@ -22,6 +22,11 @@ export interface GitHubIssueComment {
   readonly body: string;
 }
 
+/** A comment or a label change, in the order GitHub records them. */
+export type IssueTimelineEntry =
+  | { readonly type: 'commented'; readonly author: string; readonly body: string }
+  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string };
+
 export interface GitHubIssueReference {
   readonly number: number;
   readonly url: string;
@@ -35,6 +40,8 @@ export interface GitHubIssueCreateOptions {
 export interface GitHubIssueClient {
   readIssue(repository: string, issue: number): Promise<GitHubIssue | null>;
   readComments(repository: string, issue: number): Promise<readonly GitHubIssueComment[]>;
+  /** The whole history of one issue, or a throw: a partial one could hide a newer request. */
+  readTimeline?(repository: string, issue: number): Promise<readonly IssueTimelineEntry[]>;
   readAgentRules(repository: string): Promise<string>;
   listIssueTitles(repository: string): Promise<readonly string[]>;
   findIssueByTitleSuffix(repository: string, suffix: string): Promise<GitHubIssueReference | null>;
@@ -51,6 +58,8 @@ export interface GitHubIssueClient {
   createComment(repository: string, issue: number, body: string, signal?: AbortSignal, receipt?: string): Promise<void>;
   addLabels(repository: string, issue: number, labels: readonly string[]): Promise<void>;
   removeLabel(repository: string, issue: number, label: string): Promise<void>;
+  /** Creates a repository label when it does not exist; an existing one keeps its colour. */
+  ensureLabel?(repository: string, name: string, color: string, description: string): Promise<void>;
   publishIssueImage?(repository: string, issue: number, bytes: Buffer, extension: 'png' | 'jpeg' | 'webp', signal?: AbortSignal): Promise<string>;
   /** Changes only the colour of labels that already exist. It never creates, renames or assigns a label. */
   recolorLabels?(repository: string, colours: Readonly<Record<string, string>>): Promise<Record<string, LabelColourResult>>;
@@ -196,6 +205,17 @@ function parsedIssue(value: unknown, repository: string, issue: number): GitHubI
   };
 }
 
+function timelineEntry(value: unknown): IssueTimelineEntry[] {
+  if (!object(value)) return [];
+  if (value.event === 'commented') {
+    const author = object(value.user) ? value.user : value.actor;
+    return object(author) && typeof author.login === 'string' && typeof value.body === 'string'
+      ? [{ type: 'commented', author: author.login, body: value.body }] : [];
+  }
+  return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
+    ? [{ type: value.event, label: value.label.name }] : [];
+}
+
 export function createGitHubIssueClient(
   tokenIssuer: GitHubAppTokenIssuer,
   fetchImpl: typeof fetch = fetch,
@@ -287,6 +307,28 @@ export function createGitHubIssueClient(
         if (response.length < 100) return comments;
       }
       throw new Error('GitHub issue has too many comments to start safely');
+    },
+    async readTimeline(repository, issue) {
+      const path = repositoryPath(repository);
+      if (!Number.isSafeInteger(issue) || issue < 1 || issue > 2_147_483_647) throw new Error('Invalid issue number');
+      const token = await issueToken(repository, 'read');
+      // Long comments can overflow a page, which is then read in smaller ones; 2,000 entries at most.
+      for (const size of [100, 20]) {
+        const entries: IssueTimelineEntry[] = [];
+        try {
+          for (let page = 1; page <= 2_000 / size; page += 1) {
+            const response = await request(fetchImpl, token,
+              `/repos/${path}/issues/${issue}/timeline?per_page=${size}&page=${page}`);
+            if (!Array.isArray(response) || response.length > size) throw new Error('GitHub issue timeline is invalid');
+            entries.push(...response.flatMap(timelineEntry));
+            if (response.length < size) return entries;
+          }
+          break;
+        } catch (error) {
+          if (!(error instanceof GitHubIssueResponseTooLargeError) || size === 20) throw error;
+        }
+      }
+      throw new Error('GitHub issue timeline is too long to read safely');
     },
     async readAgentRules(repository) {
       const path = repositoryPath(repository);
@@ -411,6 +453,19 @@ export function createGitHubIssueClient(
         }
       }
       return results;
+    },
+    async ensureLabel(repository, name, color, description) {
+      const path = repositoryPath(repository);
+      if (!name.trim() || name.length > 50 || !/^[0-9a-f]{6}$/iu.test(color) || description.length > 100) {
+        throw new Error('Invalid label');
+      }
+      const token = await issueToken(repository, 'write');
+      try {
+        await request(fetchImpl, token, `/repos/${path}/labels`, 'POST', { name, color, description });
+      } catch (error) {
+        // 422: the label already exists.
+        if (!(error instanceof GitHubIssueRequestError && error.status === 422)) throw error;
+      }
     },
     async removeLabel(repository, issue, label) {
       const path = repositoryPath(repository);

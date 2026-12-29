@@ -67,7 +67,7 @@ function setup(initial: Record<string, string> = {}) {
       ? response.body.split('\n').find((line) => line.startsWith('data:'))!.slice(5) : response.body;
     return { status: response.statusCode, json: body ? JSON.parse(body) as Json : undefined };
   }
-  return { files, credentials, rpc, app };
+  return { files, vault, credentials, rpc, app };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -108,6 +108,23 @@ describe('inbox MCP server', () => {
       const rejected = (await call(args)).json;
       expect(rejected?.error ?? rejected?.result?.isError, JSON.stringify(args)).toBeTruthy();
     }
+    expect(files.size).toBe(1);
+  });
+
+  it('says a lost save may already be there, and the same captureId then returns that item', async () => {
+    const { credentials, rpc, files, vault } = setup();
+    const { credential } = await credentials.issue('ChatGPT', 'write');
+    const call = (title: string) => rpc(credential, 'tools/call', {
+      name: 'inbox_capture', arguments: { title, note: 'x', captureId: 'chatgpt-20261114-0001' },
+    });
+    const { write } = vault;
+    vault.write = async (...args) => { await write(...args); throw new Error('acknowledgment lost'); };
+    const lost = (await call('Padel night')).json?.result;
+    expect(lost?.isError).toBe(true);
+    expect(lost?.content[0].text).toMatch(/Nothing is confirmed as saved; the item may already be there\./u);
+    expect(lost?.content[0].text).not.toMatch(/duplicate/iu);
+    vault.write = write;
+    expect((await call('Padel evening')).json?.result?.structuredContent).toMatchObject({ created: false, title: 'Padel night' });
     expect(files.size).toBe(1);
   });
 

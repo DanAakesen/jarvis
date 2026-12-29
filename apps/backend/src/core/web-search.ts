@@ -2,6 +2,7 @@ import type { BackendModule } from '../modules.js';
 import { shouldRedact } from '../vault/index.js';
 import { ToolRefusal } from './tool-registry.js';
 import { listReadout } from './list-readout.js';
+import { paidLookup, webSearchCreditDkk } from './paid-lookup.js';
 
 export const webSearchTimeoutMs = 8_000;
 /** Minimum remaining budget inside the 8 s limit to attempt one retry (production p50 is ~1.6 s, p95 ~3.6 s). */
@@ -277,13 +278,13 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
         const call = AbortSignal.any([controller.signal, signal]);
         const runAttempt = (): Promise<WebSearchResponse> => {
           const searched = options.provider!.search(searchRequest, call);
-          // A provider that ignores the signal must not hold the turn past the limit; its late rejection is not an unhandled one.
-          searched.catch(() => undefined);
+          // A provider that ignores the signal must not hold the turn past the limit; the race handles its late rejection.
           return Promise.race([searched, deadline]);
         };
 
         let priorCredits = 0;
         let attempts = 0;
+        paidLookup.getStore()?.sent();
         try {
           for (;;) {
             attempts += 1;
@@ -321,6 +322,7 @@ export function createWebSearchModule(options: WebSearchModuleOptions): BackendM
         }
 
         async function record(entry: Omit<WebSearchCall, 'durationMs'>): Promise<void> {
+          paidLookup.getStore()?.charged(entry.credits * webSearchCreditDkk);
           try { await options.store.record({ ...entry, durationMs: elapsedMs() }); }
           catch { request.log.warn({ event: 'search_web.record_failed' }, 'search_web usage not recorded'); }
         }

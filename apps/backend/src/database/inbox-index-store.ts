@@ -31,7 +31,7 @@ function row(value: Row): InboxIndexRow {
 }
 
 /** SQL reservations, nudge state and feedback keyed by the stable Inbox item ID. */
-export function createInboxIndexStore(pool: sql.ConnectionPool, owner?: string): InboxIndexStore & Required<Pick<InboxIndexStore, 'removeIfUnchanged'>> {
+export function createInboxIndexStore(pool: sql.ConnectionPool, owner?: string): InboxIndexStore & Required<Pick<InboxIndexStore, 'removeIfUnchanged' | 'releaseReservation'>> {
   async function query<T>(request: sql.Request, statement: string, signal: AbortSignal, mode: 'read' | 'write'): Promise<sql.IResult<T>> {
     signal.throwIfAborted();
     const cancel = () => { request.cancel(); };
@@ -136,6 +136,21 @@ export function createInboxIndexStore(pool: sql.ConnectionPool, owner?: string):
             AND last_nudge_item_id IS NULL
             AND last_feedback=@feedback
             AND last_feedback_at=@at;`, signal, 'write');
+      return result.rowsAffected[0] === 1;
+    },
+    async releaseReservation(itemId, createdAt, signal) {
+      // created_at is finer than a JavaScript Date, which holds it cut off at the millisecond.
+      const result = await query(pool.request()
+        .input('id', sql.VarChar(32), itemId)
+        .input('created', sql.DateTime2(7), createdAt), `
+        DELETE FROM dbo.inbox_items WITH (UPDLOCK, HOLDLOCK)
+          WHERE item_id=@id
+            AND path IS NULL
+            AND last_nudged_at IS NULL
+            AND last_nudge_item_id IS NULL
+            AND last_feedback IS NULL
+            AND created_at >= @created
+            AND created_at < DATEADD(millisecond, 1, @created);`, signal, 'write');
       return result.rowsAffected[0] === 1;
     },
     async markNudged(itemId, at, signal, nudgeItemId) {

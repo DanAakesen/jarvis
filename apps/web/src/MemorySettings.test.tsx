@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { MemorySettings } from './MemorySettings';
 import { loadKnowledgeNote } from './knowledge/knowledge-data';
@@ -87,6 +87,38 @@ it('advances past a raw page containing only Vault notes', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
   expect(await screen.findByText('The next real memory.')).not.toBeNull();
   expect(offsets).toEqual(['0', '2']);
+});
+
+it('keeps a late save with its own memory when another one is open', async () => {
+  let finishSave!: () => void;
+  const patched: string[] = [];
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (init?.method === 'PATCH') {
+      patched.push(url.pathname);
+      await new Promise<void>((resolve) => { finishSave = resolve; });
+      return reply({});
+    }
+    if (url.pathname.endsWith('/memory/1')) return reply(memory('1', 'Likes tea.'));
+    if (url.pathname.endsWith('/memory/2')) return reply(memory('2', 'Runs on Fridays.'));
+    return reply({ items: [memory('1', 'Likes tea.'), memory('2', 'Runs on Fridays.')], count: 2, limit: 50, offset: 0, hasMore: false });
+  }));
+  render(<MemorySettings backendUrl="https://api.example.test" getAccessToken={async () => 'fixture'} />);
+  fireEvent.click(await screen.findByRole('button', { name: /Likes tea/ }));
+  fireEvent.change(await screen.findByDisplayValue('Likes tea.'), { target: { value: 'Likes coffee.' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+  await vi.waitFor(() => expect(patched).toHaveLength(1));
+  fireEvent.click(screen.getByRole('button', { name: /Runs on Fridays/ }));
+  const editor = await screen.findByDisplayValue('Runs on Fridays.') as HTMLTextAreaElement;
+  fireEvent.change(editor, { target: { value: 'Runs on Saturdays.' } });
+  await act(async () => { finishSave(); });
+
+  expect(editor.value).toBe('Runs on Saturdays.');
+  expect(screen.queryByText(/Correction saved/)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Save correction' }));
+  await vi.waitFor(() => expect(patched).toEqual(['/memory/1', '/memory/2']));
+  await act(async () => { finishSave(); });
 });
 
 it('refreshes the first page after a successful Chat or Voice memory write', async () => {

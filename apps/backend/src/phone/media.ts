@@ -333,7 +333,6 @@ export function bridgePhoneMedia({
           if (!upstreamReady) {
             upstreamReady = true;
             for (const audio of queuedAudio.splice(0)) {
-              queuedAudioBytes -= Buffer.byteLength(audio, 'base64');
               sendUpstream({ type: 'input_audio_buffer.append', audio });
             }
           }

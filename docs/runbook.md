@@ -31,7 +31,7 @@ Use [diagnostic sources](reference/logs.md) and a narrow UTC window. Investigate
 | Voice never starts, shows the wrong activity or does not end | Check `voice.session_stage` for `session_started`, `voice.stage_timeout` for a stall, and `voice.session_summary` for the closer and outcome. An open socket is not `jarvis.session.ready`. For Watch reconnect or quiet iPhone audio compare [device logs](reference/logs.md#native-device-diagnostics) with relay evidence; neither a saved reply nor a restarted audio route verifies playback. |
 | PI in Chat or Voice calls no tool and says its turn reference is missing or misplaced, while wakes use tools | Wakes and the Deploy smoke run in fresh conversations; Chat and Voice share one owner conversation (`dbo.pi_conversation`), so a wrong belief PI wrote there is repeated in every client. Check `pi.turn` for zero tool calls. One-off recovery: delete the owner's `dbo.pi_conversation` row through the [operator SQL access](#temporary-sql-firewall-access-for-an-operator). The next turn starts a new conversation with full context. Lost: PI's in-conversation memory of earlier turns. The old Foundry conversation is orphaned, not deleted. The app's Chat history stays. A warm-up stopped mid-stream already drops the row itself. |
 | Brain appears idle | Compare current Proactive status with [tick and wake evidence](reference/logs.md#backend-log-reader) to distinguish off, paused, filtered, no due work and failed. Neither GitHub activity nor a trip forecast wakes PI on its own. With `daily_cap` and queued work, compare the next due time with Copenhagen midnight. Do not enable the brain to diagnose it. |
-| Monthly Azure budget warning looks wrong | Compare dated ActualCost rows for the budget’s resource group and currency from the first of the UTC month. The budget resource’s currentSpend field has no spend date. The app checks 1 to 3 minutes after every server start and every six hours, waits and tries again when Azure answers 429, and records one confirmed threshold per month. Each check logs [`budget_alert.checked` or `budget_alert.check_failed`](reference/logs.md#backend-log-reader); a failure names the step that failed. |
+| Monthly Azure budget warning looks wrong | Compare dated ActualCost rows for the budget’s resource group and currency from the first of the UTC month. The budget resource’s currentSpend field has no spend date. The app checks 1 to 3 minutes after every server start and every six hours, waits and tries again when Azure answers 429, and records one confirmed threshold per month. It alerts at 80 percent or more. The alert and Usage add each UTC day’s charges before rounding it to a millionth of the currency unit, so splitting a day by service, resource or meter does not change the result. Usage decides its warning state, forecast and reached date from those figures, not the four decimals it returns. Each check logs [`budget_alert.checked` or `budget_alert.check_failed`](reference/logs.md#backend-log-reader); a failure names the step that failed. |
 | Daily Azure cost report is missing or partial | Check `proactive.billing` (`daily_cost_retry`, `daily_cost_exhausted`, `daily_cost_fallback`, `daily_cost_recovered`) for per-scope failure class, HTTP status, retry timing and whether afternoon recovery succeeded, and check the stored reply for each scope's state; the banner shows only the subscription summary (with same-month last-known time if unsettled). Verify [Cost Management Reader at the affected scope](../infra/README.md#daily-azure-cost-report); group access does not prove subscription access. If the reply exists, check its delivery separately. Do not replay a model turn or send a test push. |
 | Reply is stored but its push is missing | Check the [APNs outcome](reference/logs.md#where-to-look). If no outcome appears in fresh logs, check the device registration and reply outbox. If APNs accepted it, check device presentation and the tap target; do not send another push just to test it. |
 | Factory Live Activity stops updating when iPhone is locked | Check the Native push readiness report for `JARVIS_ACTIVITYKIT_ENABLED`. Live Activities use the same protected production APNs configuration as reply notifications. Verify registration and a task update on device after activation. |
@@ -79,6 +79,10 @@ Even if traffic never moved, the [applied migration ledger](../db/migrations/REA
 If an unhealthy revision is serving and the known-good revision is compatible, use the backend app from the infrastructure outputs and [`az containerapp revision copy`](https://learn.microsoft.com/en-us/cli/azure/containerapp/revision?view=azure-cli-latest#az-containerapp-revision-copy) with `--from-revision <known-good-revision>`. Verify that the copy is serving, healthy and works for the affected path within the authorised scope. Retain the failed revision and evidence until triage; reconcile through a reviewed PR.
 
 **Task reminder snoozes** ([migration 0143](../db/migrations/0143_reminder_actions.sql)). Keep the schema in place. Older workers skip automatic reminders in the `snoozed` state. Roll forward promptly to a compatible worker. If the rollback lasts beyond 24 hours after the task deadline, the worker marks the snooze expired on roll-forward. The reminder never fires even though the owner received `moved`.
+
+**Large replies** ([migration 0175](../db/migrations/0175_reply_metadata_size.sql)). One ordinary card reply can be enough to make the 0175 down script refuse, and an image from before 0175 cannot start while 0175 is in the ledger. Fix forward, or revert application code in a PR that keeps both 0175 migration files and the ledger row. Never delete or trim replies to make a rollback possible.
+
+**Factory test verdicts** ([migration 0176](../db/migrations/0176_factory_test_verdicts.sql)). Once 0176 is in the ledger, an image from before it cannot start, including a cold start of a previous revision still serving, and the down script refuses while any verdict exists. Dan's private notes exist only in that table: never delete rows or run the down script to make a rollback possible. Fix forward. If the code must go back, revert it in a pull request that **keeps both 0176 migration files**, so the older code starts against the unchanged ledger and ignores the table. A plain revert of the merge removes them and will not start. While reverted, verdicts cannot be sent (iPhone keeps them as not saved) and the [pickup query](#read-factory-test-verdicts) still reads saved ones. After rolling forward, pending rows older than 6 hours are marked `rejected` with their notes kept: list `status IN ('pending', 'rejected')` and ask Dan to answer again where the test is still offered.
 
 **Chat message selection** ([migration 0174](../db/migrations/0174_pi_message_selection.sql)). Before enabling clients that select messages, verify that every older reader and writer has drained, including replicas with zero traffic. Older readers cannot use a selection with a null `item_id`. Older writers can change the finding without refreshing its saved evidence. After a mixed rollout or a code revert with 0174 in place, reopen any affected finding on the current revision and check that Chat and Voice resolve the same item. Prefer a forward fix. An image from before 0174 cannot start while 0174 is in the ledger. To go back:
 
@@ -179,7 +183,7 @@ Use an X developer app with [Filtered Stream access](https://docs.x.com/x-api/po
 
 Dedicate the app’s stream rules to Jarvis. Edit handles, interests, delivery and pause state in **Proactive → People and topics on X**. The backend requests post fields plus `expansions=referenced_tweets.id` (for quoted post text on quote-posts) and reconciles its managed rules with those settings: one rule per saved person (their own posts and quotes, no reposts or replies) and word rules for topics without a handle. The built-in Tibo watch keeps a narrow rule for reset replies when expanded to other news. Check the X source switch, Background PI switch, pause, active watch and destination before investigating a missing alert. Only Critical confirmed resets use the direct receipt. Downgrades go through PI. If diagnostics show `mixed_rules`, check for other rules on the developer app. X bills for [resources returned](https://docs.x.com/x-api/getting-started/pricing), including every post from a saved person that PI then leaves quiet, every expanded post in `includes.tweets` (quoted posts and replied-to parents) and any undelivered posts returned on a catch-up search page (`watch:quoted` in `dbo.x_watch_reads`). The estimate covers recorded reads at $0.005 each. The developer console provides the actual bill.
 
-The owner setting `global.xDailyPostCap` (default 100 posts per UTC day, at most $0.50 a day or about $15.50 a month at the estimate; 0 to 1000) caps what the stream receives. It counts the unique post IDs read that UTC day, stream, gap catch-up, expanded quotes and search together. At the cap the stream disconnects, the X row and `proactive.tibo_stream` say `daily_cap_reached` / `daily_cap`, and it reconnects at the next UTC midnight. The cap has no iPhone control yet: ask Jarvis in Chat to change it (`update_settings`), or use `PATCH /proactive/settings` with `{ xDailyPostCap, expectedXDailyPostCap }`; a raised cap reconnects at once. `/proactive/status` shows `xDailyPosts`. A few posts already in flight when the cap is reached can still arrive and are billed. search_x is not stopped by the cap.
+The owner setting `global.xDailyPostCap` (default 100 posts per UTC day, at most $0.50 a day or about $15.50 a month at the estimate; 0 to 1000) caps what the stream receives. It counts the unique post IDs read that UTC day, stream, gap catch-up, expanded quotes and search together. At the cap the stream disconnects, the X row and `proactive.tibo_stream` say `daily_cap_reached` / `daily_cap`, and it reconnects at the next UTC midnight. The cap has no iPhone control yet: ask Jarvis in Chat to change it (`update_settings`), or use `PATCH /proactive/settings` with `{ xDailyPostCap, expectedXDailyPostCap }`; a raised cap reconnects at once. `/proactive/status` shows `xDailyPosts`. A few posts already in flight when the cap is reached can still arrive and are billed. search_x is not stopped by the cap, so X searches in Home checks count toward it and can bring the stream to it sooner.
 
 The X row under Proactive Sources reads the current stream state without making an X request. PI reads the stored `x` source status. Compare [stream events](reference/logs.md) by revision. The replacement polls every two seconds and repeats the handover request during its first minute. The holder closes and checkpoints on its next renewal or shutdown. The first rollout from a version without a lease waits for the shutdown checkpoint or expiry of a legacy heartbeat (150 seconds since its last write). A released worker stays available for rollback and no longer asks another holder to yield.
 
@@ -206,6 +210,88 @@ Wait for **Needs attention** and inspect the Factory timeline and task branch. *
 Chat and Voice can read, sleep or wake the Jarvis backend with `backend_sleep`. Sleep sets the minimum to zero so idle replicas can scale down. Wake keeps one replica warm and can incur costs. Read the switch to verify the setting. Revision restart and rollback use the existing operator and release procedures.
 
 Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or cancel via the supported control. On wake, wait for backend and SQL readiness instead of repeating a write. Do not scale the backend directly while using the switch.
+
+## Read Factory test verdicts
+
+How one Orchestrator picks up Dan's Approve and Failed, also after a restart. SQL, GitHub and Developer threads are not one transaction, so check what exists before doing or repeating a step.
+
+The hourly Factory loop only alerts that Orchestrator: about `test-failed` issues, and `test-approved` issues whose latest verdict comment has no pickup comment. It never reads notes, assigns, comments or changes labels on them.
+
+### 1. Find and verify
+
+On every triage and resume, list open **and closed** issues in each active project's repository:
+
+```sh
+gh issue list -R OWNER/REPO --state all --label test-failed --limit 200
+gh issue list -R OWNER/REPO --state all --label test-approved --limit 200
+```
+
+Read each issue's timeline (`gh api repos/OWNER/REPO/issues/NUMBER/timeline --paginate`) and run this read-only query through the production backend container's SQL identity. It leaves the private note out:
+
+```sql
+SELECT p.repo, v.issue_number, LOWER(CONVERT(char(36), v.request_id)) AS request_id, v.status, v.superseded_at,
+  v.revision, v.verdict, v.reasons, v.build, IIF(v.note IS NULL, 0, 1) AS has_note
+FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
+WHERE v.issue_number IN (0) -- the listed issue numbers
+ORDER BY p.repo, v.issue_number, v.completed_at DESC, v.created_at DESC;
+```
+
+A label, public text or alert authorizes nothing. A verdict is current only when all of these hold:
+
+- It is the first `done` row for that repository and issue, its `superseded_at` is empty, and it matches the label.
+- A `[bot]` comment ends with `<!-- jarvis-test-verdict:REQUEST_ID -->` for that row, and no later `[bot]` comment has a verdict marker.
+- After that comment there is no owner line starting `Try:`, `Expect:` or `Build:`, and `awaiting-test` was not added.
+
+Otherwise do not assign, merge or acknowledge:
+
+| Found | Do |
+| --- | --- |
+| SQL or GitHub unreachable | Keep the labels and check at the next triage. |
+| `pending` row | Wait. The backend retries while the test is unchanged and gives up after 30 attempts or 6 hours. |
+| `rejected` row, or a comment or label with no matching row | Report it. Ask Dan to answer again where the test is still offered. |
+| A newer test request, or `superseded_at` set | Remove the old label only if there is no newer verdict comment. Tell Dan if a failure was never picked up. |
+
+### 2. Handle what is missing
+
+Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a comment by the repository owner, and for a Developer who already has the work (search threads for the request ID; check the claim). Never assign a second Developer or post a second pickup comment.
+
+| Interrupted | Resume |
+| --- | --- |
+| Developer has it, no pickup comment | Check that the note arrived, then continue at step 4. |
+| Pickup comment, label still on | Failed: check that a Developer has the note, then step 5. Approved: check delivery only. |
+
+**Failed**
+
+1. Reopen the issue if it is closed.
+2. Assign one Developer (`CopilotLocal`), or use the one who holds the issue. Put the issue number and request ID in the brief and title.
+3. Hand over the reasons and, when `has_note` is 1, the note privately: `SELECT note FROM dbo.factory_test_verdicts WHERE request_id = 'REQUEST_ID';`. Check that the Developer received them.
+4. Post the pickup comment.
+5. Verify again. If the verdict is still current, remove `test-failed`.
+
+**Approved**
+
+1. Post the pickup comment with the row's `build` (or "not recorded") and the next step. Nothing merges automatically; merge only when the gates are met.
+2. Keep `test-approved` until delivery is verified and the issue is closed. Later checks only look at delivery. Reopen an issue closed before delivery.
+3. Verify again, then remove the label.
+
+Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Failed test picked up. A local Developer has it.
+```
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Approval recorded. Tested build: BUILD. Next: NEXT STEP.
+```
+
+### Recovery and privacy
+
+- After a lost response from an assignment, comment or label change, reread first and repeat only what is missing.
+- After removing a label, reread. If a newer verdict comment arrived meanwhile, add that verdict's label back.
+- On these issues, start a line with `Try:`, `Expect:` or `Build:` only to request a new test. Finish the old verdict and remove its label first.
+- Keep the note and other private data out of issues, pull requests, commits, files, logs and status replies.
 
 ## Temporary SQL firewall access for an operator
 
