@@ -1,4 +1,4 @@
-import { parseTodosWithContext } from '../proactive/todo-file.js';
+import { closingMarks, hardLineBreak, parseTodosWithContext } from '../proactive/todo-file.js';
 import {
   encodeTaskMetadata,
   readTaskMetadata,
@@ -33,7 +33,6 @@ const CLOCK_MARKER = /🕒\s*([01]\d|2[0-3]):([0-5]\d)/u;
 const SCHEDULED_MARKER = /(⏳\s*)(\d{4}-\d{2}-\d{2})/u;
 const START_MARKER = /(🛫\s*)(\d{4}-\d{2}-\d{2})/u;
 const CREATED_MARKER = /(➕\s*)(\d{4}-\d{2}-\d{2})/u;
-const DONE_MARKER = /(✅\s*)(\d{4}-\d{2}-\d{2})/u;
 
 export function hasRepeatMark(rawLine: string): boolean {
   return rawLine.replace(taskMetadataComment, '').includes('🔁');
@@ -182,16 +181,17 @@ export function advanceRepeatDate(baseDate: string, rule: RepeatRule, anchorDay?
   return addMonthsClamped(year, month, rule.dayOfMonth, rule.interval);
 }
 
-/** Inserts text before any trailing jarvis-task metadata comment or Obsidian block ID without altering other spacing. */
+/** Inserts ` addition` before any trailing jarvis-task comment, block ID, spacing and line break, all left as written. */
 function appendBeforeTrailingMetadata(line: string, addition: string): string {
-  const trimmed = line.replace(/[ \t]+$/u, '');
-  const suffix = /(?:\s*<!-- jarvis-task:[A-Za-z0-9_-]{1,16000} -->|\s+\^[\w-]+)+$/u.exec(trimmed);
-  if (suffix) {
-    const before = trimmed.slice(0, suffix.index).replace(/[ \t]+$/u, '');
-    const sep = /^\s/u.test(suffix[0]) ? '' : ' ';
-    return `${before} ${addition}${sep}${suffix[0]}`;
-  }
-  return `${trimmed} ${addition}`;
+  const { index } = /(?:\s*<!-- jarvis-task:[A-Za-z0-9_-]{1,16000} -->|\s+\^[\w-]+)*\s*$/u.exec(line.replace(hardLineBreak, ''))!;
+  return `${line.slice(0, index)} ${addition}${line.slice(index)}`;
+}
+
+/** Removes real done or cancelled fields, each with the one space before it, and nothing else. */
+function removeClosingMarks(line: string, signifiers: string): string {
+  return closingMarks(line).reduceRight((rest, { signifier, start, end }) => signifiers.includes(signifier)
+    ? rest.slice(0, /[ \t]/u.test(rest.charAt(start - 1)) ? start - 1 : start) + rest.slice(end)
+    : rest, line);
 }
 
 function updateMetadataDueAt(line: string, newDueDate: string, dueTimeFromLine?: string): string {
@@ -262,6 +262,15 @@ export function inferRepeatAnchorDay(rawLine: string, followingLines: readonly s
   return maxDay > base.day ? maxDay : undefined;
 }
 
+/** Ticks a checkbox line and records `today` as its done date. */
+export function completeTaskLine(rawLine: string, today: string): string {
+  const ticked = rawLine.replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1x$2');
+  const mark = closingMarks(ticked).filter(({ signifier }) => signifier === '✅').at(-1);
+  return mark
+    ? `${ticked.slice(0, mark.end - mark.date.length)}${today}${ticked.slice(mark.end)}`
+    : appendBeforeTrailingMetadata(ticked, `✅ ${today}`);
+}
+
 /**
  * Completes a repeating Obsidian Tasks line: returns the new unticked occurrence
  * (placed directly above) and the ticked line with its done date.
@@ -298,22 +307,14 @@ export function completeRepeatingTaskLine(
   const baseDate = rule.whenDone ? today : primaryDate;
   const nextDate = advanceRepeatDate(baseDate, rule, rule.whenDone ? undefined : options.anchorDay);
 
-  // Build completed line: tick checkbox and record done date without disturbing unrelated spacing.
-  let completedLine = rawLine.replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1x$2');
-  if (DONE_MARKER.test(completedLine.replace(taskMetadataComment, ''))) {
-    completedLine = completedLine.replace(DONE_MARKER, `$1${today}`);
-  } else {
-    completedLine = appendBeforeTrailingMetadata(completedLine, `✅ ${today}`);
-  }
+  const completedLine = completeTaskLine(rawLine, today);
 
   // Build next unticked occurrence line: preserve text, priority, tags, repeat mark, shift dates.
   // Strip done/cancelled dates, task IDs, and trailing block IDs (even before comments) only at their edit sites.
-  let nextLine = rawLine
+  let nextLine = removeClosingMarks(rawLine, '✅❌')
     .replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2')
-    .replace(/[ \t]*[✅❌]\s*\d{4}-\d{2}-\d{2}/gu, '')
     .replace(/[ \t]*🆔\s*[a-z\d-]+(?:\s*,\s*[a-z\d-]+)*/giu, '')
-    .replace(/[ \t]+\^[\w-]+(?=(?:[ \t]*<!--[\s\S]*?-->)*[ \t]*$)/gu, '')
-    .replace(/[ \t]+$/u, '');
+    .replace(/[ \t]+\^[\w-]+(?=(?:[ \t]*<!--[\s\S]*?-->)*[ \t]*$)/gu, '');
 
   let newDueDate: string | undefined;
   if (dueDate) {
@@ -357,10 +358,7 @@ export function completeRepeatingTaskLine(
   return { ok: true, nextLine, completedLine };
 }
 
-/** Reopens a completed repeating line without touching any adjacent occurrence line or unrelated spacing. */
-export function reopenRepeatingTaskLine(rawLine: string): string {
-  return rawLine
-    .replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2')
-    .replace(/[ \t]*✅\s*\d{4}-\d{2}-\d{2}/gu, '')
-    .replace(/[ \t]+$/u, '');
+/** Reopens a completed line without touching any adjacent occurrence line or unrelated spacing. */
+export function reopenTaskLine(rawLine: string): string {
+  return removeClosingMarks(rawLine, '✅').replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2');
 }

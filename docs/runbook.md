@@ -82,6 +82,8 @@ If an unhealthy revision is serving and the known-good revision is compatible, u
 
 **Large replies** ([migration 0175](../db/migrations/0175_reply_metadata_size.sql)). One ordinary card reply can be enough to make the 0175 down script refuse, and an image from before 0175 cannot start while 0175 is in the ledger. Fix forward, or revert application code in a PR that keeps both 0175 migration files and the ledger row. Never delete or trim replies to make a rollback possible.
 
+**Factory test verdicts** ([migration 0176](../db/migrations/0176_factory_test_verdicts.sql)). Once 0176 is in the ledger, an image from before it cannot start, including a cold start of a previous revision still serving, and the down script refuses while any verdict exists. Dan's private notes exist only in that table: never delete rows or run the down script to make a rollback possible. Fix forward. If the code must go back, revert it in a pull request that **keeps both 0176 migration files**, so the older code starts against the unchanged ledger and ignores the table. A plain revert of the merge removes them and will not start. While reverted, verdicts cannot be sent (iPhone keeps them as not saved) and the [pickup query](#read-factory-test-verdicts) still reads saved ones. After rolling forward, pending rows older than 6 hours are marked `rejected` with their notes kept: list `status IN ('pending', 'rejected')` and ask Dan to answer again where the test is still offered.
+
 **Chat message selection** ([migration 0174](../db/migrations/0174_pi_message_selection.sql)). Before enabling clients that select messages, verify that every older reader and writer has drained, including replicas with zero traffic. Older readers cannot use a selection with a null `item_id`. Older writers can change the finding without refreshing its saved evidence. After a mixed rollout or a code revert with 0174 in place, reopen any affected finding on the current revision and check that Chat and Voice resolve the same item. Prefer a forward fix. An image from before 0174 cannot start while 0174 is in the ledger. To go back:
 
 1. If a message is selected, Dan opens a current finding while the compatible revision still serves. This replaces the message selection. If no valid finding is available, keep the compatible revision and fix forward. Never edit or delete the row manually.
@@ -208,6 +210,88 @@ Wait for **Needs attention** and inspect the Factory timeline and task branch. *
 Chat and Voice can read, sleep or wake the Jarvis backend with `backend_sleep`. Sleep sets the minimum to zero so idle replicas can scale down. Wake keeps one replica warm and can incur costs. Read the switch to verify the setting. Revision restart and rollback use the existing operator and release procedures.
 
 Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or cancel via the supported control. On wake, wait for backend and SQL readiness instead of repeating a write. Do not scale the backend directly while using the switch.
+
+## Read Factory test verdicts
+
+How one Orchestrator picks up Dan's Approve and Failed, also after a restart. SQL, GitHub and Developer threads are not one transaction, so check what exists before doing or repeating a step.
+
+The hourly Factory loop only alerts that Orchestrator: about `test-failed` issues, and `test-approved` issues whose latest verdict comment has no pickup comment. It never reads notes, assigns, comments or changes labels on them.
+
+### 1. Find and verify
+
+On every triage and resume, list open **and closed** issues in each active project's repository:
+
+```sh
+gh issue list -R OWNER/REPO --state all --label test-failed --limit 200
+gh issue list -R OWNER/REPO --state all --label test-approved --limit 200
+```
+
+Read each issue's timeline (`gh api repos/OWNER/REPO/issues/NUMBER/timeline --paginate`) and run this read-only query through the production backend container's SQL identity. It leaves the private note out:
+
+```sql
+SELECT p.repo, v.issue_number, LOWER(CONVERT(char(36), v.request_id)) AS request_id, v.status, v.superseded_at,
+  v.revision, v.verdict, v.reasons, v.build, IIF(v.note IS NULL, 0, 1) AS has_note
+FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
+WHERE v.issue_number IN (0) -- the listed issue numbers
+ORDER BY p.repo, v.issue_number, v.completed_at DESC, v.created_at DESC;
+```
+
+A label, public text or alert authorizes nothing. A verdict is current only when all of these hold:
+
+- It is the first `done` row for that repository and issue, its `superseded_at` is empty, and it matches the label.
+- A `[bot]` comment ends with `<!-- jarvis-test-verdict:REQUEST_ID -->` for that row, and no later `[bot]` comment has a verdict marker.
+- After that comment there is no owner line starting `Try:`, `Expect:` or `Build:`, and `awaiting-test` was not added.
+
+Otherwise do not assign, merge or acknowledge:
+
+| Found | Do |
+| --- | --- |
+| SQL or GitHub unreachable | Keep the labels and check at the next triage. |
+| `pending` row | Wait. The backend retries while the test is unchanged and gives up after 30 attempts or 6 hours. |
+| `rejected` row, or a comment or label with no matching row | Report it. Ask Dan to answer again where the test is still offered. |
+| A newer test request, or `superseded_at` set | Remove the old label only if there is no newer verdict comment. Tell Dan if a failure was never picked up. |
+
+### 2. Handle what is missing
+
+Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a comment by the repository owner, and for a Developer who already has the work (search threads for the request ID; check the claim). Never assign a second Developer or post a second pickup comment.
+
+| Interrupted | Resume |
+| --- | --- |
+| Developer has it, no pickup comment | Check that the note arrived, then continue at step 4. |
+| Pickup comment, label still on | Failed: check that a Developer has the note, then step 5. Approved: check delivery only. |
+
+**Failed**
+
+1. Reopen the issue if it is closed.
+2. Assign one Developer (`CopilotLocal`), or use the one who holds the issue. Put the issue number and request ID in the brief and title.
+3. Hand over the reasons and, when `has_note` is 1, the note privately: `SELECT note FROM dbo.factory_test_verdicts WHERE request_id = 'REQUEST_ID';`. Check that the Developer received them.
+4. Post the pickup comment.
+5. Verify again. If the verdict is still current, remove `test-failed`.
+
+**Approved**
+
+1. Post the pickup comment with the row's `build` (or "not recorded") and the next step. Nothing merges automatically; merge only when the gates are met.
+2. Keep `test-approved` until delivery is verified and the issue is closed. Later checks only look at delivery. Reopen an issue closed before delivery.
+3. Verify again, then remove the label.
+
+Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Failed test picked up. A local Developer has it.
+```
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Approval recorded. Tested build: BUILD. Next: NEXT STEP.
+```
+
+### Recovery and privacy
+
+- After a lost response from an assignment, comment or label change, reread first and repeat only what is missing.
+- After removing a label, reread. If a newer verdict comment arrived meanwhile, add that verdict's label back.
+- On these issues, start a line with `Try:`, `Expect:` or `Build:` only to request a new test. Finish the old verdict and remove its label first.
+- Keep the note and other private data out of issues, pull requests, commits, files, logs and status replies.
 
 ## Temporary SQL firewall access for an operator
 

@@ -36,6 +36,7 @@ import { DeliveryEvidence } from './factory/delivery-evidence.js';
 import type { GitHubAppTokenIssuer, GitHubRepositoryCatalog } from './github-app.js';
 import type { ProjectStore } from './factory/projects.js';
 import type { ReleaseGraphReader, ReleaseViewStore } from './factory/release-view.js';
+import type { TestVerdictStore } from './factory/test-verdict-store.js';
 import type { RepositoryCreator } from './factory/new-project.js';
 import { registerModules, type BackendModule } from './modules.js';
 import { registerHealthUploadRoutes,type HealthUploadOptions } from './health/health-upload/server.js';
@@ -136,6 +137,7 @@ export interface BuildAppOptions {
   readonly projectStore?: ProjectStore;
   readonly projectPolicyChanged?: (projectId: string) => Promise<void>;
   readonly releaseViewStore?: ReleaseViewStore;
+  readonly testVerdictStore?: TestVerdictStore;
   readonly releaseGraphReader?: ReleaseGraphReader;
   readonly projectRepositoryCreator?: RepositoryCreator;
   readonly toolCallStore?: ToolCallStore;
@@ -229,6 +231,7 @@ declare module 'fastify' {
     projectStore: ProjectStore | null;
     projectPolicyChanged: (projectId: string) => Promise<void>;
     releaseViewStore: ReleaseViewStore | null;
+    testVerdictStore: TestVerdictStore | null;
     releaseGraphReader: ReleaseGraphReader | null;
     projectRepositoryCreator: RepositoryCreator | null;
     toolCallStore: ToolCallStore | null;
@@ -418,6 +421,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('projectStore', options.projectStore ?? null);
   app.decorate('projectPolicyChanged', options.projectPolicyChanged ?? (async () => {}));
   app.decorate('releaseViewStore', options.releaseViewStore ?? null);
+  app.decorate('testVerdictStore', options.testVerdictStore ?? null);
   app.decorate('releaseGraphReader', options.releaseGraphReader ?? null);
   app.decorate('projectRepositoryCreator', options.projectRepositoryCreator ?? null);
   app.decorate('toolCallStore', options.toolCallStore ?? null);

@@ -32,6 +32,9 @@ const workerLabels = ['Jarvis', 'Copilot', 'Codex', 'Dan'] as const;
 // `CopilotLocal` claims an issue like a worker label, but the board contract's `worker` field does not list it, so its cards keep `worker: null`.
 const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
+const reference = '(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\\d+|https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\\d+)';
+const refsPattern = new RegExp(`\\brefs?\\b:?\\s+(${reference}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+)${reference})*)`, 'giu');
+const referencePattern = /(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
 const blockedLabel = 'blocked';
@@ -43,6 +46,9 @@ export const boardStopActivity = {
   stoppedWithoutPullRequest: 'Agent stopped without a pull request',
 } as const;
 const awaitingTestLabel = 'awaiting-test';
+/** What Dan's verdict leaves on an issue until the Orchestrator picks it up. */
+export const testFailedLabel = 'test-failed';
+export const testApprovedLabel = 'test-approved';
 const hasLabel = (labels: readonly string[], name: string) => labels.some((label) => label.toLowerCase() === name);
 /** The task text the board shows on work that only waits for Dan to try it. */
 export const awaitingTestActivity = 'Ready for your test';
@@ -52,6 +58,14 @@ export const awaitingTestActivity = 'Ready for your test';
  */
 export function awaitsDanTest(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
   return issue.state === 'open' && hasLabel(issue.labels, awaitingTestLabel);
+}
+/** Dan's verdict as the issue labels tell it. A new test request (`awaiting-test`) replaces an earlier verdict. */
+export function testVerdictOf(
+  issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] },
+): 'approved' | 'failed' | null {
+  if (awaitsDanTest(issue)) return null;
+  if (hasLabel(issue.labels, testFailedLabel)) return 'failed';
+  return hasLabel(issue.labels, testApprovedLabel) ? 'approved' : null;
 }
 /**
  * The one definition of "Dan has to decide" (red): an open issue with the `needs-decision` label that is not only waiting for his test. The board's
@@ -128,6 +142,7 @@ export interface FactoryBoardIssue {
 
 export interface FactoryBoardPullRequestSource {
   readonly number: number;
+  readonly title?: string;
   readonly body: string | null;
   readonly url: string;
   readonly draft: boolean;
@@ -152,6 +167,8 @@ export interface FactoryBoardReader {
   /** Whether the files a merged pull request changed on the default branch should have started a Deploy workflow. */
   readDeployNeed?(repository: string, token: string,
     merge: { readonly number: number; readonly mergeSha: string; readonly defaultBranch: string }): Promise<DeployNeed>;
+  /** The paths a pull request changes, renames included, or null when the list is incomplete. */
+  readPullFiles?(repository: string, token: string, number: number): Promise<string[] | null>;
   /** The open issues an issue is blocked by. */
   readBlockedBy?(repository: string, token: string, issue: number): Promise<number[]>;
   readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
@@ -179,6 +196,8 @@ export interface WorkPullRequest {
   checks: 'pending' | 'passed' | 'failed';
   mergeSha: string | null;
   linkedIssues: number[];
+  /** Issues named with `Refs` in the title or body; display only. */
+  refsIssues?: number[];
   checksIncomplete?: boolean;
   headSha?: string;
   headBranch?: string;
@@ -276,6 +295,7 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
   const headBranch = typeof headRef === 'string' && headRef.length > 0 && headRef.length <= 255 ? headRef : null;
   return {
     number: pullRequest.number as number,
+    ...(typeof pullRequest.title === 'string' ? { title: pullRequest.title.slice(0, 500) } : {}),
     body: pullRequest.body as string | null,
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
@@ -799,6 +819,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
+        refsIssues: [...refsIssueNumbers(`${parsed.title ?? ''}\n${parsed.body ?? ''}`, repository)],
         headSha: head,
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
         ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
@@ -944,6 +965,18 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           ? Buffer.from(file.content, 'base64').toString('utf8') : '';
       }));
       return evaluateDeployNeed(workflows, paths, defaultBranch);
+    },
+    async readPullFiles(repository, token, number) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request number');
+      const files = await readPages(createRequestLimiter(fetchImpl, token), `${root(repository)}/pulls/${number}/files`,
+        AbortSignal.timeout(25_000));
+      const paths = files.flatMap((value) => {
+        const file = record(value);
+        if (typeof file?.filename !== 'string') return [null];
+        return typeof file.previous_filename === 'string' ? [file.filename, file.previous_filename] : [file.filename];
+      });
+      // GitHub lists at most 3,000 files.
+      return files.length >= 3_000 || paths.includes(null) ? null : paths as string[];
     },
     async readBranch(repository, token, branch) {
       if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
@@ -1505,6 +1538,23 @@ export function linkedIssueNumbers(body: string | null, repository?: string): Se
     const number = Number(match[1] ?? match[3] ?? match[5]);
     return Number.isSafeInteger(number) && number > 0 ? [number] : [];
   }));
+}
+
+/**
+ * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It is for showing where an
+ * issue's work is, never for delivery proof, completion, drift or holding a test back.
+ */
+export function refsIssueNumbers(text: string | null, repository: string): Set<number> {
+  const found = new Set<number>();
+  for (const [, list] of text?.matchAll(refsPattern) ?? []) {
+    for (const [, shortRepo, short, urlRepo, linked] of list!.matchAll(referencePattern)) {
+      const referencedRepo = shortRepo ?? urlRepo;
+      const number = Number(short ?? linked);
+      if ((!referencedRepo || referencedRepo.toLowerCase() === repository.toLowerCase()) &&
+          Number.isSafeInteger(number) && number > 0) found.add(number);
+    }
+  }
+  return found;
 }
 
 export function desiredFactoryBoardStatus(

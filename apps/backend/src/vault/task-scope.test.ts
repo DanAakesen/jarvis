@@ -15,7 +15,7 @@ import { encodeTaskMetadata } from './task-metadata.js';
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
 const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') };
 
-function fixture(path: string, content: string, options: { now?: () => Date } = {}) {
+function fixture(path: string, content: string, options: { now?: () => Date; objectId?: string } = {}) {
   const vault = createMemoryVault();
   vault.seed(path, content);
   const preferences = emptyNotesPreferences();
@@ -30,7 +30,7 @@ function fixture(path: string, content: string, options: { now?: () => Date } = 
   });
   const app = buildApp(config, undefined, {
     modules: [vaultModule],
-    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
+    auth: async () => ({ objectId: options.objectId ?? config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
   });
   const list = async () => {
     const response = await app.inject({ url: '/vault/tasks?state=all', headers });
@@ -119,6 +119,118 @@ describe('task reads after a write', () => {
     const first = readVaultTasks(vault, signal);
     expect(readVaultTasks(vault, signal)).toBe(first);
     await first;
+  });
+});
+
+describe('today task summary', () => {
+  const summary = (app: ReturnType<typeof fixture>['app']) => app.inject({ url: '/vault/tasks/today-summary', headers });
+
+  it('counts every task for the Copenhagen day, past the list limit, and rolls over at midnight', async () => {
+    let clock = new Date('2026-05-05T21:59:00Z'); // 23:59 in Copenhagen
+    const { app } = fixture('Tasks.md', [
+      '# Personal',
+      '- [ ] Due today 📅 2026-05-05',
+      '- [ ] Due tomorrow 📅 2026-05-06',
+      '- [ ] Someday',
+      '- [ ] Unticked by hand ✅ 2026-05-05',
+      '- [x] Done early 📅 2026-06-01 ✅ 2026-05-05',
+      '- [x] Done on an unknown day 📅 2026-05-05',
+      '- [x] Done yesterday ✅ 2026-05-04',
+      ...Array.from({ length: 501 }, (_, index) => `- [ ] Backlog ${index} 📅 2026-05-01`),
+    ].join('\n'), { now: () => clock });
+    try {
+      const before = await summary(app);
+      expect(before.statusCode).toBe(200);
+      expect(before.json()).toEqual({ date: '2026-05-05', dueToday: 1, overdue: 501, completedToday: 1 });
+      clock = new Date('2026-05-05T22:00:00Z');
+      expect((await summary(app)).json()).toEqual({ date: '2026-05-06', dueToday: 1, overdue: 502, completedToday: 0 });
+    } finally { await app.close(); }
+  });
+
+  it('follows an ordinary tick and its undo from the task route', async () => {
+    const content = '# Personal\n- [ ] Pay rent 📅 2026-05-05 ^rent\n';
+    const { app, vault, list, completeRoute } = fixture('Tasks.md', content, { now: () => new Date('2026-05-05T08:00:00Z') });
+    try {
+      const completed = await completeRoute((await list())[0], true);
+      expect(completed.statusCode).toBe(200);
+      expect(vault.files.get('Tasks.md')).toBe('# Personal\n- [x] Pay rent 📅 2026-05-05 ✅ 2026-05-05 ^rent\n');
+      expect((await summary(app)).json()).toMatchObject({ dueToday: 0, completedToday: 1 });
+
+      expect((await completeRoute((await list())[0], false)).statusCode).toBe(200);
+      expect(vault.files.get('Tasks.md')).toBe(content);
+      expect((await summary(app)).json()).toMatchObject({ dueToday: 1, completedToday: 0 });
+    } finally { await app.close(); }
+  });
+
+  it('changes only the checkbox and the real done date through a tick, reread and undo', async () => {
+    const cases: [open: string, ticked: string][] = [
+      ['- [ ] See [[✅ 2026-05-05]] ^abc', '- [x] See [[✅ 2026-05-05]] ✅ 2026-05-05 ^abc'],
+      ['- [ ] Keep `✅ 2025-01-02` example 📅 2026-05-01', '- [x] Keep `✅ 2025-01-02` example 📅 2026-05-01 ✅ 2026-05-05'],
+      ['- [ ] Review   ', '- [x] Review ✅ 2026-05-05   '],
+      ['- [ ] Break the line\\', '- [x] Break the line ✅ 2026-05-05\\'],
+      ['- [ ] Say \\✅ 2025-01-02  [why](https://example.com/✅) <!-- ✅ 2025-01-02 -->',
+        '- [x] Say \\✅ 2025-01-02  [why](https://example.com/✅) <!-- ✅ 2025-01-02 --> ✅ 2026-05-05'],
+    ];
+    const lines = ['# Personal', ...cases.map(([open]) => open), '- [x] Literal only `✅ 2026-05-05`', '- [x] No date  ', ''];
+    const content = lines.join('\r\n');
+    let clock = new Date('2026-05-05T08:00:00Z');
+    const { app, vault, list, completeRoute } = fixture('Tasks.md', content, { now: () => clock });
+    const taskAt = async (line: number) => (await list()).find((task: { line: number }) => task.line === line);
+    const open = { date: '2026-05-05', dueToday: 0, overdue: 1, completedToday: 0 };
+    try {
+      expect((await summary(app)).json()).toEqual(open);
+      for (const [index, [, ticked]] of cases.entries()) {
+        expect((await completeRoute(await taskAt(index + 2), true)).statusCode).toBe(200);
+        expect(vault.files.get('Tasks.md')).toBe(lines.with(index + 1, ticked).join('\r\n'));
+        expect((await summary(app)).json()).toMatchObject({ completedToday: 1 });
+        expect((await completeRoute(await taskAt(index + 2), false)).statusCode).toBe(200);
+        expect(vault.files.get('Tasks.md')).toBe(content);
+        expect((await summary(app)).json()).toEqual(open);
+      }
+
+      await completeRoute(await taskAt(3), true); // the overdue one
+      expect((await summary(app)).json()).toEqual({ ...open, overdue: 0, completedToday: 1 });
+      clock = new Date('2026-05-06T08:00:00Z');
+      expect((await summary(app)).json()).toEqual({ ...open, date: '2026-05-06', overdue: 0 });
+      await completeRoute(await taskAt(3), false);
+      expect(vault.files.get('Tasks.md')).toBe(content);
+
+      const undated = lines.length - 1;
+      await completeRoute(await taskAt(undated), false);
+      expect(vault.files.get('Tasks.md')).toBe(lines.with(undated - 1, '- [ ] No date  ').join('\r\n'));
+    } finally { await app.close(); }
+  });
+
+  it('keeps literals and spacing when a repeating task is completed, undone and completed again', async () => {
+    const original = '- [ ] Water [[✅ 2026-01-01]] 🔁 every week 📅 2026-05-04  ';
+    const next = '- [ ] Water [[✅ 2026-01-01]] 🔁 every week 📅 2026-05-11  ';
+    const completed = '- [x] Water [[✅ 2026-01-01]] 🔁 every week 📅 2026-05-04 ✅ 2026-05-05  ';
+    const { app, vault, list, completeRoute } = fixture('Tasks.md', `${original}\n- [ ] Other  \n`, { now: () => new Date('2026-05-05T08:00:00Z') });
+    try {
+      await completeRoute((await list())[0], true);
+      expect(vault.files.get('Tasks.md')).toBe(`${next}\n${completed}\n- [ ] Other  \n`);
+      expect((await summary(app)).json()).toMatchObject({ overdue: 0, completedToday: 1 });
+      await completeRoute((await list())[1], false);
+      expect(vault.files.get('Tasks.md')).toBe(`${next}\n${original}\n- [ ] Other  \n`);
+      expect((await summary(app)).json()).toMatchObject({ overdue: 1, completedToday: 0 });
+      await completeRoute((await list())[1], true);
+      expect(vault.files.get('Tasks.md')).toBe(`${next}\n${completed}\n- [ ] Other  \n`);
+    } finally { await app.close(); }
+  });
+
+  it('reports an unreadable Vault instead of zeros, and refuses anyone but the owner', async () => {
+    const owner = fixture('Tasks.md', '- [ ] Read book\n');
+    const stranger = fixture('Tasks.md', '- [ ] Read book\n', { objectId: 'someone-else' });
+    try {
+      vi.spyOn(owner.vault, 'tree').mockRejectedValueOnce(new Error('offline'));
+      const failed = await summary(owner.app);
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ error: expect.any(String), reason: 'read_failed' });
+      expect((await summary(stranger.app)).statusCode).toBe(403);
+    } finally {
+      await owner.app.close();
+      await stranger.app.close();
+    }
   });
 });
 

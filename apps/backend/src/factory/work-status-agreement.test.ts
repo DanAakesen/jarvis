@@ -492,6 +492,13 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         da: ['Status for Jarvis: venter.', 'Sagen er udskudt.'],
       },
       {
+        name: 'a delivered change that failed his test',
+        world: { issue: { state: 'open', labels: ['test-failed'] }, tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })] },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Failed your test',
+        en: ['Status for Jarvis: waiting.', 'Your test of it failed.'],
+        da: ['Status for Jarvis: venter.', 'Din test af den fejlede.'],
+      },
+      {
         name: 'delivery evidence that cannot be read',
         world: { unreadable: true },
         verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Closed — checking how it was delivered',

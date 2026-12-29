@@ -190,6 +190,35 @@ describe('issue_comment at the 4,000-character limit', () => {
   });
 });
 
+describe('the issue timeline a test verdict is checked against', () => {
+  const entries = Array.from({ length: 100 }, () => ({ event: 'mentioned' })).concat([
+    { event: 'labeled', label: { name: 'awaiting-test' } } as never,
+    { event: 'commented', user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
+    { event: 'unlabeled', label: { name: 'awaiting-test' } } as never,
+    { event: 'commented', body: 'no author' } as never,
+  ]);
+  const client = (oversized: boolean) => {
+    const read = (async (input: string | URL | Request) => {
+      const { pathname, searchParams } = new URL(String(input));
+      expect(pathname).toBe('/repos/DanAakesen/jarvis/issues/12/timeline');
+      const size = Number(searchParams.get('per_page'));
+      if (oversized && size === 100) return new Response('[]', { headers: { 'content-length': String(5_000_000) } });
+      const page = Number(searchParams.get('page'));
+      return json(entries.slice((page - 1) * size, page * size));
+    }) as typeof fetch;
+    const tokens = { issueForRepositoryRead: async () => 'read-token' } as unknown as GitHubAppTokenIssuer;
+    return createGitHubIssueClient(tokens, read);
+  };
+
+  it.each([['in full pages', false], ['in smaller pages when one is too large', true]])(
+    'keeps comments and label changes in order, read %s', async (_how, oversized) => {
+      await expect(client(oversized).readTimeline!('DanAakesen/jarvis', 12)).resolves.toEqual([
+        { type: 'labeled', label: 'awaiting-test' }, { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
+        { type: 'unlabeled', label: 'awaiting-test' },
+      ]);
+    });
+});
+
 describe('the receipt a comment can carry on top of its words', () => {
   it.each([
     ['text after it closes', '<!-- jarvis-comment:a --> <b>hi</b>'],
