@@ -409,7 +409,10 @@ private final class JarvisGateModel: ObservableObject {
                 JarvisWidgetSnapshotPublisher.shared.invalidate()
                 presentation = .signIn(.idle)
             case .unlocked:
-                if let client { JarvisWidgetSnapshotPublisher.shared.configure(client: client) }
+                if let client {
+                    JarvisWidgetSnapshotPublisher.shared.configure(client: client)
+                    JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
+                }
                 await decideFirstRun()
                 presentation = .unlocked
                 isPrivacyCoverVisible = false
@@ -574,6 +577,7 @@ private final class JarvisGateModel: ObservableObject {
             JarvisNativeAppearance.shared.resetSession()
             JarvisSharedChatDraft.clearAccount()
             JarvisTrainingLocalData.clear()
+            JarvisFactoryVerdicts.shared.clear()
             JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1
@@ -683,6 +687,7 @@ private final class JarvisGateModel: ObservableObject {
             isPrivacyCoverVisible = false
             if let client {
                 JarvisWidgetSnapshotPublisher.shared.configure(client: client)
+                JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
                 JarvisWatchBridge.shared.configure(client: client)
             }
             await registerForNotificationsUnlessFirstRun()

@@ -31,6 +31,8 @@ VISIBLE_COMPONENTS = (
     "JarvisInlineTag", "JarvisOpsOpenCard", "JarvisOpsRow", "JarvisOpsTable", "JarvisFeedbackPair",
     "JarvisFloatingBar", "JarvisFloatingBarTabs", "JarvisFloatingBarMenu", "JarvisSearchBar",
     "JarvisBottomNavigation",
+    # Factory (ScreenPhoneFactory).
+    "JarvisIconTile", "JarvisBreakdownRow", "JarvisStagePips", "JarvisListGroupHeader", "JarvisQueueFlow",
     # First run and the gate (JarvisDesignComponents).
     "JarvisBrandMark", "JarvisGateText", "JarvisLargeButton", "JarvisNote", "JarvisFaceTile", "JarvisPermissionList",
     "JarvisGatePage",

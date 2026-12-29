@@ -738,9 +738,29 @@ struct JarvisDesignGallery: View {
         }
         JarvisCountLink(title: "2 decisions", role: .decision, isEmphasised: true) {}
         JarvisCountLink(title: "26 awaiting test", role: .test) {}
+        factoryRows
         JarvisToast(text: "Task completed", systemImage: "checkmark", actionTitle: "Undo") {}
         JarvisSkeletonLine(width: 220)
         JarvisSkeletonLine(width: 140)
+    }
+
+    // MARK: Factory
+
+    @ViewBuilder private var factoryRows: some View {
+        JarvisListGroupHeader(title: "To test", count: 3, tone: .factory(.test), isExpanded: true) {}
+        JarvisPanel(isFlush: true) {
+            HStack(spacing: 8) {
+                JarvisIconTile(systemImage: "iphone")
+                JarvisStagePips(count: 4, current: 1, isFailing: true)
+            }
+            JarvisBreakdownRow(systemImage: "iphone", title: "iPhone", count: 2, share: 1,
+                               color: design.palette.info) {}
+            JarvisQueueFlow(
+                queued: 5,
+                stages: [JarvisQueueFlow.Stage(id: "coding", title: "Coding", count: 2),
+                         JarvisQueueFlow.Stage(id: "checks", title: "Checks", count: 1, failing: 1)],
+                done: 3, doneTitle: "Done 48 h", accessibilityText: "Sample queue")
+        }
     }
 
     // MARK: Composer (Composer card)

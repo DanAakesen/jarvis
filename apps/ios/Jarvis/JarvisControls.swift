@@ -845,6 +845,8 @@ enum JarvisButtonRole {
     case ghost
     /// Standard with critical text.
     case danger
+    /// The positive fill: a confirmation shown on the button that made it.
+    case positive
 }
 
 /// The text of a labelled control: optional leading icon or progress view, title, optional subtitle and chevron.
@@ -868,7 +870,7 @@ private struct JarvisLabelledContent: View {
     private var ink: Color {
         let palette = design.palette
         switch role {
-        case .primary: return palette.onAccent
+        case .primary, .positive: return palette.onAccent
         case .ghost: return isSelected ? palette.ink : palette.inkMuted
         case .danger: return palette.critical
         case .standard: return palette.ink
@@ -925,6 +927,8 @@ private struct JarvisLabelledContent: View {
                                       startPoint: .top, endPoint: .bottom))
         case .ghost:
             shape.fill(isSelected ? palette.fillSelected : Color.clear)
+        case .positive:
+            shape.fill(palette.positive)
         case .standard, .danger:
             shape.fill(isSelected ? palette.fillSelected : palette.fillControl)
                 .overlay { shape.strokeBorder(palette.line, lineWidth: JarvisControlMetrics.hairline) }

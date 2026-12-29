@@ -1,0 +1,619 @@
+import XCTest
+@testable import JarvisCore
+
+/// Factory test verdicts (#2946). Every request here is scripted; nothing leaves the test.
+@MainActor
+final class FactoryVerdictTests: XCTestCase {
+    // MARK: Builders
+
+    private func steps(_ states: [String]) -> [[String: Any]] {
+        zip(["queued", "coding", "pull_request", "checks", "review", "merged", "released"], states)
+            .map { ["id": $0, "state": $1] }
+    }
+
+    private func item(
+        _ number: Int, tone: String = "needs_dan", awaiting: Bool = true, revision: String? = "r1",
+        area: String? = "iphone", extra: [String: Any] = [:]
+    ) -> [String: Any] {
+        var value: [String: Any] = [
+            "issue": ["number": number, "url": "https://github.com/example/example/issues/\(number)", "title": "Item \(number)"],
+            "tone": tone, "headline": "Headline", "steps": [], "stale": false,
+            "updatedAt": "2026-03-10T12:00:00Z", "evidenceAt": "2026-03-10T12:00:00Z",
+        ]
+        if tone == "needs_dan" {
+            value["action"] = "Try it"
+            value["awaitingTest"] = awaiting
+        }
+        if let revision, tone == "needs_dan", awaiting { value["test"] = ["revision": revision, "try": "Try", "expect": "See"] }
+        if let area { value["area"] = ["name": area, "source": "label"] }
+        value.merge(extra) { _, new in new }
+        return value
+    }
+
+    private func body(
+        _ items: [[String: Any]], project: String = "1", truncated: Bool = false, counts: [String: Int]? = nil,
+        extra: [String: Any] = [:]
+    ) throws -> Data {
+        func count(_ tone: String) -> Int { items.filter { $0["tone"] as? String == tone }.count }
+        let figures = counts ?? [
+            "needsDan": count("needs_dan"), "working": count("working"), "queued": count("queued"), "done": count("done"),
+            "total": items.count, "awaitingTest": items.filter { $0["awaitingTest"] as? Bool == true }.count,
+        ]
+        var value: [String: Any] = [
+            "project": ["id": project, "repo": "example/example"], "generatedAt": "2026-03-10T12:00:00Z",
+            "reason": "request", "stale": false, "doneWindowHours": 48, "counts": figures, "items": items,
+            "truncated": truncated, "drift": [],
+        ]
+        value.merge(extra) { _, new in new }
+        return try JSONSerialization.data(withJSONObject: value)
+    }
+
+    private func report(_ items: [[String: Any]], project: String = "1", truncated: Bool = false,
+                        counts: [String: Int]? = nil, extra: [String: Any] = [:]) throws -> FactoryOverview {
+        try JarvisFactoryClient.parseOverview(
+            HTTPResponse(statusCode: 200, body: try body(
+                items, project: project, truncated: truncated, counts: counts, extra: extra)),
+            projectId: project
+        ).separatingTests()
+    }
+
+    private func store(
+        _ sender: FakeVerdictSender?, storage: any FactoryVerdictStorage = FactoryMemoryVerdictStorage(),
+        sleeper: ManualSleeper = ManualSleeper()
+    ) -> FactoryVerdictStore {
+        let store = FactoryVerdictStore(storage: storage, sleep: { try await sleeper.sleep($0) })
+        if let sender { store.connect(sender) }
+        return store
+    }
+
+    private func eventually(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        for _ in 0..<2_000 where !condition() { await Task.yield() }
+        XCTAssertTrue(condition(), file: file, line: line)
+    }
+
+    // MARK: Contract
+
+    func testBreakdownsComeFromTheServerBeforeTheListIsCutAndAreNeverGuessed() throws {
+        let listed = (1...150).map { item($0, area: $0.isMultiple(of: 2) ? "ios" : "windows") }
+        let counts = ["needsDan": 170, "working": 30, "queued": 0, "done": 0, "total": 200, "awaitingTest": 170]
+        let value = try report(listed, truncated: true, counts: counts, extra: [
+            "testDevices": ["iphone": 90, "windows": 75, "watch": 2, "backend": 1, "other": 2],
+            "workingStages": ["coding": 20, "checks": 6, "review": 3, "release": 1, "other": 0],
+            "workingFailing": ["coding": 0, "checks": 2, "review": 0, "release": 0, "other": 0],
+        ])
+        XCTAssertEqual(value.count(of: .test), 170)
+        XCTAssertEqual(value.deviceCounts?[.iphone], 90)
+        XCTAssertEqual(value.stageCounts?[.checks], 6)
+        XCTAssertEqual(value.failingItemsLabel, "2 items with failing checks")
+
+        // Without the server's counts a cut list claims nothing exact.
+        let bare = try report(listed, truncated: true, counts: counts)
+        XCTAssertNil(bare.deviceCounts)
+        XCTAssertNil(bare.stageCounts)
+        XCTAssertNil(bare.failingItemsLabel)
+        let failing = #"{"number":1,"url":"https://github.com/example/example/pull/1","draft":false,"checks":"failing"}"#
+        let pr = try JSONSerialization.jsonObject(with: Data(failing.utf8))
+        let oneListed = try report(
+            [item(1, tone: "working", area: nil, extra: ["pr": pr])], truncated: true,
+            counts: ["needsDan": 0, "working": 4, "queued": 0, "done": 0, "total": 4])
+        XCTAssertEqual(oneListed.failingItemsLabel, "At least 1 item with failing checks")
+        XCTAssertNil(oneListed.stageCounts)
+
+        // A failing count above its stage is a payload that does not add up.
+        XCTAssertThrowsError(try report([], extra: [
+            "workingStages": ["coding": 0, "checks": 0, "review": 0, "release": 0, "other": 0],
+            "workingFailing": ["coding": 1, "checks": 0, "review": 0, "release": 0, "other": 0],
+        ]))
+    }
+
+    func testAnOlderServerOffersNoVerdictAndAHandledItemIsNeverDoneEarly() throws {
+        let old = try report([item(1, revision: nil)])
+        XCTAssertFalse(old.items[0].canAnswer)
+        XCTAssertEqual(old.deviceCounts, [.iphone: 1])
+
+        let pr: [String: Any] = ["number": 9, "url": "https://github.com/example/example/pull/9", "draft": false,
+                                 "checks": "passing"]
+        let open = steps(["complete", "complete", "complete", "complete", "current", "pending", "pending"])
+        let value = try report([
+            item(2, tone: "working", extra: ["testVerdict": "approved", "pr": pr, "steps": open]),
+            item(3, tone: "working", extra: ["testVerdict": "approved",
+                                             "rollout": ["status": "verified", "basis": "exact", "detail": "Live"]]),
+            item(4, tone: "done", extra: ["testVerdict": "approved"]),
+            item(5, tone: "queued", extra: ["testVerdict": "a-new-word"]),
+        ])
+        let approved = [2, 3, 4].map { number in value.items.first { $0.id == number }?.approvedText }
+        XCTAssertEqual(approved, ["Approved, waiting to merge", "Approved", "Tested by you"])
+        XCTAssertNil(value.items.first { $0.id == 5 }?.verdict)
+        XCTAssertFalse(value.items.contains(where: \.canAnswer))
+        let live = try report([item(6, extra: ["rollout": ["status": "verified", "basis": "exact", "detail": "Live"]])])
+        XCTAssertEqual(live.items[0].approveConsequence,
+                       "Approve records your OK. The issue stays open until delivery is confirmed.")
+        XCTAssertEqual(try report([item(7, extra: ["pr": pr, "steps": open])]).items[0].approveConsequence,
+                       "Approve records your OK. Merging stays with the Orchestrator.")
+    }
+
+    func testDansFeedbackIsShownFromTheServerButNeverKeptOnDisk() async throws {
+        let note = "Synthetic private note"
+        let response = HTTPResponse(statusCode: 200, headers: ["ETag": "\"a\""], body: try body([
+            item(1, tone: "queued", extra: [
+                "testVerdict": "failed", "testFeedback": ["reasons": ["crashes", "unknown_code"], "note": note],
+            ]),
+        ]))
+        let transport = VerdictTransport([.response(response)])
+        let client = try client(transport)
+        guard case .modified(let overview, let validator) = try await client.fetchOverview(projectId: "1", validator: nil)
+        else { return XCTFail("No overview") }
+        XCTAssertNil(validator, "A 304 could not give the note back")
+        let url = try await transport.requests.first.map { $0.url.query() ?? "" }
+        XCTAssertEqual(url, "project=1&include=tests&verdicts=1")
+        XCTAssertEqual(overview.items[0].currentFeedback?.reasons, [.crashes])
+        XCTAssertEqual(overview.items[0].currentFeedback?.note, note)
+
+        let kept = try JSONEncoder().encode(overview)
+        XCTAssertFalse(String(decoding: kept, as: UTF8.self).contains(note))
+        let copy = try JSONDecoder().decode(FactoryOverview.self, from: kept)
+        XCTAssertTrue(copy.withholdsFeedback)
+        XCTAssertEqual(copy.keepingFeedback(of: overview).items[0].testFeedback?.note, note)
+
+        // A later test never shows the old failure.
+        let retest = try report([item(1, revision: "r2", extra: [
+            "testVerdict": "failed", "testFeedback": ["reasons": ["crashes"]],
+        ])])
+        XCTAssertNil(retest.items[0].currentFeedback)
+    }
+
+    // MARK: Request
+
+    private func client(_ transport: VerdictTransport) throws -> JarvisFactoryClient {
+        JarvisFactoryClient(client: try JarvisClient(
+            configuration: JarvisClientConfiguration(
+                baseURL: URL(string: "https://api.example.invalid/api")!,
+                retryPolicy: RetryPolicy(maximumRetries: 1, delay: .zero)),
+            transport: transport, tokenStore: VerdictTokenStore(), accessTokenProvider: VerdictTokenProvider()))
+    }
+
+    private func request(_ verdict: FactoryVerdict, _ draft: FactoryFailureDraft? = nil) -> FactoryVerdictRequest {
+        FactoryVerdictRequest(project: "1", revision: "r1", requestID: UUID(), verdict: verdict, draft: draft)
+    }
+
+    private func receipt(_ request: FactoryVerdictRequest, issue: Int) -> HTTPResponse {
+        HTTPResponse(statusCode: 200, body: Data(#"""
+        {"requestId":"\#(request.requestId)","verdict":"\#(request.verdict.rawValue)","issue":\#(issue),"project":"1"}
+        """#.utf8))
+    }
+
+    func testEachAllowedAnswerSendsItsExactBody() async throws {
+        let answers: [(FactoryVerdictRequest, [String: Any])] = [
+            (request(.approved, FactoryFailureDraft(reasons: [.crashes], note: "ignored")), ["reasons": [String]()]),
+            (request(.failed, FactoryFailureDraft(reasons: [.tooSlow, .notThere])), ["reasons": ["not_there", "too_slow"]]),
+            (request(.failed, FactoryFailureDraft(note: "  It froze.  ")), ["reasons": [String](), "note": "It froze."]),
+            (request(.failed, FactoryFailureDraft(reasons: [.looksWrong], note: "Clipped")),
+             ["reasons": ["looks_wrong"], "note": "Clipped"]),
+        ]
+        for (request, expected) in answers {
+            XCTAssertTrue(request.isValid)
+            let transport = VerdictTransport([.response(receipt(request, issue: 2858))])
+            let answer = try await client(transport).sendVerdict(request, issue: 2858)
+            XCTAssertEqual(answer.requestId, request.requestId)
+            let sent = try await transport.requests
+            XCTAssertEqual(sent.first?.url.path, "/api/factory/issues/2858/verdict")
+            XCTAssertEqual(sent.first?.method, .post)
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(sent.first?.body)) as? [String: Any])
+            XCTAssertEqual(json.removeValue(forKey: "project") as? String, "1")
+            XCTAssertEqual(json.removeValue(forKey: "revision") as? String, "r1")
+            XCTAssertEqual(json.removeValue(forKey: "requestId") as? String, request.requestId)
+            XCTAssertEqual(json.removeValue(forKey: "verdict") as? String, request.verdict.rawValue)
+            XCTAssertEqual(json as NSDictionary, expected as NSDictionary)
+        }
+        XCTAssertFalse(request(.failed, FactoryFailureDraft(note: "   ")).isValid)
+        // A note over the limit is never cut: it is not sent and stays as written.
+        let long = FactoryFailureDraft(reasons: [.crashes], note: String(repeating: "👍", count: 1_001))
+        XCTAssertEqual(long.noteOverflow, 2)
+        XCTAssertEqual(long.trimmedNote, long.note)
+        XCTAssertFalse(long.isSendable)
+        XCTAssertFalse(request(.failed, long).isValid)
+        let outbox = store(FakeVerdictSender())
+        let item = try report([item(1)]).items[0]
+        XCTAssertFalse(outbox.record(.failed, on: item, project: "1", draft: long, isOnline: true))
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), long)
+    }
+
+    /// No automatic retry: a lost first answer must never end up read as "nothing saved".
+    func testEachSendIsOneAttemptAndItsOutcomeIsClassified() async throws {
+        let approved = request(.approved)
+        func status(_ code: Int, _ body: String = "") -> VerdictTransport.Stub {
+            .response(HTTPResponse(statusCode: code, body: Data(body.utf8)))
+        }
+        let cases: [(VerdictTransport.Stub, FactoryVerdictFailure)] = [
+            (status(409, #"{"code":"stale"}"#), .stale), (status(409, #"{"code":"conflict"}"#), .stale),
+            (status(404), .refused), (status(400), .refused), (status(403), .noAccess),
+            (status(503, #"{"code":"unavailable"}"#), .unavailable), (status(503, "upstream reset"), .unconfirmed),
+            (status(502, #"{"code":"unconfirmed"}"#), .unconfirmed), (status(500), .unconfirmed),
+            (.failure(.timedOut), .unconfirmed), (.failure(.network), .unconfirmed), (status(200, "{}"), .unconfirmed),
+        ]
+        for (stub, expected) in cases {
+            let transport = VerdictTransport([stub, .response(receipt(approved, issue: 1))])
+            do {
+                _ = try await client(transport).sendVerdict(approved, issue: 1)
+                XCTFail("Expected \(expected)")
+            } catch let failure as FactoryVerdictFailure {
+                XCTAssertEqual(failure, expected)
+            }
+            let attempts = await transport.requests.count
+            XCTAssertEqual(attempts, 1, "\(expected)")
+        }
+    }
+
+    // MARK: Outbox
+
+    func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
+        let sender = FakeVerdictSender()
+        let sleeper = ManualSleeper()
+        let outbox = store(sender, sleeper: sleeper)
+        let first = try report([item(1), item(2, area: "windows")], extra: [
+            "testDevices": ["iphone": 1, "windows": 1, "watch": 0, "backend": 0, "other": 0],
+        ])
+
+        XCTAssertTrue(outbox.record(.approved, on: first.items[0], project: "1", isOnline: true))
+        XCTAssertFalse(outbox.record(.approved, on: first.items[0], project: "1", isOnline: true))
+        let hidden = first.answering(outbox.entries)
+        XCTAssertEqual(hidden.items(in: .test).map(\.id), [2])
+        XCTAssertEqual(hidden.count(of: .test), 1)
+        XCTAssertEqual(hidden.deviceCounts?[.iphone], 0)
+        let id = try XCTUnwrap(outbox.notice?.undoID)
+        XCTAssertTrue(outbox.undo(id))
+        XCTAssertEqual(first.answering(outbox.entries).count(of: .test), 2)
+        await outbox.waitForSends()
+        var sent = await sender.sent
+        XCTAssertEqual(sent.count, 0, "Undo sends nothing")
+
+        XCTAssertTrue(outbox.record(.approved, on: first.items[0], project: "1", isOnline: true))
+        await sleeper.wait(for: 2)
+        sleeper.fire()
+        await eventually { outbox.entries.first?.phase != .holding }
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .saved }
+        sent = await sender.sent
+        XCTAssertEqual(sent.map(\.issue), [1])
+
+        // A second verdict sends the one still waiting, and leaving the Factory sends the last.
+        XCTAssertTrue(outbox.record(.approved, on: first.items[1], project: "1", isOnline: true))
+        let third = try report([item(3)]).items[0]
+        XCTAssertTrue(outbox.record(.failed, on: third, project: "1",
+                                    draft: FactoryFailureDraft(reasons: [.crashes]), isOnline: true))
+        await outbox.waitForSends()
+        sent = await sender.sent
+        XCTAssertEqual(sent.map(\.issue), [1, 2])
+        outbox.flush()
+        await outbox.waitForSends()
+        sent = await sender.sent
+        XCTAssertEqual(sent.map(\.issue), [1, 2, 3])
+    }
+
+    func testAFailedSaveBringsTheItemAndNoteBackAndRetriesTheSameRequest() async throws {
+        let sender = FakeVerdictSender([.unconfirmed])
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        let draft = FactoryFailureDraft(reasons: [.doesNotWork], note: "Synthetic")
+
+        XCTAssertFalse(outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: false))
+        XCTAssertTrue(outbox.entries.isEmpty)
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft, "Offline keeps what he wrote")
+        XCTAssertTrue(outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: true))
+        outbox.flush()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .unconfirmed }
+        XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 1, "The item is back")
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
+
+        XCTAssertTrue(outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: true))
+        outbox.flush()
+        await outbox.waitForSends()
+        let sent = await sender.sent
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[0].request, sent[1].request, "Saved once, however often it is sent")
+        await eventually { outbox.entries.first?.phase == .saved }
+        XCTAssertEqual(outbox.notice?.text, "Your failed result was saved.", "A receipt is proof")
+    }
+
+    func testAnAnswerThatMayBeSavedIsNeverCalledUnsavedUntilTheReportSettlesIt() async throws {
+        let sender = FakeVerdictSender([.unconfirmed, .unavailable, .stale])
+        let outbox = store(sender)
+        var read = [String]()
+        outbox.onAnswer = { read.append($0) }
+        let value = try report([item(1)])
+        let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        let warning = "Your failed result may still go through. Send it again to check."
+        func send(_ verdict: FactoryVerdict, _ draft: FactoryFailureDraft? = nil) async {
+            outbox.record(verdict, on: value.items[0], project: "1", draft: draft, isOnline: true)
+            outbox.flush()
+            await outbox.waitForSends()
+            await eventually { outbox.entries.first?.phase != .sending }
+        }
+
+        await send(.failed, draft)
+        XCTAssertEqual(read, ["1"], "Read again")
+        await send(.failed, draft)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.phase, .unavailable)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.explanation, warning)
+        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
+
+        // Undo of an opposite answer brings the uncertain one back, with its words.
+        XCTAssertTrue(outbox.record(.approved, on: value.items[0], project: "1", isOnline: true))
+        XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.notice?.undoID)))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.explanation, warning)
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+
+        await send(.approved)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Check again")
+        var sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.verdict), [.failed, .failed, .approved])
+        XCTAssertEqual(sent[0].request, sent[1].request)
+
+        // The server shows an answer later. Without a receipt it may be anyone's, and his words are not on it.
+        outbox.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "failed"])]))
+        XCTAssertNil(outbox.entry(project: "1", issue: 1))
+        XCTAssertEqual(outbox.notice?.text, "Marked failed. Your words are kept here.")
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+
+        // With nothing uncertain, the service's word that it saved nothing is said as it is.
+        let clean = store(FakeVerdictSender([.unavailable]))
+        clean.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        clean.flush()
+        await clean.waitForSends()
+        await eventually { clean.entries.first?.phase == .unavailable }
+        XCTAssertEqual(clean.entry(project: "1", issue: 1)?.problem, "Not saved, try again")
+        XCTAssertEqual(clean.notice?.text, "Jarvis is unavailable. Nothing was saved.")
+        sent = await sender.sent
+        XCTAssertEqual(sent.count, 3)
+    }
+
+    func testAnAnswerLostWithTheAppStaysUncertainAfterRestart() async throws {
+        let gate = ManualSleeper()
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender(gate: gate), storage: storage)
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+
+        let restarted = store(FakeVerdictSender([.unavailable]), storage: storage)
+        await restarted.waitForSends()
+        await eventually { restarted.entries.first?.phase == .unavailable }
+        XCTAssertEqual(restarted.entry(project: "1", issue: 1)?.problem, "Not confirmed")
+        restarted.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "approved"])]))
+        XCTAssertEqual(restarted.notice?.text, "Marked approved.")
+        outbox.clear()
+        gate.fire()
+    }
+
+    private func answered(_ number: Int, _ draft: FactoryFailureDraft?) throws -> FactoryOverview {
+        var extra: [String: Any] = ["testVerdict": "failed"]
+        if let draft { extra["testFeedback"] = ["reasons": draft.reasons.map(\.rawValue), "note": draft.note] }
+        return try report([item(number, tone: "queued", extra: extra)])
+    }
+
+    private func send(
+        _ outbox: FactoryVerdictStore, _ verdict: FactoryVerdict, _ item: FactoryOverviewItem,
+        _ draft: FactoryFailureDraft? = nil
+    ) async {
+        outbox.record(verdict, on: item, project: "1", draft: draft, isOnline: true)
+        outbox.flush()
+        await outbox.waitForSends()
+        await eventually { !outbox.entries.contains { $0.phase == .sending } }
+    }
+
+    func testWordsNothingShowsAsArrivedStayOnThisPhone() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed, .stale]), storage: storage)
+        let value = try report([item(1), item(2)])
+        let a = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic A")
+        let b = FactoryFailureDraft(reasons: [.looksWrong], note: "Synthetic B")
+
+        await send(outbox, .failed, value.items[0], a)
+        await send(outbox, .failed, value.items[0], b)
+        // The first answer, or another device's, is on the issue: B is not, and is not said to be.
+        outbox.reconcile(try answered(1, a))
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), b)
+        XCTAssertEqual(storage.load().compactMap(\.draft), [b], "In the protected file, so a restart keeps it")
+        XCTAssertEqual(outbox.notice?.text, "Marked failed with other feedback. Your words are kept here.")
+
+        // After a restart it prefills and is never sent by itself, also when a newer test is approved.
+        let replay = FakeVerdictSender()
+        let restarted = store(replay, storage: storage)
+        await restarted.waitForSends()
+        XCTAssertEqual(restarted.draft(project: "1", issue: 1), b)
+        await send(restarted, .approved, try report([item(1, revision: "r2")]).items[0])
+        await eventually { restarted.entries.contains { $0.phase == .saved } }
+        let resent = await replay.sent
+        XCTAssertEqual(resent.map(\.request.verdict), [.approved])
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [b])
+        // Only feedback holding the same words shows that they arrived.
+        restarted.reconcile(try answered(1, b))
+        XCTAssertTrue(restarted.keptWords(project: "1", issue: 1).isEmpty)
+    }
+
+    func testOnlyProofOrSignOutRemovesUnconfirmedWords() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed]), storage: storage)
+        let item = try report([item(2)]).items[0]
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, item, words)
+
+        // A list without the item says nothing about delivery.
+        outbox.reconcile(try report([self.item(1)]))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 2)?.phase, .unconfirmed)
+        // A newer test, and an answer that sends no feedback back, keep them.
+        outbox.reconcile(try report([self.item(2, revision: "r2")]))
+        XCTAssertNil(outbox.entry(project: "1", issue: 2))
+        outbox.reconcile(try answered(2, nil))
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 2), [words])
+        outbox.clear()
+        XCTAssertTrue(storage.load().isEmpty, "Sign-out wipes them")
+
+        // The same words on the issue arrived, whoever sent them.
+        let same = store(FakeVerdictSender([.unconfirmed]))
+        await send(same, .failed, item, words)
+        same.reconcile(try answered(2, words))
+        XCTAssertTrue(same.entries.isEmpty)
+        XCTAssertEqual(same.notice?.text, "Marked failed with the same feedback.")
+    }
+
+    func testStaleAndNewRevisionsAreNeverWritten() async throws {
+        let sender = FakeVerdictSender([.stale])
+        let outbox = store(sender)
+        var answered = [String]()
+        outbox.onAnswer = { answered.append($0) }
+        let value = try report([item(1), item(2)])
+
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .stale }
+        XCTAssertEqual(answered, ["1"], "Read again")
+        XCTAssertEqual(outbox.notice?.text, "Changed or already answered. Check it again.")
+
+        // A newer test arrives while a verdict still waits: it is not sent.
+        outbox.record(.approved, on: value.items[1], project: "1", isOnline: true)
+        outbox.reconcile(try report([item(1), item(2, revision: "r2")]))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 2)?.phase, .stale)
+        outbox.flush()
+        await outbox.waitForSends()
+        let sent = await sender.sent
+        XCTAssertEqual(sent.map(\.issue), [1])
+
+        // What the server shows as handled, or no longer lists, is dropped.
+        outbox.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "failed"])]))
+        XCTAssertTrue(outbox.entries.isEmpty)
+    }
+
+    func testALapsedSessionKeepsTheRequestAndSignOutDropsIt() async throws {
+        let gate = ManualSleeper()
+        let slow = FakeVerdictSender(gate: gate)
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(slow, storage: storage)
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+        outbox.disconnect()
+        gate.fire()
+        for _ in 0..<50 { await Task.yield() }
+        XCTAssertEqual(outbox.entries.first?.phase, .sending, "An answer from the old session is not applied")
+
+        // After a restart and sign-in the same request is sent again.
+        let replay = FakeVerdictSender()
+        let restarted = store(replay, storage: storage)
+        await restarted.waitForSends()
+        await eventually { restarted.entries.first?.phase == .saved }
+        let first = await slow.sent
+        let second = await replay.sent
+        XCTAssertEqual(first.first?.request, second.first?.request)
+
+        restarted.clear()
+        XCTAssertTrue(storage.load().isEmpty)
+        let later = FakeVerdictSender()
+        let afterSignOut = store(later, storage: storage)
+        await afterSignOut.waitForSends()
+        let none = await later.sent
+        XCTAssertTrue(none.isEmpty)
+    }
+
+    func testTheOutboxFileRoundTripsAndIsRemovedWhenEmpty() throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString).appendingPathComponent("verdicts.json")
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        let storage = FactoryFileVerdictStorage(file: file)
+        let entry = FactoryVerdictEntry(issue: 1, request: request(.failed, FactoryFailureDraft(note: "x")), phase: .sending)
+        storage.save([entry])
+        XCTAssertEqual(FactoryFileVerdictStorage(file: file).load(), [entry])
+        storage.save([])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+}
+
+private final class ManualSleeper: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: [AsyncStream<Void>.Continuation] = []
+    private var count = 0
+
+    func sleep(_: Duration = .zero) async throws {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        lock.withLock {
+            waiting.append(continuation)
+            count += 1
+        }
+        for await _ in stream { return }
+        throw CancellationError()
+    }
+
+    func wait(for sleeps: Int) async {
+        for _ in 0..<2_000 where lock.withLock({ count < sleeps }) { await Task.yield() }
+    }
+
+    func fire() {
+        let resumed = lock.withLock {
+            defer { waiting = [] }
+            return waiting
+        }
+        resumed.forEach {
+            $0.yield()
+            $0.finish()
+        }
+    }
+}
+
+private actor FakeVerdictSender: FactoryVerdictSending {
+    private(set) var sent: [(issue: Int, request: FactoryVerdictRequest)] = []
+    private var failures: [FactoryVerdictFailure]
+    private let gate: ManualSleeper?
+
+    init(_ failures: [FactoryVerdictFailure] = [], gate: ManualSleeper? = nil) {
+        self.failures = failures
+        self.gate = gate
+    }
+
+    func sendVerdict(_ request: FactoryVerdictRequest, issue: Int) async throws -> FactoryVerdictReceipt {
+        sent.append((issue, request))
+        try? await gate?.sleep()
+        if !failures.isEmpty { throw failures.removeFirst() }
+        return FactoryVerdictReceipt(
+            requestId: request.requestId, verdict: request.verdict, issue: issue, project: request.project)
+    }
+}
+
+private actor VerdictTransport: HTTPTransport {
+    enum Stub: Sendable {
+        case response(HTTPResponse)
+        case failure(HTTPTransportFailure)
+    }
+
+    private var stubs: [Stub]
+    private(set) var requests: [HTTPRequest] = []
+
+    init(_ stubs: [Stub]) { self.stubs = stubs }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        requests.append(request)
+        guard !stubs.isEmpty else { throw HTTPTransportFailure.network }
+        switch stubs.removeFirst() {
+        case .response(let response): return response
+        case .failure(let failure): throw failure
+        }
+    }
+}
+
+private actor VerdictTokenStore: TokenStore {
+    func read() -> String? { nil }
+    func write(_ token: String) {}
+    func delete() {}
+}
+
+private struct VerdictTokenProvider: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "fixture" }
+    func requestSignIn() async {}
+}

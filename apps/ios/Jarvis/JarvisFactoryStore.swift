@@ -2,6 +2,19 @@ import Combine
 import JarvisCore
 import SwiftUI
 
+/// One outbox for the app, so a lapsed session pauses it and sign-out clears it wherever the Factory is.
+@MainActor
+enum JarvisFactoryVerdicts {
+    static let shared = FactoryVerdictStore(storage: storage)
+
+    private static var storage: any FactoryVerdictStorage {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-test-navigation") { return FactoryMemoryVerdictStorage() }
+        #endif
+        return FactoryFileVerdictStorage()
+    }
+}
+
 /// The Factory's reads and where Dan is in it, kept for the session so a return shows what he left while it is read
 /// again. One read per project runs at a time; a new reason during it is met by one more read.
 @MainActor
@@ -23,6 +36,7 @@ final class JarvisFactoryStore: ObservableObject {
     /// A task link whose project could not be found.
     @Published private(set) var unresolvedTaskID: String?
 
+    let verdicts: FactoryVerdictStore
     private var client: JarvisFactoryClient?
     private var loops: [String: Task<Void, Never>] = [:]
     private var generation = UUID()
@@ -30,13 +44,22 @@ final class JarvisFactoryStore: ObservableObject {
     private var placeRevision = 0
     private var accessChanges: AnyCancellable?
 
-    init() {
+    init(verdicts: FactoryVerdictStore = JarvisFactoryVerdicts.shared) {
+        self.verdicts = verdicts
         accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.clear() } }
+        // A confirmed or refused verdict changes what the server says about that project.
+        verdicts.onAnswer = { [weak self] projectID in
+            Task {
+                await JarvisAppCache.invalidate(.factory, scope: "overview:\(projectID)")
+                self?.require(projectID)
+            }
+        }
     }
 
     func clear() {
         generation = UUID()
+        verdicts.disconnect()
         loops.values.forEach { $0.cancel() }
         loops = [:]
         feeds = [:]
@@ -55,11 +78,12 @@ final class JarvisFactoryStore: ObservableObject {
             return
         }
         self.client = client
-        guard client != nil else {
+        guard let client else {
             isLoadingProjects = false
             projectsFailed = true
             return
         }
+        verdicts.connect(client)
         let since = Date()
         refresh(since: since)
         await loadProjects(since: since)
@@ -182,7 +206,8 @@ final class JarvisFactoryStore: ObservableObject {
             .factory, scope: "overview:\(projectID)"
         ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
         var succeeded = false
-        for await update in repository.updates(newerThan: { _ in since }) {
+        // A kept copy leaves Dan's feedback out, so it is asked for again.
+        for await update in repository.updates(newerThan: { $0.withholdsFeedback ? .distantFuture : since }) {
             guard generation == self.generation else { return false }
             switch update {
             case .cached(let value, let isStale):
@@ -190,6 +215,7 @@ final class JarvisFactoryStore: ObservableObject {
                 succeeded = !isStale
             case .fresh(let value):
                 feeds[projectID]?.accept(value)
+                verdicts.reconcile(value)
                 succeeded = true
                 isOffline = false
             case .failed(let error, _):
