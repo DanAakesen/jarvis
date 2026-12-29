@@ -1,93 +1,105 @@
 import JarvisCore
 import SwiftUI
 
-/// Health: today's steps, the week against target and the pages that go deeper. It shows what the iPhone last sent;
-/// a part the snapshot does not carry is left out.
+/// Health: weight, body fat and lean mass with their 30-day lines, steps against today's goal, gym and run this week,
+/// and the two ways to log. It shows what the iPhone last sent; a missing value is a dash, never zero.
 struct WatchHealthPage: View {
     @EnvironmentObject private var connection: WatchConnection
     @State private var attempted = false
     @State private var loading = false
 
+    private var hasData: Bool { connection.snapshot != nil || connection.dashboard?.composition != nil }
+
     var body: some View {
         WatchPage(
-            hasLoaded: connection.snapshot != nil || attempted, isEmpty: connection.snapshot == nil,
+            hasLoaded: hasData || attempted, isEmpty: !hasData,
             isLoading: loading, failure: connection.healthError,
             empty: .empty("No health data yet", message: "Open Jarvis on your iPhone to send today's numbers.",
                           icon: .heart),
             reload: { await load() },
             clear: { attempted = false; loading = false }
         ) {
-            if let health = connection.snapshot {
-                steps(health)
-                week(health)
-                if let daily = health.dailyKcal { WatchFactRow(label: "Active energy today", value: "\(daily) kcal") }
-                if let weekly = health.weeklyKcal { WatchFactRow(label: "Active energy this week", value: "\(weekly) kcal") }
-                WatchSectionLabel(title: "More")
-                link("Workouts", .figureRun, .workouts)
-                link("Log lift", .plusCircle, .logLift)
-                link("Log muscles", .plusCircle, .logSession)
-                link("Manage lifts", .dumbbell, .lifts)
-                link("Body fat", .chartLineUptrendXyaxis, .bodyFat)
+            TimelineView(.everyMinute) { context in
+                VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                    HStack(spacing: WatchDesignMetrics.gap / 2) {
+                        value("Weight", .weight, now: context.date)
+                        value("Fat %", .fat, now: context.date)
+                        value("Lean", .lean, now: context.date)
+                    }
+                    if let health = connection.snapshot { activity(health, now: context.date) }
+                }
             }
+            NavigationLink(value: WatchRoute.logLift) {
+                WatchPillLabel(title: "Log lift", icon: .dumbbell, kind: .go)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("watch.health.logLift")
+            NavigationLink(value: WatchRoute.logSession) {
+                WatchPillLabel(title: "Log muscles", icon: .plus)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("watch.health.logMuscles")
         }
         .navigationTitle("Health")
         .navigationBarTitleDisplayMode(.inline)
         .watchCaptureReady("health")
     }
 
-    @ViewBuilder
-    private func steps(_ health: WatchHealthSnapshot) -> some View {
-        if let steps = health.steps {
-            let now = Date()
-            WatchCard {
-                VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                    HStack(spacing: WatchDesignMetrics.gap) {
-                        JarvisIcon(.figureWalk).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-                        Text("Steps").watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    }
-                    Text(steps.formatted()).watchType(.number).foregroundStyle(WatchColor.ink)
-                    if let goal = health.stepGoal, goal > 0 {
-                        WatchMeter(value: Double(steps), goal: Double(goal), color: WatchColor.data1)
-                        Text("Goal \(goal.formatted())").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                    }
-                    if Calendar.current.isDate(now, inSameDayAs: health.dayStart), !health.stepsAreCurrent(at: now) {
-                        WatchSnapshotAge(date: health.stepsAsOf)
-                    }
-                }
-            }
-            .accessibilityElement(children: .combine)
+    private func value(_ title: String, _ metric: WatchBodyMetric, now: Date) -> some View {
+        let composition = connection.dashboard?.composition
+        let spark = WatchBodySparkline(metric.points(composition), generatedAt: composition?.generatedAt, now: now)
+        let number = spark.map { $0.latest.formatted(.number.precision(.fractionLength(1))) }
+        return VStack(spacing: 2) {
+            Text(title).watchType(.small).foregroundStyle(WatchColor.inkMuted)
+            Text(number ?? "\u{2013}").watchType(.rowTitle).monospacedDigit().foregroundStyle(WatchColor.ink)
+            WatchSparkline(points: spark?.points ?? [])
+                .frame(height: WatchDesignMetrics.sparklineHeight)
         }
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .opacity(spark?.isStale == true ? WatchDesignMetrics.disabledOpacity : 1)
+        .padding(.vertical, WatchDesignMetrics.gap)
+        .padding(.horizontal, WatchDesignMetrics.gap / 2)
+        .frame(maxWidth: .infinity)
+        .background(WatchColor.surfaceRaised, in: RoundedRectangle(cornerRadius: WatchDesignMetrics.tileRadius))
+        .privacySensitive()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(metric.name)
+        .accessibilityValue(number.map { "\($0) \(metric.unit)\(spark?.isStale == true ? ", not current" : "")" }
+            ?? "Unavailable")
     }
 
-    @ViewBuilder
-    private func week(_ health: WatchHealthSnapshot) -> some View {
-        if health.gym != nil || health.runs != nil || health.trainingIncomplete == true {
-            WatchCard {
-                VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                    Text("This week").watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                    if let gym = health.gym { meter("Gym", gym, health.gymGoal, WatchColor.data1) }
-                    if let runs = health.runs { meter("Run", runs, health.runGoal, WatchColor.data2) }
-                    if health.trainingIncomplete == true { WatchNote.trainingNotUpdated }
+    private func activity(_ health: WatchHealthSnapshot, now: Date) -> some View {
+        let steps = Calendar.current.isDate(now, inSameDayAs: health.dayStart) ? health.steps : nil
+        let goal = WatchStepGoal(target: health.stepGoal, weekSteps: health.weekSteps, now: now)
+        let week = [training("Gym", health.gym, health.gymGoal), training("Run", health.runs, health.runGoal)]
+            .compactMap { $0 }.joined(separator: " · ")
+        return WatchCard {
+            VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
+                HStack(alignment: .firstTextBaseline, spacing: WatchDesignMetrics.gap / 2) {
+                    Text(steps.map { $0.formatted() } ?? "\u{2013}").watchType(.headline).monospacedDigit()
+                        .foregroundStyle(WatchColor.ink)
+                    Text(goal.map { "of \($0.today.formatted()) steps" } ?? "steps").watchType(.caption)
+                        .foregroundStyle(WatchColor.inkMuted)
                 }
+                .lineLimit(1).minimumScaleFactor(0.7)
+                if let steps, let goal {
+                    WatchMeter(value: Double(steps), goal: Double(goal.today), color: WatchColor.data1)
+                }
+                if steps != nil, !health.stepsAreCurrent(at: now) {
+                    WatchSnapshotAge(date: health.stepsAsOf)
+                }
+                if !week.isEmpty {
+                    Text(week).watchType(.caption).foregroundStyle(WatchColor.inkMuted)
+                }
+                if health.trainingIncomplete == true { WatchNote.trainingNotUpdated }
             }
         }
-    }
-
-    private func meter(_ title: String, _ count: Int, _ goal: Int?, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(title).watchType(.body).foregroundStyle(WatchColor.ink)
-                Spacer(minLength: WatchDesignMetrics.gap)
-                Text(goal.map { "\(count) of \($0)" } ?? "\(count)").watchType(.time).foregroundStyle(WatchColor.inkMuted)
-            }
-            if let goal, goal > 0 { WatchMeter(value: Double(count), goal: Double(goal), color: color) }
-        }
+        .privacySensitive()
         .accessibilityElement(children: .combine)
     }
 
-    private func link(_ title: String, _ icon: JarvisIconName, _ route: WatchRoute) -> some View {
-        NavigationLink(value: route) { WatchNavRowLabel(title: title, icon: icon) }
-            .buttonStyle(.plain)
+    private func training(_ title: String, _ count: Int?, _ goal: Int?) -> String? {
+        count.map { count in goal.map { "\(title) \(count) of \($0)" } ?? "\(title) \(count)" }
     }
 
     private func load() async {

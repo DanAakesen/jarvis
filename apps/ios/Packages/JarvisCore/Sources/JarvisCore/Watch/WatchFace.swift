@@ -11,8 +11,10 @@ public struct JarvisTaskTodaySummary: Codable, Equatable, Sendable {
     public let completedToday: Int
 
     public init?(date: String, dueToday: Int, overdue: Int, completedToday: Int) {
+        let (left, leftOverflowed) = dueToday.addingReportingOverflow(overdue)
         guard JarvisHealthDays.date(date).map(JarvisHealthDays.string) == date,
-              [dueToday, overdue, completedToday].allSatisfy({ (0...10_000).contains($0) }) else { return nil }
+              [dueToday, overdue, completedToday].allSatisfy({ $0 >= 0 }), !leftOverflowed,
+              !left.addingReportingOverflow(completedToday).overflow else { return nil }
         self.date = date; self.dueToday = dueToday; self.overdue = overdue; self.completedToday = completedToday
     }
 

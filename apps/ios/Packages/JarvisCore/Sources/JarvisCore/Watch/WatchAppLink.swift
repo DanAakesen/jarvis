@@ -2,8 +2,8 @@ import Foundation
 
 /// Navigation only. Opening a capture destination never authorizes a save.
 public enum WatchAppLink: String, CaseIterable, Sendable {
-    case dashboard, chat, tasks, health, agenda, notes, home, dictate, voice
-    case bodyFat = "body-fat"
+    /// `dashboard` is the session at its top; `chat` is the session at its latest message.
+    case dashboard, chat, today, health, notes, dictate, voice
     case logLift = "log-lift"
     case endVoice = "end-voice"
     /// The full text of one Home briefing message; the Smart Stack card names which.
@@ -14,12 +14,9 @@ public enum WatchAppLink: String, CaseIterable, Sendable {
     public init?(url: URL) {
         guard url.scheme?.lowercased() == "jarvis-watch", url.user == nil, url.password == nil,
               url.port == nil, url.fragment == nil,
-              url.path.isEmpty || url.path == "/", let host = url.host?.lowercased() else { return nil }
-        if host == "bodyfat" { self = .bodyFat }
-        else {
-            guard let value = Self(rawValue: host) else { return nil }
-            self = value
-        }
+              url.path.isEmpty || url.path == "/", let host = url.host?.lowercased(),
+              let value = Self(rawValue: host) else { return nil }
+        self = value
         guard url.query == nil || self == .homeMessage else { return nil }
     }
 

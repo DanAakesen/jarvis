@@ -183,11 +183,3 @@ struct WatchSessionLogView: View {
 
     private var summary: String { draft.muscleGroups.map(\.title).joined(separator: ", ") }
 }
-
-struct WatchLogSessionShortcut: View {
-    var body: some View {
-        NavigationLink(value: WatchRoute.logSession) {
-            WatchNewEntryLabel(title: "Log muscles")
-        }.buttonStyle(.plain).accessibilityIdentifier("watch.logSession")
-    }
-}

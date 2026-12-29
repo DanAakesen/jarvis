@@ -101,11 +101,11 @@ final class HeldLinkTests: XCTestCase {
         XCTAssertEqual(held.receive(.voice, access: unknown, now: now), .held)
         XCTAssertEqual(held.accessChanged(WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: false), now: now), .dropped(.voice))
         XCTAssertEqual(held.receive(.logLift, access: WatchLinkGate.access(isSignedOut: true, isSessionConfirmed: true), now: now), .dropped(.logLift))
-        XCTAssertEqual(held.receive(.menu, access: unknown, now: now), .held)
-        XCTAssertEqual(held.movedToBackground(), .dropped(.menu))
+        XCTAssertEqual(held.receive(.today, access: unknown, now: now), .held)
+        XCTAssertEqual(held.movedToBackground(), .dropped(.today))
         XCTAssertFalse(WatchLinkGate.needsGate(.endVoice))
         XCTAssertTrue(WatchLinkGate.needsGate(.voice))
-        XCTAssertTrue(WatchLinkGate.needsGate(.menu))
+        XCTAssertTrue(WatchLinkGate.needsGate(.today))
     }
 
     // MARK: Tapped notifications share the slot and the rules of links.

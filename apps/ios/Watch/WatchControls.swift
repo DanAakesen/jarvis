@@ -46,35 +46,6 @@ struct WatchFactRow: View {
     }
 }
 
-/// A number with a minus button and a plus button: the lift weight, reps and sets.
-struct WatchStepper: View {
-    let title: String
-    let value: String
-    var canDecrease = true
-    var canIncrease = true
-    var isEnabled = true
-    let decrease: () -> Void
-    let increase: () -> Void
-
-    var body: some View {
-        WatchCard {
-            HStack(spacing: WatchDesignMetrics.gap) {
-                WatchRoundButton(icon: .minus, label: "Decrease \(title)", size: WatchDesignMetrics.ringButton,
-                                 isEnabled: isEnabled && canDecrease, action: decrease)
-                VStack(spacing: 0) {
-                    Text(value).watchType(.number).foregroundStyle(WatchColor.ink).lineLimit(1).minimumScaleFactor(0.6)
-                    Text(title).watchType(.label).foregroundStyle(WatchColor.inkMuted)
-                        .lineLimit(1).minimumScaleFactor(0.7)
-                }
-                .frame(maxWidth: .infinity)
-                .accessibilityElement(children: .combine)
-                WatchRoundButton(icon: .plus, label: "Increase \(title)", size: WatchDesignMetrics.ringButton,
-                                 isEnabled: isEnabled && canIncrease, action: increase)
-            }
-        }
-    }
-}
-
 /// A message under a form or a detail: a symbol and a sentence, for a failure or a note.
 struct WatchNote: View {
     enum Kind { case info, caution, critical }
@@ -156,20 +127,6 @@ private struct WatchDismissOnSignOut: ViewModifier {
 
 extension View {
     func watchDismissOnSignOut() -> some View { modifier(WatchDismissOnSignOut()) }
-}
-
-/// The label of a row that starts a new entry: "Log lift", "Log muscles".
-struct WatchNewEntryLabel: View {
-    let title: String
-
-    var body: some View {
-        WatchRow {
-            HStack(spacing: WatchDesignMetrics.gap) {
-                JarvisIcon(.plus).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-                Text(title).watchType(.rowTitle).foregroundStyle(WatchColor.ink)
-            }
-        }
-    }
 }
 
 /// A choice in a short grid that is on or off, such as a muscle group. On shows a check on the accent tint.

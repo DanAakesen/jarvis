@@ -205,10 +205,3 @@ struct WatchLiftCaptureView: View {
         capture.draft.phase == .uncertain ? "Retry save" : "Save"
     }
 }
-struct WatchLogLiftShortcut: View {
-    var body: some View {
-        NavigationLink(value: WatchRoute.logLift) {
-            WatchNewEntryLabel(title: "Log lift")
-        }.buttonStyle(.plain).accessibilityIdentifier("watch.logLift")
-    }
-}

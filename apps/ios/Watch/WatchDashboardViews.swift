@@ -22,15 +22,6 @@ struct WatchSnapshotAge: View {
     }
 }
 
-enum WatchBodyFatSummary {
-    static func trend(_ points: [WatchBodyFatPoint]) -> String {
-        guard points.count > 1, let first = points.first, let last = points.last else { return "One measurement" }
-        let change = last.percent - first.percent
-        if abs(change) < 0.05 { return "Unchanged across \(points.count) measurements" }
-        return "\(change > 0 ? "+" : "−")\(abs(change).formatted(.number.precision(.fractionLength(1)))) percentage points across \(points.count) measurements"
-    }
-}
-
 #if DEBUG
 struct WatchComplicationPreviewView: View {
     @EnvironmentObject private var connection: WatchConnection

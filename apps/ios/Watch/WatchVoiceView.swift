@@ -1,68 +1,120 @@
 import JarvisCore
 import SwiftUI
 
-/// Active live voice: the orb, one real state word, Mute and End. While Jarvis speaks the orb shrinks, the reply
-/// takes the screen and Mute and End become small pills. It replaces the composer while a session is live, so there
-/// is a single place to stop the microphone.
+/// Live voice. Listening and Thinking (and Connecting and Reconnecting) show the orb with what Dan says under it; while
+/// Jarvis speaks the orb shrinks and the reply takes the screen. End sits bottom left and Mute bottom right, where the
+/// session has its mic. With the wrist down the orb is still and dimmed and the words are hidden. A lost iPhone, which
+/// carries voice, has its own screen. There is no menu while a call is live.
 struct WatchVoiceView: View {
     @EnvironmentObject private var model: WatchModel
+    @Environment(\.isLuminanceReduced) private var isDimmed
 
-    private var recovery: String? {
-        model.voiceRecoveryStatus ?? (model.voiceState == "Reconnecting" ? "Network connection lost. Reconnecting…" : nil)
-    }
+    private var recovering: Bool { model.voiceRecoveryStatus != nil || model.voiceState == "Reconnecting" }
     /// Muting is not an orb state: the orb keeps the state it is in and only stops following the microphone.
     private var activity: JarvisOrbActivity {
-        JarvisOrbActivity(watchVoiceStatus: recovery == nil ? model.voiceState : "Reconnecting", isMuted: false)
+        JarvisOrbActivity(watchVoiceStatus: recovering ? "Reconnecting" : model.voiceState, isMuted: false)
     }
     private var label: String {
-        recovery ?? (model.muted ? "Muted" : (model.voiceState.isEmpty ? "Connecting" : model.voiceState))
+        if recovering { return "Reconnecting" }
+        if model.muted { return "Muted" }
+        return model.voiceState.isEmpty || model.voiceID == nil ? "Connecting" : model.voiceState
     }
-    private var isSpeaking: Bool { activity == .speaking }
-    /// Only Jarvis's own message: before the first reply arrives the last message is the user's prompt.
-    private var reply: String? {
-        guard let last = model.messages.last, !last.user, !last.text.isEmpty else { return nil }
-        return last.text
+    private var isSpeaking: Bool { activity == .speaking && !recovering }
+    /// The newest words of this call, and whose they are.
+    private var words: WatchModel.Message? {
+        guard let last = model.messages.last, !model.voiceBaseline.contains(last.id), !last.text.isEmpty else { return nil }
+        return last
     }
-    private var muteTitle: String { model.muted ? "Unmute" : "Mute" }
-    private var muteIcon: JarvisIconName { model.muted ? .micSlashFill : .micFill }
 
     var body: some View {
+        if model.voiceID == nil, !model.startingVoice, model.audioFailure?.phoneLost == true {
+            lost
+        } else {
+            live
+        }
+    }
+
+    private var live: some View {
         VStack(spacing: WatchDesignMetrics.gap) {
             WatchFilamentOrb(activity: activity, isMicMuted: model.muted,
-                             size: isSpeaking ? WatchDesignMetrics.voiceOrbSpeaking : WatchDesignMetrics.voiceOrb)
-            Text(label)
-                .watchType(.state)
-                .foregroundStyle(WatchColor.accentInk)
-                .multilineTextAlignment(.center)
-                .accessibilityLabel("Voice")
-                .accessibilityValue(model.muted ? "Muted, \(recovery ?? model.voiceState)" : label)
+                             size: isSpeaking ? WatchDesignMetrics.voiceOrbSpeaking : WatchDesignMetrics.voiceOrb,
+                             isStill: isDimmed)
             if isSpeaking {
                 ScrollView {
-                    if let reply {
-                        Text(reply)
+                    if !isDimmed, let words, !words.user {
+                        Text(words.text)
                             .watchType(.reply)
                             .foregroundStyle(WatchColor.ink)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .privacySensitive()
                     }
                 }
                 .defaultScrollAnchor(.top)
                 .frame(maxHeight: .infinity)
-                HStack(spacing: WatchDesignMetrics.gap) {
-                    WatchPill(title: muteTitle, icon: muteIcon, isSmall: true) { Task { await model.setMuted() } }
-                    WatchPill(title: "End", icon: .xmark, kind: .stop, isSmall: true) { Task { await model.endVoice() } }
-                }
             } else {
-                Spacer(minLength: 0)
-                HStack(spacing: WatchDesignMetrics.voiceGap) {
-                    WatchRoundButton(icon: muteIcon, label: muteTitle) { Task { await model.setMuted() } }
-                    WatchRoundButton(icon: .xmark, label: "End", kind: .stop) { Task { await model.endVoice() } }
+                if !isDimmed, let words, words.user {
+                    Text(words.text)
+                        .watchType(.caption)
+                        .foregroundStyle(WatchColor.inkMuted)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .truncationMode(.head)
+                        .privacySensitive()
                 }
+                Spacer(minLength: 0)
             }
+            controls
         }
         .padding(.horizontal, WatchDesignMetrics.pagePadding)
+        .opacity(isDimmed ? WatchDesignMetrics.disabledOpacity : 1)
         .watchMotion(.base, value: isSpeaking)
         // The controls sit at the bottom edge, as in the approved view.
         .ignoresSafeArea(.container, edges: .bottom)
-        .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var controls: some View {
+        let size = isSpeaking ? WatchDesignMetrics.voiceSmallButton : WatchDesignMetrics.roundButton
+        return HStack(spacing: WatchDesignMetrics.gap) {
+            WatchRoundButton(icon: .xmark, label: "End voice", kind: .stop, size: size,
+                             identifier: "watch.voice.end") {
+                Task {
+                    if model.startingVoice { await model.cancelVoiceStart() } else { await model.endVoice() }
+                }
+            }
+            .handGestureShortcut(.primaryAction)
+            Text(label)
+                .watchType(.state)
+                .foregroundStyle(WatchColor.accentInk)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(maxWidth: .infinity)
+                .accessibilityLabel("Voice")
+                .accessibilityValue(label)
+            WatchRoundButton(icon: model.muted ? .micSlashFill : .micFill, label: model.muted ? "Unmute" : "Mute",
+                             kind: model.muted ? .on : .plain, size: size, isEnabled: model.voiceID != nil,
+                             identifier: "watch.voice.mute") {
+                Task { await model.setMuted() }
+            }
+        }
+    }
+
+    private var lost: some View {
+        VStack(spacing: WatchDesignMetrics.gap) {
+            WatchFilamentOrb(activity: .offline, size: WatchDesignMetrics.voiceOrb, isStill: true, state: .error)
+            Text("iPhone out of reach").watchType(.state).foregroundStyle(WatchColor.ink)
+                .multilineTextAlignment(.center)
+            Spacer(minLength: 0)
+            WatchPill(title: "Try again", kind: .go, identifier: "watch.voice.retry") {
+                Task { await model.retryAudio() }
+            }
+        }
+        .padding(.horizontal, WatchDesignMetrics.pagePadding)
+        .ignoresSafeArea(.container, edges: .bottom)
+        .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button { model.dismissAudioFailure() } label: { JarvisIcon(.xmark) }
+                    .accessibilityLabel("Back to the conversation")
+            }
+        }
     }
 }

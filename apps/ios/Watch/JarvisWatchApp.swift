@@ -20,9 +20,9 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, startChat, tasks, health, workouts, lifts, agenda, bodyFat, notes, home, homeMessage, logLift, logSession
+    case menu, today, health, notes, agenda, tasks, homeMessage, logLift, logSession
     #if DEBUG
-    case complications, taskDetail, taskEdit, personalNewTask, newLift
+    case complications, taskDetail, taskEdit, personalNewTask
     #endif
 }
 struct WatchRoot: View {
@@ -45,8 +45,8 @@ struct WatchRoot: View {
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("--watch-fixture") else { return }
         var path: [WatchRoute] = []
-        if arguments.contains("--watch-screen=chat") { path = [.chat] }
-        if arguments.contains("--watch-screen=start-chat") { path = [.startChat] }
+        if arguments.contains("--watch-screen=menu") { path = [.menu] }
+        if arguments.contains("--watch-screen=today") { path = [.today] }
         if arguments.contains("--watch-screen=health") { path = [.health] }
         if arguments.contains("--watch-screen=tasks") { path = [.tasks] }
         if arguments.contains("--watch-screen=personal-new-task") ||
@@ -55,14 +55,9 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=task-detail") { path = [.taskDetail] }
         if arguments.contains("--watch-screen=task-edit") { path = [.taskEdit] }
         if arguments.contains("--watch-screen=agenda") { path = [.agenda] }
-        if arguments.contains("--watch-screen=body-fat") { path = [.bodyFat] }
         if arguments.contains("--watch-screen=notes") { path = [.notes] }
-        if arguments.contains("--watch-screen=home") { path = [.home] }
         if arguments.contains("--watch-screen=home-message") { path = [.homeMessage] }
         if arguments.contains("--watch-screen=complications") { path = [.complications] }
-        if arguments.contains("--watch-screen=lifts") { path = [.lifts] }
-        if arguments.contains("--watch-screen=workouts") { path = [.workouts] }
-        if arguments.contains("--watch-screen=new-lift") { path = [.newLift] }
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
         if arguments.contains("--watch-screen=log-session") { path = [.logSession] }
         _path = State(initialValue: path)
@@ -71,31 +66,20 @@ struct WatchRoot: View {
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchHomeView(voiceActive: model.voiceID != nil, returnToTop: returnsToTop)
+            WatchSessionView(pendingDictation: $pendingDictation, returnToTop: returnsToTop) { path.append(.menu) }
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
-                case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
-                case .startChat:
-                    WatchStartChatView(
-                        talk: { path = [.chat]; Task { await model.startVoice() } },
-                        dictate: { path = [.chat]; pendingDictation = true },
-                        openChat: { path = [.chat] }
-                    )
-                    .watchCaptureReady("start-chat")
-                case .health:
-                    WatchHealthPage()
+                case .menu: WatchMenuView().watchCaptureReady("menu")
+                case .today: WatchTasksView(isTodayPage: true)
+                case .health: WatchHealthPage()
                 case .tasks: WatchTasksView()
-                case .workouts: WatchHealthList(lifts: false)
-                case .lifts: WatchHealthList(lifts: true)
                 case .agenda: WatchAgendaView().watchCaptureReady("agenda")
-                case .bodyFat: WatchBodyFatView().watchCaptureReady("body-fat")
                 case .notes: WatchNotesView().watchCaptureReady("notes")
-                case .home: WatchHomeBriefView().watchCaptureReady("home")
                 case .homeMessage:
                     WatchHomeMessageView(opened: linkedMessage).id(linkedMessage).watchCaptureReady("home-message")
                 case .logLift:
                     WatchLiftCaptureView {
-                        path.append(.chat); Task { await model.startVoice() }
+                        path = []; Task { await model.startVoice() }
                     }.watchCaptureReady("log-lift")
                 case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
@@ -103,7 +87,6 @@ struct WatchRoot: View {
                 case .taskDetail: WatchTaskDetailView(task: WatchPreview.captureTask()) { _ in }
                 case .taskEdit: WatchPersonalTaskEditor(task: WatchPreview.captureTask()) { _ in }
                 case .personalNewTask: WatchPersonalTaskEditor { _ in }
-                case .newLift: WatchLiftEditor { }
                 #endif
                 }
             }
@@ -217,28 +200,25 @@ struct WatchRoot: View {
     }
     private func open(_ link: WatchAppLink) {
         switch link {
-        case .dictate: path = [.chat]; pendingDictation = true
-        case .voice: path = [.chat]; Task { await model.startVoice() }
-        case .tasks: path = [.tasks]
+        case .dictate: path = []; pendingDictation = true
+        case .voice: path = []; Task { await model.startVoice() }
+        case .today: path = [.today]
         case .health: path = [.health]
-        case .agenda: path = [.agenda]
-        case .bodyFat: path = [.bodyFat]
         case .notes: path = [.notes]
-        case .home: path = [.home]
         case .homeMessage: path = [.homeMessage]
-        // Home at its top. Nothing starts. It is held to the same rule as the return after an idle pause: a page with
-        // work in progress (an open form, a draft, Voice, a reply on its way) stays exactly as it is, so a tap on the
-        // way past costs nothing.
+        // The session at its orb. Nothing starts. It is held to the same rule as the return after an idle pause: a
+        // page with work in progress (an open form, a draft, Voice, a reply on its way) stays exactly as it is, so a
+        // tap on the way past costs nothing.
         case .dashboard:
             guard WatchGlanceReturn.glanceLink(blockers: glanceBlockers(), isOnHome: path.isEmpty) == .returnToGlance else { return }
             path = []; returnsToTop += 1
         case .logLift: path = [.logLift]
-        case .chat: path = [.chat]
+        case .chat: path = []; model.revealsConversation = true
         case .endVoice: Task { await model.endVoice() }
         }
     }
 
-    /// What is going on that a jump back to the glance would cut off, read from the model and the open pages.
+    /// What is going on that a jump back to the orb would cut off, read from the model and the open pages.
     private func glanceBlockers(conversationMoved: Bool = false) -> WatchGlanceReturn.Blockers {
         WatchGlanceReturn.Blockers(
             voiceActive: model.voiceID != nil, startingVoice: model.startingVoice,
@@ -252,10 +232,10 @@ struct WatchRoot: View {
         glanceReturn.attentionLost(at: Date())
     }
 
-    /// The person looks again. After a long enough pause the glance replaces whatever page was left open, unless
-    /// something is going on there that the return would cut off.
+    /// The person looks again. After a long enough pause the session's orb replaces whatever page was left open,
+    /// unless something is going on there that the return would cut off.
     private func attentionRegained() {
-        let moved = path.last == .chat && model.messages.last?.id != messageAtLeave
+        let moved = path.isEmpty && model.messages.last?.id != messageAtLeave
         guard glanceReturn.attentionRegained(at: Date(), blockers: glanceBlockers(conversationMoved: moved)) == .returnToGlance else { return }
         path = []
         returnsToTop += 1
@@ -280,11 +260,7 @@ struct WatchRoot: View {
             return
         }
         glanceReturn.receivedDestination()
-        path = [.chat]
+        path = []
         Task { await model.openReplyTarget(target) }
-    }
-
-    private func dictate() {
-        Task { await model.startDictation() }
     }
 }

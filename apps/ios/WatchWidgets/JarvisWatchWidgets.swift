@@ -152,14 +152,14 @@ private func circular<Content: View>(
 struct JarvisWatchDateWidget: Widget {
     var body: some WidgetConfiguration {
         circular(WatchComplicationKind.date, name: "Date", description: "The date ringed by today's events.",
-                 link: .agenda) { WatchDateGlance(entry: $0) }
+                 link: .today) { WatchDateGlance(entry: $0) }
     }
 }
 
 struct JarvisWatchTasksWidget: Widget {
     var body: some WidgetConfiguration {
         circular(WatchComplicationKind.tasks, name: "Task ring", description: "Tasks done and left today.",
-                 link: .tasks) { WatchTaskRingGlance(entry: $0) }
+                 link: .today) { WatchTaskRingGlance(entry: $0) }
     }
 }
 
@@ -210,7 +210,7 @@ struct JarvisWatchTodayWidget: Widget {
         StaticConfiguration(kind: WatchComplicationKind.today, provider: WatchProvider()) { entry in
             WatchTodayGlance(entry: entry)
                 .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.agenda.url)
+                .widgetURL(WatchAppLink.today.url)
                 .jarvisSharedThemeProfile()
         }
         .configurationDisplayName("Today")
@@ -244,7 +244,7 @@ struct JarvisWatchNextTaskWidget: Widget {
         StaticConfiguration(kind: WatchComplicationKind.nextTask, provider: WatchNextTaskProvider()) { entry in
             WatchNextTaskCardView(card: entry.card, openCount: entry.openCount)
                 .containerBackground(for: .widget) { Color.clear }
-                .widgetURL(WatchAppLink.tasks.url)
+                .widgetURL(WatchAppLink.today.url)
                 .jarvisSharedThemeProfile()
         }
         .configurationDisplayName("Next task")

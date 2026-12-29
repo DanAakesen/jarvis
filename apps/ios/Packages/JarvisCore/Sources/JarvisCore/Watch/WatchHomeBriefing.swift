@@ -56,9 +56,8 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         switch JarvisHomeBriefingWidgetData.resolve(section, now: now) {
         case .empty:
             return opened == nil ? .empty : .gone(current: nil)
-        case .content(let data, let isStale):
-            // An entry with no visible headline is not a message, as on the glance.
-            let live = isStale ? [] : data.entries.map(message).filter { !$0.headline.isEmpty }
+        case .content:
+            let live = messages(at: now)
             guard !live.isEmpty else { return .notCurrent }
             guard let opened else { return .current(live[0]) }
             guard let match = live.first(where: { $0.ref.id == opened.id }) else { return .gone(current: live[0]) }
@@ -66,6 +65,14 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         case .loading, .error, .offline:
             return .notCurrent
         }
+    }
+
+    /// Every live message in the server's order, for the session's swipeable card. None from a read that failed or is
+    /// overdue. An entry with no visible headline is not a message, as on the glance.
+    public func messages(at now: Date) -> [WatchHomeMessage] {
+        guard case .content(let data, let isStale) = JarvisHomeBriefingWidgetData.resolve(section, now: now),
+              !isStale else { return [] }
+        return data.entries.map(message).filter { !$0.headline.isEmpty }
     }
 
     private func message(_ entry: JarvisHomeBriefingWidgetData.Entry) -> WatchHomeMessage {

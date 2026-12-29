@@ -14,9 +14,11 @@ struct WatchFilamentOrb: View {
     /// Draws one still picture of the state, whatever Appearance > Motion says.
     /// Otherwise the speed follows Appearance > Motion and Reduce Motion, as everywhere else.
     var isStill = false
+    /// Overrides the state derived from `activity`, for the broken orb of a lost iPhone.
+    var state: JarvisFilamentOrbState?
 
     var body: some View {
-        JarvisFilamentOrb(state: Self.state(for: activity), isMicMuted: isMicMuted || activity == .muted,
+        JarvisFilamentOrb(state: state ?? Self.state(for: activity), isMicMuted: isMicMuted || activity == .muted,
                           colors: WatchColor.orb, motionScale: isStill ? 0 : nil, isPaused: isPaused,
                           maximumFramesPerSecond: WatchDesignMetrics.orbFramesPerSecond)
             .frame(width: size, height: size)

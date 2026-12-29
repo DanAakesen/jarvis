@@ -48,9 +48,17 @@ public enum WatchDesignMetrics {
 
     // MARK: Voice
 
-    public static let voiceOrb = 108.0
-    public static let voiceOrbSpeaking = 62.0
-    public static let voiceGap = 18.0
+    public static let sessionOrb = 140.0
+    public static let voiceOrb = 118.0
+    public static let voiceOrbSpeaking = 54.0
+    public static let voiceSmallButton = 36.0
+    /// The small Jarvis mark under the conversation, which also starts voice.
+    public static let markButton = 46.0
+    public static let markImage = 34.0
+    /// How many of the latest messages the session shows under the orb.
+    public static let sessionMessages = 10
+    public static let pageDot = 4.0
+    public static let sparklineHeight = 12.0
     /// The orb is drawn at this many frames a second at most, to spare the battery.
     public static let orbFramesPerSecond = 30.0
 

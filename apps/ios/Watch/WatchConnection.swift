@@ -21,7 +21,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var dashboardError: String?
     /// Why the last health read failed, shown by the Health page; nil after a good read.
     @Published private(set) var healthError: String?
-    @Published private(set) var briefError: String?
     /// Counts sign-outs. Screens that hold values of their own clear them when it changes.
     @Published private(set) var signOutGeneration = 0
     /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
@@ -33,8 +32,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private var pending: [UUID: CheckedContinuation<WatchReply, Error>] = [:]
     private var deadlines: [UUID: Task<Void, Never>] = [:]
     private var dashboardRefreshing = false
-    private var briefRefreshing = false
-    private var cachedBrief: WatchBriefSummary?
     private var cacheGeneration = UUID()
     private var flushingQueue = false
     private var disconnectTask: Task<Void, Never>?
@@ -65,7 +62,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
            data.count <= WatchLimits.payloadBytes,
            let cached = try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: data), cached.version == 1 {
             saveDashboard(cached)
-            cachedBrief = cached.brief
         }
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self; WCSession.default.activate()
@@ -185,21 +181,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard let data = reply.data else { throw WatchFailure.failed }
         return try JSONDecoder().decode(T.self, from: data)
     }
-    /// The Workouts list. When the iPhone could not read Apple Health, what it did read is added to the last complete
-    /// list; `reliable` is false when there is no complete list to add it to.
-    func loadWorkouts() async throws -> (rows: [[String: JSONValue]], incomplete: Bool, reliable: Bool) {
-        let reply = try await request(.init(action: .workouts))
-        guard let data = reply.data else { throw WatchFailure.failed }
-        let rows = try JSONDecoder().decode([[String: JSONValue]].self, from: data)
-        let store = WatchSnapshotStore.appGroup()
-        guard reply.partial == true else {
-            try? store?.save(data, kind: .workouts)
-            return (rows, false, true)
-        }
-        let kept = store?.load(.workouts).flatMap { try? JSONDecoder().decode([[String: JSONValue]].self, from: $0) }
-        let merged = WatchTraining.keeping(kept ?? [], adding: rows, since: WatchTraining.listStart(now: Date()))
-        return (merged, true, kept != nil)
-    }
     func refresh() async {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { return }
@@ -305,11 +286,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         defer { dashboardRefreshing = false }
         let epoch = cacheGeneration
         do {
-            var value: WatchDashboardSnapshot = try await load(.dashboard)
+            let value: WatchDashboardSnapshot = try await load(.dashboard)
             guard epoch == cacheGeneration else { return }
-            if let cachedBrief, value.brief == nil || cachedBrief.generatedAt > value.brief!.generatedAt {
-                value.brief = cachedBrief
-            }
             saveDashboard(value)
             dashboardError = nil
             // Only a dashboard read proves the iPhone's backend session: other replies (health, voice, dictation) can be
@@ -330,25 +308,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     }
     /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
     func sessionNeedsRecheck() { sessionConfirmed = false }
-    func refreshBrief(force: Bool = false) async {
-        guard !briefRefreshing else { return }
-        if !force, let cachedBrief, cachedBrief.isCurrent(at: Date()) { return }
-        briefRefreshing = true
-        defer { briefRefreshing = false }
-        let epoch = cacheGeneration
-        do {
-            let value: WatchBriefSummary = try await load(.brief)
-            guard epoch == cacheGeneration else { return }
-            cachedBrief = value
-            var current = dashboard ?? WatchDashboardSnapshot(now: value.generatedAt)
-            current.brief = value
-            saveDashboard(current)
-            briefError = nil
-        } catch {
-            if (error as? WatchFailure) == .signInRequired { return }
-            briefError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
-        }
-    }
     func loadAgenda(offset: Int = 0) async throws -> WatchAgendaPage {
         try await page(.agenda, options: .init(offset: offset))
     }
@@ -410,9 +369,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard incoming.version == 1 else { return }
         var value = incoming
         if let old = dashboard {
-            let onlyBrief = old.agenda == nil && old.bodyFat == nil && old.todayTasks == nil &&
+            let empty = old.agenda == nil && old.bodyFat == nil && old.todayTasks == nil &&
                 old.upcomingTasks == nil && old.notes == nil && old.composition == nil
-            guard onlyBrief || incoming.generatedAt >= old.generatedAt else { return }
+            guard empty || incoming.generatedAt >= old.generatedAt else { return }
             var retained = false
             if value.agenda == nil, let v = old.agenda { value.agenda = v; retained = true }
             if value.bodyFat == nil, let v = old.bodyFat { value.bodyFat = v; retained = true }
@@ -422,9 +381,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             // Carries its own read time; yesterday's events never go on today's ring.
             if value.composition == nil { value.composition = old.composition }
             if value.dayEvents == nil, value.dayStart == old.dayStart { value.dayEvents = old.dayEvents }
-            if let brief = old.brief, value.brief == nil || brief.generatedAt > value.brief!.generatedAt {
-                value.brief = brief
-            }
             // The Home briefing is replaced, never kept longer than the iPhone says: the copy handed over last wins.
             value.homeBriefing = WatchHomeBriefing.newer(incoming.homeBriefing, old.homeBriefing)
             if retained { value.generatedAt = old.generatedAt }
@@ -452,12 +408,11 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         sessionConfirmed = false
         dashboardError = WatchFailure.signInRequired.message
         healthError = nil
-        briefError = nil
         for id in Array(pending.keys) { complete(id, .failure(WatchFailure.signInRequired)) }
         WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil; cachedBrief = nil
+        snapshot = nil; dashboard = nil
         WatchSnapshotStore.appGroup()?.clear()
         WatchTaskDoneQueue.appGroup()?.clear()
         JarvisSharedThemeProfile.clear()
@@ -565,7 +520,6 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if let dashboardData, dashboardData.count <= WatchLimits.payloadBytes,
                let value = try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: dashboardData) {
                 self.saveDashboard(value)
-                self.cachedBrief = self.dashboard?.brief
             }
         }
     }

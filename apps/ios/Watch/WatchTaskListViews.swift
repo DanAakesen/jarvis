@@ -2,8 +2,9 @@ import Foundation
 import JarvisCore
 import SwiftUI
 
-/// Tasks: Today and Upcoming, the circle that finishes a task, and the task page. The list is read from the iPhone
-/// in up to three pages at a time and replaced whole on every read.
+/// Tasks and the Today page: the circle that finishes a task and the task page. The list is read from the iPhone in up
+/// to three pages at a time and replaced whole on every read. The Today page (`isTodayPage`) puts the next event above
+/// today's tasks and adds tasks at the bottom; the full list keeps Today and Upcoming.
 struct WatchTasksView: View {
     private enum Tab: Hashable { case today, upcoming }
 
@@ -13,6 +14,8 @@ struct WatchTasksView: View {
         let request: WatchRequest
         let version: String
     }
+
+    var isTodayPage = false
 
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.scenePhase) private var scenePhase
@@ -46,16 +49,20 @@ struct WatchTasksView: View {
 
     var body: some View {
         WatchPage(
-            hasLoaded: hasLoaded, isEmpty: tasks.isEmpty && !hasMore, isLoading: loading, failure: failure,
-            loadingTitle: "Loading tasks",
+            hasLoaded: hasLoaded, isEmpty: !isTodayPage && tasks.isEmpty && !hasMore, isLoading: loading,
+            failure: failure, loadingTitle: "Loading tasks",
             empty: .empty("No open tasks", message: "Add one with the plus button.", icon: .checklist),
             reload: { await load() },
             clear: { clearAll() }
         ) {
-            WatchChoiceBar(
-                choices: [(.today, "Today"), (.upcoming, "Upcoming")],
-                selection: $tab, compact: true, counts: tabCounts
-            )
+            if isTodayPage {
+                WatchNextEventRow()
+            } else {
+                WatchChoiceBar(
+                    choices: [(.today, "Today"), (.upcoming, "Upcoming")],
+                    selection: $tab, compact: true, counts: tabCounts
+                )
+            }
             if visible.isEmpty && (tab == .today || undated.isEmpty) && !hasMore {
                 WatchNote(text: tab == .today ? "No open tasks due today" : "No upcoming tasks")
             }
@@ -76,16 +83,24 @@ struct WatchTasksView: View {
                     Task { await load(more: true) }
                 }
             }
+            if isTodayPage {
+                WatchPill(title: "Add task", icon: .plus, kind: .go, isEnabled: !connection.isSignedOut,
+                          identifier: "watch.today.addTask") { showCreate = true }
+                NavigationLink(value: WatchRoute.tasks) { WatchNavRowLabel(title: "Upcoming", icon: .checklist) }
+                    .buttonStyle(.plain)
+            }
             WatchFreshness(date: readAt)
         }
-        .navigationTitle("Tasks")
+        .navigationTitle(isTodayPage ? "Today" : "Tasks")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showCreate = true } label: { WatchAddButtonLabel() }
-                    .buttonStyle(.plain)
-                    .disabled(connection.isSignedOut)
-                    .accessibilityLabel("New task")
+            if !isTodayPage {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showCreate = true } label: { WatchAddButtonLabel() }
+                        .buttonStyle(.plain)
+                        .disabled(connection.isSignedOut)
+                        .accessibilityLabel("New task")
+                }
             }
         }
         .onChange(of: scenePhase) { _, phase in

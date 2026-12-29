@@ -151,9 +151,10 @@ private struct WatchWritePressStyle: ButtonStyle { // design-guard: allow Button
     }
 }
 
-/// A 46 pt round button with a symbol: Mute and End in Voice.
+/// A 46 pt round button with a symbol: Mute, End, the session's keyboard and mic. `on` is the accent fill, for a
+/// mute that is on.
 struct WatchRoundButton: View {
-    enum Kind { case plain, stop }
+    enum Kind { case plain, stop, on }
 
     let icon: JarvisIconName
     let label: String
@@ -165,18 +166,37 @@ struct WatchRoundButton: View {
 
     var body: some View {
         Button(action: action) {
-            JarvisIcon(icon)
-                .font(WatchFonts.icon())
-                .foregroundStyle(WatchColor.ink)
-                .frame(width: size, height: size)
-                .background(kind == .stop ? WatchColor.criticalSoft : WatchColor.fillControl, in: Circle())
-                .contentShape(Circle())
+            WatchRoundLabel(icon: icon, kind: kind, size: size)
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : WatchDesignMetrics.disabledOpacity)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
+    }
+}
+
+/// The look of a round button without the button, for the keyboard, which is the label of a system `TextFieldLink`.
+struct WatchRoundLabel: View {
+    let icon: JarvisIconName
+    var kind: WatchRoundButton.Kind = .plain
+    var size = WatchDesignMetrics.roundButton
+
+    private var fill: Color {
+        switch kind {
+        case .plain: WatchColor.fillControl
+        case .stop: WatchColor.criticalSoft
+        case .on: WatchColor.accent
+        }
+    }
+
+    var body: some View {
+        JarvisIcon(icon)
+            .font(WatchFonts.icon())
+            .foregroundStyle(kind == .on ? WatchColor.onAccent : WatchColor.ink)
+            .frame(width: size, height: size)
+            .background(fill, in: Circle())
+            .contentShape(Circle())
     }
 }
 
@@ -208,23 +228,6 @@ struct WatchCard<Content: View>: View {
             .padding(.bottom, WatchDesignMetrics.cardPaddingBottom)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(WatchColor.surfaceRaised, in: RoundedRectangle(cornerRadius: WatchDesignMetrics.cardRadius))
-    }
-}
-
-/// A small tile in the "All pages" grid.
-struct WatchTile: View {
-    let title: String
-    let icon: JarvisIconName
-
-    var body: some View {
-        HStack(spacing: WatchDesignMetrics.gap) {
-            JarvisIcon(icon).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
-            Text(title).watchType(.label).foregroundStyle(WatchColor.ink).lineLimit(1).minimumScaleFactor(0.8)
-        }
-        .padding(.horizontal, WatchDesignMetrics.rowPaddingHorizontal)
-        .frame(maxWidth: .infinity, minHeight: WatchDesignMetrics.tileHeight, alignment: .leading)
-        .background(WatchColor.fillControl, in: RoundedRectangle(cornerRadius: WatchDesignMetrics.tileRadius))
-        .contentShape(RoundedRectangle(cornerRadius: WatchDesignMetrics.tileRadius))
     }
 }
 
@@ -313,20 +316,6 @@ struct WatchTickCircle: View {
         }
         .frame(width: WatchDesignMetrics.tickCircle, height: WatchDesignMetrics.tickCircle)
         .accessibilityHidden(true)
-    }
-}
-
-/// A count in an accent capsule.
-struct WatchCountBadge: View {
-    let count: Int
-
-    var body: some View {
-        Text("\(count)")
-            .watchType(.label)
-            .foregroundStyle(WatchColor.onAccent)
-            .padding(.horizontal, WatchDesignMetrics.gap)
-            .frame(minWidth: WatchDesignMetrics.tickCircle, minHeight: WatchDesignMetrics.tickCircle)
-            .background(WatchColor.accent, in: Capsule())
     }
 }
 

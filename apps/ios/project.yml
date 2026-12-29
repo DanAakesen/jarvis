@@ -88,6 +88,8 @@ targets:
       - path: Watch
       - path: Jarvis/VoiceAudioEngine.swift
       - path: Jarvis/Fonts
+      # The session's small Jarvis mark.
+      - path: Widgets/Assets.xcassets
     dependencies:
       - package: JarvisCore
         product: JarvisCore

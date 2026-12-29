@@ -52,20 +52,3 @@ extension WatchEntry {
 
     var freshBattery: WatchBatteryReading? { battery.flatMap { $0.isFresh(at: date) ? $0 : nil } }
 }
-
-enum WatchDashboardFormatting {
-    static func day(_ value: String) -> Date? {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: String(value.prefix(10)))
-    }
-    /// "Dec 11" for a `yyyy-MM-dd` day; any other text is shown unchanged.
-    static func dayLabel(_ value: String) -> String {
-        day(value)?.formatted(.dateTime.month(.abbreviated).day()) ?? value
-    }
-    static func percentage(_ value: Double) -> String {
-        value.formatted(.number.precision(.fractionLength(1))) + "%"
-    }
-}

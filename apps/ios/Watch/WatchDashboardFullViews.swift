@@ -1,9 +1,9 @@
 import JarvisCore
 import SwiftUI
 
-// Agenda, Body Fat, Notes and the note reader, the Home brief and Nutrition. Each reads from the iPhone through the
-// shared loaders and `WatchPage`, so each has the same loading, empty, offline, failed and signed-out states, and each
-// drops what it read when the account signs out.
+// Agenda, Notes and the note reader. Each reads from the iPhone through the shared loaders and `WatchPage`, so each
+// has the same loading, empty, offline, failed and signed-out states, and each drops what it read when the account
+// signs out.
 
 private func watchDayTitle(_ day: Date) -> String {
     if day == .distantPast { return "Undated" }
@@ -119,82 +119,6 @@ struct WatchEventDetailView: View {
         .navigationTitle("Event")
         .watchDismissOnSignOut()
         .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-// MARK: - Body fat
-
-struct WatchBodyFatView: View {
-    @EnvironmentObject private var connection: WatchConnection
-    @StateObject private var loader = WatchLoader<[WatchBodyFatPoint]>()
-
-    var body: some View {
-        let points = loader.value ?? []
-        WatchPage(
-            hasLoaded: loader.value != nil, isEmpty: points.isEmpty, isLoading: loader.isLoading,
-            failure: loader.failure,
-            empty: .empty("No measurements", message: "None in the last three months.", icon: .chartLineUptrendXyaxis),
-            reload: { await load() },
-            clear: { loader.clear() }
-        ) {
-            if let latest = points.last {
-                WatchCard {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(WatchDashboardFormatting.percentage(latest.percent))
-                            .watchType(.number).foregroundStyle(WatchColor.ink)
-                        Text("Measured \(WatchDashboardFormatting.dayLabel(latest.date))").watchType(.caption).foregroundStyle(WatchColor.inkMuted)
-                        WatchLineChart(values: points.map(\.percent))
-                            .frame(height: WatchDesignMetrics.dataBarHeight * 3)
-                            .padding(.top, WatchDesignMetrics.gap)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(WatchBodyFatSummary.trend(points))
-                WatchNote(text: WatchBodyFatSummary.trend(points))
-                WatchSectionLabel(title: "Measurements", trailing: "\(points.count)")
-                ForEach(Array(points.reversed())) { point in
-                    WatchRow {
-                        HStack {
-                            Text(WatchDashboardFormatting.dayLabel(point.date)).watchType(.body).foregroundStyle(WatchColor.inkMuted)
-                            Spacer(minLength: WatchDesignMetrics.gap)
-                            Text(WatchDashboardFormatting.percentage(point.percent))
-                                .watchType(.rowTitle).foregroundStyle(WatchColor.ink)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                }
-                WatchFreshness(date: loader.readAt)
-            }
-        }
-        .navigationTitle("Body fat")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func load() async {
-        await loader.load { try await connection.load(.bodyFat) }
-    }
-}
-
-/// A plain line through the values, oldest first, scaled to the range they cover.
-struct WatchLineChart: View {
-    let values: [Double]
-
-    var body: some View {
-        GeometryReader { geometry in
-            let low = values.min() ?? 0
-            let span = max((values.max() ?? 0) - low, 0.1)
-            let step = values.count > 1 ? geometry.size.width / Double(values.count - 1) : 0
-            Path { path in
-                for (index, value) in values.enumerated() {
-                    let point = CGPoint(x: step * Double(index),
-                                        y: geometry.size.height * (1 - (value - low) / span))
-                    if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                }
-            }
-            .stroke(WatchColor.data1, style: StrokeStyle(lineWidth: WatchDesignMetrics.tickLine, lineCap: .round,
-                                                          lineJoin: .round))
-        }
-        .accessibilityHidden(true)
     }
 }
 
@@ -348,58 +272,5 @@ struct WatchNoteReaderView: View {
         }
         .navigationTitle("Note")
         .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-// MARK: - Home brief
-
-struct WatchHomeBriefView: View {
-    @EnvironmentObject private var connection: WatchConnection
-    @State private var attempted = false
-    @State private var loading = false
-    @State private var failure: String?
-
-    var body: some View {
-        let brief = connection.dashboard?.brief
-        let unavailable = brief == nil || brief?.state == "unavailable"
-        WatchPage(
-            hasLoaded: brief != nil || (attempted && failure == nil), isEmpty: unavailable, isLoading: loading,
-            failure: failure, loadingTitle: "Reading your brief",
-            empty: .empty("No brief yet", message: brief?.text ?? "Your Home brief is not ready yet.", icon: .sunrise),
-            reload: { await load() },
-            clear: { attempted = false; failure = nil; loading = false }
-        ) {
-            if let brief, !unavailable {
-                Text(highlighted(brief.fullText ?? brief.text,
-                                 terms: brief.fullText == nil ? brief.highlights : (brief.fullHighlights ?? brief.highlights)))
-                    .watchType(.reply).foregroundStyle(WatchColor.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-                WatchFreshness(date: brief.generatedAt, label: "Generated")
-            }
-        }
-        .navigationTitle("Home brief")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private func highlighted(_ text: String, terms: [String]) -> AttributedString {
-        var result = AttributedString(text)
-        for term in terms where !term.isEmpty {
-            var from = text.startIndex
-            while let found = text.range(of: term, options: .caseInsensitive, range: from..<text.endIndex) {
-                if let target = Range(found, in: result) { result[target].foregroundColor = WatchColor.accentInk }
-                from = found.upperBound
-            }
-        }
-        return result
-    }
-
-    private func load() async {
-        guard !loading else { return }
-        loading = true
-        failure = nil
-        await connection.refreshBrief(force: true)
-        loading = false
-        attempted = true
-        if !Task.isCancelled { failure = connection.briefError }
     }
 }
