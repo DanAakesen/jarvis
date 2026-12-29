@@ -165,7 +165,7 @@ async function currentOwnerMessage(request: FastifyRequest, ownerObjectId: strin
       if (request.jarvisMemorySourceMessageId !== direct.id || !store) {
         throw new ToolRefusal('The current owner request could not be verified. Nothing was changed.');
       }
-      const page = await store.getHistory({ limit: 20 });
+      const page = await store.getHistory({ limit: 20, omitBlocks: true });
       signal.throwIfAborted();
       const latest = page.messages.filter((message) => message.role === 'dan').at(-1);
       const session = await store.getSession(direct.sessionId);

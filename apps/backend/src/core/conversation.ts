@@ -2,14 +2,14 @@ import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-s
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { pcReport, pcTurn, type PcTurn } from '../pc/pc-tools.js';
-import { RecoverableChat } from './recoverable-chat.js';
+import { releaseFinishedReplays, RecoverableChat } from './recoverable-chat.js';
 import { isUiNavigationDraftSaveIntent } from '../ui-navigation/broker.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
 import { registerSseShutdown } from './sse.js';
 import { briefingTurn, BriefingTurnError, type BriefingTurn } from '../home/briefing.js';
 import { homeBriefingRefSchema, type HomeBriefingRef, mailSelectionSchema, type MailSelection } from '@jarvis/contracts';
-import { mailNote } from '../google/mail-selection.js';
-import { bindWindowsTurn, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
+import { bindSelectedMail, mailNote, releaseSelectedMail } from '../google/mail-selection.js';
+import { bindWindowsTurn, releaseWindowsMail, releaseWindowsTurn, windowsOriginSchema, type WindowsOriginInput, type WindowsTurnOrigin } from './windows-origin.js';
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
@@ -389,6 +389,9 @@ const historySchema = {
   additionalProperties: false,
 };
 
+// One History response. It is the largest metadata one reply may store (migration 0175), counted as NVARCHAR.
+const historyPageByteLimit = 8 * 1024 * 1024;
+
 function streamEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
@@ -441,6 +444,14 @@ return {
     });
     const activeTurns = new Map<string, ActiveChatTurn>();
     const recoverableTurns = new Map<string, RecoverableChat>();
+    // A turn whose replay was given up stays in the map, so Stop still answers for it, but it is no longer offered.
+    const attachable = (messageId: string) => recoverableTurns.get(messageId)?.released === false;
+    const trimReplays = () => releaseFinishedReplays(recoverableTurns.values());
+    const replayStream = (turn: RecoverableChat) => {
+      const stream = turn.stream();
+      stream.once('close', trimReplays);
+      return stream;
+    };
     // The turn is named only when the accepted message started one that can still be attached to; a steered message did not.
     const draftAlreadySent = (error: ConversationDraftAlreadySentError) => ({
       error: error.message,
@@ -449,7 +460,7 @@ return {
       sentRevision: error.sentRevision,
       ...(error.messageId === undefined ? {} : { messageId: error.messageId }),
       ...(error.sessionId === undefined ? {} : { sessionId: error.sessionId }),
-      ...(error.messageId !== undefined && recoverableTurns.has(error.messageId) ? { turnId: error.messageId } : {}),
+      ...(error.messageId !== undefined && attachable(error.messageId) ? { turnId: error.messageId } : {}),
       ...(error.sentMessageId === undefined ? {} : { sentMessageId: error.sentMessageId }),
       ...(error.sentSessionId === undefined ? {} : { sentSessionId: error.sentSessionId }),
       // The refused revision was the sent one plus a passage, so only `sentMessageId` holds its words, and the draft moved on.
@@ -471,7 +482,7 @@ return {
       sessionId: outcome.replay.sessionId,
       messageId: outcome.replay.messageId,
       sourceTurnId: outcome.replay.turnId,
-      ...(recoverableTurns.has(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
+      ...(attachable(outcome.replay.turnId) ? { turnId: outcome.replay.turnId } : {}),
     } : {
       error: 'This submission ID was already used for different words. Nothing new was sent.',
       code: 'submission_conflict' as const,
@@ -479,10 +490,11 @@ return {
     };
     // Answered before every other refusal, so a retry after a lost response, a stale target or a finished turn still learns what was
     // accepted. Nothing here compares text with earlier messages: only the client's own ID names an earlier press.
-    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[]) => {
+    const priorSubmission = async (scope: SubmissionScope | undefined, text: string, attachmentIds: readonly string[],
+      mail?: MailSelection) => {
       if (!scope || !text) return undefined;
       const receipt = await app.conversationStore!.readSubmission!(scope.owner, submissionKey(scope.id));
-      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds));
+      const decision = decideSubmission(receipt ?? undefined, submissionPayloadHash(text, attachmentIds, mail));
       return 'accept' in decision ? undefined : submissionAnswer(scope.id, decision);
     };
     // The same answer when the store's own transaction found the ID already used, which only a concurrent request can cause.
@@ -493,8 +505,8 @@ return {
         ? submissionAnswer(scope.id, { conflict: true, reason: error.reason }) : undefined;
     };
     const submissionInput = (scope: SubmissionScope | undefined, kind: SubmissionKind, text: string,
-      attachmentIds: readonly string[], turnId?: string) => scope ? { submission: {
-      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds),
+      attachmentIds: readonly string[], turnId?: string, mail?: MailSelection) => scope ? { submission: {
+      owner: scope.owner, id: submissionKey(scope.id), kind, payloadHash: submissionPayloadHash(text, attachmentIds, mail),
       ...(turnId === undefined ? {} : { turnId }),
     } } : {};
     const ownerStopped = new DOMException('Chat reply was stopped', 'AbortError');
@@ -537,11 +549,11 @@ return {
           required: ['sessionId', 'messageId'], additionalProperties: false } },
       }, async (request, reply) => {
         const turn = recoverableTurns.get(request.params.messageId);
-        if (!turn || turn.sessionId !== request.params.sessionId) {
+        if (!turn || turn.released || turn.sessionId !== request.params.sessionId) {
           return reply.code(404).send({ error: 'This reply cannot be reattached. Check saved conversation and action status before trying again.' });
         }
         return reply.header('Content-Type', 'text/event-stream; charset=utf-8')
-          .header('Cache-Control', 'no-cache, no-transform').header('X-Accel-Buffering', 'no').send(turn.stream());
+          .header('Cache-Control', 'no-cache, no-transform').header('X-Accel-Buffering', 'no').send(replayStream(turn));
       });
     app.post<{ Params: { sessionId: string; messageId: string } }>(
       '/conversation/sessions/:sessionId/turns/:messageId/cancel', {
@@ -694,6 +706,8 @@ return {
         engine?: 'pi';
         windowsOrigin?: WindowsOriginInput;
         mailSelection?: MailSelection;
+        /** The iPhone app names itself for a selected message; Windows names itself through windowsOrigin. */
+        mailSurface?: 'iphone';
         homeBriefingRef?: HomeBriefingRef;
         draftRevision?: number;
         submissionId?: string;
@@ -728,6 +742,7 @@ return {
               required: ['id', 'revision'], additionalProperties: false },
             mailSelection: { type:'object',required:['accountId','threadId','messageId','revision'],additionalProperties:false,
               properties:Object.fromEntries(['accountId','threadId','messageId','revision'].map(key => [key,{type:'string',maxLength:1024}])) },
+            mailSurface: { type: 'string', enum: ['iphone'] },
             draftRevision: draftRevisionSchema,
             submissionId: submissionIdSchema,
             attachmentIds: {
@@ -769,7 +784,8 @@ return {
       const turnStartedAt = performance.now();
       const store = app.conversationStore;
       const submission = submissionScope(request, request.body.submissionId);
-      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? []);
+      const priorTurn = await priorSubmission(submission, request.body.text.trim(), request.body.attachmentIds ?? [],
+        request.body.mailSelection);
       if (priorTurn) return reply.code(409).send(priorTurn);
       const explicitEngine = request.body.engine;
       const origin = request.body.windowsOrigin && request.principal
@@ -829,7 +845,13 @@ return {
           () => !origin || !!app.workspaceCommands.resolveWindowsContextUpdate(origin, request.body.windowsOrigin));
       }
       const selection = request.body.mailSelection;
-      if (selection && (!owner || !piRequested || !app.mailService || !origin || !mailSelectionSchema.safeParse(selection).success)) {
+      // The iPhone names itself instead of a Windows origin. It signs in with its own owner session; one whose connected
+      // stream or snapshot shows a Windows app, browser or other device is refused.
+      const phoneMail = request.body.mailSurface === 'iphone';
+      const onPhone = phoneMail && !request.body.windowsOrigin && !!request.ownerSession && !!owner &&
+        !!app.workspaceCommands.phoneVoiceOrigin(owner, request.ownerSession.id, true)?.ownerSessionId;
+      if ((selection || phoneMail) && (!selection || !owner || !piRequested || !app.mailService || !(phoneMail ? onPhone : origin) ||
+          !mailSelectionSchema.safeParse(selection).success)) {
         return reply.code(409).send({ error: 'Mail selection unavailable', code: 'mail_selection_unavailable' });
       }
       const agent = piRequested ? (app.piAgent ?? createUnconfiguredPiAgent()) : app.conversationAgent;
@@ -915,7 +937,7 @@ return {
           model: null,
           ...(owner && request.body.draftRevision !== undefined && !session.runtimeTest
             ? { draft: draftToSend(app, owner, request.body.draftRevision) } : {}),
-          ...submissionInput(turnSubmission, 'turn', text, attachmentIds),
+          ...submissionInput(turnSubmission, 'turn', text, attachmentIds, undefined, selection),
           ...(sourceItemId === undefined ? {} : { sourceItemId }),
           ...(visualContext ? { visualContext: persistedVisualContext(visualContext) } : {}),
           ...(attachmentIds.length > 0 ? {
@@ -993,6 +1015,7 @@ return {
         app.chatBlocks.discard(sessionId);
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
+        const phoneMailMessages = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
         const readHeader = (name: string): string => {
@@ -1180,6 +1203,11 @@ return {
                   bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request, turnMotion);
                   windowsMessages.add(turnMessageId);
                 }
+                // Only the message that carried the iPhone selection can read it; follow-ups and later turns cannot.
+                if (selection && phoneMail && !isSteering) {
+                  bindSelectedMail(turnMessageId, app.ownerObjectId, { selection, sessionId, active: () => !signal.aborted });
+                  phoneMailMessages.add(turnMessageId);
+                }
                 let uiNavigationContext: string | undefined;
                 let uiDraftCommitToken: string | undefined;
                 let uiDraftCommitSettled = false;
@@ -1254,7 +1282,7 @@ return {
                 }
                 // The rail and other select controls the originating Windows screen lists, so PI can use them too (#2553).
                 const screenNote = [origin ? app.workspaceCommands.windowsScreen(origin) : undefined,
-                  selection && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
+                  selection && origin && !isSteering ? mailNote : undefined].filter(Boolean).join('\n');
                 try {
                 if (boundVisualFrame && !visualCaptionAttempted) await captionFrame();
                 const pc: PcTurn = {};
@@ -1263,6 +1291,7 @@ return {
                   ...(piRequested ? { pcTurn: pc } : {}),
                   ...(origin ? { windowsSurface: origin.surface } : {}),
                   ...(screenNote ? { windowsScreen: screenNote } : {}),
+                  ...(selection && phoneMail && !isSteering ? { mailNote } : {}),
                   ...(uiNavigationContext ? { uiNavigationContext } : {}),
                   ...(turnFastPathNote ? { fastPathNote: turnFastPathNote } : {}),
                   ...(origin?.surface === 'browser' && sharedTab ? { windowsTabShared: true } : {}),
@@ -1482,6 +1511,9 @@ return {
                 });
               }
               activeTurn.consumedThrough = nextFollowUp.message.id;
+              // A follow-up is its own request: a Mail selection ends with the message that carried it.
+              releaseSelectedMail(turnMessageId);
+              releaseWindowsMail(turnMessageId);
               turnMessageId = nextFollowUp.message.id;
               turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
@@ -1616,6 +1648,7 @@ return {
           for (const id of nativeResultMessages) app.nativeResults?.discardTurn(app.ownerObjectId, id);
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
+          for (const id of phoneMailMessages) releaseSelectedMail(id);
           if (request.principal) {
             for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
           }
@@ -1630,10 +1663,11 @@ return {
       }).finally(() => {
         unsubscribeToolProgress();
         app.shutdownConnections.delete(stop);
+        trimReplays();
         const expiry = setTimeout(() => recoverableTurns.delete(userMessage.id), 10 * 60_000);
         expiry.unref();
       });
-      const stream = recovery.stream();
+      const stream = replayStream(recovery);
       const unregisterShutdown = registerSseShutdown(app, reply.raw, () => controller.abort());
       stream.once('close', unregisterShutdown);
       return reply.send(stream);
@@ -1649,6 +1683,10 @@ return {
         const body: unknown = request.body;
         if (body && typeof body === 'object' && 'homeBriefingRef' in body) {
           return reply.code(400).send({ error: 'invalid_briefing_request' });
+        }
+        // Nor can it carry a selected message: dropped silently, the steer would read as being about that email.
+        if (body && typeof body === 'object' && ('mailSelection' in body || 'mailSurface' in body)) {
+          return reply.code(400).send({ error: 'mail_selection_unavailable' });
         }
       },
       schema: {
@@ -2067,6 +2105,7 @@ return {
       const submissionOwner = draftOwner(request);
       const page = await app.conversationStore.getHistory({
         limit,
+        maxBytes: historyPageByteLimit,
         ...(before === undefined ? {} : { before }),
         ...(sessionId || session?.runtimeTest ? { sessionId: resolvedSessionId! } : {}),
         ...(!sourceMessageId && !sessionId ? { excludeRuntimeTests: true } : {}),

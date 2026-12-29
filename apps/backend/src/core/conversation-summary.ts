@@ -78,7 +78,7 @@ export function registerConversationSummaryRoutes(app: FastifyInstance): void {
         store.latest(app.ownerObjectId),
         store.usedSince(app.ownerObjectId),
         app.conversationStore
-          ? app.conversationStore.getHistory({ limit: 1, excludeRuntimeTests: true }).catch(() => null)
+          ? app.conversationStore.getHistory({ limit: 1, excludeRuntimeTests: true, omitBlocks: true }).catch(() => null)
           : Promise.resolve(null),
       ]);
       const latestMessage = latestHistory?.messages.at(-1) ?? null;

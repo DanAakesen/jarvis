@@ -427,7 +427,7 @@ function issueProposal(action: PendingIssueCreation) {
 async function ownerProjectHistory(request: FastifyRequest, source: ConversationMessage): Promise<string[]> {
   const store = request.server.conversationStore;
   if (!store) return [];
-  const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20 });
+  const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 20, omitBlocks: true });
   return page.messages.filter((message) => message.role === 'dan' && message.sessionId === source.sessionId)
     .reverse().map((message) => message.text);
 }

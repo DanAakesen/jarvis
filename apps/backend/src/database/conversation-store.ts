@@ -93,6 +93,7 @@ interface HistoryRow extends MessageRow {
   language: ConversationLanguage;
   interrupted: boolean;
   voice_minutes: number | null;
+  trimmed?: boolean;
 }
 
 // Older Live rows have only the server's speech key. Look up the partial action in the same session,
@@ -1220,16 +1221,40 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset.map((row) => row.text);
     },
 
-    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, excludeLiveTranscripts = false, submissionOwner }) {
+    async getHistory({ limit, before, sessionId, excludeRuntimeTests = false, excludeLiveTranscripts = false, submissionOwner, maxBytes,
+      omitBlocks = false }) {
       if (sessionId !== undefined) validateRuntimeSessionId(sessionId);
       const result = await databaseReadRequest(pool)
         .input('take', sql.Int, limit + 1)
+        .input('maxBytes', sql.BigInt, maxBytes ?? null)
+        .input('omitBlocks', sql.Bit, omitBlocks)
         .input('beforeId', sql.BigInt, before === undefined ? null : BigInt(before))
         .input('sessionId', sql.BigInt, sessionId === undefined ? null : BigInt(sessionId))
         .input('excludeRuntimeTests', sql.Bit, excludeRuntimeTests)
         .input('excludeLiveTranscripts', sql.Bit, excludeLiveTranscripts)
         .input('submissionOwner', sql.UniqueIdentifier, submissionOwner ?? null)
-        .query<HistoryRow>(`DECLARE @history TABLE (
+        .query<HistoryRow>(`DECLARE @page TABLE (id bigint NOT NULL PRIMARY KEY, live_transcript bit NOT NULL, bytes bigint NOT NULL);
+          -- Choose the rows by id and stored size first, so no text or block of a row left out is read.
+          INSERT INTO @page (id, live_transcript, bytes)
+          SELECT TOP (@take) m.id, provenance.live_transcript,
+            CONVERT(bigint, DATALENGTH(m.text)) + COALESCE(DATALENGTH(m.metadata), 0)
+          FROM dbo.messages AS m
+          INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
+          CROSS APPLY (SELECT ${transcriptProjection}) AS provenance
+          WHERE (@beforeId IS NULL OR m.id < @beforeId)
+            AND (@excludeLiveTranscripts = 0 OR provenance.live_transcript = 0)
+            AND ((@sessionId IS NOT NULL AND s.id = @sessionId) OR
+              (@sessionId IS NULL AND (@excludeRuntimeTests = 0 OR NOT EXISTS (
+                SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id))))
+          ORDER BY m.id DESC;
+
+          -- The newest row always stays, so a message is never cut. A NULL limit removes nothing.
+          WITH sized AS (SELECT id, SUM(bytes) OVER (ORDER BY id DESC ROWS UNBOUNDED PRECEDING) AS total,
+              ROW_NUMBER() OVER (ORDER BY id DESC) AS position FROM @page)
+          DELETE FROM @page WHERE id IN (SELECT id FROM sized WHERE position > 1 AND total > @maxBytes);
+          DECLARE @trimmed bit = CASE WHEN @@ROWCOUNT > 0 THEN 1 ELSE 0 END;
+
+          DECLARE @history TABLE (
             id bigint NOT NULL PRIMARY KEY,
             session_id bigint NOT NULL,
             channel nvarchar(16) NOT NULL,
@@ -1245,27 +1270,27 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             at datetime2(7) NOT NULL
           );
           INSERT INTO @history (id, session_id, channel, language, role, live_transcript, source_item_id, text, model, interrupted, voice_minutes, metadata, at)
-          SELECT TOP (@take) m.id, m.jarvis_session_id, s.channel, COALESCE(m.language, s.language) AS language,
-            m.role, provenance.live_transcript, m.source_item_id, m.text, m.model, m.interrupted,
-            voice_usage.voice_minutes, m.metadata, m.at
-          FROM dbo.messages AS m
+          SELECT m.id, m.jarvis_session_id, s.channel, COALESCE(m.language, s.language) AS language,
+            m.role, kept.live_transcript, m.source_item_id, m.text, m.model, m.interrupted,
+            voice_usage.voice_minutes,
+            -- Only the two top-level keys go; a JSON NULL removes a key. Everything else in metadata is kept as stored.
+            -- CK_messages_metadata already guarantees JSON, and ISJSON here would parse every large row a second time.
+            CASE WHEN @omitBlocks = 1 AND (@excludeLiveTranscripts = 0 OR s.channel <> N'voice')
+              THEN JSON_MODIFY(JSON_MODIFY(m.metadata, '$.blocks', NULL), '$.nativeResults', NULL)
+              ELSE m.metadata END,
+            m.at
+          FROM @page AS kept
+          INNER JOIN dbo.messages AS m ON m.id = kept.id
           INNER JOIN dbo.jarvis_sessions AS s ON s.id = m.jarvis_session_id
-          CROSS APPLY (SELECT ${transcriptProjection}) AS provenance
           OUTER APPLY (
             SELECT SUM(u.quantity) AS voice_minutes
             FROM dbo.usage AS u
             WHERE u.jarvis_session_id = s.id AND u.source = N'voice' AND u.metric = N'minutes'
-          ) AS voice_usage
-          WHERE (@beforeId IS NULL OR m.id < @beforeId)
-            AND (@excludeLiveTranscripts = 0 OR provenance.live_transcript = 0)
-            AND ((@sessionId IS NOT NULL AND s.id = @sessionId) OR
-              (@sessionId IS NULL AND (@excludeRuntimeTests = 0 OR NOT EXISTS (
-                SELECT 1 FROM dbo.session_runtime_tests r WHERE r.jarvis_session_id = s.id))))
-          ORDER BY m.id DESC;
+          ) AS voice_usage;
 
           SELECT CONVERT(varchar(20), h.id) AS id,
             CONVERT(varchar(20), session_id) AS session_id, channel, language, role, text, model,
-            interrupted, voice_minutes, metadata, at, live_transcript, source_item_id
+            interrupted, voice_minutes, metadata, at, live_transcript, source_item_id, @trimmed AS trimmed
           FROM @history AS h
           ORDER BY h.id;
 
@@ -1336,8 +1361,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       }>;
       const receiptsByMessage = new Map(receiptRows.map((receipt) => [receipt.message_id, receipt]));
       const quotes = ((result.recordsets[5] ?? []) as LiveSpeechRow[]).flatMap(liveTranscriptQuote);
-      const hasMore = messageRows.length > limit;
-      const pageRows = hasMore ? messageRows.slice(1) : messageRows;
+      // A trimmed page has older rows even when it holds no more than the limit.
+      const overLimit = messageRows.length > limit;
+      const hasMore = overLimit || messageRows[0]?.trimmed === true;
+      const pageRows = overLimit ? messageRows.slice(1) : messageRows;
       const callsByMessage = new Map<string, ConversationToolCall[]>();
       for (const call of toolCallRows) {
         const calls = callsByMessage.get(call.message_id) ?? [];

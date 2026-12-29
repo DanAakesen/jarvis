@@ -456,6 +456,13 @@ export interface ConversationStore {
     readonly excludeLiveTranscripts?: boolean;
     /** The owner's object ID. Only then are the owner's submission receipts attached to their messages; any other caller gets none. */
     readonly submissionOwner?: string;
+    /** Stored text and metadata a page may hold. The newest message always comes whole; `nextCursor` reaches the rest. */
+    readonly maxBytes?: number;
+    /**
+     * For internal readers that never show a reply: SQL leaves out `blocks` and `nativeResults`, which can be megabytes a row.
+     * Voice rows of a continuity read (`excludeLiveTranscripts`) keep theirs: its booking cards and answer markers read them.
+     */
+    readonly omitBlocks?: boolean;
   }): Promise<ConversationHistoryPage>;
   searchMessages?(
     input: ConversationSearchInput,

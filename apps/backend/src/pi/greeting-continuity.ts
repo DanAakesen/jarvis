@@ -1126,7 +1126,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         : Promise.resolve(null),
       options.conversationStore
         ? settleWithinBudget(
-          () => options.conversationStore!.getHistory({ limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true }),
+          () => options.conversationStore!.getHistory({ limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true,
+            omitBlocks: true }),
           signal,
           timeoutMs,
           null,
