@@ -29,6 +29,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
     private static readonly HashSet<string> Browsers =
         new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
+    // A reading of a window, whether its controls or a picture of it, is left behind here when a command is stopped.
+    private readonly StoppableReads _reads = new();
     private readonly UiAutomationExecutor _uiAutomation;
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
@@ -70,8 +72,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         _startApp = startApp ?? StartApp;
         _installedApps = installedApps ?? FindInstalledApps;
         _openableApps = new InstalledAppCache(InstalledAppsFingerprint, _installedApps);
-        _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider());
-        _windowCapture = new WindowCaptureExecutor(capture ?? this);
+        _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider(), null, _reads);
+        _windowCapture = new WindowCaptureExecutor(capture ?? this) { Reads = _reads };
         _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
         _clipboardDispatcher = clipboardDispatcher;
         _windows = windows ?? this;
@@ -311,6 +313,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return dispatcher.InvokeRequired ? (T)dispatcher.Invoke((Func<T>)InvokeAction)! : InvokeAction();
     }
 
+    IntPtr IWindowCaptureProvider.FrontWindow => GetForegroundWindow();
+
     public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
         TakePicture(cancellationToken, withText, heldTabs: null);
 
@@ -407,6 +411,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         cancellationToken.ThrowIfCancellationRequested();
         if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
             throw new WindowCaptureRefusedException("blocked");
+        // The app can take until long after a stop to answer; another window is in front by then.
+        cancellationToken.ThrowIfCancellationRequested();
 
         var handle = GetForegroundWindow();
         if (handle == IntPtr.Zero || IsIconic(handle) || !GetWindowRect(handle, out var rect))
@@ -510,7 +516,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             _ => throw new WindowCaptureRefusedException("not_allowed"),
         };
         WindowCaptureExecutor.SendAt(frame, x, y,
-            WindowsUiAutomationProvider.IsSensitiveControlFocused, this,
+            () => _reads.Run(frame.Identity.Handle, WindowsUiAutomationProvider.IsSensitiveControlFocused,
+                cancellationToken), this,
             () =>
             {
                 var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());

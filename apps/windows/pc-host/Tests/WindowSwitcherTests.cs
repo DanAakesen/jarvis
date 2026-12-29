@@ -1473,7 +1473,7 @@ public sealed partial class WindowSwitcherTests
 
     private sealed class FakePointDesktop : IPointDesktop
     {
-        private static readonly WindowIdentity Target = new(7, 70, 1);
+        public WindowIdentity Target { get; set; } = new(7, 70, 1);
         private (int X, int Y) _cursor;
 
         public IntPtr Foreground { get; set; } = 7;
@@ -2840,6 +2840,11 @@ public sealed partial class WindowSwitcherTests
 
         public Func<bool> Sensitive => sensitive;
 
+        public IntPtr FrontWindow => desktop.Foreground;
+
+        // What happens while the tabs held with a picture are read again.
+        public Action? TabCheck { get; set; }
+
         public List<string?> Values { get; } = [];
 
         public Action<IntPtr, string>? Typed { get; set; }
@@ -2939,9 +2944,17 @@ public sealed partial class WindowSwitcherTests
             picture.SetPixel(399, 299, Icon);
             picture.SetPixel(320, 55, Clock);
             picture.Save(png, ImageFormat.Png);
-            Pictures.Add(png.ToArray());
-            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, Pictures[^1], Seen,
-                WindowCaptureExecutor.PictureWithTabs(holdTabs, WhilePictured), _pointer.LastInput,
+            // The window and its picture are fixed before the app is asked for anything that can take long.
+            var (seen, bytes) = (Seen, png.ToArray());
+            Pictures.Add(bytes);
+            var held = WindowCaptureExecutor.PictureWithTabs(holdTabs, WhilePictured);
+            if (TabCheck is { } check)
+            {
+                var tabs = held;
+                held = () => { check(); return tabs?.Invoke() != false; };
+            }
+            return new WindowCaptureFrame(Application, seen.Handle.ToString(), 100, 200, 800, 600, 400, 300,
+                bytes, seen, held, _pointer.LastInput,
                 withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
                     new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
                 withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
@@ -2953,6 +2966,14 @@ public sealed partial class WindowSwitcherTests
 
         // Dan's mouse and keyboard, as the pointer checks read them.
         public void UseMouse() => _pointer.LastInput++;
+
+        // Another window comes to the front, to be read and clicked.
+        public void Front(WindowIdentity window)
+        {
+            Seen = _pointer.Target = window;
+            _pointer.Foreground = window.Handle;
+            _pointer.Hit = () => window.Handle;
+        }
 
         public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
             CancellationToken cancellationToken) => (Picture(() => HoldTabs(cancellationToken), withText: false),
@@ -3285,9 +3306,87 @@ public sealed partial class WindowSwitcherTests
         if (refusal == "cancelled") Assert.IsAssignableFrom<OperationCanceledException>(ended);
         else Assert.Equal(refusal, (ended as WindowCaptureRefusedException)?.Code);
         Assert.Equal(refusal is null ? 1 : 0, sent);
-        // Neither picture is kept, however the click ended.
+        // Neither picture is kept, however the click ended. A stopped one is let go by the thread still reading it.
         Assert.Equal(2, input.Pictures.Count);
-        Assert.All(input.Pictures, bytes => Assert.All(bytes, value => Assert.Equal(0, value)));
+        Assert.True(SpinWait.SpinUntil(() => input.Pictures.All(bytes => bytes.All(value => value == 0)),
+            TimeSpan.FromSeconds(5)));
+    }
+
+    // A frozen app is read only to look: Stop ends the command, the next window is served, and what the frozen one
+    // says later publishes and sends nothing.
+    [Theory]
+    [InlineData("picture")]
+    [InlineData("words")]
+    [InlineData("comparison")]
+    [InlineData("before input")]
+    public async Task StopLeavesAFrozenAppsPictureOrTabCheckBehind(string stalled)
+    {
+        var frozenApp = _desktop.Add(7, "Frozen", "editor", processId: 70);
+        var healthy = _desktop.Add(8, "Healthy", "editor", processId: 80);
+        _desktop.Foreground = frozenApp;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var left = new ManualResetEventSlim();
+        var frozen = false;
+        void Stall()
+        {
+            if (!Volatile.Read(ref frozen)) return;
+            entered.Set();
+            release.Wait();
+            left.Set();
+        }
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            WhilePictured = () => { if (stalled != "before input") Stall(); },
+        };
+        if (stalled == "before input") input.TabCheck = Stall;
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments, CancellationToken stop = default) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+                new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop));
+        Task<JsonElement> Point(string command, JsonElement read, CancellationToken stop = default) => Run(command,
+            command == "click_point"
+                ? new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, confirmed = false }
+                : new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, direction = "down" },
+            stop);
+        // The command runs away from the test's thread, as the frozen app would hold it.
+        async Task Stopped(Func<CancellationToken, Task<JsonElement>> command)
+        {
+            using var stop = new CancellationTokenSource();
+            var running = Task.Run(() => command(stop.Token));
+            if (!entered.IsSet) Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            stop.CancelAfter(50);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        var earlier = stalled is "comparison" or "before input" ? await Run("window_capture", new { }) : default;
+        frozen = true;
+        if (stalled == "comparison") await Stopped(stop => Point("click_point", earlier, stop));
+        else if (stalled == "before input") await Stopped(stop => Point("scroll_point", earlier, stop));
+        else
+        {
+            var read = stalled == "words" ? "window_text" : "window_capture";
+            await Stopped(stop => Run(read, new { }, stop));
+            // Asked again while still frozen, it is waited for, not read a second time.
+            var readings = input.Pictures.Count;
+            await Stopped(stop => Run(read, new { }, stop));
+            Assert.Equal(readings, input.Pictures.Count);
+        }
+        frozen = false;
+
+        _desktop.Foreground = healthy;
+        input.Front(_desktop.Describe(healthy)!.Identity);
+        await Point("click_point", await Run("window_capture", new { }));
+        var next = await Run("window_capture", new { });
+        release.Set();
+        Assert.True(left.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => input.Pictures.All(bytes => bytes.All(value => value == 0)),
+            TimeSpan.FromSeconds(5)));
+        await Point("click_point", next);
+
+        // Only the healthy window's two clicks.
+        Assert.Equal(2, sent);
     }
 
     [Fact]

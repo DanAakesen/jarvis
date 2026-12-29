@@ -73,9 +73,10 @@ once for the tab controls on it. All of this shares the tab search's half second
 that time, only the window's title is held for it. A window that has not answered one of these requests is not asked
 again until it does, while other windows still are, with at most four unanswered at once.
 
-A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
-at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read
-again until it answers, and at most four frozen windows are waited on; other windows work as usual.
+A frozen app can hold a reading or a picture for as long as it stays frozen. Stop, or the 14-second command limit, ends
+the command at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. This includes
+the checks a click makes of the window right before it is sent. That window is not read again until it answers, and at
+most four frozen windows are waited on; other windows work as usual.
 
 To see where a slow launch spent its time, read `%LOCALAPPDATA%\Jarvis\PcHost\launch-timing.log`. Each confirmed
 launch adds one line with the UTC time the helper took it up and the milliseconds until the app was found

@@ -95,7 +95,7 @@ public sealed class UiAutomationExecutor
     private const int MaxElements = 100;
     private readonly IUiAutomationProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
-    private readonly StoppableReads _reads = new();
+    private readonly StoppableReads _reads;
     private volatile SnapshotState? _snapshot;
 
     public UiAutomationExecutor(IUiAutomationProvider provider)
@@ -103,10 +103,12 @@ public sealed class UiAutomationExecutor
     {
     }
 
-    internal UiAutomationExecutor(IUiAutomationProvider provider, Func<DateTimeOffset>? clock)
+    internal UiAutomationExecutor(IUiAutomationProvider provider, Func<DateTimeOffset>? clock,
+        StoppableReads? reads = null)
     {
         _provider = provider ?? throw new ArgumentNullException(nameof(provider));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _reads = reads ?? new StoppableReads();
     }
 
     internal static TimeSpan DefaultSnapshotLifetime => SnapshotLifetime;

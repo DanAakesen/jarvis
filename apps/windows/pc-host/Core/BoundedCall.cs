@@ -9,7 +9,8 @@ internal sealed class StoppableReads
     private readonly Lock _gate = new();
     private readonly Dictionary<IntPtr, Task> _out = [];
 
-    public T Run<T>(IntPtr window, Func<T> read, CancellationToken cancellationToken)
+    // What a read left behind by a stop still returns is handed to abandoned, to be let go of.
+    public T Run<T>(IntPtr window, Func<T> read, CancellationToken cancellationToken, Action<T>? abandoned = null)
     {
         while (true)
         {
@@ -23,9 +24,18 @@ internal sealed class StoppableReads
             }
             if (reading is not null)
             {
-                var result = reading.WaitAsync(cancellationToken).GetAwaiter().GetResult();
-                cancellationToken.ThrowIfCancellationRequested();
-                return result;
+                try
+                {
+                    var result = reading.WaitAsync(cancellationToken).GetAwaiter().GetResult();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return result;
+                }
+                catch (OperationCanceledException) when (abandoned is not null)
+                {
+                    _ = reading.ContinueWith(late => abandoned(late.Result),
+                        TaskContinuationOptions.OnlyOnRanToCompletion);
+                    throw;
+                }
             }
             Task.WhenAny(busy!).Wait(cancellationToken);
         }

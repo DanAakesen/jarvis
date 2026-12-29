@@ -65,6 +65,8 @@ public sealed record WindowTextResult(
 
 public interface IWindowCaptureProvider
 {
+    // The window a picture would be of, asked without waiting for its app.
+    IntPtr FrontWindow => default;
     WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false);
     // A second picture, only to compare with the first one and never sent, at its size. It is taken around the tabs
     // that one held, when it held any.
@@ -107,11 +109,16 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private SnapshotState? _snapshot;
 
+    // Shared with the control readings, so a window has one read out whichever kind it is.
+    internal StoppableReads Reads { get; init; } = new();
+
     public WindowCaptureResult Capture(CancellationToken cancellationToken, bool withText = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _snapshot = null;
-        var frame = provider.Capture(cancellationToken, withText);
+        // The window is read where a stop can leave it behind. Only this call publishes what it saw.
+        var frame = Reads.Run(provider.FrontWindow, () => provider.Capture(cancellationToken, withText),
+            cancellationToken, late => { if (late is not null) Array.Clear(late.Png); });
         if (frame is null) throw new WindowCaptureRefusedException("not_found");
 
         try
@@ -141,7 +148,9 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _snapshot = null;
-        if (provider.ReadText(cancellationToken) is not var (frame, words))
+        var read = Reads.Run(provider.FrontWindow, () => provider.ReadText(cancellationToken), cancellationToken,
+            late => { if (late is { } found) Array.Clear(found.Frame.Png); });
+        if (read is not var (frame, words))
             throw new WindowCaptureRefusedException("not_found");
         try
         {
@@ -185,10 +194,19 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             throw new WindowCaptureRefusedException("not_allowed");
 
         _snapshot = null;
+        var handle = snapshot.Frame.Identity.Handle;
         // Every click is compared with a second picture; a scroll only after a picture with words.
         if (action == WindowPointAction.Click || snapshot.Ocr is not null)
-            RequireSamePoint(snapshot, x, y, expectedLabel, cancellationToken);
-        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
+            Reads.Run(handle, () =>
+            {
+                RequireSamePoint(snapshot, x, y, expectedLabel, cancellationToken);
+                return true;
+            }, cancellationToken);
+        // The tabs are read once more right before the input, where a stop can leave that behind as well.
+        var frame = snapshot.Frame.SameTabs is { } sameTabs
+            ? snapshot.Frame with { SameTabs = () => Reads.Run(handle, sameTabs, cancellationToken) }
+            : snapshot.Frame;
+        provider.ActAt(frame, x, y, action, cancellationToken, stillTargeted);
     }
 
     // A tab, a view or just two icons can switch in place without any user input. The second picture is only a
