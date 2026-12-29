@@ -309,7 +309,7 @@ final class LiveEntryLoopbackTests: XCTestCase {
         let first = try await live(rig)
         let firstMedia = rig.media
         rig.session.setDraft("Book a table for two.")
-        _ = try XCTUnwrap(rig.session.sendTyped())
+        let firstPress = try XCTUnwrap(rig.session.sendTyped())
         _ = try await rig.untilHost("the first press to be stored") { $0.messages.count == 1 }
         await rig.within("its receipt") { rig.session.typedHolds.isEmpty }
         rig.session.setMuted(true)
@@ -344,15 +344,43 @@ final class LiveEntryLoopbackTests: XCTestCase {
 
         await rig.within("typing to be announced again") { rig.session.typed.isAvailable }
         rig.session.setDraft("Make it three.")
-        _ = try XCTUnwrap(rig.session.sendTyped())
-        let followed = try await rig.untilHost("the follow-up to be stored") { $0.messages.count == 2 }
-        XCTAssertEqual(followed.messages.map(\.sessionId), [first.jarvisSessionId, first.jarvisSessionId])
-        XCTAssertEqual(followed.messages.map(\.text), ["Book a table for two.", "Make it three."], "nothing sent twice")
+        let secondPress = try XCTUnwrap(rig.session.sendTyped())
+        XCTAssertNotEqual(secondPress, firstPress)
+        // Dan's own rows are counted: the host may add a note that the cut-off first press is unconfirmed, and that is no request.
+        let dans: (HostSnapshot) -> [HostSnapshot.Message] = { $0.messages.filter { $0.role == "dan" } }
+        func assertHistory(_ host: HostSnapshot, line: UInt = #line) {
+            let presses = dans(host)
+            XCTAssertEqual(presses.map(\.sessionId), [first.jarvisSessionId, first.jarvisSessionId], line: line)
+            XCTAssertEqual(presses.map(\.text), ["Book a table for two.", "Make it three."], "nothing sent twice", line: line)
+            XCTAssertEqual(presses.map(\.submissionId), [firstPress, secondPress], "each under its own press id, in order", line: line)
+            XCTAssertEqual(presses.map(\.kind), ["voice", "voice"], line: line)
+            XCTAssertEqual(Set(host.messages.map(\.id)).count, host.messages.count, line: line)
+            XCTAssertEqual(Set(host.messages.map(\.sessionId)), [first.jarvisSessionId], "one conversation", line: line)
+            let notes = host.messages.filter { $0.role != "dan" }
+            XCTAssertLessThanOrEqual(notes.count, 1, "\(notes)", line: line)
+            for note in notes {
+                XCTAssertEqual(note.role, "jarvis", line: line)
+                XCTAssertNil(note.submissionId, "not another request", line: line)
+                XCTAssertNil(note.kind, line: line)
+                XCTAssertEqual(note.sourceItemId, "typed-answer:\(presses.first?.id ?? "-")", "the unfinished first press's reply", line: line)
+                XCTAssertEqual(
+                    note.text,
+                    "The connection dropped before I could confirm how this ended. If it was something to change or send, check it before asking again.",
+                    "it claims no result", line: line)
+            }
+        }
+        let followed = try await rig.untilHost("the follow-up to be stored") { dans($0).count == 2 }
+        assertHistory(followed)
 
         // End it, so the host is not left holding a live call when it is reset for the next test.
         rig.call.hangUp()
         await rig.within("the retry to end") { rig.session.phase == .ended }
-        _ = try await rig.untilHost("the conversation to be ended") { $0.conversationsEnded == 1 }
+        let ended = try await rig.untilHost("the conversation to be ended") { $0.conversationsEnded == 1 }
+        assertHistory(ended)
+        XCTAssertEqual(ended.grants.map(\.jarvisSessionId), [first.jarvisSessionId, first.jarvisSessionId], "two grants, one session")
+        XCTAssertEqual(ended.conversationsCreated, 1)
+        XCTAssertEqual(ended.foundryCreates, 2)
+        XCTAssertEqual(ended.workTurnsStarted, 2, "each press ran once")
     }
 
     func testAReturnToAConversationTheHostNoLongerHoldsStartsNothingAndOffersTheWordsToItsChat() async throws {
