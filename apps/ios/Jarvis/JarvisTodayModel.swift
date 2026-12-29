@@ -162,17 +162,19 @@ final class JarvisTodayModel: ObservableObject {
     // MARK: Loading
 
     /// Reads through the repositories: cached cards show at once and only stale ones refresh. `force` (retry)
-    /// refreshes every card.
-    func refresh(force: Bool = false) async {
+    /// refreshes every card. `opening` hears what the tasks, steps and their counts answered.
+    func refresh(force: Bool = false, opening: JarvisOpeningReporter? = nil) async {
         now = dependencies.now()
         if let fixture = dependencies.fixture {
             apply(fixture)
+            reportTasks(to: opening)
+            reportSteps(to: opening)
             await (force ? briefing.reload() : briefing.ensure())
             return
         }
         async let loadedSleepGoal: Void = loadSleepGoal()
-        async let loadedTasks: Void = loadTasks(force: force)
-        async let loadedSteps: Void = loadSteps()
+        async let loadedTasks: Void = loadTasks(force: force, reportingTo: opening)
+        async let loadedSteps: Void = loadSteps(reportingTo: opening)
         async let loadedWorkouts: Void = loadWorkouts()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = refreshEnergy()
@@ -182,6 +184,55 @@ final class JarvisTodayModel: ObservableObject {
         _ = await (loadedTasks, loadedSteps, loadedWorkouts, loadedSleep, loadedEnergy,
                    loadedBriefing, loadedSleepGoal)
         if !Task.isCancelled { lastLoadedAt = dependencies.now() }
+    }
+
+    private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?) async {
+        await loadTasks(force: force)
+        if !Task.isCancelled { reportTasks(to: opening) }
+    }
+
+    private func loadSteps(reportingTo opening: JarvisOpeningReporter?) async {
+        await loadSteps()
+        if !Task.isCancelled { reportSteps(to: opening) }
+    }
+
+    /// The tasks tick and due count; a list the server cut short gives no count.
+    private func reportTasks(to opening: JarvisOpeningReporter?) {
+        guard let status = Self.openingStatus(taskData) else { return }
+        if !isFixture, status == .fresh || status == .unavailable {
+            let memory = JarvisOpeningMemory()
+            memory.record(.tasks, connected: status == .fresh)
+            memory.record(.vault, connected: status == .fresh)
+        }
+        var due: Int?
+        if let data = taskData.value, data.total <= data.tasks.count {
+            let groups = JarvisNotesLogic.taskGroups(data.tasks, today: data.today)
+            due = groups.overdue.count + groups.today.count
+        }
+        opening?.step(.tasks, status, count: due)
+    }
+
+    /// The Health tick and today's steps. Zero steps says nothing: HealthKit answers that when reading is refused.
+    private func reportSteps(to opening: JarvisOpeningReporter?) {
+        guard let status = Self.openingStatus(steps) else { return }
+        let today = steps.value.map { $0.daily[timeCalendar.startOfDay(for: now)] ?? $0.hourly.reduce(0, +) }
+        if !isFixture {
+            if let today, today > 0, status == .fresh { JarvisOpeningMemory().record(.health, connected: true) }
+            if status == .unavailable { JarvisOpeningMemory().record(.health, connected: false) }
+        }
+        opening?.step(.health, status, count: today)
+    }
+
+    /// What a block's last read answered; nil while it has not answered yet.
+    private static func openingStatus<Value: Equatable>(
+        _ section: JarvisTodaySection<Value>
+    ) -> JarvisOpeningStepStatus? {
+        guard !section.isLoading else { return nil }
+        return switch section.failure {
+        case nil: section.value == nil ? nil : .fresh
+        case .unavailable?: .unavailable
+        case .offline?, .failed?: .failed
+        }
     }
 
     private func loadSleepGoal() async {

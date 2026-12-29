@@ -1,14 +1,6 @@
 import JarvisCore
 import SwiftUI
 
-private enum JarvisOpeningMetrics {
-    static let openingBarCycle: Double = 1.5
-    static let barWidth: CGFloat = 120
-    static let barHeight: CGFloat = 3
-    /// The fill of a bar that reports no progress: the share of the track the travelling segment covers.
-    static let segmentFraction = 0.36
-}
-
 /// The quick off switch for the cold-start opening screen: Settings > General > Opening screen, or the
 /// `--no-opening` launch argument in debug builds.
 enum JarvisOpening {
@@ -22,89 +14,249 @@ enum JarvisOpening {
     }
 }
 
-/// The cold-start opening screen (ScreenPhoneFirstRun): the logo, the name, a thin bar and one caption on the flat page.
-/// It never touches the microphone and never claims progress it cannot measure.
-struct JarvisOpeningView: View {
-    var progress: JarvisOpeningProgress = .indeterminate
-    /// Holds the bar still while the app is inactive or the screen is covered.
-    var isPaused = false
-    /// True while the opening fades out on genuine readiness: an unmeasured bar stops rather than imply completion.
-    var isFinishing = false
+/// Where the shell and Home say what their own cold-start reads answered. It exists only while the opening is up.
+@MainActor
+final class JarvisOpeningReporter {
+    var onStep: ((JarvisOpeningStep, JarvisOpeningStepStatus, Int?) -> Void)?
+    var onRouteAway: (() -> Void)?
+    /// Home's card outlines in screen coordinates, which the burst flies to.
+    private(set) var cardFrames: [String: CGRect] = [:]
 
-    var body: some View {
-        JarvisGatePage {
-            JarvisThemeVStack(spacing: .small) {
-                Spacer(minLength: 0)
-                JarvisBrandMark()
-                JarvisGateText("Jarvis", .title)
-                JarvisActivityBar(progress: isFinishing && progress.fraction != nil ? .measured(1) : progress, isPaused: isPaused || isFinishing)
-                    .frame(width: JarvisOpeningMetrics.barWidth, height: JarvisOpeningMetrics.barHeight)
-                    .jarvisPadding(.top, .large)
-                Spacer(minLength: 0)
-            }
-        } actions: {
-            JarvisGateText(JarvisOpeningCopy.caption, .small)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(JarvisNotesLocalization.string(.openingLabel))
-        .accessibilityValue(progress.percent.map {
-            String(format: JarvisNotesLocalization.string(.openingProgressValue), $0)
-        } ?? "")
-        .accessibilityAddTraits(.updatesFrequently)
-        .accessibilityIdentifier("opening.screen")
+    func step(_ step: JarvisOpeningStep, _ status: JarvisOpeningStepStatus, count: Int? = nil) {
+        onStep?(step, status, count)
+    }
+
+    /// Something other than Home is being opened.
+    func routeAway() { onRouteAway?() }
+
+    func card(_ id: String, at frame: CGRect) { cardFrames[id] = frame }
+}
+
+private struct JarvisOpeningReporterKey: EnvironmentKey {
+    static let defaultValue: JarvisOpeningReporter? = nil
+}
+
+extension EnvironmentValues {
+    var jarvisOpening: JarvisOpeningReporter? {
+        get { self[JarvisOpeningReporterKey.self] }
+        set { self[JarvisOpeningReporterKey.self] = newValue }
     }
 }
 
-enum JarvisOpeningCopy {
-    static let caption = "Checking your sign-in"
+/// Reports a Home card's outline to the opening.
+struct JarvisOpeningTarget: ViewModifier {
+    let id: String
+    @Environment(\.jarvisOpening) private var opening
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { opening?.card(id, at: $0) }
+    }
 }
 
-/// A slim linear activity bar: an accent fill when the work reports real progress, otherwise a segment
-/// that travels along the same track. With Reduce Motion the segment holds still and breathes in opacity.
-/// It carries no text; the screen that shows it exposes the accessibility label and value.
-struct JarvisActivityBar: View {
-    var progress: JarvisOpeningProgress
-    var isPaused = false
+/// The cold-start opening (ScreenPhoneFirstRun, Gravity): the connected sources fly into the filament orb, the five
+/// real reads tick, then Ready and a burst into Home. It draws on a timeline and changes no state per frame; a tap
+/// after unlock skips it. It never touches the microphone and never claims what has not happened.
+struct JarvisOpeningView: View {
+    let run: JarvisOpeningRun
+    let timing: JarvisOpeningTiming
+    let field: JarvisGravityField
+    let reporter: JarvisOpeningReporter
+    let onSkip: () -> Void
 
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.colorScheme) private var colorScheme
 
-    private let segmentFraction = JarvisOpeningMetrics.segmentFraction
+    private var colors: JarvisFilamentOrbColors {
+        JarvisFilamentOrbColors(tokens: design.palette.tokens(colorScheme))
+    }
 
     var body: some View {
-        GeometryReader { geometry in
-            let width = geometry.size.width
-            ZStack(alignment: .leading) {
-                Capsule().fill(design.palette.fillControl)
-                if let fraction = progress.fraction {
-                    Capsule()
-                        .fill(design.palette.accent)
-                        .frame(width: width * fraction)
-                        .jarvisAnimation(reduceMotion ? nil : .easeOut(duration: 0.25), value: fraction)
-                } else if reduceMotion || isPaused {
-                    TimelineView(.animation(minimumInterval: 1.0 / 15.0, paused: isPaused)) { timeline in
-                        let beat = 0.5 + 0.5 * sin(timeline.date.timeIntervalSinceReferenceDate * 2 * .pi / 1.6)
-                        Capsule()
-                            .fill(design.palette.accent)
-                            .frame(width: width * segmentFraction)
-                            .offset(x: width * (1 - segmentFraction) / 2)
-                            .opacity(reduceMotion ? 0.5 + 0.5 * beat : 1)
+        GeometryReader { proxy in
+            let layout = JarvisGravityLayout(size: proxy.size)
+            TimelineView(.animation(minimumInterval: 1.0 / 60)) { timeline in
+                let frame = run.frame(at: timeline.date, timing: timing)
+                ZStack {
+                    if timing.isStill {
+                        stillField(frame, layout)
+                    } else {
+                        gravity(frame, layout)
                     }
-                } else {
-                    TimelineView(.animation) { timeline in
-                        let cycle = timeline.date.timeIntervalSinceReferenceDate
-                            .truncatingRemainder(dividingBy: JarvisOpeningMetrics.openingBarCycle) / JarvisOpeningMetrics.openingBarCycle
-                        let eased = cycle * cycle * (3 - 2 * cycle)
-                        let segment = width * segmentFraction
-                        Capsule()
-                            .fill(design.palette.accent)
-                            .frame(width: segment)
-                            .offset(x: -segment + (width + segment) * eased)
+                    status(frame, layout)
+                }
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .opacity(frame.opacity)
+            }
+        }
+        .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSkip)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(JarvisNotesLocalization.string(.openingLabel))
+        .accessibilityValue(spokenProgress)
+        .accessibilityAddTraits(.updatesFrequently)
+        .accessibilityAction(named: Text(JarvisNotesLocalization.string(.openingSkip)), onSkip)
+        .accessibilityIdentifier("opening.screen")
+    }
+
+    private var statuses: [JarvisOpeningStepStatus] { JarvisOpeningStep.allCases.map { run.status(of: $0) } }
+
+    /// Counts and the name are spoken only after unlock and once everything has answered.
+    private var spokenProgress: String {
+        if run.unlockedAt != nil, run.settledAt != nil, !run.hasFailure {
+            return [run.summary.title(language: .default), run.summary.details(language: .default)]
+                .compactMap { $0 }.joined(separator: ". ")
+        }
+        var value = String(format: JarvisNotesLocalization.string(.openingProgressValue),
+                           statuses.filter { $0 == .fresh }.count, statuses.count)
+        let failed = statuses.filter { $0 == .failed }.count
+        if failed > 0 {
+            value += ", " + String(format: JarvisNotesLocalization.string(.openingProgressFailed), failed)
+        }
+        return value
+    }
+
+    // MARK: Motion
+
+    private func gravity(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
+        let home = frame.burst.map { frame.time > $0 } == true
+            ? JarvisGravityField.homeTargets(homeRects(layout)) : []
+        return Canvas { context, size in
+            var drawing = context
+            zoom(&drawing, frame, layout)
+            JarvisGravityPainter(field: field, colors: colors, time: frame.time, ready: frame.ready,
+                                 burst: frame.burst, home: home)
+                .paint(&drawing, size: size)
+            drawCards(&drawing, frame, layout)
+        } symbols: {
+            ForEach(Array(field.cards.enumerated()), id: \.offset) { index, card in
+                chip(card.source).tag(index * 2)
+                chip(card.source, isLit: true).tag(index * 2 + 1)
+            }
+        }
+    }
+
+    private func zoom(_ context: inout GraphicsContext, _ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) {
+        guard frame.zoom != 1 else { return }
+        context.translateBy(x: layout.centre.x, y: layout.centre.y)
+        context.scaleBy(x: frame.zoom, y: frame.zoom)
+        context.translateBy(x: -layout.centre.x, y: -layout.centre.y)
+    }
+
+    private func drawCards(_ context: inout GraphicsContext, _ frame: JarvisOpeningFrame,
+                           _ layout: JarvisGravityLayout) {
+        for (index, card) in field.cards.enumerated() {
+            guard let resting = context.resolveSymbol(id: index * 2),
+                  let lit = context.resolveSymbol(id: index * 2 + 1),
+                  let pose = JarvisGravityField.pose(card, at: frame.time, width: resting.size.width) else { continue }
+            var copy = context
+            let centre = layout.point(pose.x, pose.y)
+            copy.translateBy(x: centre.x, y: centre.y)
+            copy.scaleBy(x: pose.scale * layout.scale, y: pose.scale * layout.scale)
+            copy.opacity = pose.opacity
+            copy.draw(resting, at: .zero)
+            copy.opacity = pose.opacity * pose.lit
+            copy.draw(lit, at: .zero)
+        }
+    }
+
+    /// Home's visible cards, or the reference outlines, plus where the composer and the bar stand.
+    private func homeRects(_ layout: JarvisGravityLayout) -> [CGRect] {
+        let screen = CGRect(origin: .zero, size: layout.size)
+        let cards = reporter.cardFrames.sorted { $0.key < $1.key }.map(\.value).filter { $0.intersects(screen) }
+        guard !cards.isEmpty else { return JarvisGravityField.fallbackHome }
+        return cards.map(layout.logical) + JarvisGravityField.fallbackHome.suffix(2)
+    }
+
+    private func chip(_ source: JarvisOpeningSource, isLit: Bool = false, isCompact: Bool = false) -> some View {
+        JarvisSourceChip(icon: source.icon, title: JarvisNotesLocalization.string(source.titleKey),
+                         isLit: isLit, isCompact: isCompact)
+    }
+
+    // MARK: Reduce Motion
+
+    /// A still orb and a still list of sources; only opacity changes.
+    private func stillField(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
+        let t = frame.time, burst = frame.burst ?? .infinity
+        let leaving = 1 - JarvisGravityField.phase(t, burst, burst + 0.3)
+        let rows = [field.cards.prefix(4), field.cards.dropFirst(4).prefix(3), field.cards.dropFirst(7)]
+        return ZStack {
+            JarvisOpeningStillOrb(field: field, colors: colors)
+                .equatable()
+                .opacity(JarvisGravityField.phase(t, 0, 0.5) * leaving)
+            ForEach(Array(rows.enumerated()), id: \.offset) { row, cards in
+                HStack(spacing: 8) {
+                    ForEach(Array(cards), id: \.source) { card in
+                        let n = Double(field.cards.firstIndex { $0.source == card.source } ?? 0)
+                        chip(card.source, isCompact: true)
+                            .opacity(JarvisGravityField.phase(t, 0.3 + n * 0.1, 0.55 + n * 0.1) * leaving)
                     }
                 }
+                .scaleEffect(layout.scale)
+                .position(layout.point(JarvisGravityField.centreX, 104 + Double(row) * 40))
             }
-            .clipShape(Capsule())
         }
-        .accessibilityHidden(true)
+    }
+
+    // MARK: Progress and Ready
+
+    @ViewBuilder
+    private func status(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
+        let t = frame.time, burst = frame.burst ?? .infinity, ready = frame.ready ?? .infinity
+        let visible = JarvisGravityField.phase(t, 0.15, 0.4)
+            * (1 - JarvisGravityField.phase(t, burst - 0.1, burst + 0.15))
+        let x = JarvisGravityField.centreX
+        if t < ready {
+            JarvisStepTicks(statuses: statuses)
+                .position(layout.point(x, 657.5))
+                .opacity(visible * (1 - JarvisGravityField.phase(t, ready - 0.2, ready)))
+        } else {
+            let k = JarvisGravityField.easeOut(JarvisGravityField.phase(t, ready, ready + 0.35))
+            let rise = timing.isStill ? 0 : (1 - k) * 14
+            JarvisGateText(run.summary.title(language: .default), .display)
+                .frame(maxWidth: layout.size.width)
+                .position(layout.point(x, 619 + rise))
+                .opacity(visible * k)
+            if let details = run.summary.details(language: .default) {
+                JarvisGateText(details, .lead)
+                    .frame(maxWidth: layout.size.width)
+                    .position(layout.point(x, 660 + rise))
+                    .opacity(visible * JarvisGravityField.easeOut(
+                        JarvisGravityField.phase(t, ready + 0.15, ready + 0.5)))
+            }
+        }
+    }
+}
+
+private struct JarvisOpeningStillOrb: View, Equatable {
+    let field: JarvisGravityField
+    let colors: JarvisFilamentOrbColors
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.colors == rhs.colors && lhs.field.cards.map(\.source) == rhs.field.cards.map(\.source)
+    }
+
+    var body: some View {
+        Canvas { context, size in
+            JarvisGravityPainter(field: field, colors: colors, time: 3.1, ready: nil, burst: nil, home: [],
+                                 showsRing: false)
+                .paint(&context, size: size)
+        }
+    }
+}
+
+private extension JarvisOpeningSource {
+    var icon: JarvisIconName {
+        switch self {
+        case .calendar: .calendar
+        case .mail: .envelope
+        case .tasks: .checkmarkSquare
+        case .vault: .docText
+        case .memory: .bookmark
+        case .health: .heart
+        case .chats: .textBubble
+        case .location: .location
+        case .drive: .folder
+        case .github: .arrowTriangleBranch
+        }
     }
 }

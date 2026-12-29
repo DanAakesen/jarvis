@@ -54,6 +54,29 @@ private struct HomeTaskUpdates: ViewModifier {
     }
 }
 
+/// The opening's briefing tick and GitHub source, from the state Home already holds. A modifier so Home's own body type
+/// does not grow.
+private struct HomeOpeningUpdates: ViewModifier {
+    let model: JarvisTodayModel
+    @ObservedObject var delivery: FactoryDeliveryHomeModel
+    let showsBriefing: Bool
+    @Environment(\.jarvisOpening) private var opening
+
+    func body(content: Content) -> some View {
+        let status = JarvisOpeningStepStatus.briefing(
+            server: model.briefing.server, failure: model.briefing.failure, isShown: showsBriefing)
+        content
+            .onChange(of: status, initial: true) { _, status in opening?.step(.briefing, status) }
+            // The gate connects the shared briefing after unlock; read it then rather than at the next poll.
+            .onChange(of: model.briefing.isConnected) { _, connected in
+                if connected, opening != nil { Task { await model.briefing.ensure() } }
+            }
+            .onChange(of: delivery.isAvailable, initial: true) { _, available in
+                if available { JarvisOpeningMemory().record(.github, connected: true) }
+            }
+    }
+}
+
 /// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), the open tasks, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
@@ -77,7 +100,7 @@ struct JarvisTodayScreen: View {
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
     let fixtureMode: Bool
-    let onColdStartData: (@MainActor () -> Void)?
+    @Environment(\.jarvisOpening) private var opening
     var dictationClient: JarvisClient? = nil
     let onChat: (JarvisChatHandoff) -> Void
     let onVoice: () -> Void
@@ -159,7 +182,9 @@ struct JarvisTodayScreen: View {
         ScrollView {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
                 JarvisHealthSyncIssue(state: healthSyncState, language: language)
-                ForEach(visibleSections) { section in card(section) }
+                ForEach(visibleSections) { section in
+                    card(section).modifier(JarvisOpeningTarget(id: section.rawValue))
+                }
                 if model.isShowingOfflineCopy {
                     Text(copy(.offline))
                         .font(JarvisFont.font(size: 12))
@@ -225,15 +250,12 @@ struct JarvisTodayScreen: View {
             }
             if pinAction == action { pinAction = nil }
         }
-        .onChange(of: model.progress.value != nil || model.steps.value != nil) { _, ready in
-            if ready { onColdStartData?() }
-        }
+        .modifier(HomeOpeningUpdates(model: model, delivery: delivery,
+                                     showsBriefing: visibleSections.contains(.briefing)))
         .task(id: scenePhase == .active) {
             guard scenePhase == .active else { return }
-            await model.refresh(force: onColdStartData != nil && !fixtureMode)
-            guard !Task.isCancelled else { return }
-            onColdStartData?()
-            guard !fixtureMode else { return }
+            await model.refresh(force: opening != nil && !fixtureMode, opening: opening)
+            guard !Task.isCancelled, !fixtureMode else { return }
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
                 guard scenePhase == .active else { continue }

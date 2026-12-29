@@ -2034,8 +2034,7 @@ struct JarvisFeedbackPair: View {
 
 // MARK: - First run and the gate (ScreenPhoneFirstRun, ScreenPhoneFirstRunPermissions)
 
-/// The still logo of the gate and the opening (`.jv-pflogo`): 190 pt on the opening, 104 pt (`isSmall`) on the
-/// other gate screens.
+/// The still logo of the gate screens (`.jv-pflogo`): 104 pt (`isSmall`), 190 pt elsewhere.
 struct JarvisBrandMark: View {
     var isSmall = false
 
@@ -2048,18 +2047,80 @@ struct JarvisBrandMark: View {
     }
 }
 
+/// A source flying into the opening's orb, or resting in its still list: the line icon and name on a raised chip.
+struct JarvisSourceChip: View {
+    let icon: JarvisIconName
+    let title: String
+    var isLit = false
+    var isCompact = false
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        let shape = RoundedRectangle(cornerRadius: isCompact ? 9 : 11, style: .continuous)
+        HStack(spacing: isCompact ? 6 : 8) {
+            JarvisIcon(icon)
+                .font(JarvisFont.font(size: isCompact ? 13 : 16, weight: .medium))
+                .foregroundStyle(palette.accent)
+            Text(title)
+                .font(JarvisFont.font(size: isCompact ? 14 : 17, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, isCompact ? 12 : 16)
+        .frame(height: isCompact ? 32 : 40)
+        .background {
+            shape.fill(palette.surfaceRaised)
+                .overlay { shape.strokeBorder(palette.accent.opacity(isLit ? 1 : 0.45), lineWidth: 1) }
+        }
+        .fixedSize()
+    }
+}
+
+/// The opening's progress marks: accent for a current answer, critical for a failed read, faint for nothing to read
+/// here, the track while waiting. The screen that shows them says the same in words to VoiceOver.
+struct JarvisStepTicks: View {
+    let statuses: [JarvisOpeningStepStatus]
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ForEach(statuses.indices, id: \.self) { index in
+                Capsule()
+                    .fill(color(statuses[index]))
+                    .frame(width: 32, height: 3)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func color(_ status: JarvisOpeningStepStatus) -> Color {
+        let palette = design.palette
+        return switch status {
+        case .pending: palette.fillControl
+        case .fresh: palette.accent
+        case .unavailable, .disabled: palette.inkFaint.opacity(0.5)
+        case .failed: palette.critical
+        }
+    }
+}
+
 enum JarvisGateTextRole {
+    /// The opening's Ready line: 38 pt semibold.
+    case display
     /// The page title: 30 pt semibold.
     case title
     /// A step heading: 19 pt semibold.
     case heading
+    /// The counts under the Ready line: 17 pt medium, muted.
+    case lead
     /// Body text: 14 pt, muted.
     case body
     /// The small print under the buttons: 12 pt, faint.
     case small
 }
 
-/// Centred text of the gate and first-run pages (`.jv-pf h1`, `h2`, `p`, `small`).
+/// Centred text of the opening, gate and first-run pages (`.jv-pf h1`, `h2`, `p`, `small`).
 struct JarvisGateText: View {
     let text: String
     var role: JarvisGateTextRole = .body
@@ -2073,19 +2134,35 @@ struct JarvisGateText: View {
     var body: some View {
         let palette = design.palette
         Text(text)
-            .font(JarvisFont.font(size: size, weight: role == .title || role == .heading ? .semibold : .regular))
-            .tracking(role == .title ? -0.6 : 0)
+            .font(JarvisFont.font(size: size, weight: weight))
+            .tracking(role == .title || role == .display ? -0.6 : 0)
             .lineSpacing(role == .small ? 2 : 3)
-            .foregroundStyle(role == .body ? palette.inkMuted : role == .small ? palette.inkFaint : palette.ink)
+            .foregroundStyle(color(palette))
             .multilineTextAlignment(.center)
             .fixedSize(horizontal: false, vertical: true)
-            .accessibilityAddTraits(role == .title || role == .heading ? .isHeader : [])
+            .accessibilityAddTraits(isHeading ? .isHeader : [])
+    }
+
+    private var isHeading: Bool { role == .display || role == .title || role == .heading }
+
+    private var weight: Font.Weight {
+        isHeading ? .semibold : role == .lead ? .medium : .regular
+    }
+
+    private func color(_ palette: JarvisDesignPalette) -> Color {
+        switch role {
+        case .display, .title, .heading: palette.ink
+        case .lead, .body: palette.inkMuted
+        case .small: palette.inkFaint
+        }
     }
 
     private var size: CGFloat {
         switch role {
+        case .display: 38
         case .title: 30
         case .heading: 19
+        case .lead: 17
         case .body: 14
         case .small: 12
         }

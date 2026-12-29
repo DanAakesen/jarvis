@@ -6,6 +6,7 @@ import UIKit
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
+    @Environment(\.jarvisOpening) private var opening
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @EnvironmentObject private var navigation: JarvisNavigationModel
     @StateObject private var sessionDependencies: SessionDependencies
@@ -50,7 +51,6 @@ struct ContentView: View {
     }
     private var chatClient: JarvisClient? { sessionDependencies.chatClient }
     private var startupError: String? { sessionDependencies.startupError }
-    private let onColdStartData: (@MainActor () -> Void)?
     private let fixtureMode: Bool
     private let navigationFixtureMode: Bool
     private var settingsClient: JarvisSettingsClient? { sessionDependencies.settingsClient }
@@ -110,12 +110,10 @@ struct ContentView: View {
 #endif
     }
 
-    /// Home reports its first useful result. A deep link needn't load Home behind its destination.
     @MainActor
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
         chatTurnRecovery: JarvisChatTurnRecoveryStore? = nil,
-        onColdStartData: (@MainActor () -> Void)? = nil,
         openedURL: JarvisOpenedURL? = nil,
         openedNotification: JarvisOpenedNotification? = nil
     ) {
@@ -128,7 +126,6 @@ struct ContentView: View {
         )
         self.openedURL = openedURL
         self.openedNotification = openedNotification
-        self.onColdStartData = onColdStartData
         _appliedSessionEpoch = State(initialValue: sessionEpoch)
         let arguments = ContentView.launchArguments
 #if targetEnvironment(simulator)
@@ -241,6 +238,8 @@ struct ContentView: View {
             }
         }
         .task { await JarvisAppCache.bindIfNeeded() }
+        // Fixtures never warm up, so their opening does not wait for a Calendar read.
+        .task { if fixtureMode { opening?.step(.calendar, .unavailable) } }
         .task(id: warmsUp ? sessionEpoch : nil) {
             guard warmsUp, sessionDependencies.warmedEpoch != sessionEpoch else { return }
             await warmUp()
@@ -282,7 +281,7 @@ struct ContentView: View {
         .onDisappear { workspaceRuntime.resetSession() }
         .onChange(of: navigation.currentDestination, initial: true) { _, destination in
             JarvisApprovalNotificationCoordinator.shared.isChatOpen = destination == .chat
-            if destination != .today { onColdStartData?() }
+            if destination != .today { opening?.routeAway() }
         }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active,
@@ -324,8 +323,11 @@ struct ContentView: View {
             } else if destination == .softwareFactory {
                 sessionDependencies.factory.context.showProjects()
             }
-            // The Dictate widget and control open Home already listening.
-            if JarvisWidgetLink.startsDictate(opened.url) { dictateRequested = true }
+            // The Dictate widget and control open Home already listening, so nothing may stay over it.
+            if JarvisWidgetLink.startsDictate(opened.url) {
+                dictateRequested = true
+                opening?.routeAway()
+            }
             navigate(to: destination)
             // The Home briefing widget opens the message it showed in the Home card, which says so when it changed.
             if JarvisWidgetLink.isBriefingLink(opened.url) {
@@ -636,7 +638,6 @@ struct ContentView: View {
                 model: todayModel,
                 language: language,
                 fixtureMode: fixtureMode,
-                onColdStartData: onColdStartData,
                 dictationClient: chatClient,
                 onChat: { handoff in
                     chatHandoff = handoff
@@ -834,10 +835,13 @@ struct ContentView: View {
 
     /// Reads the pages Dan opens next, behind the page on screen, so they open on their content. Reads only: nothing is
     /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The three run independently, so a
-    /// slow service never holds back the others; leaving the foreground or locking cancels them.
+    /// slow service never holds back the others; leaving the foreground or locking cancels them. The opening ticks
+    /// from the Calendar read, and each answer says which sources the next opening shows.
     private func warmUp() async {
-        // The launch page draws and starts its own reads first.
-        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        // The launch page draws and starts its own reads first; under the opening there is nothing to draw over.
+        if opening == nil {
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        }
         guard !JarvisComposition.accountAccessSuspended else { return }
         await JarvisAppCache.bindIfNeeded()
         let epoch = sessionEpoch
@@ -849,12 +853,44 @@ struct ContentView: View {
         }
         let calendar = sessionDependencies.calendarModel(epoch: epoch, language: language)
         let mail = sessionDependencies.mailStore
-        async let chatRead: Void = chat.prepareForDisplay()
-        async let calendarRead: Void = calendar.prepareForDisplay()
-        async let mailRead: Void? = mail?.prepareForDisplay()
+        async let chatRead: Void = warmUpChat(chat)
+        async let calendarRead: Void = warmUpCalendar(calendar)
+        async let mailRead: Void = warmUpMail(mail)
         _ = await (chatRead, calendarRead, mailRead)
         guard !Task.isCancelled else { return }
         sessionDependencies.warmedEpoch = epoch
+    }
+
+    private func warmUpChat(_ chat: JarvisChatModel) async {
+        await chat.prepareForDisplay()
+        guard chat.hasReadHistory else { return }
+        JarvisOpeningMemory().record(.chats, connected: true)
+        JarvisOpeningMemory().record(.memory, connected: true)
+    }
+
+    private func warmUpCalendar(_ calendar: JarvisCalendarModel) async {
+        guard calendar.source != nil else {
+            opening?.step(.calendar, .unavailable)
+            return
+        }
+        await calendar.prepareForDisplay {
+            guard let status = calendar.openingStatus else { return }
+            if status == .fresh { JarvisOpeningMemory().record(.calendar, connected: true) }
+            // Count only when the open view holds today and all of it.
+            let count = calendar.window.contains(Date()) && !calendar.truncated
+                ? calendar.entries(on: Date()).count : nil
+            opening?.step(.calendar, status, count: count)
+        }
+    }
+
+    private func warmUpMail(_ mail: JarvisMailStore?) async {
+        guard let mail else { return }
+        await mail.prepareForDisplay()
+        switch mail.phase {
+        case .ready: JarvisOpeningMemory().record(.mail, connected: true)
+        case .reconnect, .notConnected: JarvisOpeningMemory().record(.mail, connected: false)
+        case .idle, .loading, .failed: break
+        }
     }
 
     private var themeColorScheme: ColorScheme? {

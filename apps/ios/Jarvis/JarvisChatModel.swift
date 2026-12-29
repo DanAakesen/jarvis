@@ -307,7 +307,7 @@ final class JarvisChatModel: ObservableObject {
     private var unconfirmedTurnID: String?
     /// True once a History page has been read, so having no conversation is known rather than unread. A waiting
     /// question never opens a second conversation because History could not be read.
-    private var hasReadHistory = false {
+    private(set) var hasReadHistory = false {
         didSet {
             if hasReadHistory && !oldValue {
                 sendArmedHomeFollowUpIfIdle()

@@ -214,8 +214,8 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     /// Reads what Calendar opens on and the days a swipe reaches, so it is there at once. Safe at launch and on every
     /// return to the app while signed in: only what is not fresh is read, one request at a time, with no permission
-    /// prompt.
-    @MainActor func prepareForDisplay() async {
+    /// prompt. `onShown` runs once the open view has its answer, before the neighbouring days are read.
+    @MainActor func prepareForDisplay(onShown: (@MainActor () -> Void)? = nil) async {
         guard let store, !JarvisComposition.accountAccessSuspended else { return }
         followToday()
         await JarvisAppCache.bindIfNeeded()
@@ -223,7 +223,19 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         if !calendarsLoaded || !store.calendarsAreFresh { await loadCalendars(force: false) }
         guard !Task.isCancelled else { return }
         await load()
+        if !Task.isCancelled { onShown?() }
         await warmTask?.value
+    }
+
+    /// What reading the open view ended in, for the opening's Calendar tick; nil while still reading. A calendar that
+    /// failed counts as a failure, so the opening never claims a partial day is ready.
+    var openingStatus: JarvisOpeningStepStatus? {
+        if showsNoCalendar { return .disabled }
+        return switch state {
+        case .loaded: failedCalendarIds.isEmpty ? .fresh : .failed
+        case .offline, .failed: .failed
+        case .idle, .loading: nil
+        }
     }
 
     // MARK: Window
