@@ -762,7 +762,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             guard threads.contains(row.threadId) else { return row }
             var next = row
             next.labelIds = change.applied(to: row.labelIds)
-            return next.belongs(to: place) ? next : nil
+            return change.onlyMarksRead || next.belongs(to: place) ? next : nil
         }
         if let current = conversation, threads.contains(current.threadId) {
             conversation?.row.labelIds = change.applied(to: current.row.labelIds)
@@ -1228,7 +1228,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         }
         var changed = row
         changed.labelIds = effect.change.applied(to: row.labelIds)
-        return changed.belongs(to: place) ? changed : nil
+        return effect.change.onlyMarksRead || changed.belongs(to: place) ? changed : nil
     }
 }
 

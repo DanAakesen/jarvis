@@ -87,7 +87,7 @@ extension JarvisMailPlace {
             }
         }
         guard message.isUnread, own.map({ labels.contains($0) }) ?? true,
-              self != .folder(.archive) || !labels.contains("INBOX") else { return false }
+              self != .folder(.archive) || labels.isDisjoint(with: ["INBOX", "SENT", "DRAFT"]) else { return false }
         return own == "TRASH" || (!labels.contains("TRASH") && (own == "SPAM" || !labels.contains("SPAM")))
     }
 }
@@ -127,6 +127,10 @@ public struct JarvisMailLabelChange: Equatable, Sendable {
     public func applied(to labels: Set<String>) -> Set<String> {
         labels.subtracting(remove).union(add)
     }
+
+    /// Marking read or unread moves nothing, so the service's answer that a row is in this folder stands: a row's
+    /// labels cover its whole conversation and cannot say which folders it is in.
+    var onlyMarksRead: Bool { add.union(remove).isSubset(of: ["UNREAD"]) }
 
     /// This change followed by `next`.
     func then(_ next: JarvisMailLabelChange) -> JarvisMailLabelChange {
