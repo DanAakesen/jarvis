@@ -23,6 +23,7 @@ export const homeBriefingSchema = z.strictObject({
 export const homeBriefingFeedbackSchema = z.strictObject({
   expectedRevision: token, action: z.enum(['up', 'down', 'dismiss']),
 });
+export const homeBriefingSeenSchema = z.strictObject({ expectedRevision: token });
 export const homeBriefingRefreshSchema = z.strictObject({
   outcome: z.enum(['queued', 'coalesced', 'cooldown', 'paused', 'budget', 'unavailable']),
   retryAfterSeconds: z.number().int().nonnegative().nullable(),

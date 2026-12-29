@@ -24,6 +24,8 @@ export type MessageNeed = (typeof messageNeeds)[number];
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
   stageBriefing?: (input: unknown) => boolean;
+  /** A look made only for Home: it reads and stages Home cards, and changes or sends nothing else. */
+  readonly homeOnly?: true;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   /** False once the wake no longer holds its claimed work: it then starts no effect and publishes nothing. */
   readonly holdsLease?: (() => Promise<boolean>) | undefined;

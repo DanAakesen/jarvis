@@ -22,21 +22,23 @@ const draft = z.strictObject({
   expiresAt: z.iso.datetime(), category: z.enum(findingCategories),
   scope: z.enum(['personal', 'work', 'unknown']),
   refIds: z.array(z.string().min(1).max(120)).min(1).max(4),
+  urgent: z.boolean().optional(),
 });
 export const briefingSubmission = z.strictObject({ items: z.array(draft).max(7) });
 // The advertised limit stays 7. A longer or partly broken reply is screened card by card instead of being discarded whole.
 const stagedBatch = z.strictObject({ items: z.array(z.unknown()).max(20) });
 type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
-  item: HomeBriefingItem; stamps: string[];
+  item: HomeBriefingItem; stamps: string[]; urgent?: true;
 };
-/** A removal or "wrong" vote, kept after its card has gone so a later assessment still learns from it. */
+/** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
-  id: string; ref: string; headline: string; vote: 'down' | 'dismissed';
+  id: string; ref: string; headline: string; vote: 'down' | 'dismissed' | 'seen';
   // What settings must still allow before the headline is repeated. Flags only, never the evidence text.
   sources: SourceId[]; needs: FindingCategory[]; touches: ('work' | 'personal')[];
 };
 const responseHistory = 12;
+const seenHistory = 32;
 type Document = {
   generatedAt: string | null;
   assessmentId?: string;
@@ -47,6 +49,8 @@ type Document = {
   entries: Entry[];
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
+  /** Evidence keys of cards Dan has read, so a card returns as unread only when its evidence changes. */
+  seen?: string[];
   /** Digest of the usable evidence behind the last published assessment; a different digest is a material change. */
   basis?: string;
   /** Set when Dan dismissed the last item, so a dismissed assessment is not mistaken for an intentionally empty one. */
@@ -58,8 +62,11 @@ export interface BriefingStore {
   read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
   save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
 }
+export type HomePublication = 'published' | 'superseded' | 'skipped' | 'unavailable';
 export type BriefingAssessment = {
   prompt: string;
+  /** Collects the mail and identifiers the wake read, so no card can quote them. */
+  evidence: BriefingEvidence;
   stage(input: unknown): boolean;
   publish(signal: AbortSignal): Promise<'published' | 'skipped' | 'superseded'>;
   /**
@@ -70,6 +77,11 @@ export type BriefingAssessment = {
   /** Items staged for publication; zero is an intentionally empty assessment. */
   items(): number;
 };
+/** The evidence behind a selected card, for the one follow-up turn it opens. Source data, never authority. */
+export type BriefingGrounding = {
+  source: string; ref?: string; identity?: string; label?: string; text?: string;
+  facts?: string[]; followUps?: { text: string; dueAt: string | null }[];
+};
 type Options = {
   store: BriefingStore;
   situation: Pick<PiSituationService, 'read'>;
@@ -77,11 +89,15 @@ type Options = {
   budget(settings: ProactiveSettings, at: Date): Promise<'budget' | 'unavailable' | 'ok'>;
   /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
   instruction(): Promise<string>;
+  /** About me, so a change in who Dan is counts as new context. */
+  aboutMe?(): Promise<string>;
   now(): Date;
   /** Today's figures from the Health service. A failure or a slow answer leaves health out and keeps the rest of Home. */
   health?(signal: AbortSignal): Promise<HomeHealth | null>;
-  /** Called after a manual request is saved so an independent generator can act at once. It must not throw or block. */
+  /** Called after a manual request is saved so the Home scheduler can act at once. It must not throw or block. */
   onRequested?(): void;
+  /** True while a look made only for Home runs; another wake is then not invited to write it a second time. */
+  invitationHeld?(): boolean;
 };
 
 const minute = 60_000;
@@ -118,6 +134,20 @@ const suppressed = (state: Document, entry: Entry) => {
 const sameCard = (a: Entry, b: Entry) =>
   evidenceKey(a.stamps) === evidenceKey(b.stamps) || copyKey(a.item) === copyKey(b.item);
 
+const isSeen = (state: Document, entry: Entry) => state.seen?.includes(evidenceKey(entry.stamps)) ?? false;
+// Urgent first, then unread, then already read; PI's own ranking orders each group.
+const ordered = (state: Document, entries: readonly Entry[]) => {
+  const rank = (entry: Entry) => entry.urgent ? 0 : isSeen(state, entry) ? 2 : 1;
+  return [...entries].sort((a, b) => rank(a) - rank(b));
+};
+// One record per card; reads and votes keep separate histories so reading many never pushes out a correction.
+function remember(history: readonly CardResponse[], id: string, next?: CardResponse) {
+  const all = [...history.filter(r => r.id !== id), ...(next ? [next] : [])];
+  const reads = new Set(all.filter(r => r.vote === 'seen').slice(-responseHistory));
+  const votes = new Set(all.filter(r => r.vote !== 'seen').slice(-responseHistory));
+  return all.filter(r => reads.has(r) || votes.has(r));
+}
+
 // Check either direction, including a quotation inside original prose. The candidate is bounded to 521 characters.
 function overlapsMail(copy: string, source: string) {
   if (source.length < 12 || copy.length < 12) return false;
@@ -128,14 +158,14 @@ function overlapsMail(copy: string, source: string) {
   return false;
 }
 
-// Digest of the evidence a model could use. A different digest means something material changed.
+// Digest of the evidence and owner context a model could use. A different digest means something material changed.
 // The version changes only when what a candidate carries changes, so one reassessment follows such a release.
-const candidateShape = 'observed-text-v1';
-function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number) {
+const candidateShape = 'pi-look-v1';
+function basisOf(view: PiSituationView, settings: ProactiveSettings, at: number, owner: string) {
   const state = view.state;
   const refs = (state?.refs ?? []).filter(r => refUsable(view, settings, r, at))
     .map(r => [r.id, material(state!, r.id, r.materialHash!)]).sort((a, b) => a[0]!.localeCompare(b[0]!));
-  return digest([candidateShape, settings.sources, settings.categories, settings.suggestionScope, refs]);
+  return digest([candidateShape, settings.sources, settings.categories, settings.suggestionScope, refs, owner]);
 }
 
 // A ref that has only a label is still offered when its source keeps no text (mail, location). For any other source the
@@ -217,7 +247,7 @@ const oppositeScope = (settings: ProactiveSettings) =>
 /** The saved instruction as the model reads it. The one rule for both paths is `homeInstructionForModel`. */
 const instructionData = (saved: string) => homeInstructionForModel(saved).text;
 
-// `prior` in the model data: earlier cards Dan removed or marked wrong, within today's permissions, then the current cards.
+// `prior` in the model data: earlier cards Dan read, removed or marked wrong, within today's permissions, then the current cards.
 function priorOf(state: Document, entries: readonly Entry[], settings: ProactiveSettings) {
   const shown = new Set(entries.map(e => e.item.id));
   const opposite = oppositeScope(settings);
@@ -225,7 +255,8 @@ function priorOf(state: Document, entries: readonly Entry[], settings: Proactive
     past: (state.responses ?? []).filter(r => !shown.has(r.id) && proactiveEvidenceSourcesAllowed(settings, r.sources) &&
       findingAllowed(settings, r.category, r.scope, r.needs) && !(opposite && r.touches.includes(opposite)))
       .map(r => [r.ref, r.headline, r.vote] as const),
-    current: entries.map(({ item, refIds }) => [refIds[0], item.headline, item.feedback] as const),
+    current: entries.map(entry =>
+      [entry.refIds[0], entry.item.headline, entry.item.feedback ?? (isSeen(state, entry) ? 'seen' : null)] as const),
   };
 }
 
@@ -248,7 +279,7 @@ function dependsOn(view: PiSituationView, health: ReadonlyMap<string, HomeHealth
   return { sources, needs, touches };
 }
 
-// The text-independent checks a ref must pass before an item may cite it or the generator may offer it.
+// The text-independent checks a ref must pass before an item may cite it or PI may be offered it.
 function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonNullable<PiSituationView['state']>['refs'][number], at: number) {
   if (!ref.materialHash || !ref.verifiedAt || !view.freshSources.includes(ref.source) ||
       !proactiveEvidenceSourcesAllowed(settings, [ref.source]) ||
@@ -359,7 +390,8 @@ export function createHomeBriefing(options: Options) {
     };
     const entries = state.entries.filter(valid);
     const current = homeBriefingSchema.parse({
-      state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt, items: entries.map(e => e.item),
+      state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt,
+      items: ordered(state, entries).map(e => e.item),
     });
     return { current, state, entries, settings, valid, view, health, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
@@ -389,11 +421,56 @@ export function createHomeBriefing(options: Options) {
     const snap = await snapshot(signal);
     return snap ? feed(snap) : unavailableBriefing;
   }
+  // The records a selected card rests on, rechecked now, so "tell me more" or "yes, do that" can find the exact one.
+  function groundingOf(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, entry: Entry): BriefingGrounding[] {
+    const state = snap.view.state!;
+    return entry.refIds.flatMap((id): BriefingGrounding[] => {
+      const figure = snap.health.get(id);
+      if (figure) return [{ source: figure.source, text: figure.text }];
+      const ref = state.refs.find(r => r.id === id);
+      if (!ref) return [];
+      const facts = state.facts.filter(f => !f.stale && f.refIds.includes(id)).map(f => f.text.slice(0, 300));
+      const followUps = state.followUps.filter(f => f.refIds.includes(id))
+        .map(f => ({ text: f.text.slice(0, 200), dueAt: f.dueAt }));
+      const seen = snap.view.observed?.get(id);
+      return [{
+        source: ref.source, ref: ref.id, identity: ref.identity, label: ref.label.slice(0, 120),
+        ...(facts.length ? { facts } : {}), ...(followUps.length ? { followUps } : {}),
+        ...(seen?.text && seen.materialHash === ref.materialHash ? { text: seen.text } : {}),
+      }];
+    });
+  }
   async function resolve(ref: HomeBriefingRef, signal: AbortSignal) {
-    const current = await read(signal);
+    const snap = await snapshot(signal);
+    const current = snap ? await feed(snap) : unavailableBriefing;
     const item = current.items.find(i => i.id === ref.id && i.revision === ref.revision);
     if (!item) return current.state === 'unavailable' ? 'unavailable' : 'stale';
-    return { headline: item.headline, body: item.body };
+    const entry = snap!.entries.find(e => e.item.id === item.id);
+    const grounding = entry ? groundingOf(snap!, entry) : [];
+    return { headline: item.headline, body: item.body, ...(grounding.length ? { grounding } : {}) };
+  }
+  const recordOf = (snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, target: Entry, vote: CardResponse['vote']): CardResponse => ({
+    id: target.item.id, ref: target.refIds[0]!, headline: target.item.headline, vote,
+    ...dependsOn(snap.view, snap.health, target), scope: target.scope, category: target.category,
+  });
+  /** Dan read a card. Only its place in the order changes: no vote, no dismissal and no model work. */
+  async function seen(id: string, expectedRevision: string, signal: AbortSignal): Promise<'seen' | HomeBriefingConflict> {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const snap = await snapshot(signal);
+      const target = snap?.entries.find(e => e.item.id === id && e.item.revision === expectedRevision);
+      if (!snap || !target) {
+        const shown = snap && await feed(snap);
+        // The built health card is not a PI message, so there is nothing to order or remember.
+        if (shown?.items.some(i => i.id === id && i.revision === expectedRevision)) return 'seen';
+        return { error: 'stale_briefing', current: shown ?? unavailableBriefing };
+      }
+      if (isSeen(snap.state, target)) return 'seen';
+      const history = snap.state.responses ?? [];
+      const responses = target.item.feedback === null ? remember(history, id, recordOf(snap, target, 'seen')) : history;
+      const read = [...(snap.state.seen ?? []), evidenceKey(target.stamps)].slice(-seenHistory);
+      if (await snap.save({ ...snap.state, seen: read, responses })) return 'seen';
+    }
+    throw new Error('briefing_contention');
   }
   async function feedback(id: string, input: HomeBriefingFeedback, signal: AbortSignal): Promise<HomeBriefing | HomeBriefingConflict> {
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -405,12 +482,9 @@ export function createHomeBriefing(options: Options) {
       }
       const next = { ...snap.state, entries: target ? snap.entries : snap.state.entries };
       if (target) {
-        const others = (snap.state.responses ?? []).filter(r => r.id !== id);
-        next.responses = input.action === 'up' ? others : [...others, {
-          id, ref: target.refIds[0]!, headline: target.item.headline,
-          vote: input.action === 'dismiss' ? 'dismissed' as const : 'down' as const,
-          ...dependsOn(snap.view, snap.health, target), scope: target.scope, category: target.category,
-        }].slice(-responseHistory);
+        const vote = input.action === 'dismiss' ? 'dismissed' as const : input.action === 'down' ? 'down' as const
+          : isSeen(snap.state, target) ? 'seen' as const : undefined;
+        next.responses = remember(snap.state.responses ?? [], id, vote && recordOf(snap, target, vote));
       }
       if (input.action === 'dismiss') {
         const removals = target ? [dismissalFor(target)] : [];
@@ -451,6 +525,7 @@ export function createHomeBriefing(options: Options) {
     throw new Error('briefing_contention');
   }
   async function prepare(view: PiSituationView, changed: boolean, signal: AbortSignal, wake: string | BriefingEvidence = ''): Promise<BriefingAssessment | undefined> {
+    if (options.invitationHeld?.()) return;
     // The caller gives the whole invitation two seconds; a slow Health read must not use them all.
     const snap = await snapshot(signal, view, 1_000);
     if (!snap) return;
@@ -459,35 +534,37 @@ export function createHomeBriefing(options: Options) {
     const previous = state.generatedAt && new Date(state.generatedAt);
     const due = localTimeLabel(at) >= '06:00' && (!previous || homeWindow(previous) !== homeWindow(at));
     const requested = state.pending && at.getTime() - state.requestedAt < maxAge;
-    // Evidence Home has not assessed invites this wake, even when a routine refresh has just used the window.
-    const unseen = state.basis !== undefined && state.basis !== basisOf(view, snap.settings, at.getTime());
-    if (!requested && !due && !unseen && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
     const instruction = await options.instruction();
+    const owner = await ownerKey(instruction);
     signal.throwIfAborted();
+    // Evidence Home has not assessed invites this wake, even when a routine refresh has just used the window.
+    const unseen = state.basis !== undefined && state.basis !== basisOf(view, snap.settings, at.getTime(), owner);
+    if (!requested && !due && !unseen && (!changed || (previous && at.getTime() - previous.getTime() < 15 * minute))) return;
     const { past, current } = priorOf(state, snap.entries, snap.settings);
     const health = (await snap.loadHealth()).map(healthCandidate).map(({ refId, evidence }) => ({ refId, evidence }));
     signal.throwIfAborted();
     return build(snap, view, wake, JSON.stringify({ instruction: instructionData(instruction), prior: [...past, ...current],
-      ...(health.length ? { health } : {}) }));
+      ...(health.length ? { health } : {}) }), owner);
   }
-  function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string): BriefingAssessment {
+  const ownerKey = async (instruction: string) => digest([instruction, await options.aboutMe?.() ?? '']);
+  function build(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, view: PiSituationView, wake: string | BriefingEvidence, prompt: string, owner: string): BriefingAssessment {
     const { state, settings } = snap;
     const at = now();
     const evidence = typeof wake === 'string' ? BriefingEvidence.fromText(wake) : wake;
     const assessmentId = randomUUID();
-    const basis = basisOf(view, settings, at.getTime());
+    const basis = basisOf(view, settings, at.getTime(), owner);
     // The staged batch in the model's ranked order. A card that failed a check keeps only its primary ref.
     let staged: { ref: unknown; entry: Entry | undefined }[] | undefined;
     function screen(raw: unknown, accepted: readonly Entry[]): Entry | undefined {
       const parsed = draft.safeParse(raw);
       if (!parsed.success) return;
-      const { refIds, category, scope, ...copy } = parsed.data;
+      const { refIds, category, scope, urgent, ...copy } = parsed.data;
       const item = homeBriefingItemSchema.safeParse({ ...copy, id: randomUUID(), revision: randomUUID(), feedback: null });
       // Catch pasted correspondence in the supplied wake without reading or retaining another copy of a mailbox.
       if (!item.success || evidence.matches(copy.headline, copy.body)) return;
       const shown = refIds.some(id => snap.health.has(id))
         ? { ...item.data, body: dated(item.data.body, at) } : item.data;
-      const data = { item: shown, refIds, category, scope };
+      const data = { item: shown, refIds, category, scope, ...(urgent ? { urgent: true as const } : {}) };
       const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
       if (!stamps) return;
       const entry = { ...data, stamps };
@@ -495,6 +572,7 @@ export function createHomeBriefing(options: Options) {
     }
     return {
       prompt,
+      evidence,
       stage(input) {
         const parsed = stagedBatch.safeParse(input);
         if (!parsed.success || staged) return false;
@@ -572,7 +650,7 @@ export function createHomeBriefing(options: Options) {
       items: () => staged?.filter(slot => slot.entry).length ?? 0,
     };
   }
-  /** The independent generator's decision. It reads the situation but never calls a model. */
+  /** When Home is due for a look and what PI is asked to judge. It reads the situation but never calls a model. */
   async function plan(signal: AbortSignal): Promise<BriefingPlan> {
     const settings = await options.settings(signal);
     if (!settings || !Object.values(settings.sources).some(Boolean)) return { kind: 'skip', reason: 'unavailable' };
@@ -583,16 +661,19 @@ export function createHomeBriefing(options: Options) {
     const { state } = snap;
     const at = now();
     const atMs = at.getTime();
-    const basis = basisOf(view, settings, atMs);
+    const saved = await options.instruction();
+    const owner = await ownerKey(saved);
+    signal.throwIfAborted();
+    const basis = basisOf(view, settings, atMs, owner);
     const previous = state.generatedAt ? new Date(state.generatedAt) : undefined;
     const manual = state.pending && atMs - state.requestedAt < maxAge;
     const due = localTimeLabel(at) >= '06:00' && (!previous || homeWindow(previous) !== homeWindow(at));
     const changed = state.basis !== basis;
     const latestExpiry = Math.max(0, ...snap.entries.map(e => Date.parse(e.item.expiresAt)));
-    const windowDue = due && (changed || (!snap.entries.length && state.entries.length > 0));
     const trigger: BriefingTrigger | undefined = manual ? 'manual'
       : !previous ? 'never'
-      : windowDue ? 'scheduled'
+      // Each planned window looks again, quiet day or not.
+      : due ? 'scheduled'
       // Everything published has expired or gone stale: renew it within the hour rather than at the next morning window.
       : !snap.entries.length && state.entries.length && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
       // Assess once, before the last valid item lapses. An accepted assessment moves generatedAt past the window, so this cannot repeat.
@@ -600,48 +681,47 @@ export function createHomeBriefing(options: Options) {
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
       : undefined;
     if (!trigger) return { kind: 'skip', reason: 'idle' };
-    const health = await snap.loadHealth();
+    const loaded = await snap.loadHealth();
     signal.throwIfAborted();
-    const { offered, pending } = candidatesOf(view, settings, atMs, health);
-    // Health goes last, so the size bound drops it before anything else about the day.
-    const candidates = [...offered, ...health.map(healthCandidate)];
+    const { offered, pending } = candidatesOf(view, settings, atMs, loaded);
+    let health = loaded.map(healthCandidate).map(({ refId, evidence }) => ({ refId, evidence }));
     const requestedAt = manual ? state.requestedAt : 0;
-    const planned = !previous ? due : windowDue;
+    const planned = due;
     // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
     if (!offered.length && (!view.freshSources.length || pending)) return { kind: 'skip', reason: 'waiting_for_sources' };
-    if (!candidates.length) {
+    if (!offered.length && !health.length) {
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
-      const assessment = build(snap, view, '', '');
+      const assessment = build(snap, view, '', '', owner);
       assessment.stage({ items: [] });
       return { kind: 'empty', trigger, planned, basis, requestedAt, assessment };
     }
-    const instruction = instructionData(await options.instruction());
-    signal.throwIfAborted();
+    const instruction = instructionData(saved);
     const { past, current } = priorOf(state, snap.entries, settings);
-    const summary = view.state?.summary.slice(0, 600) ?? '';
     let history = past;
-    const compose = (kept: typeof candidates, context = true) => JSON.stringify({
+    const compose = (kept: typeof offered, context = true) => JSON.stringify({
       now: at.toISOString(), instruction, prior: context ? [...history, ...current] : [],
-      summary: context ? summary : '', candidates: kept,
+      ...(context && health.length ? { health } : {}), candidates: kept,
     });
     const fits = (prompt: string) => encodedBytes(prompt) <= homePromptMaxBytes;
-    // Earlier responses give way, oldest first, before any current evidence does.
-    while (history.length && !fits(compose(candidates))) history = history.slice(1);
-    let kept = candidates;
+    // Earlier responses give way first, oldest first, then health, before any other current evidence does.
+    while (history.length && !fits(compose(offered))) history = history.slice(1);
+    if (!fits(compose(offered))) health = [];
+    let kept = offered;
     while (kept.length > 1 && !fits(compose(kept))) kept = kept.slice(0, -1);
     // One candidate can still be too large (many long non-ASCII facts): shed its detail from the end, then the context.
-    const first = kept[0]!;
+    const first = kept[0];
     let prompt = compose(kept);
-    for (let n = Math.max(first.facts.length, first.followUps.length); !fits(prompt) && n > 0; n--) {
-      prompt = compose([{ ...first, facts: first.facts.slice(0, n - 1), followUps: first.followUps.slice(0, n - 1) }]);
+    if (first) {
+      for (let n = Math.max(first.facts.length, first.followUps.length); !fits(prompt) && n > 0; n--) {
+        prompt = compose([{ ...first, facts: first.facts.slice(0, n - 1), followUps: first.followUps.slice(0, n - 1) }]);
+      }
     }
-    // The model port measures the real request and refuses one that still exceeds the bound.
     if (!fits(prompt)) {
-      const label = { ...first, facts: [], followUps: [] };
-      delete label.evidence;
-      prompt = compose([label], false);
+      const label = first && { ...first, facts: [], followUps: [] };
+      delete label?.evidence;
+      prompt = compose(label ? [label] : [], false);
     }
-    const assessment = build(snap, view, '', prompt);
+    const assessment = build(snap, view, '', prompt, owner);
     return { kind: 'run', trigger, planned, basis, requestedAt, assessment };
   }
   /** Read-only state for the status endpoint. Never calls a model. */
@@ -677,7 +757,7 @@ export function createHomeBriefing(options: Options) {
     }
     return false;
   }
-  return { read, resolve, feedback, refresh, prepare, plan, inspect, clearRequest };
+  return { read, resolve, feedback, seen, refresh, prepare, plan, inspect, clearRequest };
 }
 export type HomeBriefingService = ReturnType<typeof createHomeBriefing>;
 

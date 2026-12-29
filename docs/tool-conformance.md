@@ -216,7 +216,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
 | `situation_patch` | pi | activation turn | action | ok | "Apply one bounded, evidence-linked patch to the server-initialized PI…" (derived, #1) | ok (2 calls) | 104 |  |
 | `situation_read` | pi | activation turn | read | ok | "Read my compact, owner-scoped PI situational state and its revision, …" (derived, #1) | ok | 16 |  |
-| `stage_home_briefing` | pi | background wake | action | ok | "Stage a complete Windows Home briefing only when invited by this wake" (derived, #1) | ok | 271 |  |
+| `stage_home_briefing` | pi | background wake | action | ok | "Stage a complete Home briefing only when invited by this wake" (derived, #1) | ok | 278 |  |
 | `start_issue` | factory | chat and voice | action | ok | "start work on issue 12" (en, #1) | ok (3 calls) | 179 |  |
 | `steer_task` | factory | chat and voice | action | ok | "tell the worker to use the other approach" (en, #1) | ok | 61 |  |
 | `stop_watching_for` | pc | chat and voice | action | ok | "stop looking through the camera" (en, #1) | ok (2 calls) | 29 |  |

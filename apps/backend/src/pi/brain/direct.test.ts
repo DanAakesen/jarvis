@@ -14,6 +14,7 @@ import type { SettingsStore } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
+import { createPiHomeModel } from './home-look.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
 import { createMemoryProactiveStore } from '../../proactive/store.js';
@@ -695,6 +696,42 @@ describe('Home cards from a direct wake', () => {
     expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
     expect(home.saves).toEqual(published ? [['Time for the walk']] : []);
     expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
+  });
+
+  it('runs a Home look on PI that reads, stages and changes nothing, with PI’s context in the message', async () => {
+    const signal = new AbortController().signal;
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    const plan = await home.briefing.plan(signal);
+    if (plan.kind !== 'run') throw new Error(plan.kind);
+    replies.push(findStage,
+      () => answered([call('call_tool', { name: 'create_issue', arguments: { title: 'Follow up' } })]),
+      () => stageHome([homeCard(walk!, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    const model = createPiHomeModel({
+      gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
+      route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true },
+      readers: { readWakeSources: async () => ['Current priorities from vault p0.md: more walks.'] },
+      recentConversation: async () => [{ id: '1', sessionId: '1', role: 'dan', channel: 'voice', model: null,
+        text: 'I want to walk more.', at: clock() }],
+      recall: async () => 'Saved memory: Dan likes the lake path.',
+    });
+    const quote = await model.quote(signal);
+    if (quote === 'unavailable') throw new Error(quote);
+    const authorize = vi.fn(async () => true);
+    const result = await model.look({ runId: randomUUID(), trigger: 'scheduled', assessment: plan.assessment, quote,
+      authorize, holdsLease: async () => true }, signal);
+    expect(result).toMatchObject({ dispatch: 'sent', publication: 'published', usage: { inputTokens: 4000 } });
+    const { text } = (t.sent[0]!.body.input[0]!.content as Array<{ text: string }>)[0]!;
+    for (const part of ['source=home', 'more walks', 'I want to walk more.', 'lake path', 'This wake is only for Home', '"candidates"']) {
+      expect(text).toContain(part);
+    }
+    expect(outputs(t.sent[2]!.body)[1]).toContain('A Home look only reads');
+    expect(t.ran).toEqual([]);
+    expect(home.saves).toEqual([['Time for the walk']]);
+    expect(authorize).toHaveBeenCalledTimes(4);
+    expect(t.store.turns).toMatchObject([{ kind: 'brain', activationSource: 'home', actionCount: 0, activationResult: 'silence' }]);
   });
 
   it.each(['claim', 'cancel'] as const)('publishes nothing after losing its %s once cards are staged', async gate => {

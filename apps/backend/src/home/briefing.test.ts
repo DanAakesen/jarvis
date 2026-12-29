@@ -93,6 +93,15 @@ it('serves only owner data, rejects private fields, serializes competing feedbac
     expect(response.json()).toMatchObject({ state: 'ready', items: [first] });
     expect(response.body).not.toContain('refIds');
     const path = '/' + first.id + '/feedback';
+    const read = '/' + first.id + '/seen';
+    expect((await post(read, { expectedRevision: first.revision, action: 'up' })).statusCode).toBe(400);
+    for (const reply of [await post(read, { expectedRevision: first.revision }), await post(read, { expectedRevision: first.revision })]) {
+      expect(reply.statusCode).toBe(204);
+      expect(reply.body).toBe('');
+      expect(reply.headers['cache-control']).toContain('no-store');
+    }
+    expect((await post(read, { expectedRevision: 'earlier' })).json()).toMatchObject({ error: 'stale_briefing' });
+    expect((await app.inject({ method: 'POST', url: url + read, payload: { expectedRevision: first.revision } })).statusCode).toBe(401);
     const feedback = { expectedRevision: first.revision, action: 'up' };
     expect((await post(path, { ...feedback, text: 'do this' })).statusCode).toBe(400);
     const votes = await Promise.all([post(path, feedback), post(path, feedback)]);
@@ -364,6 +373,51 @@ const calendarReplay = async () => {
   return { ...f, events, walkRef: walkRef!, dinnerRef: dinnerRef!, walk, dinner, assess, feed, vote };
 };
 
+it('moves read cards behind unread ones, keeps urgent first and brings a card back when its evidence changes', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.walk, f.item, { ...f.dinner, urgent: true }])).toBe('published');
+  const headlines = async () => (await f.feed()).map(i => i.headline);
+  expect(await headlines()).toEqual([f.dinner.headline, f.walk.headline, f.item.headline]);
+  const [urgent, walk] = await f.feed();
+  const generatedAt = (await f.service.read(signal)).generatedAt;
+  expect(await f.service.seen(walk!.id, walk!.revision, signal)).toBe('seen');
+  expect(await f.service.seen(urgent!.id, urgent!.revision, signal)).toBe('seen');
+  expect(await f.service.seen(walk!.id, walk!.revision, signal)).toBe('seen');
+  expect(await f.service.seen(walk!.id, 'earlier', signal)).toMatchObject({ error: 'stale_briefing' });
+  expect(await headlines()).toEqual([f.dinner.headline, f.item.headline, f.walk.headline]);
+  // Reading is neither a vote nor a new assessment, and the read card still opens its follow-up.
+  expect((await f.feed())[2]).toEqual(walk);
+  expect((await f.service.read(signal)).generatedAt).toBe(generatedAt);
+  expect(await f.service.resolve(walk!, signal)).toMatchObject({ headline: walk!.headline });
+  f.set('2026-07-14T05:46:00Z');
+  await f.service.refresh(signal);
+  expect(JSON.parse((await f.prepare(true))!.prompt).prior.map((entry: unknown[]) => entry[2])).toEqual(['seen', null, 'seen']);
+  // A republication of the same evidence stays read; changed evidence makes it new again.
+  expect(await f.assess([f.walk, f.item, { ...f.dinner, urgent: true }])).toBe('published');
+  expect(await headlines()).toEqual([f.dinner.headline, f.item.headline, f.walk.headline]);
+  await f.events('Walk moved to 15');
+  expect(await headlines()).toEqual([f.dinner.headline, f.item.headline]);
+  f.set('2026-07-14T06:02:00Z');
+  await f.service.refresh(signal);
+  const past = JSON.parse((await f.prepare(true))!.prompt).prior.filter((entry: unknown[]) => entry[0] === f.walkRef);
+  expect(past).toEqual([[f.walkRef, f.walk.headline, 'seen']]);
+  expect(await f.assess([f.walk, f.item, { ...f.dinner, urgent: true }])).toBe('published');
+  expect(await headlines()).toEqual([f.dinner.headline, f.walk.headline, f.item.headline]);
+});
+
+it('keeps a read that arrives while PI is publishing', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.walk, f.dinner])).toBe('published');
+  f.set('2026-07-14T05:46:00Z');
+  await f.service.refresh(signal);
+  const assessment = (await f.prepare(true))!;
+  expect(assessment.stage({ items: [f.walk, f.dinner] })).toBe(true);
+  const [walk] = await f.feed();
+  expect(await f.service.seen(walk!.id, walk!.revision, signal)).toBe('seen');
+  expect(await assessment.publish(signal)).toBe('published');
+  expect((await f.feed()).map(i => i.headline)).toEqual([f.dinner.headline, f.walk.headline]);
+});
+
 it('publishes the usable cards beside a failing one and keeps the card a failed replacement was meant to update', async () => {
   const f = await calendarReplay();
   expect(await f.assess([f.item, { ...f.walk, highlights: ['Walk'] }, f.dinner])).toBe('published');
@@ -464,7 +518,9 @@ it.each([
 it.each(['switch', 'category', 'stale', 'expiry', 'resolved', 'corrected'])('revalidates %s on display and follow-up', async reason => {
   const { publish, proactive, set, observe, service } = await fixture();
   const item = await publish();
-  expect(await service.resolve(item, signal)).toEqual({ headline: item.headline, body: item.body });
+  expect(await service.resolve(item, signal)).toEqual({ headline: item.headline, body: item.body, grounding: [
+    { source: 'mail', ref: expect.any(String), identity: 'message:42', label: 'Private trail confirmation' },
+  ] });
   set('2026-07-14T06:00:00Z');
   if (reason === 'switch') await proactive.settings.patch({ sources: { mail: false } });
   if (reason === 'category') await proactive.settings.patch({ categories: { suggestion: false } });
@@ -650,15 +706,20 @@ describe('observed source text', () => {
     sleep: { date: '2026-07-14', minutes: 370 }, workouts: [{ name: 'Push', muscles: ['chest'], caloriesBurned: 318 }],
   };
   const healthRef = (key: string) => `home-health:2026-07-14:${key}`;
-  const offeredHealth = (items: { refId: string; evidence: string }[]) =>
-    Object.fromEntries(items.filter(c => c.refId.startsWith('home-health:')).map(c => [c.refId.split(':')[2], c.evidence]));
+  const offeredHealth = (items: { refId: string; evidence: string }[] = []) =>
+    Object.fromEntries(items.map(c => [c.refId.split(':')[2], c.evidence]));
+  const healthOf = (plan: Awaited<ReturnType<ReturnType<typeof createHomeBriefing>['plan']>>) => {
+    expect(plan.kind).toBe('run');
+    return offeredHealth(plan.kind === 'run' ? JSON.parse(plan.assessment.prompt).health : []);
+  };
 
   it('offers current health figures beside the rest of the day without repeating the source report of them', async () => {
     const f = await quietDay('Steps are behind target.');
     await f.observe('A new walking trail opens tomorrow.');
     await f.situation.observe('health', health('{"recordedWorkouts":1}', 'training:workouts:2026-07-14'), signal);
-    const offered = candidates(await f.create(f.situation, async () => today).plan(signal));
-    expect(offeredHealth(offered)).toEqual({
+    const plan = await f.create(f.situation, async () => today).plan(signal);
+    const offered = candidates(plan);
+    expect(healthOf(plan)).toEqual({
       calories: '662 calories left today after the planned deficit, from 2 logged meals.',
       protein: '58 g protein still missing today, from 2 logged meals.',
       steps: '4,730 steps recorded so far today, target 8,000.',
@@ -674,18 +735,18 @@ describe('observed source text', () => {
   it('never turns a missing, stale, switched-off or unreadable figure into a fact, and keeps the rest of the day', async () => {
     const f = await quietDay('');
     await f.observe('A new walking trail opens tomorrow.');
-    const offered = async (read: () => Promise<HomeHealth | null>, settings?: () => Promise<ProactiveSettings>) =>
-      candidates(await f.create(f.situation, read, settings).plan(signal));
-    expect(offeredHealth(await offered(async () => ({ date: '2026-07-14', mealsLogged: 0, caloriesLeft: 2000,
+    const planned = (read: () => Promise<HomeHealth | null>, settings?: () => Promise<ProactiveSettings>) =>
+      f.create(f.situation, read, settings).plan(signal);
+    expect(healthOf(await planned(async () => ({ date: '2026-07-14', mealsLogged: 0, caloriesLeft: 2000,
       proteinLeftGrams: 160, steps: { count: 0 }, sleep: { date: '2026-07-13', minutes: 420 }, workouts: [] })))).toEqual({});
-    expect(offeredHealth(await offered(async () => ({ ...today, date: '2026-07-13' })))).toEqual({});
+    expect(healthOf(await planned(async () => ({ ...today, date: '2026-07-13' })))).toEqual({});
     const settings = await f.proactive.settings.read();
-    expect(Object.keys(offeredHealth(await offered(async () => today,
+    expect(Object.keys(healthOf(await planned(async () => today,
       async () => ({ ...settings, sources: { ...settings.sources, nutrition: false } })))))
       .toEqual(['steps', 'sleep', 'workouts']);
-    const failed = await offered(async () => { throw new Error('fixture'); });
-    expect(offeredHealth(failed)).toEqual({});
-    expect(failed.map((c: { source: string }) => c.source)).toEqual(['mail', 'health']);
+    const failed = await planned(async () => { throw new Error('fixture'); });
+    expect(healthOf(failed)).toEqual({});
+    expect(candidates(failed).map((c: { source: string }) => c.source)).toEqual(['mail', 'health']);
   });
 
   it('publishes a quiet-day health item, keeps digits off the glance lines and retires it when its figure changes', async () => {

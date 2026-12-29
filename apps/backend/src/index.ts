@@ -287,10 +287,10 @@ import type { ProactiveSource } from './proactive/types.js';
 import { sqlBriefingStore } from './database/home-briefing-store.js';
 import { createHomeBriefing } from './home/briefing.js';
 import {
-  createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
+  createHomeGenerationStore, createHomeGenerator, type HomeGenerator,
 } from './home/generation.js';
 import { composeHomeHealth } from './home/health-composition.js';
-import { createFoundryHomeModel } from './home/model.js';
+import { createPiHomeModel } from './pi/brain/home-look.js';
 import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -1542,20 +1542,6 @@ try {
   const legacyPiPricingModel = () => piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.();
   const currentPiWakePreflightDkk = () => piBrain.wakePreflightDkk(legacyPiPricingModel);
   let homeGenerator: HomeGenerator | undefined;
-  const homeUsageRecorder = usageStore?.recordFoundryUsage;
-  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
-    catalogue: modelCatalogue,
-    configuredModel: routineModel,
-    endpoint: approvalEndpoint,
-    scope: FOUNDRY_SCOPE,
-    getToken: async (scope, abortSignal) => {
-      const token = await credential.getToken(scope, { abortSignal });
-      if (!token) throw new Error('Home identity unavailable');
-      return token.token;
-    },
-    recordUsage: homeUsageRecorder,
-    onFailure: onFoundryJsonFailure,
-  }) : undefined;
   const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
     brainComms && piArea && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
@@ -1563,21 +1549,14 @@ try {
       settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
         ? proactiveStore.settings.read() : null,
       instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
+      aboutMe: async () => (await readSettings(settingsStore)).aboutMe.text,
       now: () => new Date(),
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),
+      invitationHeld: () => homeGenerator?.looking() ?? false,
       ...composeHomeHealth(config, database.pool, logger),
     }) : undefined;
-  if (briefing && database && homeModel) {
-    homeGenerator = createHomeGenerator({
-      briefing,
-      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
-      model: homeModel,
-      now: () => new Date(),
-      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
-    });
-  }
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
@@ -2680,7 +2659,7 @@ try {
       route: piBrain.route, pi: piBrain.priority, brainSelection: piGateway.brainSelection,
       activePricingModel: piGateway.activePricingModel, wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
-      brainBusy: () => heldBrain?.busy ?? false,
+      brainBusy: () => (heldBrain?.busy ?? false) || (homeGenerator?.looking() ?? false),
     })
     : undefined;
   if (rehearsals) {
@@ -2775,6 +2754,30 @@ try {
   });
   // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
   app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
+  // PI writes every Home assessment. Where no wake has covered a planned look, this asks PI for one made only for Home.
+  if (briefing && database && piGateway && proactiveStore) {
+    const conversations = conversationStore;
+    homeGenerator = createHomeGenerator({
+      briefing,
+      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
+      model: createPiHomeModel({
+        gateway: piGateway, route: piBrain.route, readers: brainContext, settings: () => proactiveStore.settings.read(),
+        busy: () => (heldBrain?.busy ?? false) || (rehearsals?.active ?? false),
+        ...(piStore?.recentOutreach ? {
+          recentOutreach: (at: Date, signal: AbortSignal) => piStore.recentOutreach!(config.auth.ownerObjectId, at, signal),
+        } : {}),
+        ...(conversations ? {
+          recentConversation: async () => (await conversations.getHistory({
+            limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
+          })).messages,
+        } : {}),
+        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal)).matchesOnly } : {}),
+        timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(),
+      }),
+      now: () => new Date(),
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
+    });
+  }
   registerBriefingRoutes(app, config.auth.ownerObjectId, briefing, homeGenerator);
   if (homeGenerator) {
     const generator = homeGenerator;

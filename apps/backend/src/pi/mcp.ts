@@ -254,6 +254,7 @@ export function observedWriteOutcome(
   };
 }
 
+const homeLookRefusal = 'A Home look only reads and stages Home cards. Nothing was done.';
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
   `would have searched ${where} for ${JSON.stringify(typeof args.query === 'string' ? args.query : '')} (paid per call)`;
 const would = (what: string) => () => `would have tried to ${what}`;
@@ -764,6 +765,10 @@ export function createPiMcpRoutes(options: {
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     // A rehearsal runs a remote tool only when its server marks it read-only.
     if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
+    if (grant.brain?.homeOnly && remoteEffect !== 'read') {
+      grant.results.push({ tool: name, outcome: 'refused' });
+      return say({ tool: name, outcome: 'refused', result: { refused: homeLookRefusal } });
+    }
     // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
     const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
     const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
@@ -1088,10 +1093,15 @@ export function createPiMcpRoutes(options: {
         rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note });
         return say({ tool: tool.name, outcome: 'refused', result: { refused: note } }, true);
       }
-      // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
-      // devices; message_dan runs its checks and delivers nothing itself.
-      if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
-        (effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))))) {
+      // A read that costs nothing extra and reaches neither Dan's screen nor his devices. A rehearsal and a Home look run only these.
+      const quietRead = !Object.hasOwn(rehearsalHeldReads, tool.name) &&
+        (effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name)));
+      if (grant.brain?.homeOnly && tool.name !== 'stage_home_briefing' && !quietRead) {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: homeLookRefusal } }, true);
+      }
+      // In a rehearsal message_dan runs its checks and delivers nothing itself.
+      if (rehearsal && tool.name !== 'message_dan' && !quietRead) {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */

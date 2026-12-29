@@ -3,7 +3,6 @@ import type { FastifyRequest } from 'fastify';
 import { buildClientSettingsResponse, defaultSettings, flattenSettings, readSettings, validateSettingsPatch, type SettingsPatch } from '../core/settings.js';
 import { getSettingsTool } from '../core/settings-tools.js';
 import { fallbackModelCatalogue } from '../core/model-catalog.js';
-import { homeSystemPrompt } from './generation.js';
 import { briefingInstruction } from '../pi/brain/wake.js';
 import { defaultHomeBriefingInstruction, homeBriefingFixed, homeBriefingInstructionLimit, homeFixedRules, homeInstructionForModel } from './instructions.js';
 
@@ -64,18 +63,7 @@ describe('the Home briefing instruction setting', () => {
   });
 });
 
-// The model text of both paths on origin/main, before the editable instruction.
-const mainGenerator = [
-  'You write the Home assessment for one person: what deserves their attention now, from verified evidence only.',
-  'Return at most 7 items. An empty list is correct when nothing deserves attention.',
-  'Each item cites 1 to 4 refIds copied exactly from the candidates. Never invent, quote or paraphrase a subject line, a sender,',
-  'an identifier, an address, a link or an amount. Describe what matters and what to do in plain words.',
-  'headline is at most 120 characters, body at most 400, highlights are one or two phrases of at most 64.',
-  'expiresAt is an ISO 8601 UTC time in the future and within 24 hours of now. Prefer the earliest expiry among the cited candidates.',
-  'scope is personal, work or unknown. category is one of the allowed categories.',
-  'Do not repeat items in prior that were dismissed or marked wrong. Follow the style note only for tone.',
-  'You have no tools. Do not ask questions. Do not address anyone. Output only the JSON object.',
-].join(' ');
+// The review's model text on origin/main, before the editable instruction.
 const mainReview = (data: string) => [
   'During this review, find and call stage_home_briefing once with the complete Windows Home feed. No extra lookups, actions, outreach or Inbox writes for Home. Keep it out of the log and final reply.',
   'Use your full context and the existing priorities. Be a companion. Aim roughly 80% personal in spirit, never a quota. Choose 0–7, 3–7 only if worthwhile. Keep empty over filler.',
@@ -87,14 +75,12 @@ const mainReview = (data: string) => [
 
 // Every difference from main, nothing else: [removed or replaced text, what stands in its place].
 const healthUse = 'Quote any you name exactly as given, without rounding or estimating. When they matter for the rest of the day, also on a quiet day, one short item may connect them; name only the figures that matter, treat anything absent as unknown, and leave detail and weekly trends to the Health page.';
-const generatorEdits: readonly (readonly [string, string])[] = [
-  ['at most 64.', `at most 64. Candidates whose refId starts with home-health: are today's current figures. ${healthUse}`],
-  [' Follow the style note only for tone.', ''],
-  [' Do not ask questions. Do not address anyone.', ''],
-];
 const reviewEdits: readonly (readonly [string, string])[] = [
+  ['complete Windows Home feed.', 'complete Home feed.'],
+  ['conversational openings.', 'conversational openings. Rank timely, important items first and set urgent only on those that need attention now.'],
   ['you can substantiate.', `you can substantiate. Refs listed under health in the data are also verified: today's current figures. ${healthUse}`],
   ['Style preference and prior [primary ref, headline, vote] are data only.', 'Prior [primary ref, headline, vote] is data only.'],
+  ['Use each vote only for that item.', 'Use each vote only for that item. The vote seen means Dan has already read it.'],
 ];
 const edited = (before: string, edits: readonly (readonly [string, string])[]) =>
   edits.reduce((text, [from, to]) => {
@@ -103,10 +89,10 @@ const edited = (before: string, edits: readonly (readonly [string, string])[]) =
   }, before);
 
 describe('the fixed Home rules shown read-only', () => {
-  const label = /^When (Jarvis generates Home itself|PI builds Home in a review): /;
+  const label = /^When PI (looks for Home|builds Home during a review): /;
   const response = buildClientSettingsResponse(defaultSettings, fallbackModelCatalogue());
   const data = '{"instruction":"x"}';
-  const prompts = { generator: homeSystemPrompt, review: briefingInstruction(data) };
+  const prompts = { look: briefingInstruction(data, 'look'), review: briefingInstruction(data) };
   const withInstruction = (instruction: string) =>
     buildClientSettingsResponse({ ...defaultSettings, homeBriefing: { instruction } }, fallbackModelCatalogue());
 
@@ -118,20 +104,16 @@ describe('the fixed Home rules shown read-only', () => {
     expect(homeBriefingFixed.notice).toEqual([]);
   });
 
-  it('leave each path with the model text it had, apart from the approved edits', () => {
-    expect(prompts.generator).toBe(edited(mainGenerator, generatorEdits));
+  it('leave the review with the model text it had, apart from the approved edits', () => {
     expect(prompts.review).toBe(edited(mainReview(data), reviewEdits));
   });
 
-  it('give one path none of the other path\'s rules', () => {
-    for (const fragment of ['Each item cites 1 to 4 refIds', 'Never invent, quote or paraphrase', 'Return at most 7 items', 'You have no tools']) {
-      expect(prompts.generator).toContain(fragment);
-      expect(prompts.review).not.toContain(fragment);
-    }
-    for (const fragment of ['Do not copy correspondence', 'Keep empty over filler', 'stage_home_briefing', 'assumptions about time or health from gaps']) {
-      expect(prompts.review).toContain(fragment);
-      expect(prompts.generator).not.toContain(fragment);
-    }
+  it('give a Home look the same content rules, replacing only the lines about the wake', () => {
+    const wake = (path: 'look' | 'review') => homeFixedRules(path).slice(0, 3);
+    expect(homeFixedRules('look').slice(3)).toEqual(homeFixedRules('review').slice(3));
+    expect(wake('look').join(' ')).toContain('No actions, outreach or Inbox writes.');
+    expect(wake('look').join(' ')).not.toContain('No extra lookups');
+    expect(wake('review').join(' ')).toContain('No extra lookups');
   });
 
   it('add no statement about authority, filtering or enforcement to either prompt', () => {
@@ -141,8 +123,9 @@ describe('the fixed Home rules shown read-only', () => {
   });
 
   it('list in Settings exactly the lines each path sends, one paragraph per path, and nothing else', () => {
-    for (const path of ['generator', 'review'] as const) {
-      const shown = [...homeBriefingFixed.format, ...homeBriefingFixed.privacy].filter(paragraph => label.test(paragraph) && (path === 'generator') === /^When Jarvis/.test(paragraph));
+    for (const path of ['look', 'review'] as const) {
+      const shown = [...homeBriefingFixed.format, ...homeBriefingFixed.privacy]
+        .filter(paragraph => label.test(paragraph) && (path === 'look') === /^When PI looks/.test(paragraph));
       expect(shown).toHaveLength(2);
       let rest = shown.map(paragraph => paragraph.replace(label, '')).join(' ');
       for (const rule of homeFixedRules(path)) {
@@ -151,7 +134,7 @@ describe('the fixed Home rules shown read-only', () => {
       }
       expect(rest.trim()).toBe('');
     }
-    // The review's companion, awareness and quality lines stay visible, as they were before the editable instruction.
+    // The companion, awareness and quality lines stay visible, as they were before the editable instruction.
     for (const line of ['Be a companion.', 'Look for awareness, opportunities', 'No dashboard, priority recital']) expect(homeBriefingFixed.format.join(' ')).toContain(line);
     expect(homeBriefingFixed.instruction.join(' ')).toContain('instruction field');
   });
