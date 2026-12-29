@@ -69,6 +69,40 @@ function dueDate(date: string, time: string | undefined): string | null {
   }
 }
 
+// Obsidian Tasks reads its fields from the end of a line, so the same symbols earlier on it (code, links, words) are text.
+const trailingField = new RegExp(`(?<!\\\\)(?:${[
+  /<!--(?:(?!-->)[^])*-->/u,
+  /%%(?:(?!%%)[^])*%%/u,
+  /(?<=\s)#[\p{L}\p{N}_/-]+/u,
+  /(?<=\s)\^[\w-]+/u,
+  /[✅❌⏳🛫➕]\uFE0F?\s*\d{4}-\d{2}-\d{2}/u,
+  /(?:📅\uFE0F?|\bdue:)\s*\d{4}-\d{2}-\d{2}(?:(?:\s+|T)\d{2}:\d{2})?/u,
+  /🕒\s*\d{2}:\d{2}/u,
+  /[🔺⏫🔼🔽⏬]\uFE0F?/u,
+  /🔁[^📅⏳🛫➕✅❌🔁🏁⏫🔼🔽⏬🔺🆔⛔🕒[\]`<#^]*/u,
+  /[🆔⛔]\s*[a-z\d-]+(?:\s*,\s*[a-z\d-]+)*/u,
+  /🏁\s*(?:delete|keep)/u,
+  /\[[\p{L}\p{N}_ -]+::[^[\]]*\]/u,
+  /\([\p{L}\p{N}_ -]+::[^()]*\)/u,
+  /\bpriority\s*::?\s*(?:P[123](?:\s*[-–—]\s*(?:high|medium|low))?|highest|high|medium|normal|lowest|low)/u,
+].map((field) => field.source).join('|')})\\s*$`, 'iu');
+
+/** A final unescaped backslash is a Markdown line break. */
+export const hardLineBreak = /(?<=(?<!\\)(?:\\\\)*)\\$/u;
+
+/** The line's real done (`✅`) and cancelled (`❌`) date fields, left to right. */
+export function closingMarks(line: string): { signifier: string; date: string; start: number; end: number }[] {
+  const marks: ReturnType<typeof closingMarks> = [];
+  if (!/[✅❌]/u.test(line)) return marks;
+  let rest = line.replace(hardLineBreak, '');
+  for (let field = trailingField.exec(rest); field; field = trailingField.exec(rest)) {
+    const [mark, signifier, date] = /^([✅❌])\uFE0F?\s*(\d{4}-\d{2}-\d{2})/u.exec(field[0]) ?? [];
+    if (mark && signifier && date) marks.unshift({ signifier, date, start: field.index, end: field.index + mark.length });
+    rest = rest.slice(0, field.index);
+  }
+  return marks;
+}
+
 export function taskLineVersion(rawLine: string): string {
   return createHash('sha256').update(rawLine, 'utf8').digest('hex');
 }
@@ -127,7 +161,7 @@ export function parseTodosWithContext(content: string, path: string): ParsedVaul
       .replace(priorityMarkersPattern, ' ')
       .replace(taskMetadata, ' '), 400);
     const highPriority = highPriorityPattern.test(rawText);
-    const doneDate = /✅\s*(\d{4}-\d{2}-\d{2})/u.exec(rawText.replace(taskMetadataComment, ' '))?.[1];
+    const doneDate = closingMarks(rawText).filter(({ signifier }) => signifier === '✅').at(-1)?.date;
     todos.push({
       text,
       dueAt,
