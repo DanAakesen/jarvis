@@ -1053,6 +1053,9 @@ struct JarvisChatScreen: View {
                             .jarvisPadding(.horizontal, .large)
                             .accessibilityLabel("About the email: \(email)")
                     }
+                    if let followUp = model.retryHomeFollowUp {
+                        retryHomeFollowUpLine(followUp).jarvisTypeBoundary()
+                    }
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
@@ -1133,6 +1136,11 @@ struct JarvisChatScreen: View {
                     Text(followUp.headline)
                         .lineLimit(stacked ? 2 : 1)
                         .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+                    if let refusal = followUp.refusal {
+                        Text(copy(refusal == .stale ? .homeFollowUpChanged : .homeFollowUpNotTaken))
+                            .foregroundStyle(design.palette.critical)
+                            .fixedSize()
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if followUp.awaitsDraft {
@@ -1155,6 +1163,27 @@ struct JarvisChatScreen: View {
         .padding(.bottom, meetsField ? -JarvisChatScreenMetrics.chatComposerTextInset : 0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat.homeFollowUp")
+    }
+
+    /// The Home message that goes with the question Retry holds, with Dan's own removal of it.
+    private func retryHomeFollowUpLine(_ followUp: ChatHomeFollowUp) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+                .accessibilityHidden(true)
+            Text(followUp.headline)
+                .lineLimit(2)
+                .accessibilityLabel("\(copy(.homeFollowUp)): \(followUp.headline)")
+            Spacer(minLength: 0)
+            JarvisComposerIconButton(
+                title: copy(.homeFollowUpRemove), systemImage: "xmark", identifier: "chat.retryHomeFollowUp.remove",
+                iconSize: CGFloat(JarvisDesignTokens.Size.iconSmall)
+            ) { model.removeRetryHomeFollowUp() }
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .jarvisPadding(.horizontal, .large)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("chat.retryHomeFollowUp")
     }
 
     /// The unsent files of the draft (removable) or of a request kept apart (not removable here: Dismiss drops the whole
@@ -1409,6 +1438,11 @@ struct JarvisChatScreen: View {
 
     private func sendMessage() {
         guard model.canSend else { return }
+        if model.holdsRefusedHomeFollowUp {
+            // Only says why; nothing is sent, so there is no send moment.
+            model.send()
+            return
+        }
         // While a reply runs only the text joins it, without a live frame, and dictation keeps listening.
         if model.isSending {
             model.send()
@@ -1739,6 +1773,9 @@ struct JarvisChatTranscriptRow: View {
         let receipts = blocks.compactMap { calendarReceipt($0) }
         let textBesideMenu = singleResult && hasText && receipts.isEmpty
         VStack(alignment: row.message.role == .dan ? .trailing : .leading, spacing: theme.spacing.small) {
+            if let quote = row.message.homeQuote {
+                homeQuoteLine(quote)
+            }
             if hasText && !textBesideMenu {
                 messageText
             }
@@ -1810,6 +1847,20 @@ struct JarvisChatTranscriptRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: row.message.role == .dan ? .trailing : .leading)
+    }
+
+    /// The Home message this question was sent about, drawn like the composer's line.
+    private func homeQuoteLine(_ quote: String) -> some View {
+        HStack(spacing: theme.spacing.xSmall) {
+            JarvisIcon(systemName: "bubble.left")
+            Text(quote)
+                .lineLimit(2)
+        }
+        .jarvisType(.caption)
+        .foregroundStyle(design.palette.inkMuted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(copy(.homeFollowUp)): \(quote)")
+        .accessibilityIdentifier("chat.homeQuote.\(row.id)")
     }
 
     /// A calendar write's list drawn as words and its action; only where the action can be offered.
