@@ -369,6 +369,29 @@ final class JarvisMailTests: XCTestCase {
         XCTAssertEqual(requests[2].url.path, "/api/mail/sends/\(sendId)")
     }
 
+    func testALayoutIsReadForOneMessageAndOnlyThatAnswerIsAccepted() async throws {
+        let server = MailServer([
+            .ok(#"{"messageId":"m1","threadId":"t1","html":"<p>Receipt</p>"}"#),
+            .ok(#"{"messageId":"m2","threadId":"t1","html":"<p>Other</p>"}"#),
+            .status(404, #"{"error":"Not Found"}"#),
+        ])
+        let mail = try mailClient(server)
+        let html = try await mail.presentation(messageId: "m1", threadId: "t1")
+        XCTAssertEqual(html, "<p>Receipt</p>")
+        for expected: JarvisMailError.Code in [.server, .notFound] {
+            do {
+                _ = try await mail.presentation(messageId: "m1", threadId: "t1")
+                XCTFail("Another message's page or a missing route is never shown")
+            } catch let failure as JarvisMailError {
+                XCTAssertEqual(failure.code, expected)
+            }
+        }
+        let request = await server.requests[0]
+        XCTAssertEqual(request.url.path, "/api/mail/messages/m1/presentation")
+        XCTAssertEqual(request.url.query, "threadId=t1")
+        XCTAssertEqual(request.headers["x-jarvis-mail-account"], Self.account)
+    }
+
     // MARK: Fixtures
 
     private func jarvisClient(_ server: MailServer) throws -> JarvisClient {
