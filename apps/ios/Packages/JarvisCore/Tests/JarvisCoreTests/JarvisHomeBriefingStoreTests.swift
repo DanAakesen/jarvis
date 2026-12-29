@@ -1147,6 +1147,138 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertNil(WatchHomeBriefing(section: .init(), sentAt: start).receipt(for: ref("a")))
     }
 
+    /// The Watch's end of the two queued transfers: its press to the iPhone, and the iPhone's answer when it gives the
+    /// receipt up.
+    @MainActor private final class Wrist {
+        var marks = WatchSeenMarks()
+        var givenUp: [JarvisHomeSeenReceipt] = []
+        private let phone: JarvisHomeBriefingStore
+
+        init(_ phone: JarvisHomeBriefingStore) {
+            self.phone = phone
+            phone.onSeenNotRecorded = { [unowned self] receipt in
+                guard let answer = JarvisHomeSeenReceipt(notRecordedUserInfo: receipt.notRecordedUserInfo) else { return }
+                givenUp.append(answer)
+                marks.notRecorded(answer)
+            }
+        }
+
+        func press(_ receipt: JarvisHomeSeenReceipt) async throws {
+            marks.press(receipt)
+            await phone.receive(try XCTUnwrap(JarvisHomeSeenReceipt(userInfo: receipt.userInfo)))
+            await phone.settleSeen()
+        }
+    }
+
+    /// The second message as the Watch now draws it, with what its eye says.
+    private func eye(
+        _ wrist: Wrist, _ phone: JarvisHomeBriefingStore
+    ) throws -> (state: WatchSeenState, receipt: JarvisHomeSeenReceipt) {
+        let watch = phone.watchBriefing(sentAt: start)
+        let message = try XCTUnwrap(watch.messages(at: start).last)
+        let receipt = try XCTUnwrap(watch.receipt(for: message.ref))
+        return (wrist.marks.state(of: message, receipt: receipt), receipt)
+    }
+
+    func testAWatchEyeThePhoneGivesUpIsOfferedAgainAndCanSucceed() async throws {
+        let answers: [Result<JarvisHomeBriefingClient.Seeing, Error>] =
+            [.success(.olderServer), .failure(JarvisClientError.notOwner), .success(.stale)]
+        for answer in answers {
+            let reader = FakeBriefingReader(reads: [pair(), pair(-30), pair(-20), pair(-10)], seeing: [answer])
+            let phone = store(reader, defaults: nil)
+            await phone.reload()
+            let wrist = Wrist(phone)
+            let receipt = try eye(wrist, phone).receipt
+            XCTAssertNil(JarvisHomeSeenReceipt(userInfo: receipt.notRecordedUserInfo), "an answer is never a press")
+
+            try await wrist.press(receipt)
+            XCTAssertEqual(try eye(wrist, phone).state, .failed, "\(answer)")
+            XCTAssertEqual(wrist.givenUp, [receipt], "\(answer)")
+
+            try await wrist.press(receipt)
+            XCTAssertEqual(try eye(wrist, phone).state, .seen, "\(answer)")
+            XCTAssertTrue(phone.canMarkSeen)
+
+            // A press on a copy that is behind gets the confirmed one again, without another request.
+            var published = 0
+            phone.onChange = { published += 1 }
+            try await wrist.press(receipt)
+            XCTAssertEqual(published, 1, "\(answer)")
+            let sent = await reader.seen
+            XCTAssertEqual(sent, [receipt.ref, receipt.ref], "\(answer)")
+        }
+    }
+
+    func testAWatchEyeThatIsOnlyDelayedKeepsWaitingAndArrives() async throws {
+        let failures: [JarvisClientError] =
+            [.networkFailure, .serviceUnavailable, .rateLimited(retryAfter: nil), .signInRequired]
+        for failure in failures {
+            let reader = FakeBriefingReader(reads: [pair(), pair(-30), pair(-20)], seeing: [.failure(failure)])
+            let phone = store(reader, defaults: nil)
+            await phone.reload()
+            let wrist = Wrist(phone)
+            try await wrist.press(try eye(wrist, phone).receipt)
+            XCTAssertEqual(try eye(wrist, phone).state, .waiting, "\(failure)")
+
+            await phone.reload()
+            await phone.settleSeen()
+            XCTAssertEqual(try eye(wrist, phone).state, .seen, "\(failure)")
+            XCTAssertEqual(wrist.givenUp, [], "\(failure)")
+        }
+
+        // Parked while the app is not signed in yet.
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = store(FakeBriefingReader(reads: [pair()]), defaults: defaults)
+        await phone.reload()
+        let wrist = Wrist(phone)
+        let receipt = try eye(wrist, phone).receipt
+        phone.disconnect()
+        try await wrist.press(receipt)
+        XCTAssertEqual(wrist.givenUp, [])
+        let back = FakeBriefingReader(reads: [pair()])
+        phone.connect(back)
+        await phone.reload()
+        await phone.settleSeen()
+        let sent = await back.seen
+        XCTAssertEqual(sent, [receipt.ref])
+        XCTAssertEqual(try eye(wrist, phone).state, .seen)
+    }
+
+    func testAReceiptPushedOutOfAFullQueueIsGivenUp() async {
+        let reader = FakeBriefingReader(
+            reads: [pair()], seeing: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(60)))])
+        let phone = store(reader, defaults: nil)
+        await phone.reload()
+        let wrist = Wrist(phone)
+        for index in 0...JarvisHomeBriefingStore.maxUnsentSeen {
+            phone.markSeen(ref("\(index)"))
+            await phone.settleSeen()
+        }
+        XCTAssertEqual(wrist.givenUp.map(\.id), ["0"])
+    }
+
+    func testAWatchEyeFromAnEndedSignInIsGivenUpAndNeverSent() async throws {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = store(FakeBriefingReader(reads: [pair()]), defaults: defaults)
+        await phone.reload()
+        let wrist = Wrist(phone)
+        let old = try eye(wrist, phone).receipt
+        phone.signOut()
+        try await wrist.press(old)
+        XCTAssertEqual(wrist.givenUp, [old], "signed out")
+
+        let next = FakeBriefingReader(reads: [pair(), pair(-30)])
+        phone.connect(next)
+        await phone.reload()
+        try await wrist.press(old)
+        XCTAssertEqual(wrist.givenUp, [old, old], "another sign-in")
+        XCTAssertEqual(try eye(wrist, phone).state, .unmarked, "nothing is inherited")
+        let sent = await next.seen
+        XCTAssertEqual(sent, [])
+    }
+
     func testTheWatchEyeSendsTheDisplayedRevisionOnceAndBrowsingSendsNothing() async throws {
         let reader = FakeBriefingReader(reads: [pair()])
         let phone = store(reader, defaults: nil)
@@ -1168,11 +1300,16 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
     /// What the Watch is handed at every change the store publishes, as the bridge does. `pressed` are the eyes pressed
     /// on that Watch.
     private func watchCopies(
-        of store: JarvisHomeBriefingStore, pressed: Set<JarvisHomeBriefingRef> = []
+        of store: JarvisHomeBriefingStore, pressed: [JarvisHomeBriefingRef] = []
     ) -> () -> [[WatchSeenState]] {
         var copies: [[WatchSeenState]] = []
         store.onChange = { [unowned store, start] in
-            copies.append(store.watchBriefing(sentAt: start).messages(at: start).map { $0.seenState(sent: pressed) })
+            let watch = store.watchBriefing(sentAt: start)
+            var marks = WatchSeenMarks()
+            for receipt in pressed.compactMap({ watch.receipt(for: $0) }) { marks.press(receipt) }
+            copies.append(watch.messages(at: start).compactMap { message in
+                watch.receipt(for: message.ref).map { marks.state(of: message, receipt: $0) }
+            })
         }
         return { copies }
     }

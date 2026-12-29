@@ -213,6 +213,9 @@ public final class JarvisHomeBriefingStore {
     private var isSendingSeen = false
     /// False once the server answers that it cannot record what was seen.
     public private(set) var canMarkSeen = true
+    /// A receipt that will never be recorded: the server cannot, refuses it or has a newer message, or it belongs to
+    /// another sign-in. The Watch offers its eye again; nothing here retries it.
+    @ObservationIgnored public var onSeenNotRecorded: ((JarvisHomeSeenReceipt) -> Void)?
     @ObservationIgnored private var seenSend: Task<Void, Never>?
     /// Accepted receipts, and how many of them the briefing held was read after.
     @ObservationIgnored private var recordedSeen = 0
@@ -582,12 +585,17 @@ public final class JarvisHomeBriefingStore {
     /// Dan pressed the eye on exactly this revision, here or on the Watch. Nothing else calls this: not swiping, time in
     /// view, leaving, opening or Continue. It never votes, dismisses, changes the message or moves what the card shows.
     public func markSeen(_ ref: JarvisHomeBriefingRef) {
-        guard isConnected, canMarkSeen, !confirmedSeen.contains(ref) else { return }
+        guard canMarkSeen else { return }
+        queueSeen(ref)
+    }
+
+    private func queueSeen(_ ref: JarvisHomeBriefingRef) {
+        guard isConnected, !confirmedSeen.contains(ref) else { return }
         if notice == .saveFailed || notice == .busy { notice = nil }
         refusedSeen.remove(ref)
         if !unsentSeen.contains(ref) {
             unsentSeen.append(ref)
-            if unsentSeen.count > Self.maxUnsentSeen { unsentSeen.removeFirst() }
+            if unsentSeen.count > Self.maxUnsentSeen { reportNotRecorded(unsentSeen.removeFirst()) }
             saveSeen()
         }
         if isHeld { say(.busy, about: ref) }
@@ -599,14 +607,26 @@ public final class JarvisHomeBriefingStore {
     public func receive(_ receipt: JarvisHomeSeenReceipt) async {
         guard isConnected else {
             let key = savedSeen(Self.lapsedSeenKey) == nil ? Self.seenKey : Self.lapsedSeenKey
-            guard var saved = savedSeen(key), saved.account == receipt.account else { return }
+            guard var saved = savedSeen(key), saved.account == receipt.account else {
+                onSeenNotRecorded?(receipt)
+                return
+            }
             if !saved.unsent.contains([receipt.id, receipt.revision]) { saved.unsent.append([receipt.id, receipt.revision]) }
+            for old in Self.refs(Array(saved.unsent.dropLast(Self.maxUnsentSeen))) {
+                onSeenNotRecorded?(JarvisHomeSeenReceipt(account: saved.account, ref: old))
+            }
             saved.unsent = Array(saved.unsent.suffix(Self.maxUnsentSeen))
             write(saved, to: key)
             return
         }
-        guard receipt.account == account else { return }
-        markSeen(receipt.ref)
+        guard receipt.account == account else {
+            onSeenNotRecorded?(receipt)
+            return
+        }
+        // The Watch's copy is behind: hand it the confirmed one.
+        if confirmedSeen.contains(receipt.ref) { onChange?() }
+        // His press there asks the server even if it could not record one before.
+        queueSeen(receipt.ref)
         await refreshAfterSeen()
     }
 
@@ -644,6 +664,7 @@ public final class JarvisHomeBriefingStore {
             switch result {
             case .success(.recorded):
                 recordedSeen += 1
+                canMarkSeen = true
                 if notice == .saveFailed || notice == .busy { notice = nil }
                 confirm(ref)
                 // Nothing else may have changed: the Watch and the widgets hear of it now.
@@ -651,8 +672,10 @@ public final class JarvisHomeBriefingStore {
             case .success(.stale):
                 wasChanged = true
                 say(.changed, about: ref)
+                reportNotRecorded(ref)
             case .success(.olderServer):
                 canMarkSeen = false
+                unsentSeen.forEach(reportNotRecorded)
                 unsentSeen = []
             case .failure(let error):
                 hold(after: error)
@@ -661,6 +684,7 @@ public final class JarvisHomeBriefingStore {
                 say(isLimited ? .busy : .saveFailed, about: ref)
                 if Self.isTransient(error) { break sending } // Kept for after the next successful read.
                 refusedSeen.insert(ref)
+                reportNotRecorded(ref)
             }
             unsentSeen.removeAll { $0 == ref }
             saveSeen()
@@ -687,6 +711,10 @@ public final class JarvisHomeBriefingStore {
 
     private func say(_ value: Notice, about ref: JarvisHomeBriefingRef) {
         if selected?.ref == ref { notice = value }
+    }
+
+    private func reportNotRecorded(_ ref: JarvisHomeBriefingRef) {
+        if let account { onSeenNotRecorded?(JarvisHomeSeenReceipt(account: account, ref: ref)) }
     }
 
     private static func isTransient(_ error: Error) -> Bool {

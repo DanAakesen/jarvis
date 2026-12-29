@@ -24,6 +24,7 @@ final class JarvisWidgetSnapshotPublisher {
 
     private init() {
         briefing.onChange = { [weak self] in self?.publishBriefing() }
+        briefing.onSeenNotRecorded = { JarvisWatchBridge.shared.homeSeenNotRecorded($0) }
     }
 
     func invalidate() {

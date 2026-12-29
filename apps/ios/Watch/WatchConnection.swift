@@ -25,8 +25,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var signOutGeneration = 0
     /// True from `signOut()` until a dashboard read succeeds. Read this, never the error text.
     @Published private(set) var isSignedOut = false
-    /// The Home messages Dan pressed the eye for on this Watch.
-    @Published private(set) var sentSeen: Set<JarvisHomeBriefingRef> = []
+    /// The Home messages Dan pressed the eye for on this Watch, and which of them were not recorded.
+    @Published private(set) var seenMarks = WatchSeenMarks()
     /// The Done taps the Watch holds, from the Smart Stack and the task screens.
     @Published private(set) var taskDones: [WatchTaskDoneEntry] = []
     /// Raised each time a Done is settled. Task rows read before it are not sent; screens read again.
@@ -272,21 +272,32 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         saveDashboard(value)
     }
     /// The eye on a Home message (#2690), for exactly the revision drawn. The system delivers the receipt, also later;
-    /// until the briefing says seen, the message reads as waiting.
+    /// until the briefing says seen or the iPhone gives it up, the message reads as waiting.
     func sendSeen(_ receipt: JarvisHomeSeenReceipt) {
         #if DEBUG
-        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { sentSeen.insert(receipt.ref); return }
+        if ProcessInfo.processInfo.arguments.contains("--watch-fixture") { seenMarks.press(receipt); return }
         #endif
-        guard !isSignedOut, WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        guard !isSignedOut else { return }
         let info = receipt.userInfo
-        guard !info.isEmpty else { return }
-        sentSeen.insert(receipt.ref)
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated, !info.isEmpty else {
+            seenMarks.notRecorded(receipt)
+            return
+        }
+        seenMarks.press(receipt)
         WCSession.default.transferUserInfo(info)
     }
     /// A receipt the system could not deliver: the eye is offered again.
     nonisolated func session(_ session: WCSession, didFinish userInfoTransfer: WCSessionUserInfoTransfer, error: Error?) {
         guard error != nil, let receipt = JarvisHomeSeenReceipt(userInfo: userInfoTransfer.userInfo) else { return }
-        Task { @MainActor in self.sentSeen.remove(receipt.ref) }
+        Task { @MainActor in self.seenNotRecorded(receipt) }
+    }
+    /// The iPhone will not record it: the eye is offered again.
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let receipt = JarvisHomeSeenReceipt(notRecordedUserInfo: userInfo) else { return }
+        Task { @MainActor in self.seenNotRecorded(receipt) }
+    }
+    private func seenNotRecorded(_ receipt: JarvisHomeSeenReceipt) {
+        if !isSignedOut { seenMarks.notRecorded(receipt) }
     }
     func maintainConnection() async {
         #if DEBUG
@@ -459,7 +470,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         WatchLocalDrafts.discardAll()
         WatchDirectDictation.clear()
         onSignOut?()
-        snapshot = nil; dashboard = nil; sentSeen = []
+        snapshot = nil; dashboard = nil; seenMarks = .init()
         WatchSnapshotStore.appGroup()?.clear()
         WatchTaskDoneQueue.appGroup()?.clear()
         taskOutcomes = [:]

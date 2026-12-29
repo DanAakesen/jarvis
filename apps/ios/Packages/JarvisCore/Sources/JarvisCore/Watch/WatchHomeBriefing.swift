@@ -119,11 +119,6 @@ public struct WatchHomeMessage: Equatable, Sendable {
     public let expiresAt: Date
     public let isSeen: Bool
 
-    /// What the eye says for this exact revision. `sent` are the ones Dan pressed it for on this Watch.
-    public func seenState(sent: Set<JarvisHomeBriefingRef>) -> WatchSeenState {
-        if isSeen { return .seen }
-        return sent.contains(ref) ? .waiting : .unmarked
-    }
     public var runs: (headline: [JarvisHomeBriefingSelection.Run], body: [JarvisHomeBriefingSelection.Run]) {
         JarvisHomeBriefingSelection.accents(headline: headline, body: body ?? "", highlights: highlights)
     }
@@ -134,8 +129,37 @@ public enum WatchSeenState: Equatable, Sendable {
     case unmarked
     /// Dan pressed the eye and the receipt is on its way; the briefing does not say seen yet.
     case waiting
+    /// The receipt will not be recorded; the eye is offered again.
+    case failed
     /// The briefing says this revision is seen.
     case seen
+}
+
+/// The eyes Dan pressed on this Watch, by sign-in and exact revision, and which of them were not recorded.
+public struct WatchSeenMarks: Equatable, Sendable {
+    private var waiting: Set<JarvisHomeSeenReceipt> = []
+    private var failed: Set<JarvisHomeSeenReceipt> = []
+
+    public init() {}
+
+    public mutating func press(_ receipt: JarvisHomeSeenReceipt) {
+        failed.remove(receipt)
+        waiting.insert(receipt)
+    }
+
+    /// Also kept for a press the Watch no longer remembers, after it was closed.
+    public mutating func notRecorded(_ receipt: JarvisHomeSeenReceipt) {
+        waiting.remove(receipt)
+        failed.insert(receipt)
+    }
+
+    /// `receipt` is the one this copy of the briefing gives for the message, so another sign-in or revision never
+    /// inherits a press.
+    public func state(of message: WatchHomeMessage, receipt: JarvisHomeSeenReceipt) -> WatchSeenState {
+        if message.isSeen { return .seen }
+        if waiting.contains(receipt) { return .waiting }
+        return failed.contains(receipt) ? .failed : .unmarked
+    }
 }
 
 /// What the page behind the glance's briefing shows. A message is never invented and never shown as current when the

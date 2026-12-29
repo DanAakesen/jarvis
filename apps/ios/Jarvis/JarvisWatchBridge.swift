@@ -251,6 +251,12 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         guard let receipt = JarvisHomeSeenReceipt(userInfo: userInfo) else { return }
         Task { @MainActor in await JarvisWidgetSnapshotPublisher.shared.briefing.receive(receipt) }
     }
+    /// The store gave a receipt up. Queued like the receipt itself, so the Watch hears of it also later.
+    func homeSeenNotRecorded(_ receipt: JarvisHomeSeenReceipt) {
+        guard WCSession.isSupported(), WCSession.default.activationState == .activated, WCSession.default.isPaired,
+              WCSession.default.isWatchAppInstalled else { return }
+        WCSession.default.transferUserInfo(receipt.notRecordedUserInfo)
+    }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data, replyHandler: @escaping (Data) -> Void) {
         guard messageData.count < WatchLimits.wireBytes, case .request(let request) = try? JSONDecoder().decode(WatchWire.self, from: messageData) else {
             replyHandler(Data()); return

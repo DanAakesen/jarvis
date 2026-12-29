@@ -173,7 +173,7 @@ struct WatchBriefingCards: View {
 }
 
 /// The eye: the only way the Watch says Dan has seen a message, for exactly the revision drawn. It is filled once
-/// pressed, and says so while the briefing has not caught up.
+/// pressed, says so while the briefing has not caught up, and is offered again when the mark could not be recorded.
 struct WatchSeenButton: View {
     @EnvironmentObject private var connection: WatchConnection
     let message: WatchHomeMessage
@@ -181,26 +181,43 @@ struct WatchSeenButton: View {
     var body: some View {
         // A copy that names no sign-in cannot say who saw it, so it offers no eye.
         if let receipt = connection.dashboard?.homeBriefing?.receipt(for: message.ref) {
-            let state = message.seenState(sent: connection.sentSeen)
+            let state = connection.seenMarks.state(of: message, receipt: receipt)
             HStack(spacing: WatchDesignMetrics.gap) {
                 Spacer(minLength: 0)
-                if state != .unmarked {
-                    Text(state == .seen ? "Seen" : "Waiting for sync").watchType(.small)
+                if let note = Self.note(state) {
+                    Text(note).watchType(.small)
                         .foregroundStyle(WatchColor.inkMuted).accessibilityHidden(true)
                 }
                 Button { connection.sendSeen(receipt) } label: {
-                    JarvisIcon(systemName: state == .unmarked ? "eye" : "eye.fill")
+                    JarvisIcon(systemName: Self.icon(state))
                         .font(WatchFonts.icon())
-                        .foregroundStyle(state == .unmarked ? WatchColor.ink : WatchColor.accentInk)
+                        .foregroundStyle(state == .unmarked || state == .failed ? WatchColor.ink : WatchColor.accentInk)
                         .frame(width: WatchDesignMetrics.ringButton, height: WatchDesignMetrics.ringButton)
                         .background(WatchColor.fillControl, in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(state != .unmarked)
+                .disabled(state == .waiting || state == .seen)
                 .accessibilityLabel(Self.label(state))
                 .accessibilityIdentifier("watch.briefing.seen")
             }
+        }
+    }
+
+    private static func icon(_ state: WatchSeenState) -> String {
+        switch state {
+        case .unmarked: "eye"
+        case .waiting, .seen: "eye.fill"
+        case .failed: "eye.trianglebadge.exclamationmark"
+        }
+    }
+
+    private static func note(_ state: WatchSeenState) -> String? {
+        switch state {
+        case .unmarked: nil
+        case .waiting: "Waiting for sync"
+        case .failed: "Not saved"
+        case .seen: "Seen"
         }
     }
 
@@ -208,6 +225,7 @@ struct WatchSeenButton: View {
         switch state {
         case .unmarked: "Mark as seen"
         case .waiting: "Marked as seen, waiting for sync"
+        case .failed: "Not saved. Mark as seen again"
         case .seen: "Seen"
         }
     }

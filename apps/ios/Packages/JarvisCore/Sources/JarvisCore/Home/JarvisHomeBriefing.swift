@@ -290,9 +290,11 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
 }
 
 /// That Dan saw one exact message, for one sign-in. The Watch queues it to the iPhone, which records it only while the
-/// same sign-in holds, so a receipt from a signed-out copy reaches no other account.
-public struct JarvisHomeSeenReceipt: Codable, Equatable, Sendable {
+/// same sign-in holds, so a receipt from a signed-out copy reaches no other account. The iPhone queues it back when it
+/// will never record it.
+public struct JarvisHomeSeenReceipt: Codable, Hashable, Sendable {
     public static let userInfoKey = "homeSeen"
+    public static let notRecordedKey = "homeSeenNotRecorded"
 
     public let account: String
     public let id: String
@@ -307,13 +309,26 @@ public struct JarvisHomeSeenReceipt: Codable, Equatable, Sendable {
     public var ref: JarvisHomeBriefingRef { JarvisHomeBriefingRef(id: id, revision: revision) }
 
     /// The queued transfer the Watch sends.
-    public var userInfo: [String: Any] {
-        guard let data = try? JSONEncoder().encode(self) else { return [:] }
-        return [Self.userInfoKey: data]
-    }
+    public var userInfo: [String: Any] { transfer(Self.userInfoKey) }
+
+    /// The queued transfer the iPhone answers with when it gives the receipt up.
+    public var notRecordedUserInfo: [String: Any] { transfer(Self.notRecordedKey) }
 
     public init?(userInfo: [String: Any]) {
-        guard let data = userInfo[Self.userInfoKey] as? Data, data.count <= 4_096,
+        self.init(userInfo[Self.userInfoKey])
+    }
+
+    public init?(notRecordedUserInfo userInfo: [String: Any]) {
+        self.init(userInfo[Self.notRecordedKey])
+    }
+
+    private func transfer(_ key: String) -> [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [key: data]
+    }
+
+    private init?(_ value: Any?) {
+        guard let data = value as? Data, data.count <= 4_096,
               let value = try? JSONDecoder().decode(Self.self, from: data),
               !value.account.isEmpty, !value.id.isEmpty, !value.revision.isEmpty else { return nil }
         self = value

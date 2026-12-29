@@ -389,18 +389,32 @@ final class WatchFaceTests: XCTestCase {
         XCTAssertTrue(copy.messages(at: read.addingTimeInterval(86_400)).isEmpty)
     }
 
-    func testTheEyeFollowsExactlyTheRevisionDrawn() {
+    func testTheEyeFollowsExactlyTheSignInAndRevisionDrawn() {
         let read = date("2026-03-09T11:00:00Z")
         var copy = WatchHomeBriefing(section: briefing(["a", "b"], read: read), sentAt: read)
         let a = copy.messages(at: read)[0], b = copy.messages(at: read)[1]
-        XCTAssertEqual(b.seenState(sent: []), .unmarked)
-        XCTAssertEqual(b.seenState(sent: [b.ref]), .waiting)
-        XCTAssertEqual(a.seenState(sent: [b.ref]), .unmarked)
-        // A mark on an older revision does not carry over to the one now drawn.
-        XCTAssertEqual(b.seenState(sent: [.init(id: "b", revision: "0")]), .unmarked)
+        let press = JarvisHomeSeenReceipt(account: "one", ref: b.ref)
+        var marks = WatchSeenMarks()
+        XCTAssertEqual(marks.state(of: b, receipt: press), .unmarked)
+        marks.press(press)
+        XCTAssertEqual(marks.state(of: b, receipt: press), .waiting)
+        XCTAssertEqual(marks.state(of: a, receipt: .init(account: "one", ref: a.ref)), .unmarked)
+        // A mark on an older revision or another sign-in does not carry over to the one now drawn.
+        XCTAssertEqual(marks.state(of: b, receipt: .init(account: "one", ref: .init(id: "b", revision: "0"))), .unmarked)
+        XCTAssertEqual(marks.state(of: b, receipt: .init(account: "two", ref: b.ref)), .unmarked)
+
+        // Given up: offered again, also on a Watch that was closed since the press, and a new press waits again.
+        marks.notRecorded(press)
+        XCTAssertEqual(marks.state(of: b, receipt: press), .failed)
+        var reopened = WatchSeenMarks()
+        reopened.notRecorded(press)
+        XCTAssertEqual(reopened.state(of: b, receipt: press), .failed)
+        marks.press(press)
+        XCTAssertEqual(marks.state(of: b, receipt: press), .waiting)
+
+        marks.notRecorded(press)
         copy.bodies = [.init(id: "b", revision: "1", text: "B", seen: true)]
-        XCTAssertEqual(copy.messages(at: read)[1].seenState(sent: []), .seen)
-        XCTAssertEqual(copy.messages(at: read)[0].seenState(sent: []), .unmarked)
+        XCTAssertEqual(marks.state(of: copy.messages(at: read)[1], receipt: press), .seen, "confirmed wins")
     }
 
     func testFaceLinksRoundTrip() {
