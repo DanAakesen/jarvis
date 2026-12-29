@@ -240,6 +240,10 @@ struct ContentView: View {
             }
         }
         .task { await JarvisAppCache.bindIfNeeded() }
+        .task(id: warmsUp ? sessionEpoch : nil) {
+            guard warmsUp, sessionDependencies.warmedEpoch != sessionEpoch else { return }
+            await warmUp()
+        }
         .task {
             voiceModel.beforeVoiceRead = { [weak controls = ownerControls] in try await controls?.finishVoiceSave() }
         }
@@ -392,6 +396,7 @@ struct ContentView: View {
                                 handoff: $chatHandoff,
                                 mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                                 onHomeFollowUpRefused: rereadHomeBriefing,
+                                page: sessionDependencies.chatPage,
                                 onNavigate: { navigate(to: $0) }
                             )
                             .id(sessionEpoch)
@@ -430,6 +435,7 @@ struct ContentView: View {
                         pendingNotePath = nil
                         mailLink = nil
                         sessionDependencies.mailStore?.reset()
+                        sessionDependencies.releaseContent(otherThan: sessionEpoch)
                         await voiceModel.resetForNewSession()
                         guard !Task.isCancelled else { return }
                         appliedSessionEpoch = sessionEpoch
@@ -668,12 +674,10 @@ struct ContentView: View {
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
-                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                model: sessionDependencies.calendarModel(epoch: sessionEpoch, language: language), language: language,
                 openRequest: $calendarOpenRequest,
                 quickAction: $quickAction
-            ) {
-                await JarvisAppCache.invalidateAll(.calendar)
-            }
+            )
         } else if destination == .mail, let mailStore = sessionDependencies.mailStore {
             JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink) { request in
                 // A confirmation that arrives after Dan left Mail never pulls him into Chat.
@@ -698,6 +702,7 @@ struct ContentView: View {
                 handoff: $chatHandoff,
                 mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                 onHomeFollowUpRefused: rereadHomeBriefing,
+                page: sessionDependencies.chatPage,
                 onNavigate: { navigate(to: $0) }
             )
         } else if destination == .notes {
@@ -802,6 +807,33 @@ struct ContentView: View {
         }
     }
 
+    /// Signed in, unlocked, in front and with this session's state reset.
+    private var warmsUp: Bool {
+        !fixtureMode && scenePhase == .active && !backgroundPaused && appliedSessionEpoch == sessionEpoch
+    }
+
+    /// Reads the pages Dan opens next, one at a time and behind the page on screen, so they open on their content.
+    /// Reads only: nothing is marked, sent or downloaded, and a page opened meanwhile reuses the same read.
+    private func warmUp() async {
+        // The launch page draws and starts its own reads first.
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        await JarvisAppCache.bindIfNeeded()
+        let epoch = sessionEpoch
+        let chat = sessionDependencies.chatPage.model(epoch: epoch) {
+            JarvisChatModel(
+                client: chatClient, fixtureMode: fixtureMode, startupError: startupError,
+                turnRecovery: chatTurnRecovery, sessionEpoch: epoch, onHomeFollowUpRefused: rereadHomeBriefing
+            )
+        }
+        await chat.prepareForDisplay()
+        guard !Task.isCancelled else { return }
+        await sessionDependencies.calendarModel(epoch: epoch, language: language).prepareForDisplay()
+        guard !Task.isCancelled else { return }
+        await sessionDependencies.mailStore?.prepareForDisplay()
+        guard !Task.isCancelled else { return }
+        sessionDependencies.warmedEpoch = epoch
+    }
+
     private var themeColorScheme: ColorScheme? {
         switch storedTheme {
         case "light": .light
@@ -841,6 +873,7 @@ struct ContentView: View {
 
     private func openNotification(_ notification: JarvisNotificationTarget) {
         alertRequest = nil
+        sessionDependencies.chatPage.existingModel(epoch: sessionEpoch)?.discardPreparedHistory()
         switch notification {
         case .proactive(let itemID):
             openProactiveNotification(itemID: itemID)
@@ -1260,6 +1293,12 @@ struct ContentView: View {
         let todayModel: JarvisTodayModel
         /// Lives above the Mail page, so its folder, open draft and sends survive visits elsewhere.
         let mailStore: JarvisMailStore?
+        /// Chat's conversation and reading place, kept while Dan is elsewhere.
+        let chatPage = JarvisChatPageState()
+        /// Calendar's model, kept so a return shows the same view and events at once.
+        private var calendar: (epoch: Int, language: JarvisAppLanguage, model: JarvisCalendarModel)?
+        /// The session whose next pages have been read ahead.
+        var warmedEpoch: Int?
         /// Home observes this itself; forwarding its changes would redraw every page.
         let delivery = FactoryDeliveryHomeModel()
         /// Observed by the Factory page alone, and kept so a return finds the same project and rows.
@@ -1285,6 +1324,25 @@ struct ContentView: View {
             }
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
+        }
+
+        func calendarModel(epoch: Int, language: JarvisAppLanguage) -> JarvisCalendarModel {
+            if let calendar, calendar.epoch == epoch, calendar.language == language { return calendar.model }
+            let model = JarvisCalendarModel(
+                source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
+                calendar: JarvisHealthSyncWindow.calendar, onChanged: { await JarvisAppCache.invalidateAll(.calendar) }
+            )
+#if DEBUG && targetEnvironment(simulator)
+            model.applyLaunchMode(ProcessInfo.processInfo.arguments)
+#endif
+            calendar = (epoch, language, model)
+            return model
+        }
+
+        /// Drops what an earlier session kept.
+        func releaseContent(otherThan epoch: Int) {
+            if chatPage.existingModel(epoch: epoch) == nil { chatPage.reset() }
+            if calendar?.epoch != epoch { calendar = nil }
         }
 
         static func make(

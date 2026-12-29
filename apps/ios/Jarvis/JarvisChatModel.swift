@@ -478,6 +478,9 @@ final class JarvisChatModel: ObservableObject {
     private var stopBackgroundLease: JarvisBackgroundTaskLease?
     private var stopBackgroundLeaseID: UUID?
     private var didLoad = false
+    /// The warm-up's History read, reused by the first open so it is not read twice.
+    private var preparedHistory: (task: Task<ChatHistoryPage, any Error>, started: ContinuousClock.Instant)?
+    private static let preparedHistoryLifetime = Duration.seconds(60)
     private var needsPostLoadResumeRecovery = false
     private var fixtureTurnUsed = false
     private var activityRefreshID = UUID()
@@ -503,6 +506,40 @@ final class JarvisChatModel: ObservableObject {
 
     func clearInitialReplyTarget() {
         replyTarget = nil
+    }
+
+    /// The alert Chat was opened for, before the first load. A kept conversation may have been made earlier.
+    func setInitialReplyTarget(_ target: JarvisReplyNotificationTarget?) {
+        guard !didLoad else { return }
+        replyTarget = target
+    }
+
+    /// Reads the latest History page before Chat is opened, so it opens on the conversation. Only this one read: nothing
+    /// is marked, reattached, sent or downloaded, and the first open still runs its full load.
+    func prepareForDisplay() async {
+        guard !fixtureMode, isSessionValid, !didLoad, preparedHistory == nil, messages.isEmpty, let client else { return }
+        let task = Task { try await client.history() }
+        preparedHistory = (task, .now)
+        guard let page = try? await task.value else {
+            if preparedHistory?.task == task { preparedHistory = nil }
+            return
+        }
+        // A load that began meanwhile owns the transcript and takes this read itself.
+        guard isSessionValid, !didLoad, messages.isEmpty else { return }
+        apply(page, replacing: true)
+        historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
+        isLoading = false
+    }
+
+    /// An alert may name something newer than the warm-up read, so its open reads History again.
+    func discardPreparedHistory() {
+        preparedHistory = nil
+    }
+
+    private func recentPreparedHistory() async -> ChatHistoryPage? {
+        guard let prepared = preparedHistory,
+              prepared.started.duration(to: .now) < Self.preparedHistoryLifetime else { return nil }
+        return try? await prepared.task.value
     }
 
     private func chatCopy(_ key: JarvisChatLocalizationKey) -> String {
@@ -649,11 +686,14 @@ final class JarvisChatModel: ObservableObject {
             }
         } else {
             do {
-                let page = try await client.history()
+                let prepared = await recentPreparedHistory()
+                let page: ChatHistoryPage
+                if let prepared { page = prepared } else { page = try await client.history() }
                 guard isSessionValid, historyCoordinator.isCurrentGeneration(generation) else {
                     return .supersededOrInvalidated
                 }
                 guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return .interrupted }
+                preparedHistory = nil
                 apply(page, replacing: true)
                 historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
                 historyError = nil
@@ -1367,7 +1407,8 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Leaving Chat: the message keeps the words it goes with, and an armed question he has not changed since pressing
-    /// Send may come back with the saved draft. Attached files do not survive leaving, so such a Send is cancelled.
+    /// Send may come back with the saved draft. A Send armed with attached files is cancelled, so it never goes while
+    /// Chat is away.
     func leaveHomeQuestion() {
         guard var followUp = homeFollowUp, !followUp.awaitsDraft else { return }
         followUp.words = composerDraft.value.text
@@ -2870,7 +2911,12 @@ final class JarvisChatModel: ObservableObject {
 
     func resume() async {
         guard isSessionValid, !Task.isCancelled else { return }
-        guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else { return }
+        guard !fixtureMode || JarvisChatFeedbackFixtureTransport.isEnabled else {
+            // Fixtures read nothing again; the kept conversation is simply shown.
+            lifecycle.resumeObservation()
+            if didLoad { isReadyForHandoff = true }
+            return
+        }
         let previous = resumeTask
         previous?.cancel()
         if let previous {
@@ -2948,6 +2994,17 @@ final class JarvisChatModel: ObservableObject {
         sendWaitingRequestIfIdle()
     }
 
+    /// Chat left the screen but keeps the conversation. Nothing is read or sent until it is shown again, and words
+    /// handed to it meanwhile wait until the return has checked the server.
+    func leaveScreen() {
+        // An unacknowledged send is still followed, so Chat stays as if it had never been left.
+        let awaitsAcknowledgement = lifecycle.isSending && lifecycle.activeTurn == nil
+        suspendObservation()
+        if !awaitsAcknowledgement { isReadyForHandoff = false }
+        replyFocusRequest = nil
+        endPlusChoice()
+    }
+
     func suspendObservation() {
         initialActivityRead?.cancel()
         initialActivityRead = nil
@@ -2991,6 +3048,8 @@ final class JarvisChatModel: ObservableObject {
         needsPostLoadResumeRecovery = false
         replyTarget = nil
         retryReplyTarget = nil
+        preparedHistory?.task.cancel()
+        preparedHistory = nil
         turnAcceptance?.finish()
         turnAcceptance = nil
         acceptedTurnID?.cancel()
