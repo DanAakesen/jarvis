@@ -11,6 +11,7 @@ import { mergeThreeWay } from './merge.js';
 import { ObCommandError } from './obsidian.js';
 import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordForState, type MirrorState, type PendingWrite, type StoredFile } from './state.js';
 import { StateCorruptError } from './storage.js';
+import { holdUnplanned } from './upload-scope.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
@@ -139,6 +140,33 @@ async function restoreUndelivered(
     if (server && server.get(action.path) !== (prior && sha256(prior))) continue;
     if (prior) await restoreWorkspaceFile(workingCopy, spelled!, prior);
     else if (present.has(action.path)) await deleteWorkspaceFile(workingCopy, action.path);
+  }
+}
+
+/**
+ * An earlier release could leave a write in the working copy that the server never took. While the server still
+ * holds the base, undo it, so the pending entry is planned and capped like any other retry.
+ */
+async function undoUndelivered(
+  workingCopy: string,
+  state: MirrorState,
+  copy: WorkspaceSnapshot,
+  server: ReadonlyMap<string, string>,
+  unconfirmed: ReadonlySet<string>,
+): Promise<void> {
+  const spellings = spellingsByIdentity(copy.bytes.keys());
+  for (const path of unconfirmed) {
+    if (!state.pendingWriteBack[path]) continue;
+    const text = state.base[path]?.text;
+    const remote = server.get(path);
+    if (text === undefined) {
+      if (remote === undefined) await deleteWorkspaceFile(workingCopy, path);
+      continue;
+    }
+    const held = [text, text.replaceAll('\n', '\r\n')].find(variant => sha256(variant) === remote);
+    if (held !== undefined) {
+      await restoreWorkspaceFile(workingCopy, spellings.get(path)?.[0] ?? path, Buffer.from(held));
+    }
   }
 }
 
@@ -464,8 +492,14 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       throw new RunFailure('state-corrupt');
     }
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
+    const server = await serverNotes(obsidian);
+    if (options.config.writeBack === 'on') {
+      const pulled = await snapshotWorkspace(workspace.workingCopy);
+      await undoUndelivered(workspace.workingCopy, state, pulled, server,
+        unconfirmedNotes(pulled, server, secrets.policy));
+    }
     const before = await snapshotWorkspace(workspace.workingCopy);
-    unconfirmed = unconfirmedNotes(before, await serverNotes(obsidian), secrets.policy);
+    unconfirmed = unconfirmedNotes(before, server, secrets.policy);
     const githubSnapshot = await github.snapshot(signal);
     let plan = await planWithReaders(
       state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(),
@@ -557,18 +591,33 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
               for (const action of writesToObsidian) delete state.pendingWriteBack[action.path];
               throw new RunFailure('guard-tripped', 'needs-attention');
             }
-            await bidirectionalUpload(obsidian, assertLease);
-            const uploaded = await snapshotWorkspace(workspace.workingCopy);
-            const confirmed = spellingsByIdentity(uploaded.files.keys());
-            const delivered = await serverNotes(obsidian);
-            if (writesToObsidian.some(action => {
-                const spellings = confirmed.get(action.path) ?? [];
-                const remote = delivered.get(action.path);
-                if (action.kind === 'deleteOnO') return spellings.length > 0 || remote !== undefined;
-                const file = spellings.length === 1 ? uploaded.files.get(spellings[0]!) : undefined;
-                return !file || !('record' in action) || file.record.hash !== action.record.hash ||
-                  remote !== sha256(action.text);
-            })) throw new RunFailure('upload-failed');
+            const putBack = await holdUnplanned({
+              workingCopy: workspace.workingCopy,
+              obsidian,
+              excluded: secrets.policy.syncExcludedFolders,
+              planned: expected,
+              beforeWrite: assertLease,
+            });
+            try {
+              await bidirectionalUpload(obsidian, assertLease);
+              const uploaded = await snapshotWorkspace(workspace.workingCopy);
+              const confirmed = spellingsByIdentity(uploaded.files.keys());
+              const delivered = await serverNotes(obsidian);
+              if (writesToObsidian.some(action => {
+                  const spellings = confirmed.get(action.path) ?? [];
+                  const remote = delivered.get(action.path);
+                  if (action.kind === 'deleteOnO') return spellings.length > 0 || remote !== undefined;
+                  const file = spellings.length === 1 ? uploaded.files.get(spellings[0]!) : undefined;
+                  return !file || !('record' in action) || file.record.hash !== action.record.hash ||
+                    remote !== sha256(action.text);
+              })) throw new RunFailure('upload-failed');
+            } finally {
+              await putBack().catch(() => {
+                // Saving a working copy that still shows the server's side would read as an Obsidian edit.
+                stateCorrupt = true;
+                throw new RunFailure('state-corrupt', 'needs-attention');
+              });
+            }
           } catch (error) {
             // A failed restore leaves the difference for the next run to report.
             await restoreUndelivered(workspace.workingCopy, before, writesToObsidian, obsidian)

@@ -67,6 +67,8 @@ class World {
   failUpload?: 'drop' | 'lose-ack';
   /** A note the CLI leaves unsent while still succeeding, as it does with an oversized file. */
   skipUpload?: string;
+  /** Folders Obsidian's server holds; an upload deletes those missing from the working copy. */
+  folders: string[] = [];
   gitOther: object[] = [];
   treeChanges: { path: string; sha: string | null }[][] = [];
   blobReads: string[] = [];
@@ -152,6 +154,9 @@ class World {
     const local = await readNotes(workingCopy);
     if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
     this.server = local;
+    const present = await Promise.all(this.folders.map(folder =>
+      readdir(resolve(workingCopy, ...folder.split('/'))).then(() => true, () => false)));
+    this.folders = this.folders.filter((_, index) => present[index]);
     if (this.failUpload === 'lose-ack') throw new ObCommandError('upload-failed');
     this.seen = { ...local };
   }
@@ -194,6 +199,8 @@ class World {
           await (operation === 'pull' ? this.pull(workingCopy) : this.upload(workingCopy));
         },
         serverFiles: async () => new Map(Object.entries(this.seen).map(([path, text]) => [path, sha256(text)])),
+        serverFolders: async () => this.folders,
+        serverCopies: async paths => new Map(paths.map(path => [path, Buffer.from(this.seen[path]!)])),
       }),
       afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
     };
@@ -821,6 +828,63 @@ describe('delivery is what the server holds, not the working copy', () => {
     ]) insert.run(row.path, JSON.stringify(row));
     database.close();
     expect(await client.serverFiles()).toEqual(new Map([['Notes/A.md', 'a'.repeat(64)]]));
+    expect(await client.serverFolders()).toEqual(['Notes']);
+  });
+});
+
+describe('an upload changes only what the run planned', () => {
+  it('retries what an older release left undelivered only within the limits', async () => {
+    const vault = await world();
+    const base = { ...stable, 'Notes/Plan.md': 'v1\n', 'Notes/Gone.md': 'keep\n' };
+    const applied = { ...stable, 'Notes/Plan.md': 'v1\njarvis\n' };
+    await vault.seed({
+      disk: applied, git: { ...applied, 'Notes/stable-1.md': 'update\n' }, base, server: base,
+      pending: { 'Notes/Plan.md': write('v1\njarvis\n'), 'Notes/Gone.md': { kind: 'delete' } },
+    });
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'guard-tripped',
+    });
+    expect(vault.server).toEqual(base);
+
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({ deleted: 1, writtenBack: 0 });
+    expect(vault.server).toEqual({ ...stable, 'Notes/Plan.md': 'v1\n' });
+
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 2, pendingWriteBack: 0 });
+    expect(vault.server).toEqual({ ...applied, 'Notes/stable-1.md': 'update\n' });
+  });
+
+  it('holds back a difference the run did not plan and keeps the runner copy', async () => {
+    const vault = await world();
+    const believed = { ...stable, 'Notes/Plan.md': 'v1\njarvis\n', 'Notes/Draft.md': 'never created\n' };
+    const server = { ...stable, 'Notes/Plan.md': 'v1\n', 'Notes/Gone.md': 'keep\n' };
+    const git = { ...believed, 'Notes/stable-1.md': 'update\n' };
+    await vault.seed({ disk: believed, git, base: believed, server });
+
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', writtenBack: 1,
+    });
+    expect(vault.server).toEqual({ ...server, 'Notes/stable-1.md': 'update\n' });
+    expect(vault.git).toEqual(new Map(Object.entries(git)));
+    expect((await vault.saved()).disk).toEqual({ ...believed, 'Notes/stable-1.md': 'update\n' });
+  });
+
+  it('keeps a server folder the state archive cannot restore', async () => {
+    const vault = await world();
+    await vault.seed({ disk: stable, git: { ...stable, 'Notes/stable-1.md': 'update\n' }, base: stable });
+    vault.folders = ['Notes', 'Notes/Empty'];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect(vault.folders).toEqual(['Notes', 'Notes/Empty']);
+  });
+
+  it('never drops a note the server spells decomposed', async () => {
+    const vault = await world();
+    const notes = { ...stable, [composed]: 'body\n' };
+    await vault.seed({
+      disk: notes, git: { ...notes, 'Notes/stable-1.md': 'update\n' }, base: notes,
+      server: { ...stable, [decomposed]: 'body\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect(identity(Object.keys(vault.server), composed).map(path => vault.server[path])).toEqual(['body\n']);
   });
 });
 

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { contentHash, contentSize, isSafePath, normalizeContent, normalizePath, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { FileRecord } from '../engine/types.js';
@@ -114,6 +114,33 @@ export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot
     });
   }
   return { files, folders, bytes };
+}
+
+/**
+ * Recreates folders the server holds, which the files-only state archive cannot keep, under any spelling the
+ * working copy already has.
+ */
+export async function ensureWorkspaceFolders(root: string, paths: readonly string[]): Promise<void> {
+  const folders = new Set<string>();
+  await walk(root, root, folders);
+  for (const path of [...paths].sort((a, b) => a.length - b.length)) {
+    const spellings = spellingsByIdentity(folders);
+    if (spellings.has(normalizePath(path))) continue;
+    const spelled = placeInFolders(path, spellings);
+    if (spelled === undefined) continue;
+    await ensureParent(root, `${spelled}/${randomUUID()}`, true, true);
+    folders.add(spelled);
+  }
+}
+
+/** Removes the empty folders `removable` accepts, deepest first; an upload would create them on the server. */
+export async function pruneEmptyFolders(root: string, removable: (path: string) => boolean): Promise<void> {
+  const folders = new Set<string>();
+  await walk(root, root, folders);
+  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
+    const target = resolve(root, ...folder.split('/'));
+    if (removable(folder) && (await readdir(target)).length === 0) await rmdir(target);
+  }
 }
 
 export async function writeWorkspaceFile(root: string, path: string, text: string): Promise<void> {

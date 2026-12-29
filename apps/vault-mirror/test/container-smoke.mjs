@@ -99,6 +99,8 @@ try {
             assert.equal(mode, 'pull-only');
           },
           async serverFiles() { return new Map(); },
+          async serverFolders() { return []; },
+          async serverCopies() { return new Map(); },
           async sync(mode) {
             await assertPath();
             assert.equal(mode, 'pull-only');

@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
 export type ObReason = 'auth' | 'pull-failed' | 'upload-failed' | 'timeout';
@@ -155,6 +156,25 @@ export function createObsidianClient(options: ObOptions) {
     if (matches.length !== 1) throw new TypeError();
     return matches[0]!;
   };
+  /** The CLI's record of each live entry on the server. */
+  const serverEntries = async (): Promise<{ path: string; folder: boolean; hash: string }[]> => {
+    try {
+      const database = new DatabaseSync(resolve(dirname(await configFile()), 'state.db'));
+      try {
+        return database.prepare('SELECT data FROM server_files').all().flatMap(row => {
+          const record = JSON.parse(String(row.data)) as Record<string, unknown>;
+          if (record.deleted === true) return [];
+          const folder = record.folder === true;
+          if (typeof record.path !== 'string' || !folder && typeof record.hash !== 'string') throw new TypeError();
+          return [{ path: record.path, folder, hash: folder ? '' : record.hash as string }];
+        });
+      } finally {
+        database.close();
+      }
+    } catch {
+      throw new ObCommandError('pull-failed');
+    }
+  };
   const configure = async (
     mode: 'pull-only' | 'bidirectional',
     operation: 'setup' | 'pull' | 'upload',
@@ -206,26 +226,66 @@ export function createObsidianClient(options: ObOptions) {
       await configure(mode, 'upload', beforeWrite);
     },
     /**
-     * Each file as Obsidian's server last reported it to the pinned CLI: path to SHA-256 of its bytes.
-     * A local file that differs was never received by the server, or the server has not said so yet.
+     * Each file as Obsidian's server last reported it to the pinned CLI: path, spelled as the server holds it, to
+     * SHA-256 of its bytes. A local file that differs was never received by the server, or it has not said so yet.
      */
     async serverFiles(): Promise<ReadonlyMap<string, string>> {
+      return new Map((await serverEntries()).filter(entry => !entry.folder).map(entry => [entry.path, entry.hash]));
+    },
+    async serverFolders(): Promise<readonly string[]> {
+      return (await serverEntries()).filter(entry => entry.folder).map(entry => entry.path);
+    },
+    /**
+     * The server's bytes of these files, pulled into a throwaway copy of the CLI's state: nothing is queued or
+     * changed in the real state or working copy.
+     */
+    async serverCopies(
+      paths: readonly string[],
+      beforeWrite: () => Promise<void>,
+    ): Promise<ReadonlyMap<string, Buffer>> {
+      const scratch = await mkdtemp(resolve(tmpdir(), 'jarvis-vault-server-'));
       try {
-        const database = new DatabaseSync(resolve(dirname(await configFile()), 'state.db'));
+        const source = dirname(await configFile());
+        const config = JSON.parse((await readRegularFile(resolve(source, 'config.json')))!) as object;
+        const copy = resolve(scratch, 'copy');
+        const directory = resolve(scratch, 'headless', 'obsidian-headless', 'sync', basename(source));
+        await Promise.all([copy, directory].map(target => mkdir(target, { recursive: true, mode: 0o700 })));
+        await writeFile(resolve(directory, 'config.json'),
+          JSON.stringify({ ...config, vaultPath: copy, syncMode: 'pull-only' }), { mode: 0o600 });
+        const database = new DatabaseSync(resolve(source, 'state.db'));
+        try { database.prepare('VACUUM INTO ?').run(resolve(directory, 'state.db')); }
+        finally { database.close(); }
+        const hashes = new Map<string, string>();
+        const queue = new DatabaseSync(resolve(directory, 'state.db'));
         try {
-          const files = new Map<string, string>();
-          for (const row of database.prepare('SELECT data FROM server_files').all()) {
-            const record = JSON.parse(String(row.data)) as Record<string, unknown>;
-            if (record.folder === true || record.deleted === true) continue;
-            if (typeof record.path !== 'string' || typeof record.hash !== 'string') throw new TypeError();
-            files.set(record.path, record.hash);
+          queue.exec('DELETE FROM local_files; DELETE FROM pending_files');
+          const select = queue.prepare('SELECT data FROM server_files WHERE path = ?');
+          const insert = queue.prepare('INSERT INTO pending_files (uid, path, data) VALUES (?, ?, ?)');
+          for (const path of paths) {
+            const data = String(select.get(path)!.data);
+            const record = JSON.parse(data) as { uid: number; hash: string };
+            insert.run(record.uid, path, data);
+            hashes.set(path, record.hash);
           }
-          return files;
         } finally {
-          database.close();
+          queue.close();
         }
-      } catch {
+        await beforeWrite();
+        await runOb(['sync', '--path', copy], { ...options, configHome: scratch, workingCopy: copy }, 'pull');
+        const files = new Map<string, Buffer>();
+        for (const [path, hash] of hashes) {
+          const target = resolve(copy, ...path.split('/'));
+          if (!target.startsWith(`${copy}${sep}`)) throw new TypeError();
+          const bytes = await readFile(target);
+          if (createHash('sha256').update(bytes).digest('hex') !== hash) throw new TypeError();
+          files.set(path, bytes);
+        }
+        return files;
+      } catch (error) {
+        if (error instanceof ObCommandError) throw error;
         throw new ObCommandError('pull-failed');
+      } finally {
+        await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
       }
     },
   };

@@ -116,11 +116,20 @@ record of what the server holds (`state.db`, written only from server messages).
 A write or delete counts only when that record matches it. Otherwise the run
 reports `upload-failed`, keeps it pending and restores the previous bytes, so a
 later run compares against Obsidian's content and retries under every guard and
-limit; a write that did land arrives with the next pull. A note that still
-differs after a pull, such as one an earlier version recorded as synced, is
-listed with the conflicts as `needs-attention`, and its pending entry is kept,
-until an edit on either side settles it. The next upload still sends it, a
-delete included, because an upload covers the whole working copy.
+limit; a write that did land arrives with the next pull.
+
+Only the run's planned notes may change on the server, but the CLI sends every
+difference in the working copy. Before an upload the runner therefore recreates
+the server folders that the files-only state archive cannot keep, puts the
+server's own copy (downloaded into a throwaway copy of the CLI state) over every
+other note that differs or is missing, and removes notes the server does not
+have; it puts its copy back afterwards. If the download fails, nothing is sent.
+A pending write that an earlier version left applied in the working copy is
+undone while the server still holds the base, and retried under the limits. A
+note that still differs, such as one an earlier version recorded as synced, is
+listed with the conflicts as `needs-attention` and is not sent until an edit on
+either side settles it; an Obsidian edit then wins over the text that never
+reached Obsidian, which stays in Git history.
 
 Pending writes are not replayed first: they are planned and
 guarded together with new work before any write or upload, so a tripped guard
@@ -326,13 +335,19 @@ exactly one matches. The runner requests no machine-readable output from
 `ob sync`, so its exit code and the server record decide success. In the pinned
 CLI, a `bidirectional` `ob sync` compares the whole working copy with its own
 record of server files (`state.db`, archived with the runner state): it uploads
-every differing file and deletes every server file missing locally, not only the
-planned notes. `pull-only` applies new server changes and leaves local-only
-differences in place. Reading that record is tied to the pinned version's
-schema; the run fails `pull-failed` if it cannot be read. Against a local
-stand-in server, an upload also renamed an unchanged decomposed (NFD) filename to
-composed form by deleting and re-creating it. The production job has run these
-interactions against the live service since 20 October 2026 (environment
+every differing file and deletes every server file and folder missing locally.
+`pull-only` applies new server changes and leaves local-only differences in
+place. To download a note the server holds differently, the runner queues the
+server's own record in `pending_files` of a copy of `state.db` and runs
+`pull-only` there. Both use the pinned version's schema; the run fails
+`pull-failed` if they cannot be used.
+
+One change cannot be held back. The CLI keys local files in composed (NFC) form,
+so any upload deletes a name the server holds decomposed (NFD) and re-creates it
+composed, even with `VAULT_MIRROR_MAX_DELETES` 0. If the server holds both
+spellings of one name, the decomposed note is removed. Excluding its folder only
+defers this to the next upload that includes the folder. The production job has
+run these interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.
 Delivery of an upload to a second device and the timeout recovery path are not
