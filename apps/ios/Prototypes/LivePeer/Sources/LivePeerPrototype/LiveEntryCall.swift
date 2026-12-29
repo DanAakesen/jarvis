@@ -76,6 +76,9 @@ public final class LiveEntryCall {
     /// short wait ran out), not when this returns. The microphone and the playback are off at once either way.
     public func hangUp(whenPeerReleased: (@MainActor () -> Void)? = nil) { session.hangUp(whenPeerReleased: whenPeerReleased) }
 
+    /// Before shutting a call down that Dan did not end: the saved conversation is left as it is.
+    public func stopSavingConversation() { session.stopSavingConversation() }
+
     // MARK: From the socket
 
     private func receive(_ event: LiveEntryEvent) {

@@ -422,11 +422,16 @@ final class LiveVoiceCall {
     }
 
     /// End a running call, or cancel one that is still preparing. A call that dropped could still resume; Dan's End gives
-    /// that up, so what he typed and any press without a confirmed outcome reach Chat now.
-    func end() {
+    /// that up, so what he typed and any press without a confirmed outcome reach Chat now. A new session's reset is not
+    /// Dan's End (`byDan` false): the saved conversation stays as it is.
+    func end(byDan: Bool = true) {
         captionState = LiveCaptions()
-        // Also after a relaunch, when no call object exists to give the conversation up.
-        VoiceLiveRecovery().save(nil)
+        if byDan {
+            // Also after a relaunch, when no call object exists to give the conversation up.
+            VoiceLiveRecovery().save(nil)
+        } else {
+            call?.stopSavingConversation()
+        }
         if isPreparing {
             leave()
             return
@@ -487,6 +492,7 @@ final class LiveVoiceCall {
     }
 
     /// Ends the call, or cancels a start that is still preparing. What was typed and not sent goes to Chat with the call.
+    /// The saved conversation stays as it is: a lapsed session keeps it, while Dan's End and sign-out remove it themselves.
     func leave() {
         attempt += 1
         startTask?.cancel()
@@ -498,6 +504,7 @@ final class LiveVoiceCall {
         callShare = nil
         // The call's own events still count while it ends: they carry the handoff to Chat.
         if let call {
+            call.stopSavingConversation()
             hangUp(call)
             call.abandonResumption()
         }

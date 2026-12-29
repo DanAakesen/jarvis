@@ -899,14 +899,14 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// Dan's End on a Live call. The call hears it first and then reports itself ended; that report is not a failure, so
     /// the mirror stops following before it is made. What he had typed and not sent goes to Chat with the call.
-    private func endLive(returnToChat: Bool) async {
+    private func endLive(returnToChat: Bool, byDan: Bool) async {
         isEnding = true
         defer { isEnding = false }
         sessionGeneration += 1
         isMinimized = false
         liveTracking = false
         liveBackgroundObserver = nil
-        live.end()
+        live.end(byDan: byDan)
         liveUsageOffer.ownerEnded(returnToChat: returnToChat)
         liveSuppress = true
         typedDraft = ComposerDraft()
@@ -1131,7 +1131,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// nothing wrong and offers Start voice (`awaitsStart`); only Dan's tap starts the next call, with a fresh read of
     /// the server's setting. Nothing here starts a call.
     func resetForNewSession() async {
-        await closeCall(returnToChat: false)
+        await closeCall(returnToChat: false, byDan: false)
         guard !isEnding, !isStarting, sessionClient == nil, !live.isPreparing, !live.isRunning else { return }
         errorMessage = closeUnconfirmed ? JarvisVoiceLocalization.string(.accessEndedUnconfirmed) : nil
         microphoneDenied = false
@@ -1145,11 +1145,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     func end(returnToChat: Bool = true) async {
         ownerActions += 1
         closeUnconfirmed = false
-        await closeCall(returnToChat: returnToChat)
+        await closeCall(returnToChat: returnToChat, byDan: true)
     }
 
-    /// `end` without dismissing the unconfirmed-close notice, for a new session's reset.
-    private func closeCall(returnToChat: Bool) async {
+    /// `end` without dismissing the unconfirmed-close notice, for a new session's reset (`byDan` false).
+    private func closeCall(returnToChat: Bool, byDan: Bool) async {
         guard !isEnding else { return }
         endedByDan = true
         // A start still waiting for the setting is over: its answer, when it comes, belongs to no call.
@@ -1158,7 +1158,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         stagedHomeBriefing = nil
         callSettings = nil
         if callModel == .live {
-            await endLive(returnToChat: returnToChat)
+            await endLive(returnToChat: returnToChat, byDan: byDan)
             return
         }
         isEnding = true

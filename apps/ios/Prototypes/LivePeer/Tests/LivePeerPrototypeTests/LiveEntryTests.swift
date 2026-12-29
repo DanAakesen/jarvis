@@ -923,6 +923,46 @@ final class LiveEntryTests: XCTestCase {
         await drain()
     }
 
+    /// The app's shut-down for lost access (`LiveVoiceCall.leave`): the call ends, the saved conversation is left alone.
+    private func leave(_ rig: EntryRig) {
+        rig.call.stopSavingConversation()
+        rig.call.hangUp()
+        rig.call.abandonResumption()
+    }
+
+    func testLosingAccessShutsTheCallDownAndKeepsTheSavedConversation() async throws {
+        for state in ["live", "dropped", "returning"] {
+            let recovery = saved()
+            let (before, rig) = await relaunchAfterALiveCall(recovery, checksIdle: false)
+            let task = rig.start()
+            let socket = await rig.untilSocket()
+            await rig.untilSent(1, on: socket)
+            if state != "returning" {
+                socket.push(HostFrames.ready(grant: "grant-2"))
+                await task.value
+            }
+            if state == "dropped" {
+                socket.drop()
+                await rig.until("ended") { rig.session.phase == .ended }
+            }
+
+            leave(rig)
+            await drain()
+            XCTAssertNotEqual(rig.session.phase, .live, state)
+            XCTAssertEqual(recovery.conversationID, "js-1", state)
+
+            // A sign-out then forgets it, and nothing the shut-down call still hears brings it back.
+            recovery.save(nil)
+            socket.push(HostFrames.ready(grant: "grant-3"))
+            socket.push(HostFrames.ended("shutdown"))
+            await drain()
+            await task.value
+            XCTAssertNil(recovery.conversationID, state)
+            before.call.hangUp()
+            await drain()
+        }
+    }
+
     func testOneStartAfterALossContinuesTheSameConversationThroughTheIdleCheck() async throws {
         for stopped in [false, true] {
             let (rig, id) = try await lost(checksIdle: true, stopped: stopped)
