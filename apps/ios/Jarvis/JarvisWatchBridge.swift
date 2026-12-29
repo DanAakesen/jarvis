@@ -244,8 +244,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
         }
     }
-    /// A message Dan opened on the Watch. The store records it only for the sign-in whose copy showed it, also when this
-    /// arrives while the app is starting.
+    /// A message Dan marked as seen with the eye on the Watch. The store records it only for the sign-in whose copy
+    /// showed it, also when this arrives while the app is starting.
     nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         guard let receipt = JarvisHomeSeenReceipt(userInfo: userInfo) else { return }
         Task { @MainActor in await JarvisWidgetSnapshotPublisher.shared.briefing.receive(receipt) }

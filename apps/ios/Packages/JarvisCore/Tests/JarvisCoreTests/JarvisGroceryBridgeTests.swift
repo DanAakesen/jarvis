@@ -204,7 +204,7 @@ final class JarvisGroceryBridgeTests: XCTestCase {
         await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
         let sends = await world.jarvis.syncRequests.count
 
-        world.account.value = "someone-else"
+        world.accounts.value = ["someone-else"]
         _ = await world.bridge.sync(.checkIn)
 
         let after = await world.jarvis.syncRequests.count
@@ -213,6 +213,49 @@ final class JarvisGroceryBridgeTests: XCTestCase {
         XCTAssertEqual(after, sends)
         XCTAssertEqual(titles, ["Milk"])
         XCTAssertFalse(linked)
+    }
+
+    func testAnAccountMissingAtLinkTimeDoesNotBecomeAWildcard() async throws {
+        let world = World()
+        await world.apple.seed("shared", ["Milk"])
+        world.accounts.value = []
+        try await world.linkShared()
+        world.accounts.value = ["owner"]
+        _ = await world.bridge.sync(.checkIn)
+
+        world.accounts.value = ["someone-else"]
+        await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
+        let relaunched = world.makeBridge()
+        _ = await relaunched.sync(.checkIn)
+
+        let titles = await world.apple.titles("shared")
+        let linked = await relaunched.isLinked()
+        XCTAssertEqual(titles, ["Milk"])
+        XCTAssertFalse(linked)
+    }
+
+    func testAnUnreadableSignInKeepsTheLinkAndItsQueueUntilItCanBeRead() async throws {
+        let world = World()
+        await world.apple.seed("shared", ["Milk"])
+        try await world.linkShared()
+        await world.jarvis.queue("add", title: "Eggs", requestId: "r-add")
+        let sends = await world.jarvis.syncRequests.count
+
+        world.accounts.value = []
+        let held = await world.makeBridge().sync(.checkIn)
+        var titles = await world.apple.titles("shared")
+        let after = await world.jarvis.syncRequests.count
+        let snapshot = await world.makeBridge().snapshot()
+        XCTAssertEqual(held, .failed)
+        XCTAssertEqual(titles, ["Milk"])
+        XCTAssertEqual(after, sends)
+        XCTAssertEqual(snapshot.link?.listID, "shared")
+
+        // A second cached account, such as a refused sign-in, does not make the owner's link someone else's.
+        world.accounts.value = ["refused", "owner"]
+        _ = await world.makeBridge().sync(.checkIn)
+        titles = await world.apple.titles("shared")
+        XCTAssertEqual(titles, ["Milk", "Eggs"])
     }
 
     func testSignOutAndUnlinkLeaveAppleAloneAndRetryUntilJarvisKnows() async throws {
@@ -289,25 +332,25 @@ final class JarvisGroceryBridgeTests: XCTestCase {
     }
 }
 
-/// Apple, Jarvis, the phone's storage and one signed-in account, all in memory.
+/// Apple, Jarvis, the phone's storage and its cached Microsoft accounts, all in memory.
 private struct World {
     let apple = FakeReminders()
     let jarvis = FakeJarvis()
     let memory = MemoryState()
     let secrets = MemorySecrets()
-    let account = Box<String?>("owner")
+    let accounts = Box<[String]>(["owner"])
     let clock = Box<TimeInterval>(1_000)
     let bridge: JarvisGroceryBridge
 
     init() {
         let apple = self.apple, jarvis = self.jarvis, memory = self.memory, secrets = self.secrets
-        let account = self.account, clock = self.clock
-        bridge = Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, account: account, clock: clock)
+        let accounts = self.accounts, clock = self.clock
+        bridge = Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, accounts: accounts, clock: clock)
     }
 
     /// The same phone after the app was closed.
     func makeBridge() -> JarvisGroceryBridge {
-        Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, account: account, clock: clock)
+        Self.make(apple: apple, jarvis: jarvis, memory: memory, secrets: secrets, accounts: accounts, clock: clock)
     }
 
     func linkShared() async throws {
@@ -315,10 +358,10 @@ private struct World {
     }
 
     private static func make(apple: FakeReminders, jarvis: FakeJarvis, memory: MemoryState, secrets: MemorySecrets,
-                             account: Box<String?>, clock: Box<TimeInterval>) -> JarvisGroceryBridge {
+                             accounts: Box<[String]>, clock: Box<TimeInterval>) -> JarvisGroceryBridge {
         JarvisGroceryBridge(
             reminders: apple, api: jarvis, store: memory, secrets: secrets,
-            account: { account.value }, now: { Date(timeIntervalSince1970: clock.value) }
+            account: { accounts.value }, now: { Date(timeIntervalSince1970: clock.value) }
         )
     }
 }

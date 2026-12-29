@@ -97,4 +97,38 @@ final class JarvisNavigationBarTests: XCTestCase {
         XCTAssertEqual(full.replacing(.mail, with: .notes), full)
         XCTAssertEqual(bar("").pinning(.health).raw, "today,chat,health,more")
     }
+
+    /// The wheel's order in the app.
+    private let more: [JarvisDestination] = [
+        .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
+    ]
+
+    func testMoreNeverListsAPinnedPageWhateverTheBarOrder() {
+        let listed: [JarvisDestination] = [
+            .status, .proactive, .notes, .health, .softwareFactory, .usage, .banking, .settings,
+        ]
+        XCTAssertEqual(bar("calendar,mail").morePages(in: more), listed)
+        XCTAssertEqual(bar("mail,today,more,calendar,chat").morePages(in: more), listed)
+        XCTAssertEqual(bar("").morePages(in: more), more)
+    }
+
+    func testMoreFollowsADropAnUnpinAReorderAndAReload() {
+        var current = bar("calendar,mail")
+        // Health onto Mail's pin (icons 55, 125, 195, 265, 335): Health leaves More and Mail comes back in its place.
+        current = current.applying(current.drop(.page(.health), at: at(265), in: row), of: .page(.health))
+        XCTAssertEqual(current.morePages(in: more),
+                       [.status, .proactive, .notes, .mail, .softwareFactory, .usage, .banking, .settings])
+
+        current = current.removing(.calendar)
+        XCTAssertEqual(current.morePages(in: more),
+                       [.status, .proactive, .calendar, .notes, .mail, .softwareFactory, .usage, .banking, .settings])
+
+        let listed = current.morePages(in: more)
+        current = current.moving(.page(.health), to: 0)
+        XCTAssertEqual(current.morePages(in: more), listed)
+
+        let reloaded = bar(current.raw)
+        XCTAssertEqual(reloaded.raw, "health,today,chat,more")
+        XCTAssertEqual(reloaded.morePages(in: more), listed)
+    }
 }

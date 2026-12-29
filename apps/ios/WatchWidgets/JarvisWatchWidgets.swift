@@ -127,8 +127,8 @@ struct WatchNextTaskProvider: TimelineProvider {
         let list = face.todayDashboard?.todayTasks
         let card = WatchNextTaskCard(tasks: list?.tasks, queue: WatchTaskDoneQueue.appGroup()?.entries() ?? [])
         let ring = face.taskRing
-        // A late task or a failed tap raises the card in the Smart Stack.
-        let raised = (ring?.late ?? 0) > 0 || card.status == .failed
+        // A late task, or a tap that needs Dan's eye, raises the card in the Smart Stack.
+        let raised = (ring?.late ?? 0) > 0 || card.status == .failed || card.status == .unconfirmed
         return .init(date: date, card: card, openCount: ring?.left ?? list?.totalCount,
                      relevance: raised ? TimelineEntryRelevance(score: 50) : nil)
     }

@@ -45,6 +45,8 @@ final class JarvisNavigationUITests: XCTestCase {
         order.insert("notes", at: gap)
         expectBarOrder(order, "Notes did not land in the slot before More")
         tapNavigation("chat", opens: .chat)
+        // Later tests open Notes from More, so it goes back there.
+        removeEveryPin()
     }
 
     /// Arranging the bar with real gestures. A page held in More drops into the slot it is over, and on a full bar
@@ -66,7 +68,7 @@ final class JarvisNavigationUITests: XCTestCase {
         expectBarOrder(["calendar", "today", "chat", "notes", "more"], "A page did not drop into the slot it was over")
 
         openMore()
-        drag(.health, to: slot(1, of: 5))
+        drag(.health, to: slot(1, of: 5), pins: false)
         closeMore(at: slot(4, of: 5))
         expectBarOrder(["calendar", "today", "chat", "notes", "more"], "A drop over Home on a full bar removed a pin")
         openMore()
@@ -114,6 +116,8 @@ final class JarvisNavigationUITests: XCTestCase {
     /// the app is launched again so the remaining pages are still checked in the same run.
     func testEveryDestinationOpens() {
         launch(["--ui-test-navigation", "--ui-test-today"])
+        // A pinned page is not in More, so every pin comes off first.
+        removeEveryPin()
         tapNavigation("chat", opens: .chat)
         tapNavigation("today", opens: .today)
         for page in Self.morePages { openFromMore(page) }
@@ -2436,9 +2440,9 @@ final class JarvisNavigationUITests: XCTestCase {
         snapshot("pin-notes")
     }
 
-    /// Holds a page in the open wheel until it lifts, drags it to `target` and lets go. More stays open, the wheel
-    /// stays where it was and the page does not open.
-    private func drag(_ page: Page, to target: XCUICoordinate) {
+    /// Holds a page in the open wheel until it lifts, drags it to `target` and lets go. More stays open and the page
+    /// does not open. A page that lands on the bar leaves the wheel; otherwise the wheel stays where it was.
+    private func drag(_ page: Page, to target: XCUICoordinate, pins: Bool = true) {
         revealInWheel("navigation.\(page.rawValue)")
         let row = element("navigation.\(page.rawValue)")
         guard row.waitForExistence(timeout: 3) else {
@@ -2449,8 +2453,12 @@ final class JarvisNavigationUITests: XCTestCase {
                                                  withVelocity: XCUIGestureVelocity(400), thenHoldForDuration: 0.3)
         XCTAssertTrue(moreSheet.exists, "Dropping \(page.rawValue) closed More")
         XCTAssertFalse(screen(page).exists, "Dropping \(page.rawValue) also opened it")
-        XCTAssertTrue(waitUntil(timeout: 2) { row.exists && abs(row.frame.midY - before) < 5 },
-                      "The More wheel scrolled while \(page.rawValue) was lifted")
+        if pins {
+            XCTAssertTrue(waitUntil(timeout: 2) { !row.exists }, "\(page.rawValue) is on the bar and still in More")
+        } else {
+            XCTAssertTrue(waitUntil(timeout: 2) { row.exists && abs(row.frame.midY - before) < 5 },
+                          "The More wheel scrolled while \(page.rawValue) was lifted")
+        }
     }
 
     /// The centre of slot `index` on a centred bar of `count` 44 pt icons 26 pt apart.

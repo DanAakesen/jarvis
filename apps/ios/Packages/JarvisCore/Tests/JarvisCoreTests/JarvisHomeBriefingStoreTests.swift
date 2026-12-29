@@ -361,18 +361,6 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.selected?.id, "a")
     }
 
-    func testReadingTimeGrowsWithTheTextBetweenEighteenAndTwentyFiveSeconds() {
-        func dwell(_ length: Int) -> TimeInterval {
-            JarvisHomeBriefingSelection.dwell(for: JarvisHomeBriefingItem(
-                id: "a", revision: "r", headline: String(repeating: "x", count: length), body: "", highlights: [],
-                expiresAt: start
-            ))
-        }
-        XCTAssertEqual(dwell(10), 18)
-        XCTAssertEqual(dwell(100), 20, accuracy: 0.001)
-        XCTAssertEqual(dwell(400), 25)
-    }
-
     // MARK: Expiry and selection
 
     func testExpiryDropsMessagesInOrderAndPublishes() async {
@@ -1141,6 +1129,24 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(starting.watchBriefing(sentAt: start).section.value?.entries.map(\.id), ["b", "a"])
 
         XCTAssertNil(WatchHomeBriefing(section: .init(), sentAt: start).receipt(for: ref("a")))
+    }
+
+    func testTheWatchEyeSendsTheDisplayedRevisionOnceAndBrowsingSendsNothing() async throws {
+        let reader = FakeBriefingReader(reads: [pair()])
+        let phone = store(reader, defaults: nil)
+        await phone.reload()
+        let watch = phone.watchBriefing(sentAt: start)
+        // Dan swipes to the second message and opens its page: the Watch has nothing to queue for that.
+        let shown = watch.messages(at: start)[1]
+        XCTAssertEqual(watch.page(opened: shown.ref, now: start), .current(shown))
+        // Then its eye. A second press, say after the Watch app restarted, is the same receipt.
+        for _ in 0..<2 {
+            let receipt = try XCTUnwrap(watch.receipt(for: shown.ref))
+            await phone.receive(try XCTUnwrap(JarvisHomeSeenReceipt(userInfo: receipt.userInfo)))
+        }
+        await phone.settleSeen()
+        let seen = await reader.seen
+        XCTAssertEqual(seen, [ref("b")])
     }
 
     func testAStaleReceiptReadsTheReplacementAndIsNeverMovedToIt() async {

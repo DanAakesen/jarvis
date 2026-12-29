@@ -205,8 +205,7 @@ struct WatchTasksView: View {
             if let detail = reply.taskError { throw detail }
             guard let data = reply.data,
                   let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
-                  write.id == task.id, write.path == task.path, write.line == task.line,
-                  write.done else { throw WatchTaskMutationFailure.unknown }
+                  WatchTaskDoneResult.confirms(write, task) else { throw WatchTaskMutationFailure.unknown }
             ticks[task.id] = nil
             tasks.removeAll { $0.id == task.id }
             Task { await connection.refresh() }
@@ -382,8 +381,7 @@ struct WatchTaskDetailView: View {
             if let detail = reply.taskError { throw detail }
             guard let data = reply.data,
                   let write = try? JSONDecoder().decode(VaultTaskWrite.self, from: data),
-                  write.id == task.id, write.path == task.path, write.line == task.line,
-                  write.done else { throw WatchTaskMutationFailure.unknown }
+                  WatchTaskDoneResult.confirms(write, task) else { throw WatchTaskMutationFailure.unknown }
             saved(VaultTask(id: task.id, text: task.text, done: true,
                 dueDate: task.dueDate, dueTime: task.dueTime, dueAt: task.dueAt,
                 priority: task.priority, path: task.path, line: task.line, heading: task.heading,

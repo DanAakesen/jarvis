@@ -218,14 +218,19 @@ extension EnvironmentValues {
 // MARK: - Pages in the wheel
 
 /// The pages in More, in the design's order: the daily pages in the middle where the wheel opens (its middle title),
-/// Status, Usage and Banking at the ends, and Settings last as an ordinary title (#2436: it was a gear).
+/// Status, Usage and Banking at the ends, and Settings last as an ordinary title (#2436: it was a gear). A page
+/// pinned on the bar is not listed, so each page is found in exactly one place (#2957).
 enum JarvisMorePages {
     static let order: [JarvisDestination] = [
         .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
     ]
-    /// Where the wheel opens: the middle title of `order` (`JarvisWheelStart`), whatever page is current.
-    static var opensOn: JarvisDestination {
-        JarvisWheelStart.middle(of: order) { $0.isNavigable } ?? .settings
+    /// The titles More lists for the stored bar: `order` without its pins.
+    static func listed(_ pinsRaw: String) -> [JarvisDestination] {
+        JarvisNavigationPins.bar(pinsRaw).morePages(in: order)
+    }
+    /// Where the wheel opens: the middle title of those listed (`JarvisWheelStart`), whatever page is current.
+    static func opensOn(_ listed: [JarvisDestination]) -> JarvisDestination {
+        JarvisWheelStart.middle(of: listed) { $0.isNavigable } ?? .settings
     }
 
     static func title(_ destination: JarvisDestination, language: JarvisAppLanguage) -> String {
@@ -377,8 +382,8 @@ struct JarvisBottomNavigation: View {
         let shift = preview.firstIndex(of: slot).map {
             row.offset(of: $0, among: preview.count) - row.offset(of: index, among: count)
         } ?? 0
-        // Faded: the pin the page would replace, or the pin of the very page being lifted out of More.
-        let isFaded = slot.pin.map { drop == JarvisNavigationDrop.replace($0) || shell?.lifted == $0 } ?? false
+        // Faded: the pin the page would replace.
+        let isFaded = slot.pin.map { drop == JarvisNavigationDrop.replace($0) } ?? false
         let isSelected = slot == .more ? isMoreOpen : slot == .page(current)
         let isInk = isHeld || (slot == .more ? isMoreOpen : !isMoreOpen && slot == .page(current))
         let title = self.title(slot)
@@ -611,10 +616,11 @@ private struct JarvisWheelLight: View {
 /// titles never meet the page's text) and the pages are a wheel as tall as the screen allows with the selection line at the
 /// vertical centre of the screen, where the thumb is. The title on the selection line is the biggest and has a soft
 /// light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly with
-/// the scroll (`JarvisWheelEmphasis`). It opens on the middle title of the list (`JarvisMorePages.opensOn`), whatever
-/// page is current; the current page has a quiet dot before its title. Settings is the last title. Press More again,
-/// tap away from the titles or drag down above them to close it. Hold a title to lift it and drop it into a slot on
-/// the navigation to pin it there.
+/// the scroll (`JarvisWheelEmphasis`). It lists only the pages that are not pinned on the bar
+/// (`JarvisMorePages.listed`) and opens on the middle title of those (`JarvisMorePages.opensOn`), whatever page is
+/// current; the current page, when listed, has a quiet dot before its title. Settings is the last title. Press More
+/// again, tap away from the titles or drag down above them to close it. Hold a title to lift it and drop it into a
+/// slot on the navigation to pin it there: it leaves the wheel, and a pin it replaced comes back.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
     /// The top of the safe area (the status bar) in this view's coordinates.
@@ -631,7 +637,8 @@ struct JarvisMoreSheet: View {
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
     @State private var dragDown: CGFloat = 0
     /// The title on the selection line once the wheel settles.
-    @State private var selected: JarvisDestination? = JarvisMorePages.opensOn
+    @State private var selected: JarvisDestination? = JarvisMorePages.opensOn(JarvisMorePages.listed(
+        UserDefaults.standard.string(forKey: JarvisNavigationPins.storageKey) ?? ""))
     /// The wheel's top on screen; the selection line is measured from it (`JarvisWheelEmphasis.rows`).
     @State private var wheelScreenTop: CGFloat = 0
     /// When the last lift ended. A row's tap is ignored while a title is lifted and just after, so releasing a held
@@ -726,11 +733,12 @@ struct JarvisMoreSheet: View {
         let row = JarvisShellMetrics.wheelRow
         let height = wheelHeight
         let line = selectionY
+        let pages = JarvisMorePages.listed(pinsRaw)
         return ScrollViewReader { reader in
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
-                    ForEach(JarvisMorePages.order, id: \.self) { destination in
-                        self.row(destination)
+                    ForEach(pages, id: \.self) { destination in
+                        self.row(destination, in: pages)
                             .frame(height: row)
                             .id(destination)
                     }
@@ -758,12 +766,22 @@ struct JarvisMoreSheet: View {
                                        .init(color: .clear, location: 1)],
                                startPoint: .top, endPoint: .bottom)
             }
-            .onAppear { reader.scrollTo(JarvisMorePages.opensOn, anchor: UnitPoint(x: 0.5, y: line / max(1, height))) }
+            .onAppear {
+                reader.scrollTo(JarvisMorePages.opensOn(pages), anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
+            }
+            // The title on the line stays there; if it went to the bar, the one that moves into its place takes over.
+            .onChange(of: pages) { _, pages in
+                let kept = selected.flatMap { settled in
+                    JarvisWheelStart.keeping(settled, in: pages, of: JarvisMorePages.order) { $0.isNavigable }
+                } ?? JarvisMorePages.opensOn(pages)
+                selected = kept
+                reader.scrollTo(kept, anchor: UnitPoint(x: 0.5, y: line / max(1, height)))
+            }
             .accessibilityIdentifier("navigation.wheel")
         }
     }
 
-    private func row(_ destination: JarvisDestination) -> some View {
+    private func row(_ destination: JarvisDestination, in pages: [JarvisDestination]) -> some View {
         let palette = design.palette
         let note = JarvisMorePages.note(destination)
         let isEnabled = destination.isNavigable
@@ -805,7 +823,7 @@ struct JarvisMoreSheet: View {
             }
             .background {
                 if isEnabled && (isStatic ? isSettled
-                    : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: JarvisMorePages.order)) {
+                    : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: pages)) {
                     JarvisWheelLight(color: palette.accent, strength: light, isStatic: isStatic, isSettled: isSettled,
                                      selection: line, row: row)
                 }
@@ -843,16 +861,14 @@ struct JarvisMoreSheet: View {
     /// VoiceOver's way to pin: before More while a pin is free, else in place of the pin it names.
     @ViewBuilder private func pinActions(_ destination: JarvisDestination) -> some View {
         let bar = JarvisNavigationPins.bar(pinsRaw)
-        if !bar.pins.contains(destination) {
-            if bar.isFull {
-                ForEach(bar.pins, id: \.self) { pin in
-                    Button("Replace \(JarvisMorePages.title(pin, language: language)) on the bar") {
-                        pinsRaw = bar.replacing(pin, with: destination).raw
-                    }
+        if bar.isFull {
+            ForEach(bar.pins, id: \.self) { pin in
+                Button("Replace \(JarvisMorePages.title(pin, language: language)) on the bar") {
+                    pinsRaw = bar.replacing(pin, with: destination).raw
                 }
-            } else {
-                Button("Pin to bar") { pinsRaw = bar.pinning(destination).raw }
             }
+        } else {
+            Button("Pin to bar") { pinsRaw = bar.pinning(destination).raw }
         }
     }
 
