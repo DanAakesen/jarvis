@@ -670,7 +670,7 @@ final class LiveVoiceCall {
         switch code {
         case .hangup: nil
         case .localFailure: .couldNotStart
-        case .transportLost: .couldNotReach
+        case .transportLost, "shutdown": .couldNotReach
         default: .notAvailable
         }
     }

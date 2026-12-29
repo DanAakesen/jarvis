@@ -94,6 +94,12 @@ final class FakeLiveSocket: WebSocketTransport, @unchecked Sendable {
         continuation.finish(throwing: Dropped())
     }
 
+    /// The host closes with its service-restart reason, and nothing it sent just before arrived.
+    func hostStops() {
+        lock.withLock { open = false }
+        continuation.finish(throwing: LiveHostStopping())
+    }
+
     /// Writes fail while the reader stays quiet: the host got nothing, or got it and the answer is lost.
     func failWrites() { lock.withLock { failsSends = true } }
 
