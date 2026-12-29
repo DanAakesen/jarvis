@@ -295,6 +295,22 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.seenState(of: ref("b")), .unseen)
     }
 
+    func testAProactiveFindingMarkedSeenNeverMarksAHomeMessageWithTheSameID() async throws {
+        let body = #"{"state":"ready","generatedAt":"2027-01-15T07:00:00Z","items":[{"id":"a","revision":"r1","headline":"Leave at 14:10","body":"Leave at 14:10 now.","highlights":["14:10"],"expiresAt":"2030-01-01T00:00:00Z","feedback":null,"seen":false}]}"#
+        let transport = RecordingTransport(body: body)
+        let client = try apiClient(transport)
+        let clock = clock
+        let store = JarvisHomeBriefingStore(now: { clock.value })
+        store.connect(JarvisHomeBriefingClient(client: client))
+        await store.reload()
+        // The finding has its own read state on its own route. This answer is not a finding, so only the request counts.
+        _ = try? await JarvisProactiveClient(client: client).apply(.seen, to: "a")
+        await store.refreshAfterSeen()
+        XCTAssertEqual(store.seenState(of: ref("a")), .unseen)
+        let sent = await transport.sent
+        XCTAssertEqual(sent.map(\.url.path), ["/api/home/briefing", "/api/proactive/items/a/feedback"])
+    }
+
     func testTheEyeConfirmsOnlyOnSuccessAndAFailureCanBeRetried() async {
         let reader = FakeBriefingReader(
             reads: [pair()],
