@@ -6,13 +6,28 @@ public struct JarvisMailPresentation: Equatable, Sendable {
     public let html: String?
 }
 
+/// What an opened message shows: loading until its layout, or that it has none, is known. Never its text first.
+public enum JarvisMailBodyContent: Equatable, Sendable {
+    case loading
+    case layout(String)
+    case text
+}
+
 /// Reading the layout of the message Dan has open.
 extension JarvisMailStore {
     static let presentationLimit = 6
     static let presentationBytes = 16 * 1024 * 1024
 
-    /// Asks once for the layout of an expanded message in the open conversation. The plain text shows until it
-    /// arrives, and stays if it cannot.
+    public func bodyContent(of message: JarvisMailMessage) -> JarvisMailBodyContent {
+        if let presentation = presentations[message.messageId] {
+            return presentation.html.map(JarvisMailBodyContent.layout) ?? .text
+        }
+        let cannotAsk = message.isDraft || isOffline || adapter == nil || presentationFailures.contains(message.messageId)
+        return cannotAsk ? .text : .loading
+    }
+
+    /// Asks once for the layout of an expanded message in the open conversation. The message loads until it arrives;
+    /// its text shows only if it cannot.
     @discardableResult
     public func requestPresentation(of message: JarvisMailMessage) -> Task<Void, Never>? {
         let id = message.messageId

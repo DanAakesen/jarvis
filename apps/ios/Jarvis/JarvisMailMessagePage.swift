@@ -37,6 +37,9 @@ struct JarvisMailMessagePage: View {
             .padding(.top, JarvisMailMessageMetrics.top)
         }
         .background { JarvisScreenBackground().ignoresSafeArea() }
+        // Scrolled mail passes behind the status bar blurred, as under Chat's header. The fade ends where the
+        // heading begins, so nothing moves or dims at rest.
+        .overlay(alignment: .top) { JarvisTopBackdrop(height: 0, fade: JarvisMailMessageMetrics.top) }
         .quickLookPreview($preview)
         .onChange(of: preview) { old, new in
             if let old, new == nil { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) }
@@ -107,7 +110,7 @@ struct JarvisMailMessagePage: View {
                         .font(JarvisFont.font(.caption, weight: .semibold))
                         .foregroundStyle(message.isDraft ? palette.critical : palette.ink)
                         .lineLimit(1)
-                    Text(isExpanded ? "" : message.text.replacingOccurrences(of: "\n", with: " "))
+                    Text(isExpanded ? "" : JarvisMailFormat.readableText(message).replacingOccurrences(of: "\n", with: " "))
                         .font(JarvisFont.font(.caption, weight: .regular))
                         .foregroundStyle(palette.inkFaint)
                         .lineLimit(1)
@@ -189,8 +192,9 @@ struct JarvisMailMessagePage: View {
             gap("Part of this message cannot be shown.")
         }
         JarvisMailBodyView(store: store, message: message) {
-            if !message.text.isEmpty {
-                Text(JarvisMailBody.linked(message.text))
+            let text = JarvisMailFormat.readableText(message)
+            if !text.isEmpty {
+                Text(JarvisMailBody.linked(text))
                     .jarvisType(.body)
                     .foregroundStyle(tone)
                     .tint(design.palette.accentInk)

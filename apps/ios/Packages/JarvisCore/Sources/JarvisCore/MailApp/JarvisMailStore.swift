@@ -155,8 +155,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored var trackedSends: Set<String> = []
     @ObservationIgnored var presentationOrder: [String] = []
     @ObservationIgnored var presentationReads: Set<String> = []
-    /// Layout reads that failed; the text stays until Dan opens the mail again or the connection returns.
-    @ObservationIgnored var presentationFailures: Set<String> = []
+    /// Layout reads that failed; the text shows until Dan opens the mail again or the connection returns.
+    var presentationFailures: Set<String> = []
 
     public init(backend: JarvisMailBackend, snapshots: (any JarvisMailSnapshotKeeping)? = nil,
                 drafts: (any JarvisMailDraftKeeping)? = nil, now: @escaping @Sendable () -> Date = { Date() },

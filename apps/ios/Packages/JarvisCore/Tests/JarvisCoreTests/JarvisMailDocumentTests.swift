@@ -76,8 +76,11 @@ final class JarvisMailDocumentTests: XCTestCase {
         XCTAssertTrue(page.contains("default-src 'none'; img-src data: https:; style-src 'unsafe-inline'"))
         XCTAssertEqual(page.components(separatedBy: #" src="https://images.example.test/"#).count, 4)
         XCTAssertFalse(page.contains("data-jarvis-src"))
-        XCTAssertTrue(page.hasSuffix(jarvisMailReceiptFixture.replacingOccurrences(of: "data-jarvis-src", with: "src")),
-                      "nothing else in the sender's layout changes")
+        let sent = jarvisMailReceiptFixture.replacingOccurrences(
+            of: #"<meta name="viewport" content="width=device-width, initial-scale=1">"#, with: ""
+        )
+        XCTAssertTrue(page.hasSuffix(sent.replacingOccurrences(of: "data-jarvis-src", with: "src")),
+                      "nothing else in the sender's layout changes but its viewport")
     }
 
     func testOnlyHostedHTTPSImagesWithoutASourceGetOne() {
@@ -118,35 +121,55 @@ final class JarvisMailDocumentTests: XCTestCase {
                        .load)
     }
 
-    func testAWideLayoutIsZoomedToFitAndASelfGrowingPageStops() {
-        var fit = JarvisMailDocumentFit()
-        XCTAssertTrue(fit.measure(contentWidth: 600, contentHeight: 500, width: 390))
-        XCTAssertEqual(fit.zoom, 0.65, accuracy: 0.001)
-        XCTAssertTrue(fit.measure(contentWidth: 390, contentHeight: 900, width: 390))
-        XCTAssertEqual([fit.zoom, fit.height], [0.65, 900])
-        XCTAssertFalse(fit.measure(contentWidth: 390, contentHeight: 900, width: 390))
+    func testThePageControlsItsOwnViewport() {
+        let page = JarvisMailDocument.page(jarvisMailReceiptFixture)
+        XCTAssertEqual(page.components(separatedBy: #"name="viewport""#).count, 2, "the sender's is removed")
+        XCTAssertTrue(page.contains("initial-scale=1, minimum-scale=1, maximum-scale=1"))
+    }
 
-        var height = fit.height
-        for _ in 0..<40 {
-            guard fit.measure(contentWidth: 390, contentHeight: height + 16, width: 390) else { break }
-            height = fit.height
+    func testAPassingDefaultWidthIsNeverShownAndNothingCompounds() {
+        var sizing = JarvisMailDocumentSizing()
+        // WKWebView's width before the viewport applies.
+        XCTAssertFalse(sizing.take(JarvisMailDocumentMeasure(viewport: 980, natural: 980, height: 300), viewWidth: 440))
+        XCTAssertFalse(sizing.isReady)
+        let shown = JarvisMailDocumentMeasure(viewport: 440, natural: 440, height: 900)
+        XCTAssertTrue(sizing.take(shown, viewWidth: 440))
+        for _ in 0..<5 { XCTAssertFalse(sizing.take(shown, viewWidth: 440)) }
+        XCTAssertFalse(sizing.take(JarvisMailDocumentMeasure(viewport: 980, natural: 980, height: 300), viewWidth: 440))
+        XCTAssertEqual([sizing.height, sizing.isReady ? 1 : 0], [900, 1])
+        // Late pictures grow the page and a removed one shrinks it, both measured directly.
+        XCTAssertTrue(sizing.take(JarvisMailDocumentMeasure(viewport: 440, natural: 440, height: 1400), viewWidth: 440))
+        XCTAssertTrue(sizing.take(shown, viewWidth: 440))
+        // Rotated: measured again at the new width.
+        XCTAssertTrue(sizing.take(JarvisMailDocumentMeasure(viewport: 920, natural: 920, height: 600), viewWidth: 920))
+        XCTAssertEqual(sizing.height, 600)
+    }
+
+    func testASelfGrowingPageStopsAndPicturesArrivingOneByOneDoNot() {
+        var sizing = JarvisMailDocumentSizing()
+        func take(_ height: Double) -> Bool {
+            sizing.take(JarvisMailDocumentMeasure(viewport: 390, natural: 390, height: height), viewWidth: 390)
         }
-        XCTAssertLessThan(fit.height, 900 + 16 * 14)
+        XCTAssertTrue(take(500))
+        // Sized by the view's own height: each time the view grows, the page asks for 16 points more.
+        for _ in 0..<40 { guard take(sizing.height + 16) else { break } }
+        XCTAssertLessThan(sizing.height, 500 + 16 * 14)
 
-        // After a failed picture is replaced, the same measurement counts again.
-        var shrunk = JarvisMailDocumentFit()
-        XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
-        shrunk.forgetHeight()
-        XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
-
-        // Pictures arriving one by one in equal small steps must not leave the last one cut off.
-        var arriving = JarvisMailDocumentFit()
+        var arriving = JarvisMailDocumentSizing()
         for step in 0...13 {
-            _ = arriving.measure(contentWidth: 390, contentHeight: 500 + 32 * Double(step), width: 390)
+            _ = arriving.take(JarvisMailDocumentMeasure(viewport: 390, natural: 390, height: 500 + 32 * Double(step)),
+                              viewWidth: 390)
         }
         XCTAssertEqual(arriving.height, 884)
         arriving.loadingFinished()
-        XCTAssertTrue(arriving.measure(contentWidth: 390, contentHeight: 916, width: 390))
-        XCTAssertEqual(arriving.height, 916)
+        XCTAssertTrue(arriving.take(JarvisMailDocumentMeasure(viewport: 390, natural: 390, height: 916), viewWidth: 390))
+    }
+
+    func testAMeasureComesOnlyFromTheFitScriptsAnswer() {
+        let answer: [String: Any] = ["viewport": NSNumber(value: 440), "natural": NSNumber(value: 700),
+                                     "height": NSNumber(value: 812)]
+        XCTAssertEqual(JarvisMailDocumentMeasure(answer),
+                       JarvisMailDocumentMeasure(viewport: 440, natural: 700, height: 812))
+        XCTAssertNil(JarvisMailDocumentMeasure(NSNull()), "still parsing")
     }
 }
