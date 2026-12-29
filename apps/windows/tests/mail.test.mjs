@@ -672,17 +672,18 @@ test("open: a conversation that moved before the mark is checked again, so a mes
   }
 });
 
-test("open: from Archive, an unread Sent or Draft message beside a read archived one writes nothing", async () => {
-  for (const sibling of [["SENT", "UNREAD"], ["DRAFT", "UNREAD"]]) {
+test("open: from Archive, an unread Sent or Draft message beside a read archived one writes nothing; an unread archived one is marked once", async () => {
+  for (const [first, sibling, marks] of [[[], ["SENT", "UNREAD"], false], [[], ["DRAFT", "UNREAD"], false], [["UNREAD"], ["SENT", "UNREAD"], true]]) {
     const r = openRig(), { fx, store, sent } = r;
-    const t = fx.thread("t08");
-    t.messages[0].labelIds = []; t.messages[1].labelIds = [...sibling]; t.labelIds.delete("INBOX"); t.unread = true;
+    const t = fx.thread("t08"), what = JSON.stringify([first, sibling]);
+    t.messages[0].labelIds = [...first]; t.messages[1].labelIds = [...sibling]; t.labelIds.delete("INBOX"); t.unread = true;
     await store.init();
     await store.setPlace({ kind: "folder", id: "archive" });
-    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, false, sibling.join());
+    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, marks, what);
     await r.opened("t08"); await flush();
-    assert.deepEqual(sent, [], sibling.join());
-    assert.deepEqual(t.messages[1].labelIds, sibling);
+    store.closeDetail(); await r.opened("t08"); await flush();
+    assert.deepEqual(sent, marks ? ["read t08"] : [], what);
+    assert.equal(t.messages[1].labelIds.includes("UNREAD"), !marks, what);
   }
 });
 
