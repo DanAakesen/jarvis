@@ -39,6 +39,10 @@ Dan, 21 November 2026 (excerpt; P1 is tracked in [#2182](https://github.com/DanA
 - Explain failures in one plain sentence shared by Chat and Voice. A stop, stale history refresh, or a working reply with a failed tool is not a failed send. If an action finished but the reply did not, show or say the recorded receipt. Say to check before retrying only when the action may already have happened.
 - Push replies open the exact stored message on iPhone or Watch. An accepted reminder schedule is not proof of device delivery. Show what actually happened.
 
+### iPhone navigation
+
+- The bottom bar holds Home, Chat and More, plus up to two pages Dan pins from More, in the order he chooses; the order stays on the device. Holding any icon arranges the whole bar: he drags it (or a page held in More) to the slot he wants, removes a pin with its minus and finishes by tapping outside, and the page under that tap does not act. Home, Chat and More stay on the bar, and a full bar changes only when he drops a page onto a pin.
+
 ### Tools
 
 - Personal Mail works without a model over the existing Google account. Browse and search conversations, edit labels and drafts, manage messages in bulk, and move messages to Trash with restore. Never permanently delete a message. A draft delete asked for in Chat, Voice or Live is only proposed and needs the same confirmation as a calendar delete: the owner taps **Approve**, or in typed Chat answers yes to the delete question Jarvis puts at the end of the reply; a spoken yes or a reply asking to send never deletes, and a draft changed since it was asked about is kept. Keep signatures in the body and remote tracking off. Review recipients when aliases cannot be verified.

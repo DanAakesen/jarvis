@@ -181,6 +181,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisMemorySettingsView", { JarvisMemorySettingsView.Body.self }),
         ("JarvisMessageBubble", { JarvisMessageBubble.Body.self }),
         ("JarvisMoreSheet", { JarvisMoreSheet.Body.self }),
+        ("JarvisNavigationEditCatcher", { JarvisNavigationEditCatcher.Body.self }),
         ("JarvisNeuralBackground", { JarvisNeuralBackground.Body.self }),
         ("JarvisNeuralStage", { JarvisNeuralStage.Body.self }),
         ("JarvisNewDeploymentView", { JarvisNewDeploymentView.Body.self }),

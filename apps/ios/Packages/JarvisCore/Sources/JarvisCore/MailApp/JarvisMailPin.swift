@@ -2,10 +2,10 @@
 public enum JarvisMailPin {
     public static let flagKey = "jarvis.navigation.mailPinned.v1"
 
-    /// The pins to store the first time Mail exists, or `nil` when that already happened.
-    public static func firstPins(_ pins: [JarvisDestination], maximum: Int,
-                                 isDone: Bool) -> [JarvisDestination]? {
+    /// The bar to store the first time Mail exists, or `nil` when that already happened.
+    public static func firstBar(_ bar: JarvisNavigationBar, isDone: Bool) -> JarvisNavigationBar? {
         guard !isDone else { return nil }
-        return Array((pins.filter { $0 != .mail } + [.mail]).suffix(maximum))
+        guard bar.isFull, !bar.pins.contains(.mail), let oldest = bar.pins.first else { return bar.pinning(.mail) }
+        return bar.removing(oldest).pinning(.mail)
     }
 }

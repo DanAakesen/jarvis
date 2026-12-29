@@ -22,8 +22,14 @@ final class JarvisWheelStartTests: XCTestCase {
     }
 
     func testMailTakesTheOldestPinOnceAndStaysUnpinnedAfterDanRemovesIt() {
-        XCTAssertEqual(JarvisMailPin.firstPins([.calendar, .notes], maximum: 2, isDone: false), [.notes, .mail])
-        XCTAssertEqual(JarvisMailPin.firstPins([.calendar], maximum: 2, isDone: false), [.calendar, .mail])
-        XCTAssertNil(JarvisMailPin.firstPins([.calendar, .notes], maximum: 2, isDone: true))
+        func bar(_ raw: String) -> JarvisNavigationBar {
+            JarvisNavigationBar(raw, pinnable: [.calendar, .notes, .mail])
+        }
+        XCTAssertEqual(JarvisMailPin.firstBar(bar("calendar,notes"), isDone: false)?.raw, "today,chat,notes,mail,more")
+        XCTAssertEqual(JarvisMailPin.firstBar(bar("calendar"), isDone: false)?.raw, "today,chat,calendar,mail,more")
+        // A Mail pin Dan already placed stays where he put it.
+        XCTAssertEqual(JarvisMailPin.firstBar(bar("mail,today,calendar,chat,more"), isDone: false)?.raw,
+                       "mail,today,calendar,chat,more")
+        XCTAssertNil(JarvisMailPin.firstBar(bar("calendar,notes"), isDone: true))
     }
 }

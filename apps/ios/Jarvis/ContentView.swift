@@ -480,7 +480,7 @@ struct ContentView: View {
                 .frame(width: size.width, height: size.height)
                 .background { JarvisScreenBackground() }
                 .accessibilityElement(children: .contain)
-                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented)
+                .accessibilityHidden(navigation.isSidebarOpen || shell.isSearchPresented || shell.isEditingNavigation)
                 .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
                     || workspaceSheet.wrappedValue != nil)
 
@@ -496,7 +496,7 @@ struct ContentView: View {
                     .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { callDockHeight = $0 })
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .padding(.bottom, CGFloat(callDock.bottomPadding))
-                    .accessibilityHidden(navigation.isSidebarOpen)
+                    .accessibilityHidden(navigation.isSidebarOpen || shell.isEditingNavigation)
                 }
 
                 if shell.isSearchPresented {
@@ -527,7 +527,13 @@ struct ContentView: View {
                         onNavigate: { destination in navigate(to: destination) },
                         onClose: { navigation.closeSidebar() }
                     )
+                    .accessibilityHidden(shell.isEditingNavigation)
                     .transition(.opacity)
+                }
+
+                // While the bar is arranged, a tap above it only finishes: the page, a call or More never gets it.
+                if showsNavigation && shell.isEditingNavigation {
+                    JarvisNavigationEditCatcher { shell.isEditingNavigation = false }
                 }
 
                 if showsNavigation {
