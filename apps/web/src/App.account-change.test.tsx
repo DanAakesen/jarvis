@@ -66,6 +66,8 @@ let release: Array<() => void>;
 let sends: string[];
 let pressIds: Array<string | undefined>;
 let posted: string[];
+let bodies: Array<{ text: string; submissionId?: string; attachmentIds?: string[] }>;
+let session: string;
 let refusal: object | undefined;
 let running: Array<{ sessionId: string; messageId: string }>;
 let turn: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -80,6 +82,8 @@ beforeEach(() => {
   auth.restored = [];
   auth.tokens = null;
   posted = [];
+  bodies = [];
+  session = '7';
   stored = rows(1, 2);
   hold = undefined;
   release = [];
@@ -104,13 +108,17 @@ beforeEach(() => {
       return reply();
     }
     if (url.pathname === '/conversation/turns/active') return Response.json({ turns: running });
-    if (url.pathname === '/conversation/sessions') return Response.json({ id: '7', channel: 'chat' });
+    if (url.pathname === '/conversation/sessions') return Response.json({ id: session, channel: 'chat' });
     if (url.pathname.endsWith('/turns') || url.pathname.endsWith('/steer')) {
       const body = JSON.parse(String(init?.body)) as { text: string; submissionId?: string };
       sends.push(body.text);
       pressIds.push(body.submissionId);
+      bodies.push(body);
       if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(Response.json({}, { status: 409 }))); });
       if (refusal) return Response.json(refusal, { status: 409 });
+      if (url.pathname.endsWith('/steer')) {
+        return Response.json({ id: String(30 + sends.length), sessionId: '7', role: 'dan', text: body.text, model: null, at });
+      }
       return new Response(new ReadableStream({ start(controller) { turn = controller; } }));
     }
     if (url.pathname.endsWith('/events')) return replay();
@@ -349,14 +357,110 @@ it('clears restored words once history shows that press was received, and its wa
   expect(recovery('dan')).toBe('');
 });
 
-it('gives different words their own press ID and leaves the unconfirmed send kept', async () => {
-  await sendAndReload(await openChat());
-  await type('Another question');
-  await vi.waitFor(() => expect(sends).toHaveLength(2));
+const pressEnter = () => act(async () => { fireEvent.keyDown(composer(), { key: 'Enter' }); });
+const received = { error: 'Already received', code: 'submission_received', sourceTurnId: '20', sessionId: '7' };
 
+it('takes the same words again as a new press, and only the restored message as the first one', async () => {
+  await sendAndReload(await openChat());
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
   expect(pressIds[1]).not.toBe(pressIds[0]);
-  expect(unconfirmed()).toBe(1);
+  expect(unconfirmed(), 'the first stays unconfirmed').toBe(1);
+  await act(async () => {
+    turn!.enqueue(frame('user', { id: '22', sessionId: '7', role: 'dan', text: 'First question', model: null, at, submissionId: pressIds[1] }));
+    turn!.enqueue(frame('done', { id: '23', sessionId: '7', role: 'jarvis', text: 'Second answer', model: null, at }));
+    turn!.close();
+  });
+  await settle();
+
+  await restore();
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(3));
+  expect(pressIds[2]).toBe(pressIds[0]);
 });
+
+it('keeps the words Dan typed again when the receipt for the first press arrives late', async () => {
+  await sendAndReload(await openChat());
+  await restore();
+  await type('First question!', 'draft');
+  await type('First question', 'draft');
+
+  stored = [...rows(1, 2), saved(20, 'First question', pressIds[0]!)];
+  await comeBack();
+  await settle();
+  expect(composer().value).toBe('First question');
+
+  await pressEnter();
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  expect(pressIds[1]).toBeDefined();
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+});
+
+it.each(['a normal reply', 'already received'])(
+  'resends a restored message and its file as the same press after a reload, in a new session: %s', async (answer) => {
+    const press = '6f1c2a9e-3b4d-4c5e-8f70-112233445566';
+    const file = { id: '7a2d3b8f-4c5e-4d6f-9a81-223344556677', name: 'a.txt', contentType: 'text/plain', size: 5 };
+    sessionStorage.setItem(`jarvis.chat.recovery.v1:${JSON.stringify([config.backendUrl, 'dan'])}`, JSON.stringify({
+      queue: [], savedAt: Date.now(),
+      failedTurns: [{ id: 3, text: 'About the file', submissionId: press, attachments: [file],
+        error: 'Unconfirmed', partialReply: '', acknowledgment: '' }],
+    }));
+    const view = await openChat();
+    await restore();
+    view.unmount();
+    await openChat();
+    expect(composer().value).toBe('About the file');
+    expect(screen.getByRole('list', { name: 'Files to send' }).textContent).toContain('a.txt');
+
+    session = '8';
+    if (answer === 'already received') {
+      refusal = received;
+      stored = [...rows(1, 2), saved(20, 'About the file', press)];
+    }
+    await pressEnter();
+    await vi.waitFor(() => expect(bodies).toHaveLength(1));
+    expect(bodies[0]).toMatchObject({ text: 'About the file', submissionId: press, attachmentIds: [file.id] });
+    expect(posted.at(-1)).toContain('/conversation/sessions/8/turns');
+    if (answer === 'a normal reply') {
+      await act(async () => {
+        turn!.enqueue(frame('user', { id: '20', sessionId: '8', role: 'dan', text: 'About the file', model: null, at, submissionId: press }));
+        turn!.enqueue(frame('done', { id: '21', sessionId: '8', role: 'jarvis', text: 'The answer', model: null, at }));
+        turn!.close();
+      });
+    }
+    await settle();
+
+    expect(shows('About the file')).toBe(1);
+    expect(composer().value).toBe('');
+    expect(screen.queryByRole('list', { name: 'Files to send' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
+    expect(recovery('dan')).toBe('');
+    expect(bodies).toHaveLength(1);
+  });
+
+it.each(['accepted', 'already received'])(
+  'steers with the restored message\'s own press and with a new one for the same words retyped: %s', async (answer) => {
+    await sendAndReload(await openChat());
+    await type('Other question');
+    await vi.waitFor(() => expect(sends).toHaveLength(2));
+    await act(async () => { turn!.enqueue(frame('user', { id: '22', sessionId: '7', role: 'dan', text: 'Other question', model: null, at })); });
+
+    if (answer === 'already received') refusal = received;
+    await restore();
+    await pressEnter();
+    await vi.waitFor(() => expect(sends).toHaveLength(3));
+    await settle();
+    refusal = undefined;
+    await type('First question');
+    await vi.waitFor(() => expect(sends).toHaveLength(4));
+    await settle();
+
+    expect(posted.filter((request) => request.startsWith('/conversation/sessions/7/steer'))).toHaveLength(2);
+    expect(pressIds[2]).toBe(pressIds[0]);
+    expect(pressIds[3]).not.toBe(pressIds[0]);
+    expect(unconfirmed()).toBe(0);
+    expect(composer().value).toBe('');
+  });
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {
   await openChat();

@@ -337,16 +337,29 @@ export function ConversationHistory({
   const [steers, setSteers] = useState<QueuedMessage[]>([]);
   const [failedTurns, setFailedTurns] = useState<FailedTurn[]>(recovered.failedTurns);
   const failedRef = useRef(failedTurns);
+  const [held, setHeld] = useState(recovered.composer);
+  const heldRef = useRef(held);
+  /** The failed message the composer holds, unchanged since it was put back. Any change to it makes a new press. */
+  const hold = useCallback((id?: number) => {
+    heldRef.current = id;
+    setHeld(id);
+  }, []);
+  const editDraft = (value: string) => {
+    if (value !== draftValue.current) hold();
+    draftValue.current = value;
+    setDraft(value);
+  };
   /** The message the running reply answers. */
   const turnRoot = useRef<string | null>(null);
   useLayoutEffect(() => {
     failedRef.current = failedTurns;
     const pending = activeMessage ? [activeMessage, ...steers] : steers;
-    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns, pending });
+    const unavailable = !saveConversationRecovery(recoveryKey,
+      { queue, failedTurns, pending, ...(held === undefined ? {} : { composer: held }) });
     let active = true;
     queueMicrotask(() => { if (active) setRecoveryUnavailable(unavailable); });
     return () => { active = false; };
-  }, [activeMessage, failedTurns, queue, recoveryKey, steers]);
+  }, [activeMessage, failedTurns, held, queue, recoveryKey, steers]);
   const [streamedText, setStreamedText] = useState('');
   const [streamedAcknowledgment, setStreamedAcknowledgment] = useState('');
   const [foodInvitation, setFoodInvitation] = useState<ChatFoodInvitation | null>(null);
@@ -425,26 +438,27 @@ export function ConversationHistory({
   /** Each turn's final reply, as history has shown it. */
   const answered = useRef(new Map<string, ConversationHistoryMessage>());
   const releaseFiles = attachments.release;
-  /** A press the server holds is no longer unsent, nor are its words if they were put back in the composer. */
+  /** A press the server holds is no longer unsent, nor are its words if the composer still holds them unchanged. */
   const settle = useCallback((rows: readonly Pick<ConversationHistoryMessage, 'id' | 'submissionId' | 'submissionKind'>[]) => {
     const stored = new Map(rows.flatMap((row) => row.submissionId ? [[row.submissionId, row] as const] : []));
-    const held = (turn: FailedTurn) => !turn.messageId && turn.submissionId ? stored.get(turn.submissionId) : undefined;
-    const sent = failedRef.current.filter(held);
+    const receipt = (turn: FailedTurn) => !turn.messageId && turn.submissionId ? stored.get(turn.submissionId) : undefined;
+    const sent = failedRef.current.filter(receipt);
     if (!sent.length) return;
-    const restored = sent.find((turn) => turn.text === draftValue.current);
+    const restored = sent.find((turn) => turn.id === heldRef.current);
     if (restored) {
+      hold();
       draftValue.current = '';
       setDraft('');
       releaseFiles((restored.attachments ?? []).map((file) => file.id));
     }
     setFailedTurns((current) => current.flatMap((turn) => {
-      const row = held(turn);
+      const row = receipt(turn);
       if (!row) return [turn];
       // Until the reply is read the warning stays under the stored message. A correction has no reply of its own,
       // and a turn being followed now needs no warning.
       return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
     }));
-  }, [releaseFiles]);
+  }, [hold, releaseFiles]);
   const showPage = useCallback((page: ConversationHistoryPage) => {
     for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
     setMessages((current) => mergeMessages(current, page.messages));
@@ -618,8 +632,7 @@ export function ConversationHistory({
         // Results are a session snapshot: replace interim hypotheses instead of
         // appending them again when they become final or are replayed.
         rendered = `${base}${base && text && !/\s$/u.test(base) ? ' ' : ''}${text}`.slice(0, 20_000);
-        draftValue.current = rendered;
-        setDraft(rendered);
+        editDraft(rendered);
       };
       recognition.onerror = (event) => {
         if (dictationRecognition.current !== recognition) return;
@@ -945,11 +958,13 @@ export function ConversationHistory({
     setDraft('');
     setTurnError('');
     const sent = files.map((file) => file.id).join();
-    const samePress = (turn: FailedTurn) => turn.messageId === undefined && turn.text === text &&
-      (turn.attachments ?? []).map((file) => file.id).join() === sent;
-    // The same words and files again are the same press: the server stores it once, and its warning is replaced.
-    const submissionId = failedTurns.find(samePress)?.submissionId ?? crypto.randomUUID();
-    setFailedTurns((current) => current.filter((turn) => !samePress(turn)));
+    // Only the composer still holding a restored message, unchanged, is that press again. Anything else is a new one,
+    // even with the same words and files.
+    const restored = failedTurns.find((turn) => withFiles && turn.id === heldRef.current && turn.text === text &&
+      (turn.attachments ?? []).map((file) => file.id).join() === sent);
+    const submissionId = restored?.submissionId ?? crypto.randomUUID();
+    if (restored) setFailedTurns((current) => current.filter((turn) => turn.id !== restored.id));
+    hold();
     setHasSent(true);
     setSentCount((count) => count + 1);
     // A new message needs its reply visible: bring history back and follow the latest content.
@@ -987,13 +1002,14 @@ export function ConversationHistory({
           if (!draftValue.current) {
             draftValue.current = text;
             setDraft(text);
+            if (noFiles()) hold(queued.id);
           }
         }
       }).finally(() => setSteers((current) => current.filter((item) => item !== queued)));
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, failedTurns, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
+  }, [camera, config, failedTurns, hold, noFiles, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, ownerToken, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];
@@ -1017,11 +1033,24 @@ export function ConversationHistory({
     draftValue.current = turn.text;
     setDraft(turn.text);
     restoreFiles(turn.attachments ?? []);
-  }, [noFiles, restoreFiles]);
+    hold(turn.id);
+  }, [hold, noFiles, restoreFiles]);
+
+  // Files live only in the mounted composer: after a reload a restored message gets its files back, so it is whole.
+  useEffect(() => {
+    const turn = failedRef.current.find((entry) => entry.id === heldRef.current);
+    if (turn?.attachments && turn.text === draftValue.current) restoreFiles(turn.attachments);
+  }, [restoreFiles]);
+
+  const attachFiles = (files: File[]) => {
+    hold();
+    addFiles(files);
+  };
 
   /** Removing a file deletes its upload, so no failed turn may offer it again. */
   const removeFile = (key: number) => {
     const id = attachments.items.find((item) => item.key === key)?.id;
+    hold();
     attachments.remove(key);
     if (id) {
       setFailedTurns((current) => current.map((turn) => {
@@ -1247,8 +1276,7 @@ export function ConversationHistory({
   }
 
   const composerInUse = Boolean(draft) || attachments.items.length > 0;
-  const composerHolds = (turn: FailedTurn) => draft === turn.text &&
-    (turn.attachments ?? []).every((file) => attachments.items.some((item) => item.id === file.id));
+  const composerHolds = (turn: FailedTurn) => turn.id === held;
 
   const displayedVoiceUsage = new Set<string>();
   // Only Jarvis's newest reply carries the settled rim glow; while a turn runs, the live bubble has the running light.
@@ -1365,7 +1393,7 @@ export function ConversationHistory({
     fileInput: <input ref={fileInput} className="more-menu-file-input" type="file" disabled={attachments.full} multiple accept={ATTACHMENT_ACCEPT} tabIndex={-1}
       aria-label="Attach files" data-testid="attachment-input"
       onChange={(event) => {
-        addFiles(Array.from(event.target.files ?? []));
+        attachFiles(Array.from(event.target.files ?? []));
         event.target.value = '';
       }} />,
     disabled: attachments.full,
@@ -1394,7 +1422,7 @@ export function ConversationHistory({
       event.preventDefault();
       dragDepth.current = 0;
       setFileDrag(false);
-      addFiles(Array.from(event.dataTransfer.files));
+      attachFiles(Array.from(event.dataTransfer.files));
     },
   };
 
@@ -1670,8 +1698,7 @@ export function ConversationHistory({
           value={draft}
           onChange={(event) => {
             if (!draftValue.current && event.target.value) showLatest();
-            draftValue.current = event.target.value;
-            setDraft(event.target.value);
+            editDraft(event.target.value);
           }}
           onFocus={showLatest}
           onPaste={(event) => {
@@ -1679,7 +1706,7 @@ export function ConversationHistory({
             const files = Array.from(event.clipboardData?.files ?? []);
             if (files.length === 0 || event.clipboardData.getData('text/plain')) return;
             event.preventDefault();
-            addFiles(files);
+            attachFiles(files);
           }}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
