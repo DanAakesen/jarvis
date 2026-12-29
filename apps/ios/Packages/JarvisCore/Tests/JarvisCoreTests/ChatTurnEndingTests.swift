@@ -899,6 +899,37 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(store.takeWaitingRequest(epoch: 2), "another account session starts empty")
     }
 
+    /// While a lost reply may still be running, a waiting request stays kept and can still be cancelled. Settling it
+    /// tells every screen, and nothing of it carries into another account.
+    @MainActor
+    func testAnUnsettledReplyHoldsOnlyTheWaitingRequestUntilItIsSettled() throws {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        let reply = ActiveChatTurn(sessionId: "7", messageId: "41")
+        let cancelled = try XCTUnwrap(store.keepRequest("cancel me", epoch: 1, sendsWhenIdle: true))
+        store.keepRequest("Summarize", epoch: 1, sendsWhenIdle: true)
+        let retried = try XCTUnwrap(store.keepRequest("kept for Retry", epoch: 1))
+        var changes = 0
+        let observer = store.observeStateChanges { changes += 1 }
+        defer { _ = observer }
+        store.setUnsettledReply(reply, epoch: 1)
+        XCTAssertNil(store.takeWaitingRequest(epoch: 1))
+        XCTAssertEqual(store.releaseKeptRequest(id: cancelled, epoch: 1), "cancel me")
+        XCTAssertEqual(store.releaseKeptRequest(id: retried, epoch: 1), "kept for Retry")
+        store.setUnsettledReply(nil, epoch: 2)
+        XCTAssertEqual(store.unsettledReply(epoch: 1), reply, "a stale screen settles nothing")
+        let before = changes
+        store.setUnsettledReply(nil, epoch: 1)
+        XCTAssertEqual(changes, before + 1)
+        XCTAssertEqual(store.takeWaitingRequest(epoch: 1), "Summarize")
+
+        store.setUnsettledReply(reply, epoch: 1)
+        store.activate(epoch: 2)
+        XCTAssertNil(store.unsettledReply(epoch: 2))
+        store.setUnsettledReply(reply, epoch: 2)
+        store.invalidate()
+        XCTAssertNil(store.unsettledReply(epoch: 2))
+    }
+
     @MainActor
     func testAnUncertainPressIsKeptWholeInOneStepAndASecondResolverKeepsNothing() throws {
         struct Request: Equatable {

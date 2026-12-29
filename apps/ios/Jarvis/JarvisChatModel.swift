@@ -300,11 +300,6 @@ final class JarvisChatModel: ObservableObject {
     @Published var actionError: String?
     @Published private(set) var turnNotice: String?
     private var unconfirmedTurnID: String?
-    /// True while an accepted reply whose stream was lost may still be running, so a waiting email question does not
-    /// go yet. The history confirming it, the server no longer listing it, following it again or Dismiss ends this.
-    private var replyMayBeRunning = false {
-        didSet { if oldValue && !replyMayBeRunning { sendWaitingRequestIfIdle() } }
-    }
     @Published private(set) var replyFocusRequest: JarvisChatFocusRequest?
     @Published private(set) var prependAnchor: JarvisChatPrependAnchor?
     /// Retry keeps what was sent, including its attachments.
@@ -1638,7 +1633,7 @@ final class JarvisChatModel: ObservableObject {
     /// take removes it, so it never goes twice.
     private func sendWaitingRequest() {
         guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
-              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission, !replyMayBeRunning,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
               let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
         refreshKeptRequests()
         startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
@@ -2622,7 +2617,6 @@ final class JarvisChatModel: ObservableObject {
 
     func dismissTurnNotice() {
         unconfirmedTurnID = nil
-        replyMayBeRunning = false
         turnNotice = nil
         // Keep unresolved pending-submission recovery intact when the user dismisses an offline/unconfirmed banner
         // so the next foreground or reconnect pass still reconciles the dispatched turn without losing state.
@@ -4305,9 +4299,10 @@ final class JarvisChatModel: ObservableObject {
     private func resolveUnconfirmedTurn(_ turn: ActiveChatTurn, shouldDiscoverActive: Bool) async {
         guard isSessionValid else { return }
         // Set before the first wait, so the waiting question cannot be taken while this reply is checked.
-        replyMayBeRunning = true
+        turnRecovery?.setUnsettledReply(turn, epoch: sessionEpoch)
         if await refreshHistoryConfirmingTurn(turn.messageId, sessionID: turn.sessionId) {
             guard isSessionValid else { return }
+            settleUnsettledReply()
             dismissTurnNotice()
             return
         }
@@ -4321,6 +4316,10 @@ final class JarvisChatModel: ObservableObject {
         }
         unconfirmedTurnID = turn.messageId
         turnNotice = chatCopy(.turnUnconfirmed)
+    }
+
+    private func settleUnsettledReply() {
+        turnRecovery?.setUnsettledReply(nil, epoch: sessionEpoch)
     }
 
     private func refreshHistoryConfirmingTurn(_ turnID: String, sessionID: String) async -> Bool {
@@ -4372,7 +4371,10 @@ final class JarvisChatModel: ObservableObject {
                     }
                     let targetSessionID = preferredSessionID ?? lifecycle.pendingSubmissionSessionID ?? sessionID
                     // Also counts a turn this screen no longer follows: the server would still refuse another beside it.
-                    if !active.contains(where: { $0.sessionId == targetSessionID }) { replyMayBeRunning = false }
+                    if let unsettled = turnRecovery?.unsettledReply(epoch: sessionEpoch),
+                       !active.contains(where: { $0.sessionId == unsettled.sessionId }) {
+                        settleUnsettledReply()
+                    }
                     turn = ActiveChatTurnSelection.select(
                         turns: active,
                         forSessionID: targetSessionID,
@@ -4392,7 +4394,7 @@ final class JarvisChatModel: ObservableObject {
             sessionID = turn.sessionId
             turnMessageIDs = [turn.messageId]
             // Following it now, so its end frees Chat in the usual way.
-            replyMayBeRunning = false
+            settleUnsettledReply()
             resetTurnActivities()
             turnStartedAt = nil
             streamingText = ""
@@ -4516,6 +4518,10 @@ final class JarvisChatModel: ObservableObject {
                 }
                 turnMessageIDs.insert(message.id)
                 if wasUnaccepted {
+                    // The server takes one reply at a time, so accepting this one shows a lost one is over.
+                    if turnRecovery?.unsettledReply(epoch: sessionEpoch)?.sessionId == message.sessionId {
+                        settleUnsettledReply()
+                    }
                     turnRecovery?.recordOwnedTurn(messageID: rootTurn.messageId, epoch: sessionEpoch)
                     turnAcceptance?.yield(rootTurn.messageId)
                     turnAcceptance?.finish()
@@ -4714,6 +4720,11 @@ final class JarvisChatModel: ObservableObject {
         }
         if let confirmed = lifecycle.reconcileHistoryConfirmation(page: page) {
             turnRecovery?.clearRememberedTurn(matching: confirmed, epoch: sessionEpoch)
+        }
+        // Kept apart from the notice, so a reply whose notice Dan dismissed is still recognised here.
+        if let unsettled = turnRecovery?.unsettledReply(epoch: sessionEpoch),
+           page.confirmsReply(toTurn: unsettled.messageId, inSession: unsettled.sessionId) {
+            settleUnsettledReply()
         }
         if let unconfirmedTurnID,
            page.confirmsReply(

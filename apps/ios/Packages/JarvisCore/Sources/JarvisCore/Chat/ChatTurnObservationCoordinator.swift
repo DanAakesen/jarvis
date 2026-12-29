@@ -467,6 +467,9 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     public private(set) var undispatchedRetrySubmissionID: UUID?
     public private(set) var preAckSubmissionID: UUID?
     public private(set) var keptRequests = ChatKeptRequestList<PendingPayload>()
+    /// An accepted reply whose stream was lost and whose end nothing has confirmed yet. While it is set, a request
+    /// that waits for Chat to be idle stays kept, on this screen or a rebuilt one, and can still be released.
+    public private(set) var unsettledReply: ActiveChatTurn?
     /// The Home message chosen for the next message, so a recreated Chat still shows it beside the synced draft.
     public private(set) var homeFollowUp: ChatHomeFollowUp?
     /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
@@ -501,6 +504,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
     }
@@ -518,6 +522,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
         return true
@@ -533,6 +538,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         undispatchedRetrySubmissionID = nil
         preAckSubmissionID = nil
         keptRequests.removeAll()
+        unsettledReply = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
     }
@@ -680,9 +686,17 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         return keptRequests.keep(payload, id: id, sendsWhenIdle: sendsWhenIdle)
     }
 
+    /// Nil clears it. False when nothing changed or the epoch moved on.
+    @discardableResult
+    public mutating func setUnsettledReply(_ turn: ActiveChatTurn?, epoch: Int) -> Bool {
+        guard isCurrent(epoch: epoch), unsettledReply != turn else { return false }
+        unsettledReply = turn
+        return true
+    }
+
     @discardableResult
     public mutating func takeWaitingRequest(epoch: Int) -> PendingPayload? {
-        guard isCurrent(epoch: epoch) else { return nil }
+        guard isCurrent(epoch: epoch), unsettledReply == nil else { return nil }
         return keptRequests.takeWaiting()
     }
 
@@ -881,6 +895,16 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         }
         notifyObservers()
         return kept
+    }
+
+    public func unsettledReply(epoch: Int) -> ActiveChatTurn? {
+        ledger.isCurrent(epoch: epoch) ? ledger.unsettledReply : nil
+    }
+
+    /// Observers hear of the change, so a waiting request goes once the reply is settled.
+    public func setUnsettledReply(_ turn: ActiveChatTurn?, epoch: Int) {
+        guard ledger.setUnsettledReply(turn, epoch: epoch) else { return }
+        notifyObservers()
     }
 
     /// Takes the oldest request waiting for Chat to be idle, exactly once.
