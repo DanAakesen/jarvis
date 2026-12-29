@@ -4,8 +4,8 @@ import SwiftUI
 import UIKit
 
 // The iPhone shell of the approved design (ScreenPhoneApp, ScreenPhoneSearch): three icons at the bottom (Home,
-// Chat, More) with up to two pinned pages, the More wheel, the floating bar pages put their tabs and actions in,
-// and the search bar. Nothing to press sits at the top, except Search in the Home header.
+// Chat, More) with up to two pinned pages, in the order Dan arranges them, the More wheel, the floating bar pages put
+// their tabs and actions in, and the search bar. Nothing to press sits at the top, except Search in the Home header.
 
 enum JarvisSidebarMetrics {
     /// The smallest drag that counts as a swipe (Voice's window band still uses it).
@@ -23,6 +23,9 @@ enum JarvisShellMetrics {
     static var navFade: CGFloat { navHeight - touch / 2 }
     /// The side padding the floating bar's tabs close up to, in two steps, before they scroll (#2455).
     static let tabPaddings = (closer: CGFloat(8), closest: CGFloat(4))
+    /// How far the arranged row's ground reaches past its end icons, and the ring around a pin about to be replaced.
+    static let navGroundInset: CGFloat = 8
+    static let replaceRing: CGFloat = 54
     /// The bottom backdrop (#2455, `JarvisBottomBackdrop`): the page colour, fully clear at the top edge of the
     /// navigation row, at `backdropControls` behind its icons and at `backdropBottom` at the bottom edge of the screen.
     /// Opacity of one colour only. Glass may let more of the page through, never under the floors, so the icons stay
@@ -35,7 +38,10 @@ enum JarvisShellMetrics {
     /// Frost blur, so the transcript shows through softly. Glass tunes it, never under the floor.
     static let headerBackdrop = 0.7
     static let headerBackdropFloor = 0.55
-    static let maximumPins = 2
+    /// The navigation's row at `frame` on screen: the slots its icons, and a page dropped from More, land in.
+    static func navRow(_ frame: CGRect) -> JarvisNavigationRow {
+        JarvisNavigationRow(frame: frame, icon: touch, spacing: navSpacing)
+    }
     /// The More wheel (#2455): as tall as the screen allows around the selection line at its vertical centre, from
     /// `wheelTopClearance` under the status bar to the same above the navigation, over the page dimmed by
     /// `wheelBacking` (never under its floor) and blurred by at least the thin material. Titles fade out over
@@ -52,8 +58,10 @@ enum JarvisShellMetrics {
     static let wheelTitle: CGFloat = 34
     static let wheelBacking = 0.88
     static let wheelBackingFloor = 0.84
+    /// How long a hold takes to lift a wheel title or a navigation icon.
     static let liftDelay = 0.38
-    static let unpinDelay = 0.42
+    /// Once the bar is being arranged, a finger on an icon drags it almost at once.
+    static let editingHoldDelay = 0.08
     static let floatingBarHeight = JarvisControlMetrics.floatingBarHeight
 }
 
@@ -126,16 +134,19 @@ private struct JarvisSearchPlacementKey: EnvironmentKey {
     static let defaultValue = JarvisSearchPlacement.none
 }
 
-/// State the shell shares with the pages it hosts: search and the More wheel's lift-to-pin.
+/// State the shell shares with the pages it hosts: search, arranging the navigation and the More wheel's lift-to-pin.
 @MainActor @Observable final class JarvisShellModel {
     var isSearchPresented = false
     var query = ""
+    /// The navigation is being arranged: the shell puts a catcher over the page, so a tap there only finishes.
+    var isEditingNavigation = false
+    /// The navigation's row on screen, measured by the bar. More's drop lands in the slots the bar previews.
+    var navigationRow: CGRect = .zero
     /// The page being lifted out of the More wheel to pin it, with where the finger is and how far it has travelled
     /// toward the navigation (0 in the wheel, 1 at the bar).
     var lifted: JarvisDestination?
     var liftLocation: CGPoint = .zero
     var liftProgress: CGFloat = 0
-    var isOverNavigation = false
     func presentSearch() {
         query = ""
         isSearchPresented = true
@@ -247,33 +258,19 @@ enum JarvisMorePages {
     }
 }
 
-/// Up to two pinned pages, kept on the device. A third replaces the oldest.
-struct JarvisNavigationPins {
+/// The bar's order, kept on the device in one line (`JarvisNavigationBar`): Home, Chat, More and up to two pins.
+enum JarvisNavigationPins {
     static let storageKey = "jarvis.navigation.pins.v1"
 
-    static func decode(_ raw: String) -> [JarvisDestination] {
-        raw.split(separator: ",").compactMap { JarvisDestination(rawValue: String($0)) }
-            .filter { JarvisMorePages.order.contains($0) && $0.isNavigable }
-            .prefix(JarvisShellMetrics.maximumPins).map { $0 }
-    }
-
-    static func adding(_ destination: JarvisDestination, to raw: String) -> String {
-        var pins = decode(raw).filter { $0 != destination }
-        pins.append(destination)
-        if pins.count > JarvisShellMetrics.maximumPins { pins.removeFirst(pins.count - JarvisShellMetrics.maximumPins) }
-        return pins.map(\.rawValue).joined(separator: ",")
-    }
-
-    static func removing(_ destination: JarvisDestination, from raw: String) -> String {
-        decode(raw).filter { $0 != destination }.map(\.rawValue).joined(separator: ",")
+    static func bar(_ raw: String) -> JarvisNavigationBar {
+        JarvisNavigationBar(raw, pinnable: JarvisMorePages.order.filter(\.isNavigable))
     }
 
     static func pinMailOnce(defaults: UserDefaults = .standard) {
-        guard let pins = JarvisMailPin.firstPins(
-            decode(defaults.string(forKey: storageKey) ?? ""), maximum: JarvisShellMetrics.maximumPins,
-            isDone: defaults.bool(forKey: JarvisMailPin.flagKey)
+        guard let first = JarvisMailPin.firstBar(
+            bar(defaults.string(forKey: storageKey) ?? ""), isDone: defaults.bool(forKey: JarvisMailPin.flagKey)
         ) else { return }
-        defaults.set(pins.map(\.rawValue).joined(separator: ","), forKey: storageKey)
+        defaults.set(first.raw, forKey: storageKey)
         defaults.set(true, forKey: JarvisMailPin.flagKey)
     }
 }
@@ -281,8 +278,10 @@ struct JarvisNavigationPins {
 // MARK: - Bottom navigation
 
 /// The navigation at the bottom of every page (TabBar card, phone): Home, Chat, pinned pages and More as icons with
-/// no labels and no background. The current page's icon is ink, the others faint. The page fades out behind them.
-/// Hold a pinned icon to show its minus badge; VoiceOver offers "Remove from bar".
+/// no labels and no background, in the order Dan left them. The current page's icon is ink, the others faint. The
+/// page fades out behind them. Hold any icon to arrange the bar and drag it in the same gesture; a pin shows a minus
+/// that removes it, and a tap anywhere else finishes (`JarvisNavigationEditCatcher`). A page lifted out of More
+/// shows the slot it will drop into. VoiceOver offers "Move left", "Move right", "Remove from bar" and "Done".
 struct JarvisBottomNavigation: View {
     let current: JarvisDestination
     let isMoreOpen: Bool
@@ -292,42 +291,60 @@ struct JarvisBottomNavigation: View {
     let onNavigate: (JarvisDestination) -> Void
     let onMore: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
-    @State private var editing: JarvisDestination?
+    /// The icon being dragged, where its hold started and where the finger is.
+    @State private var held: Held?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisShell) private var shell
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 
-    private var pins: [JarvisDestination] { JarvisNavigationPins.decode(pinsRaw) }
+    private struct Held: Equatable {
+        let slot: JarvisNavigationSlot
+        let start: CGPoint
+        var location: CGPoint
+    }
+
+    /// Whether an icon is under the finger (it moves with no animation) or settles into the place it has now.
+    private enum Movement: Equatable {
+        case held
+        case settled(JarvisNavigationDrop?)
+    }
+
+    private var bar: JarvisNavigationBar { JarvisNavigationPins.bar(pinsRaw) }
+    private var row: JarvisNavigationRow { JarvisShellMetrics.navRow(shell?.navigationRow ?? .zero) }
+    private var isEditing: Bool { shell?.isEditingNavigation == true }
+
+    /// The icon dragged on the bar, or the page lifted out of More, and where it would land.
+    private var incoming: (slot: JarvisNavigationSlot, drop: JarvisNavigationDrop?)? {
+        if let held { return (held.slot, drop(held, at: held.location)) }
+        guard let shell, let lifted = shell.lifted else { return nil }
+        let slot = JarvisNavigationSlot.page(lifted)
+        return (slot, bar.drop(slot, at: shell.liftLocation, in: row))
+    }
+
+    /// A dragged icon lands where its own centre is, wherever on it the hold started.
+    private func drop(_ held: Held, at location: CGPoint?) -> JarvisNavigationDrop? {
+        let bar = self.bar
+        let row = self.row
+        guard let location, let index = bar.slots.firstIndex(of: held.slot) else { return nil }
+        let centre = row.frame.midX + row.offset(of: index, among: bar.slots.count) + location.x - held.start.x
+        return bar.drop(held.slot, at: CGPoint(x: centre, y: location.y), in: row)
+    }
 
     var body: some View {
-        let palette = design.palette
+        let bar = self.bar
+        let incoming = self.incoming
+        let preview: [JarvisNavigationSlot?] = incoming.map { bar.preview($0.drop, of: $0.slot) } ?? bar.slots
         HStack(spacing: JarvisShellMetrics.navSpacing) {
-            item(.today, title: JarvisDestination.today.localizedTitle(language: language))
-            item(.chat, title: JarvisDestination.chat.localizedTitle(language: language))
-            ForEach(pins, id: \.self) { pin in
-                pinned(pin)
+            ForEach(Array(bar.slots.enumerated()), id: \.element) { index, slot in
+                item(slot, at: index, of: bar.slots.count, preview: preview, drop: incoming?.drop)
             }
-            Button(action: onMore) {
-                icon("ellipsis", isCurrent: isMoreOpen)
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("More")
-            .accessibilityAddTraits(isMoreOpen ? .isSelected : [])
-            .accessibilityIdentifier("navigation.more")
         }
         .frame(maxWidth: .infinity)
         .frame(height: JarvisShellMetrics.navHeight, alignment: .bottom)
-        .overlay {
-            if shell?.lifted != nil {
-                Capsule()
-                    .strokeBorder(palette.accent.opacity(0.7),
-                                  style: StrokeStyle(lineWidth: 1, dash: shell?.isOverNavigation == true ? [] : [4, 3]))
-                    .background(Capsule().fill(palette.accent.opacity(shell?.isOverNavigation == true ? 0.18 : 0.06)))
-                    .frame(width: 250, height: JarvisShellMetrics.touch)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-        }
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { shell?.navigationRow = $0 }
+        .background { marker(incoming, in: bar, preview: preview) }
+        .background { ground(takesDrop: incoming?.drop != nil, count: preview.count) }
         .background(alignment: .bottom) {
             // No bar, no line and no strip under the home indicator: one fade from the top edge of the icon row to the
             // bottom of the screen (#2455). Above the row the page is not dimmed; floating bars rely on their surface.
@@ -335,61 +352,120 @@ struct JarvisBottomNavigation: View {
                 .padding(.bottom, -bottomInset)
         }
         .padding(.bottom, bottomInset)
-        .contentShape(Rectangle())
-        .onTapGesture { editing = nil }
+        // Under the icons: the row keeps touches off the page, and while arranging, a tap between icons finishes.
+        .background { Color.clear.contentShape(Rectangle()).onTapGesture(perform: finish) }
         .onAppear { JarvisNavigationPins.pinMailOnce() }
-        .jarvisMotion(.fast, value: editing)
+        // The keyboard takes the bar away, a link changes the page, or Jarvis leaves the screen: arranging ends.
+        .onDisappear(perform: finish)
+        .onChange(of: current) { finish() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { finish() } }
+        .onChange(of: isEditing) { _, editing in if !editing { held = nil } }
+        .jarvisMotion(.fast, value: isEditing)
+        .jarvisMotion(.fast, value: pinsRaw)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Main")
+        .accessibilityAction(.escape, finish)
     }
 
-    private func item(_ destination: JarvisDestination, title: String) -> some View {
-        Button { onNavigate(destination) } label: {
-            icon(JarvisMorePages.icon(destination), isCurrent: !isMoreOpen && current == destination)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(current == destination ? .isSelected : [])
-        .accessibilityIdentifier("navigation.\(destination.rawValue)")
-    }
-
-    private func pinned(_ destination: JarvisDestination) -> some View {
-        let palette = design.palette
-        let isEditing = editing == destination
-        return icon(JarvisMorePages.icon(destination), isCurrent: isEditing || (!isMoreOpen && current == destination))
-            .scaleEffect(isEditing ? 0.88 : 1)
-            .overlay(alignment: .topTrailing) {
-                if isEditing {
-                    Button { remove(destination) } label: {
-                        Circle().fill(palette.surfaceRaised)
-                            .overlay { Circle().strokeBorder(palette.ink.opacity(0.34), lineWidth: 1) }
-                            .overlay { Capsule().fill(palette.ink).frame(width: 8, height: 1.5) }
-                            .frame(width: 18, height: 18)
-                            .padding(8)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .offset(x: 8, y: -8)
-                    .accessibilityLabel("Remove from bar")
-                    .transition(.scale(scale: 0.5).combined(with: .opacity))
-                }
-            }
+    private func item(_ slot: JarvisNavigationSlot, at index: Int, of count: Int,
+                      preview: [JarvisNavigationSlot?], drop: JarvisNavigationDrop?) -> some View {
+        let row = self.row
+        let isHeld = held?.slot == slot
+        let translation = held.map {
+            CGSize(width: $0.location.x - $0.start.x, height: $0.location.y - $0.start.y)
+        } ?? .zero
+        let shift = preview.firstIndex(of: slot).map {
+            row.offset(of: $0, among: preview.count) - row.offset(of: index, among: count)
+        } ?? 0
+        // Faded: the pin the page would replace, or the pin of the very page being lifted out of More.
+        let isFaded = slot.pin.map { drop == JarvisNavigationDrop.replace($0) || shell?.lifted == $0 } ?? false
+        let isSelected = slot == .more ? isMoreOpen : slot == .page(current)
+        let isInk = isHeld || (slot == .more ? isMoreOpen : !isMoreOpen && slot == .page(current))
+        let title = self.title(slot)
+        return icon(symbol(slot), isCurrent: isInk)
+            .background { if isHeld { heldTile } }
+            .scaleEffect(isHeld ? 1.15 : 1)
+            .opacity(isFaded ? 0.3 : 1)
             .contentShape(Rectangle())
-            .onTapGesture {
-                if isEditing { editing = nil } else { onNavigate(destination) }
-            }
-            .onLongPressGesture(minimumDuration: JarvisShellMetrics.unpinDelay) { editing = destination }
+            .onTapGesture { activate(slot) }
+            .gesture(hold(slot))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisMorePages.title(destination, language: language))
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction { onNavigate(destination) }
-            .accessibilityAction(named: "Remove from bar") { remove(destination) }
-            .accessibilityIdentifier("navigation.pin.\(destination.rawValue)")
+            .accessibilityLabel(title)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction { activate(slot) }
+            .accessibilityActions {
+                if index > 0 { Button("Move left") { move(slot, to: index - 1) } }
+                if index < count - 1 { Button("Move right") { move(slot, to: index + 1) } }
+                if let pin = slot.pin { Button("Remove from bar") { remove(pin) } }
+                if isEditing { Button("Done", action: finish) }
+            }
+            .accessibilityIdentifier(identifier(slot))
+            .overlay(alignment: .topTrailing) {
+                if isEditing, !isHeld, let pin = slot.pin { removeBadge(pin, title: title) }
+            }
+            .offset(x: isHeld ? translation.width : shift, y: isHeld ? translation.height : 0)
+            .jarvisMotion(.fast, value: isHeld ? Movement.held : .settled(drop))
+            .zIndex(isHeld ? 1 : 0)
+    }
+
+    /// Hold an icon: the bar is being arranged and the icon follows the finger in the same gesture. Letting go on the
+    /// bar keeps the new order; above it, or a cancelled hold, leaves the order as it was.
+    private func hold(_ slot: JarvisNavigationSlot) -> JarvisLiftRecognizer {
+        JarvisLiftRecognizer(
+            minimumDuration: isEditing ? JarvisShellMetrics.editingHoldDelay : JarvisShellMetrics.liftDelay,
+            isEnabled: true,
+            onMove: { start, location in
+                guard let shell else { return }
+                if held == nil {
+                    shell.isEditingNavigation = true
+                    held = Held(slot: slot, start: start, location: location)
+                } else if held?.slot == slot {
+                    held?.location = location
+                }
+            },
+            onEnd: { location in
+                guard let held, held.slot == slot else { return }
+                if let target = drop(held, at: location) { pinsRaw = bar.applying(target, of: slot).raw }
+                self.held = nil
+            }
+        )
+    }
+
+    private func activate(_ slot: JarvisNavigationSlot) {
+        // While arranging, a tap on an icon, or letting go of the hold that started it, goes nowhere.
+        guard !isEditing else { return }
+        switch slot {
+        case .more: onMore()
+        case .page(let destination): onNavigate(destination)
+        }
+    }
+
+    private func move(_ slot: JarvisNavigationSlot, to index: Int) {
+        pinsRaw = bar.moving(slot, to: index).raw
     }
 
     private func remove(_ destination: JarvisDestination) {
-        pinsRaw = JarvisNavigationPins.removing(destination, from: pinsRaw)
-        editing = nil
+        pinsRaw = bar.removing(destination).raw
+    }
+
+    private func finish() {
+        held = nil
+        shell?.isEditingNavigation = false
+    }
+
+    private func title(_ slot: JarvisNavigationSlot) -> String {
+        if case .page(let destination) = slot { return destination.localizedTitle(language: language) }
+        return "More"
+    }
+
+    private func symbol(_ slot: JarvisNavigationSlot) -> String {
+        if case .page(let destination) = slot { return JarvisMorePages.icon(destination) }
+        return "ellipsis"
+    }
+
+    private func identifier(_ slot: JarvisNavigationSlot) -> String {
+        guard case .page(let destination) = slot else { return "navigation.more" }
+        return slot.pin == nil ? "navigation.\(destination.rawValue)" : "navigation.pin.\(destination.rawValue)"
     }
 
     private func icon(_ systemName: String, isCurrent: Bool) -> some View {
@@ -398,6 +474,92 @@ struct JarvisBottomNavigation: View {
             .foregroundStyle(isCurrent ? design.palette.ink : design.palette.inkFaint)
             .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
             .contentShape(Rectangle())
+    }
+
+    /// The tile under a dragged icon, as under the page lifted out of More (`.jv-plift`).
+    private var heldTile: some View {
+        JarvisFloatingFill(shape: Circle())
+            .overlay { Circle().strokeBorder(design.palette.accent.opacity(0.75), lineWidth: 1) }
+            .shadow(color: .black.opacity(colorScheme == .dark ? 0.6 : 0.18), radius: 17, y: 18)
+    }
+
+    private func removeBadge(_ pin: JarvisDestination, title: String) -> some View {
+        let palette = design.palette
+        return Button { remove(pin) } label: {
+            Circle().fill(palette.surfaceRaised)
+                .overlay { Circle().strokeBorder(palette.ink.opacity(0.34), lineWidth: 1) }
+                .overlay { Capsule().fill(palette.ink).frame(width: 8, height: 1.5) }
+                .frame(width: 18, height: 18)
+                .offset(y: 10)
+                .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // The 44 pt target sits up and right of the icon, clear of its centre, so a drag still starts there.
+        .offset(x: 14, y: -26)
+        .accessibilityLabel("Remove \(title) from bar")
+        .accessibilityIdentifier("navigation.remove.\(pin.rawValue)")
+        .transition(.scale(scale: 0.5).combined(with: .opacity))
+    }
+
+    /// Where the drag will land: a dashed gap in the row, or a ring around the pin it would replace.
+    @ViewBuilder private func marker(
+        _ incoming: (slot: JarvisNavigationSlot, drop: JarvisNavigationDrop?)?,
+        in bar: JarvisNavigationBar, preview: [JarvisNavigationSlot?]
+    ) -> some View {
+        if let incoming, held != nil || incoming.drop != nil {
+            if case .replace(let pin)? = incoming.drop, let index = bar.slots.firstIndex(where: { $0.pin == pin }) {
+                Circle().strokeBorder(design.palette.accent, lineWidth: 1.5)
+                    .frame(width: JarvisShellMetrics.replaceRing, height: JarvisShellMetrics.replaceRing)
+                    .frame(height: JarvisShellMetrics.touch)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .offset(x: row.offset(of: index, among: bar.slots.count))
+            } else if let index = preview.firstIndex(where: { $0 == nil || $0 == incoming.slot }) {
+                Circle()
+                    .strokeBorder(design.palette.accent.opacity(0.7), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
+                    .offset(x: row.offset(of: index, among: preview.count))
+            }
+        }
+    }
+
+    /// The row's quiet ground while it is arranged, and the drop zone while a page is lifted out of More: solid when
+    /// letting go there would put the page on the bar.
+    @ViewBuilder private func ground(takesDrop: Bool, count: Int) -> some View {
+        let palette = design.palette
+        let isLifting = shell?.lifted != nil
+        if isLifting || isEditing {
+            let width = row.offset(of: count - 1, among: count) * 2 + JarvisShellMetrics.touch
+            Capsule()
+                .fill(isLifting ? palette.accent.opacity(takesDrop ? 0.18 : 0.06) : palette.fillControl)
+                .overlay {
+                    Capsule().strokeBorder(
+                        isLifting ? palette.accent.opacity(0.7) : palette.line,
+                        style: StrokeStyle(lineWidth: 1, dash: isLifting && !takesDrop ? [4, 3] : []))
+                }
+                .frame(width: width + JarvisShellMetrics.navGroundInset * 2, height: JarvisShellMetrics.touch)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .transition(.opacity)
+        }
+    }
+}
+
+/// Everything above the navigation while it is being arranged: a tap there only finishes, so the page, a call's
+/// controls or More under it never act on that tap.
+struct JarvisNavigationEditCatcher: View {
+    let onFinish: () -> Void
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onFinish)
+            .ignoresSafeArea()
+            .accessibilityElement()
+            .accessibilityLabel("Done arranging the bar")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction(.default, onFinish)
+            .accessibilityIdentifier("navigation.edit.done")
     }
 }
 
@@ -451,8 +613,8 @@ private struct JarvisWheelLight: View {
 /// light in the accent behind it; its neighbours are a step smaller and the rest smaller still, changing smoothly with
 /// the scroll (`JarvisWheelEmphasis`). It opens on the middle title of the list (`JarvisMorePages.opensOn`), whatever
 /// page is current; the current page has a quiet dot before its title. Settings is the last title. Press More again,
-/// tap away from the titles or drag down above them to close it. Hold a title to lift it and drop it on the
-/// navigation to pin it there.
+/// tap away from the titles or drag down above them to close it. Hold a title to lift it and drop it into a slot on
+/// the navigation to pin it there.
 struct JarvisMoreSheet: View {
     let language: JarvisAppLanguage
     /// The top of the safe area (the status bar) in this view's coordinates.
@@ -674,8 +836,24 @@ struct JarvisMoreSheet: View {
         .accessibilityLabel(title + (note.map { ", " + $0.text } ?? "") + (isCurrent ? ", current page" : ""))
         .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { if isEnabled { onNavigate(destination) } }
-        .accessibilityAction(named: "Pin to bar") { if isEnabled { pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw) } }
+        .accessibilityActions { if isEnabled { pinActions(destination) } }
         .accessibilityIdentifier("navigation.\(destination.rawValue)")
+    }
+
+    /// VoiceOver's way to pin: before More while a pin is free, else in place of the pin it names.
+    @ViewBuilder private func pinActions(_ destination: JarvisDestination) -> some View {
+        let bar = JarvisNavigationPins.bar(pinsRaw)
+        if !bar.pins.contains(destination) {
+            if bar.isFull {
+                ForEach(bar.pins, id: \.self) { pin in
+                    Button("Replace \(JarvisMorePages.title(pin, language: language)) on the bar") {
+                        pinsRaw = bar.replacing(pin, with: destination).raw
+                    }
+                }
+            } else {
+                Button("Pin to bar") { pinsRaw = bar.pinning(destination).raw }
+            }
+        }
     }
 
     private func wheelTitle(_ title: String) -> some View {
@@ -685,8 +863,9 @@ struct JarvisMoreSheet: View {
             .lineLimit(1)
     }
 
-    /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. Dropped
-    /// on the navigation it is pinned; anywhere else it goes back. A UIKit long press (`JarvisLiftRecognizer`), not
+    /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. On the
+    /// navigation it drops into the slot the bar shows, or replaces the pin under it when both are taken; anywhere
+    /// else it goes back. A UIKit long press (`JarvisLiftRecognizer`), not
     /// a SwiftUI long press sequenced into a drag: that one claimed every touch on the wheel, so the wheel did not
     /// scroll (#2395). Now a finger that moves first scrolls the wheel and a finger that holds still lifts the title.
     private func lift(_ destination: JarvisDestination, isEnabled: Bool) -> JarvisLiftRecognizer {
@@ -700,13 +879,17 @@ struct JarvisMoreSheet: View {
                 let travel = max(1, navigationTop - start.y)
                 let t = min(1, max(0, (location.y - start.y) / travel))
                 shell.liftProgress = t * t * (3 - 2 * t)
-                shell.isOverNavigation = location.y >= navigationTop - JarvisShellMetrics.touch / 2
             },
             onEnd: { location in
                 liftEndedAt = Date()
-                // A drop pins from the finger's own end location; a cancel (nil) only puts the lift back.
-                if let location, location.y >= navigationTop - JarvisShellMetrics.touch / 2 {
-                    pinsRaw = JarvisNavigationPins.adding(destination, to: pinsRaw)
+                // The same drop the bar previews, from the finger's own end; a cancel (nil) only puts the lift back.
+                if let shell {
+                    let bar = JarvisNavigationPins.bar(pinsRaw)
+                    let slot = JarvisNavigationSlot.page(destination)
+                    let row = JarvisShellMetrics.navRow(shell.navigationRow)
+                    if let target = bar.drop(slot, at: location, in: row) {
+                        pinsRaw = bar.applying(target, of: slot).raw
+                    }
                 }
                 resetLift()
             }
@@ -718,7 +901,6 @@ struct JarvisMoreSheet: View {
         if let shell {
             shell.lifted = nil
             shell.liftProgress = 0
-            shell.isOverNavigation = false
         }
     }
 }
