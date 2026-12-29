@@ -237,7 +237,7 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
         openAll={() => { library.setScope(item.view as Scope); library.tasks.setQuery(""); library.tasks.close(); navigate("tasks"); }} />;
       case "notes": return <NotesWidget account={account} library={library} today={today} inspect={records.inspectNote} create={() => records.createRecord("notes")} openNotes={() => navigate("notes")} />;
       case "mail": return <MailWidget account={account} view={item.view} setView={set}
-        open={thread => { openMailWith({ thread: { threadId: thread.threadId, messageId: thread.messageId } }); navigate("mail"); }}
+        open={(thread, folder) => { openMailWith({ thread: { threadId: thread.threadId, messageId: thread.messageId, folder } }); navigate("mail"); }}
         compose={() => { openMailWith({ compose: true }); navigate("mail"); }} openMail={() => navigate("mail")} openSettings={() => navigate("settings")} />;
       case "factory": return <FactoryWidget account={account} open={openFactory} />;
       case "usage": return <UsageWidget account={account} open={() => navigate("usage")} />;

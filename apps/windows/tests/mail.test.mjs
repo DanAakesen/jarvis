@@ -609,22 +609,38 @@ test("open: a refused or lost read, or a thread holding a draft, stays quiet and
   }
 });
 
-test("open: a read Inbox row with an unread archived sibling stays read while the conversation loads and when the read is refused", async () => {
-  for (const fault of [null, "failed"]) {
+test("open: a read-looking Inbox row with an unread sibling in Archive, Trash or Spam writes nothing; Mark read still covers the whole conversation", async () => {
+  for (const sibling of [["UNREAD"], ["TRASH", "UNREAD"], ["SPAM", "UNREAD"]]) {
     const r = openRig(), { fx, store, sent } = r;
     const t = fx.thread("t08");
-    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
-    if (fault) fx.controls.actionFault.set("t08", fault);
+    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = [...sibling]; t.unread = true;
     await store.init();
-    const rowUnread = () => store.state.items.find(x => x.threadId === "t08").unread;
-    assert.equal(rowUnread(), false);
-    const seen = [];
-    store.subscribe(() => seen.push(rowUnread()));
-    await r.opened("t08");
-    await flush();
-    assert.deepEqual(sent, ["read t08"], "opening marks the whole conversation, as Gmail does");
-    assert.equal(store.state.detail.thread.unread, !!fault);
-    assert.deepEqual([...new Set(seen)], [false], "the Inbox row never says unread " + fault);
+    const row = () => store.state.items.find(x => x.threadId === "t08");
+    const shown = () => [row().unread, row().messageId, row().count, row().revision];
+    const before = shown();
+    assert.equal(before[0], false);
+    await r.opened("t08"); await flush();
+    await store.sync(); await flush();
+    await store.open("t08", undefined, { fresh: true }); await flush();
+    assert.deepEqual(sent, [], sibling.join());
+    assert.deepEqual(t.messages[1].labelIds, sibling, "the other folder keeps its unread message");
+    assert.equal(store.state.detail.thread.unread, true, "the reader still shows it");
+    assert.deepEqual(shown(), before);
+    await store.act("read", ["t08"]); await flush();
+    assert.deepEqual(sent, ["read t08"]);
+    assert.ok(t.messages.every(m => !m.labelIds.includes("UNREAD")), "an explicit Mark read is the whole conversation");
+  }
+});
+
+test("open: an unread row, or Home's Waiting row showing it unread, still marks the whole conversation once", async () => {
+  for (const [inbox, folder] of [[true, undefined], [false, "waiting"]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = inbox ? ["INBOX", "UNREAD"] : ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    await store.init();
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.deepEqual(sent, ["read t08"], String(folder));
+    assert.ok(t.messages.every(m => !m.labelIds.includes("UNREAD")));
   }
 });
 

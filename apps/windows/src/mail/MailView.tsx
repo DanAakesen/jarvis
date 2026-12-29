@@ -287,13 +287,13 @@ export function MailView({ account }: { account: string | null }) {
   // A row names its conversation's newest message. When that turns out to be a saved draft, the newest mail is the one in view instead.
   const rowTarget = useRef("");
   /** Opens a row. One that is open folds away while this one opens, so the rows move continuously. Resolves when the conversation has been read. `markRead` says Dan opened it. */
-  function openRow(threadId: string, messageId?: string, markRead = false): Promise<void> {
+  function openRow(threadId: string, messageId?: string, markRead = false, folder?: FolderId): Promise<void> {
     if (state.openId && state.openId !== threadId && state.detail) setGhost({ id: state.openId, detail: state.detail, height: height.shown });
     setClosing(false);
     setActive(messageId ?? "");
     rowTarget.current = messageId ?? "";
     if (pin && pin.id !== threadId) setPin(null);
-    const read = store.open(threadId, messageId, { markRead });
+    const read = store.open(threadId, messageId, { markRead, folder });
     requestAnimationFrame(() => reveal(threadId));
     return read;
   }
@@ -525,7 +525,7 @@ export function MailView({ account }: { account: string | null }) {
       const intent = takeMailIntent();
       if (!intent) return;
       if (intent.compose) void compose();
-      else if (intent.thread) { const { threadId, messageId } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId, true); }); }
+      else if (intent.thread) { const { threadId, messageId, folder } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId, true, folder); }); }
     };
     take();
     return onMailIntent(take);

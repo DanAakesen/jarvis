@@ -11,8 +11,8 @@ import { MailError, folderNames, isContentError, partial, type ActionKind, type 
  * Unread is the conversation's own `unread` flag. `items` holds every loaded row; the Unread view shows `visibleItems(state)`,
  * so a row that was read stays loaded (and comes back at once if it is marked unread again) but is only shown while unread;
  * the open one stays listed while it is open.
- * Dan's own opening of an unread conversation (`open` with `markRead`: the row, the + button, the o key, Home and Retry) marks
- * it read once, after it loads. Nothing else marks: not a saved-draft view, a refresh, a sync, the read after a change,
+ * Dan's own opening (`open` with `markRead`: the row, the + button, the o key, Home and Retry) of a conversation unread in the list he
+ * opened it from marks it read once, after it loads. Nothing else marks: not a saved-draft view, a refresh, a sync, the read after a change,
  * scrolling, summarizing or drafting. That mark is quiet: a failure leaves the conversation unread, says nothing and is never
  * sent again, and a read or unread Dan asks for afterwards stands. Every change names the conversation and its revision (never a
  * message), so the service changes the whole conversation.
@@ -148,8 +148,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   let refreshing: Promise<void> | null = null, refreshingId = "";
   // The message the open conversation was last asked for, which is part of its cache key.
   let openedAt: string | undefined;
-  // The conversation Dan opened and has not seen loaded yet: it is marked read once when that load lands (`readOpened`).
-  let wanted: string | null = null;
+  // The conversation Dan opened and has not seen loaded yet, with the list he opened it from: it is marked read once when that load lands (`readOpened`).
+  let wanted: { id: string; folder: string; labelId?: string } | null = null;
   // One change at a time per conversation, in the order asked. `latest` tells a finished change whether a later one waits behind it,
   // and `handoff` gives that one the revision it was answered with, or says that a quiet mark did not happen.
   const queue = new Map<string, Promise<void>>(), latest = new Map<string, number>(), handoff = new Map<string, { revision?: string; stillUnread?: { row: boolean } }>();
@@ -262,12 +262,14 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
    */
   function readOpened(read: Detail) {
     const id = read.thread.threadId;
-    if (wanted !== id) return;
+    if (wanted?.id !== id) return;
+    const { folder, labelId } = wanted;
     wanted = null;
     const detail = state.detail, account = state.accountId;
-    if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread) return;
+    // Only a message unread in the list he opened it from counts, so a row shown as read never clears one in Archive, Trash or Spam.
+    if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread || !unreadIn(detail.messages.map(m => m.labelIds), folder, labelId)) return;
     const known = detail.thread, seen = new Map([[id, seenOf(known)]]);
-    // This folder's row can already be read while another folder still holds an unread message.
+    // Home can open from another list than the one here, so a refused mark restores only what this row showed.
     const rowUnread = state.items.find(x => x.threadId === id)?.unread ?? false;
     const unreadMessages = detail.messages.filter(m => hasUnread(m.labelIds)).map(m => m.messageId);
     const show = (unread: boolean, revision?: string) => {
@@ -355,7 +357,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   /** What a conversation that could not be read shows: its own words, a quiet countdown while the one automatic read is coming, or Retry with the wait named. A content failure has no wait and no automatic read. */
   function detailFailed(error: unknown, threadId: string, messageId: string | undefined, holdMs: number) {
     // A load that failed marks nothing, then or when it is read again later.
-    if (wanted === threadId) wanted = null;
+    if (wanted?.id === threadId) wanted = null;
     if (isContentError(error)) {
       // What was shown before belongs to an older revision of a conversation that cannot be read whole now, so it goes too.
       detailAsk = null;
@@ -558,7 +560,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
 
     /**
      * Opens a conversation. Only the latest request lands, and only for the account it was asked under. `markRead` says Dan opened it:
-     * when that load lands, an unread conversation is marked read once (`readOpened`). Any other open (a refresh, a sync, a saved
+     * when that load lands, a conversation unread in `folder` (the list he opened it from, else the one here) is marked read once
+     * (`readOpened`). Any other open (a refresh, a sync, a saved
      * draft's original, the automatic retry) reads and never writes. What the service says about the conversation is merged into its row.
      *
      * Gentle on Gmail's quota: a conversation opened a few seconds ago at the revision the list holds is shown from memory, the same
@@ -566,9 +569,10 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
      * nothing is asked at all. A pause that ends with this conversation still open is read once by itself (`auto`); after that,
      * only a click on Retry asks again.
      */
-    async open(threadId: string, messageId?: string, opts: { fresh?: boolean; current?: boolean; auto?: boolean; retry?: boolean; markRead?: boolean } = {}) {
+    async open(threadId: string, messageId?: string, opts: { fresh?: boolean; current?: boolean; auto?: boolean; retry?: boolean; markRead?: boolean; folder?: FolderId } = {}) {
       const seq = ++detailSeq, account = state.accountId, since = confirmed.epoch, mine = account ?? "";
-      if (opts.markRead) wanted = threadId; else if (wanted !== threadId) wanted = null;
+      if (opts.markRead) wanted = { id: threadId, folder: opts.folder ?? (state.place.kind === "folder" ? state.place.id : "label"), ...(!opts.folder && state.place.kind === "label" ? { labelId: state.place.id } : {}) };
+      else if (wanted?.id !== threadId) wanted = null;
       if (!opts.current) openedAt = messageId;
       if (!opts.auto) detailSpent = false;
       cancelDetailAuto?.(); cancelDetailAuto = null;
@@ -689,7 +693,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       if (!known.length) return null;
       const ids = new Set(known.map(t => t.threadId));
       // A move, or read or unread asked by hand, settles what a pending open would have marked.
-      if (wanted && ids.has(wanted) && (moves.has(action) || action === "read" || action === "unread")) wanted = null;
+      if (wanted && ids.has(wanted.id) && (moves.has(action) || action === "read" || action === "unread")) wanted = null;
       const seen = new Map(known.map(t => [t.threadId, seenOf(t)]));
       const before = state.items, beforeDetail = state.detail, place = state.place;
       // In the Unread view a row stays until the service confirms it was read.
@@ -785,7 +789,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     async undo(undo: NonNullable<ActionOutcome["undo"]>) {
       const account = state.accountId;
       const ids = undo.items.map(i => i.threadId);
-      if (wanted && ids.includes(wanted)) wanted = null;
+      if (wanted && ids.includes(wanted.id)) wanted = null;
       await queued(ids, async () => {
         if (account !== state.accountId) return;
         if (account) cache.forget(account);

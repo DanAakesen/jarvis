@@ -5,11 +5,11 @@ import { Empty, Failed, Fresh, Loading, Widget, WidgetContext } from "../design/
 import { notify } from "../design/Feedback";
 import { HomeRefresh } from "./useHomeRead";
 import { useMailHome } from "../mail/useMailHome";
-import { homeCounts, homeNote, homeRows, homeViews, readHomeCount, writeHomeCount, type HomeView } from "../mail/home.ts";
+import { homeCounts, homeFolder, homeNote, homeRows, homeViews, readHomeCount, writeHomeCount, type HomeView } from "../mail/home.ts";
 import { senderInitials, senderName, shortDate } from "../mail/format.ts";
 import { mailRuntime } from "../mail/runtime.ts";
 import { MailBusy } from "../mail/MailBusy.tsx";
-import type { Thread } from "../mail/mail-types.ts";
+import type { FolderId, Thread } from "../mail/mail-types.ts";
 
 const connection = {
   reconnect: ["Reconnect Gmail", "Jarvis lost access to this mailbox. Reconnect it in Settings to see your mail here."],
@@ -21,8 +21,8 @@ const connection = {
 export function MailWidget({ account, view: chosen, setView, open, compose, openMail, openSettings }: {
   account: string | null;
   view: string; setView: (view: HomeView) => void;
-  /** Opens this exact conversation in Mail. */
-  open: (thread: Thread) => void;
+  /** Opens this exact conversation in Mail, naming the list its row was in. */
+  open: (thread: Thread, folder: FolderId) => void;
   compose: () => void;
   openMail: () => void;
   openSettings: () => void;
@@ -59,7 +59,7 @@ export function MailWidget({ account, view: chosen, setView, open, compose, open
       : closed ? <Empty icon={<Envelope size={24} aria-hidden="true" />} title={closed[0]}
         action={read.status?.state === "unavailable" ? <button type="button" className="jv-btn jv-btn--sm" onClick={() => void reload()}>Try again</button> : <button type="button" className="jv-btn jv-btn--sm" onClick={openSettings}>Open Settings</button>}>{closed[1]}</Empty>
       : <>{read.retryAt !== null && <MailBusy until={read.retryAt} what="this list" />}{items.length ? <div className="jv-scroll" role="list" aria-label={view}>{items.map(thread => <div className={"jv-mailw-row" + (thread.unread ? " is-unread" : "")} role="listitem" key={thread.threadId}>
-        <button type="button" className="jv-mailw-open" onClick={() => open(thread)} aria-label={(thread.unread ? "Unread. " : "") + senderName(thread.from) + ": " + thread.subject}>
+        <button type="button" className="jv-mailw-open" onClick={() => open(thread, homeFolder[view])} aria-label={(thread.unread ? "Unread. " : "") + senderName(thread.from) + ": " + thread.subject}>
           {show("sender") && <span className="jv-mail-avatar" aria-hidden="true">{senderInitials(thread.from)}</span>}
           <span className="jv-mailw-text">
             <span className="jv-mailw-top"><span className="jv-mail-ind" aria-hidden="true">{thread.unread && <i className="jv-mail-dot" />}</span>

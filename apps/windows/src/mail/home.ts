@@ -1,9 +1,11 @@
-import type { HomeFilter } from "./mail-types.ts";
+import type { FolderId, HomeFilter } from "./mail-types.ts";
 
 /** The Home Mail widget's views and what each asks the service for. Needs reply is the default. */
 export const homeViews = ["Needs reply", "All", "Unread", "Waiting"] as const;
 export type HomeView = typeof homeViews[number];
 export const homeFilter: Record<HomeView, HomeFilter> = { "Needs reply": "needs_reply", All: "all", Unread: "unread", Waiting: "waiting" };
+/** The list each view's rows are scoped to, which decides what opening one marks read. */
+export const homeFolder: Record<HomeView, FolderId> = { "Needs reply": "needs_reply", All: "inbox", Unread: "inbox", Waiting: "waiting" };
 export const homeCounts = [3, 5, 8] as const;
 export const defaultHomeCount = 5;
 
