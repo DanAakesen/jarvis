@@ -15,7 +15,7 @@ import { encodeTaskMetadata } from './task-metadata.js';
 const config = { ...loadConfig({}), logLevel: 'silent' as const };
 const headers = { authorization: ['Bearer', 'header.owner.signature'].join(' ') };
 
-function fixture(path: string, content: string, options: { now?: () => Date } = {}) {
+function fixture(path: string, content: string, options: { now?: () => Date; objectId?: string } = {}) {
   const vault = createMemoryVault();
   vault.seed(path, content);
   const preferences = emptyNotesPreferences();
@@ -30,7 +30,7 @@ function fixture(path: string, content: string, options: { now?: () => Date } = 
   });
   const app = buildApp(config, undefined, {
     modules: [vaultModule],
-    auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
+    auth: async () => ({ objectId: options.objectId ?? config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Fixture owner' }),
   });
   const list = async () => {
     const response = await app.inject({ url: '/vault/tasks?state=all', headers });
@@ -119,6 +119,62 @@ describe('task reads after a write', () => {
     const first = readVaultTasks(vault, signal);
     expect(readVaultTasks(vault, signal)).toBe(first);
     await first;
+  });
+});
+
+describe('today task summary', () => {
+  const summary = (app: ReturnType<typeof fixture>['app']) => app.inject({ url: '/vault/tasks/today-summary', headers });
+
+  it('counts every task for the Copenhagen day, past the list limit, and rolls over at midnight', async () => {
+    let clock = new Date('2026-05-05T21:59:00Z'); // 23:59 in Copenhagen
+    const { app } = fixture('Tasks.md', [
+      '# Personal',
+      '- [ ] Due today 📅 2026-05-05',
+      '- [ ] Due tomorrow 📅 2026-05-06',
+      '- [ ] Someday',
+      '- [ ] Unticked by hand ✅ 2026-05-05',
+      '- [x] Done early 📅 2026-06-01 ✅ 2026-05-05',
+      '- [x] Done on an unknown day 📅 2026-05-05',
+      '- [x] Done yesterday ✅ 2026-05-04',
+      ...Array.from({ length: 501 }, (_, index) => `- [ ] Backlog ${index} 📅 2026-05-01`),
+    ].join('\n'), { now: () => clock });
+    try {
+      const before = await summary(app);
+      expect(before.statusCode).toBe(200);
+      expect(before.json()).toEqual({ date: '2026-05-05', dueToday: 1, overdue: 501, completedToday: 1 });
+      clock = new Date('2026-05-05T22:00:00Z');
+      expect((await summary(app)).json()).toEqual({ date: '2026-05-06', dueToday: 1, overdue: 502, completedToday: 0 });
+    } finally { await app.close(); }
+  });
+
+  it('follows an ordinary tick and its undo from the task route', async () => {
+    const content = '# Personal\n- [ ] Pay rent 📅 2026-05-05 ^rent\n';
+    const { app, vault, list, completeRoute } = fixture('Tasks.md', content, { now: () => new Date('2026-05-05T08:00:00Z') });
+    try {
+      const completed = await completeRoute((await list())[0], true);
+      expect(completed.statusCode).toBe(200);
+      expect(vault.files.get('Tasks.md')).toBe('# Personal\n- [x] Pay rent 📅 2026-05-05 ✅ 2026-05-05 ^rent\n');
+      expect((await summary(app)).json()).toMatchObject({ dueToday: 0, completedToday: 1 });
+
+      expect((await completeRoute((await list())[0], false)).statusCode).toBe(200);
+      expect(vault.files.get('Tasks.md')).toBe(content);
+      expect((await summary(app)).json()).toMatchObject({ dueToday: 1, completedToday: 0 });
+    } finally { await app.close(); }
+  });
+
+  it('reports an unreadable Vault instead of zeros, and refuses anyone but the owner', async () => {
+    const owner = fixture('Tasks.md', '- [ ] Read book\n');
+    const stranger = fixture('Tasks.md', '- [ ] Read book\n', { objectId: 'someone-else' });
+    try {
+      vi.spyOn(owner.vault, 'tree').mockRejectedValueOnce(new Error('offline'));
+      const failed = await summary(owner.app);
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ error: expect.any(String), reason: 'read_failed' });
+      expect((await summary(stranger.app)).statusCode).toBe(403);
+    } finally {
+      await owner.app.close();
+      await stranger.app.close();
+    }
   });
 });
 

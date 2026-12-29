@@ -262,6 +262,14 @@ export function inferRepeatAnchorDay(rawLine: string, followingLines: readonly s
   return maxDay > base.day ? maxDay : undefined;
 }
 
+/** Ticks a checkbox line and records `today` as its done date. */
+export function completeTaskLine(rawLine: string, today: string): string {
+  const ticked = rawLine.replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1x$2');
+  return DONE_MARKER.test(ticked.replace(taskMetadataComment, ''))
+    ? ticked.replace(DONE_MARKER, `$1${today}`)
+    : appendBeforeTrailingMetadata(ticked, `✅ ${today}`);
+}
+
 /**
  * Completes a repeating Obsidian Tasks line: returns the new unticked occurrence
  * (placed directly above) and the ticked line with its done date.
@@ -298,13 +306,7 @@ export function completeRepeatingTaskLine(
   const baseDate = rule.whenDone ? today : primaryDate;
   const nextDate = advanceRepeatDate(baseDate, rule, rule.whenDone ? undefined : options.anchorDay);
 
-  // Build completed line: tick checkbox and record done date without disturbing unrelated spacing.
-  let completedLine = rawLine.replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1x$2');
-  if (DONE_MARKER.test(completedLine.replace(taskMetadataComment, ''))) {
-    completedLine = completedLine.replace(DONE_MARKER, `$1${today}`);
-  } else {
-    completedLine = appendBeforeTrailingMetadata(completedLine, `✅ ${today}`);
-  }
+  const completedLine = completeTaskLine(rawLine, today);
 
   // Build next unticked occurrence line: preserve text, priority, tags, repeat mark, shift dates.
   // Strip done/cancelled dates, task IDs, and trailing block IDs (even before comments) only at their edit sites.
@@ -357,8 +359,8 @@ export function completeRepeatingTaskLine(
   return { ok: true, nextLine, completedLine };
 }
 
-/** Reopens a completed repeating line without touching any adjacent occurrence line or unrelated spacing. */
-export function reopenRepeatingTaskLine(rawLine: string): string {
+/** Reopens a completed line without touching any adjacent occurrence line or unrelated spacing. */
+export function reopenTaskLine(rawLine: string): string {
   return rawLine
     .replace(/^(\s*[-*]\s+\[)[ xX](\])/u, '$1 $2')
     .replace(/[ \t]*✅\s*\d{4}-\d{2}-\d{2}/gu, '')

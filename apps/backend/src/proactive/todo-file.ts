@@ -20,6 +20,8 @@ export interface ParsedVaultTodo extends ParsedTodo {
   priorityLevel: 'high' | 'medium' | 'normal';
   dueDate: string | null;
   dueTime: string | null;
+  /** The `✅ date` recorded on the line; absent when the Vault does not say when it was completed. */
+  doneDate?: string;
   path: string;
   line: number;
   heading: string | null;
@@ -125,6 +127,7 @@ export function parseTodosWithContext(content: string, path: string): ParsedVaul
       .replace(priorityMarkersPattern, ' ')
       .replace(taskMetadata, ' '), 400);
     const highPriority = highPriorityPattern.test(rawText);
+    const doneDate = /✅\s*(\d{4}-\d{2}-\d{2})/u.exec(rawText.replace(taskMetadataComment, ' '))?.[1];
     todos.push({
       text,
       dueAt,
@@ -135,6 +138,7 @@ export function parseTodosWithContext(content: string, path: string): ParsedVaul
       priorityLevel: highPriority ? 'high' : mediumPriorityPattern.test(rawText) ? 'medium' : 'normal',
       dueDate: dueAt === null ? null : dueMarker?.[1] ?? null,
       dueTime: dueAt !== null && time !== undefined ? time : null,
+      ...(doneDate === undefined ? {} : { doneDate }),
       path,
       line: index + 1,
       heading,
