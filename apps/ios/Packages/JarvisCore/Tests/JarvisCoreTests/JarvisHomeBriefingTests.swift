@@ -80,6 +80,17 @@ final class JarvisHomeBriefingTests: XCTestCase {
         XCTAssertEqual(value.items[0].feedback, .up)
     }
 
+    func testSeenIsOptionalPerMessageAndMustBeAFlagWhenPresent() throws {
+        let marked = itemJSON(id: "a").dropLast() + #","seen":true}"#
+        let plain = itemJSON(id: "b")
+        let value = try briefing([String(marked), plain])
+        XCTAssertEqual(value.items.map(\.seen), [true, nil])
+        XCTAssertEqual(try briefing([String(itemJSON().dropLast() + #","seen":false}"#)]).items[0].seen, false)
+        for bad in [#""yes""#, "null"] {
+            XCTAssertNil(JarvisHomeBriefing.decode(answer(items: [String(itemJSON().dropLast() + #","seen":\#(bad)}"#)])), bad)
+        }
+    }
+
     // MARK: Opening
 
     func testOpeningMatchesTheMessageTheWidgetDrew() throws {

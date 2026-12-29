@@ -557,6 +557,9 @@ private final class JarvisGateModel: ObservableObject {
         openedLink = nil
         linkAccessMayHaveChanged()
         JarvisComposition.setAccountAccessSuspended(true)
+        // Only a deliberate sign-out discards what Home still owes; a lapsed session keeps it for the owner. Said here
+        // because the line above does nothing while access is already suspended.
+        JarvisWidgetSnapshotPublisher.shared.briefing.signOut()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
         // Before anything can fail: a sign-out always forgets the Live conversation, unlike a lapsed session.

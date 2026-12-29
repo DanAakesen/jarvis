@@ -27,9 +27,11 @@ public struct JarvisHomeBriefingItem: Equatable, Sendable {
     public let highlights: [String]
     public let expiresAt: Date
     public let feedback: Feedback?
+    /// Whether Dan has marked this revision seen. Nil when the answer does not say, which takes nothing back.
+    public let seen: Bool?
 
     public init(id: String, revision: String, headline: String, body: String, highlights: [String],
-                expiresAt: Date, feedback: Feedback? = nil) {
+                expiresAt: Date, feedback: Feedback? = nil, seen: Bool? = nil) {
         self.id = id
         self.revision = revision
         self.headline = headline
@@ -37,6 +39,7 @@ public struct JarvisHomeBriefingItem: Equatable, Sendable {
         self.highlights = highlights
         self.expiresAt = expiresAt
         self.feedback = feedback
+        self.seen = seen
     }
 
     public var ref: JarvisHomeBriefingRef { JarvisHomeBriefingRef(id: id, revision: revision) }
@@ -117,7 +120,8 @@ enum JarvisHomeBriefingWire {
 
     static func item(_ raw: Any) -> JarvisHomeBriefingItem? {
         guard let object = raw as? [String: Any],
-              Set(object.keys) == ["id", "revision", "headline", "body", "highlights", "expiresAt", "feedback"],
+              Set(object.keys).subtracting(["seen"])
+                  == ["id", "revision", "headline", "body", "highlights", "expiresAt", "feedback"],
               let id = text(object["id"], max: maxToken), let revision = text(object["revision"], max: maxToken),
               let headline = text(object["headline"], max: maxHeadline), let body = text(object["body"], max: maxBody),
               let rawExpiry = object["expiresAt"] as? String, let expiresAt = instant(rawExpiry),
@@ -137,8 +141,13 @@ enum JarvisHomeBriefingWire {
             highlights.append(word)
         }
         guard Set(highlights).count == highlights.count else { return nil }
+        var seen: Bool?
+        if let raw = object["seen"] {
+            guard let value = raw as? Bool else { return nil }
+            seen = value
+        }
         return JarvisHomeBriefingItem(id: id, revision: revision, headline: headline, body: body, highlights: highlights,
-                                      expiresAt: expiresAt, feedback: feedback)
+                                      expiresAt: expiresAt, feedback: feedback, seen: seen)
     }
 
     /// A UTC instant: `Z`, an optional fraction, a calendar date that exists, and no other offset.
@@ -208,34 +217,23 @@ public enum JarvisHomeBriefingOpening: Equatable, Sendable {
     }
 }
 
-/// What a vote or a dismissal does to one message.
-public enum JarvisHomeBriefingAction: String, Equatable, Sendable {
-    case up, down, dismiss
-}
-
 /// The requests the Home briefing needs. A fake stands in for the client in tests.
 public protocol JarvisHomeBriefingReading: Sendable {
     func read() async throws -> JarvisHomeBriefingClient.Reading
-    func send(_ action: JarvisHomeBriefingAction, id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Writing
     func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing
 }
 
-/// Reads the briefing, records feedback on one message and that Dan saw it. The requests are `GET /home/briefing` with
-/// no query, `POST /home/briefing/:id/feedback` and `POST /home/briefing/:id/seen`: the server never calls a model for
-/// any of them, and nothing here can start a new briefing (no `/refresh`). The status and settings of the briefing
-/// belong to the Proactive page and extend this client, not a second one.
+/// Reads the briefing and records that Dan saw a message. The requests are `GET /home/briefing` with no query and
+/// `POST /home/briefing/:id/seen`: the server never calls a model for either, and nothing here can start a new briefing
+/// (no `/refresh`). The status and settings of the briefing belong to the Proactive page and extend this client, not a
+/// second one.
 public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
+    /// Asks the read to say which messages are seen. A server without it ignores the header.
+    public static let seenHeader = "X-Jarvis-Home-Seen"
+
     public enum Reading: Equatable, Sendable {
         case briefing(JarvisHomeBriefing)
         /// The server has no Home briefing yet (404, 405 or 501).
-        case olderServer
-    }
-
-    public enum Writing: Equatable, Sendable {
-        /// The canonical briefing after the write.
-        case briefing(JarvisHomeBriefing)
-        /// The message changed since the app drew it; the server's current briefing when it sent a usable one.
-        case stale(current: JarvisHomeBriefing?)
         case olderServer
     }
 
@@ -254,31 +252,8 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
 
     public func read() async throws -> Reading {
         do {
-            let response = try await client.performAuthenticatedRequest(method: .get, path: ["home", "briefing"], idempotent: true)
-            guard let briefing = JarvisHomeBriefing.decode(response.body) else { throw JarvisClientError.responseDecodingFailure }
-            return .briefing(briefing)
-        } catch JarvisClientError.httpStatus(let status) where [404, 405, 501].contains(status) {
-            return .olderServer
-        }
-    }
-
-    public func send(_ action: JarvisHomeBriefingAction, id: String, expectedRevision: String) async throws -> Writing {
-        try Self.validate(id: id, expectedRevision: expectedRevision)
-        struct Body: Encodable { let expectedRevision: String; let action: String }
-        do {
             let response = try await client.performAuthenticatedRequest(
-                method: .post,
-                path: ["home", "briefing", id, "feedback"],
-                body: try JSONEncoder().encode(Body(expectedRevision: expectedRevision, action: action.rawValue)),
-                idempotent: false,
-                additionalSuccessStatuses: [409]
-            )
-            if response.statusCode == 409 {
-                let current = (try? JSONSerialization.jsonObject(with: response.body)) as? [String: Any]
-                let briefing = current?["current"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }
-                    .flatMap(JarvisHomeBriefing.decode)
-                return .stale(current: briefing)
-            }
+                method: .get, path: ["home", "briefing"], headers: [Self.seenHeader: "1"], idempotent: true)
             guard let briefing = JarvisHomeBriefing.decode(response.body) else { throw JarvisClientError.responseDecodingFailure }
             return .briefing(briefing)
         } catch JarvisClientError.httpStatus(let status) where [404, 405, 501].contains(status) {

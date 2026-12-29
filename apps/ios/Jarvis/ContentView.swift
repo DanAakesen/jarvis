@@ -760,7 +760,7 @@ struct ContentView: View {
                     if let messageID = record.messageId {
                         openPIMessage(messageID, outreachID: record.id)
                     } else if let itemID = record.itemId {
-                        openProactiveNotification(itemID: itemID, markSeen: false)
+                        openProactiveNotification(itemID: itemID)
                     }
                 },
                 onOpenNote: { path in
@@ -915,7 +915,7 @@ struct ContentView: View {
     }
 
     /// Runs once per released tap. A newer tap that arrives while this one loads supersedes it.
-    private func openProactiveNotification(itemID id: String, markSeen: Bool = true) {
+    private func openProactiveNotification(itemID id: String) {
         alertRequest = nil
         openingProactiveItemID = id
         openingReplyTarget = nil
@@ -929,9 +929,6 @@ struct ContentView: View {
                 proactiveOpenError = nil
                 proactiveOpenRevision += 1
                 navigate(to: .chat)
-                // A tapped finding counts as seen once the gate has released it and Chat has its context. A failure
-                // here is silent and never blocks Chat.
-                if markSeen { _ = try? await proactiveClient.apply(.seen, to: id) }
             } catch {
                 guard epoch == appliedSessionEpoch, openingProactiveItemID == id else { return }
                 openingProactiveItemID = nil
