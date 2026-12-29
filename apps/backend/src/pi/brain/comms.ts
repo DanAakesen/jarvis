@@ -312,7 +312,7 @@ export function createBrainComms(options: BrainCommsOptions) {
     }
 
     // The owner has one chat feed: the message goes into the session of the latest message, or into a new one when there is none.
-    const latest = (await options.conversations.getHistory({ limit: 1, excludeRuntimeTests: true })).messages[0];
+    const latest = (await options.conversations.getHistory({ limit: 1, excludeRuntimeTests: true, omitBlocks: true })).messages[0];
     const session = latest
       ? await options.conversations.getSession(latest.sessionId)
       : await options.conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: options.ownerObjectId });

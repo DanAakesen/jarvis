@@ -2161,7 +2161,7 @@ export function createVaultModule(options: {
     const store = request.server?.conversationStore;
     if (!store?.getHistory) return undefined;
     try {
-      const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 8 });
+      const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 8, omitBlocks: true });
       const messages = page.messages.filter(message =>
         message.sessionId === source.sessionId && ['chat', 'voice'].includes(message.channel) &&
         BigInt(message.id) < BigInt(source.id) &&

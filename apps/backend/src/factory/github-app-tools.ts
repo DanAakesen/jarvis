@@ -664,7 +664,7 @@ async function runOperation(
       requiresProjectSelector(source.text)) {
     if (request.server.conversationStore && request.server.projectStore) {
       const page = await request.server.conversationStore.getHistory({
-        sessionId: source.sessionId, before: source.id, limit: 20,
+        sessionId: source.sessionId, before: source.id, limit: 20, omitBlocks: true,
       });
       const previous = page.messages.filter((message) =>
         message.role === 'dan' && message.sessionId === source.sessionId).reverse().map((message) => message.text);
@@ -683,7 +683,7 @@ async function runOperation(
       if (!(error instanceof ProjectClarification) || !source || !request.server.conversationStore) throw error;
       // Only owner messages from this verified session are usable as project context.
       const page = await request.server.conversationStore.getHistory({
-        sessionId: source.sessionId, before: source.id, limit: 20,
+        sessionId: source.sessionId, before: source.id, limit: 20, omitBlocks: true,
       });
       const recentOwnerMessages = page.messages
         .filter((message) => message.role === 'dan' && message.sessionId === source.sessionId)

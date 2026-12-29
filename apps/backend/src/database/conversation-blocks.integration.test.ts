@@ -9,6 +9,7 @@ import { submissionPayloadHash } from '../core/conversation-submissions.js';
 import { ConversationSubmissionReceivedError, type DraftWriteOptions } from '../core/conversation-store.js';
 import { draftHandoffDigest, draftHandoffPolicy } from '../core/draft-handoff.js';
 import { markVoicePressUndispatched, readVoicePress, saveTypedAnswer, saveVoicePress, voicePressContext, type VoicePress } from '../core/voice-press.js';
+import { readOwnerMessageById } from '../core/owner-message.js';
 import { loadDatabaseConfig } from './config.js';
 import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
@@ -369,6 +370,22 @@ describe('persisted Inbox nudge keys', () => {
   });
 });
 
+/** A store that keeps the message rows SQL returned for its last read. */
+function readingSpy() {
+  const sent: { metadata: string | null }[] = [];
+  const reader = createConversationStore({ request: () => {
+    const request = pool.request();
+    const query = request.query.bind(request) as (command: string) => Promise<sql.IResult<unknown>>;
+    request.query = (async (command: string) => {
+      const result = await query(command);
+      sent.splice(0, sent.length, ...(result.recordsets as unknown as typeof sent[])[0]!);
+      return result;
+    }) as typeof request.query;
+    return request;
+  } } as unknown as sql.ConnectionPool);
+  return { reader, sent };
+}
+
 describe('conversation blocks in the message store', () => {
   it('updates a detached research window in its originating chat and preserves the published artifact revision', async () => {
     const store = createConversationStore(pool);
@@ -444,6 +461,143 @@ describe('conversation blocks in the message store', () => {
     const history = await store.getHistory({ sessionId: first.id, limit: 10 });
     expect(history.messages.flatMap(message => message.blocks ?? [])).toEqual([{ ...block, title: 'Updated' }]);
     expect((await store.getHistory({ sessionId: second.id, limit: 10 })).messages).toEqual([]);
+  });
+
+  it('gives internal readers the same History without blocks and native results, which SQL does not send', async () => {
+    const owner = randomUUID();
+    const store = createConversationStore(pool);
+    const { reader, sent } = readingSpy();
+
+    const voice = await store.createSession({ channel: 'voice', language: 'en', ownerObjectId: owner });
+    const booking = (await store.addMessage({ sessionId: voice.id, role: 'dan', text: 'Book both events', model: null }))!;
+    await createToolCallStore(pool).record({ messageId: booking.id, tool: 'calendar_create_events', arguments: {},
+      result: { activityStatus: 'partial' }, outcome: 'error' });
+    const app = { ownerObjectId: owner, conversationStore: store, nowEventHub: { publish: () => {} } };
+    await archiveVoiceWindow({ app: app as never, turnId: booking.id }, 'google-' + booking.id,
+      { version: 1, title: 'Confirmed events only', renderer: 'list', data: { items: [{ title: 'Training' }] },
+        source: { id: 'now', status: 'partial', reason: 'Dinner failed.', updatedAt: new Date().toISOString() } },
+      { kind: 'calendar', events: [{ eventId: 'ev-a', calendarId: 'primary', readOnly: false }] });
+    const card = (await store.getHistory({ sessionId: voice.id, limit: 10 })).messages.at(-1)!;
+    // A row with blocks is not an answer, whatever its key says. Continuity must still see that.
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Training confirmed.', model: 'pi',
+      replyToTurnId: booking.id, sourceItemId: `live-answer:${'a'.repeat(64)}`, blocks: card.blocks! });
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Dinner failed.', model: 'pi',
+      replyToTurnId: booking.id, sourceItemId: `realtime-answer:${booking.id}` });
+    await store.addMessage({ sessionId: voice.id, role: 'dan', text: 'Try again later', model: null });
+    await store.addMessage({ sessionId: voice.id, role: 'jarvis', text: 'Maybe booked now', model: 'pi',
+      sourceItemId: `live-speech:unverified:${booking.id}:${'b'.repeat(64)}` });
+
+    const chat = await store.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const question = (await store.addMessage({ sessionId: chat.id, role: 'dan', text: 'Show the week', model: null,
+      visualContext: { source: 'camera', capturedAt: new Date().toISOString(), description: 'A wall calendar.' },
+      submission: { owner, id: randomUUID(), kind: 'turn', payloadHash: submissionPayloadHash('Show the week') } }))!;
+    await createToolCallStore(pool).record({ messageId: question.id, tool: 'vault_search', arguments: {}, result: {}, outcome: 'ok' },
+      { activityId: randomUUID(), startedAt: 1, endedAt: 2, itemNames: ['Week plan'] });
+    await store.addMessage({ sessionId: chat.id, role: 'jarvis', text: 'Here is the week.', model: 'pi',
+      replyToTurnId: question.id, blocks: card.blocks!, nativeResults: card.nativeResults! });
+    const reminder = (await store.addMessage({ sessionId: chat.id, role: 'jarvis', text: 'Reminder: Training', model: null,
+      blocks: card.blocks! }))!;
+    await pool.request().input('id', sql.BigInt, BigInt(reminder.id)).input('item', sql.NVarChar(36), randomUUID())
+      .query("UPDATE dbo.messages SET metadata = JSON_MODIFY(metadata, '$.reminderItemId', @item) WHERE id = @id");
+
+    const full = await store.getHistory({ sessionId: chat.id, limit: 20, submissionOwner: owner });
+    expect(full.messages).toMatchObject([
+      { id: question.id, metadata: { visualContext: { source: 'camera' } }, submissionKind: 'turn',
+        toolCalls: [{ tool: 'vault_search', itemNames: ['Week plan'] }] },
+      { replyToTurnId: question.id, blocks: card.blocks, nativeResults: card.nativeResults },
+      { id: reminder.id, reminderItemId: expect.any(String), blocks: card.blocks },
+    ]);
+
+    const reads = [
+      { sessionId: chat.id, limit: 20, submissionOwner: owner },
+      { sessionId: chat.id, before: reminder.id, limit: 1 },
+      { sessionId: voice.id, limit: 3 },
+      { limit: 20 },
+      { limit: 1, excludeRuntimeTests: true },
+      // PI continuity: voice rows keep their cards, which its booking receipts and answer markers read.
+      { sessionId: voice.id, limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true },
+      { limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true },
+    ];
+    for (const read of reads) {
+      const whole = await store.getHistory(read);
+      expect(await reader.getHistory({ ...read, omitBlocks: true })).toEqual({ ...whole, messages: whole.messages.map(message => {
+        if (read.excludeLiveTranscripts && message.channel === 'voice') return message;
+        const rest = { ...message };
+        Reflect.deleteProperty(rest, 'blocks');
+        Reflect.deleteProperty(rest, 'nativeResults');
+        return rest;
+      }) });
+    }
+
+    const sentKeys = () => sent.map(row => Object.keys(JSON.parse(row.metadata ?? '{}') as object)
+      .map(key => key.replace(/^work_\d+$/u, 'work')).sort());
+    await reader.getHistory({ sessionId: chat.id, limit: 20, omitBlocks: true });
+    expect(sentKeys()).toEqual([['visualContext', 'work'], ['replyToTurnId'], ['reminderItemId']]);
+    await reader.getHistory({ sessionId: voice.id, limit: 20, omitBlocks: true });
+    expect(sentKeys().flat()).not.toContain('blocks');
+    expect(sentKeys().flat()).not.toContain('nativeResults');
+    await reader.getHistory({ sessionId: voice.id, limit: 20, omitBlocks: true, excludeLiveTranscripts: true });
+    expect(sentKeys().filter(keys => keys.includes('blocks'))).toHaveLength(2);
+    await reader.getHistory({ sessionId: chat.id, limit: 20 });
+    expect(sentKeys()[1]).toEqual(['blocks', 'nativeResults', 'replyToTurnId']);
+    const continuity = await store.getHistory({ sessionId: voice.id, limit: 20, excludeLiveTranscripts: true });
+    expect(continuity.messages.map(message => [message.text, !!message.blocks, !!message.liveAnswer, !!message.realtimeAnswer]))
+      .toEqual([['Book both events', false, false, false], ['Confirmed events only', true, false, false],
+        ['Training confirmed.', true, false, false], ['Dinner failed.', false, false, true], ['Try again later', false, false, false]]);
+    expect(continuity.liveTranscriptQuotes).toHaveLength(1);
+  });
+
+  it('finds one exact owner message without reading any older row, whatever follows it', async () => {
+    const store = createConversationStore(pool);
+    const { reader, sent } = readingSpy();
+    const signal = new AbortController().signal;
+    const { id: sessionId } = await store.createSession({ channel: 'chat', language: 'en' });
+    const say = async (role: 'dan' | 'jarvis', text: string, extra: object = {}) =>
+      (await store.addMessage({ sessionId, role, text, model: null, ...extra }))!;
+    const earlier = await say('dan', 'Show the week');
+    // The older reply right under the question is the row a paging lookahead would read.
+    const reply = await say('jarvis', 'Here is the week.', { replyToTurnId: earlier.id, blocks: [{
+      version: 1, id: randomUUID(), type: 'voice-window', title: 'Week', summary: 'Week',
+      source: { label: 'Jarvis', issuedAt: new Date().toISOString() },
+      data: { view: { version: 1, renderer: 'detail', title: 'Week', source: { id: 'now', status: 'complete' },
+        data: { fields: [{ label: 'Note', value: 'x'.repeat(1_800) }] } } },
+    }] });
+    const question = await say('dan', 'Open that file');
+    // An identity used by a write that was rolled back leaves a gap.
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin();
+    const gap = (await new sql.Request(transaction).input('session', sql.BigInt, BigInt(sessionId)).query<{ id: string }>(
+      `INSERT dbo.messages (jarvis_session_id, role, text) OUTPUT CONVERT(varchar(20), INSERTED.id) AS id
+       VALUES (@session, N'dan', N'Never saved')`)).recordset[0]!.id;
+    await transaction.rollback();
+    await say('jarvis', 'A proactive message.');
+    const newer = await say('dan', 'Something else');
+
+    const history = (await store.getHistory({ sessionId, limit: 20 })).messages;
+    for (const owner of [earlier, question, newer]) {
+      expect(await readOwnerMessageById(reader, owner.id, signal)).toEqual(history.find(message => message.id === owner.id));
+      expect(sent).toHaveLength(1);
+    }
+    for (const id of [reply.id, gap, String(BigInt(newer.id) + 1_000n), '9223372036854775807']) {
+      expect(await readOwnerMessageById(reader, id, signal)).toBeUndefined();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]!.metadata ?? '').not.toContain('"blocks"');
+    }
+    await expect(readOwnerMessageById(reader, question.id, AbortSignal.abort())).rejects.toMatchObject({ name: 'AbortError' });
+
+    // The largest possible ID has no cursor above it, so the lookup reads the newest row.
+    const last = (await pool.request().query<{ id: string }>(
+      "SELECT CONVERT(varchar(20), IDENT_CURRENT('dbo.messages')) AS id")).recordset[0]!.id;
+    try {
+      await pool.request().input('session', sql.BigInt, BigInt(sessionId)).batch(`SET IDENTITY_INSERT dbo.messages ON;
+        INSERT dbo.messages (id, jarvis_session_id, role, text) VALUES (9223372036854775807, @session, N'dan', N'Last of all');
+        SET IDENTITY_INSERT dbo.messages OFF;`);
+      expect(await readOwnerMessageById(reader, '9223372036854775807', signal)).toMatchObject({ text: 'Last of all' });
+      expect(sent).toHaveLength(1);
+    } finally {
+      await pool.request().query(`DELETE dbo.messages WHERE id = 9223372036854775807;
+        DBCC CHECKIDENT('dbo.messages', RESEED, ${BigInt(last)}) WITH NO_INFOMSGS;`);
+    }
   });
 
   it('keeps the archived HTML revision readable after an edit', async () => {
