@@ -128,7 +128,7 @@ export function isMirrorReason(value: string): value is MirrorReason {
   return [
     'auth', 'policy-missing', 'repo-not-private', 'pull-failed', 'guard-tripped',
     'conflict', 'secret-match', 'push-rejected', 'upload-failed', 'state-corrupt',
-    'timeout', 'unexpected',
+    'timeout', 'unexpected', 'upload-paused',
   ].includes(value);
 }
 

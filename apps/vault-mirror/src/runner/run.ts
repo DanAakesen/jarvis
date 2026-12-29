@@ -12,6 +12,7 @@ import { ObCommandError } from './obsidian.js';
 import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordForState, type MirrorState, type PendingWrite, type StoredFile } from './state.js';
 import { StateCorruptError } from './storage.js';
 import { holdUnplanned, serverByName } from './upload-scope.js';
+import { cliName, followServer, namesAtRisk } from './names.js';
 import { preferSaved, readUploads, savedAgain, sentContent, writeUploads, type UploadRecord } from './upload-record.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
@@ -317,17 +318,23 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   const invalidPendingPaths = new Set<string>();
   let unconfirmed = new Set<string>();
   let uploads = new Map<string, UploadRecord>();
+  let paused: string[] = [];
+  let unsaved = false;
   const skippedCount = (plan?: Plan): number => {
     const planned = new Set(plan?.skipped.map(item => normalizePath(item.path)) ?? []);
     return (plan?.counters.skipped ?? 0) +
       [...invalidPendingPaths].filter(path => !planned.has(normalizePath(path))).length;
   };
-  // Unconfirmed notes are reported with conflicts: Obsidian and the runner's copy disagree.
+  // Unconfirmed notes are reported with conflicts: Obsidian and the runner's copy disagree. So are the names that
+  // paused uploads, listed first.
   const reportConflicts = (plan: Plan): void => {
-    counts.conflicts = plan.counters.conflicts + unconfirmed.size;
-    conflictPaths = [...syncConflictState(state!, plan), ...unconfirmed]
+    const others = paused.filter(path => !unconfirmed.has(normalizePath(path))).length;
+    counts.conflicts = plan.counters.conflicts + unconfirmed.size + others;
+    conflictPaths = [...new Set([...paused, ...syncConflictState(state!, plan), ...unconfirmed])]
       .filter(path => path.length <= 1024).slice(0, 10);
   };
+  const writeBack = (): RunOptions['config']['writeBack'] =>
+    paused.length > 0 ? 'dry-run' : options.config.writeBack;
   // A note waiting both as an earlier retry and in this plan counts once.
   const waitingCount = (): number =>
     new Set([...Object.keys(state?.pendingWriteBack ?? {}), ...unwritten].map(normalizePath)).size;
@@ -498,9 +505,21 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       }
       state.setupComplete = true;
     }
+    // The server record before this pull, to tell which changes the pull failed to apply.
+    const previous = await obsidian.serverFiles().catch(() => new Map<string, string>());
     try { await obsidian.sync('pull-only', 'pull', assertLease); }
     catch (error) {
       if (error instanceof ObCommandError) throw new RunFailure(error.reason);
+      throw error;
+    }
+    try {
+      await followServer({
+        workingCopy: workspace.workingCopy, obsidian, previous,
+        excluded: secrets.policy.syncExcludedFolders, beforeWrite: assertLease,
+      });
+    } catch (error) {
+      // The next run must pull these changes again, so this run's state is not saved.
+      unsaved = true;
       throw error;
     }
     try { await encodeState(state, workspace.workingCopy, workspace.configHome); }
@@ -509,10 +528,12 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       throw new RunFailure('state-corrupt');
     }
     const limits = { maxChanged: options.config.maxChanged, maxDeletes: options.config.maxDeletes };
-    // Names the server holds twice are collisions; any upload also deletes a decomposed spelling.
-    const serverNames = spellingsByIdentity((await obsidian.serverFiles()).keys());
-    const collisions = new Set([...serverNames].filter(([, held]) => held.length > 1).map(([name]) => name));
-    const decomposed = [...serverNames].filter(([name, held]) => held.some(path => path !== name)).map(([name]) => name);
+    const serverFiles = [...(await obsidian.serverFiles()).keys()];
+    const serverFolders = await obsidian.serverFolders();
+    // Names the server holds twice, as the CLI compares them, are collisions: neither is written anywhere.
+    const byCliName = new Map<string, string[]>();
+    for (const path of serverFiles) byCliName.set(cliName(path), [...byCliName.get(cliName(path)) ?? [], path]);
+    const collisions = new Set([...byCliName.values()].filter(held => held.length > 1).flat().map(normalizePath));
     const server = await serverNotes(obsidian);
     if (options.config.writeBack === 'on') {
       const pulled = await snapshotWorkspace(workspace.workingCopy);
@@ -528,19 +549,31 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     const planning = structuredClone(state);
     preferSaved(planning, kept);
     const githubSnapshot = await github.snapshot(signal);
-    let plan = await planWithReaders(
-      planning, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(), collisions,
-    );
-    ownedPlan = plan;
-    try {
-      await preflightPlanArchives(
-        planning, workspace.configHome, before, plan.actions, options.config.writeBack,
+    const planFor = async (snapshot: typeof githubSnapshot): Promise<Plan> => {
+      const planWith = (mode: RunOptions['config']['writeBack']): Promise<Plan> => planWithReaders(
+        planning, mode, limits, secrets.policy, before, snapshot, now(), collisions,
       );
-    } catch {
-      stateCorrupt = true;
-      throw new RunFailure('state-corrupt', 'needs-attention');
-    }
-    applyPlanCounters(plan);
+      paused = [];
+      let planned = await planWith(options.config.writeBack);
+      if (obActions(planned.actions).length > 0) {
+        paused = namesAtRisk({
+          files: serverFiles, folders: serverFolders, excluded: secrets.policy.syncExcludedFolders,
+          actions: planned.actions,
+        });
+        // Obsidian changes still reach Git; nothing is written to Obsidian while an upload would change a name.
+        if (paused.length > 0) planned = await planWith('dry-run');
+      }
+      ownedPlan = planned;
+      try {
+        await preflightPlanArchives(planning, workspace!.configHome, before, planned.actions, writeBack());
+      } catch {
+        stateCorrupt = true;
+        throw new RunFailure('state-corrupt', 'needs-attention');
+      }
+      applyPlanCounters(planned);
+      return planned;
+    };
+    let plan = await planFor(githubSnapshot);
     let committedGithubActions: Action[] = [];
     if (plan.verdict === 'guard-tripped') {
       outcome = 'needs-attention';
@@ -554,19 +587,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         } catch (error) {
           if (!(error instanceof GitHubMirrorError) || error.reason !== 'push-rejected') throw error;
           const retrySnapshot = await github.snapshot(signal);
-          plan = await planWithReaders(
-            planning, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(), collisions,
-          );
-          ownedPlan = plan;
-          try {
-            await preflightPlanArchives(
-              planning, workspace.configHome, before, plan.actions, options.config.writeBack,
-            );
-          } catch {
-            stateCorrupt = true;
-            throw new RunFailure('state-corrupt', 'needs-attention');
-          }
-          applyPlanCounters(plan);
+          plan = await planFor(retrySnapshot);
           if (plan.verdict === 'guard-tripped') {
             outcome = 'needs-attention';
             reason = 'guard-tripped';
@@ -586,7 +607,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         counts.deleted = committedGithubActions.filter(action => action.kind === 'deleteOnG').length;
         const writesToObsidian = obActions(plan.actions);
         preferSaved(state, kept);
-        if (options.config.writeBack === 'on') {
+        if (writeBack() === 'on') {
           // The guards passed. Retries Obsidian already holds are settled, and the plan replaces or
           // supersedes every other one it does not leave waiting. Unconfirmed notes stay pending.
           const settled = plan.settled.filter(action => !unconfirmed.has(action.path));
@@ -605,7 +626,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           if (revision === undefined) uploads.delete(action.path);
           else uploads.set(action.path, { revision, sent: sentContent(pending) });
         }
-        if (options.config.writeBack === 'on' && writesToObsidian.length > 0) {
+        if (writeBack() === 'on' && writesToObsidian.length > 0) {
           // Saved before anything changes: a run that dies mid-upload must still know what it sent.
           await writeState();
           try {
@@ -662,11 +683,6 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
             delete state.pendingWriteBack[action.path];
             unconfirmed.delete(action.path);
           }
-          // The upload also re-spelled or removed these names; say so in the run that did it.
-          const planned = actionPaths(writesToObsidian);
-          for (const name of decomposed) {
-            if (!planned.has(name) && isApprovedPath(secrets.policy, name)) unconfirmed.add(name);
-          }
           reportConflicts(plan);
           counts.writtenBack = writesToObsidian.filter(action =>
             action.kind === 'createOnO' || action.kind === 'updateOnO').length;
@@ -675,7 +691,10 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         applyBaseActions(state, plan.actions);
         state.initialized = true;
         const planReason = statusReason(plan);
-        if (plan.verdict === 'needs-attention' || unconfirmed.size > 0) {
+        if (paused.length > 0) {
+          outcome = 'needs-attention';
+          reason = 'upload-paused';
+        } else if (plan.verdict === 'needs-attention' || unconfirmed.size > 0) {
           outcome = 'needs-attention';
           reason = planReason ?? (unconfirmed.size > 0 ? 'conflict' : undefined);
         } else {
@@ -723,7 +742,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         state.consecutiveFailures = Math.max(state.consecutiveFailures, consecutiveFailures) + 1;
         consecutiveFailures = state.consecutiveFailures;
       }
-      if (!signal.aborted && !leaseLost) {
+      if (!signal.aborted && !leaseLost && !unsaved) {
         try { await writeState(); }
         catch {
           reason = 'upload-failed';

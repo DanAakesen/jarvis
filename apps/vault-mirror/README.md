@@ -36,7 +36,8 @@ runs `.github/scripts/vault_mirror_probe.py` when that deploy applied
 infrastructure or the previous release was not accepted (a backend-only deploy
 after an accepted release skips it with a notice): it verifies the ten-minute
 schedule, waits for a fresh terminal execution and prints only the runner's
-fixed-count terminal JSON. An ordinary `needs-attention` is a warning, but
+fixed-count terminal JSON. An ordinary `needs-attention` (`conflict`,
+`secret-match` or `upload-paused`) is a warning, but
 `guard-tripped` is a readiness failure because the all-or-nothing plan applied
 nothing. No execution, configuration drift, `failed` or missing logs also
 fails readiness. It starts no job and changes no secret, policy or state.
@@ -358,23 +359,35 @@ server's own record in `pending_files` of a copy of `state.db` and runs
 `pull-only` there. Both use the pinned version's schema; the run fails
 `pull-failed` if they cannot be used.
 
-Among names present at a run's pull, one change cannot be held back. The CLI keys
-local files in composed (NFC) form, so any upload deletes a name the server holds
-decomposed (NFD), even with `VAULT_MIRROR_MAX_DELETES` 0, and re-creates it
-composed unless the server also holds that spelling. Its only exclusion matches
-folders, not files, and a skipped folder is sent by the next upload that includes
-it.
+The pinned CLI keeps each path under a composed (NFC) name with plain spaces. An
+upload therefore renames a server name that holds decomposed letters or a
+non-breaking space (U+00A0, U+202F), even for a single note or folder, and
+deletes anything below a hidden (dot) folder, which its local scan skips,
+whatever `VAULT_MIRROR_MAX_DELETES` says. Its only exclusion matches folders.
+So while such a name is in a synced folder, or a waiting write would create one,
+nothing is uploaded: the run plans Obsidian writes as `dry-run` does. Pulls and
+GitHub changes continue, waiting writes and deletes stay waiting, guards and
+limits are unchanged, and the status is `needs-attention` / `upload-paused` with
+those names first in `conflictPaths`. Nothing is reported when nothing is waiting
+for Obsidian. Deleting such a note, when no other name is affected, is an
+ordinary delete and is sent. Uploads resume on the first run after the name is
+renamed or removed in Obsidian. A listed name can look normal; give it a new
+name, since a phone may treat retyping the same one as no change.
 
-A name the server holds in both spellings at the pull is a path collision:
-neither text is written to Git or Obsidian, and only the composed copy is shown
-to the upload, so its text is unchanged. The upload still removes the decomposed
-note. The runner keeps that text only when the pull kept both files; otherwise
-neither the runner nor Git has it. Obsidian documents version history, which has
-not been checked for this vault. A second spelling that arrives after the pull
-gets none of this: the upload can replace the composed text with it in a run that
-reports `ok`. A run lists the notes present at its pull that its upload removed
-or re-spelled without planning to. A file and a folder whose names differ only in
-form stop the pull itself (`pull-failed`), as before. The production job has run
+The CLI's pull also mishandles these names: it can merge two server files it keys
+alike, and misses renames and deletions of ones it spells differently. For names
+a pull changed, the runner rebuilds its copy from the server record, one file per
+name in each download. If that fails, the run fails `pull-failed` without saving
+state, so the next run pulls the changes again. Names the server holds twice, by
+the CLI's comparison, are path collisions, written to neither Git nor Obsidian.
+
+A name that reaches the server after the run's pull is not protected: the upload
+can re-spell it, or replace a composed note's text with that of its decomposed
+twin, in a run that reports `ok`. Git then keeps the older text and lists the
+note until it is saved again in Obsidian, after which the older text is only in
+Git history. A file and a folder whose names differ only in form stop the pull
+itself (`pull-failed`). Case-only pairs on the production file system are
+untested. The production job has run
 these interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.

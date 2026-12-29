@@ -15,6 +15,7 @@ const reasons: Record<NonNullable<VaultMirrorStatus['reason']>, string> = {
   'state-corrupt': 'The saved mirror state could not be read.',
   timeout: 'The mirror run timed out.',
   unexpected: 'The mirror run failed unexpectedly.',
+  'upload-paused': 'Uploads to Obsidian are paused because they would change a note name.',
 };
 const states = {
   'not-set-up': 'No status yet',

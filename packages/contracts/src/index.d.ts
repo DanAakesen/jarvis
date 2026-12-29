@@ -155,7 +155,7 @@ export interface VaultMirrorStatus {
   outcome: 'ok' | 'ok-noop' | 'skipped-busy' | 'needs-attention' | 'failed';
   reason?: 'auth' | 'policy-missing' | 'repo-not-private' | 'pull-failed' | 'guard-tripped'
     | 'conflict' | 'secret-match' | 'push-rejected' | 'upload-failed' | 'state-corrupt'
-    | 'timeout' | 'unexpected';
+    | 'timeout' | 'unexpected' | 'upload-paused';
   writeBack: 'dry-run' | 'on';
   approved: number;
   pushed: number;

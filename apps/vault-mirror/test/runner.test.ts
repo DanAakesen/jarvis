@@ -67,6 +67,9 @@ class World {
   failUpload?: 'drop' | 'lose-ack';
   /** A note the CLI leaves unsent while still succeeding, as it does with an oversized file. */
   skipUpload?: string;
+  /** Server changes the CLI's pull records without applying, as it does for some names it spells differently. */
+  missedByPull?: (path: string, text: string | undefined) => boolean;
+  failCopies = false;
   /** Folders Obsidian's server holds; an upload deletes those missing from the working copy. */
   folders: string[] = [];
   gitOther: object[] = [];
@@ -139,7 +142,7 @@ class World {
   private async pull(workingCopy: string): Promise<void> {
     for (const path of new Set([...Object.keys(this.server), ...Object.keys(this.seen)])) {
       const text = this.server[path];
-      if (text === this.seen[path]) continue;
+      if (text === this.seen[path] || this.missedByPull?.(path, text)) continue;
       if (text === undefined) await rm(resolve(workingCopy, ...path.split('/')), { force: true });
       else {
         await put(workingCopy, path, text);
@@ -219,7 +222,10 @@ class World {
         serverFolders: async () => this.folders,
         serverRevisions: async () =>
           new Map([...this.seenRevisions].filter(([path]) => Object.hasOwn(this.seen, path))),
-        serverCopies: async paths => new Map(paths.map(path => [path, Buffer.from(this.seen[path]!)])),
+        serverCopies: async paths => {
+          if (this.failCopies) throw new ObCommandError('pull-failed');
+          return new Map(paths.map(path => [path, Buffer.from(this.seen[path]!)]));
+        },
       }),
       afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
     };
@@ -384,18 +390,24 @@ describe('note identity', () => {
     expect(vault.treeChanges).toHaveLength(before);
   });
 
-  it('confirms writes and deletes on decomposed filenames', async () => {
+  it('confirms a delete on a decomposed filename and pauses a write to one', async () => {
     const vault = await world();
     await vault.seed({
       disk: { ...stable, [decomposed]: 'old\n', [decomposedOther]: 'remove\n' },
       git: { ...stable, [composed]: 'new\n' },
       base: { ...stable, [composed]: 'old\n', [composedOther]: 'remove\n' },
     });
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'upload-paused', writtenBack: 0, deleted: 0, pendingWriteBack: 2,
+    });
+
+    delete vault.server[decomposed];
+    vault.save(composed, 'old\n');
     expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, deleted: 1 });
     const saved = await vault.saved();
-    expect(identity(Object.keys(saved.disk), composed)).toEqual([decomposed]);
+    expect(identity(Object.keys(saved.disk), composed)).toEqual([composed]);
     expect(identity(Object.keys(saved.disk), composedOther)).toEqual([]);
-    expect(saved.disk[decomposed]).toBe('new\n');
+    expect(saved.disk[composed]).toBe('new\n');
     expect(saved.state.base[composed]?.text).toBe('new\n');
     expect(saved.state.pendingWriteBack).toEqual({});
   });
@@ -422,11 +434,19 @@ describe('note identity', () => {
       git: side === 'Git' ? target : source,
       base: { ...stable, [`${folder}/old.md`]: 'old\n' },
     });
-    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', reason: 'secret-match', skipped: 1 });
+    // Obsidian's decomposed folders pause every write to it, so only Git receives the new notes.
+    const status = (await vault.run()).status;
+    expect(status).toMatchObject({
+      outcome: 'needs-attention', reason: side === 'Git' ? 'secret-match' : 'upload-paused', skipped: 1,
+    });
     const written = side === 'Git' ? Object.fromEntries(vault.git) : (await vault.saved()).disk;
+    if (side === 'Obsidian') {
+      expect(Object.keys(written).filter(path => path.endsWith('new.md') || path.endsWith('first.md'))).toEqual([]);
+      return;
+    }
     expect(written[`${existing}/new.md`]).toBe(`${bom}new\n`);
     expect(written[`${existing}/Nouveau/deep.md`]).toBe('deep\n');
-    expect(written[`${side === 'Git' ? 'Notes/Na\u00eff' : 'Notes/Nai\u0308f'}/first.md`]).toBe('first\n');
+    expect(written['Notes/Na\u00eff/first.md']).toBe('first\n');
     expect(Object.keys(written).filter(path => path.normalize('NFC').startsWith(`${folder}/`))
       .every(path => path.startsWith(`${existing}/`))).toBe(true);
     expect((await vault.run()).status).toMatchObject({ pushed: 0, writtenBack: 0, deleted: 0, skipped: 1 });
@@ -445,27 +465,29 @@ describe('note identity', () => {
       pending: side === 'Obsidian' ? { 'Notes/Caf\u00e9/new.md': write('new\n') } : {},
     });
     expect((await vault.run()).status).toMatchObject({
-      outcome: 'needs-attention', skipped: 2, pendingWriteBack: side === 'Obsidian' ? 1 : 0,
+      outcome: 'needs-attention', skipped: 2, pendingWriteBack: side === 'Obsidian' ? 2 : 0,
+      ...(side === 'Obsidian' ? { reason: 'upload-paused' } : {}),
     });
     const saved = await vault.saved();
     const written = side === 'Git' ? Object.fromEntries(vault.git) : saved.disk;
     expect(Object.keys(written).filter(path => !(path in stable)).sort())
       .toEqual(['Notes/Cafe\u0301/a.md', 'Notes/Caf\u00e9/b.md']);
-    expect(written['Notes/Cafe\u0301/a.md']).toBe('edited\n');
+    // Writing into the decomposed folder would rename it, so the edit waits.
+    expect(written['Notes/Cafe\u0301/a.md']).toBe(side === 'Git' ? 'edited\n' : 'a\n');
     expect(saved.state.base['Notes/Caf\u00e9/new.md']).toBeUndefined();
   });
 
   it.each([
     ['deleted note survives', {}, decomposed],
-    ['second spelling appears', { [composed]: 'new\n' }, decomposed],
-  ] as const)('does not confirm an upload when a %s', async (_name, git, extra) => {
+    ['second spelling appears', { [composed]: 'new\n' }, composed],
+  ] as const)('does not confirm an upload when a %s', async (_name, git, onServer) => {
     const vault = await world();
     await vault.seed({
-      disk: { ...stable, [decomposed]: 'old\n' },
+      disk: { ...stable, [onServer]: 'old\n' },
       git: { ...stable, ...git },
       base: { ...stable, [composed]: 'old\n' },
     });
-    vault.onUpload = workingCopy => put(workingCopy, extra, 'new\n');
+    vault.onUpload = workingCopy => put(workingCopy, decomposed, 'new\n');
     expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'upload-failed' });
     const saved = await vault.saved();
     expect(saved.state.base[composed]?.text).toBe('old\n');
@@ -488,11 +510,16 @@ describe('pending retries', () => {
     expect(held.state.base[composed]?.text).toBe('stale\n');
     expect(Object.keys(held.state.pendingWriteBack)).toEqual([composed, 'Notes/Plan.md']);
 
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused', pendingWriteBack: 2 });
+    expect(Object.keys((await vault.saved()).state.pendingWriteBack)).toEqual([composed, 'Notes/Plan.md']);
+
+    delete vault.server[decomposed];
+    vault.save(composed, 'stale\n');
     await vault.run();
     expect(vault.treeChanges).toEqual([]);
     const resumed = await vault.saved();
-    expect(identity(Object.keys(resumed.disk), composed)).toEqual([decomposed]);
-    expect(resumed.disk[decomposed]).toBe('newer\n');
+    expect(identity(Object.keys(resumed.disk), composed)).toEqual([composed]);
+    expect(resumed.disk[composed]).toBe('newer\n');
     expect(resumed.state.base[composed]?.text).toBe('newer\n');
   });
 
@@ -997,35 +1024,65 @@ describe('an upload changes only what the run planned', () => {
     expect(vault.folders).toEqual(['Notes', 'Notes/Empty']);
   });
 
-  it('never drops a note the server spells decomposed, and says it was re-spelled', async () => {
+});
+
+describe('uploads pause while one would change a name', () => {
+  const nbsp = 'Notes/a\u00a0b.md';
+
+  /** Renames on Obsidian's server, as another device would. */
+  const rename = (vault: World, from: string, to: string): void => {
+    const text = vault.server[from]!;
+    delete vault.server[from];
+    vault.save(to, text);
+  };
+
+  it.each([
+    ['a decomposed note', decomposed, composed],
+    ['a non-breaking space', nbsp, 'Notes/a b.md'],
+    ['a decomposed folder', 'Notes/Cafe\u0301/only.md', 'Notes/Caf\u00e9/only.md'],
+    ['a hidden folder', 'Notes/.keep/x.md', 'Notes/kept/x.md'],
+  ])('holds an unrelated update for %s, keeps downloading, then resumes', async (_name, held, renamed) => {
     const vault = await world();
-    const notes = { ...stable, [composed]: 'body\n' };
-    await vault.seed({
-      disk: notes, git: { ...notes, 'Notes/stable-1.md': 'update\n' }, base: notes,
-      server: { ...stable, [decomposed]: 'body\n' },
+    const disk = { ...stable, [held]: 'held\n' };
+    await vault.seed({ disk, git: { ...disk, 'Notes/stable-1.md': 'jarvis\n' }, base: disk });
+    vault.onPull = async workingCopy => { await put(workingCopy, 'Notes/stable-2.md', 'phone\n'); };
+
+    const paused = (await vault.run()).status;
+    expect(paused).toMatchObject({
+      outcome: 'needs-attention', reason: 'upload-paused', pushed: 1, writtenBack: 0, pendingWriteBack: 1,
     });
-    expect((await vault.run()).status).toMatchObject({
-      outcome: 'needs-attention', reason: 'conflict', conflictPaths: [composed], writtenBack: 1,
-    });
-    expect(identity(Object.keys(vault.server), composed).map(path => vault.server[path])).toEqual(['body\n']);
+    expect(paused.conflictPaths.length).toBeGreaterThan(0);
+    expect(vault.uploads).toBe(0);
+    expect(vault.server[held]).toBe('held\n');
+    expect(vault.git.get('Notes/stable-2.md')).toBe('phone\n');
+    expect(vault.git.get('Notes/stable-1.md')).toBe('jarvis\n');
+
+    delete vault.onPull;
+    rename(vault, held, renamed);
+    expect((await vault.run()).status).toMatchObject({ writtenBack: 1, pendingWriteBack: 0 });
+    expect(vault.server['Notes/stable-1.md']).toBe('jarvis\n');
+    expect(vault.server[renamed]).toBe('held\n');
+    expect(vault.server[held]).toBeUndefined();
   });
 
-  it('uploads two spellings of a folder as one, so the CLI sees every note in it', async () => {
+  it('pauses nothing when the only such name is the note being deleted', async () => {
     const vault = await world();
-    const composedFolder = 'Notes/Caf\u00e9/plain.md';
-    const decomposedFolder = 'Notes/Cafe\u0301/only.md';
-    const notes = { ...stable, [composedFolder]: 'plain\n', [decomposedFolder]: 'only\n' };
-    await vault.seed({ disk: notes, git: { ...notes, 'Notes/stable-1.md': 'update\n' }, base: notes });
-    let sent: string[] = [];
-    vault.onUpload = async workingCopy => { sent = Object.keys(await readNotes(workingCopy)); };
-    expect((await vault.run()).status).toMatchObject({ writtenBack: 1 });
-    expect(sent.filter(path => path !== path.normalize('NFC'))).toEqual([]);
-    expect(sent).toContain('Notes/Caf\u00e9/only.md');
-    expect((await vault.saved()).disk).toEqual({ ...notes, 'Notes/stable-1.md': 'update\n' });
+    const disk = { ...stable, [nbsp]: 'bye\n' };
+    await vault.seed({ disk, git: stable, base: disk });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
+    expect(vault.server[nbsp]).toBeUndefined();
   });
 
-  it('keeps two server spellings of one note apart and sends only the composed copy', async () => {
-    // Either both spellings reached the working copy, or the CLI's pull merged them into one file.
+  it('pauses a new note whose name the upload would change', async () => {
+    const vault = await world();
+    await vault.seed({ disk: stable, git: { ...stable, [nbsp]: 'new\n' }, base: stable });
+    expect((await vault.run()).status).toMatchObject({ reason: 'upload-paused', conflictPaths: [nbsp] });
+    expect(vault.uploads).toBe(0);
+    expect(Object.keys(vault.server)).not.toContain('Notes/a b.md');
+  });
+
+  it('keeps two server spellings apart until one goes, then resumes', async () => {
+    // Either both spellings reached the working copy, or an earlier pull merged them into one file.
     const copies: Files[] = [
       { [composed]: 'composed\n', [decomposed]: 'decomposed\n' },
       { [decomposed]: 'composed\n' },
@@ -1037,18 +1094,57 @@ describe('an upload changes only what the run planned', () => {
         disk: { ...stable, ...copy }, git, base: stable,
         server: { ...stable, [composed]: 'composed\n', [decomposed]: 'decomposed\n' },
       });
-      let sent: string[] = [];
-      vault.onUpload = async workingCopy => {
-        const local = await readNotes(workingCopy);
-        sent = identity(Object.keys(local), composed).map(path => local[path]!);
-      };
       expect((await vault.run()).status).toMatchObject({
-        outcome: 'needs-attention', reason: 'conflict', conflictPaths: [composed], skipped: 1, pushed: 0,
+        reason: 'upload-paused', skipped: 1, pushed: 0, conflictPaths: expect.arrayContaining([decomposed]),
       });
-      expect(sent).toEqual(['composed\n']);
+      expect(vault.uploads).toBe(0);
       expect(vault.git).toEqual(new Map(Object.entries(git)));
-      expect((await vault.saved()).disk).toEqual({ ...stable, 'Notes/stable-1.md': 'update\n', ...copy });
+      expect((await vault.saved()).disk).toEqual({ ...stable, ...copy });
+
+      delete vault.server[decomposed];
+      expect((await vault.run()).status).toMatchObject({ writtenBack: 1, pushed: 1 });
+      expect(vault.server[composed]).toBe('composed\n');
+      expect(vault.git.get(composed)).toBe('composed\n');
+      expect(Object.keys((await vault.saved()).disk)).not.toContain(decomposed);
     }
+  });
+
+  it('applies a delete the pull missed', async () => {
+    const vault = await world();
+    const disk = { ...stable, [decomposed]: 'bye\n' };
+    await vault.seed({ disk, git: { ...stable, [composed]: 'bye\n' }, base: disk });
+    vault.missedByPull = (path, text) => text === undefined && path === decomposed;
+    delete vault.server[decomposed];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', deleted: 1 });
+    expect(identity(vault.git.keys(), composed)).toEqual([]);
+    expect(identity(Object.keys((await vault.saved()).disk), composed)).toEqual([]);
+  });
+
+  it('keeps the older text in Git while a copy the server dropped is left over', async () => {
+    const vault = await world();
+    // An upload re-spelled a name that arrived during it: the server has only the late text.
+    await vault.seed({
+      disk: { ...stable, [composed]: 'older\n', [decomposed]: 'late\n' },
+      git: { ...stable, [composed]: 'older\n' }, base: { ...stable, [composed]: 'older\n' },
+      server: { ...stable, [composed]: 'late\n' },
+    });
+    expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', skipped: 1, pushed: 0 });
+    expect(vault.git.get(composed)).toBe('older\n');
+
+    vault.save(composed, 'saved again\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1 });
+    expect(vault.git.get(composed)).toBe('saved again\n');
+  });
+
+  it('saves nothing when it cannot repair the copy, so the change is pulled again', async () => {
+    const vault = await world();
+    await vault.seed({ disk: stable, git: stable, base: stable });
+    vault.save(decomposed, 'phone\n');
+    vault.missedByPull = path => path === decomposed;
+    vault.failCopies = true;
+    const archive = vault.archive;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'pull-failed', pushed: 0 });
+    expect(vault.archive).toBe(archive);
   });
 });
 

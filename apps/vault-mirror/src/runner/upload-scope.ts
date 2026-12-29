@@ -19,8 +19,7 @@ export function serverByName(files: ReadonlyMap<string, string>): Map<string, { 
  * each server file or folder missing locally. Only the `planned` notes may change, so every other difference is
  * hidden behind the server's own copy for the upload. Returns what puts the working copy back afterwards.
  *
- * One change cannot be hidden: the CLI deletes a name the server holds decomposed, and re-creates it composed
- * unless the server already holds that spelling too.
+ * A name the CLI would change cannot be hidden; the run does not upload while one exists.
  */
 export async function holdUnplanned({ workingCopy, obsidian, excluded, planned, beforeWrite }: {
   workingCopy: string;
