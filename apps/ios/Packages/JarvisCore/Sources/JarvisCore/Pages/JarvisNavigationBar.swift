@@ -93,6 +93,12 @@ public struct JarvisNavigationBar: Equatable, Sendable {
     public var pins: [JarvisDestination] { slots.compactMap(\.pin) }
     public var isFull: Bool { pins.count >= Self.maximumPins }
 
+    /// The pages More lists: `order` without the pins, so each page is found in exactly one place, here or in More.
+    public func morePages(in order: [JarvisDestination]) -> [JarvisDestination] {
+        let pins = self.pins
+        return order.filter { !pins.contains($0) }
+    }
+
     public func moving(_ slot: JarvisNavigationSlot, to index: Int) -> JarvisNavigationBar {
         guard let from = slots.firstIndex(of: slot) else { return self }
         var next = self

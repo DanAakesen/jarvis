@@ -21,6 +21,26 @@ final class JarvisWheelStartTests: XCTestCase {
         XCTAssertEqual(JarvisWheelStart.middle(of: order) { $0.isNavigable }, .health)
     }
 
+    func testAPinnedMiddleTitleIsNotWhereTheWheelOpens() {
+        let order: [JarvisDestination] = [
+            .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
+        ]
+        XCTAssertEqual(JarvisWheelStart.middle(of: order.filter { $0 != .health }) { $0.isNavigable }, .mail)
+    }
+
+    func testTheLineKeepsItsTitleOrTakesTheOneThatMovesIntoItsPlace() {
+        let order = [1, 2, 3, 4, 5]
+        func keeping(_ item: Int, in listed: [Int]) -> Int? {
+            JarvisWheelStart.keeping(item, in: listed, of: order) { $0 != 4 }
+        }
+        XCTAssertEqual(keeping(2, in: [1, 2, 3]), 2)
+        // A disabled title already on the line stays there.
+        XCTAssertEqual(keeping(4, in: [3, 4, 5]), 4)
+        // Pinned: the next enabled one, past a disabled one, else the one before.
+        XCTAssertEqual(keeping(3, in: [1, 2, 4, 5]), 5)
+        XCTAssertEqual(keeping(5, in: [1, 2, 3, 4]), 3)
+    }
+
     func testMailTakesTheOldestPinOnceAndStaysUnpinnedAfterDanRemovesIt() {
         func bar(_ raw: String) -> JarvisNavigationBar {
             JarvisNavigationBar(raw, pinnable: [.calendar, .notes, .mail])
