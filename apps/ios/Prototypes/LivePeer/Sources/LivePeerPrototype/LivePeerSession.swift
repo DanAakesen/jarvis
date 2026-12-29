@@ -1697,11 +1697,12 @@ public final class LivePeerSession {
 
     private func finish(_ end: LiveEnd, keeping: Keeping = .none, continuing: String? = nil) {
         guard phase == .connecting || acceptsAudio else { return }
-        // Set before the end is reported, so whoever hears it knows whether the next start is a return. A call that took
-        // the place of a return still being set up may be running, so the next start only asks to return.
-        let replacedReturn = end.reason == "replaced" ? returningTo : nil
+        // Set before the end is reported, so whoever hears it knows whether the next start is a return. A call that was
+        // live, or a return still being set up, keeps its conversation when another call replaces it: that call may be
+        // running, so the next start only asks to return. A new call that never opened has none.
+        let replaced = end.reason == "replaced" && (identity != nil || returningTo != nil) ? knownSession : nil
         continuationID = end.reconnectable
-            ? nil : continuing ?? replacedReturn ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
+            ? nil : continuing ?? replaced ?? (Self.endsContinuedAfter.contains(end.reason) ? knownSession : nil)
         // A new call that never opened decides nothing about the conversation saved before it, unless Dan ended it.
         if end.reason == .hangup || identity != nil || returningTo != nil {
             recovery?.save(continuationID ?? (end.reconnectable ? knownSession : nil))

@@ -854,7 +854,7 @@ final class LiveEntryTests: XCTestCase {
 
     func testOnlyAnEndThatLetsTheNextStartBeANewCallForgetsTheSavedConversation() async throws {
         for (reason, kept) in [("session_lost", true), ("failed", true), ("shutdown", true), ("socket", true),
-                               ("replaced", false), ("revoked", false), ("content", false), ("end", false)] {
+                               ("replaced", true), ("revoked", false), ("content", false), ("end", false)] {
             let recovery = saved()
             let rig = EntryRig(recovery: recovery)
             let task = rig.start()
@@ -1163,9 +1163,9 @@ final class LiveEntryTests: XCTestCase {
         }
     }
 
-    func testOnlyAnEndDanOrAnotherDeviceMadeLetsTheNextStartBeANewCall() async throws {
-        for (reason, continues) in [("session_lost", true), ("failed", true), ("shutdown", true),
-                                    ("replaced", false), ("revoked", false), ("content", false), ("end", false)] {
+    func testOnlyAnEndDanMadeLetsTheNextStartBeANewCall() async throws {
+        for (reason, continues) in [("session_lost", true), ("failed", true), ("shutdown", true), ("replaced", true),
+                                    ("revoked", false), ("content", false), ("end", false)] {
             let rig = await EntryRig.live()
             rig.sockets[0].push(HostFrames.ended(reason))
             await rig.until("ended") { rig.session.phase == .ended }
@@ -1262,7 +1262,7 @@ final class LiveEntryTests: XCTestCase {
         rig.releaseHangupWait()
     }
 
-    func testAnotherDevicesReplacementEndsThisCallForGoodAndNothingReopens() async {
+    func testAReplacedCallNeverReopensByItselfAndDansNextStartOnlyReturns() async {
         let rig = await EntryRig.live()
         rig.sockets[0].push(HostFrames.ended("replaced"))
         await rig.until("ended") { rig.session.phase == .ended }
@@ -1272,6 +1272,26 @@ final class LiveEntryTests: XCTestCase {
         await drain()
         XCTAssertEqual(rig.sockets.count, 1, "a replaced call is never reopened")
         XCTAssertEqual(rig.medias.count, 1)
+
+        // Dan's Start asks for the same conversation only while no call runs; the other call is never replaced.
+        rig.checksIdle = true
+        let (returning, task) = await refusedReturn(rig)
+        XCTAssertEqual(returning.sentObject(0)["jarvisSessionId"] as? String, "js-1")
+        let checked = await checkedSocket(rig, after: returning)
+        XCTAssertEqual(checked.sentObject(0)["onlyIfIdle"] as? Bool, true)
+        checked.push(HostFrames.refused("denied", "call_active"))
+        await task.value
+        XCTAssertEqual(rig.session.continuableConversationID, "js-1")
+        XCTAssertEqual(rig.sockets.count, 3)
+
+        // A new call replaced before it opened has no conversation to return to.
+        let fresh = EntryRig()
+        let starting = fresh.start()
+        let socket = await fresh.untilSocket()
+        await fresh.untilSent(1, on: socket)
+        socket.push(HostFrames.refused("denied", "replaced"))
+        await starting.value
+        XCTAssertNil(fresh.session.continuableConversationID)
     }
 
     func testAnEndNamingAnotherGrantIsNotThisCallsEnd() async {
