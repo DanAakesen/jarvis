@@ -109,6 +109,8 @@ struct JarvisChatScreen: View {
     private let voiceModel: VoiceScreenModel?
     let onNavigate: (JarvisDestination) -> Void
     @Binding private var handoff: JarvisChatHandoff?
+    /// Mail's own name for a selected email, for the screen only.
+    private let mailName: @MainActor (JarvisMailSelection) -> String?
     @EnvironmentObject private var navigation: JarvisNavigationModel
     private let dictationClient: JarvisClient?
     private let screenShareBridge = VoiceScreenShareBridge()
@@ -146,6 +148,7 @@ struct JarvisChatScreen: View {
         turnRecovery: JarvisChatTurnRecoveryStore? = nil,
         sessionEpoch: Int = 0,
         handoff: Binding<JarvisChatHandoff?> = .constant(nil),
+        mailName: @escaping @MainActor (JarvisMailSelection) -> String? = { _ in nil },
         onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in },
         onNavigate: @escaping (JarvisDestination) -> Void
     ) {
@@ -173,6 +176,7 @@ struct JarvisChatScreen: View {
         self.voiceFixture = voiceFixture
         self.onNavigate = onNavigate
         _handoff = handoff
+        self.mailName = mailName
         _warmOpenOrchestrator = State(initialValue: ChatWarmOpenOrchestrator(
             initialReplyRevision: replyOpenRevision,
             initialProactiveRevision: proactiveOpenRevision
@@ -1011,6 +1015,14 @@ struct JarvisChatScreen: View {
                                 ? "Message from your call, not sent again: \(preview)"
                                 : "Message Retry sends: \(preview)"
                         )
+                    if let selection = model.retrySelection, let email = mailName(selection) {
+                        Text(email)
+                            .font(JarvisFont.font(size: JarvisChatThreadMetrics.metaSize))
+                            .foregroundStyle(design.palette.inkMuted)
+                            .lineLimit(2)
+                            .jarvisPadding(.horizontal, .large)
+                            .accessibilityLabel("About the email: \(email)")
+                    }
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }

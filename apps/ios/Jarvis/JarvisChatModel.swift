@@ -1755,6 +1755,9 @@ final class JarvisChatModel: ObservableObject {
 
     var hasRetryCandidate: Bool { retryCandidate != nil }
 
+    /// The email that request is about, so the screen can name it beside words that read the same.
+    var retrySelection: JarvisMailSelection? { isSessionValid ? retryCandidate?.press?.mailSelection : nil }
+
     /// True when Retry would send a kept request, a message that is apart from the draft and from any failed request.
     var retryCandidateIsKept: Bool { failedTurn == nil && !keptRequests.isEmpty }
 
