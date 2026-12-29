@@ -101,6 +101,7 @@ import type { PiAuth } from './auth/pi-credential.js';
 import { ChatBlockBuffer } from './core/chat-blocks.js';
 import { WorkContext } from './core/work-context.js';
 import { DraftHandoffs } from './core/draft-handoff.js';
+import type { CallPresence } from './core/call-presence.js';
 import { NativeResultBuffer } from './core/native-results.js';
 
 export interface BuildAppOptions {
@@ -156,6 +157,8 @@ export interface BuildAppOptions {
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
   readonly usageStore?: UsageStore;
+  /** Which of Dan's calls are running, across processes; absent without a database. */
+  readonly callPresence?: CallPresence;
   /** Azure bill and GitHub limits for Usage (#2300); absent answers "not connected". */
   readonly usageBilling?: UsageBilling;
   readonly backgroundJobStore?: BackgroundJobStore;
@@ -250,6 +253,7 @@ declare module 'fastify' {
     credentialStatusStore: CredentialStatusStore | null;
     renewCodexCredential: (() => ReturnType<typeof runCodexRenewalOnce>) | null;
     usageStore: UsageStore | null;
+    callPresence: CallPresence | null;
     nowFeedStore: NowFeedStore | null;
     nowEventHub: NowFeedEventHub;
     jarvisActivityHub: JarvisActivityHub;
@@ -503,6 +507,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);
   app.decorate('usageStore', options.usageStore ?? null);
+  app.decorate('callPresence', options.callPresence ?? null);
   app.decorate('usageBilling', options.usageBilling ?? null);
   if (options.usageBilling) app.addHook('onClose', () => options.usageBilling!.close());
   app.decorate('conversationStore', options.conversationStore ?? null);

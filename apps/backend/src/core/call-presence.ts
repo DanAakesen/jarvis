@@ -1,0 +1,99 @@
+import { createHash } from 'node:crypto';
+import type { SettingsStore } from './settings.js';
+
+/*
+ * Which of Dan's calls are running, and the Live conversation a recovery may continue (#2910). A call holds its presence for as
+ * long as it runs, and the database drops it when the holding process dies, so "no call is running" is read across processes and
+ * never guessed from a timeout.
+ */
+
+export interface CallPresenceHold {
+  release(): Promise<void>;
+  /** Whether no other call of the owner is registered now. */
+  alone(): Promise<boolean>;
+}
+
+export interface CallPresence {
+  /**
+   * Registers one running call of `owner`. With `onlyIfIdle` it registers only when no call of the owner is registered anywhere,
+   * otherwise `busy`. Rejects when that cannot be established.
+   */
+  enter(owner: string, onlyIfIdle: boolean): Promise<CallPresenceHold | 'busy'>;
+}
+
+const RETRY_MS = 5_000;
+
+/** The presence of an ordinary call: it never delays or fails the call, and is tried again while the call runs. */
+export function holdCallPresence(
+  presence: CallPresence | null | undefined, owner: string, failed: (error: unknown) => void,
+): Pick<CallPresenceHold, 'release'> {
+  let held: CallPresenceHold | undefined;
+  let released = false;
+  let retry: NodeJS.Timeout | undefined;
+  let entering = Promise.resolve();
+  const enter = (from: CallPresence): void => {
+    entering = from.enter(owner, false).then(async result => {
+      if (result === 'busy') return;
+      if (released) await result.release();
+      else held = result;
+    }).catch(error => {
+      failed(error);
+      if (released) return;
+      retry = setTimeout(() => enter(from), RETRY_MS);
+      retry.unref?.();
+    });
+  };
+  if (presence) enter(presence);
+  return {
+    async release() {
+      released = true;
+      clearTimeout(retry);
+      await entering;
+      const current = held;
+      held = undefined;
+      await current?.release().catch(failed);
+    },
+  };
+}
+
+/** The latest Live call on one device kind, kept so a recovery after a restart can tell whose conversation it may continue. */
+export interface RecoverableCall {
+  readonly jarvisSessionId: string;
+  /** The login that held it, hashed: only the same one continues it. */
+  readonly login: string;
+  /** Dan ended it, so it is not continued. */
+  readonly ended: boolean;
+}
+
+export interface CallRecovery {
+  read(owner: string, scope: string): Promise<RecoverableCall | undefined>;
+  write(owner: string, scope: string, record: RecoverableCall): Promise<void>;
+  /** Marks the recorded conversation ended, if it is still that one. */
+  end(owner: string, scope: string, jarvisSessionId: string): Promise<void>;
+}
+
+export const loginOf = (ownerSessionId: string | undefined): string =>
+  createHash('sha256').update(ownerSessionId ?? '').digest('hex');
+
+/** The records as internal settings rows, which no settings route returns. Nothing without a store that can compare and write. */
+export function createCallRecovery(settings: SettingsStore | null | undefined): CallRecovery | undefined {
+  if (!settings?.readInternal || !settings.writeInternal || !settings.compareAndWriteInternal) return undefined;
+  const key = (scope: string) => `voice.live.recovery.${scope}`;
+  const parse = (raw: string | undefined, owner: string): RecoverableCall | undefined => {
+    if (raw === undefined) return undefined;
+    const value = JSON.parse(raw) as Partial<RecoverableCall> & { owner?: unknown };
+    if (value.owner !== owner || typeof value.jarvisSessionId !== 'string' || typeof value.login !== 'string' ||
+        typeof value.ended !== 'boolean') return undefined;
+    return { jarvisSessionId: value.jarvisSessionId, login: value.login, ended: value.ended };
+  };
+  return {
+    read: async (owner, scope) => parse(await settings.readInternal!(key(scope)), owner),
+    write: (owner, scope, record) => settings.writeInternal!(key(scope), JSON.stringify({ owner, ...record })),
+    async end(owner, scope, jarvisSessionId) {
+      const raw = await settings.readInternal!(key(scope));
+      const current = parse(raw, owner);
+      if (current?.jarvisSessionId !== jarvisSessionId || current.ended) return;
+      await settings.compareAndWriteInternal!(key(scope), raw, JSON.stringify({ owner, ...current, ended: true }));
+    },
+  };
+}

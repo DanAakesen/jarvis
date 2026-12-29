@@ -79,7 +79,7 @@ export const savePressReplies = (world: ParityWorld) => {
   // Deliberately no dedupe here. A second answer write must fail the test.
   world.store.addTypedAnswer = async input => {
     const message = await world.store.addMessage({ sessionId: input.sessionId, role: 'jarvis', text: input.text,
-      model: input.model, replyToTurnId: input.requestMessageId });
+      model: input.model, replyToTurnId: input.requestMessageId, ...(input.interrupted ? { interrupted: true } : {}) });
     if (!message) throw new Error('Missing session');
     return { status: 'stored', message };
   };
@@ -205,6 +205,8 @@ export interface GrantFacts {
 export interface ParityWorld {
   /** The Live provider fake, the only server of this world that is reached through `fetch`; unset without `live`. */
   readonly liveOrigin: string | undefined;
+  /** Makes the Live provider's next session create answer with `status`. */
+  failNextLiveCreate(status: number): void;
   readonly app: ReturnType<typeof buildApp>;
   readonly store: MemoryConversationStore;
   readonly piStore: ReturnType<typeof createMemoryPiStore>;
@@ -247,7 +249,8 @@ export interface ParityWorld {
   };
   openVoice(options?: { readonly scope: 'iphone' | 'windows' }): Promise<VoiceCall>;
   /** Needs `live: true`. */
-  openLive(scopeOrResume?: string): Promise<LiveCall>;
+  /** A Live call; `recover` returns to `scopeOrResume` with `onlyIfIdle`, resolving whether it got a call or a refusal. */
+  openLive(scopeOrResume?: string, recover?: boolean): Promise<LiveCall>;
   grantFacts(): GrantFacts[];
   piTurnLogs(): Array<Record<string, unknown>>;
   close(): Promise<void>;
@@ -889,7 +892,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     };
   }
 
-  async function openLive(scopeOrResume = 'iphone'): Promise<LiveCall> {
+  async function openLive(scopeOrResume = 'iphone', recover = false): Promise<LiveCall> {
     const scope = scopeOrResume === 'windows' ? 'windows' : 'iphone';
     const resume = scopeOrResume === scope ? undefined : scopeOrResume;
     if (!liveService) throw new Error('openLive needs a world created with live: true');
@@ -900,7 +903,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     });
     cleanups.push(async () => { device.close(); });
     await until(() => device.state() === 'entry', 'the Live entry frame');
-    device.offer(liveOffer, resume ? { resume } : {});
+    device.offer(liveOffer, resume ? { resume, ...(recover ? { onlyIfIdle: true as const } : {}) } : {});
     await until(() => device.state() === 'live', 'jarvis.live.ready');
     const providerSession = liveService.sessionIds().at(-1)!;
     await until(() => liveService.attached(providerSession), 'the Live sideband');
@@ -970,7 +973,8 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   }
 
   Object.assign(world, {
-    liveOrigin: liveService?.baseUrl, app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
+    liveOrigin: liveService?.baseUrl, failNextLiveCreate: (status: number) => liveService!.failNextCreate({ status }),
+    app, store, piStore, gateway, voiceAgent: tapped, foundry, logs, activity, begun, grants, usage, googleCalls, replyPushes, taps, persona, daily, today, tomorrow,
     registrySize: () => registry.size, mcp, chat, openVoice, openLive,
     grantFacts: (): GrantFacts[] => grants.map(grant => ({
       ownerObjectId: grant.ownerObjectId, sessionId: grant.sessionId, messageId: grant.messageId,

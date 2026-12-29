@@ -90,6 +90,12 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
       }
       return true;
     },
+    async reopenSession(sessionId) {
+      const index = sessions.findIndex(session => session.id === sessionId && session.channel === 'voice');
+      if (index === -1) return false;
+      sessions[index] = { ...sessions[index]!, endedAt: null };
+      return true;
+    },
     async readSubmission(owner, id) { return receipts.get(owner + ':' + id) ?? null; },
     async addMessage(input) {
       const session = sessions.find(candidate => candidate.id === input.sessionId);

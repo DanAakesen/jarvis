@@ -277,6 +277,8 @@ export interface ConversationStore {
     /** Opt in only after a clean provider-confirmed voice terminal. Defaults to false. */
     readonly allowWallClockFallback?: boolean;
   }): Promise<boolean>;
+  /** Makes an ended voice conversation current again for a recovered call; false when there is no such conversation. */
+  reopenSession?(sessionId: string): Promise<boolean>;
   /** Upserts the window in the voice session that owns the authoritative user turn. */
   saveVoiceWindow?(
     owner: string,
@@ -358,6 +360,8 @@ export interface ConversationStore {
     readonly text: string;
     readonly model: string | null;
     readonly language?: ConversationLanguage;
+    /** The reply stands for one a lost connection cut off: History shows it as unfinished, and it is still the press's one reply. */
+    readonly interrupted?: boolean;
   }): Promise<TypedAnswerResult>;
   /**
    * Records, once, that a freshly stored typed Voice press was never handed to the model. Only the press's first writer may call it,

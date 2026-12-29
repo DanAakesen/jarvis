@@ -28,6 +28,9 @@ import {
   type LiveStopLinkFactory,
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
+import {
+  createCallRecovery, holdCallPresence, loginOf, type CallPresence, type CallPresenceHold, type CallRecovery,
+} from '../core/call-presence.js';
 import { interruptedTurn, tellInterrupted, type LiveSpokenRequest } from './live-interrupted.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
 import type { VoiceFrameCaptioner } from './iphone-vision.js';
@@ -434,6 +437,10 @@ export interface LiveEntryHostOptions {
    * Absent: nothing is recorded.
    */
   readonly usage?: LiveUsageSink;
+  /** Told after the host itself writes a History line, so open Chats read it. */
+  readonly messagesChanged?: () => void;
+  /** Dan's running calls and the conversation a recovery may continue; absent without a database (#2910). */
+  readonly calls?: () => { readonly presence: CallPresence | null | undefined; readonly records: CallRecovery | undefined } | undefined;
 }
 
 type LiveEntryLog = Pick<FastifyBaseLogger, 'info' | 'warn'>;
@@ -493,10 +500,11 @@ const safeFailure = (error: unknown): string => (error instanceof Error ? error.
 
 type EndReason =
   | 'end' | 'hangup' | 'content' | 'replaced' | 'revoked' | 'shutdown' | 'failed' | 'refused' | 'invalid' | 'typed' | 'socket' | 'session_lost'
-  | 'provider_unavailable';
+  | 'provider_unavailable' | 'not_idle';
 
-// A lost connection or a provider that could not serve a return, never anyone's decision: the conversation waits for Dan's return.
-const RETAINABLE: ReadonlySet<EndReason> = new Set<EndReason>(['socket', 'session_lost', 'provider_unavailable']);
+// A lost connection, a provider that could not serve a return or a recovery another call overtook, never anyone's decision: the
+// conversation waits for Dan's return.
+const RETAINABLE: ReadonlySet<EndReason> = new Set<EndReason>(['socket', 'session_lost', 'provider_unavailable', 'not_idle']);
 
 // A reason the client is told about with `jarvis.live.ended`. A refused offer already said so, and a gone socket cannot hear.
 const NOTIFIED: ReadonlySet<EndReason> = new Set<EndReason>(['end', 'hangup', 'content', 'replaced', 'revoked', 'shutdown', 'failed', 'session_lost']);
@@ -518,6 +526,7 @@ const CLOSE: Readonly<Record<EndReason, readonly [number, string]>> = {
   socket: [1000, 'Socket closed'],
   session_lost: [1000, 'Live ended'],
   provider_unavailable: [1000, 'Live refused'],
+  not_idle: [1000, 'Live refused'],
 };
 const CONTROL_TYPES: ReadonlySet<string> = new Set(['jarvis.live.stop', 'jarvis.live.share', 'jarvis.live.hangup']);
 const TYPED = 'jarvis.voice.input_text';
@@ -650,6 +659,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
   // Writes of what a lost connection cut off still under way; a conversation is not ended under one.
   const notices = new Set<Promise<unknown>>();
+  // Presence of ended calls still being released, awaited before a recovery asks whether anything runs.
+  const releases = new Set<Promise<void>>();
 
   const endRetained = async (): Promise<void> => {
     const retained = slot.retained;
@@ -703,6 +714,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let opening = false;
     let openingSdp: string | undefined;
     let openingVideo: OfferVideo | undefined;
+    let openingIdle: unknown;
     let transport: LiveTransport | undefined;
     // The Live usage hook for this call's grant. Its writes outlive the call (a close receipt and an orphan close arrive after it).
     let usageRecorder: ReturnType<typeof createLiveUsageRecorder> | undefined;
@@ -729,6 +741,19 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     let returned = false;
     // True once a `ready` went out: the client then knows the conversation and may return to it.
     let readySent = false;
+    // This call's presence among Dan's running calls, and the recovery record it keeps (#2910).
+    let presence: CallPresenceHold | Omit<CallPresenceHold, 'alone'> | undefined;
+    // A recovery's presence, which must still be alone when its grant is given.
+    let idleCheck: CallPresenceHold | undefined;
+    let recorded = false;
+    let records = Promise.resolve();
+    const recordCall = (write: (to: CallRecovery) => Promise<void>): void => {
+      const to = options.calls?.()?.records;
+      if (!to) return;
+      records = records.then(() => write(to)).catch(error => {
+        log.warn({ where: 'record', failure: safeFailure(error) }, 'voice.call_presence_failed');
+      });
+    };
     // True when the call that replaces this one is taking its conversation over, so this call does not end it.
     let handedOver = false;
     // Dan hung this call up. It stays ended even when the ended session refused the frame and the call is lost afterwards.
@@ -1040,6 +1065,22 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link and runs
       // are closed above and are never carried over.
       if (retain) slot.retained = { ...own!, store, log };
+      // Only a deliberate end stops a recovery from going on in the conversation: a loss or a failed rejoin does not.
+      const deliberate = hungUp || reason === 'end' || reason === 'hangup' || reason === 'content' || reason === 'revoked' ||
+        reason === 'invalid' || (reason === 'replaced' && !handedOver);
+      if (deliberate && own) {
+        const ended = own.id;
+        recordCall(to => to.end(ownerKey, scope, ended));
+      }
+      // Presence is held until this call has written what it writes, so a recovery never runs beside it or reads an older record.
+      const holding = presence;
+      presence = undefined;
+      if (holding) {
+        const written = records;
+        const released = Promise.allSettled([teardown, written]).then(() => holding.release()).catch(() => undefined);
+        releases.add(released);
+        void released.finally(() => releases.delete(released));
+      }
       if (reason !== 'socket') {
         try {
           if (NOTIFIED.has(reason)) {
@@ -1184,9 +1225,34 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       if (finished) return;
       if (seq !== connectSeq) return;
       inFlightSdp = undefined;
+      const check = idleCheck;
+      if (result.status === 'ready' && check) {
+        // Another process may have started a call since this recovery was let in: then it is refused, not run beside it.
+        let alone: boolean | undefined;
+        try {
+          alone = await check.alone();
+        } catch (error) {
+          log.warn({ where: 'recovery_grant', failure: safeFailure(error) }, 'voice.call_presence_failed');
+        }
+        if (finished || seq !== connectSeq) return;
+        idleCheck = undefined;
+        if (!alone) {
+          const reason = alone === false ? 'call_active' : 'call_state_unknown';
+          log.info({ outcome: 'denied', reason }, 'voice.live_entry.offer');
+          send({ type: 'jarvis.live.refused', status: 'denied', reason });
+          finish('not_idle');
+          return;
+        }
+      }
       if (result.status === 'ready') {
         log.info({ outcome: 'ready', epoch: result.epoch, video: result.video, videoDirection: result.videoDirection }, 'voice.live_entry.offer');
         readySent = true;
+        if (!recorded) {
+          recorded = true;
+          recordCall(to => to.write(ownerKey, scope, {
+            jarvisSessionId: result.jarvisSessionId, login: loginOf(connection.ownerSessionId), ended: false,
+          }));
+        }
         // The session, the grant and the epoch are the broker's own, on a first connect and on every resume.
         send({
           type: 'jarvis.live.ready',
@@ -1212,11 +1278,52 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
 
     // The one answer to an offer that asks to return to a conversation this host cannot hand back: the entry stays open, nothing was
     // created, replaced or ended, and Dan's client decides whether a NEW call is what he wants. It never starts one by itself.
-    const denyReturn = () => {
+    const denyReturn = (reason: 'conversation_unavailable' | 'call_active' | 'call_state_unknown' = 'conversation_unavailable') => {
       opening = false;
       openingSdp = undefined;
-      log.info({ outcome: 'denied', reason: 'conversation_unavailable' }, 'voice.live_entry.offer');
-      send({ type: 'jarvis.live.refused', status: 'denied', reason: 'conversation_unavailable' });
+      log.info({ outcome: 'denied', reason }, 'voice.live_entry.offer');
+      send({ type: 'jarvis.live.refused', status: 'denied', reason });
+    };
+
+    const canRecover = () => {
+      const calls = options.calls?.();
+      return !!(calls?.presence && calls.records && store.reopenSession);
+    };
+
+    // A recovery starts only where no call of Dan's runs anywhere, in a conversation this login lost. Idle is proven first, so
+    // `conversation_unavailable`, after which a client may start a new call, is never said while another call runs. It holds the
+    // presence it proved that with, and replaces nothing.
+    const claimIdle = async (wanted: string, retained: boolean): Promise<'call_active' | 'call_state_unknown' | 'conversation_unavailable' | undefined> => {
+      if (slot.active) return 'call_active';
+      const calls = options.calls!()!;
+      let held: CallPresenceHold | undefined;
+      try {
+        await Promise.allSettled([...releases]);
+        const entered = await calls.presence!.enter(ownerKey, true);
+        if (entered === 'busy') return 'call_active';
+        held = entered;
+        // A call that began here while this one asked goes first.
+        const refuse = async (reason: 'call_active' | 'conversation_unavailable') => {
+          await held!.release();
+          return reason;
+        };
+        if (finished || slot.active) return await refuse('call_active');
+        if (!retained) {
+          const record = await calls.records!.read(ownerKey, scope);
+          if (!record || record.ended || record.jarvisSessionId !== wanted || record.login !== loginOf(connection.ownerSessionId)) {
+            return await refuse('conversation_unavailable');
+          }
+        }
+        if (!await store.reopenSession!(wanted)) return await refuse('conversation_unavailable');
+        if (finished || slot.active) return await refuse('call_active');
+        presence = held;
+        idleCheck = held;
+        return undefined;
+      } catch (error) {
+        await held?.release().catch(() => undefined);
+        log.warn({ where: 'recovery', failure: safeFailure(error) }, 'voice.call_presence_failed');
+        return 'call_state_unknown';
+      }
     };
 
     // The one answer to an offer whose Windows origin the host could not verify (no such app session of this owner, a tab that is gone
@@ -1277,6 +1384,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       verified: VerifiedOfferContext | undefined,
       video: OfferVideo,
       named: { readonly briefing: OfferBriefing; readonly port: LiveHomeBriefingPort } | undefined,
+      onlyIfIdle: boolean,
     ): Promise<void> => {
       try {
         // Home is asked before anything is created, replaced or ended, so a card that is gone leaves a call this owner already has as it
@@ -1290,7 +1398,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           }
         }
         const source = wanted === undefined ? undefined : claimReturn(wanted);
-        if (wanted !== undefined && source === undefined) {
+        // Dan's own half-open call is returned to as usual; anything else needs the recovery's proof of idle.
+        if (onlyIfIdle && source !== 'active') {
+          let refusal = await claimIdle(wanted!, source === 'retained');
+          if (finished) return;
+          // Nothing may have begun between that answer and this turn: a recovery never takes the slot from a call.
+          if (!refusal && slot.active) {
+            await presence?.release();
+            presence = undefined;
+            refusal = 'call_active';
+          }
+          if (refusal) {
+            denyReturn(refusal);
+            return;
+          }
+        } else if (wanted !== undefined && source === undefined) {
           denyReturn();
           return;
         }
@@ -1303,7 +1425,12 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         }
         const previous = slot.active;
         slot.active = entry;
+        presence ??= holdCallPresence(options.calls?.()?.presence, ownerKey,
+          error => log.warn({ where: 'live', failure: safeFailure(error) }, 'voice.call_presence_failed'));
         if (previous) await previous.replace(source === 'active');
+        if (finished) return;
+        // A recovery is a new call: a conversation another device left open does not outlive it either.
+        if (onlyIfIdle && source === undefined) await endRetained();
         if (finished) return;
         if (wanted === undefined) {
           // A new call is Dan's choice of a new conversation, and ends the one a lost socket left open.
@@ -1607,7 +1734,13 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     const offer = (frame: Readonly<Record<string, unknown>>) => {
       const sdp = frame.sdp;
       const wanted = frame.jarvisSessionId;
-      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'windowsOrigin', 'windowsTabGrant', 'homeBriefingRef', 'share', 'reserveVideo']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+      if (!hasOnlyKeys(frame, ['type', 'sdp', 'jarvisSessionId', 'onlyIfIdle', 'windowsOrigin', 'windowsTabGrant', 'homeBriefingRef', 'share', 'reserveVideo']) || typeof sdp !== 'string' || sdp.length === 0 || sdp.length > LIVE_ENTRY_MAX_SDP_CHARS) {
+        finish('invalid');
+        return;
+      }
+      // A recovery Dan asked for: a return that may also go on in a conversation this host no longer holds, only while idle.
+      const onlyIfIdle = frame.onlyIfIdle;
+      if (onlyIfIdle !== undefined && (onlyIfIdle !== true || wanted === undefined || !canRecover())) {
         finish('invalid');
         return;
       }
@@ -1660,7 +1793,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // The same offer again while the call is opening is a retry; anything else waits for the answer (L3).
         if (
           sdp !== openingSdp || named?.key !== openingContext || card?.key !== openingBriefing ||
-          video.share !== openingVideo?.share || video.reserve !== openingVideo?.reserve
+          video.share !== openingVideo?.share || video.reserve !== openingVideo?.reserve || onlyIfIdle !== openingIdle
         ) finish('invalid');
         return;
       }
@@ -1698,7 +1831,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       openingVideo = video;
       openingContext = named?.key;
       openingBriefing = card?.key;
-      void begin(sdp, wanted, verified, video, card && homePort ? { briefing: card, port: homePort } : undefined);
+      openingIdle = onlyIfIdle;
+      void begin(sdp, wanted, verified, video, card && homePort ? { briefing: card, port: homePort } : undefined, onlyIfIdle === true);
     };
 
     // Dan's stop also ends the device motion this grant's calls are still moving, a finished call's included: stopping only the call
@@ -1878,7 +2012,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           await Promise.allSettled([...inFlight]);
           // A create or an attach that ended after the first `settle` has started its closer by now.
           settle(transport);
-          await Promise.allSettled([teardown, written, idle()]);
+          await Promise.allSettled([teardown, written, idle(), records]);
           // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
           await usageRecorder?.idle();
         })();
@@ -1913,6 +2047,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       ...(options.homeBriefing?.() ? { homeBriefingVersion: 1 } : {}),
       shares: ['camera', 'screen'],
       reserveVideo: true,
+      // Says an offer may recover a lost conversation only while no call runs (`onlyIfIdle`).
+      ...(canRecover() ? { onlyIfIdle: true } : {}),
     });
     return entry;
   };
@@ -2050,7 +2186,9 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
         isRevoked: grant => app.workspaceCommands.windowsBrowser.isRevoked(grant),
         revoke: grant => { app.workspaceCommands.windowsBrowser.revokeGrant(grant); },
       };
-      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing) });
+      const host = createLiveEntryHost({ ...options, stopLink, windowsOrigin, homeBriefing: options.homeBriefing ?? (() => app.homeBriefing),
+        messagesChanged: options.messagesChanged ?? (() => app.nowEventHub.publish({ type: 'refresh' })),
+        calls: options.calls ?? (() => ({ presence: app.callPresence, records: createCallRecovery(app.settingsStore) })) });
       registerLiveEntryRoute(app, host);
       // A conversation a lost connection left open for its owner is not any connection's to end, so the app's own shutdown ends it.
       app.shutdownConnections.add(() => host.endRetained());

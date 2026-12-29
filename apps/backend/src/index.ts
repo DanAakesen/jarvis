@@ -13,6 +13,7 @@ import { ConfigurationError, loadConfig } from './config.js';
 import { createLogger, createTelemetry, errorClassName, safeErrorFields } from './logging.js';
 import { shutdown } from './shutdown.js';
 import { loadDatabaseConfig } from './database/config.js';
+import { createCallPresence } from './database/call-presence.js';
 import { createDatabase, registerDatabase } from './database/lifecycle.js';
 import { createToolCallStore } from './database/tool-call-store.js';
 import { createSettingsStore } from './database/settings-store.js';
@@ -321,6 +322,7 @@ try {
   const telemetry = await createTelemetry(config.applicationInsightsConnectionString);
   const logger = createLogger(config, telemetry);
   const database = databaseConfig ? createDatabase(databaseConfig) : undefined;
+  const callPresence = databaseConfig ? createCallPresence(databaseConfig) : undefined;
   const piActionReceipts = database ? createPiActionReceiptStore(database.pool, config.auth.ownerObjectId) : undefined;
   const activityKitConfig = loadActivityKitConfig();
   if (activityKitConfig && !database) throw new ConfigurationError('JARVIS_ACTIVITYKIT_ENABLED requires the existing SQL pool');
@@ -2136,6 +2138,7 @@ try {
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,
+    ...(callPresence ? { callPresence } : {}),
     ...(decisionsAvailable ? { uiNavigationDecisionProvider: decisions } : {}),
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
@@ -2831,6 +2834,7 @@ try {
   });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');
+  if (callPresence) app.addHook('onClose', async () => { await callPresence.close(); });
   app.addHook('onClose', () => systemStatusReader.flush());
   let stopBudgetMonitor: (() => Promise<void>) | undefined;
   if (budgetReader && budgetAlertStore) {

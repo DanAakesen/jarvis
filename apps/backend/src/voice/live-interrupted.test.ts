@@ -90,6 +90,8 @@ describe('a dropped Live call says what it cut off, once, in the same conversati
     world.foundry.release('pi');
     await arrive();
     expect(replies(world, live.sessionId)).toEqual([{ to: 'Book the table.', text: LIVE_INTERRUPTED_STARTED }]);
+    // The press's one reply is marked unfinished, so no client reads it as the answer to the typed request.
+    expect(world.store.messages.find(message => message.text === LIVE_INTERRUPTED_STARTED)?.interrupted).toBe(true);
     expect(turns(world)).toBe(1);
   }, 90_000);
 });

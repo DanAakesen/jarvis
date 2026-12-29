@@ -1,0 +1,232 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
+import { createMemoryCallDatabase } from '../core/call-presence.testkit.js';
+import { connectLiveDevice } from './live-entry-client.testkit.js';
+import { closeParityWorlds, createParityWorld, parityOwner, savePressReplies, until, type ParityWorld, type WorldOptions } from './parity-world.testkit.js';
+import { VOICE_SUBPROTOCOL } from './relay.js';
+
+/*
+ * Dan's recovery after a dropped call (#2910): a tap that goes on in the same conversation, only while no call of his runs, on this
+ * process or another. A "crash" drops the process's presence as the database does, without any of its shutdown paths.
+ */
+
+afterEach(closeParityWorlds);
+
+const sdp = `${['v=0', 'o=- 1 1 IN IP4 127.0.0.1', 's=-', 't=0 0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+  'm=application 9 UDP/DTLS/SCTP webrtc-datachannel'].join('\r\n')}\r\n`;
+const arrive = () => new Promise<void>(resolve => setTimeout(resolve, 300));
+const turns = (world: ParityWorld) => world.foundry.requests.filter(request => request.kind === 'turn').length;
+
+/** One backend process over the shared database; `restartOf` shares History with the process before it. */
+async function processOn(database: ReturnType<typeof createMemoryCallDatabase>, options: WorldOptions = {}) {
+  const own = database.process();
+  const world = await createParityWorld({ live: true, continuity: true, ...options,
+    appOptions: { callPresence: own.presence, settingsStore: own.settings } });
+  return { world, crash: () => own.kill() };
+}
+
+/** Dan's offer on a new socket; resolves with `ready` or the refusal's reason. */
+async function offer(world: ParityWorld, jarvisSessionId: string, scope: 'iphone' | 'windows' = 'iphone', recover = true) {
+  const port = (world.app.server.address() as { port: number }).port;
+  const device = connectLiveDevice({ port, path: `/voice/live?scope=${scope}`, owner: parityOwner, newId: () => crypto.randomUUID(),
+    protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${ownerSessionTokenPrefix}${scope}.session`] });
+  await until(() => device.state() === 'entry', 'the entry');
+  device.offer(sdp, { resume: jarvisSessionId, ...(recover ? { onlyIfIdle: true as const } : {}) });
+  await until(() => device.of('jarvis.live.refused').length > 0 || device.of('jarvis.live.ready').length > 0, 'the answer');
+  const refused = device.of('jarvis.live.refused')[0];
+  return { device, answer: refused ? String(refused.reason) : 'ready',
+    ready: device.of('jarvis.live.ready')[0] as { jarvisSessionId: string } | undefined };
+}
+
+/** An iPhone call whose socket dropped, so its conversation is left open for Dan. */
+async function dropped(world: ParityWorld) {
+  const phone = await world.openLive();
+  phone.device.close();
+  await arrive();
+  return phone.sessionId;
+}
+
+describe('a recovery goes on in the same conversation', () => {
+  it('after a crash: the same conversation, its completed action told once, nothing run or said again', async () => {
+    const database = createMemoryCallDatabase();
+    let runs = 0;
+    const modules: WorldOptions['modules'] = () => [{ id: 'slow', registerRoutes: async () => {}, tools: [{
+      name: 'slow_action', description: 'Cancel the gym booking.',
+      inputSchema: { type: 'object' as const, properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'action' as const },
+      execute: async () => { runs += 1; return { status: 'done' }; },
+    }] }];
+    const host = await processOn(database, { modules });
+    host.world.foundry.enqueue({ steps: [{ say: 'Noon.' }] });
+    host.world.foundry.enqueue({ steps: [{ mcp: { tool: 'find_tools', args: { query: 'gym' } } },
+      { mcp: { tool: 'call_tool', args: { name: 'slow_action', arguments: {} } } }, { hold: 'reply' }, { say: 'Cancelled.' }] });
+    const phone = await host.world.openLive();
+    phone.say('What time is it?');
+    await until(() => phone.outputs().length === 1, 'the earlier answer');
+    phone.say('Cancel the gym booking.');
+    await host.world.foundry.reached('reply');
+    await until(() => host.world.store.toolCalls.length === 1, 'the receipt');
+    host.crash();
+
+    const next = await processOn(database, { modules, restartOf: host.world });
+    const sessions = next.world.store.sessions.length;
+    expect((await offer(next.world, phone.sessionId, 'iphone', false)).answer).toBe('conversation_unavailable');
+    const back = await next.world.openLive(phone.sessionId, true);
+    expect(back.sessionId).toBe(phone.sessionId);
+    expect(back.device.of('jarvis.live.entry')[0]).toMatchObject({ onlyIfIdle: true });
+    await arrive();
+    expect([next.world.store.sessions.length, runs, turns(next.world)]).toEqual([sessions, 1, 0]);
+
+    next.world.foundry.enqueue({ steps: [{ say: 'It did.' }] });
+    back.say('Did that go through?');
+    await until(() => turns(next.world) === 1, 'the follow-up');
+    expect(next.world.foundry.requests.find(request => request.kind === 'turn')!.text)
+      .toContain('Dan (voice): "Cancel the gym booking." [tools already run: slow_action:ok]');
+    expect(runs).toBe(1);
+    host.world.foundry.release('reply');
+  }, 90_000);
+
+  it('after a service stop: the ended conversation is current again, and takes the next spoken and typed turns', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    const phone = await host.world.openLive();
+    await host.world.app.close();
+    expect(host.world.store.sessions.find(session => session.id === phone.sessionId)?.endedAt).not.toBeNull();
+
+    const next = await processOn(database, { restartOf: host.world });
+    savePressReplies(next.world);
+    const sessions = next.world.store.sessions.length;
+    const back = await next.world.openLive(phone.sessionId, true);
+    expect(back.sessionId).toBe(phone.sessionId);
+    expect(next.world.store.sessions.find(session => session.id === phone.sessionId)?.endedAt).toBeNull();
+
+    next.world.foundry.enqueue({ steps: [{ say: 'Noon.' }] });
+    back.say('What time is it?');
+    await until(() => back.outputs().length === 1, 'the looked-up answer');
+    next.world.foundry.enqueue({ steps: [{ say: 'Booked.' }] });
+    back.device.sendTyped('Book the table.');
+    await until(() => next.world.store.messages.some(message => message.text === 'Booked.'), 'the typed answer');
+    await arrive();
+    expect(next.world.store.messages.filter(message => ['Noon.', 'Booked.'].includes(message.text))
+      .map(message => [message.sessionId, message.text])).toEqual([[phone.sessionId, 'Noon.'], [phone.sessionId, 'Booked.']]);
+    expect(next.world.store.sessions.length).toBe(sessions);
+  }, 90_000);
+
+  it('a recovery the provider could not serve leaves the conversation recoverable by this and a later process', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    const phone = await host.world.openLive();
+    host.crash();
+    const second = await processOn(database, { restartOf: host.world });
+    second.world.failNextLiveCreate(500);
+    expect((await offer(second.world, phone.sessionId)).answer).not.toBe('ready');
+    await until(() => database.running() === 0, 'the failed recovery released');
+    second.crash();
+
+    const third = await processOn(database, { restartOf: second.world });
+    expect((await offer(third.world, phone.sessionId)).answer).toBe('ready');
+  }, 90_000);
+});
+
+describe('a recovery never takes over', () => {
+  it.each(['a Windows Live call here', 'a Windows Live call on another process', 'a Windows Realtime call'] as const)(
+    'refuses while %s runs, leaves it running, and works once it ended', async which => {
+      const database = createMemoryCallDatabase();
+      const host = await processOn(database);
+      const sessionId = await dropped(host.world);
+      const elsewhere = which === 'a Windows Live call on another process'
+        ? (await processOn(database, { restartOf: host.world })).world : undefined;
+      const other = which === 'a Windows Realtime call' ? await host.world.openVoice({ scope: 'windows' })
+        : await host.world.openLive('windows');
+      const tried = elsewhere ?? host.world;
+
+      expect((await offer(tried, sessionId)).answer).toBe('call_active');
+      await arrive();
+      if ('device' in other) expect(other.device.state()).toBe('live');
+      else expect(other.received.filter(event => event.type === 'jarvis.voice.error')).toEqual([]);
+
+      await other.end();
+      await until(() => database.running() === 0, 'the other call released');
+      expect((await offer(tried, sessionId)).answer).toBe('ready');
+    }, 90_000);
+
+  it('says the conversation is unavailable only once no call runs', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    await dropped(host.world);
+    const windows = await host.world.openLive('windows');
+    expect((await offer(host.world, '999999')).answer).toBe('call_active');
+    await windows.end();
+    await until(() => database.running() === 0, 'the other call released');
+    expect((await offer(host.world, '999999')).answer).toBe('conversation_unavailable');
+  }, 90_000);
+
+  it('a call another process starts while the recovery connects stops the recovery, not the other call', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    const phone = await host.world.openLive();
+    host.crash();
+    const own = database.process();
+    const elsewhere = database.process();
+    let intrude = true;
+    const next = await createParityWorld({ live: true, continuity: true, restartOf: host.world, appOptions: {
+      settingsStore: own.settings,
+      callPresence: {
+        enter: async (owner: string, onlyIfIdle: boolean) => {
+          const held = await own.presence.enter(owner, onlyIfIdle);
+          if (onlyIfIdle && intrude && held !== 'busy') await elsewhere.presence.enter(owner, false);
+          return held;
+        },
+      },
+    } });
+    expect((await offer(next, phone.sessionId)).answer).toBe('call_active');
+    await until(() => database.running() === 1, 'the recovery released');
+    elsewhere.kill();
+    intrude = false;
+    expect((await offer(next, phone.sessionId)).answer).toBe('ready');
+  }, 90_000);
+
+  it('two recoveries at once on two processes start one call', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    const phone = await host.world.openLive();
+    host.crash();
+    const first = await processOn(database, { restartOf: host.world });
+    const second = await processOn(database, { restartOf: host.world });
+    const answers = await Promise.all([offer(first.world, phone.sessionId), offer(second.world, phone.sessionId)]);
+    expect(answers.map(result => result.answer).sort()).toEqual(['call_active', 'ready']);
+    expect(database.running()).toBe(1);
+  }, 90_000);
+
+  it.each([
+    ['Dan ended it', 'conversation_unavailable'],
+    ['another device kind asks', 'conversation_unavailable'],
+    ['running calls cannot be read', 'call_state_unknown'],
+  ] as const)('refuses when %s', async (why, reason) => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    const phone = await host.world.openLive();
+    if (why === 'Dan ended it') await phone.end();
+    else phone.device.close();
+    await arrive();
+    host.crash();
+    const next = await processOn(database, { restartOf: host.world });
+    if (why === 'running calls cannot be read') database.state.down = true;
+    expect((await offer(next.world, phone.sessionId, why === 'another device kind asks' ? 'windows' : 'iphone')).answer).toBe(reason);
+    expect(database.running()).toBe(0);
+  }, 90_000);
+
+  it('a host with no database neither advertises nor takes a recovery', async () => {
+    const world = await createParityWorld({ live: true });
+    const phone = await world.openLive();
+    expect(phone.device.of('jarvis.live.entry')[0]).not.toHaveProperty('onlyIfIdle');
+    const sessionId = await dropped(world);
+    const port = (world.app.server.address() as { port: number }).port;
+    const device = connectLiveDevice({ port, path: '/voice/live?scope=iphone', owner: parityOwner, newId: () => crypto.randomUUID(),
+      protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${ownerSessionTokenPrefix}iphone.session`] });
+    await until(() => device.state() === 'entry', 'the entry');
+    device.offer(sdp, { resume: sessionId, onlyIfIdle: true });
+    await until(() => device.closedWith() !== undefined, 'the refusal to close');
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+  }, 90_000);
+});

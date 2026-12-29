@@ -87,8 +87,9 @@ export function tellInterrupted(options: LiveInterruption): Promise<void> {
     if (message?.text === text) options.written();
   };
   const typed = async (messageId: string) => {
+    // A typed request is linked to one reply, so the line itself is marked as unfinished: a client does not read it as the answer.
     const result = await saveTypedAnswer(store, { owner: options.owner, sessionId, requestMessageId: messageId,
-      text: LIVE_INTERRUPTED_STARTED, model: null });
+      text: LIVE_INTERRUPTED_STARTED, model: null, interrupted: true });
     if (result.status === 'stored') options.written();
   };
   return writes.then(async () => {

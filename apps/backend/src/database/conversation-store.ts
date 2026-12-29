@@ -333,6 +333,7 @@ async function addTypedAnswer(
         .input('text', sql.NVarChar(sql.MAX), input.text)
         .input('model', sql.NVarChar(100), input.model)
         .input('language', sql.NVarChar(8), input.language ?? null)
+        .input('interrupted', sql.Bit, input.interrupted ?? false)
         .input('answerKey', sql.NVarChar(128), typedAnswerSourceItemId(input.requestMessageId))
         .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ replyToTurnId: input.requestMessageId }))
         .query<MessageRow>(`INSERT INTO dbo.messages
@@ -340,7 +341,7 @@ async function addTypedAnswer(
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
             CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
             INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
-          SELECT id, N'jarvis', @text, @model, @language, 0, @answerKey, @metadata
+          SELECT id, N'jarvis', @text, @model, @language, @interrupted, @answerKey, @metadata
           FROM dbo.jarvis_sessions WHERE id = @sessionId;`)
       : await transaction.request().input('id', sql.BigInt, BigInt(savedId))
         .query<MessageRow>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS session_id,
@@ -664,6 +665,16 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             THROW;
           END CATCH;`);
       return result.recordset[0]?.session_exists === 1;
+    },
+
+    async reopenSession(sessionId) {
+      const result = await pool.request()
+        .input('sessionId', sql.BigInt, BigInt(sessionId))
+        .query<{ open: number }>(`UPDATE dbo.jarvis_sessions SET ended_at = NULL
+          WHERE id = @sessionId AND channel = N'voice' AND ended_at IS NOT NULL;
+          SELECT CONVERT(int, COUNT(*)) AS [open] FROM dbo.jarvis_sessions
+          WHERE id = @sessionId AND channel = N'voice' AND ended_at IS NULL;`);
+      return result.recordset[0]?.open === 1;
     },
 
     saveVoiceWindow: (owner, turnId, sourceItemId, block, nativeResult) =>
