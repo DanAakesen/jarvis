@@ -46,6 +46,7 @@ let turnStream: () => Response;
 let replay: () => Response;
 let historyFault: ((query: URLSearchParams) => Response | Promise<Response> | undefined) | undefined;
 let requests: Array<{ method: string; path: string; query: URLSearchParams }>;
+let running: () => Response | Promise<Response>;
 
 function historyPage(query: URLSearchParams) {
   const before = query.get('before');
@@ -65,13 +66,14 @@ function historyPage(query: URLSearchParams) {
 beforeEach(() => {
   stored = [earlier];
   requests = [];
+  running = () => Response.json({ turns: [] });
   replay = () => new Response('{}', { status: 404 });
   historyFault = undefined;
   vi.mocked(backendFetch).mockReset().mockImplementation(async (input, init) => {
     const url = new URL(String(input));
     const method = init?.method ?? 'GET';
     requests.push({ method, path: url.pathname, query: url.searchParams });
-    if (url.pathname === '/conversation/turns/active') return Response.json({ turns: [] });
+    if (url.pathname === '/conversation/turns/active') return running();
     if (url.pathname === '/conversation/history') return historyFault?.(url.searchParams) ?? Response.json(historyPage(url.searchParams));
     if (url.pathname === '/conversation/sessions') return Response.json({ id: '7', channel: 'chat' });
     if (url.pathname.endsWith('/turns')) { stored = afterSend; return turnStream(); }
@@ -107,7 +109,8 @@ it('reads an evicted turn from history once, without a failure or a second send'
   shownOnce('Earlier answer', 'Show the week', 'First week', 'And next week?', 'Both weeks');
   expect(screen.queryByRole('alert')).toBeNull();
   expect(sends()).toHaveLength(1);
-  expect(requests.some(({ query }) => query.get('sessionId') === '7')).toBe(true);
+  // The pass that finds the reply reads the question too; no row is asked for on its own.
+  expect(requests.some(({ query }) => query.get('sessionId') !== null)).toBe(false);
 });
 
 it('keeps one failure and re-reads the turn past a trimmed page when it ends in error', async () => {
@@ -299,10 +302,9 @@ const asked = row('42', '7', 'dan', 'Show the week', 8, createdTask('900'));
 const answer = row('43', '7', 'jarvis', 'The answer', 8, { replyToTurnId: '42' });
 const newer = pages(44, 65).map((item) => item.message.id === '60'
   ? { ...item, message: { ...item.message, replyToTurnId: '59' } } : item);
-const historyReads = () => requests.filter(({ path }) => path === '/conversation/history')
-  .map(({ query }) => `${query.get('limit') === '1' ? 'row ' : ''}${query.get('sessionId') ? 'session ' : ''}${query.get('before') ?? 'latest'}`);
-/** Latest and every page down to the question, the question's own row again, and the usual read after a turn. */
-const oneTraversal = ['latest', ...Array.from({ length: 23 }, (_, index) => String(65 - index)), 'row session 43', 'latest'];
+const historyReads = reads;
+/** Latest and every page down to the question, and the usual read after a turn. */
+const oneTraversal = ['latest', ...Array.from({ length: 23 }, (_, index) => String(65 - index)), 'latest'];
 
 async function recoverEvicted(end: 'close' | 'open' = 'close') {
   afterSend = [earlier, asked, answer, ...newer];
@@ -403,4 +405,70 @@ it('stops recovering under another account and resumes, without resending, when 
   recovered();
   // The latest page, then on from where the other account's switch cut it off.
   expect(historyReads().slice(stopped)).toEqual(['latest', '49', '48', '47', '46', '45', '44', '43']);
+});
+
+it.each(['the evicted turn\'s recovery', 'an earlier refresh', 'a refresh after the stream was given up'])(
+  'shows the task of a correction read mid-turn when %s is first to read the reply', { timeout: 20_000 }, async (reader) => {
+    const toolless = (item: Row) => ({ ...item, message: { ...item.message, toolCalls: [] } });
+    const corrected = { ...followUp, message: { ...followUp.message, ...createdTask('902') } };
+    let live!: ReadableStreamDefaultController<Uint8Array>;
+    const stream = () => new Response(new ReadableStream({
+      start(controller) { live = controller; controller.enqueue(new TextEncoder().encode(accepted)); },
+    }));
+    const attempts = () => requests.filter(({ path }) => path.endsWith('/events')).length;
+    afterSend = [earlier, toolless(question), toolless(followUp)];
+    turnStream = stream;
+    replay = stream;
+    await open();
+    await send();
+    await screen.findByText('Show the week');
+    await comeBack();
+    await screen.findByText('And next week?');
+    await vi.waitFor(() => expect(attempts()).toBe(1), { timeout: 8000 });
+    expect(taskLinks('902')).toHaveLength(0);
+
+    if (reader === 'a refresh after the stream was given up') {
+      replay = () => new Response('{}', { status: 500 });
+      await act(async () => { live.close(); });
+      await screen.findByRole('alert', {}, { timeout: 8000 });
+      await settle();
+    }
+    stored = [earlier, question, corrected, final];
+    replay = () => new Response('{}', { status: 404 });
+    if (reader === 'the evicted turn\'s recovery') await act(async () => { live.close(); });
+    else await comeBack();
+    await screen.findByText('Both weeks', {}, { timeout: 8000 });
+    if (reader !== 'a refresh after the stream was given up') await vi.waitFor(() => expect(attempts()).toBe(2), { timeout: 8000 });
+    await settle();
+
+    expect(taskLinks('902')).toHaveLength(1);
+    expect(taskLinks('900')).toHaveLength(1);
+    shownOnce('Show the week', 'And next week?', 'Both weeks');
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(sends()).toHaveLength(1);
+    // The turn's rows are read back once, however many things noticed it had ended.
+    expect(reads().filter((read) => read === '45')).toHaveLength(1);
+  });
+
+it('reaches an accepted older turn when the chat reopens on a newer first page', async () => {
+  let list!: () => void;
+  const listed = new Promise<void>((resolve) => { list = resolve; });
+  // The first page ends a newer turn, so the first read stops far above the older one.
+  stored = [earlier, asked, answer, ...newer.map((item) => item.message.id === '65'
+    ? { ...item, message: { ...item.message, replyToTurnId: '64' } } : item)];
+  // Listed while it was still running, and gone from the list after.
+  const turns = [{ sessionId: '7', messageId: '42' }];
+  running = () => listed.then(() => Response.json({ turns: turns.splice(0) }));
+  await open();
+  await screen.findByText('Row 64');
+  await settle();
+  await act(async () => { list(); });
+  await screen.findByText('The answer', {}, { timeout: 8000 });
+  await settle();
+
+  shownOnce('Show the week', 'The answer');
+  rowsShown(44, 65);
+  expect(taskLinks('900')).toHaveLength(1);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(sends()).toHaveLength(0);
 });

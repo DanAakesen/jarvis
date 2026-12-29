@@ -449,7 +449,7 @@ it('ignores a late reply found after its replay was evicted once the account cha
   await vi.waitFor(() => expect(sends).toHaveLength(1));
   stored = [...rows(1, 2), row(20, 'First question', { role: 'dan' }), row(21, 'The answer', { replyToTurnId: '20' })];
   replay = () => new Response('{}', { status: 404 });
-  hold = (url) => url.searchParams.get('sessionId') === '7';
+  hold = (url) => url.pathname === '/conversation/history';
   await act(async () => {
     turn!.enqueue(frame('user', { id: '20', sessionId: '7', role: 'dan', text: 'First question', model: null, at }));
     turn!.close();

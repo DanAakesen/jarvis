@@ -647,13 +647,12 @@ export async function loadConversationHistory(
   config: PublicConfig,
   before?: string,
   sessionId?: string,
-  limit = 50,
 ): Promise<ConversationHistoryPage> {
   const token = await accessToken(getAccessToken);
   if (!config.backendUrl) throw new Error('Conversation history unavailable. Try again.');
 
   const url = new URL(`${config.backendUrl.replace(/\/+$/, '')}/conversation/history`);
-  url.searchParams.set('limit', String(limit));
+  url.searchParams.set('limit', '50');
   if (before !== undefined) url.searchParams.set('before', before);
   if (sessionId !== undefined) url.searchParams.set('sessionId', sessionId);
 

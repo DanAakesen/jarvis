@@ -161,8 +161,16 @@ function olderId(a: string | null | undefined, b: string | null | undefined) {
   return !a || (b && BigInt(b) < BigInt(a)) ? b : a;
 }
 
-/** Rows still to read back: those older than `before`, down to and including `through`. */
-interface UnreadSpan { before: string; through: string }
+/** Rows still to read back: those older than `before`, down to and including `through`. `since` is the newest row read
+ * before this span's read began. */
+interface UnreadSpan { before: string; through: string; since: string | null }
+
+/** A reply newer than `since` ends a turn whose rows may have been read while it ran, so reading reaches back to it. */
+function reachEndedTurns(page: ConversationHistoryPage, since: string | null, through: string | null | undefined) {
+  if (since === null) return through;
+  return page.messages.reduce((reach, row) => row.replyToTurnId && BigInt(row.id) > BigInt(since)
+    ? olderId(reach, row.replyToTurnId) : reach, through);
+}
 
 function validTaskId(value: string | null): value is string {
   return value !== null && /^[1-9]\d{0,18}$/.test(value) && BigInt(value) <= maxTaskId;
@@ -402,9 +410,13 @@ export function ConversationHistory({
   /** The turn that just ended, until history has read its rows back. */
   const unreadTurn = useRef<string | null>(null);
   const unreadSpans = useRef<UnreadSpan[]>([]);
-  // "Load older" continues below the oldest row read; null means the first message has been reached.
-  const reachedBack = useCallback((cursor: string | null) =>
-    setNextCursor((current) => current === null || cursor === null ? null : olderId(current, cursor)), []);
+  /** The cursor below the oldest row read; null once the first message is reached, undefined before any read. */
+  const oldestCursor = useRef<string | null>(undefined);
+  // "Load older" continues below the oldest row read.
+  const reachedBack = useCallback((cursor: string | null) => {
+    oldestCursor.current = oldestCursor.current === null || cursor === null ? null : olderId(oldestCursor.current, cursor);
+    setNextCursor(oldestCursor.current);
+  }, []);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -457,10 +469,10 @@ export function ConversationHistory({
     if (!mounted.current) return;
     setHistoryError('');
     // Read back to the rows already shown and an ended turn; a first read, to what its newest reply answered.
-    const through = olderId(shown ? String(BigInt(shown) + 1n)
-      : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn);
+    const through = reachEndedTurns(latest, shown, olderId(shown ? String(BigInt(shown) + 1n)
+      : [...latest.messages].reverse().find((message) => message.replyToTurnId)?.replyToTurnId, turn));
     if (through && latest.nextCursor && BigInt(latest.nextCursor) > BigInt(through)) {
-      unreadSpans.current.unshift({ before: latest.nextCursor, through });
+      unreadSpans.current.unshift({ before: latest.nextCursor, through, since: shown });
     }
     // An empty conversation is joined up to id 0, so whatever arrives later is read back to its start.
     newestRead.current = latest.messages.at(-1)?.id ?? shown ?? (latest.nextCursor ? null : '0');
@@ -469,9 +481,11 @@ export function ConversationHistory({
     for (let span = unreadSpans.current[0]; span; span = unreadSpans.current[0]) {
       const page = await read(span.before);
       if (!mounted.current) return;
-      if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(span.through)) unreadSpans.current.shift();
-      else if (BigInt(page.nextCursor) < BigInt(span.before)) unreadSpans.current[0] = { ...span, before: page.nextCursor };
-      else throw new Error('Jarvis returned an invalid conversation history response.');
+      const reach = reachEndedTurns(page, span.since, span.through) ?? span.through;
+      if (!page.nextCursor || BigInt(page.nextCursor) <= BigInt(reach)) unreadSpans.current.shift();
+      else if (BigInt(page.nextCursor) < BigInt(span.before)) {
+        unreadSpans.current[0] = { ...span, before: page.nextCursor, through: reach };
+      } else throw new Error('Jarvis returned an invalid conversation history response.');
     }
   }, [ownerToken, config, showPage, reachedBack]);
   const historyRead = useRef<Promise<void> | null>(null);
@@ -495,18 +509,17 @@ export function ConversationHistory({
   /** The reply of a turn whose replay was evicted, found by the chat's own history read. */
   const findReply = useCallback(async (sessionId: string, turnId: string) => {
     await historyRead.current?.catch(() => undefined);
-    if (!answered.current.has(turnId)) {
-      if (!newestRead.current) unreadTurn.current = olderId(unreadTurn.current, turnId) ?? turnId;
+    const below = oldestCursor.current;
+    // A reply or question not read yet: read back to the turn. A read that already showed the reply refreshed its rows.
+    if (!answered.current.has(turnId) || (below && BigInt(below) > BigInt(turnId))) {
+      unreadTurn.current = olderId(unreadTurn.current, turnId) ?? turnId;
       await syncHistory().catch(() => undefined);
     }
     const reply = answered.current.get(turnId);
     if (reply?.sessionId !== sessionId) return undefined;
-    // The question may have been read mid-turn, before its tool results, so read exactly that row again.
-    await loadConversationHistory(ownerToken, config, String(BigInt(turnId) + 1n), sessionId, 1)
-      .then(showPage).catch(() => undefined);
     const { id, role, text, model, at } = reply;
     return { id, sessionId, role, text, model, at };
-  }, [ownerToken, config, showPage, syncHistory]);
+  }, [syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
   useEffect(() => { writeDraft(draftKey, draft); }, [draftKey, draft]);
