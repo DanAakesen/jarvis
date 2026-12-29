@@ -390,6 +390,7 @@ struct ContentView: View {
                                 turnRecovery: chatTurnRecovery,
                                 sessionEpoch: sessionEpoch,
                                 handoff: $chatHandoff,
+                                mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                                 onHomeFollowUpRefused: rereadHomeBriefing,
                                 onNavigate: { navigate(to: $0) }
                             )
@@ -689,6 +690,7 @@ struct ContentView: View {
                 turnRecovery: chatTurnRecovery,
                 sessionEpoch: sessionEpoch,
                 handoff: $chatHandoff,
+                mailName: { sessionDependencies.mailStore?.shownName(of: $0) },
                 onHomeFollowUpRefused: rereadHomeBriefing,
                 onNavigate: { navigate(to: $0) }
             )

@@ -512,6 +512,28 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNil(stale)
     }
 
+    func testTwoSummarizeQuestionsAreNamedApartFromWhatMailShows() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2a", labels: ["INBOX"], from: "noor@example.com"),
+                               Message(id: "m2", labels: ["INBOX"])])
+        let store = await connected(gmail)
+        func selection(_ thread: String, _ message: String, account: String = "acct") -> JarvisMailSelection {
+            JarvisMailSelection(accountId: account, threadId: thread, messageId: message, revision: "r")
+        }
+        let first = try XCTUnwrap(store.shownName(of: selection("t1", "m1")))
+        let second = try XCTUnwrap(store.shownName(of: selection("t2", "m2")))
+        XCTAssertTrue(first.hasPrefix("Maja · Subject t1 · "), first)
+        XCTAssertTrue(second.hasPrefix("Maja · Subject t2 · "), second)
+        // Only the row's newest message is described by the row; an older one is not given its sender or time.
+        XCTAssertEqual(store.shownName(of: selection("t2", "m2a")), "Subject t2")
+        for name in [first, second] { XCTAssertFalse(name.contains("m1") || name.contains("acct"), name) }
+        XCTAssertNil(store.shownName(of: selection("t1", "m1", account: "other")))
+        XCTAssertNil(store.shownName(of: selection("t9", "m9")))
+        store.reset()
+        XCTAssertNil(store.shownName(of: selection("t1", "m1")))
+    }
+
     func testSummarizeTappedWhileAReopenedConversationLoadsWaitsForItsReadMark() async throws {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])

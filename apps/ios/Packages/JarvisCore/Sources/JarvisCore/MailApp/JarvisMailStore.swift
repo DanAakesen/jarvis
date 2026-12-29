@@ -871,6 +871,29 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         apply(JarvisMailLabelChange(.read), to: [row.threadId])
     }
 
+    /// Names a selected message as Mail shows it now, so two questions with the same words can be told apart on
+    /// screen. Read when drawn, never kept or sent. `nil` once Mail no longer lists its conversation.
+    public func shownName(of selection: JarvisMailSelection) -> String? {
+        guard selection.accountId == accountId else { return nil }
+        let message = conversation?.threadId == selection.threadId
+            ? conversation?.messages.first { $0.messageId == selection.messageId } : nil
+        let row = rows.first { $0.threadId == selection.threadId }
+        let sender: String?, subject: String, date: Date?
+        if let message {
+            sender = message.labelIds.contains("SENT") ? "You"
+                : message.from.name ?? (message.from.isUnknown ? "Unknown sender" : message.from.email)
+            (subject, date) = (message.subject, message.date)
+        } else if let row {
+            // A row speaks for its newest message only; an older one gets the subject alone.
+            let isShown = row.messageId == selection.messageId
+            (sender, subject, date) = (isShown ? row.sender : nil, row.subject, isShown ? row.date : nil)
+        } else {
+            return nil
+        }
+        let time = date.map { JarvisMailFormat.messageTime($0) }
+        return [sender, subject.isEmpty ? "No subject" : subject, time].compactMap { $0 }.joined(separator: " · ")
+    }
+
     /// Summarize: the exact message Dan is reading, with its revision after this opening's read mark settled.
     /// `nil` (nothing is sent) if he moved on, the account changed or Gmail could not confirm it.
     public func chatRequest(summarizing message: JarvisMailMessage) async -> JarvisMailChatRequest? {
