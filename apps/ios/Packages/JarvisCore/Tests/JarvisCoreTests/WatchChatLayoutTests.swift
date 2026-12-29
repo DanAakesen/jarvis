@@ -10,19 +10,4 @@ final class WatchChatLayoutTests: XCTestCase {
         XCTAssertEqual(WatchChatLayout.endClearance(composerHeight: .nan, safeAreaBottom: 8), WatchChatLayout.endGap)
         XCTAssertEqual(WatchChatLayout.endClearance(composerHeight: -5, safeAreaBottom: -5), WatchChatLayout.endGap)
     }
-
-    func testScrolledToTheEndIsNeverReadingEvenInsideTheClearance() {
-        for distance in [0.0, 30, 68] {
-            XCTAssertFalse(WatchChatLayout.isReading(distanceFromEnd: distance, wasReading: false, clearance: 68))
-            XCTAssertFalse(WatchChatLayout.isReading(distanceFromEnd: distance, wasReading: true, clearance: 68))
-        }
-    }
-
-    func testReadingHasHysteresis() {
-        let clearance = 68.0
-        XCTAssertFalse(WatchChatLayout.isReading(distanceFromEnd: clearance + 79, wasReading: false, clearance: clearance))
-        XCTAssertTrue(WatchChatLayout.isReading(distanceFromEnd: clearance + 81, wasReading: false, clearance: clearance))
-        XCTAssertTrue(WatchChatLayout.isReading(distanceFromEnd: clearance + 40, wasReading: true, clearance: clearance))
-        XCTAssertFalse(WatchChatLayout.isReading(distanceFromEnd: clearance + 20, wasReading: true, clearance: clearance))
-    }
 }

@@ -124,7 +124,7 @@ struct WatchBriefingCards: View {
 
     var body: some View {
         TimelineView(.everyMinute) { context in
-            let messages = messages(at: context.date)
+            let messages = liveMessages(at: context.date)
             if !messages.isEmpty {
                 VStack(spacing: WatchDesignMetrics.gap / 2) {
                     ScrollView(.horizontal) {
@@ -148,7 +148,7 @@ struct WatchBriefingCards: View {
         .task(id: reading) { await recordReading() }
     }
 
-    private func messages(at now: Date) -> [WatchHomeMessage] {
+    private func liveMessages(at now: Date) -> [WatchHomeMessage] {
         guard !connection.isSignedOut else { return [] }
         return connection.dashboard?.homeBriefing?.messages(at: now) ?? []
     }
@@ -158,7 +158,7 @@ struct WatchBriefingCards: View {
     }
 
     private func shown(at now: Date) -> WatchHomeMessage? {
-        let messages = messages(at: now)
+        let messages = liveMessages(at: now)
         return messages.first { $0.ref.id == selection } ?? messages.first
     }
 

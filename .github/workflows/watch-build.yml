@@ -111,33 +111,23 @@ jobs:
           mkdir -p "$OUT"
           boot_and_install "$RUNNER_TEMP/WatchBuild/Build/Products/Debug-watchsimulator/JarvisWatch.app"
           snap() { local name="$1" wait="$2"; shift 2; launch com.danaakesen.jarvis.watchkitapp --watch-fixture "$@"; sleep "$wait"; shot "$name"; }
-          snap home 3
-          snap home-lower 3 --watch-dashboard-section=pages
-          snap home-offline 2 --watch-home-state=offline
-          snap home-signedout 2 --watch-home-state=signedout
-          snap home-failed 2 --watch-home-state=failed
-          snap home-loading 2 --watch-home-state=loading
-          snap home-empty 2 --watch-home-state=empty
-          snap start-chat 2 --watch-screen=start-chat
+          snap session 3
+          snap session-offline 2 --watch-chat-state=offline
+          snap session-signedout 2 --watch-chat-state=signedout
           snap chat 2 --watch-screen=chat
-          snap chat-offline 2 --watch-screen=chat --watch-chat-state=offline
-          snap chat-signedout 2 --watch-screen=chat --watch-chat-state=signedout
           snap chat-failed 2 --watch-screen=chat --watch-chat-state=failed
-          snap chat-loading 2 --watch-screen=chat --watch-chat-state=loading
           snap chat-empty 2 --watch-screen=chat --watch-chat-state=empty
           snap chat-notsent 2 --watch-screen=chat --watch-chat-state=notsent
-          snap menu 2 --watch-screen=actions
           snap chat-ready 2 --watch-screen=chat --watch-chat-long
           snap chat-draft 2 --watch-screen=chat --watch-chat-draft
-          snap chat-reading 3 --watch-screen=chat --watch-chat-long --watch-chat-reading
           for state in listening speaking muted; do
-            snap "voice-$state" 3 --watch-screen=chat --watch-voice-fixture=$state
+            snap "voice-$state" 3 --watch-voice-fixture=$state
           done
+          snap menu 2 --watch-screen=menu
+          snap today 2 --watch-screen=today
           snap health 2 --watch-screen=health
-          snap lifts 2 --watch-screen=lifts
-          snap new-lift 2 --watch-screen=new-lift
           snap lift-capture 2 --watch-screen=log-lift
-          snap workouts 2 --watch-screen=workouts
+          snap log-session 2 --watch-screen=log-session
           snap agenda 2 --watch-screen=agenda
           snap tasks 2 --watch-screen=tasks
           snap task-detail 2 --watch-screen=task-detail
@@ -145,14 +135,10 @@ jobs:
           snap task-auto 2 --watch-screen=task-auto
           snap task-manual 2 --watch-screen=task-manual
           snap notes 2 --watch-screen=notes
-          snap home-brief 2 --watch-screen=home
-          snap nutrition 2 --watch-screen=nutrition
-          snap body-fat 2 --watch-screen=body-fat
+          snap home-message 2 --watch-screen=home-message
           for state in loading offline signedout failed empty; do
             snap "agenda-$state" 2 --watch-screen=agenda --watch-state=$state
           done
-          snap new-task 2 --watch-screen=new-task
-          snap project-tasks 2 --watch-screen=project
       - name: Build paired iPhone bridge without signing
         if: ${{ !cancelled() }}
         working-directory: apps/ios

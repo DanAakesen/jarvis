@@ -110,6 +110,6 @@ struct WatchNextEventRow: View {
     }
 
     private static func until(_ start: Date, now: Date) -> String {
-        WatchHomeSummary.untilText(from: now, to: start)
+        WatchTimeText.until(from: now, to: start)
     }
 }

@@ -70,7 +70,7 @@ struct WatchAgendaView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(entry.title).watchType(.rowTitle)
                         .foregroundStyle(past ? WatchColor.inkMuted : WatchColor.ink).lineLimit(2)
-                    let detail = [WatchHomeSummary.durationText(from: entry.start, to: entry.end), entry.location]
+                    let detail = [WatchTimeText.duration(of: entry), entry.location]
                         .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
                     if entry.allDay != true && !detail.isEmpty {
                         Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)

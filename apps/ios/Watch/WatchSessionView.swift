@@ -386,7 +386,7 @@ struct WatchSessionView: View {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
         guard arguments.contains("--watch-fixture") else { return }
-        if arguments.contains("--watch-screen=chat") || arguments.contains("--watch-chat-reading") {
+        if arguments.contains("--watch-screen=chat") {
             try? await Task.sleep(for: .milliseconds(600))
             proxy.scrollTo("latest", anchor: .bottom)
         }

@@ -304,7 +304,7 @@ struct WatchBodyGlance: View {
     }
 }
 
-private struct WatchSparkline: View {
+struct WatchSparkline: View {
     let points: [WatchBodySparkline.Point]
 
     var body: some View {
