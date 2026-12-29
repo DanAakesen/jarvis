@@ -165,15 +165,18 @@ private struct JarvisMailWebView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            fit.loadingFinished()
             measure(webView)
             if fit.height > 1 { onHeight(CGFloat(fit.height)) }
             // Every picture has settled. The app's own script, in its own world; the mail's scripts stay off.
+            let page = shown
             webView.evaluateJavaScript(
                 JarvisMailDocument.replaceFailedPictures, in: nil, in: .defaultClient
             ) { [weak self] result in
                 let replaced = (try? result.get()) as? Int ?? 0
                 Task { @MainActor in
-                    guard let self, replaced > 0 else { return }
+                    // A view collapsed, closed or reloaded meanwhile is left alone.
+                    guard let self, replaced > 0, self.shown == page else { return }
                     self.fit.forgetHeight()
                     self.onHeight(1)
                 }

@@ -102,6 +102,11 @@ public struct JarvisMailDocumentFit: Equatable, Sendable {
 
     public init() {}
 
+    /// Loading has finished: pictures that arrived one after another are not a page growing by itself.
+    public mutating func loadingFinished() {
+        repeats = 0
+    }
+
     /// The content got shorter inside a view that cannot shrink by itself: the next measurement starts from nothing.
     public mutating func forgetHeight() {
         height = 1
