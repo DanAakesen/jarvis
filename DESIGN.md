@@ -68,7 +68,7 @@ A picture in a note (#2530, `ScreenPhoneNoteEmbed`): a line that holds only a pi
 
 ## Mail (iPhone)
 
-Mail follows the approved inbox design in the current appearance. The header holds the folder title, the unread count beside it and the time the list was read; nothing is pressed there. A row shows the unread dot, sender, time, subject, attachment and star marks, preview and, in the Inbox, the Gmail label.
+Mail follows the approved inbox design in the current appearance. The header holds the folder title, the unread count beside it and the time the list was read; nothing is pressed there. The count there and beside Inbox and Spam under Folders is Gmail's own number of unread messages (never of conversations or rows on screen), read again after a change and on each sync; none is shown when it is zero or Gmail has not given it. A row shows the unread dot, sender, time, subject, attachment and star marks, preview and, in the Inbox, the Gmail label.
 
 The floating bar morphs with the page: **Folders**, All / Unread / Needs reply and Search on the list; bulk actions while selecting; Back, Archive (or Move to Inbox), Trash, Read/Unread and More on a conversation. The round button beside it composes, and replies on a conversation.
 

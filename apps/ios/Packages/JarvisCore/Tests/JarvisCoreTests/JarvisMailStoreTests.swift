@@ -42,6 +42,21 @@ private actor FakeGmail: JarvisMailAdapter {
     private(set) var layoutReads: [String] = []
     private var failsLayouts = false
     private var isHoldingLayout = false
+    private(set) var labelReads = 0
+    private var rowsPerPage: Int?
+    private var uncounted: Set<String> = []
+    private var failsLabels = false
+    private var holdsNextLabels = false
+    private var isHoldingLabels = false
+
+    /// Short list pages, to spread conversations over several of them.
+    func paginate(_ size: Int) { rowsPerPage = size }
+    /// Labels the service cannot count just now.
+    func uncount(_ ids: Set<String>) { uncounted = ids }
+    func failLabels(_ value: Bool) { failsLabels = value }
+    /// The next label read answers what was true when asked, once released.
+    func holdNextLabels() { holdsNextLabels = true }
+    func releaseLabels() { isHoldingLabels = false }
 
     func setLayout(_ html: String, of messageId: String) { layouts[messageId] = html }
     func failLayouts(_ value: Bool) { failsLayouts = value }
@@ -123,8 +138,9 @@ private actor FakeGmail: JarvisMailAdapter {
         }]
     }
 
+    /// A row speaks for its folder; the conversation detail for every message.
     private func page(_ source: [String: Conversation], _ place: JarvisMailPlace, unreadOnly: Bool,
-                      complete: Bool) throws -> JarvisMailPage {
+                      complete: Bool, cursor: String?) throws -> JarvisMailPage {
         let items = order.compactMap { id -> [String: Any]? in
             guard let value = source[id] else { return nil }
             let labels = Set(value.messages.flatMap(\.labels))
@@ -135,11 +151,19 @@ private actor FakeGmail: JarvisMailAdapter {
             case .folder(.trash): row.contains("TRASH")
             default: false
             }
-            guard matches, !unreadOnly || row.contains("UNREAD") else { return nil }
-            return summary(id, value)
+            let isUnread = value.messages.contains {
+                $0.labels.contains("UNREAD") && (place != .folder(.inbox) || $0.labels.contains("INBOX"))
+            }
+            guard matches, !unreadOnly || isUnread else { return nil }
+            var item = summary(id, value)
+            item["unread"] = isUnread
+            return item
         }
-        var object: [String: Any] = ["items": items, "nextCursor": NSNull(), "syncCursor": NSNull(),
-                                     "stale": false, "fetchedAt": "2026-12-28T10:00:00Z"]
+        let start = cursor.flatMap(Int.init) ?? 0
+        let end = min(items.count, start + (rowsPerPage ?? items.count))
+        var object: [String: Any] = ["items": Array(items[min(start, end)..<end]),
+                                     "nextCursor": end < items.count ? String(end) : NSNull() as Any,
+                                     "syncCursor": NSNull(), "stale": false, "fetchedAt": "2026-12-28T10:00:00Z"]
         if complete { object["complete"] = true }
         return try decode(JarvisMailPage.self, object)
     }
@@ -153,21 +177,40 @@ private actor FakeGmail: JarvisMailAdapter {
         ])
     }
 
-    func labels() async throws -> [JarvisMailLabel] { [] }
+    /// Gmail counts unread messages, never conversations.
+    func labels() async throws -> [JarvisMailLabel] {
+        try online()
+        labelReads += 1
+        if failsLabels { throw JarvisMailError(.unavailable, message: "-") }
+        let messages = conversations.values.flatMap(\.messages)
+        let uncounted = uncounted
+        if holdsNextLabels {
+            holdsNextLabels = false
+            isHoldingLabels = true
+            while isHoldingLabels { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        return try ["INBOX", "SPAM"].map { id in
+            let unread: Any = uncounted.contains(id) ? NSNull()
+                : messages.filter { $0.labels.isSuperset(of: [id, "UNREAD"]) }.count
+            return try decode(JarvisMailLabel.self,
+                              ["id": id, "name": id, "type": "system", "unread": unread, "revision": "r"])
+        }
+    }
 
     func threads(_ query: JarvisMailThreadsQuery) async throws -> JarvisMailPage {
         try online()
-        return try page(conversations, query.place, unreadOnly: query.search == "is:unread", complete: false)
+        return try page(conversations, query.place, unreadOnly: query.search == "is:unread", complete: false,
+                        cursor: query.cursor)
     }
 
     func home(_ filter: JarvisMailHomeFilter, cursor: String?, limit: Int) async throws -> JarvisMailPage {
         try online()
-        return try page(conversations, .folder(.inbox), unreadOnly: filter == .unread, complete: false)
+        return try page(conversations, .folder(.inbox), unreadOnly: filter == .unread, complete: false, cursor: cursor)
     }
 
-    func savedPage(_ place: JarvisMailPlace, unreadOnly: Bool) throws -> JarvisMailPage {
+    func savedPage(_ place: JarvisMailPlace, unreadOnly: Bool, cursor: String?) throws -> JarvisMailPage {
         try online()
-        return try page(savedCopy ?? conversations, place, unreadOnly: unreadOnly, complete: true)
+        return try page(savedCopy ?? conversations, place, unreadOnly: unreadOnly, complete: true, cursor: cursor)
     }
 
     func detail(threadId: String, messageId: String?) async throws -> JarvisMailDetail {
@@ -319,10 +362,10 @@ private actor FakeGmail: JarvisMailAdapter {
         }
         func labels() async throws -> [JarvisMailLabel] { [] }
         func threads(_ query: JarvisMailThreadsQuery) async throws -> JarvisMailPage {
-            try await gmail.savedPage(query.place, unreadOnly: query.search == "is:unread")
+            try await gmail.savedPage(query.place, unreadOnly: query.search == "is:unread", cursor: query.cursor)
         }
         func home(_ filter: JarvisMailHomeFilter, cursor: String?, limit: Int) async throws -> JarvisMailPage {
-            try await gmail.savedPage(.folder(.inbox), unreadOnly: filter == .unread)
+            try await gmail.savedPage(.folder(.inbox), unreadOnly: filter == .unread, cursor: cursor)
         }
         func detail(threadId: String) async throws -> JarvisMailDetail { try await gmail.savedDetail(threadId) }
         func changes(cursor: String, limit: Int) async throws -> JarvisMailChanges {
@@ -754,6 +797,117 @@ final class JarvisMailStoreTests: XCTestCase {
         await gmail.releaseLayout()
         await late.value
         XCTAssertEqual(store.presentations, [:], "an answer after sign-out is dropped")
+    }
+
+    /// Waits until the store has asked for the labels that many times, so a held read is really on its way.
+    private func labelsAsked(_ gmail: FakeGmail, _ count: Int) async throws {
+        for _ in 0..<400 {
+            if await gmail.labelReads >= count { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("the labels were not asked for")
+    }
+
+    /// Thirteen unread messages in five conversations over three pages, with unread mail outside the Inbox.
+    func testTheInboxCountIsGmailsUnreadMessagesThroughPagesReadingMovesAndUndo() async throws {
+        let gmail = FakeGmail()
+        let unread: Set<String> = ["INBOX", "UNREAD"]
+        for (thread, count) in [("t1", 3), ("t2", 2), ("t3", 4), ("t4", 3), ("t5", 1)] {
+            await gmail.add(thread, (1...count).map { Message(id: "\(thread)m\($0)", labels: unread) })
+        }
+        await gmail.deliver("t1", Message(id: "t1sent", labels: ["SENT"]))
+        await gmail.add("t6", [Message(id: "t6m1", labels: ["INBOX"]), Message(id: "t6m2", labels: ["UNREAD"])])
+        await gmail.add("s1", [Message(id: "s1m1", labels: ["SPAM", "UNREAD"])])
+        await gmail.paginate(2)
+        let store = await connected(gmail)
+        XCTAssertEqual(store.headerInfo, "13 unread")
+        XCTAssertEqual(store.rows.count, 2, "the count never comes from the rows on screen")
+        await store.loadMore()
+        await store.loadMore()
+        XCTAssertEqual(store.rows.map(\.threadId), ["t1", "t2", "t3", "t4", "t5", "t6"])
+        var reads = await gmail.labelReads
+        XCTAssertEqual(reads, 1, "pages ask nothing more")
+
+        // Its only unread message is outside the Inbox: opening reads the conversation, the Inbox is as it was.
+        XCTAssertFalse(try row(store, "t6").isUnread)
+        await store.open(try row(store, "t6")).value
+        XCTAssertFalse(try row(store, "t6").isUnread)
+        XCTAssertEqual(store.headerInfo, "13 unread")
+        await store.open(try row(store, "t1")).value
+        XCTAssertEqual(store.headerInfo, "10 unread", "three messages read, not one conversation")
+        reads = await gmail.labelReads
+        XCTAssertEqual(reads, 3)
+
+        // Two changes on their way are counted once, after the last.
+        let second = store.perform(.read, on: ["t2"])
+        let third = store.perform(.read, on: ["t3"])
+        await second?.value
+        await third?.value
+        XCTAssertEqual(store.headerInfo, "4 unread")
+        reads = await gmail.labelReads
+        XCTAssertEqual(reads, 4)
+
+        await gmail.paginate(100)
+        await store.perform(.archive, on: ["t4"])?.value
+        XCTAssertEqual(store.headerInfo, "1 unread")
+        guard case .undo(let undo)? = store.notice?.action else { return XCTFail("no Undo") }
+        await store.undo(undo)?.value
+        XCTAssertEqual(store.headerInfo, "4 unread")
+
+        await store.perform(.trash, on: ["t4"])?.value
+        XCTAssertEqual(store.headerInfo, "1 unread")
+        await store.show(.folder(.trash))
+        await store.perform(.restore, on: ["t4"])?.value
+        XCTAssertEqual(store.unreadCounts["INBOX"], 4)
+        XCTAssertEqual(store.unreadCounts["SPAM"], 1)
+
+        // Read on the other device: the next sync shows it.
+        await gmail.change("t5", remove: ["UNREAD"])
+        await store.sync()
+        XCTAssertEqual(store.unreadCounts["INBOX"], 3)
+    }
+
+    func testALateUnknownOrFailedCountNeverReplacesOrBecomesAZero() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"]),
+                               Message(id: "m2", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+
+        // A read asked before Dan's change answers after it.
+        await gmail.holdNextLabels()
+        let late = Task { await store.sync() }
+        try await labelsAsked(gmail, 2)
+        await store.perform(.read, on: ["t1"])?.value
+        XCTAssertEqual(store.unreadCounts["INBOX"], 0, "known empty")
+        await gmail.releaseLabels()
+        await late.value
+        XCTAssertEqual(store.unreadCounts["INBOX"], 0)
+
+        await gmail.uncount(["INBOX"])
+        await store.sync()
+        XCTAssertNil(store.unreadCounts["INBOX"], "unknown is not zero")
+        XCTAssertNil(store.headerInfo)
+
+        await gmail.uncount([])
+        await store.sync()
+        await gmail.failLabels(true)
+        await store.perform(.unread, on: ["t1"])?.value
+        XCTAssertNil(store.unreadCounts["INBOX"], "the number from before the change is not kept")
+        await gmail.failLabels(false)
+        await store.sync()
+        XCTAssertEqual(store.headerInfo, "2 unread")
+
+        // Another account never receives this one's late answer.
+        await gmail.holdNextLabels()
+        let asked = await gmail.labelReads
+        let other = Task { await store.sync() }
+        try await labelsAsked(gmail, asked + 1)
+        await gmail.switchAccount()
+        await store.connect()
+        await gmail.releaseLabels()
+        await other.value
+        XCTAssertEqual(store.accountId, "other")
+        XCTAssertEqual(store.unreadCounts["INBOX"], 0)
     }
 
     func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {
