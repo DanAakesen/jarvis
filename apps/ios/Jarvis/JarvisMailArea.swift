@@ -87,10 +87,12 @@ struct JarvisMailArea: View {
             for await online in JarvisMailReachability.updates() { await store.setOnline(online) }
         }
         .task(id: searchText) {
-            guard store.query != nil else { return }
+            // Coming back with the same words keeps the results as they are.
+            guard store.query != nil, searchText.isEmpty || searchText != store.query else { return }
             try? await Task.sleep(for: JarvisMailAreaMetrics.searchDebounce)
             if !Task.isCancelled { await store.search(searchText) }
         }
+        .onAppear { if let query = store.query { searchText = query } }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await store.activate() } } else { store.composer?.persist() }
         }
@@ -152,8 +154,10 @@ struct JarvisMailArea: View {
                 banners
                 content(visible)
             }
+            .scrollTargetLayout()
             .jarvisMotion(.slow, value: visible.map(\.id))
         }
+        .scrollPosition(id: Binding(get: { store.listPosition }, set: { store.listPosition = $0 }), anchor: .top)
         .refreshable { await store.refresh() }
         .scrollDismissesKeyboard(.immediately)
         .accessibilityIdentifier("mail.list")
@@ -166,7 +170,7 @@ struct JarvisMailArea: View {
                                message: saved + " Changes need a connection.")
                 .padding(.horizontal, theme.spacing.large)
                 .padding(.bottom, theme.spacing.small)
-        } else if let error = store.listError, !store.rows.isEmpty {
+        } else if let error = store.listError, !store.isLoading {
             JarvisStatusBanner(systemImage: "exclamationmark.circle", title: error, isBad: true,
                                actionTitle: "Try again", action: retry)
                 .padding(.horizontal, theme.spacing.large)
@@ -190,7 +194,7 @@ struct JarvisMailArea: View {
         case .idle:
             skeleton
         case .loading, .ready:
-            if visible.isEmpty && (store.isLoading || store.phase == .loading) {
+            if visible.isEmpty && store.isLoading {
                 skeleton
             } else if visible.isEmpty {
                 JarvisEmptyState(title: JarvisMailFormat.emptyText(

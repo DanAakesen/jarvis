@@ -77,6 +77,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     public static let undoSeconds: TimeInterval = 5
+    /// How long a list and the counts are shown again without being asked for again.
+    public static let freshSeconds: TimeInterval = 60
     static let pageSize = 30
 
     public private(set) var phase: Phase = .idle
@@ -87,13 +89,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public private(set) var filter: Filter = .all
     /// `nil` while not searching.
     public private(set) var query: String?
-    public private(set) var rows: [JarvisMailRow] = []
-    public private(set) var isLoading = false
     public private(set) var isRefreshing = false
-    public private(set) var isLoadingMore = false
-    public private(set) var listError: String?
-    public private(set) var isPartialSearch = false
-    public private(set) var savedAt: Date?
     public private(set) var labels: [JarvisMailLabel] = []
     /// Unread messages per label as Gmail counts them. A label it could not count is absent, never zero.
     public private(set) var unreadCounts: [String: Int] = [:]
@@ -112,7 +108,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public internal(set) var presentations: [String: JarvisMailPresentation] = [:]
     /// Opened or read while the Unread view was up; they stay until Dan leaves that filter.
     private var keep: Set<String> = []
-    private var nextCursor: String?
+    /// Every list read in this session, so another filter or folder shows at once. Memory only.
+    private var pages: [ListKey: ListPage] = [:]
+    private var paging: Set<ListKey> = []
 
     @ObservationIgnored let backend: JarvisMailBackend
     @ObservationIgnored private let snapshots: (any JarvisMailSnapshotKeeping)?
@@ -122,10 +120,14 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private(set) var adapter: (any JarvisMailAdapter)?
     @ObservationIgnored private(set) var sends: JarvisMailSendCoordinator?
     @ObservationIgnored private(set) var generation = UUID()
-    @ObservationIgnored private var listToken = UUID()
-    @ObservationIgnored private var listRequest: ListRequest?
+    /// The status read on its way, shared by everything that needs the account meanwhile.
+    @ObservationIgnored private var connecting: (id: UUID, task: Task<Bool, Never>)?
+    /// The newest read of each list on its way. An answer to a replaced read is dropped.
+    @ObservationIgnored private var reads: [ListKey: ListRead] = [:]
+    @ObservationIgnored private var positions: [ListKey: String] = [:]
     /// Dan's changes that a slower list read must not undo.
     @ObservationIgnored private var effects: [String: Effect] = [:]
+    /// Moves with every change that may leave a held list behind; a list read before it is read again when shown.
     @ObservationIgnored private var epoch = 0
     /// The newest revision the service has given for a conversation.
     @ObservationIgnored private var known: [String: String] = [:]
@@ -142,6 +144,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var countsVersion = 0
     /// The read on its way for `countsVersion`, shared by everything that asks meanwhile.
     @ObservationIgnored private var labelsRead: (version: Int, task: Task<Void, Never>)?
+    @ObservationIgnored private var countsReadAt: Date?
     /// Changes of Dan's that move counts and have not settled.
     @ObservationIgnored private var countingChanges: Set<UUID> = []
     /// A change has settled since the counts were read, so those held are wrong until a read succeeds.
@@ -170,11 +173,26 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     // MARK: What the page shows
 
+    public var rows: [JarvisMailRow] { list.rows }
+
     public var visibleRows: [JarvisMailRow] {
         filter == .unread ? rows.filter { $0.isUnread || keep.contains($0.id) } : rows
     }
 
-    public var canLoadMore: Bool { nextCursor != nil }
+    /// Nothing to show and no answer yet for this list, so it is not called empty.
+    public var isLoading: Bool { !list.isAnswered && visibleRows.isEmpty }
+    public var isLoadingMore: Bool { paging.contains(currentKey) }
+    public var listError: String? { list.error }
+    public var isPartialSearch: Bool { list.isPartialSearch }
+    /// When the shown list was read.
+    public var savedAt: Date? { list.savedAt }
+    public var canLoadMore: Bool { list.nextCursor != nil }
+
+    /// The mail at the top of the shown list, so coming back lands on it. `nil` at the top.
+    public var listPosition: String? {
+        get { positions[currentKey] }
+        set { positions[currentKey] = newValue == visibleRows.first?.id ? nil : newValue }
+    }
 
     public var title: String {
         query != nil ? "Search" : JarvisMailFormat.title(place, labels: labels)
@@ -192,21 +210,34 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     // MARK: Connecting and reading
 
+    /// The Mail page opening or coming back to the front. What was read moments ago is shown as it is.
     public func activate() async {
-        if phase == .idle, rows.isEmpty, let snapshot = await snapshots?.load() {
-            guard phase == .idle else { return }
-            accountId = snapshot.accountId
-            rows = snapshot.rows
-            savedAt = snapshot.savedAt
-            phase = .ready
+        await restoreSnapshot()
+        if adapter == nil, await !establish() { return }
+        let key = currentKey
+        switch await freshen(key) {
+        case nil: await loadLabelsIfStale()
+        case .landed: await loadLabels()
+        case .failed(let message): showFailure(of: key, message)
+        case .superseded: break
         }
-        if adapter == nil {
-            await connect()
-        } else {
-            await sync()
-            await recoverSends()
-            await flushDrafts()
+        await recoverSends()
+        await flushDrafts()
+    }
+
+    /// Signed-in prefetch, so Mail opens on the Inbox's All and Unread lists and its counts. Reads only: nothing is
+    /// opened, marked, sent or saved to Gmail and no pictures are fetched. A read that is fresh or already on its way
+    /// is not repeated.
+    public func prepareForDisplay() async {
+        await restoreSnapshot()
+        if adapter == nil, await !establish() { return }
+        let run = generation
+        for filter in [Filter.all, .unread] {
+            let read = await freshen(ListKey(place: .folder(.inbox), filter: filter))
+            if case .failed = read { return }
+            guard run == generation else { return }
         }
+        await loadLabelsIfStale()
     }
 
     /// The open page's sync: the list, then Gmail's own unread counts, so a change made elsewhere shows.
@@ -214,12 +245,46 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if await reload() { await loadLabels() }
     }
 
+    /// Dan's "Try again" and a changed account: the status, then the shown list and counts read afresh.
     public func connect() async {
+        guard await establish() else { return }
+        await reload()
+        await loadLabels()
+        await recoverSends()
+        await flushDrafts()
+    }
+
+    private func restoreSnapshot() async {
+        // Only before anything is shown: never over a connected account or Google's sign-in notice.
+        func isBlank() -> Bool {
+            switch phase {
+            case .idle, .failed: accountId == nil && rows.isEmpty
+            default: false
+            }
+        }
+        guard isBlank(), let snapshot = await snapshots?.load(), isBlank() else { return }
+        accountId = snapshot.accountId
+        list = ListPage(rows: snapshot.rows, savedAt: snapshot.savedAt, isAnswered: !snapshot.rows.isEmpty)
+        phase = .ready
+    }
+
+    /// Asks which account is linked, once for everyone asking meanwhile. Reads no mail. True when it is ready.
+    private func establish() async -> Bool {
+        if let connecting { return await connecting.task.value }
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in await self?.readStatus() ?? false }
+        connecting = (id, task)
+        let ready = await task.value
+        if connecting?.id == id { connecting = nil }
+        return ready
+    }
+
+    private func readStatus() async -> Bool {
         let run = generation
-        if rows.isEmpty { phase = .loading }
+        if rows.isEmpty && !list.isAnswered { phase = .loading }
         do {
             let status = try await backend.status()
-            guard run == generation else { return }
+            guard run == generation else { return false }
             isOffline = false
             if let accountId, let next = status.accountId, accountId != next {
                 // Answers still on their way belong to the other account.
@@ -231,29 +296,28 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             case .ready:
                 guard let id = status.accountId else {
                     phase = .failed("Mail returned no account.")
-                    return
+                    return false
                 }
                 accountId = id
                 let adapter = backend.adapter(id)
                 self.adapter = adapter
                 sends = JarvisMailSendCoordinator(mail: adapter, store: backend.pendingSends)
+                list.error = nil
                 phase = .ready
                 isConnected = true
-                await reload()
-                await loadLabels()
-                await recoverSends()
-                await flushDrafts()
+                return true
             case .reconnect: phase = .reconnect
             case .notConnected: phase = .notConnected
             case .unavailable:
-                listError = "Mail is unavailable right now."
-                phase = rows.isEmpty ? .failed("Mail is unavailable right now.") : .ready
+                list.error = "Mail is unavailable right now."
+                phase = isLoading ? .failed("Mail is unavailable right now.") : .ready
             }
         } catch {
-            guard run == generation else { return }
-            if Self.isNetwork(error) { isOffline = true } else { listError = Self.message(error) }
-            phase = rows.isEmpty ? .failed(Self.message(error)) : .ready
+            guard run == generation else { return false }
+            if Self.isNetwork(error) { isOffline = true } else { list.error = Self.message(error) }
+            phase = isLoading ? .failed(Self.message(error)) : .ready
         }
+        return false
     }
 
     /// Set by the network path, so changes are refused at once while there is no connection.
@@ -263,6 +327,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         } else if isOffline {
             isOffline = false
             presentationFailures = []
+            // Anything may have changed meanwhile.
+            invalidateLists()
             await activate()
         }
     }
@@ -270,39 +336,74 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     /// `direct` reads Gmail itself, for an outcome the service could not confirm. False when nothing could be read.
     @discardableResult
     public func reload(direct: Bool = false) async -> Bool {
-        guard let adapter else {
+        guard adapter != nil else {
             if phase != .loading { await connect() }
             return false
         }
-        let run = generation
-        let token = UUID()
-        let requested = epoch
-        listToken = token
-        isLoading = rows.isEmpty
-        defer { if token == listToken { isLoading = false } }
-        let limit = min(100, max(Self.pageSize, rows.count))
-        do {
-            let (page, request) = try await firstPage(adapter, limit: limit, direct: direct)
-            guard run == generation, token == listToken else { return false }
-            land(page.items, requested: requested, replacing: true)
-            listRequest = request
-            nextCursor = page.nextCursor
-            isPartialSearch = query?.isEmpty == false && page.isPartial
-            isOffline = false
-            listError = nil
-            savedAt = now()
-            if phase != .ready { phase = .ready }
-            if query == nil, filter == .all, place == .folder(.inbox), let accountId {
-                await snapshots?.save(JarvisMailSnapshot(accountId: accountId, savedAt: now(),
-                                                         rows: Array(rows.prefix(Self.pageSize))))
-            }
-            return true
-        } catch {
-            guard run == generation, token == listToken else { return false }
-            handle(error)
-            if rows.isEmpty, case .ready = phase { phase = .failed(Self.message(error)) }
+        let key = currentKey
+        switch await startRead(key, direct: direct).value {
+        case .landed: return true
+        case .failed(let message):
+            showFailure(of: key, message)
             return false
+        case .superseded: return false
         }
+    }
+
+    /// Lists and counts held so far are read again, behind what is shown, the next time they are shown.
+    func invalidateLists() {
+        epoch += 1
+        countsReadAt = nil
+    }
+
+    private func isFresh(_ key: ListKey) -> Bool {
+        guard adapter != nil, phase == .ready, !isOffline, let page = pages[key], page.error == nil,
+              page.epoch == epoch, let readAt = page.readAt else { return false }
+        return now().timeIntervalSince(readAt) < Self.freshSeconds
+    }
+
+    /// Joins the read of a list already on its way, or starts one when what is held may be old. `nil` when it is not.
+    private func freshen(_ key: ListKey) async -> ReadResult? {
+        if isFresh(key) { return nil }
+        if let running = reads[key], running.epoch == epoch { return await running.task.value }
+        guard adapter != nil else { return .superseded }
+        return await startRead(key, direct: false).value
+    }
+
+    /// Reads one list into that list, whichever is shown by the time it answers.
+    private func startRead(_ key: ListKey, direct: Bool) -> Task<ReadResult, Never> {
+        let id = UUID()
+        let run = generation
+        let requested = epoch
+        let limit = min(100, max(Self.pageSize, pages[key]?.rows.count ?? 0))
+        let task = Task { @MainActor [weak self] () -> ReadResult in
+            guard let self, let adapter = self.adapter, run == self.generation else { return .superseded }
+            do {
+                let (page, request) = try await self.firstPage(adapter, key, limit: limit, direct: direct)
+                guard run == self.generation, self.reads[key]?.id == id else { return .superseded }
+                self.reads[key] = nil
+                self.land(page, request, in: key, requested: requested, read: id)
+                if key == .inbox, let accountId = self.accountId {
+                    await self.snapshots?.save(JarvisMailSnapshot(
+                        accountId: accountId, savedAt: self.now(),
+                        rows: Array((self.pages[key]?.rows ?? []).prefix(Self.pageSize))))
+                }
+                return .landed
+            } catch {
+                guard run == self.generation, self.reads[key]?.id == id else { return .superseded }
+                self.reads[key] = nil
+                self.handle(error, in: key)
+                return .failed(Self.message(error))
+            }
+        }
+        reads[key] = ListRead(id: id, epoch: requested, task: task)
+        return task
+    }
+
+    /// A shown list that has never been answered says why, instead of looking empty.
+    private func showFailure(of key: ListKey, _ message: String) {
+        guard key == currentKey, reads[key] == nil, isLoading, rows.isEmpty, phase == .ready else { return }
+        phase = .failed(message)
     }
 
     public func refresh() async {
@@ -318,70 +419,108 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 return
             }
         }
+        invalidateLists()
         await reload()
         await loadLabels()
         await recoverSends()
     }
 
     public func loadMore() async {
-        guard let adapter, let cursor = nextCursor, let request = listRequest, !isLoadingMore else { return }
-        isLoadingMore = true
-        defer { isLoadingMore = false }
+        let key = currentKey
+        guard let adapter, let held = pages[key], let cursor = held.nextCursor, let request = held.request,
+              !paging.contains(key) else { return }
+        paging.insert(key)
+        defer { paging.remove(key) }
         let run = generation
-        let token = listToken
         let requested = epoch
         do {
             let page = try await fetch(adapter, request, cursor: cursor)
-            guard run == generation, token == listToken else { return }
-            land(page.items, requested: requested, replacing: false)
-            nextCursor = page.nextCursor
+            guard run == generation, pages[key]?.read == held.read else { return }
+            append(page, to: key, requested: requested)
         } catch {
-            guard run == generation, token == listToken else { return }
-            if (error as? JarvisMailError)?.code == .conflict { await reload() } else { handle(error) }
+            guard run == generation, pages[key]?.read == held.read else { return }
+            if (error as? JarvisMailError)?.code == .conflict {
+                _ = await startRead(key, direct: false).value
+            } else {
+                handle(error, in: key)
+            }
         }
     }
 
     public func show(_ next: JarvisMailPlace) async {
-        place = next
-        filter = .all
-        query = nil
-        clearList()
-        await reload()
+        switchList(place: next, filter: .all, query: nil)
+        await showList()
     }
 
     public func setFilter(_ next: Filter) async {
         guard next != filter else { return }
-        keep = []
-        selection = nil
-        nextCursor = nil
-        filter = next
         // Needs reply is an Inbox suggestion, as on Windows.
-        if next == .needsReply || place == .folder(.needsReply) {
-            place = .folder(.inbox)
-            if next == .needsReply { rows = [] }
-        }
-        await reload()
+        let isInbox = next == .needsReply || place == .folder(.needsReply)
+        switchList(place: isInbox ? .folder(.inbox) : place, filter: next, query: query)
+        await showList()
     }
 
     public func beginSearch() {
         guard query == nil else { return }
-        query = ""
-        filter = .all
+        switchList(place: place, filter: .all, query: "")
         selection = nil
+        Task { await showList() }
     }
 
     public func search(_ text: String) async {
         guard query != nil else { return }
-        query = text
-        nextCursor = nil
-        await reload()
+        switchList(place: place, filter: filter, query: text)
+        if currentKey.search == nil {
+            await showList()
+        } else {
+            await reload()
+        }
     }
 
     public func endSearch() async {
         guard query != nil else { return }
-        query = nil
-        clearList()
-        await reload()
+        switchList(place: place, filter: filter, query: nil)
+        await showList()
+    }
+
+    /// Shows another list at once when it is held, and keeps the one Dan leaves as he left it.
+    private func switchList(place: JarvisMailPlace, filter: Filter, query: String?) {
+        let old = currentKey
+        self.place = place
+        self.filter = filter
+        self.query = query
+        let next = currentKey
+        guard next != old else { return }
+        keep = []
+        selection = nil
+        let left = pages[old]
+        if old.search != nil {
+            // Searches are not kept.
+            pages[old] = nil
+            reads[old] = nil
+            positions[old] = nil
+        } else if old.filter == .unread, var page = left {
+            page.rows.removeAll { !$0.isUnread }
+            if page.rows.isEmpty && page.nextCursor != nil { page.isAnswered = false }
+            pages[old] = page
+        }
+        // Until a new search answers, the rows before it stay up.
+        if next.search != nil { pages[next] = ListPage(rows: left?.rows ?? [], savedAt: left?.savedAt) }
+        // Dan acts on what is shown, unless a change of his since it was read says otherwise.
+        for row in rows where !(effects[row.threadId]?.stale.contains(row.revision) ?? false) {
+            known[row.threadId] = row.revision
+        }
+        if case .failed = phase, adapter != nil || list.isAnswered { phase = .ready }
+    }
+
+    private func showList() async {
+        if adapter == nil, await !establish() { return }
+        let key = currentKey
+        switch await freshen(key) {
+        case .landed: await loadLabelsIfStale()
+        case .failed(let message): showFailure(of: key, message)
+        case .superseded, nil: break
+        }
     }
 
     /// Folder and label names, and the unread messages Gmail counts for each. A read asked before a change of Dan's
@@ -401,6 +540,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if labelsRead?.task == task { labelsRead = nil }
     }
 
+    private func loadLabelsIfStale() async {
+        if let countsReadAt, !countsOutdated, now().timeIntervalSince(countsReadAt) < Self.freshSeconds { return }
+        await loadLabels()
+    }
+
     private func land(_ list: [JarvisMailLabel]?) {
         guard let list else {
             // A number from before Dan's change would be wrong, so none is shown.
@@ -408,9 +552,19 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             return
         }
         countsOutdated = false
+        countsReadAt = now()
         labels = list.filter { $0.type == .user }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        unreadCounts = Dictionary(list.compactMap { label in label.unread.map { (label.id, $0) } },
-                                  uniquingKeysWith: { _, new in new })
+        let counts = Dictionary(list.compactMap { label in label.unread.map { (label.id, $0) } },
+                                uniquingKeysWith: { _, new in new })
+        // Mail changed somewhere: lists held but not shown may be behind it.
+        if !unreadCounts.isEmpty && counts != unreadCounts { staleLists(except: currentKey) }
+        unreadCounts = counts
+    }
+
+    private func staleLists(except key: ListKey) {
+        let isCurrent = pages[key]?.epoch == epoch
+        epoch += 1
+        if isCurrent { pages[key]?.epoch = epoch }
     }
 
     /// Changes that move Gmail's unread counts.
@@ -510,6 +664,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         let change = JarvisMailLabelChange(action, labelId: labelId)
         for target in targets { record(change, on: target.row) }
         apply(change, to: Set(threads))
+        for target in targets {
+            var row = target.row
+            row.labelIds = change.applied(to: row.labelIds)
+            shelve(row)
+        }
         selection = nil
         let committed = enqueue(threads) { [weak self] in
             await self?.commit(action, labelId: labelId, targets: targets, adapter: adapter)
@@ -523,6 +682,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         guard let record = undos[id], allowChange(), let adapter else { return nil }
         undos[id] = nil
         notice = nil
+        epoch += 1
         for target in record.targets {
             effects[target.row.threadId] = nil
             reinsert(target)
@@ -633,6 +793,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             if !(await reload(direct: true)) && run == generation { restore(outcome.unconfirmed) }
         } else if !outcome.refused.isEmpty || !outcome.arrived.isEmpty {
             await reload()
+        } else if rows.isEmpty && !list.isAnswered {
+            // Dan emptied a list with more behind it.
+            await showList()
         }
     }
 
@@ -727,14 +890,23 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if let revision = result.revision {
             known[threadId] = revision
             outdated.remove(threadId)
+            setRevision(revision, of: threadId)
         } else if result.status == .applied {
             outdated.insert(threadId)
         } else {
             known[threadId] = sent
+            setRevision(sent, of: threadId)
         }
         epoch += 1
         effects[threadId]?.stale.insert(sent)
         effects[threadId]?.epoch = epoch
+    }
+
+    private func setRevision(_ revision: String, of threadId: String) {
+        for (key, page) in pages {
+            guard let index = page.rows.firstIndex(where: { $0.threadId == threadId }) else { continue }
+            pages[key]?.rows[index].revision = revision
+        }
     }
 
     private func enqueue(_ threads: [String], _ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
@@ -758,18 +930,45 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     private func apply(_ change: JarvisMailLabelChange, to threads: Set<String>) {
-        rows = rows.compactMap { row in
-            guard threads.contains(row.threadId) else { return row }
-            var next = row
-            next.labelIds = change.applied(to: row.labelIds)
-            return change.onlyMarksRead || next.belongs(to: place) ? next : nil
+        let shown = currentKey
+        for (key, page) in pages {
+            var next = page
+            next.rows = page.rows.compactMap { row in
+                guard threads.contains(row.threadId) else { return row }
+                var changed = row
+                changed.labelIds = change.applied(to: row.labelIds)
+                guard change.onlyMarksRead || changed.belongs(to: key.place) else { return nil }
+                // Only the shown Unread list keeps what was read.
+                return key != shown && key.filter == .unread && !changed.isUnread ? nil : changed
+            }
+            if next.rows.isEmpty && !page.rows.isEmpty && next.nextCursor != nil { next.isAnswered = false }
+            pages[key] = next
         }
         if let current = conversation, threads.contains(current.threadId) {
             conversation?.row.labelIds = change.applied(to: current.row.labelIds)
         }
     }
 
+    /// Puts a row Dan changed or got back into the held lists it now belongs to, where their loaded part reaches it.
+    private func shelve(_ row: JarvisMailRow) {
+        let shown = currentKey
+        let date = row.date ?? .distantPast
+        for (key, page) in pages where key != shown && key.search == nil && page.isAnswered
+            && (key.filter != .unread || row.isUnread) && row.belongs(to: key.place)
+            && !page.rows.contains(where: { $0.id == row.id }) {
+            guard key.listsByLabel else {
+                // Only Gmail can say whether it joined this list, so an empty one is not called empty.
+                if page.rows.isEmpty { pages[key]?.isAnswered = false }
+                continue
+            }
+            if page.nextCursor != nil, let last = page.rows.last, date < (last.date ?? .distantPast) { continue }
+            let index = page.rows.firstIndex { ($0.date ?? .distantPast) < date } ?? page.rows.count
+            pages[key]?.rows.insert(row, at: index)
+        }
+    }
+
     private func restore(_ targets: [Target]) {
+        epoch += 1
         for target in targets {
             effects[target.row.threadId] = nil
             reinsert(target)
@@ -778,11 +977,15 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     private func reinsert(_ target: Target) {
         if conversation?.threadId == target.row.threadId { conversation?.row = target.row }
-        if let index = rows.firstIndex(where: { $0.id == target.row.id }) {
-            rows[index] = target.row
-        } else if target.row.belongs(to: place) {
-            rows.insert(target.row, at: min(target.index, rows.count))
+        for (key, page) in pages {
+            if let index = page.rows.firstIndex(where: { $0.id == target.row.id }) {
+                pages[key]?.rows[index] = target.row
+            }
         }
+        if !rows.contains(where: { $0.id == target.row.id }), target.row.belongs(to: place) {
+            list.rows.insert(target.row, at: min(target.index, rows.count))
+        }
+        shelve(target.row)
     }
 
     // MARK: Conversation
@@ -981,6 +1184,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 return nil
             }
             let isPartial = message.bodyState != .ready || message.contentGap.map { $0.status != .alternative } == true
+            // Chat may change this mail, so lists are read again when shown.
+            invalidateLists()
             return JarvisMailChatRequest(
                 words: JarvisMailFormat.summarizeRequest(isPartial: isPartial),
                 selection: JarvisMailSelection(accountId: accountId, threadId: message.threadId,
@@ -1051,6 +1256,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     func handle(_ error: any Error) {
+        handle(error, in: currentKey)
+    }
+
+    private func handle(_ error: any Error, in key: ListKey) {
         switch (error as? JarvisMailError)?.code {
         case .network: isOffline = true
         case .reconnect: phase = .reconnect
@@ -1061,8 +1270,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             isConnected = false
             phase = .loading
             Task { await connect() }
-        case .some: listError = Self.message(error)
-        case nil: if !(error is CancellationError) { listError = Self.message(error) }
+        case .some: pages[key, default: ListPage()].error = Self.message(error)
+        case nil: if !(error is CancellationError) { pages[key, default: ListPage()].error = Self.message(error) }
         }
     }
 
@@ -1080,6 +1289,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public func reset() {
         generation = UUID()
         clearContent()
+        connecting = nil
         accountId = nil
         adapter = nil
         sends = nil
@@ -1090,21 +1300,25 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     private func clearContent() {
-        clearList()
+        pages = [:]
+        paging = []
+        reads = [:]
+        positions = [:]
+        keep = []
+        selection = nil
         place = .folder(.inbox)
         filter = .all
         query = nil
         labels = []
         unreadCounts = [:]
         countsVersion += 1
+        countsReadAt = nil
         labelsRead = nil
         countingChanges = []
         countsOutdated = false
         needsReplyCount = nil
-        savedAt = nil
         notice = nil
         sendNotice = nil
-        listError = nil
         conversation = nil
         composer = nil
         heldComposers = [:]
@@ -1125,17 +1339,53 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         presentationFailures = []
     }
 
-    private func clearList() {
-        rows = []
-        keep = []
-        selection = nil
-        nextCursor = nil
-        listRequest = nil
-        listToken = UUID()
-        isPartialSearch = false
+    // MARK: Lists
+
+    /// One list: a folder or label with a filter, or a search of it.
+    private struct ListKey: Hashable {
+        var place: JarvisMailPlace
+        var filter: Filter
+        /// The search words, trimmed; `nil` outside search and while its field is empty.
+        var search: String?
+
+        static let inbox = ListKey(place: .folder(.inbox), filter: .all)
+
+        /// Whether a row's labels alone say it is listed here. Other lists come only from Gmail.
+        var listsByLabel: Bool {
+            guard filter != .needsReply else { return false }
+            return switch place {
+            case .label, .folder(.inbox), .folder(.spam), .folder(.trash): true
+            default: false
+            }
+        }
     }
 
-    // MARK: Lists
+    private struct ListPage {
+        var rows: [JarvisMailRow] = []
+        var nextCursor: String?
+        var request: ListRequest?
+        var isPartialSearch = false
+        var savedAt: Date?
+        var error: String?
+        /// Gmail or a saved copy has answered, so an empty list is truly empty.
+        var isAnswered = false
+        /// When this run read it, and what had changed by then.
+        var readAt: Date?
+        var epoch = 0
+        /// The read that gave these rows; a next page asked of an older one is dropped.
+        var read: UUID?
+    }
+
+    private enum ReadResult {
+        case landed, superseded
+        case failed(String)
+    }
+
+    private struct ListRead {
+        let id: UUID
+        let epoch: Int
+        let task: Task<ReadResult, Never>
+    }
 
     private struct ListRequest: Equatable {
         var home: JarvisMailHomeFilter?
@@ -1143,18 +1393,28 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         var mirror: Bool
     }
 
-    private func request(limit: Int) -> ListRequest {
+    private var currentKey: ListKey {
         let search = query?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let terms = [search, filter == .unread ? "is:unread" : nil].compactMap { $0 }.filter { !$0.isEmpty }
+        return ListKey(place: place, filter: filter, search: search?.isEmpty == false ? search : nil)
+    }
+
+    /// The shown list.
+    private var list: ListPage {
+        get { pages[currentKey] ?? ListPage() }
+        set { pages[currentKey] = newValue }
+    }
+
+    private func request(_ key: ListKey, limit: Int) -> ListRequest {
+        let terms = [key.search, key.filter == .unread ? "is:unread" : nil].compactMap { $0 }
         var home: JarvisMailHomeFilter?
-        var folder = place
-        if place == .folder(.inbox) && (search ?? "").isEmpty {
-            home = switch filter {
+        var folder = key.place
+        if key.place == .folder(.inbox) && key.search == nil {
+            home = switch key.filter {
             case .all: .all
             case .unread: .unread
             case .needsReply: .needsReply
             }
-        } else if filter == .needsReply {
+        } else if key.filter == .needsReply {
             folder = .folder(.needsReply)
         }
         let threads = JarvisMailThreadsQuery(place: folder, search: terms.isEmpty ? nil : terms.joined(separator: " "),
@@ -1163,9 +1423,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     /// The saved copy first; Gmail itself when the copy cannot answer yet or `direct` is asked for.
-    private func firstPage(_ adapter: any JarvisMailAdapter, limit: Int,
+    private func firstPage(_ adapter: any JarvisMailAdapter, _ key: ListKey, limit: Int,
                            direct: Bool) async throws -> (JarvisMailPage, ListRequest) {
-        var next = request(limit: limit)
+        var next = request(key, limit: limit)
         if direct { next.mirror = false }
         if next.mirror {
             do {
@@ -1191,44 +1451,85 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         return request.mirror ? try await adapter.mirror.threads(query) : try await adapter.threads(query)
     }
 
-    private func land(_ threads: [JarvisMailThread], requested: Int, replacing: Bool) {
-        let incoming = threads.map(JarvisMailRow.init).compactMap { overlay($0, requested: requested) }
-        if replacing {
-            var next = incoming
-            if filter == .unread {
-                for (index, row) in rows.enumerated()
-                    where keep.contains(row.id) && !next.contains(where: { $0.id == row.id }) {
-                    next.insert(row, at: min(index, next.count))
-                }
-            }
-            rows = next
-        } else {
-            let held = Set(rows.map(\.id))
-            rows += incoming.filter { !held.contains($0.id) }
+    private func land(_ page: JarvisMailPage, _ request: ListRequest, in key: ListKey, requested: Int, read: UUID) {
+        let isShown = key == currentKey
+        let held = pages[key] ?? ListPage()
+        let incoming = page.items.map(JarvisMailRow.init).compactMap {
+            overlay($0, in: key, requested: requested, isShown: isShown)
         }
+        var next = incoming
+        if key.filter == .unread && isShown {
+            for (index, row) in held.rows.enumerated()
+                where keep.contains(row.id) && !next.contains(where: { $0.id == row.id }) {
+                next.insert(row, at: min(index, next.count))
+            }
+        } else if key.filter == .unread {
+            next.removeAll { !$0.isUnread }
+        }
+        let changedElsewhere = held.isAnswered && Self.differs(held.rows, next)
+        let readAt = now()
+        pages[key] = ListPage(rows: next, nextCursor: page.nextCursor, request: request,
+                              isPartialSearch: key.search != nil && page.isPartial, savedAt: readAt,
+                              isAnswered: true, readAt: readAt, epoch: requested, read: read)
+        if changedElsewhere {
+            staleLists(except: key)
+            countsReadAt = nil
+        }
+        isOffline = false
+        guard isShown else { return }
+        if phase != .ready { phase = .ready }
+        follow(incoming)
+    }
+
+    private func append(_ page: JarvisMailPage, to key: ListKey, requested: Int) {
+        let isShown = key == currentKey
+        let incoming = page.items.map(JarvisMailRow.init).compactMap {
+            overlay($0, in: key, requested: requested, isShown: isShown)
+        }
+        let held = Set(pages[key]?.rows.map(\.id) ?? [])
+        pages[key]?.rows += incoming.filter {
+            !held.contains($0.id) && (isShown || key.filter != .unread || $0.isUnread)
+        }
+        pages[key]?.nextCursor = page.nextCursor
+        if isShown { follow(incoming) }
+    }
+
+    /// The open conversation and the selection follow what the shown list now says.
+    private func follow(_ incoming: [JarvisMailRow]) {
         if let current = conversation, let row = incoming.first(where: { $0.threadId == current.threadId }) {
             conversation?.row = row
         }
         if let selection { self.selection = selection.intersection(rows.map(\.id)) }
     }
 
+    /// Whether a fresh read shows something else than was held, other than a longer or shorter tail.
+    private static func differs(_ old: [JarvisMailRow], _ new: [JarvisMailRow]) -> Bool {
+        let shared = min(old.count, new.count)
+        if shared == 0 { return old.count != new.count }
+        return old.prefix(shared).map { [$0.threadId, $0.revision] }
+            != new.prefix(shared).map { [$0.threadId, $0.revision] }
+    }
+
     /// A read that started before Dan's change, or that still holds the old revision, must not undo it on screen.
-    private func overlay(_ row: JarvisMailRow, requested: Int) -> JarvisMailRow? {
+    /// Only the shown list's read says which revision the next change uses.
+    private func overlay(_ row: JarvisMailRow, in key: ListKey, requested: Int, isShown: Bool) -> JarvisMailRow? {
         let id = row.threadId
-        guard let effect = effects[id] else {
-            known[id] = row.revision
-            outdated.remove(id)
+        let effect = effects[id]
+        if effect.map({ requested >= $0.epoch && !$0.stale.contains(row.revision) }) ?? true {
+            if isShown {
+                effects[id] = nil
+                known[id] = row.revision
+                outdated.remove(id)
+            }
             return row
         }
-        if requested >= effect.epoch && !effect.stale.contains(row.revision) {
-            effects[id] = nil
-            known[id] = row.revision
-            outdated.remove(id)
-            return row
-        }
+        guard let effect else { return row }
         var changed = row
         changed.labelIds = effect.change.applied(to: row.labelIds)
-        return effect.change.onlyMarksRead || changed.belongs(to: place) ? changed : nil
+        if !isShown, effect.stale.contains(row.revision), let latest = known[id], !effect.stale.contains(latest) {
+            changed.revision = latest
+        }
+        return effect.change.onlyMarksRead || changed.belongs(to: key.place) ? changed : nil
     }
 }
 
