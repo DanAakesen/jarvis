@@ -85,7 +85,6 @@ export interface Mirror {
   /** Messages carry `bodyState` and `contentGap` exactly as the mirror stated them. */
   detail(threadId: string): Promise<Detail>;
   changes(cursor: string, limit?: number): Promise<SyncChanges>;
-  labels(): Promise<Label[]>;
   download(messageId: string, attachmentId: string): Promise<{ mimeType: string; bytes: ArrayBuffer }>;
   /**
    * Asks the service to read the truncated bodies of one conversation of any age again (`POST /mail/sync/refresh`, scope `bodies` with `threadId`). Only Dan's explicit request calls it.
@@ -138,6 +137,8 @@ export const isContentError = (error: unknown): error is MailError => error inst
 export interface MailAdapter {
   status(): Promise<Status>;
   labels(): Promise<Label[]>;
+  /** When `labels` answered from a saved copy, the read already under way that replaces it (once). */
+  pendingLabels?(): Promise<Label[]> | null;
   createLabel(name: string): Promise<Label>;
   renameLabel(id: string, revision: string, name: string): Promise<Label>;
   /** Removes the label from every thread. The threads stay. */

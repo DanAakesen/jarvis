@@ -7,6 +7,7 @@
  * `dr.<hash>` (one saved draft). Only validated content is written (`isThread`, `isDetail`), and a file that does not open is a miss.
  */
 import type { Attachment, ContentGap, Detail, Draft, Label, Message, Status, Thread, ThreadsQuery } from "./mail-types.ts";
+import { flagged, unreadIn } from "./mail-unread.ts";
 
 export type Blobs = {
   begin(): Promise<{ lease: string; owner: string }>;
@@ -135,6 +136,42 @@ export function inView(t: Thread, q: Pick<ThreadsQuery, "folder" | "labelId" | "
 }
 export const viewKey = (q: Pick<ThreadsQuery, "folder" | "labelId" | "q">) => q.folder + "|" + (q.labelId ?? "") + "|" + (q.q ?? "").trim();
 
+// ---- A list row speaks for its folder, the open conversation for all of it: each kept row holds both, so neither overwrites the other.
+
+export const folderKey = (q: Pick<ThreadsQuery, "folder" | "labelId">) => q.folder === "label" ? "label:" + (q.labelId ?? "") : q.folder;
+/** Folders a message's own labels decide; the others are about the whole conversation. */
+const byMessage = new Set(["inbox", "sent", "archive", "spam", "trash", "label"]);
+/** Whether a message with these labels puts its conversation in one of those folders, as Gmail scopes it. */
+function messageIn(labelIds: readonly string[], folder: string, labelId?: string): boolean {
+  const has = (l: string) => labelIds.includes(l), gone = has("TRASH") || has("SPAM");
+  switch (folder) {
+    case "inbox": return has("INBOX") && !gone;
+    case "sent": return has("SENT") && !has("TRASH");
+    case "archive": return !has("INBOX") && !has("SENT") && !has("DRAFT") && !gone;
+    case "spam": return has("SPAM");
+    case "trash": return has("TRASH");
+    default: return !!labelId && has(labelId) && !gone;
+  }
+}
+
+/** The conversation as the folder's list shows it: what that folder's list last said, or what its messages say. */
+export function scoped(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId">): Thread {
+  const listed = row.f?.[folderKey(q)];
+  return flagged(row.t, listed ?? (row.m?.length ? unreadIn(row.m, q.folder, q.labelId) : row.t.unread));
+}
+/** Whether this folder's list holds the conversation. */
+export function shows(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId" | "q">): boolean {
+  if (splitUnread(q.q).unread && !scoped(row, q).unread) return false;
+  const within = { ...q, q: undefined };
+  if (byMessage.has(q.folder)) {
+    if (row.f?.[folderKey(q)] !== undefined) return true;
+    if (row.m?.length) return row.m.some(l => messageIn(l, q.folder, q.labelId));
+  }
+  return inView(row.t, within);
+}
+/** The distinct label sets of a conversation's messages, enough to answer for any folder. */
+const labelSets = (messages: readonly { labelIds: string[] }[]) => [...new Map(messages.map(m => { const set = [...m.labelIds].sort(); return [set.join(" "), set] as const; })).values()];
+
 /**
  * A plain search of what is kept: words in the subject, snippet and sender name, `from:`, `subject:`, `is:`, `has:attachment` and `-word`. For when the service cannot be asked.
  * A term it cannot follow (`to:`, `label:` and any other operator) is left out of the match and named in `unsupported`; the words are never searched in message bodies. A result is a search of what is kept, never of the whole mailbox.
@@ -201,7 +238,7 @@ export type Meta = {
   syncCursor: string | null;
   /** Which feed the rows and the cursor come from: Gmail through the direct routes, or the service's Mail mirror. A switch starts the box over. */
   source: "gmail" | "mirror";
-  labels: { items: Label[]; at: number } | null;
+  labels: { items: Label[]; at: number; /** A change made or heard of since these were counted. */ outdated?: true } | null;
   /**
    * The mirror crawl of older mail: `folder` is the next folder to read, `cursor` the page within it. `done` is set when every folder was read to its end.
    * `complete` holds only if every page said so too (`complete: true`), the mirror reported its whole history (`partial` records that one of them did not) and every folder was read: it is what lets a list or search say it is exhaustive.
@@ -210,7 +247,9 @@ export type Meta = {
   /** The newest conversations were kept for offline reading (no mirror). */
   warmed: boolean;
 };
-export type Row = { t: Thread; /** The revision of the conversation kept in `d.<hash>`. */ d?: string; /** Something changed here that the kept conversation does not show yet. */ x?: true; /** A body in the kept conversation was not read yet by the mirror: a reopen asks again. */ p?: true };
+export type Row = { t: Thread; /** The revision of the conversation kept in `d.<hash>`. */ d?: string; /** Something changed here that the kept conversation does not show yet. */ x?: true; /** A body in the kept conversation was not read yet by the mirror: a reopen asks again. */ p?: true;
+  /** For the state `t.revision` names: what each folder's list said about unread, and the messages' label sets. */
+  f?: Record<string, boolean>; m?: string[][] };
 export type View = { query: Pick<ThreadsQuery, "folder" | "labelId" | "q">; ids: string[]; next: string | null; at: number; dirty?: true;
   /** What the mirror said of this list: whether it holds the whole history, the search terms it did not apply, and that it was behind. A list built here says its own. */
   complete?: boolean; unsupported?: string[]; behind?: true };
@@ -241,7 +280,12 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   let meta = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 1 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number") ?? blank(account);
   const rows = new Map<string, Row>();
   const shardLoad = await Promise.all(Array.from({ length: SHARDS }, (_, n) => readJson<Record<string, Row>>(shardName(n), v => !!v && typeof v === "object")));
-  for (const shard of shardLoad) for (const [id, row] of Object.entries(shard ?? {})) if (row && isThread(row.t) && row.t.threadId === id) rows.set(id, row);
+  for (const shard of shardLoad) for (const [id, row] of Object.entries(shard ?? {})) {
+    if (!row || !isThread(row.t) || row.t.threadId !== id) continue;
+    if (row.f !== undefined && !(row.f && typeof row.f === "object" && Object.values(row.f).every(v => typeof v === "boolean"))) delete row.f;
+    if (row.m !== undefined && !(Array.isArray(row.m) && row.m.every(strings))) delete row.m;
+    rows.set(id, row);
+  }
   const views = new Map<string, View & { used: number }>();
   let useCounter = 0;
   const storedViews = await readJson<{ items: [string, View][] }>("views", v => !!v && Array.isArray((v as { items?: unknown }).items));
@@ -297,17 +341,29 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     close() { closed = true; },
 
     row: (id: string) => rows.get(id),
+    rows: () => [...rows.values()],
     threads: () => [...rows.values()].map(r => r.t),
     /** Conversations whose bodies the mirror had not read when they were kept. */
     pending: () => [...rows].filter(([, r]) => r.p).map(([id]) => id),
     size: () => rows.size,
-    /** A conversation from a network read. A row changed here after the read began is kept as it is, so a late answer cannot undo it. */
-    put(t: Thread, since?: number): boolean {
+    /** A conversation from a network read; `folder` names the list it came from. A row changed here after the read began is kept as it is, so a late answer cannot undo it. */
+    put(t: Thread, since?: number, folder?: string): boolean {
       if (closed || !isThread(t)) return false;
       if (since !== undefined && (touched.get(t.threadId) ?? 0) > since) return false;
-      const old = rows.get(t.threadId);
-      rows.set(t.threadId, { t, ...(old?.d ? { d: old.d } : {}), ...(old?.x && old.t.revision === t.revision ? { x: true as const } : {}), ...(old?.p ? { p: true as const } : {}) });
+      const old = rows.get(t.threadId), same = old?.t.revision === t.revision;
+      const f = { ...(same ? old!.f : undefined), ...(folder ? { [folder]: t.unread } : {}) };
+      rows.set(t.threadId, { t, ...(old?.d ? { d: old.d } : {}), ...(same && old!.x ? { x: true as const } : {}), ...(old?.p ? { p: true as const } : {}), ...(Object.keys(f).length ? { f } : {}), ...(same && old!.m ? { m: old!.m } : {}) });
       dirty.shards.add(shardOf(t.threadId)); arm();
+      return true;
+    },
+    /** An action the service applied to the whole conversation, followed into every folder's answer. */
+    acted(id: string, action: string, labelId?: string, revision?: string): boolean {
+      if (!box.patch(id, t => ({ ...applyAction(t, action, labelId), ...(revision ? { revision } : {}) }), true)) return false;
+      const row = rows.get(id)!;
+      if (row.m) row.m = row.m.map(set => applyAction({ ...row.t, labelIds: set }, action, labelId).labelIds);
+      if (row.f && (action === "read" || action === "unread")) row.f = Object.fromEntries(Object.keys(row.f).map(k => [k, action === "unread"]));
+      // A move changes which folders hold it; the next list says so again.
+      else if (!["star", "unstar", "important", "unimportant"].includes(action)) delete row.f;
       return true;
     },
     /** A change made here (an action, a removal): it outranks every network read that began earlier. */
@@ -350,7 +406,8 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
       await io.write(await names_("d.", id), bytes);
       if (closed || (since !== undefined && (touched.get(id) ?? 0) > since)) return false;
       if (authoritative) touched.set(id, ++seq);
-      rows.set(id, { t: detail.thread, d: detail.thread.revision, ...(detail.messages.some(m => m.bodyState === "pending") ? { p: true as const } : {}) });
+      const old = rows.get(id);
+      rows.set(id, { t: detail.thread, d: detail.thread.revision, m: labelSets(detail.messages), ...(old?.f && old.t.revision === detail.thread.revision ? { f: old.f } : {}), ...(detail.messages.some(m => m.bodyState === "pending") ? { p: true as const } : {}) });
       remember(id, detail);
       dirty.shards.add(shardOf(id)); arm();
       return true;

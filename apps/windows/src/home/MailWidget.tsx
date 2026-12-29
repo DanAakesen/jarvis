@@ -33,7 +33,7 @@ export function MailWidget({ account, view: chosen, setView, open, compose, open
   const [choice, setChoice] = useState(() => ({ account, count: readHomeCount(localStorage, account) }));
   let count = choice.count;
   if (choice.account !== account) { count = readHomeCount(localStorage, account); setChoice({ account, count }); }
-  const { read, reload, act } = useMailHome(view, tick);
+  const { read, unread, reload, act } = useMailHome(view, tick);
   const off = widget?.off ?? [], show = (part: string) => !off.includes(part);
   const sample = mailRuntime().sample;
   const writable = read.status?.state === "ready" && read.status.capabilities.modify;
@@ -50,7 +50,7 @@ export function MailWidget({ account, view: chosen, setView, open, compose, open
     controls={<><div className="jv-seg" role="group" aria-label="Mail to list" data-control="choice">{homeViews.map(item =>
       <button type="button" key={item} aria-pressed={item === view} onClick={() => setView(item)}>{item}</button>)}</div>
       {canCompose && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="New message" data-tip="New message" onClick={compose}><NotePencil size={15} aria-hidden="true" /></button>}</>}
-    footer={<><span role="status" className="jv-mailw-status">{read.phase === "ready" ? homeNote(view, items.length, shownRows.more) : "Mail"}</span>
+    footer={<><span role="status" className="jv-mailw-status">{read.phase === "ready" ? homeNote(view, items.length, shownRows.more, unread) : "Mail"}</span>
       <div className="jv-seg jv-mailw-count" role="group" aria-label="Conversations shown">{homeCounts.map(n =>
         <button type="button" key={n} aria-pressed={n === count} onClick={() => { setChoice({ account, count: n }); writeHomeCount(localStorage, account, n); }}>{n}</button>)}</div>
       <span className="jv-grow" /><button type="button" className="jv-link" onClick={openMail}>Open Mail</button></>}>

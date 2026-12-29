@@ -1,5 +1,5 @@
 import { createMailCache, detailKey, FRESH_MS, MANUAL_GAP_MS, type MailCache } from "./mail-cache.ts";
-import { createConfirmed, hasUnread, showing, withUnread } from "./mail-unread.ts";
+import { createConfirmed, flagged, hasUnread, showing, unreadIn, withUnread } from "./mail-unread.ts";
 import { needsRecovery, outcomeOf, RECOVER_COOLDOWN_MS, settleBodies, settleRecovery, type Recovery } from "./recover.ts";
 import { MailError, folderNames, isContentError, partial, type ActionKind, type ActionResult, type Detail, type FolderId, type Label, type MailAdapter, type Page, type Place, type Reread, type Status, type Thread } from "./mail-types.ts";
 
@@ -67,6 +67,8 @@ const changedWords = "That conversation changed, so nothing was changed. Check i
 
 const inverse: Partial<Record<ActionKind, ActionKind>> = { read: "unread", unread: "read", star: "unstar", unstar: "star", important: "unimportant", unimportant: "important", archive: "inbox", inbox: "archive", spam: "unspam", unspam: "spam", trash: "restore", restore: "trash", add_label: "remove_label", remove_label: "add_label" };
 const moves = new Set<ActionKind>(["archive", "inbox", "spam", "unspam", "trash", "restore"]);
+/** The system folders whose counts Mail shows. */
+const countedFolders = new Set(["INBOX", "STARRED", "SPAM"]);
 /** Actions that take the row out of the folder it is shown in. */
 export function leaves(action: ActionKind, place: Place) {
   if (action === "archive") return place.kind === "folder" && (place.id === "inbox" || place.id === "needs_reply");
@@ -150,7 +152,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   let wanted: string | null = null;
   // One change at a time per conversation, in the order asked. `latest` tells a finished change whether a later one waits behind it,
   // and `handoff` gives that one the revision it was answered with, or says that a quiet mark did not happen.
-  const queue = new Map<string, Promise<void>>(), latest = new Map<string, number>(), handoff = new Map<string, { revision?: string; stillUnread?: true }>();
+  const queue = new Map<string, Promise<void>>(), latest = new Map<string, number>(), handoff = new Map<string, { revision?: string; stillUnread?: { row: boolean } }>();
   let turn = 0;
   function queued<T>(ids: string[], run: (later: (id: string) => boolean) => Promise<T>): Promise<T> {
     const mine = ++turn, before = ids.map(id => queue.get(id));
@@ -172,6 +174,14 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     return confirmed.apply(items, since);
   };
   let running: { key: string; run: number; promise: Promise<void> } | null = null, syncing: Promise<void> | null = null, filling = false;
+  let labelSeq = 0, counting = false, recount = false;
+  /** Reads the counts again after a change: one read at a time, one more if another change landed during it, and never one asked before a later change. */
+  function recountLabels(): void {
+    labelSeq++;
+    if (counting) { recount = true; return; }
+    counting = true;
+    void (async () => { do { recount = false; await api.loadLabels(); } while (recount); })().finally(() => { counting = false; });
+  }
   /** A page that held no unread rows must not end the Unread view while the service has more: keep reading until a row shows or the pages end. */
   async function fill() {
     if (filling) return;
@@ -234,12 +244,12 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     return revisions;
   }
   /** Puts these conversations back as they were before a change, leaving others, and any later change to the same one, as the screen has them. */
-  function putBack(known: Thread[], later: (id: string) => boolean, unmarked: Set<string>, before: Thread[], beforeDetail: Detail | null) {
+  function putBack(known: Thread[], later: (id: string) => boolean, unmarked: Map<string, { row: boolean }>, before: Thread[], beforeDetail: Detail | null) {
     let items = state.items, detail = state.detail;
     for (const t of known) {
       const id = t.threadId;
       if (later(id)) continue;
-      const old = unmarked.has(id) ? flag("unread", t) : t, at = before.findIndex(x => x.threadId === id);
+      const old = unmarked.get(id)?.row ? flag("unread", t) : t, at = before.findIndex(x => x.threadId === id);
       if (items.some(x => x.threadId === id)) items = items.map(x => x.threadId === id ? old : x);
       else if (at >= 0) { items = [...items]; items.splice(Math.min(at, items.length), 0, old); }
       if (beforeDetail?.thread.threadId === id && (!state.openId || state.openId === id)) detail = unmarked.has(id) ? withUnread(beforeDetail, true) : beforeDetail;
@@ -257,6 +267,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     const detail = state.detail, account = state.accountId;
     if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread) return;
     const known = detail.thread, seen = new Map([[id, seenOf(known)]]);
+    // This folder's row can already be read while another folder still holds an unread message.
+    const rowUnread = state.items.find(x => x.threadId === id)?.unread ?? false;
     const unreadMessages = detail.messages.filter(m => hasUnread(m.labelIds)).map(m => m.messageId);
     const show = (unread: boolean, revision?: string) => {
       const revised = revision ? { revision } : {};
@@ -265,7 +277,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         open = unread ? unreadMessages.reduce((d, m) => withUnread(d, true, m), open) : withUnread(open, false);
         open = { ...open, thread: { ...open.thread, ...revised } };
       }
-      set({ items: state.items.map(x => x.threadId === id ? { ...flag(unread ? "unread" : "read", x), ...revised } : x), detail: open });
+      set({ items: state.items.map(x => x.threadId === id ? { ...(!unread ? flag("read", x) : rowUnread ? flag("unread", x) : x), ...revised } : x), detail: open });
     };
     show(false);
     void queued([id], async later => {
@@ -279,9 +291,10 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       } catch { /* quiet: it stays unread */ }
       if (account !== state.accountId) return;
       cache.changed(account, id);
+      recountLabels();
       if (result?.status !== "applied" && result?.status !== "unchanged") {
         outdated.add(id);
-        if (later(id)) { handoff.set(id, { stillUnread: true }); return; }
+        if (later(id)) { handoff.set(id, { stillUnread: { row: rowUnread } }); return; }
         show(true);
         void api.sync();
         return;
@@ -378,8 +391,11 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     const [kept] = confirmed.apply([detail.thread], since);
     if (kept !== detail.thread) detail = withUnread(detail, kept!.unread);
     // The conversation as the service holds it now is newer than the row it was opened from.
-    const fresh = detail.thread;
-    set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? { ...t, messageId: fresh.messageId, count: fresh.count, revision: fresh.revision, unread: fresh.unread, labelIds: fresh.labelIds } : t) });
+    const fresh = detail.thread, place = state.place, row = state.items.find(t => t.threadId === threadId);
+    // The row speaks for its folder: kept for the same state, else read from that folder's messages, never the whole conversation's flag.
+    const unread = row && row.revision === fresh.revision && kept === read.thread ? row.unread
+      : unreadIn(detail.messages.map(m => m.labelIds), place.kind === "folder" ? place.id : "label", place.kind === "label" ? place.id : undefined);
+    set({ detail, detailState: "idle", detailError: "", detailContent: false, detailRetryAt: null, items: state.items.map(t => t.threadId === threadId ? flagged({ ...t, messageId: fresh.messageId, count: fresh.count, revision: fresh.revision, labelIds: fresh.labelIds }, unread) : t) });
     if (confirmed.settled(threadId, since)) { outdated.delete(threadId); moved.delete(threadId); }
   }
   /** The Unread view keeps the open conversation listed, although a fresh page no longer holds it once it is read. */
@@ -449,6 +465,9 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         if (status.state !== "ready" || !status.accountId) { set({ status, phase: status.state === "ready" ? "unavailable" : status.state }); return; }
         set({ status, phase: "ready" });
         await Promise.all([api.loadLabels({ reuse: true }), api.load({ reuse: true })]);
+        // Counts shown from the saved copy are replaced when Gmail's answer lands.
+        const account = status.accountId;
+        void adapter.pendingLabels?.()?.then(() => { if (account === state.accountId) recountLabels(); }, () => {});
       } catch (error) {
         if (run !== view) return;
         set(error instanceof MailError && error.code === "reconnect" ? { phase: "reconnect" } : { phase: "error", error: fail(error, "Mail could not be reached.") });
@@ -457,7 +476,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     async loadLabels(opts: { reuse?: boolean } = {}) {
       const account = state.accountId;
       if (!account) return;
-      try { const labels = await cache.labels(account, () => adapter.labels(), !!opts.reuse); if (account === state.accountId) set({ labels }); } catch { /* the folders still work */ }
+      const seq = ++labelSeq;
+      try { const labels = await cache.labels(account, () => adapter.labels(), !!opts.reuse); if (account === state.accountId && seq === labelSeq) set({ labels }); } catch { /* the folders still work */ }
     },
     /** Something happened that the kept copies cannot know about (a message was written or sent): the next read asks again. */
     invalidate() { if (state.accountId) cache.forget(state.accountId); },
@@ -679,7 +699,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       set({ items: nextItems, detail: mark(state.detail), selected: state.selected.filter(id => !ids.has(id) || !leaves(action, place)), ...(leaves(action, place) && state.openId && ids.has(state.openId) ? { openId: null, detail: null } : {}) });
       return queued([...ids], async later => {
         if (account !== state.accountId) return null;
-        const unmarked = new Set(known.filter(t => handoff.get(t.threadId)?.stillUnread).map(t => t.threadId));
+        const unmarked = new Map(known.flatMap(t => { const still = handoff.get(t.threadId)?.stillUnread; return still ? [[t.threadId, still] as const] : []; }));
         const nothing = { applied: 0, unchanged: 0, refused: known.length, unknown: 0, undo: null, text: "" };
         let revisions: Map<string, string> | null;
         try { revisions = await revisionsFor(known, seen, account); }
@@ -700,6 +720,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         catch (error) {
           if (account !== state.accountId) return null;
           if (account) cache.forget(account);
+          recountLabels();
           for (const t of known) outdated.add(t.threadId);
           // A lost answer is not a refusal: nothing is put back or claimed, and the fresh list shows what Gmail holds.
           const lost = error instanceof MailError && error.outcomeUnknown;
@@ -712,6 +733,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         if (account !== state.accountId) return null;
         // A read that began while the change was in flight may hold the old state: drop it.
         if (account) cache.forget(account);
+        recountLabels();
         let applied = 0, unchanged = 0, refused = 0, unknown = 0;
         // `reread`: the open conversation is read again when its messages may have moved.
         const undoItems: { threadId: string; expectedRevision: string }[] = [], done: string[] = [], passed: string[] = [], failed: Thread[] = [], reread = new Set<string>();
@@ -792,6 +814,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         }
       });
       if (account) cache.forget(account);
+      recountLabels();
       await api.load({ fresh: true });
     },
     /**
@@ -832,9 +855,14 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         try {
           const changes = await adapter.changes(cursor);
           if (!same()) return;
-          if (changes.resetRequired) { cache.forget(account); await api.load({ fresh: true }); return; }
+          if (changes.resetRequired) { cache.forget(account); recountLabels(); await api.load({ fresh: true }); return; }
           const touched = new Set([...changes.changedThreadIds, ...changes.removedThreadIds]);
-          if (!touched.size) { set({ syncCursor: changes.syncCursor }); return; }
+          if (!touched.size) {
+            set({ syncCursor: changes.syncCursor });
+            // A quiet sync asks only for changes, unless a count shown here is missing: Gmail is then asked again.
+            if (!state.labels.length || state.labels.some(l => l.unread === null && (l.type === "user" || countedFolders.has(l.id)))) recountLabels();
+            return;
+          }
           // A new arrival is not in the list yet, so any change reloads the head of the current view; the loaded tail is kept only if untouched.
           // What changed may be in any view, so every other kept copy goes; the head read below keeps this one.
           cache.forget(account);
@@ -849,7 +877,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           tidy();
           if (removed) set({ openId: null, detail: null, notice: { tone: "info", text: "That conversation was moved or removed." } });
           else if (state.openId && changes.changedThreadIds.includes(state.openId) && !cache.hold(account, detailKey(state.openId))) void api.open(state.openId, state.detail?.thread.messageId, { fresh: true, auto: true });
-          void api.loadLabels();
+          recountLabels();
           void fill();
         } catch { /* the next sync tries again */ }
       })().finally(() => { syncing = null; });

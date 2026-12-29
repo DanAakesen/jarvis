@@ -4,7 +4,7 @@ import { RECENT_STATUS_MS } from "./hub.ts";
 import { FRESH_MS } from "./mail-cache.ts";
 import { homeFilter, type HomeView } from "./home.ts";
 import { createConfirmed } from "./mail-unread.ts";
-import type { ActionKind, Page, Status, Thread } from "./mail-types.ts";
+import type { ActionKind, Label, Page, Status, Thread } from "./mail-types.ts";
 import { MailError } from "./mail-types.ts";
 
 type Read =
@@ -31,6 +31,7 @@ const passing = (e: unknown) => !(e instanceof MailError) || ["network", "unavai
 export function useMailHome(view: HomeView, tick: number) {
   const runtime = mailRuntime();
   const [read, setRead] = useState<Read>({ phase: "loading", status: null, page: null, error: "", retryAt: null });
+  const [total, setTotal] = useState<{ account: string; unread: number | null } | null>(null);
   const serial = useRef(0), live = useRef(read), confirmedRef = useRef(createConfirmed()), owner = useRef<string | null>(null);
   const spent = useRef(false), waiting = useRef<{ until: number; run: () => void } | null>(null), cancel = useRef<(() => void) | null>(null);
   const confirmed = confirmedRef.current;
@@ -55,6 +56,16 @@ export function useMailHome(view: HomeView, tick: number) {
     return () => { document.removeEventListener("visibilitychange", back); stopAuto(); };
   }, [arm, stopAuto]);
 
+  /** Gmail's unread Inbox messages for the Unread view: one shared read per refresh, never per row, and never one asked before a later refresh. */
+  const countInbox = useCallback(async (account: string, mine: number, reuse: boolean) => {
+    const adapter = runtime.adapterFor(account);
+    const land = (labels: Label[] | null) => { if (mine === serial.current) setTotal({ account, unread: labels?.find(l => l.id === "INBOX")?.unread ?? null }); };
+    try { land(await runtime.cache.labels(account, () => adapter.labels(), reuse)); }
+    catch { land(null); return; }
+    // A saved count shown first is replaced when Gmail answers.
+    void adapter.pendingLabels?.()?.then(land, () => {});
+  }, [runtime]);
+
   const load = useCallback(async (opts: { fresh?: boolean; auto?: boolean } = {}): Promise<void> => {
     const mine = ++serial.current;
     if (!opts.auto) spent.current = false;
@@ -73,6 +84,7 @@ export function useMailHome(view: HomeView, tick: number) {
         owner.current = account; confirmed.clear();
       }
       const cache = runtime.cache, copy = opts.fresh ? null : cache.copy(account, key);
+      if (view === "Unread" && !cache.hold(account, key)) void countInbox(account, mine, !opts.fresh);
       // A copy read a moment ago is the answer; nothing is asked. Any change drops the copies of the account, so a copy is never older than one.
       if (copy && Date.now() - copy.at < FRESH_MS) { shown({ items: copy.items, nextCursor: copy.nextCursor, syncCursor: copy.syncCursor, fetchedAt: copy.fetchedAt ?? "", stale: false }, "", null, status); return; }
       const held = cache.hold(account, key);
@@ -103,7 +115,7 @@ export function useMailHome(view: HomeView, tick: number) {
         arm(retryAt, again);
       }
     }
-  }, [runtime, view, arm, stopAuto]);
+  }, [runtime, view, arm, stopAuto, countInbox]);
   // Only the view or a new tick asks again. The number shown is cut from what was read, so it is not a reason to read.
   useEffect(() => { void load(); return () => { serial.current++; stopAuto(); }; }, [load, tick]);
 
@@ -135,5 +147,5 @@ export function useMailHome(view: HomeView, tick: number) {
       return words(e);
     }
   }
-  return { read, reload: () => load(), act };
+  return { read, unread: total && total.account === read.status?.accountId ? total.unread : null, reload: () => load(), act };
 }

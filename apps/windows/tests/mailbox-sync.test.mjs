@@ -10,7 +10,8 @@ import {createAdapter} from "../src/mail/adapter.ts";
 import {createComposer} from "../src/mail/compose.ts";
 import {createDurable} from "../src/mail/durable.ts";
 import {bridgeBlobs} from "../src/mail/mailbox.ts";
-import {createMailStore} from "../src/mail/mail-store.ts";
+import {createMailStore,visibleItems} from "../src/mail/mail-store.ts";
+import {createMailCache} from "../src/mail/mail-cache.ts";
 import {recoverable,needsRecovery,recoverNote,settleRecovery} from "../src/mail/recover.ts";
 
 // Synthetic only: the fixture is the Mail service (with the Mail mirror, `/mail/sync/*`, on or off), safeStorage is a reversible fake, and every clock is injected.
@@ -49,7 +50,9 @@ async function rig({sync=true,page=50}={}){
     const transport=id=>async(op,input)=>{
       if(options.gate&&(op==="mailThreads"||op==="mailSyncThreads"))await options.gate;
       await options.hold?.(op);
-      return service(id??options.active??"acct-a").transport(op,input);
+      const reply=await service(id??options.active??"acct-a").transport(op,input);
+      await options.late?.(op);
+      return reply;
     };
     return createDurable({blobs,base:id=>createAdapter(transport(id),()=>id),defer:run=>{queue.push(run);},now,tuning:{page,...options.tuning}});
   };
@@ -906,5 +909,172 @@ test("recover: only Dan's explicit refresh re-reads one cut-short conversation o
     assert.equal(kept.messages[0].text,"The whole text, read again","the saved copy holds the recovered body after a restart, offline");
     assert.equal(kept.messages[0].bodyState,"ready");
     await again.release();
+  }finally{await r.done();}
+});
+
+// #2941: a list row speaks for its folder and the open conversation for all of it; neither may overwrite the other in the saved copy.
+for(const sync of [true,false])test(`folders: a read Inbox message with an unread archived sibling keeps both apart, after a restart and offline too (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    const row=async(mail,folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
+    const check=async(mail,when)=>{
+      assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox "+when);
+      assert.equal((await row(mail,"archive"))?.unread,true,"Archive "+when);
+      assert.equal((await mail.detail("t08")).thread.unread,true,"the conversation "+when);
+      assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox after the open conversation "+when);
+      assert.ok(!(await row(mail,"inbox")).labelIds.includes("UNREAD"),when);
+      assert.equal(await row(mail,"inbox","is:unread"),undefined,"not in Inbox Unread "+when);
+    };
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    await check(durable.adapterFor("acct-a"),"at first");
+    await durable.release();
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after a restart");
+    await durable.release();
+    r.fx.controls.offline=true;
+    await check(r.open().adapterFor("acct-a"),"offline");
+  }finally{await r.done();}
+});
+
+test("counts: the saved numbers are read again after every change made or heard of; an earlier slow read is never kept and callers share one read",async()=>{
+  const r=await rig();
+  try{
+    let gate=null,broken=false;
+    const durable=r.open({hold:op=>{if(broken&&op==="mailLabels")throw new TypeError("offline");},late:op=>op==="mailLabels"?gate:undefined});
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const inbox=list=>list.find(l=>l.id==="INBOX").unread;
+    const asked=()=>r.calls("mailLabels");
+    const [first,second]=await Promise.all([mail.labels(),mail.labels()]);
+    assert.equal(asked(),1,"one shared read");
+    assert.equal(r.calls("mailSyncLabels"),0,"Gmail's own counts, not the saved mirror's");
+    assert.equal(inbox(second),inbox(first));
+    await mail.labels();
+    assert.equal(asked(),1,"a fresh copy is used");
+    let count=inbox(first);
+    const act=async(action,id,change)=>{
+      const thread=r.fx.thread(id),before=asked();
+      const [done]=await mail.act([{threadId:id,expectedRevision:"t"+thread.revision}],action);
+      assert.equal(done.status,"applied",action);
+      const now=await mail.labels();
+      assert.equal(asked(),before+1,action+" reads again");
+      assert.equal(inbox(now),count+=change,action);
+    };
+    await act("read","t01",-1);
+    await act("archive","t03",-1);
+    await act("trash","t05",-1);
+    await act("restore","t05",1);
+    await act("inbox","t03",1);
+    await act("spam","t09",0);
+
+    // Heard of through the change feed.
+    const {syncCursor}=await mail.threads({folder:"inbox",limit:10});
+    r.clock.t+=60_000;r.fx.deliver("n0001",{subject:"Synthetic arrival",text:"body"});
+    await mail.changes(syncCursor);
+    assert.equal(inbox(await mail.labels()),count+=1,"sync");
+
+    // A read that was answered before a later change is not kept.
+    let release;gate=new Promise(res=>{release=res;});
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"read");
+    const pending=asked();
+    const slow=mail.labels();
+    while(asked()===pending)await wait();
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"unread");
+    gate=null;release();
+    await slow;
+    const before=asked();
+    assert.equal(inbox(await mail.labels()),count,"the later change is counted");
+    assert.equal(asked(),before+1);
+
+    // After a change, a failed read says unknown rather than an old number.
+    broken=true;
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"read");
+    const unknown=await mail.labels();
+    assert.equal(inbox(unknown),null);
+    assert.ok(unknown.some(l=>l.id==="INBOX"),"the names stay");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("counts: after a restart the saved number is shown first and replaced when Gmail answers",async()=>{
+  const r=await rig();
+  try{
+    let durable=r.open();
+    await settleSync(r,durable);
+    const kept=(await durable.adapterFor("acct-a").labels()).find(l=>l.id==="INBOX").unread;
+    await durable.release();
+    r.clock.t+=60_000;r.fx.deliver("n0001",{subject:"Synthetic arrival",text:"body"});
+    durable=r.open();
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+    const seen=[];store.subscribe(()=>{const n=store.state.labels.find(l=>l.id==="INBOX")?.unread;if(n!==undefined&&n!==seen.at(-1))seen.push(n);});
+    await store.init();
+    for(let i=0;i<50&&seen.at(-1)!==kept+1;i++)await new Promise(done=>setTimeout(done,5));
+    assert.deepEqual(seen,[kept,kept+1]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// The number is Gmail's unread Inbox messages: never conversations, never the rows that happen to be loaded.
+for(const sync of [true,false])test(`counts: 13 unread messages in five conversations on two pages stay Gmail's number through open, Archive, Trash, Undo, late and failed reads (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    r.fx.controls.revisionOnApplied=true;
+    for(const t of r.fx.state.threads.values()){for(const m of t.messages)m.labelIds=m.labelIds.filter(l=>l!=="UNREAD");t.unread=false;}
+    for(const [id,n] of [["u1",5],["u2",4],["u3",3],["u4",2],["u5",2]])for(let i=0;i<n;i++){r.clock.t+=60_000;r.fx.deliver(id,{subject:"Synthetic "+id,text:"body "+i});}
+    // Mixed labels: an archived sibling, a starred read one, a binned sibling and unread spam are not Inbox unread messages.
+    r.fx.thread("u1").messages[0].labelIds=["UNREAD"];
+    const u2=r.fx.thread("u2");u2.starred=true;u2.labelIds.add("STARRED");u2.messages[0].labelIds=["INBOX","STARRED"];
+    r.fx.thread("u5").messages[0].labelIds=["TRASH","UNREAD"];
+    const spam=r.fx.thread("t23");spam.messages[0].labelIds.push("UNREAD");spam.unread=true;
+    const truth=()=>[...r.fx.state.threads.values()].flatMap(t=>t.messages).filter(m=>["UNREAD","INBOX"].every(l=>m.labelIds.includes(l))&&!m.labelIds.includes("TRASH")&&!m.labelIds.includes("SPAM")).length;
+    assert.equal(truth(),13);
+
+    let gate=null,broken=false;
+    const durable=r.open({hold:op=>{if(broken&&op==="mailLabels")throw new TypeError("offline");},late:op=>op==="mailLabels"?gate:undefined});
+    if(sync)await settleSync(r,durable);
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),pageSize:3,settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<60;i++)await new Promise(done=>setTimeout(done,2));};
+    const count=()=>store.state.labels.find(l=>l.id==="INBOX")?.unread;
+    await store.init();await flush();
+    assert.equal(count(),13);
+    await store.setUnreadOnly(true);await flush();
+    assert.equal(visibleItems(store.state).length,3,"one page");
+    assert.equal(count(),13,"not the loaded rows");
+    await store.more();await flush();
+    assert.deepEqual(visibleItems(store.state).map(t=>t.threadId),["u5","u4","u3","u2","u1"]);
+    assert.equal(count(),13,"not the conversations");
+    const starred=(await durable.adapterFor("acct-a").threads({folder:"starred",limit:30})).items.find(t=>t.threadId==="u2");
+    assert.equal(starred.unread,false,"only its read message is starred");
+    await store.setUnreadOnly(false);await store.more();await flush();
+
+    const step=async(what,expected)=>{await flush();assert.equal(truth(),expected,what+" (service)");assert.equal(count(),expected,what);};
+    await store.open("u1",undefined,{markRead:true});await step("open",9);
+    await store.act("archive",["u2"]);await step("Archive",6);
+    const trashed=await store.act("trash",["u3"]);await step("Trash",3);
+    await store.undo(trashed.undo);await step("Undo",6);
+
+    // An answer asked before a later change never lands after it.
+    let release;gate=new Promise(res=>{release=res;});
+    await store.act("read",["u4"]);await flush();
+    await store.act("read",["u5"]);
+    const seen=[];const stop=store.subscribe(()=>seen.push(count()));
+    gate=null;release();
+    await step("after a late answer",3);
+    assert.ok(!seen.includes(4),"the number from before the last change never shows: "+seen);
+    stop();
+
+    r.clock.t+=60_000;r.fx.deliver("n1",{subject:"Synthetic arrival",text:"body"});
+    await store.sync();await step("a new arrival",4);
+
+    broken=true;
+    await store.act("read",["n1"]);await flush();
+    assert.equal(count(),null,"unknown, never an old or a guessed number");
+    broken=false;r.clock.t+=60_000;
+    await store.sync();await step("read again on the next sync",3);
+    await store.more();await store.act("read",["u3"]);await step("zero",0);
+    await durable.release();
   }finally{await r.done();}
 });

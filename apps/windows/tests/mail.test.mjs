@@ -609,6 +609,61 @@ test("open: a refused or lost read, or a thread holding a draft, stays quiet and
   }
 });
 
+test("open: a read Inbox row with an unread archived sibling stays read while the conversation loads and when the read is refused", async () => {
+  for (const fault of [null, "failed"]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    if (fault) fx.controls.actionFault.set("t08", fault);
+    await store.init();
+    const rowUnread = () => store.state.items.find(x => x.threadId === "t08").unread;
+    assert.equal(rowUnread(), false);
+    const seen = [];
+    store.subscribe(() => seen.push(rowUnread()));
+    await r.opened("t08");
+    await flush();
+    assert.deepEqual(sent, ["read t08"], "opening marks the whole conversation, as Gmail does");
+    assert.equal(store.state.detail.thread.unread, !!fault);
+    assert.deepEqual([...new Set(seen)], [false], "the Inbox row never says unread " + fault);
+  }
+});
+
+test("counts: the Inbox number follows an open, Archive, Trash and Undo without waiting for a sync", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.revisionOnApplied = true;
+  await store.init();
+  await flush();
+  const count = () => store.state.labels.find(l => l.id === "INBOX").unread;
+  const start = count();
+  await r.opened("t03"); await flush();
+  assert.equal(count(), start - 1, "open");
+  await store.act("archive", ["t05"]); await flush();
+  assert.equal(count(), start - 2, "Archive");
+  const out = await store.act("trash", ["t01"]); await flush();
+  assert.equal(count(), start - 3, "Trash");
+  await store.undo(out.undo); await flush();
+  assert.equal(count(), start - 2, "Undo");
+});
+
+test("counts: a missing count is read again on a quiet sync, the change feed starting over reads them again, and zero is a number", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.fail.set("mailLabels", { status: 503, once: true });
+  await store.init();
+  await flush();
+  const count = () => store.state.labels.find(l => l.id === "INBOX")?.unread;
+  const asked = () => fx.controls.calls.filter(c => c.operation === "mailLabels").length;
+  assert.equal(count(), undefined);
+  await store.sync(); await flush();
+  assert.ok(count() > 0, "read again");
+  const before = asked();
+  await store.sync(); await flush();
+  assert.equal(asked(), before, "a quiet sync with every count asks for none");
+  for (const m of [...fx.state.threads.values()].flatMap(t => t.messages)) m.labelIds = m.labelIds.filter(l => l !== "UNREAD");
+  fx.controls.fail.set("mailChanges", { status: 200, body: { changedThreadIds: [], removedThreadIds: [], syncCursor: "s999", resetRequired: true }, once: true });
+  await store.sync(); await flush();
+  assert.equal(count(), 0);
+});
+
 test("open: a failed load marks nothing, not even when Mail reads it again by itself; Dan's Retry does", async () => {
   const r = openRig(), { fx, store, sent } = r;
   await store.init();
@@ -1616,7 +1671,8 @@ test("home widget: needs reply is the default view, the count is per account and
   assert.equal(readHomeCount(storage, "a2"), 5);
   assert.equal(homeCount(1000), 5);
   assert.match(homeNote("Needs reply", 2, false), /may need a reply/);
-  assert.match(homeNote("Unread", 3, true), /^At least 3/);
+  // Unread is the provider's count of unread messages, never the rows: unknown is not zero.
+  assert.deepEqual([homeNote("Unread", 3, true, 13), homeNote("Unread", 0, false, 0), homeNote("Unread", 3, true, null), homeNote("Unread", 3, true)], ["13 unread", "0 unread", "Unread mail", "Unread mail"]);
 });
 
 test("incident: opening Mail asks once per read, a failed list keeps only its own last copy, and nothing retries but one scheduled read", async () => {

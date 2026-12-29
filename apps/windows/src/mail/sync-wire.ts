@@ -1,11 +1,11 @@
 /**
  * The strict decoders for the Mail mirror (`/mail/sync/*`), the sync-specific parsers of the agreed additive contract
- * (`mailSyncStateSchema`, `mailSyncPageSchema`, `mailSyncDetailSchema`, `mailSyncChangesSchema`, `mailSyncLabelsSchema`).
+ * (`mailSyncStateSchema`, `mailSyncPageSchema`, `mailSyncDetailSchema`, `mailSyncChangesSchema`).
  * An answer that does not match exactly is refused as a whole (`server`, status 0) and never stored: nothing is repaired or invented, and
  * a body the mirror has not read stays empty with its state. The direct `/mail` parsers in `adapter.ts` stay loose and are not used here.
  */
 import { decodeEntities } from "./format.ts";
-import { MailError, type BodiesResult, type ContentGap, type Detail, type Label, type Message, type Page, type Sender, type SyncChanges, type SyncPhase, type SyncState, type Thread } from "./mail-types.ts";
+import { MailError, type BodiesResult, type ContentGap, type Detail, type Message, type Page, type Sender, type SyncChanges, type SyncPhase, type SyncState, type Thread } from "./mail-types.ts";
 
 const id = /^[\w-]{1,1024}$/u;
 // eslint-disable-next-line no-control-regex
@@ -137,16 +137,6 @@ export function decodeSyncChanges(value: unknown): SyncChanges {
     changedThreadIds: array(o.changedThreadIds, 5000).map(ident), removedThreadIds: array(o.removedThreadIds, 5000).map(ident),
     syncCursor: ident(o.syncCursor), resetRequired: flag(o.resetRequired), hasMore: flag(o.hasMore), phase: o.phase as SyncPhase,
   };
-}
-
-export function decodeSyncLabels(value: unknown): Label[] {
-  const o = record(value, ["labels", "fetchedAt"]);
-  stamp(o.fetchedAt);
-  return array(o.labels, 10_000).map(entry => {
-    const l = record(entry, ["id", "name", "type", "unread", "revision"]);
-    if (l.type !== "system" && l.type !== "user") bad();
-    return { id: ident(l.id), name: line(l.name, 255), type: l.type as "system" | "user", unread: maybe(l.unread, count), revision: ident(l.revision) };
-  });
 }
 
 const bodyResults: readonly BodiesResult[] = ["refreshed", "still_incomplete", "deferred", "complete"];

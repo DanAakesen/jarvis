@@ -30,10 +30,11 @@ export function writeHomeCount(store: Store, accountId: string | null, count: nu
 }
 
 /** The line in the footer. "Needs reply" and "Waiting" are guesses, so the words say so. */
-export function homeNote(view: HomeView, shown: number, more: boolean) {
+export function homeNote(view: HomeView, shown: number, more: boolean, unread?: number | null) {
+  // Gmail's count of unread messages; the rows are conversations and only some of them, so they never stand in for it.
+  if (view === "Unread") return typeof unread === "number" ? unread + " unread" : "Unread mail";
   const count = (more ? "At least " : "") + shown;
   if (view === "Needs reply") return count + " may need a reply";
   if (view === "Waiting") return count + " may be waiting on others";
-  if (view === "Unread") return count + " unread";
   return count + (shown === 1 && !more ? " conversation" : " conversations");
 }

@@ -1,6 +1,6 @@
 import { mailReceipt } from "../../shared/mail-routes.mjs";
 import { decodeEntities } from "./format.ts";
-import { decodeBodies, decodeSyncChanges, decodeSyncDetail, decodeSyncLabels, decodeSyncPage, decodeSyncState } from "./sync-wire.ts";
+import { decodeBodies, decodeSyncChanges, decodeSyncDetail, decodeSyncPage, decodeSyncState } from "./sync-wire.ts";
 import { MailError, type ActionItem, type ActionKind, type ActionResult, type Changes, type Detail, type Draft, type DraftCreate, type DraftPatch, type HomeFilter, type Label, type MailAdapter, type Page, type Receipt, type Status, type ThreadsQuery, type Attachment } from "./mail-types.ts";
 
 export type Reply = { status: number; body?: unknown; bytes?: ArrayBuffer | Uint8Array; mimeType?: string };
@@ -155,7 +155,6 @@ export function createAdapter(transport: Transport, account: () => string | null
       async home(filter: HomeFilter, limit: number) { needAccount(); return decodeSyncPage(await json("mailSyncHome", { filter, limit })); },
       async detail(threadId) { needAccount(); return decodeSyncDetail(await json("mailSyncDetail", { threadId })); },
       async changes(cursor, limit) { needAccount(); return decodeSyncChanges(await json("mailSyncChanges", { cursor, limit })); },
-      async labels() { needAccount(); return decodeSyncLabels(await json("mailSyncLabels")); },
       refreshThread,
       async download(messageId, attachmentId) {
         needAccount();

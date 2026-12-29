@@ -583,7 +583,8 @@ export function MailView({ account }: { account: string | null }) {
     event.preventDefault();
   }
 
-  const unreadTotal = state.labels.find(l => l.id === "INBOX")?.unread;
+  // The header speaks only for the Inbox while it is on screen, as on the iPhone; other folders show theirs beside their names.
+  const unreadTotal = state.place.kind === "folder" && state.place.id === "inbox" ? state.labels.find(l => l.id === "INBOX")?.unread : undefined;
   const dragIds = (thread: Thread) => state.selected.includes(thread.threadId) ? state.selected : [thread.threadId];
   const placeName = store.placeName();
   const showSide = narrow ? pane === "side" : layout.side;

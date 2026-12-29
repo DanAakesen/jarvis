@@ -287,6 +287,18 @@ const check = async () => {
     await run('fx.theme("light")'); await shot('mail-inbox-wide-light'); await run('fx.theme("dark")');
     pass('Inbox lists only this account, one h1, sample data labelled, both themes');
 
+    // Unread is the service's count of unread messages, shown in the header only while the Inbox is on screen.
+    const inboxUnread = '[...fx.runtime().fixture.state.threads.values()].flatMap(t => t.messages).filter(m => ["UNREAD", "INBOX"].every(l => m.labelIds.includes(l)) && !["TRASH", "SPAM"].some(l => m.labelIds.includes(l))).length';
+    const folder = name => '([...document.querySelectorAll(".jv-mail-side .jv-menu-row")].find(b => b.textContent.startsWith("' + name + '")).click(), true)';
+    await until('document.querySelector(".jv-mail-unread")?.textContent === (' + inboxUnread + ') + " unread"', 'the header counts unread messages');
+    const hidden = await run('fx.has("Show folders")');
+    await run('fx.folders()'); await until('!!document.querySelector(".jv-mail-side")', 'folders');
+    await run(folder('Spam')); await until('fx.rows().includes("You won a prize")', 'Spam');
+    await eq('document.querySelector(".jv-mail-unread")', null, 'another folder has no Inbox number in its header');
+    await run(folder('Inbox')); await until('fx.rows().includes("Visit on Thursday")', 'back in the Inbox');
+    if (hidden) await run('fx.click("Hide folders")');
+    pass('The header counts unread Inbox messages, only in the Inbox');
+
     // 2. Reading is safe: no script, no remote content, links go through the checked path, and Chat is told ids only.
     await run('fx.openRow("Weekend letter")');
     await until('fx.reader().includes("Three short reads")');
@@ -556,6 +568,19 @@ const check = async () => {
     await until('fx.widgetRows().some(r=>r.includes("Your order has shipped"))');
     const homeRows = await run('fx.look("[data-widget=mail] .jv-mailw-row")');
     assert.ok(homeRows.length >= 2 && homeRows.every(r => r.unread && r.dot && r.dotSize === 9 && r.fromWeight >= 600), 'Home Unread rows are all unread and marked');
+    // The footer is the service's count of unread messages, and follows a Mark read from Home.
+    {
+    const footer = 'document.querySelector("[data-widget=mail] .jv-mailw-status").textContent';
+    const service = await run('fx.runtime().fixture.snapshot()');
+    await until(footer + ' === (' + inboxUnread + ') + " unread"', 'Home counts unread messages, not rows');
+    const before = await run(inboxUnread);
+    await run('(document.querySelector("[data-widget=mail] [aria-label^=\'Mark read: \']").click(), true)');
+    await until('(' + inboxUnread + ') < ' + before + ' && ' + footer + ' === (' + inboxUnread + ') + " unread"', 'the number follows Mark read on Home');
+    await run('(fx.runtime().fixture.restore(' + JSON.stringify(service) + '), fx.runtime().cache.clear(), fx.mount({widget:true,width:420}), true)');
+    await until('fx.widgetRows().length>=1', 'widget rows again');
+    await run('fx.click("Unread")');
+    await until('fx.widgetRows().some(r=>r.includes("Your order has shipped"))');
+    }
     await eq('fx.overflowing()', [], 'nothing sticks out of the widget');
     await shot('home-mail-unread-dark');
     await run('fx.theme("light")'); await shot('home-mail-unread-light'); await run('fx.theme("dark")');
