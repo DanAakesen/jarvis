@@ -79,13 +79,14 @@ public enum JarvisGrocerySyncOutcome: Sendable, Equatable {
 /// Keeps one selected Apple Reminders list in step with Jarvis. Apple is authoritative: every write is checked against
 /// a fresh read, journalled before it happens and read back afterwards. Sync and receipts run one at a time, and so do
 /// Apple reads and writes. Only the linked list is ever read, and a link is never moved to another list.
+///
+/// Who is signed in is the Jarvis session the API calls carry, never a Microsoft account cached on the phone: a queued
+/// change is written only from the reply to such a call, and signing out unlinks first.
 public actor JarvisGroceryBridge {
     private let reminders: any JarvisAppleRemindersAccess
     private let api: any JarvisGroceryAPI
     private let store: any JarvisGroceryStateStore
     private let secrets: any JarvisGrocerySecretStore
-    /// The signed-in Microsoft accounts on this phone; empty while they cannot be read.
-    private let account: @Sendable () async -> [String]
     private let now: @Sendable () -> Date
     private let newID: @Sendable () -> String
     private let newKey: @Sendable () -> String
@@ -99,7 +100,6 @@ public actor JarvisGroceryBridge {
         api: any JarvisGroceryAPI,
         store: any JarvisGroceryStateStore,
         secrets: any JarvisGrocerySecretStore,
-        account: @escaping @Sendable () async -> [String],
         now: @escaping @Sendable () -> Date = { Date() },
         newID: @escaping @Sendable () -> String = { UUID().uuidString.lowercased() },
         newKey: @escaping @Sendable () -> String = { JarvisGroceryBridge.randomKey() }
@@ -108,7 +108,6 @@ public actor JarvisGroceryBridge {
         self.api = api
         self.store = store
         self.secrets = secrets
-        self.account = account
         self.now = now
         self.newID = newID
         self.newKey = newKey
@@ -139,13 +138,12 @@ public actor JarvisGroceryBridge {
         var result = JarvisGrocerySnapshot()
         result.authorization = await reminders.authorization()
         guard (try? load()) != nil else { return result }
-        let accounts = await account()
         result.serverKnown = state.server != nil
         result.serverLink = state.server?.link
         result.unlinkPending = !state.retiring.isEmpty
         result.linkUnconfirmed = state.pending != nil
         result.issue = state.issue
-        guard let link = state.link, Self.belongs(link, to: accounts) else { return result }
+        guard let link = state.link else { return result }
         let view = try? await readLinked()
         let status = view?.status ?? (result.authorization == .fullAccess ? .linked : .needsAccess)
         result.link = JarvisGroceryLinkSummary(
@@ -175,7 +173,7 @@ public actor JarvisGroceryBridge {
         let key = newKey()
         do { try await secrets.write(key, linkId: linkId) } catch { throw JarvisGroceryLinkError.storage }
         var link = Link(id: linkId, listID: list.id, sourceID: list.sourceID, name: list.title,
-                        sourceName: list.sourceTitle, account: await account().first)
+                        sourceName: list.sourceTitle)
         let view: AppleList
         do {
             await enter(.apple)
@@ -272,16 +270,6 @@ public actor JarvisGroceryBridge {
     }
 
     private func runSync(_ reason: JarvisGrocerySyncReason) async throws -> JarvisGrocerySyncOutcome {
-        let accounts = await account()
-        // First, so nothing of another account's list is ever sent.
-        try await matchSignIn(accounts)
-        if accounts.isEmpty, state.link != nil || state.pending != nil {
-            // The sign-in cannot be read now: keep the link and its queue, and send and apply nothing until it can.
-            await retire()
-            state.issue = .unreachable
-            try persist()
-            return .failed
-        }
         guard try await settlePending() else { return .failed }
         await retire()
         guard let linkId = state.link?.id else {
@@ -437,24 +425,6 @@ public actor JarvisGroceryBridge {
         }
     }
 
-    /// Drops a link another sign-in made. One made while the sign-in could not be read takes the first one that can.
-    private func matchSignIn(_ accounts: [String]) async throws {
-        guard let current = accounts.first else { return }
-        await enter(.apple)
-        defer { leave(.apple) }
-        let links = [state.link, state.pending].compactMap { $0 }
-        if links.contains(where: { !Self.belongs($0, to: accounts) }) {
-            for link in links { try? await secrets.delete(linkId: link.id) }
-            forgetList()
-        } else if links.contains(where: { $0.account == nil }) {
-            if state.link?.account == nil { state.link?.account = current }
-            if state.pending?.account == nil { state.pending?.account = current }
-        } else {
-            return
-        }
-        try persist()
-    }
-
     private func forgetList() {
         state.link = nil
         state.pending = nil
@@ -563,7 +533,7 @@ public actor JarvisGroceryBridge {
         let failed = JarvisGroceryEditResult(status: .failed)
         do {
             try load()
-            guard let link = state.link, Self.belongs(link, to: await account()) else { return failed }
+            guard let link = state.link else { return failed }
             let view = try await readLinked()
             guard view.status == .linked else { return failed }
             switch edit {
@@ -739,12 +709,6 @@ public actor JarvisGroceryBridge {
         try store.save(JSONEncoder().encode(state))
     }
 
-    /// False only when the sign-in can be read and it is not the one that linked.
-    private static func belongs(_ link: Link, to accounts: [String]) -> Bool {
-        guard !accounts.isEmpty, let linked = link.account else { return true }
-        return accounts.contains(linked)
-    }
-
     private func enter(_ lane: Lane) async {
         if busy.insert(lane).inserted { return }
         await withCheckedContinuation { waiting[lane, default: []].append($0) }
@@ -792,7 +756,6 @@ public actor JarvisGroceryBridge {
         let sourceID: String
         var name: String
         let sourceName: String
-        var account: String?
         var tracked: [Tracked] = []
         var journal: [Entry] = []
     }
