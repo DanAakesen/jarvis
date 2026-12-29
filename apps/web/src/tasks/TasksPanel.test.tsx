@@ -47,28 +47,67 @@ it('keeps Undo on the completed occurrence and follows the rows a repeating comp
   await vi.waitFor(() => expect(writes[2]).toMatchObject({ line: 3, version: hex('2'), done: true }));
 });
 
-it.each([
-  ['finds it', [task('c', 3, 'Buy milk', '6')], /is in your task list/, 'Add again'],
-  ['does not find it', [], /was not found in your vault/, 'Add'],
-])('checks the vault after an unconfirmed create and %s', async (_name, found, message, action) => {
-  let posts = 0;
+const mayBeSaved = /could not confirm .* It may be in your vault anyway, possibly written differently/;
+const sameTitle = /could not confirm .* has a task with the same title; check that it is the new one/;
+
+/** Every create fails unconfirmed. The search matches the text as it reads back, which need not be what was typed. */
+function failCreate(saved: ReturnType<typeof task>[]) {
+  const posts: unknown[] = [];
   vi.stubGlobal('fetch', vi.fn(async (input: unknown, init?: RequestInit) => {
     if (init?.method === 'POST') {
-      posts += 1;
+      posts.push(JSON.parse(String(init.body)));
       return json({ error: 'The task save outcome is unknown. Reread the task list before trying again.' }, 503);
     }
-    return list(new URL(String(input)).searchParams.get('q') ? found : []);
+    const q = new URL(String(input)).searchParams.get('q')?.toLowerCase();
+    return list(q ? saved.filter((item) => item.text.toLowerCase().includes(q)) : []);
   }));
+  return posts;
+}
+
+async function add(text: string) {
   open();
   fireEvent.click(screen.getByRole('button', { name: 'Add a task' }));
-  type('Buy  milk');
+  type(text);
   fireEvent.click(screen.getByRole('button', { name: 'Add' }));
+}
+
+// The read-back forms are what the backend's write and read functions return for these titles.
+it.each([
+  ['an identical task is listed, maybe an earlier one', 'Buy  milk', 'Buy milk', sameTitle],
+  ['nothing is listed', 'Buy milk', 'Buy bread', mayBeSaved],
+  ['a link reads back as its words', 'Read [the plan](https://x.example)', 'Read the plan', mayBeSaved],
+  ['angle brackets are dropped', 'Email <Anna> today', 'Email today', mayBeSaved],
+  ['a task emoji is dropped', '✅ Pay rent', 'Pay rent', mayBeSaved],
+  ['a joined emoji is split', 'Dinner 👨‍👩‍👧', 'Dinner 👨 👩 👧', mayBeSaved],
+  ['a reminder tag is dropped', 'Water [reminder:: at_due_time] plants', 'Water plants', mayBeSaved],
+  ['due words leave the title', 'Report due: 2026-12-30', 'Report', mayBeSaved],
+])('never reports an unconfirmed create as saved or missing when %s', async (_name, typed, readBack, message) => {
+  const posts = failCreate([task('c', 3, readBack, '6')]);
+  await add(typed);
 
   expect(await screen.findByText(message)).not.toBeNull();
-  expect((screen.getByPlaceholderText('New task') as HTMLInputElement).value).toBe('Buy  milk');
-  expect(screen.getByRole('button', { name: action })).not.toBeNull();
-  expect(screen.queryByText('The task could not be saved. Try again.')).toBeNull();
-  expect(posts).toBe(1);
+  expect(screen.queryByText(/not found|is in your task list|You can add it again/)).toBeNull();
+  expect((screen.getByPlaceholderText('New task') as HTMLInputElement).value).toBe(typed);
+  expect(screen.getByRole('button', { name: 'Add again' })).not.toBeNull();
+  expect(posts).toHaveLength(1);
+});
+
+it('does not take a task on the other list or another date for the new one', async () => {
+  failCreate([{ ...task('c', 3, 'Buy milk', '6'), scope: 'work' as never }, task('d', 4, 'Buy milk', '7', '2026-12-09')]);
+  await add('Buy milk');
+  expect(await screen.findByText(mayBeSaved)).not.toBeNull();
+});
+
+it('checks again on request and finds a write that landed later, without creating another', async () => {
+  const saved: ReturnType<typeof task>[] = [];
+  const posts = failCreate(saved);
+  await add('Buy milk');
+  await screen.findByText(mayBeSaved);
+  saved.push(task('c', 3, 'Buy milk', '6'));
+  fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+
+  expect(await screen.findByText(sameTitle)).not.toBeNull();
+  expect(posts).toHaveLength(1);
 });
 
 it('keeps a retained draft on its own list and reports a definite rejection as one', async () => {

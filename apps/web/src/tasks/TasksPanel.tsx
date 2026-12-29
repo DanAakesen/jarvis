@@ -43,22 +43,23 @@ function withNextOccurrence(items: VaultTask[], completed: VaultTask, write: Vau
   });
 }
 
-/** A create whose outcome is unknown, checked against the vault before another create is suggested. */
+/** A create whose outcome is unknown. Nothing names it in the vault, so the check can show a task like it but never
+ * prove it was saved; and the title can read back differently from what was typed, so it can never prove it was not. */
 interface UnconfirmedTask {
   attempt: number;
   text: string;
   scope: 'personal' | 'work';
   due: string;
   time: string;
-  check: 'checking' | 'found' | 'missing' | 'failed';
+  check: 'checking' | 'listed' | 'unknown';
 }
 
 function unconfirmedMessage({ text, check }: UnconfirmedTask): string {
+  const lead = `Jarvis could not confirm that “${text}” was saved.`;
   switch (check) {
-    case 'checking': return `Jarvis could not confirm that “${text}” was saved. Checking your vault…`;
-    case 'found': return `“${text}” is in your task list. Add it again only if you want a second copy.`;
-    case 'missing': return `“${text}” was not found in your vault. You can add it again.`;
-    case 'failed': return `Jarvis could not confirm that “${text}” was saved, or check your vault. Look for it before adding it again.`;
+    case 'checking': return `${lead} Checking your vault…`;
+    case 'listed': return `${lead} Your list has a task with the same title; check that it is the new one before adding it again.`;
+    case 'unknown': return `${lead} It may be in your vault anyway, possibly written differently; check your list before adding it again.`;
   }
 }
 
@@ -535,12 +536,12 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
         if (signal.aborted) return;
         const match = read.items.find((item) => words(item.text) === attempt.text && isWork(item) === (attempt.scope === 'work') &&
           (item.dueDate ?? '') === attempt.due && (item.dueTime ?? '') === attempt.time);
-        settle(match ? 'found' : read.truncated ? 'failed' : 'missing');
+        settle(match ? 'listed' : 'unknown');
         if (match) setFresh(match.id);
         quietReload.current = true;
         retry();
       })
-      .catch(() => { if (!signal.aborted) settle('failed'); });
+      .catch(() => { if (!signal.aborted) settle('unknown'); });
   };
   const submitAdd = (event: FormEvent) => {
     event.preventDefault();
@@ -611,7 +612,7 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
               onChange={(event) => setDraft(event.target.value)} />
           </label>
           <button className="tasks-panel-save" type="submit" disabled={saving || checkingDraft || draft.trim().length < 2}>
-            {saving ? 'Adding' : sameAsUnconfirmed && unconfirmed.check !== 'missing' ? 'Add again' : 'Add'}
+            {saving ? 'Adding' : sameAsUnconfirmed ? 'Add again' : 'Add'}
           </button>
         </div>
         <div className="tasks-panel-add-options">
@@ -633,7 +634,7 @@ export function TasksPanel({ id, backendUrl, getAccessToken, initialQuery = '', 
         {addError && <p className="tasks-panel-notice" role="alert">{addError}</p>}
         {unconfirmed && <div className="tasks-panel-error" role="alert">
           <p>{unconfirmedMessage(unconfirmed)}</p>
-          {unconfirmed.check === 'failed' && <button className="tasks-panel-retry" type="button" onClick={() => checkUnconfirmed(unconfirmed)}>Check again</button>}
+          {unconfirmed.check === 'unknown' && <button className="tasks-panel-retry" type="button" onClick={() => checkUnconfirmed(unconfirmed)}>Check again</button>}
         </div>}
       </form>}
       <div className="tasks-panel-scope" role="group" aria-label="Show tasks from">

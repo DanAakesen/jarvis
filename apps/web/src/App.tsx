@@ -948,6 +948,9 @@ const defaultConfig: PublicConfig = __JARVIS_CONFIG__;
 // The deployed camera protocol accepts upload-only image handles in chat and voice.
 const cameraConversationDeployed = true;
 
+const accountKeyOf = (client: SignInSession['client']) =>
+  (client.getActiveAccount() ?? client.getAllAccounts()[0])?.homeAccountId ?? 'owner';
+
 export function App({ config = defaultConfig, healthEnabled = false, pushEnabled = __JARVIS_PUSH_ENABLED__,
   proactiveEnabled = __JARVIS_PROACTIVE_ENABLED__ }: {
   config?: PublicConfig;
@@ -961,9 +964,19 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
   const location = useLocation();
   const navigate = useNavigate();
   const signedIn = session.state === 'signed-in' && session.profile !== null;
-  const healthAccountKey = healthEnabled && signedIn
-    ? (session.client.getActiveAccount() ?? session.client.getAllAccounts()[0])?.homeAccountId ?? 'owner'
-    : 'disabled';
+  const healthAccountKey = healthEnabled && signedIn ? accountKeyOf(session.client) : 'disabled';
+  // Health is mounted per account, but its page stays up until App renders again. Its requests are tied to that
+  // account, so none leaves under the next one.
+  const { client: authClient, getAccessToken: sessionToken } = session;
+  const healthToken = useCallback(async () => {
+    const assertAccount = () => {
+      if (accountKeyOf(authClient) !== healthAccountKey) throw new Error('The signed-in account changed.');
+    };
+    assertAccount();
+    const token = await sessionToken();
+    assertAccount();
+    return token;
+  }, [authClient, healthAccountKey, sessionToken]);
   const camera = useCamera(config, session.getAccessToken, cameraConversationDeployed);
   const stopCamera = camera.stop;
   const screenShare = useScreenShare(config, session.getAccessToken);
@@ -1012,8 +1025,9 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
               <Route path="daily/*" element={<HealthRedirect />} />
               {areas.map(({ id, path, Component }) => (
                 <Route key={id} path={`${path}/*`} element={
-                  <Component key={id === 'health' ? healthAccountKey : id} backendUrl={config.backendUrl}
-                    getAccessToken={session.getAccessToken} signIn={session.signIn} />
+                  <Component key={id === 'health' ? healthAccountKey : id} backendUrl={config.backendUrl} signIn={session.signIn}
+                    {...(id === 'health' ? { accountKey: healthAccountKey, getAccessToken: healthToken }
+                      : { getAccessToken: session.getAccessToken })} />
                 } />
               ))}
               <Route path="settings" element={<SettingsRoute config={config} session={session}

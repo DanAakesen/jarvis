@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 // The one conversation across account changes, through the real App, ShellLayout and JarvisPage. Synthetic accounts and data.
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { useState, type ReactNode } from 'react';
 import { createMemoryRouter, RouterProvider } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -88,6 +88,12 @@ let replay: () => Response;
 /** The next response to a send never arrives, though the server may have stored it. */
 let lost: boolean;
 let historyDown: boolean;
+/** Lift writes wait here for the test to answer them. */
+let lifts: Array<{ authorization: string; body: string; answer: (status: number) => Promise<void> }>;
+const liftEntry = {
+  id: '11111111-1111-4111-8111-111111111111', exerciseName: 'Squat', weightKg: 100, reps: 5, sets: 3,
+  performedAt: at, deletedAt: null, updatedAt: at, revision: 1,
+};
 const frame = (event: string, data: unknown) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
 const accepted = frame('user', { id: '20', sessionId: '7', role: 'dan', text: 'First question', model: null, at });
 
@@ -101,6 +107,7 @@ beforeEach(() => {
   auth.deleted = [];
   lost = false;
   historyDown = false;
+  lifts = [];
   posted = [];
   bodies = [];
   session = '7';
@@ -144,6 +151,20 @@ beforeEach(() => {
       return new Response(new ReadableStream({ start(controller) { turn = controller; } }));
     }
     if (url.pathname.endsWith('/events')) return replay();
+    if (url.pathname === '/health/capabilities') {
+      return Response.json({ module: 'health', version: 6, sources: ['daily.health.lifts'] });
+    }
+    if (url.pathname === '/health/lifts') {
+      return new Promise<Response>((resolve) => {
+        lifts.push({
+          authorization: new Headers(init?.headers).get('authorization')!, body: String(init?.body),
+          answer: (status) => act(async () => {
+            resolve(Response.json(status === 200 ? { entry: liftEntry, replayed: false } : {}, { status }));
+            await new Promise((done) => setTimeout(done, 0));
+          }),
+        });
+      });
+    }
     return new Response('{}', { status: 404 });
   });
 });
@@ -151,8 +172,8 @@ beforeEach(() => {
 /** A running turn replays its accepted message and stays open. */
 const runningReplay = () => new Response(new ReadableStream({ start(controller) { turn = controller; controller.enqueue(accepted); } }));
 
-function Router({ children }: { children: ReactNode }) {
-  const [router] = useState(() => createMemoryRouter([{ path: '*', element: children }]));
+function Router({ children, path = '/' }: { children: ReactNode; path?: string }) {
+  const [router] = useState(() => createMemoryRouter([{ path: '*', element: children }], { initialEntries: [path] }));
   return <RouterProvider router={router} />;
 }
 
@@ -823,6 +844,118 @@ it('says an already received correction was sent until history shows it', async 
   await settle();
   expect(shows(alreadySent)).toBe(0);
   expect(shows('Correction')).toBe(1);
+});
+
+const logForm = () => within(screen.getByRole('region', { name: 'Log a lift' }));
+const field = (label: string) => (logForm().getByLabelText(label) as HTMLInputElement).value;
+const liftButton = (name: string) => logForm().queryByRole('button', { name }) as HTMLButtonElement | null;
+const click = (name: string) => act(async () => { fireEvent.click(liftButton(name)!); });
+
+let workouts = 0;
+/** Unsaved lifts outlive a page by design, so each case has its own backend. */
+async function openWorkout() {
+  const backendUrl = `https://lifts-${++workouts}.example.com`;
+  render(<Router path="/health?section=track-workout"><App config={{ ...config, backendUrl }} healthEnabled /></Router>);
+  await screen.findByRole('button', { name: 'Save lift' }, { timeout: 8000 });
+  await settle();
+}
+
+async function saveSquat() {
+  for (const [label, value] of [['Exercise', 'Squat'], ['Weight (kg)', '100'], ['Reps', '5'], ['Sets', '3']] as const) {
+    fireEvent.change(logForm().getByLabelText(label), { target: { value } });
+  }
+  await click('Save lift');
+}
+/** Another tab changes the account, and this tab finishes restoring it. */
+async function switchTo(account: string) {
+  await changeAccount(account);
+  await answerRestore();
+  await screen.findByRole('button', { name: 'Save lift' });
+  await settle();
+}
+
+function expectUntouchedForm() {
+  expect(field('Exercise') + field('Weight (kg)')).toBe('');
+  expect(liftButton('Save lift')!.disabled).toBe(false);
+  expect(liftButton('Retry')).toBeNull();
+  expect(logForm().queryByText('Lift saved.')).toBeNull();
+}
+
+it.each([500, 200])('keeps a lift Dan is saving with Dan while another account is signed in: %s', async (status) => {
+  await openWorkout();
+  await saveSquat();
+  await vi.waitFor(() => expect(lifts).toHaveLength(1));
+
+  await switchTo('other');
+  expectUntouchedForm();
+  await lifts[0]!.answer(status);
+  await settle();
+  expectUntouchedForm();
+
+  await switchTo('dan');
+  expect(lifts, 'nothing is sent by switching').toHaveLength(1);
+  if (status === 200) return expectUntouchedForm();
+  expect(field('Exercise')).toBe('Squat');
+  await click('Retry');
+  await vi.waitFor(() => expect(lifts).toHaveLength(2));
+  expect(lifts[1]).toMatchObject({ body: lifts[0]!.body, authorization: 'Bearer token-dan' });
+});
+
+it('sends no lift when the account changes while its token is pending', async () => {
+  await openWorkout();
+  auth.tokens = [];
+  await saveSquat();
+  await vi.waitFor(() => expect(auth.tokens).not.toHaveLength(0));
+
+  await changeAccount('other');
+  await act(async () => { auth.tokens!.splice(0).forEach((answer) => answer()); auth.tokens = null; });
+  await settle();
+  expect(lifts).toEqual([]);
+
+  await answerRestore();
+  await screen.findByRole('button', { name: 'Save lift' });
+  expectUntouchedForm();
+  await switchTo('dan');
+  expect(field('Exercise')).toBe('Squat');
+  expect(liftButton('Retry')).not.toBeNull();
+});
+
+it('sends no retry from Dan\'s page once the account has changed, before the page is replaced', async () => {
+  await openWorkout();
+  await saveSquat();
+  await vi.waitFor(() => expect(lifts).toHaveLength(1));
+  await lifts[0]!.answer(500);
+
+  await changeAccount('other');
+  await click('Retry');
+  await settle();
+  expect(lifts).toHaveLength(1);
+});
+
+it('keeps an unsettled lift with Dan across sign-out and another account\'s sign-in', async () => {
+  await openWorkout();
+  await saveSquat();
+  await vi.waitFor(() => expect(lifts).toHaveLength(1));
+  const signInAs = async (account: string | null) => {
+    auth.account = account;
+    if (account) localStorage.setItem('jarvis.sign-in-device', '1');
+    else localStorage.removeItem('jarvis.sign-in-device');
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent('storage', { key: 'jarvis.sign-in-device', newValue: account && '1' }));
+    });
+    await settle();
+  };
+
+  await signInAs(null);
+  await lifts[0]!.answer(500);
+  await signInAs('other');
+  expectUntouchedForm();
+  await signInAs(null);
+  await signInAs('dan');
+
+  expect(field('Exercise')).toBe('Squat');
+  expect(liftButton('Retry')).not.toBeNull();
+  expect(lifts).toHaveLength(1);
 });
 
 it('keeps an unconfirmed send with Dan across an account switch', async () => {

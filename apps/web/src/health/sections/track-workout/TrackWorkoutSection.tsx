@@ -54,10 +54,12 @@ interface PendingSave {
   outcome: Promise<unknown>;
 }
 
-/** A save outlives the page: leaving must neither cancel it nor forget which draft a retry belongs to. */
-let unsettledSave: PendingSave | null = null;
+/** A save outlives the page: leaving must neither cancel it nor forget which draft a retry belongs to.
+ * Each backend and account has its own, so no one else is shown it or can send it. */
+const unsettledSaves = new Map<string, PendingSave>();
 
-export default function TrackWorkoutSection({ backendUrl, getAccessToken, sources: available, refreshVersion }: HealthSectionProps) {
+export default function TrackWorkoutSection({ backendUrl, getAccessToken, sources: available, refreshVersion, accountKey }: HealthSectionProps) {
+  const owner = JSON.stringify([backendUrl, accountKey]);
   const hasLifts = available.includes(sources.lifts);
   const recent = useHealthPages(backendUrl, getAccessToken, hasLifts ? historyQuery : null, refreshVersion, { maxPages: 50 });
   const known = useHealthPages(backendUrl, getAccessToken, hasLifts ? liftQuery : null, refreshVersion,
@@ -65,8 +67,8 @@ export default function TrackWorkoutSection({ backendUrl, getAccessToken, source
   const knownEntries = useMemo(() => liftEntries(known.items), [known.items]);
   const recentEntries = liftEntries(recent.items);
   const options = useMemo(() => [...new Set(knownEntries.map(row => row.exerciseName))], [knownEntries]);
-  const [pendingSave, setPendingSave] = useState(() => unsettledSave);
-  const [values, setValues] = useState<LiftFormValues>(() => unsettledSave?.values ?? emptyForm);
+  const [pendingSave, setPendingSave] = useState(() => unsettledSaves.get(owner) ?? null);
+  const [values, setValues] = useState<LiftFormValues>(() => pendingSave?.values ?? emptyForm);
   const [formError, setFormError] = useState<{ message: string; retry: boolean } | null>(null);
   const [formSuccess, setFormSuccess] = useState(false);
   const [edit, setEdit] = useState<{ id: string; values: LiftFormValues } | null>(null);
@@ -76,7 +78,7 @@ export default function TrackWorkoutSection({ backendUrl, getAccessToken, source
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [online, setOnline] = useState(() => typeof navigator === 'undefined' || navigator.onLine);
   const idempotency = useRef<{ fingerprint: string; key: string } | null>(
-    unsettledSave && { fingerprint: unsettledSave.fingerprint, key: unsettledSave.key });
+    pendingSave && { fingerprint: pendingSave.fingerprint, key: pendingSave.key });
   const form = useRef<HTMLFormElement>(null);
   const saving = pendingSave !== null;
   const rowError = rowFailure?.message ?? rowInvalid;
@@ -112,7 +114,7 @@ export default function TrackWorkoutSection({ backendUrl, getAccessToken, source
   const selectedLast = knownEntries.find(row => normalizedName(row.exerciseName) === normalizedName(values.exerciseName));
 
   const editForm = (change: (previous: LiftFormValues) => LiftFormValues) => {
-    unsettledSave = null;
+    unsettledSaves.delete(owner);
     setValues(change);
     setFormError(null);
     setFormSuccess(false);
@@ -144,8 +146,8 @@ export default function TrackWorkoutSection({ backendUrl, getAccessToken, source
     const outcome = createLift(backendUrl, getAccessToken, { ...draft, idempotencyKey: key }, new AbortController().signal)
       .then(() => null, (error: unknown) => error);
     const save = { key, fingerprint, values, outcome };
-    unsettledSave = save;
-    void outcome.then(failure => { if (failure === null && unsettledSave === save) unsettledSave = null; });
+    unsettledSaves.set(owner, save);
+    void outcome.then(failure => { if (failure === null && unsettledSaves.get(owner) === save) unsettledSaves.delete(owner); });
     setPendingSave(save);
     setFormError(null);
     setFormSuccess(false);
