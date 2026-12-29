@@ -11,7 +11,7 @@ const raster = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
 const policy = "default-src 'none'; img-src data: jarvis-artifact://mail-picture; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 // `:where` carries no weight, so the sender's own rules and widths win. The page never scrolls or grows by itself: the reader is the one scroller.
 const base = "html{overflow:hidden!important}html,body{height:auto!important;min-height:0!important}" +
-  ":where(html){color-scheme:light;background:#fff;color:#1f1f1f}" +
+  ":where(html){color-scheme:light;color:#1f1f1f}" +
   ":where(body){margin:0;padding:12px;display:flow-root;font:14px/1.5 \"Segoe UI\",Arial,sans-serif;overflow-wrap:break-word}" +
   ":where(img:not([width]):not([height])){max-width:100%}";
 // Invisible filler. Senders hold a phone app's width with a long unbroken line of spaces, which would shrink the whole message to fit it.

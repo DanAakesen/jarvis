@@ -170,7 +170,7 @@
 .jv-mail-body img { max-width: 100%; height: auto; }
 .jv-mail-body blockquote { margin: var(--space-2) 0; padding-left: var(--space-3); color: var(--ink-muted); }
 .jv-mail-body table { max-width: 100%; border-collapse: collapse; }
-/* The sender's own page on white paper in every theme, so its colours read as written. It is measured before it replaces the plain view. */
+/* The sender's own page, white where it gives no colour in every theme, so its colours read as written. It is measured before it replaces the plain view. */
 .jv-mail-view { position: relative; min-width: 0; }
 .jv-mail-frame { display: block; width: 100%; height: 0; border: 0; border-radius: var(--radius-control); background: #fff; color-scheme: light; }
 .jv-mail-frame.is-loading { position: absolute; top: 0; left: 0; visibility: hidden; }
