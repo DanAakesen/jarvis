@@ -26,7 +26,7 @@ The team owns build quality, safety and delivery. Keep one owner responsible for
 
 ## Stay responsive while work continues
 
-**Hands-free control is the primary way to use Windows through Live 1.2.** Dan can watch the laptop or walk away. Once he starts Live, he can complete a task across apps without looking at the screen, touching the keyboard or mouse, or switching to Chat. Jarvis reads the target window as it acts. Dan can also share his screen for guidance. Jarvis carries out the authorized steps, verifies their effects and says what changed or what got in the way.
+**Hands-free control is the primary way to use Windows through Live 1.2.** Dan can watch the laptop or walk away. Once he starts Live, he can complete a task across apps without looking at the screen, touching the keyboard or mouse, or switching to Chat. The [Windows Vision architecture](vision-architecture.md) is mandatory for every contributor, including the Orchestrator. Decisions must use the continuously updated screen feed sent to Live 1.2. Windows executes the action. Jarvis uses the updated view to verify the effect, speak the result and continue, even in an unfamiliar app.
 
 **Keep the conversation full duplex.** Dan can speak while Jarvis is talking or operating the PC. He can answer a question, change direction or say “Stop” without waiting for a turn. Stop halts running work and leaves the call connected. If Dan takes over the PC, Jarvis yields immediately.
 
