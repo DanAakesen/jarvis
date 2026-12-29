@@ -418,6 +418,91 @@ it('keeps a read that arrives while PI is publishing', async () => {
   expect((await f.feed()).map(i => i.headline)).toEqual([f.dinner.headline, f.walk.headline]);
 });
 
+it('sends seen only to a reader that asks by header, and leaves every other answer as installed readers expect it', async () => {
+  const f = await calendarReplay();
+  expect(await f.assess([f.walk, f.dinner])).toBe('published');
+  const app = buildApp(config, undefined, { modules: [],
+    auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Fixture' }) });
+  registerBriefingRoutes(app, owner, f.service);
+  const headers = { authorization: ['Bearer', 'owner.token.fixture'].join(' ') };
+  const read = async (extra: Record<string, string> = {}) =>
+    (await app.inject({ url: '/home/briefing', headers: { ...headers, ...extra } })).json();
+  const seenRead = () => read({ 'X-Jarvis-Home-Seen': '1' });
+  try {
+    const plain = await read();
+    const [walk] = plain.items;
+    expect((await seenRead()).items.map((i: { seen: boolean }) => i.seen)).toEqual([false, false]);
+    expect((await app.inject({ method: 'POST', url: `/home/briefing/${walk.id}/seen`, headers,
+      payload: { expectedRevision: walk.revision } })).statusCode).toBe(204);
+    const negotiated = await seenRead();
+    expect(negotiated.items.map((i: { headline: string; seen: boolean }) => [i.headline, i.seen]))
+      .toEqual([[f.dinner.headline, false], [f.walk.headline, true]]);
+    for (const answer of [await read(), await read({ 'X-Jarvis-Home-Seen': 'true' })]) {
+      expect(answer.items.map((i: object) => Object.keys(i).includes('seen'))).toEqual([false, false]);
+    }
+    expect((await app.inject({ url: '/home/briefing?includeSeen=true', headers })).statusCode).toBe(400);
+    const stale = await app.inject({ method: 'POST', url: `/home/briefing/${walk.id}/seen`,
+      headers: { ...headers, 'x-jarvis-home-seen': '1' }, payload: { expectedRevision: 'earlier' } });
+    const voted = await app.inject({ method: 'POST', url: `/home/briefing/${walk.id}/feedback`, headers,
+      payload: { expectedRevision: walk.revision, action: 'up' } });
+    const refreshed = await app.inject({ method: 'POST', url: '/home/briefing/refresh', headers, payload: {} });
+    expect(stale.statusCode).toBe(409);
+    for (const body of [stale.json().current, voted.json(), refreshed.json().current]) {
+      expect(JSON.stringify(body)).not.toContain('"seen"');
+    }
+    // A vote makes a new revision of the same words; it stays read.
+    expect((await seenRead()).items[1]).toMatchObject({ id: walk.id, feedback: 'up', seen: true });
+  } finally { await app.close(); }
+});
+
+it('keeps the version Dan chose through reorder, renewal and rewording, and never substitutes a changed one', async () => {
+  const f = await calendarReplay();
+  const ref = (item: { id: string; revision: string }) => ({ id: item.id, revision: item.revision });
+  const seenItems = async () => (await f.service.read(signal, true)).items;
+  expect(await f.assess([f.walk, f.dinner])).toBe('published');
+  const [walk, dinner] = await f.feed();
+  expect(await f.service.seen(walk!.id, walk!.revision, signal)).toBe('seen');
+
+  // A renewal alone keeps the exact version and its read, with the later lifetime.
+  await f.events();
+  const later = '2026-07-14T20:00:00Z';
+  f.set('2026-07-14T05:46:00Z');
+  expect(await f.assess([{ ...f.walk, expiresAt: later }, f.dinner])).toBe('published');
+  expect((await seenItems())[1]).toEqual({ ...walk, expiresAt: later, seen: true });
+
+  // New words under the same evidence are unread; the chosen version still resolves and can still be read.
+  f.set('2026-07-14T06:02:00Z');
+  const reworded = { ...f.walk, headline: 'Time for the walk!' };
+  const tomato = { ...f.dinner, body: 'Your dinner is today, at home.' };
+  expect(await f.assess([reworded, tomato])).toBe('published');
+  const [rewordedWalk, rewordedDinner] = await seenItems();
+  expect(rewordedWalk).toMatchObject({ id: walk!.id, headline: reworded.headline, seen: false });
+  expect(rewordedWalk!.revision).not.toBe(walk!.revision);
+  expect(await f.service.resolve(ref(walk!), signal)).toMatchObject({ headline: f.walk.headline, body: f.walk.body });
+  expect(await f.service.seen(dinner!.id, dinner!.revision, signal)).toBe('seen');
+  expect((await seenItems()).map(i => i.seen)).toEqual([false, false]);
+  expect(await f.service.resolve(ref(rewordedDinner!), signal)).toMatchObject({ body: tomato.body });
+  f.set('2026-07-14T06:18:00Z');
+  await f.service.refresh(signal);
+  const prior = JSON.parse((await f.prepare(true))!.prompt).prior.map(([, headline, vote]: unknown[]) => [headline, vote]);
+  expect(prior).toEqual(expect.arrayContaining([
+    [f.dinner.headline, 'seen'], [reworded.headline, null], [f.walk.headline, 'seen'],
+  ]));
+
+  // Changed evidence or a withdrawn permission ends both versions; a vote on another card keeps the hidden one stored.
+  await f.events('Walk moved to 15');
+  expect(await f.service.resolve(ref(walk!), signal)).toBe('stale');
+  expect(await f.service.resolve(ref(rewordedWalk!), signal)).toBe('stale');
+  expect(await f.service.resolve(ref(rewordedDinner!), signal)).toMatchObject({ body: tomato.body });
+  const [left] = await f.feed();
+  await f.service.feedback(left!.id, { expectedRevision: left!.revision, action: 'up' }, signal);
+  await f.events();
+  expect(await f.service.resolve(ref(rewordedWalk!), signal)).toMatchObject({ headline: reworded.headline });
+  await f.proactive.settings.patch({ sources: { calendar: false } });
+  expect(await f.service.resolve(ref(rewordedWalk!), signal)).toBe('stale');
+  expect(await f.service.resolve(ref(walk!), signal)).toBe('stale');
+});
+
 it('trims old dismissals so a full feed still fits its column', async () => {
   const f = await fixture();
   let saved: Parameters<BriefingStore['save']>[1] | undefined;
@@ -788,7 +873,7 @@ describe('observed source text', () => {
     expect((await service.read(signal)).items.map(i => i.body))
       .toEqual(['662 calories and 58 g protein are left after Push. As of 07:30.']);
     figures = { ...today, mealsLogged: 3, caloriesLeft: 150, proteinLeftGrams: 10 };
-    expect((await service.read(signal)).items.map(i => i.headline)).toEqual(["Today's calorie budget"]);
+    expect((await service.read(signal)).items).toEqual([]);
   });
 
   it('dates numbered model copy without letting the mark undo a removal or outlive a figure it cannot date', async () => {
@@ -809,7 +894,7 @@ describe('observed source text', () => {
     expect(await assess(long)).toBe(true);
     expect((await service.read(signal)).items[0]!.body).toBe(long);
     figures = { ...today, caloriesLeft: 661 };
-    expect((await service.read(signal)).items[0]!.body).toContain('661 calories left today');
+    expect((await service.read(signal)).items).toEqual([]);
 
     figures = today;
     f.set('2026-07-14T06:00:00Z');
@@ -831,64 +916,32 @@ describe('observed source text', () => {
     return { f, service };
   };
 
-  it('shows today\'s figures on an empty feed without a model run, and nothing when there is nothing to say', async () => {
+  it('adds no health card of its own: a quiet feed stays empty while PI is offered today\'s figures', async () => {
     const { service } = await quietFeed(async () => today);
-    const feed = await service.read(signal);
-    expect(feed.state).toBe('ready');
-    expect(feed.items).toMatchObject([{ headline: "Today's calorie budget", highlights: ['calorie budget'], feedback: null,
-      body: '662 calories left today after the planned deficit, from 2 logged meals. ' +
-        '58 g protein still missing today. 1 workout today: Push (chest; 318 active calories). ' +
-        'Slept 6 h 10 min last night. 4,730 steps recorded so far today, target 8,000.',
-      expiresAt: '2026-07-14T22:00:00.000Z' }]);
-    expect(await service.resolve({ id: feed.items[0]!.id, revision: feed.items[0]!.revision }, signal))
-      .toMatchObject({ headline: "Today's calorie budget" });
-    expect(await service.plan(signal)).toEqual({ kind: 'skip', reason: 'idle' });
-
-    // Steps without a target are not worth a card, and an unlogged day has no food figures.
-    const bare = await quietFeed(async () => ({ date: '2026-07-14', mealsLogged: 0, caloriesLeft: 2000, steps: { count: 6_000 } }));
-    expect(await bare.service.read(signal)).toMatchObject({ state: 'empty', items: [] });
-    const failed = await quietFeed(async () => { throw new Error('fixture'); });
-    expect(await failed.service.read(signal)).toMatchObject({ state: 'empty', items: [] });
+    expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
+    await service.refresh(signal);
+    expect(healthOf(await service.plan(signal))).toHaveProperty('calories');
+    expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
   });
 
-  it('keeps other items first and holds the vote and removal of the built card for the day', async () => {
-    const f = await fixture();
-    let figures = today;
-    const service = f.create(f.situation, async () => figures);
-    const assessment = (await service.prepare(await f.situation.read(signal), false, signal))!;
-    expect(assessment.stage({ items: [f.item] })).toBe(true);
-    await assessment.publish(signal);
-    const [trail, card] = (await service.read(signal)).items;
-    expect(trail!.headline).toBe(f.item.headline);
-    const voted = await service.feedback(card!.id, { expectedRevision: card!.revision, action: 'up' }, signal);
-    expect(voted).toMatchObject({ items: [{ id: trail!.id }, { id: card!.id, feedback: 'up' }] });
-    figures = { ...today, caloriesLeft: 300 };
-    const moved = (await service.read(signal)).items[1]!;
-    expect(moved).toMatchObject({ id: card!.id, feedback: 'up' });
-    expect(await service.feedback(card!.id, { expectedRevision: card!.revision, action: 'dismiss' }, signal))
-      .toMatchObject({ error: 'stale_briefing' });
-    expect(await service.feedback(moved.id, { expectedRevision: moved.revision, action: 'dismiss' }, signal))
-      .toMatchObject({ items: [{ id: trail!.id }] });
-    figures = { ...today, caloriesLeft: 100 };
-    expect((await service.read(signal)).items).toHaveLength(1);
-    f.set('2026-07-15T05:30:00Z');
-    figures = { ...today, date: '2026-07-15' };
-    expect((await service.read(signal)).items.map(i => i.headline)).toContain("Today's calorie budget");
-  });
-
-  it('does not build a second card beside a model item about today, nor after that item is removed', async () => {
+  it('keeps a published figure card while Health cannot be read, but not once Health may not be used', async () => {
     const f = await quietDay('');
-    const service = f.create(f.situation, async () => today);
+    let read = async (): Promise<HomeHealth | null> => today;
+    let settings = await f.proactive.settings.read();
+    const service = f.create(f.situation, () => read(), async () => settings);
     const plan = await service.plan(signal);
     if (plan.kind !== 'run') throw new Error('expected a run');
-    expect(plan.assessment.stage({ items: [{ headline: 'Room for a solid dinner', body: 'Protein is still open today.',
+    expect(plan.assessment.stage({ items: [{ headline: 'Room for a solid dinner', body: '662 calories are left.',
       highlights: ['dinner'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
-      refIds: [healthRef('protein')] }] })).toBe(true);
+      refIds: [healthRef('calories')] }] })).toBe(true);
     await plan.assessment.publish(signal);
-    const items = (await service.read(signal)).items;
-    expect(items.map(i => i.headline)).toEqual(['Room for a solid dinner']);
-    await service.feedback(items[0]!.id, { expectedRevision: items[0]!.revision, action: 'dismiss' }, signal);
+    const [card] = (await service.read(signal)).items;
+    read = async () => { throw new Error('fixture'); };
+    expect((await service.read(signal)).items).toEqual([card]);
+    expect(await service.resolve(card!, signal)).toMatchObject({ headline: card!.headline, body: card!.body });
+    settings = { ...settings, sources: { ...settings.sources, nutrition: false } };
     expect((await service.read(signal)).items).toEqual([]);
+    expect(await service.resolve(card!, signal)).toBe('stale');
   });
 
   it('takes today\'s figures from the Health progress day read, leaving missing ones out', () => {
@@ -913,13 +966,11 @@ describe('observed source text', () => {
   });
 
   it('names a burned total only when the service has one, and otherwise only the known part', async () => {
-    const burned = async (restingKcal: number | null, activeKcal: number | null, totalKcal: number | null) => {
-      const { service } = await quietFeed(async () => ({ date: '2026-07-14', burn: { restingKcal, activeKcal, totalKcal } }));
-      return (await service.read(signal)).items[0]?.body;
-    };
+    const burned = async (restingKcal: number | null, activeKcal: number | null, totalKcal: number | null) =>
+      (await offeredBy(async () => ({ date: '2026-07-14', burn: { restingKcal, activeKcal, totalKcal } }))).burn;
     expect(await burned(1_420, 465, 1_885)).toBe('1,885 calories burned so far today, workouts included.');
     expect(await burned(null, 465, null)).toBe('465 active calories burned so far today; the total is not known.');
-    expect(await burned(1_420, null, null)).toBeUndefined();
+    expect(await burned(1_420, null, null)).toBe('1,420 resting calories burned so far today; the total is not known.');
     expect(await burned(null, null, null)).toBeUndefined();
   });
 
@@ -971,20 +1022,25 @@ describe('observed source text', () => {
       }),
       weeklyAssessment: async () => ({ facts: [] }),
     });
-    const { service } = await quietFeed(() => source(signal));
-    const body = async () => (await service.read(signal)).items[0]!.body;
-    expect(await body()).toBe('400 calories left today after the planned deficit, from 2 logged meals. ' +
-      '85 g protein still missing today. Slept 6 h 0 min last night, target 8 h 30 min. ' +
-      '6,300 steps recorded so far today, target 11,500.');
+    const f = await quietDay('');
+    const service = f.create(f.situation, () => source(signal));
+    const facts = async () => healthOf(await service.plan(signal));
+    expect(await facts()).toEqual({
+      calories: '400 calories left today after the planned deficit, from 2 logged meals.',
+      protein: '85 g protein still missing today, from 2 logged meals.',
+      sleep: 'Slept 6 h 0 min last night, target 8 h 30 min.', steps: '6,300 steps recorded so far today, target 11,500.',
+    });
     goals = { steps: 13_000, sleep: 7.25, kcal: -150, protein: -5 };
-    expect(await body()).toBe("150 calories over today's budget after the planned deficit, from 2 logged meals. " +
-      'Protein target reached today. Slept 6 h 0 min last night, target 7 h 15 min. ' +
-      '6,300 steps recorded so far today, target 13,000.');
+    expect(await facts()).toEqual({
+      calories: "150 calories over today's budget after the planned deficit, from 2 logged meals.",
+      protein: 'Protein target reached today.',
+      sleep: 'Slept 6 h 0 min last night, target 7 h 15 min.', steps: '6,300 steps recorded so far today, target 13,000.',
+    });
     goals = { steps: null, sleep: null, kcal: null, protein: null };
-    expect(await body()).toBe('Slept 6 h 0 min last night.');
+    expect(await facts()).toEqual({ sleep: 'Slept 6 h 0 min last night.', steps: '6,300 steps recorded so far today.' });
   });
 
-  // Production's wiring over fake SQL: the real Health service reads stored rows and Home builds its card from them.
+  // Production's wiring over fake SQL: the real Health service reads stored rows and Home offers PI its figures.
   type GoalStore = 'sleep' | 'training' | 'nutrition';
   const sqlDay = (rows: { metrics?: [string, number][]; meal?: boolean; sleepHours?: number; fail?: boolean;
     unreadable?: GoalStore[]; stalled?: GoalStore[]; zeroGoals?: boolean }) => {
@@ -1042,25 +1098,22 @@ describe('observed source text', () => {
     return { query, port, pool, cancelled, stalled, warn };
   };
   const both: [string, number][] = [['resting_energy', 1_043.4], ['active_energy', 465.2]];
-  const cardBody = async (port: (() => Promise<HomeHealth | null>) | undefined) => {
+  /** The figures PI is offered, by key, from one planned look over the port. */
+  const offeredBy = async (port: (() => Promise<HomeHealth | null>) | undefined) => {
     const f = await quietDay('');
-    const service = f.create(f.situation, port);
-    const plan = await service.plan(signal);
-    if (plan.kind === 'run' || plan.kind === 'empty') {
-      plan.assessment.stage({ items: [] });
-      await plan.assessment.publish(signal);
-    }
-    return (await service.read(signal)).items[0]?.body;
+    return healthOf(await f.create(f.situation, port).plan(signal));
   };
 
   it('reads the Health service into Home only when Health is enabled, with the service figures to the whole kcal', async () => {
     const sql = sqlDay({ metrics: both, meal: true });
-    for (const disabled of [undefined, false]) expect(await cardBody(sql.port(disabled))).toBeUndefined();
+    for (const disabled of [undefined, false]) expect(await offeredBy(sql.port(disabled))).toEqual({});
     expect(sql.query).not.toHaveBeenCalled();
     // 2,100 resting target + 465.2 active - 500 deficit - 900 eaten = 1,165; 1,043.4 + 465.2 burned = 1,509.
-    expect(await cardBody(sql.port(true))).toBe(
-      '1,165 calories left today after the planned deficit, from 1 logged meal. 100 g protein still missing today. ' +
-      '1,509 calories burned so far today (as of 07:00), workouts included.');
+    expect(await offeredBy(sql.port(true))).toEqual({
+      calories: '1,165 calories left today after the planned deficit, from 1 logged meal.',
+      protein: '100 g protein still missing today, from 1 logged meal.',
+      burn: '1,509 calories burned so far today (as of 07:00), workouts included.',
+    });
     expect(sql.query).toHaveBeenCalled();
   });
 
@@ -1080,8 +1133,8 @@ describe('observed source text', () => {
       () => ({ profile: async () => ({ status: 'not_configured', profile: null }) }) as never, Date.now,
       () => NutritionTargetsStore.forRequest(stored.pool, request))
       .find(tool => tool.name === 'health_coach_status')!;
-    const home = () => cardBody(stored.port(true));
-    expect(await home()).toBe('Slept 7 h 30 min last night.');
+    const home = () => offeredBy(stored.port(true));
+    expect(await home()).toMatchObject({ sleep: 'Slept 7 h 30 min last night.' });
 
     vi.spyOn(sql.Transaction.prototype, 'begin').mockImplementation(async () => ({}) as sql.Transaction);
     vi.spyOn(sql.Transaction.prototype, 'commit').mockImplementation(async () => {});
@@ -1089,20 +1142,22 @@ describe('observed source text', () => {
     try {
       await settings.sleepTarget().write(7, signal);
       await settings.trainingTargets().write({ dailySteps: 8_000 }, signal);
-      expect(await home()).toBe('Slept 7 h 30 min last night, target 7 h 0 min. 4,730 steps recorded so far today, target 8,000.');
+      expect(await home()).toMatchObject({ sleep: 'Slept 7 h 30 min last night, target 7 h 0 min.',
+        steps: '4,730 steps recorded so far today, target 8,000.' });
 
       await coach.execute({ operation: 'update_coach_profile', patch: { sleepTargetHours: 8.5, stepsTarget: 12_000 } },
         request, signal);
-      expect(await home()).toBe('Slept 7 h 30 min last night, target 8 h 30 min. 4,730 steps recorded so far today, target 12,000.');
+      expect(await home()).toMatchObject({ sleep: 'Slept 7 h 30 min last night, target 8 h 30 min.',
+        steps: '4,730 steps recorded so far today, target 12,000.' });
       expect(await coach.execute({ operation: 'get_coach_profile' }, request, signal))
         .toMatchObject({ settingsGoals: { sleepHours: 8.5, steps: 12_000 } });
     } finally { vi.restoreAllMocks(); }
   });
 
   it('leaves out what stored data lacks and keeps the rest of Home when the Health read fails', async () => {
-    expect(await cardBody(sqlDay({}).port(true))).toBeUndefined();
-    expect(await cardBody(sqlDay({ metrics: [['active_energy', 465.2]] }).port(true)))
-      .toBe('465 active calories burned so far today (as of 07:00); the total is not known.');
+    expect(await offeredBy(sqlDay({}).port(true))).toEqual({});
+    expect(await offeredBy(sqlDay({ metrics: [['active_energy', 465.2]] }).port(true)))
+      .toEqual({ burn: '465 active calories burned so far today (as of 07:00); the total is not known.' });
     const failing = sqlDay({ fail: true });
     const f = await fixture();
     const service = f.create(f.situation, failing.port(true));
@@ -1127,8 +1182,10 @@ describe('observed source text', () => {
     expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null } });
     expect(await day(['nutrition'])).toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null });
 
-    expect(await cardBody(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toBe(
-      '1,509 calories burned so far today (as of 07:00), workouts included. Slept 7 h 30 min last night.');
+    expect(await offeredBy(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toEqual({
+      burn: '1,509 calories burned so far today (as of 07:00), workouts included.',
+      sleep: 'Slept 7 h 30 min last night.', steps: '4,730 steps recorded so far today.',
+    });
     await expect(sqlDay({ fail: true }).port(true)!(signal)).rejects.toThrow('Health progress is unavailable.');
   });
 
@@ -1180,9 +1237,12 @@ describe('observed source text', () => {
   it('computes with a goal of zero but never words it as a target to reach', async () => {
     const health = sqlDay({ metrics: [...both, ['step_count', 4_730]], meal: true, sleepHours: 7.5, zeroGoals: true });
     // 2,100 resting + 465.2 active - 0 deficit - 900 eaten = 1,665.
-    expect(await cardBody(health.port(true))).toBe(
-      '1,665 calories left today after the planned deficit, from 1 logged meal. 100 g protein still missing today. ' +
-      '1,509 calories burned so far today (as of 07:00), workouts included. Slept 7 h 30 min last night.');
+    expect(await offeredBy(health.port(true))).toEqual({
+      calories: '1,665 calories left today after the planned deficit, from 1 logged meal.',
+      protein: '100 g protein still missing today, from 1 logged meal.',
+      burn: '1,509 calories burned so far today (as of 07:00), workouts included.',
+      sleep: 'Slept 7 h 30 min last night.', steps: '4,730 steps recorded so far today.',
+    });
   });
 
   it('keeps mail label-only and offers the newest text after a source reports again', async () => {

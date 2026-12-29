@@ -1285,6 +1285,7 @@ export function createPiMcpRoutes(options: {
           const result = grant.brain && outcome === 'ok' && readOnly
             ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
           if (lookup && outcome === 'ok') home!.found(tool.name, result);
+          if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
           const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
             : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });

@@ -2389,7 +2389,11 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
             return undefined;
           });
         }
-        if (assessment) run.stageBriefing = assessment.stage;
+        if (assessment) {
+          const { evidence, stage } = assessment;
+          run.stageBriefing = stage;
+          run.screenRead = (tool, result) => evidence.read(tool, result);
+        }
         const note = direct ? capabilityNote?.().text : overviewFor(conversationId!)?.text;
         const message = formatTurn({
           context: [context, activation.context].filter(Boolean).join('\n\n'),
@@ -2459,6 +2463,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       totalMs = Math.round(performance.now() - started);
       if (grant) options.registry.close(grant.turn);
       delete run.stageBriefing;
+      delete run.screenRead;
       delete run.work;
       if (conversationId) await cleanupScratchConversation(conversationId, 'brain');
     }

@@ -2723,6 +2723,9 @@ export interface HomeBriefingItem extends HomeBriefingRef {
 export interface HomeBriefing {
   state: 'ready' | 'empty' | 'unavailable'; generatedAt: string | null; items: HomeBriefingItem[];
 }
+export interface HomeBriefingWithSeen extends Omit<HomeBriefing, 'items'> {
+  items: (HomeBriefingItem & { seen?: boolean })[];
+}
 export interface HomeBriefingFeedback { expectedRevision: string; action: 'up' | 'down' | 'dismiss' }
 export interface HomeBriefingSeen { expectedRevision: string }
 export interface HomeBriefingRefresh {
@@ -2748,6 +2751,7 @@ export declare const homeBriefingStatusSchema: ZodType<HomeBriefingStatus>;
 export declare const homeBriefingSettingsPatchSchema: ZodType<HomeBriefingSettingsPatch>;
 export declare const homeBriefingSettingsConflictSchema: ZodType<HomeBriefingSettingsConflict>;
 export declare const homeBriefingSchema: ZodType<HomeBriefing>;
+export declare const homeBriefingWithSeenSchema: ZodType<HomeBriefingWithSeen>;
 export declare const homeBriefingRefSchema: ZodType<HomeBriefingRef>;
 export declare const homeBriefingItemSchema: ZodType<HomeBriefingItem>;
 export declare const homeBriefingFeedbackSchema: ZodType<HomeBriefingFeedback>;

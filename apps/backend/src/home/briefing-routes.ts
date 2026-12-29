@@ -37,7 +37,9 @@ export function registerBriefingRoutes<Logger extends FastifyBaseLogger>(
       }
       return reply.code(503).send({ error: 'briefing_unavailable' });
     });
-    routes.get('/home/briefing', async () => service?.read(AbortSignal.timeout(5000)) ?? unavailableBriefing);
+    // Installed readers check exact keys, so only one that asks with this header gets `seen`.
+    routes.get('/home/briefing', async request =>
+      service?.read(AbortSignal.timeout(5000), request.headers['x-jarvis-home-seen'] === '1') ?? unavailableBriefing);
     // Read-only: derives state from stored rows and never calls a model.
     routes.get('/home/briefing/status', async () => generation?.status(AbortSignal.timeout(5000)) ?? unavailableStatus);
     routes.patch('/home/briefing/settings', async (request, reply) => {

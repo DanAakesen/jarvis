@@ -82,6 +82,8 @@ async function setup(replies: Reply[] = [], options: {
   search?: { web: WebSearchProvider; x: typeof fetch };
   /** Makes each probe's definition as long as a real tool's. */
   probeDetail?: string;
+  /** More local tools beside the probes. */
+  tools?: JarvisTool[];
   /** Takes the transport and its tool door from the backend composition instead. */
   compose?: (fetcher: typeof fetch, turns: ReturnType<typeof createMemoryPiStore>) => PiBrainComposition;
 } = {}) {
@@ -133,7 +135,7 @@ async function setup(replies: Reply[] = [], options: {
   });
   const search = options.search;
   const app = buildApp(config, undefined, {
-    modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, ...(search ? [createWebSearchModule({
+    modules: [coreModule, { id: 'probe', tools: [...probes, ...options.tools ?? []], registerRoutes: async () => {} }, ...(search ? [createWebSearchModule({
       provider: search.web, store: createMemoryWebSearchStore(now), monthlyCreditCap: 2000, now,
     })] : []), {
       id: 'pi', tools: [
@@ -713,6 +715,33 @@ describe('Home cards from a direct wake', () => {
     expect(outputs(t.sent[2]!.body)[1]).toContain('"outcome":"ok"');
     expect(home.saves).toEqual(published ? [['Time for the walk']] : []);
     expect(t.brainLog()).toMatchObject({ outcome: 'failed', actionCount: 0, pushCount: 0 });
+  });
+
+  it('screens the mail and calendar PI reads itself mid-wake, keeping calendar titles quotable', async () => {
+    const read = (name: string, result: unknown): JarvisTool => ({
+      name, description: `Probe ${name}. Keyword: probe.`, sensitive: true, execution: { defaultEffect: 'read' },
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => result,
+    });
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true, tools: [
+      read('mail_search', { messages: [{ id: '18c2f0aa11bb22cc', threadId: '18c2f0aa11bb22cd', subject: 'Your booking is confirmed',
+        body: 'Hello. The guided lake walk leaves from the north boathouse at nine. Bring water.' }] }),
+      read('calendar_list_events', { events: [{ id: 'evt9x8w7v6u5t4s3r2q', subject: 'Guided lake walk' }] }),
+    ] });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    const card = (headline: string, body: string, word: string) => ({ ...homeCard(walk!, headline, word), body });
+    replies.push(() => answered([call('find_tools', { query: 'mail_search calendar_list_events stage_home_briefing' })]),
+      () => answered([call('call_tool', { name: 'mail_search', arguments: {} }),
+        call('call_tool', { name: 'calendar_list_events', arguments: {} })]),
+      () => stageHome([
+        card('The walk has a meeting point', 'It leaves from the north boathouse at nine.', 'walk'),
+        card('Your walk booking', 'Your booking is confirmed for the walk.', 'walk'),
+        card('Check the walk entry', 'See evt9x8w7v6u5t4s3r2q before the walk.', 'walk'),
+        card('Guided lake walk is coming up', 'Guided lake walk: pack water.', 'water'),
+      ]), () => answered([say('Done.')]));
+    await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    expect(await home.feed()).toEqual(['Guided lake walk is coming up']);
   });
 
   it('runs a Home look on PI that reads, stages and changes nothing, with PI’s context in the message', async () => {

@@ -32,6 +32,8 @@ export interface PiHomeLookups {
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
   stageBriefing?: (input: unknown) => boolean;
+  /** Screens this wake's own mail and calendar reads, so no Home card can quote them. */
+  screenRead?: (tool: string, result: unknown) => void;
   /** A look made only for Home: it reads and stages Home cards, and changes or sends nothing else. */
   readonly home?: PiHomeLookups;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;

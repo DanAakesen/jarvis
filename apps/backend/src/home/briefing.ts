@@ -3,18 +3,19 @@ import { z } from 'zod';
 import {
   homeBriefingItemSchema, homeBriefingSchema, type HomeBriefing, type HomeBriefingConflict,
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
+  type HomeBriefingWithSeen,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { homeFindings, type HomeFinding } from './findings.js';
 import {
-  homeHealthFacts, homeHealthRefPrefix, homeHealthSummary, type HomeHealth, type HomeHealthFact,
+  homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact,
 } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
-import { dayKey, localTimeLabel, nextCopenhagenDayStart } from '../proactive/time.js';
+import { dayKey, localTimeLabel } from '../proactive/time.js';
 import { findingCategories, type FindingCategory, type ProactiveSettings, type SourceId } from '../proactive/types.js';
 
 const draft = z.strictObject({
@@ -40,6 +41,8 @@ type CardResponse = Pick<Draft, 'scope' | 'category'> & {
 };
 const responseHistory = 12;
 const seenHistory = 32;
+// Two full feeds of replaced versions, enough for the card on any device's screen.
+const replacedHistory = 14;
 type Document = {
   generatedAt: string | null;
   assessmentId?: string;
@@ -48,16 +51,16 @@ type Document = {
   pending: boolean;
   requestedAt: number;
   entries: Entry[];
+  /** Versions a publication took off Home. A follow-up or read of the card Dan chose still lands while it is still true. */
+  replaced?: Entry[];
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
-  /** Evidence keys of cards Dan has read, so a card returns as unread only when its evidence changes. */
+  /** Versions Dan has read (words and evidence), so changed copy or evidence returns as unread. */
   seen?: string[];
   /** Digest of the usable evidence behind the last published assessment; a different digest is a material change. */
   basis?: string;
   /** Set when Dan dismissed the last item, so a dismissed assessment is not mistaken for an intentionally empty one. */
   closed?: 'dismissed';
-  /** The vote on the health card Home builds without a model; the card itself is never stored. */
-  healthVote?: { id: string; feedback: 'up' | 'down' };
 };
 export interface BriefingStore {
   read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
@@ -115,13 +118,7 @@ const dated = (body: string, at: Date) => {
   return /\d/u.test(body) && next.length <= 400 ? next : body;
 };
 const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
-// One card per day: a removal or a vote holds while its figures move.
-const healthCardId = (day: string) => `${homeHealthRefPrefix}${day}`;
-const healthRemoved = (day: string) => {
-  const marker = digest(['home-health-today', day]);
-  return { copy: marker, evidence: marker };
-};
-const citesToday = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
+const citesHealth = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
@@ -137,7 +134,9 @@ const suppressed = (state: Document, entry: Entry) => {
 const sameCard = (a: Entry, b: Entry) =>
   evidenceKey(a.stamps) === evidenceKey(b.stamps) || copyKey(a.item) === copyKey(b.item);
 
-const isSeen = (state: Document, entry: Entry) => state.seen?.includes(evidenceKey(entry.stamps)) ?? false;
+const versionKey = ({ item, stamps }: Entry) =>
+  digest([item.headline, unmarked(item.body), item.highlights, evidenceKey(stamps)]);
+const isSeen = (state: Document, entry: Entry) => state.seen?.includes(versionKey(entry)) ?? false;
 // Urgent first, then unread, then already read; PI's own ranking orders each group.
 const ordered = (state: Document, entries: readonly Entry[]) => {
   const rank = (entry: Entry) => entry.urgent ? 0 : isSeen(state, entry) ? 2 : 1;
@@ -151,13 +150,15 @@ function remember(history: readonly CardResponse[], id: string, next?: CardRespo
   return all.filter(r => reads.has(r) || votes.has(r));
 }
 
-// dbo.home_briefing holds at most 131,072 bytes of nvarchar, two per character. Finding excerpts give way first, then the
-// oldest dismissals.
+// dbo.home_briefing holds at most 131,072 bytes of nvarchar, two per character. Replaced versions give way first, oldest
+// first, then finding excerpts, then the oldest dismissals.
 const maxStateCharacters = 65_000;
 function fitted(state: Document): Document {
   const fits = (next: Document) => JSON.stringify(next).length <= maxStateCharacters;
-  if (fits(state)) return state;
-  let next: Document = { ...state, entries: state.entries.map(entry => entry.found ? {
+  let next = state;
+  while (!fits(next) && next.replaced?.length) next = { ...next, replaced: next.replaced.slice(1) };
+  if (fits(next)) return next;
+  next = { ...next, entries: next.entries.map(entry => entry.found ? {
     ...entry, found: entry.found.map(({ refId, source, url, title }) => ({ refId, source, url, title })),
   } : entry) };
   while (!fits(next) && next.dismissed.length) next = { ...next, dismissed: next.dismissed.slice(16) };
@@ -265,10 +266,12 @@ const instructionData = (saved: string) => homeInstructionForModel(saved).text;
 
 // `prior` in the model data: earlier cards Dan read, removed or marked wrong, within today's permissions, then the current cards.
 function priorOf(state: Document, entries: readonly Entry[], settings: ProactiveSettings) {
-  const shown = new Set(entries.map(e => e.item.id));
+  const shown = new Map(entries.map(e => [e.item.id, e.item.headline]));
   const opposite = oppositeScope(settings);
+  // A card PI reworded after Dan read it keeps that read beside the unread new wording.
+  const past = (r: CardResponse) => !shown.has(r.id) || (r.vote === 'seen' && r.headline !== shown.get(r.id));
   return {
-    past: (state.responses ?? []).filter(r => !shown.has(r.id) && proactiveEvidenceSourcesAllowed(settings, r.sources) &&
+    past: (state.responses ?? []).filter(r => past(r) && proactiveEvidenceSourcesAllowed(settings, r.sources) &&
       findingAllowed(settings, r.category, r.scope, r.needs) && !(opposite && r.touches.includes(opposite)))
       .map(r => [r.ref, r.headline, r.vote] as const),
     current: entries.map(entry =>
@@ -280,8 +283,10 @@ function priorOf(state: Document, entries: readonly Entry[], settings: Proactive
 function dependsOn(view: PiSituationView, health: ReadonlyMap<string, HomeHealthFact>, { item, category, refIds, found }: Entry) {
   const state = view.state!;
   const refs = state.refs.filter(r => refIds.includes(r.id) && !health.has(r.id));
-  const sources = [...[...refIds.flatMap(id => health.get(id) ?? []), ...refs].map(r => r.source),
-    ...(found ?? []).map(f => f.source)];
+  // A figure that could not be read is recorded as needing both Health sources.
+  const figures = refIds.flatMap(id => health.get(id)?.source ??
+    (id.startsWith(homeHealthRefPrefix) ? ['health', 'nutrition'] as const : []));
+  const sources = [...figures, ...refs.map(r => r.source), ...(found ?? []).map(f => f.source)];
   const copy = [item.headline, item.body, ...item.highlights].join(' ');
   const text = [copy, ...refs.flatMap(r => [r.label, r.identity, ...state.facts.filter(f => f.refIds.includes(r.id)).map(f => f.text)])]
     .join(' ');
@@ -312,10 +317,10 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
 // X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
-// retire the copy.
+// retire the copy. `kept` holds a published card's stamps while the Health service cannot be read.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
-  health: ReadonlyMap<string, HomeHealthFact>,
+  health: ReadonlyMap<string, HomeHealthFact>, kept?: readonly string[],
 ) {
   const { item, category, scope, refIds } = entry;
   const found = new Map(entry.found?.map(f => [f.refId, f]));
@@ -342,13 +347,19 @@ function stampsFor(
   if ((sources.includes('weather') || category === 'weather') &&
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
-  for (const id of refIds) {
+  for (const [index, id] of refIds.entries()) {
     const figure = health.get(id);
     if (figure) {
       if (glance.some(value => /\d/u.test(value))) return;
       // Numbers without room for their "as of" mark must not outlive the exact figure.
       const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
       stamps.push(digest([id, undated ? figure.text : figure.material]));
+      continue;
+    }
+    // A failed Health read is not changed evidence: today's published figure stays while Health may still be used.
+    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`)) {
+      if (!homeHealthPermitted(settings)) return;
+      stamps.push(kept[index]!);
       continue;
     }
     const finding = found.get(id);
@@ -382,6 +393,7 @@ async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Prom
 
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
+  /** Null when the Health service could not be read, which is not the same as having no figures. */
   async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number) {
     if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
     try {
@@ -389,7 +401,7 @@ export function createHomeBriefing(options: Options) {
       return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded)), dayKey(now()), settings);
     } catch {
       signal.throwIfAborted();
-      return [];
+      return null;
     }
   }
   async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000) {
@@ -402,14 +414,19 @@ export function createHomeBriefing(options: Options) {
     // Read only when something needs it: a stored item that cites a figure, or an assessment about to be made.
     const health = new Map<string, HomeHealthFact>();
     let healthRead = false;
+    let healthFailed = false;
     const loadHealth = async () => {
-      if (!healthRead) for (const figure of await readHealth(settings, signal, healthMs)) health.set(figure.refId, figure);
+      if (!healthRead) {
+        const figures = await readHealth(settings, signal, healthMs);
+        healthFailed = figures === null;
+        for (const figure of figures ?? []) health.set(figure.refId, figure);
+      }
       healthRead = true;
       return [...health.values()];
     };
-    if (state.entries.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await loadHealth();
+    if (state.entries.some(citesHealth)) await loadHealth();
     const valid = (entry: Entry) => {
-      const stamps = stampsFor(view, settings, entry, at, health);
+      const stamps = stampsFor(view, settings, entry, at, health, healthFailed ? entry.stamps : undefined);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -418,33 +435,25 @@ export function createHomeBriefing(options: Options) {
       state: entries.length ? 'ready' : 'empty', generatedAt: state.generatedAt,
       items: ordered(state, entries).map(e => e.item),
     });
-    return { current, state, entries, settings, valid, view, health, loadHealth, save: (next: Document) => {
+    // The exact version named, shown now or replaced by a publication, while its evidence and permissions still hold.
+    const find = async ({ id, revision }: HomeBriefingRef) => {
+      const named = (entry: Entry) => entry.item.id === id && entry.item.revision === revision;
+      const shown = entries.find(named);
+      const earlier = shown ? undefined : state.replaced?.find(named);
+      if (earlier && citesHealth(earlier)) await loadHealth();
+      return shown ?? (earlier && valid(earlier) ? earlier : undefined);
+    };
+    return { current, state, entries, settings, valid, find, view, health, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, fitted(next), signal);
     } };
   }
-  // Today's figures beside the last assessment, also when it is empty. Built on each read: no model call, nothing stored.
-  async function feed(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>): Promise<HomeBriefing> {
-    const day = dayKey(now());
-    if (!options.health || snap.current.items.length >= 7 || snap.entries.some(citesToday) ||
-        snap.state.dismissed.some(d => d.copy === healthRemoved(day).copy)) return snap.current;
-    const reported = new Set(snap.entries.flatMap(e => e.refIds)
-      .map(id => snap.view.state?.refs.find(r => r.id === id)?.identity));
-    const opposite = oppositeScope(snap.settings);
-    const summary = homeHealthSummary((await snap.loadHealth()).filter(figure =>
-      !figure.covers.some(identity => reported.has(identity)) && !privateCopy.test(figure.text) &&
-      !(opposite && suggestionScopeWord(figure.text, opposite))));
-    if (!summary) return snap.current;
-    const id = healthCardId(day);
-    const vote = snap.state.healthVote?.id === id ? snap.state.healthVote.feedback : null;
-    const item = homeBriefingItemSchema.safeParse({ ...summary, id, revision: digest([summary, vote]), feedback: vote,
-      expiresAt: nextCopenhagenDayStart(now()).toISOString() });
-    if (!item.success) return snap.current;
-    return homeBriefingSchema.parse({ ...snap.current, state: 'ready', items: [...snap.current.items, item.data] });
-  }
-  async function read(signal: AbortSignal) {
+  async function read(signal: AbortSignal, includeSeen = false): Promise<HomeBriefingWithSeen> {
     const snap = await snapshot(signal);
-    return snap ? feed(snap) : unavailableBriefing;
+    if (!snap) return unavailableBriefing;
+    if (!includeSeen) return snap.current;
+    const seen = new Set(snap.entries.filter(entry => isSeen(snap.state, entry)).map(entry => entry.item.id));
+    return { ...snap.current, items: snap.current.items.map(item => ({ ...item, seen: seen.has(item.id) })) };
   }
   // The records a selected card rests on, rechecked now, so "tell me more" or "yes, do that" can find the exact one.
   function groundingOf(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, entry: Entry): BriefingGrounding[] {
@@ -472,12 +481,11 @@ export function createHomeBriefing(options: Options) {
   }
   async function resolve(ref: HomeBriefingRef, signal: AbortSignal) {
     const snap = await snapshot(signal);
-    const current = snap ? await feed(snap) : unavailableBriefing;
-    const item = current.items.find(i => i.id === ref.id && i.revision === ref.revision);
-    if (!item) return current.state === 'unavailable' ? 'unavailable' : 'stale';
-    const entry = snap!.entries.find(e => e.item.id === item.id);
-    const grounding = entry ? groundingOf(snap!, entry) : [];
-    return { headline: item.headline, body: item.body, ...(grounding.length ? { grounding } : {}) };
+    if (!snap) return 'unavailable' as const;
+    const entry = await snap.find(ref);
+    if (!entry) return 'stale' as const;
+    const grounding = groundingOf(snap, entry);
+    return { headline: entry.item.headline, body: entry.item.body, ...(grounding.length ? { grounding } : {}) };
   }
   const recordOf = (snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, target: Entry, vote: CardResponse['vote']): CardResponse => ({
     id: target.item.id, ref: target.refIds[0]!, headline: target.item.headline, vote,
@@ -487,17 +495,12 @@ export function createHomeBriefing(options: Options) {
   async function seen(id: string, expectedRevision: string, signal: AbortSignal): Promise<'seen' | HomeBriefingConflict> {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
-      const target = snap?.entries.find(e => e.item.id === id && e.item.revision === expectedRevision);
-      if (!snap || !target) {
-        const shown = snap && await feed(snap);
-        // The built health card is not a PI message, so there is nothing to order or remember.
-        if (shown?.items.some(i => i.id === id && i.revision === expectedRevision)) return 'seen';
-        return { error: 'stale_briefing', current: shown ?? unavailableBriefing };
-      }
+      const target = await snap?.find({ id, revision: expectedRevision });
+      if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
       if (isSeen(snap.state, target)) return 'seen';
       const history = snap.state.responses ?? [];
       const responses = target.item.feedback === null ? remember(history, id, recordOf(snap, target, 'seen')) : history;
-      const read = [...(snap.state.seen ?? []), evidenceKey(target.stamps)].slice(-seenHistory);
+      const read = [...(snap.state.seen ?? []), versionKey(target)].slice(-seenHistory);
       if (await snap.save({ ...snap.state, seen: read, responses })) return 'seen';
     }
     throw new Error('briefing_contention');
@@ -506,29 +509,19 @@ export function createHomeBriefing(options: Options) {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
       const target = snap?.entries.find(e => e.item.id === id && e.item.revision === input.expectedRevision);
-      const shown = snap && !target ? await feed(snap) : undefined;
-      if (!snap || (!target && !shown?.items.some(i => i.id === id && i.revision === input.expectedRevision))) {
-        return { error: 'stale_briefing', current: shown ?? unavailableBriefing };
-      }
-      const next = { ...snap.state, entries: target ? snap.entries : snap.state.entries };
-      if (target) {
-        const vote = input.action === 'dismiss' ? 'dismissed' as const : input.action === 'down' ? 'down' as const
-          : isSeen(snap.state, target) ? 'seen' as const : undefined;
-        next.responses = remember(snap.state.responses ?? [], id, vote && recordOf(snap, target, vote));
-      }
+      if (!snap || !target) return { error: 'stale_briefing', current: snap?.current ?? unavailableBriefing };
+      const vote = input.action === 'dismiss' ? 'dismissed' as const : input.action === 'down' ? 'down' as const
+        : isSeen(snap.state, target) ? 'seen' as const : undefined;
+      // Hidden cards stay stored: one may only be waiting for its source to be read again.
+      const next: Document = { ...snap.state,
+        responses: remember(snap.state.responses ?? [], id, vote && recordOf(snap, target, vote)) };
       if (input.action === 'dismiss') {
-        const removals = target ? [dismissalFor(target)] : [];
-        // Removing any card about today's figures also keeps the built one away for the day.
-        if (!target || citesToday(target)) removals.push(healthRemoved(dayKey(now())));
-        next.dismissed = [...next.dismissed, ...removals].slice(-256);
-        if (target) {
-          next.entries = snap.entries.filter(e => e !== target);
-          if (!next.entries.length) next.closed = 'dismissed';
-        }
-      } else if (target) {
-        target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
+        next.dismissed = [...next.dismissed, dismissalFor(target)].slice(-256);
+        next.entries = next.entries.filter(e => e !== target);
+        next.replaced = (next.replaced ?? []).filter(e => e.item.id !== id);
+        if (snap.entries.length === 1) next.closed = 'dismissed';
       } else {
-        next.healthVote = { id, feedback: input.action };
+        target.item = { ...target.item, feedback: input.action, revision: randomUUID() };
       }
       if (await snap.save(next)) return read(signal);
     }
@@ -537,7 +530,7 @@ export function createHomeBriefing(options: Options) {
   async function refresh(signal: AbortSignal): Promise<HomeBriefingRefresh> {
     for (let attempt = 0; attempt < 4; attempt++) {
       const snap = await snapshot(signal);
-      const current = snap ? await feed(snap) : unavailableBriefing;
+      const current = snap?.current ?? unavailableBriefing;
       const result = (outcome: HomeBriefingRefresh['outcome'], retryAfterSeconds: number | null = null) =>
         ({ outcome, retryAfterSeconds, current });
       if (!snap) return result('paused');
@@ -633,7 +626,7 @@ export function createHomeBriefing(options: Options) {
           if (publicationSignal.aborted) return 'skipped';
           const latest = await boundedRead(publicationSignal, async () => {
             const current = await snapshot(publicationSignal);
-            if (cards.some(e => e.refIds.some(id => id.startsWith(homeHealthRefPrefix)))) await current?.loadHealth();
+            if (cards.some(citesHealth)) await current?.loadHealth();
             return current;
           }).catch(error => {
             if (publicationSignal.aborted) return null;
@@ -647,10 +640,11 @@ export function createHomeBriefing(options: Options) {
             if (!entry || !latest.valid(entry)) return undefined;
             const prior = latest.entries.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
-            const same = prior.item.headline === entry.item.headline && prior.item.body === entry.item.body &&
-              prior.item.expiresAt === entry.item.expiresAt && digest(prior.item.highlights) === digest(entry.item.highlights);
-            return { ...entry, item: { ...entry.item, id: prior.item.id, feedback: prior.item.feedback,
-              revision: same ? prior.item.revision : entry.item.revision } };
+            const same = prior.item.headline === entry.item.headline && unmarked(prior.item.body) === unmarked(entry.item.body) &&
+              digest(prior.item.highlights) === digest(entry.item.highlights);
+            // The same words and evidence keep the exact version Dan may be reading; only its lifetime is renewed.
+            return { ...entry, item: same ? { ...prior.item, expiresAt: entry.item.expiresAt }
+              : { ...entry.item, id: prior.item.id, feedback: prior.item.feedback } };
           });
           const fresh = replacements.flatMap(entry => entry ?? []);
           // A failed replacement keeps the current card for its subject, in the same place in the ranking.
@@ -666,7 +660,11 @@ export function createHomeBriefing(options: Options) {
             const generatedAt = new Date(Math.max(now().getTime(), previousAt + 1)).toISOString();
             // A publication since this one was planned saw newer evidence, so its basis stands.
             const passed = latest.state.assessmentId !== state.assessmentId;
-            if (await latest.save({ ...kept, entries, assessmentId, generatedAt, basis: passed ? latest.state.basis! : basis,
+            const versions = new Set(entries.map(e => e.item.revision));
+            const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
+              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime())
+              .slice(-replacedHistory);
+            if (await latest.save({ ...kept, entries, replaced, assessmentId, generatedAt, basis: passed ? latest.state.basis! : basis,
               ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
@@ -713,7 +711,7 @@ export function createHomeBriefing(options: Options) {
       // Each planned window looks again, quiet day or not.
       : due ? 'scheduled'
       // Everything published has expired or gone stale: renew it within the hour rather than at the next morning window.
-      : !snap.entries.length && state.entries.length && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
+      : !snap.entries.length && state.entries.length && !state.closed && atMs - previous.getTime() >= 60 * minute ? 'scheduled'
       // Assess once, before the last valid item lapses. An accepted assessment moves generatedAt past the window, so this cannot repeat.
       : snap.entries.length && latestExpiry - atMs <= expiryLead && previous.getTime() < latestExpiry - expiryLead ? 'scheduled'
       : state.basis !== undefined && changed && atMs - previous.getTime() >= 15 * minute ? 'material'
@@ -775,7 +773,8 @@ export function createHomeBriefing(options: Options) {
     const live = snap ? snap.entries.length : (state?.entries.filter(e => Date.parse(e.item.expiresAt) > at).length ?? 0);
     const assessment = !state || state.generatedAt === null ? 'never' as const
       : live ? 'ready' as const
-      : !state.entries.length ? (state.closed ? 'dismissed' as const : 'empty' as const)
+      : state.closed ? 'dismissed' as const
+      : !state.entries.length ? 'empty' as const
       : 'expired' as const;
     const pending = !!state && state.pending && at - state.requestedAt < maxAge;
     // A request only counts as queued while a run could still serve it; without fresh sources it waits unserved.

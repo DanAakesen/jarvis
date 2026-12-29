@@ -5,21 +5,27 @@ const text = max => z.string().min(1).max(max)
 const token = text(128);
 const instant = z.iso.datetime({ precision: null }).refine(value => value.endsWith('Z'));
 export const homeBriefingRefSchema = z.strictObject({ id: token, revision: token });
-export const homeBriefingItemSchema = homeBriefingRefSchema.extend({
+const card = homeBriefingRefSchema.extend({
   headline: text(120),
   body: text(400),
   highlights: z.array(text(64)).min(1).max(2),
   expiresAt: instant,
   feedback: z.enum(['up', 'down']).nullable(),
-}).refine(({ headline, body, highlights }) =>
+});
+const highlighted = ({ headline, body, highlights }) =>
   new Set(highlights).size === highlights.length &&
-  highlights.every(word => headline.includes(word) || body.includes(word)));
-export const homeBriefingSchema = z.strictObject({
+  highlights.every(word => headline.includes(word) || body.includes(word));
+export const homeBriefingItemSchema = card.refine(highlighted);
+const briefing = item => z.strictObject({
   state: z.enum(['ready', 'empty', 'unavailable']),
   generatedAt: instant.nullable(),
-  items: z.array(homeBriefingItemSchema).max(7),
+  items: z.array(item).max(7),
 }).refine(({ state, items }) => (state === 'ready') === (items.length > 0) &&
-  new Set(items.map(item => item.id)).size === items.length);
+  new Set(items.map(entry => entry.id)).size === items.length);
+export const homeBriefingSchema = briefing(homeBriefingItemSchema);
+// GET /home/briefing with `X-Jarvis-Home-Seen: 1`. Installed readers check exact keys, so only a reader that asks gets
+// `seen`; an older server ignores the header and sends none.
+export const homeBriefingWithSeenSchema = briefing(card.extend({ seen: z.boolean().optional() }).refine(highlighted));
 export const homeBriefingFeedbackSchema = z.strictObject({
   expectedRevision: token, action: z.enum(['up', 'down', 'dismiss']),
 });
