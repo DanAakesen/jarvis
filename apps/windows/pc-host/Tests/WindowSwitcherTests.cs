@@ -2106,6 +2106,56 @@ public sealed partial class WindowSwitcherTests
         Assert.False(held());
     }
 
+    // .NET Framework lists a page only inside its tab, where the search does not go.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ShownTab_ATabControlTheSearchDoesNotReach_IsHeldByItsWindow(bool outOfTime, bool switched)
+    {
+        var first = new Element { IsTab = true };
+        var second = new Element { IsTab = true };
+        var shown = first;
+        var inner = new Element(children: [first, second]) { IsTabList = true, Selection = () => [shown] };
+        var outer = new Element(children: [inner]) { IsTab = true, Selected = true };
+        Element root = new(children: [new(children: [outer]) { IsTabList = true, Selection = () => [outer] }]);
+        var window = new FakeTabbedWindow(() => "Editor") { OutOfTime = outOfTime, TabListWindows = [inner] };
+        var held = ShownTab.Hold(window, root, default)!;
+
+        if (switched) shown = second;
+
+        Assert.Equal(!switched, held());
+    }
+
+    [Fact]
+    public void ShownTab_ATabControlFoundByItsWindowAndBySearch_IsReadOnce()
+    {
+        var reads = 0;
+        var tab = new Element { IsTab = true, Selected = true };
+        var list = new Element(children: [tab]) { IsTabList = true, Selection = () => { reads++; return [tab]; } };
+        var held = ShownTab.Hold(
+            new FakeTabbedWindow(() => "Editor") { TabListWindows = [list] }, new Element(children: [list]), default)!;
+        Assert.Equal(1, reads);
+
+        Assert.True(held());
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
+    public void ShownTab_WhenTheTabWindowsCannotBeListed_StillHoldsWhatItSearches()
+    {
+        var tab = new Element { IsTab = true, Selected = true };
+        Element root = new(children: [new(children: [tab]) { IsTabList = true }]);
+        var gone = Enumerable.Range(0, 1)
+            .Select<int, Element>(_ => throw new InvalidOperationException("The window is gone."));
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor") { TabListWindows = gone }, root, default)!;
+
+        tab.Selected = false;
+
+        Assert.False(held());
+    }
+
     [Theory]
     [InlineData("click_point")]
     [InlineData("keys")]
@@ -2220,6 +2270,7 @@ public sealed partial class WindowSwitcherTests
             ? () => string.Join(',', selected().Select(item => item.Id))
             : null;
         public string Identify(Element element) => element.Id;
+        public IEnumerable<Element> TabListWindows { get; init; } = [];
     }
 
     // Notepad's window: its tabs, the "new tab" button and the one editor in sight, which shows the selected tab.

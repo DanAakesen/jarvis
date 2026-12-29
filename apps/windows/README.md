@@ -65,6 +65,8 @@ so the window is not searched for them again.
 
 The held tabs include what each tab control reports as selected, read from that control. .NET Windows Forms lists no
 selected tab among its items, so this is what stops typing or a click after a switch between two identical tabs.
+Common tab controls that are windows of their own are read at any depth, because .NET Framework lists a page only
+inside its tab, where the tab search does not go. Tabs nested in a WPF page are not held.
 
 A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
 at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read

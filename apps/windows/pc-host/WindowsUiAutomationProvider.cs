@@ -173,6 +173,37 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
         }
 
         public string Identify(AutomationElement element) => string.Join('.', element.GetRuntimeId());
+
+        // Only those in sight: one on a page that is not showing cannot change what shows.
+        public IEnumerable<AutomationElement> TabListWindows
+        {
+            get
+            {
+                var found = new List<IntPtr>();
+                var name = new StringBuilder(128);
+                _ = EnumChildWindows(window.Current.NativeWindowHandle, (child, _) =>
+                {
+                    // The common tab control, also under the class names Windows Forms gives it.
+                    if (GetClassName(child, name, name.Capacity) > 0 &&
+                        name.ToString().Contains("SysTabControl32", StringComparison.Ordinal) && IsWindowVisible(child))
+                        found.Add(child);
+                    return true;
+                }, IntPtr.Zero);
+                foreach (var handle in found)
+                {
+                    AutomationElement element;
+                    try
+                    {
+                        element = AutomationElement.FromHandle(handle);
+                    }
+                    catch (ElementNotAvailableException)
+                    {
+                        continue;
+                    }
+                    yield return element;
+                }
+            }
+        }
     }
 
     private UiAutomationView? Read(CancellationToken cancellationToken, bool holdTabs)
@@ -504,4 +535,12 @@ public sealed class WindowsUiAutomationProvider : IUiAutomationProvider
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern int GetClassName(IntPtr handle, StringBuilder name, int maxCount);
+
+    private delegate bool ChildWindow(IntPtr handle, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumChildWindows(IntPtr handle, ChildWindow visit, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsWindowVisible(IntPtr handle);
 }

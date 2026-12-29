@@ -20,6 +20,9 @@ internal interface ITabbedWindow<T>
     // Reads which items a tab list itself says are selected; null where it cannot say. Some give the selected tab
     // no place among their children, such as .NET Windows Forms.
     Func<string>? Selection(T tabList) => null;
+    // Tab controls that are windows of their own, at any depth. Some apps list a page only inside its tab, where the
+    // search does not go, such as .NET Framework.
+    IEnumerable<T> TabListWindows => [];
     string Identify(T element);
 }
 
@@ -56,6 +59,19 @@ internal static class ShownTab
         var queue = new Queue<(T Element, T Parent, int Depth)>([(root, root, 0)]);
         var queued = 1;
         var partial = false;
+        var listed = new HashSet<string>();
+        // These need no search, so they are held also when it runs out of time.
+        if (readTabLists)
+        {
+            try
+            {
+                foreach (var tabList in window.TabListWindows) AddSelection(window, tabList, lists, listed);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                // What the search reaches is still held.
+            }
+        }
         while (queue.TryDequeue(out var item))
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -71,7 +87,7 @@ internal static class ShownTab
                 }
                 else if (kind != TabElement.TabList || readTabLists)
                 {
-                    if (kind == TabElement.TabList) AddSelection(window, item.Element, lists);
+                    if (kind == TabElement.TabList) AddSelection(window, item.Element, lists, listed);
                     foreach (var child in window.Children(item.Element))
                     {
                         if (queued == MaxSearched || window.OutOfTime)
@@ -92,12 +108,13 @@ internal static class ShownTab
         return (tabs, lists, pages, partial);
     }
 
-    private static void AddSelection<T>(
-        ITabbedWindow<T> window, T tabList, List<(Func<string> Read, string Held)> lists)
+    private static void AddSelection<T>(ITabbedWindow<T> window, T tabList,
+        List<(Func<string> Read, string Held)> lists, ISet<string> listed)
     {
         try
         {
-            if (window.Selection(tabList) is { } read) lists.Add((read, read()));
+            if (listed.Add(window.Identify(tabList)) && window.Selection(tabList) is { } read)
+                lists.Add((read, read()));
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
