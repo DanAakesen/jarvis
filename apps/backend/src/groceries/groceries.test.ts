@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildApp } from '../app.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
+import { classifyResultStatus } from '../pi/action-outcome.js';
 import { createLogger } from '../logging.js';
 import { coreGroup } from '../pi/conformance/groups/core.testkit.js';
 import { buildConformanceWorld } from '../pi/conformance/world.testkit.js';
@@ -180,9 +181,83 @@ describe('delayed replays after the histories have rolled over', () => {
     expect(outcomesOf(settled, id(3001))).toEqual(['confirmed']);
     // Settled is not forgotten: the first request still reports what is known about it, until the phone says more.
     const first = { requestId: queued!.requestId, kind: 'add', title: 'Eggs' };
-    expect(outcomesOf((await f.change(first)).body, queued!.requestId)).toEqual(['uncertain']);
+    expect((await f.change(first)).body.changes).toContainEqual({ ...first, status: 'uncertain', superseded: true });
     await f.sync({ items: [milk, item(2, 'Eggs')], receipts: [{ requestId: queued!.requestId, status: 'failed' }] });
-    expect(outcomesOf((await f.change(first)).body, queued!.requestId)).toEqual(['failed']);
+    expect((await f.change(first)).body.changes).toContainEqual({ ...first, status: 'failed', superseded: true });
+  });
+
+  it.each(['uncertain', 'failed', 'conflict'])('marks a %s add that a later confirmed one settled, without calling it saved', async status => {
+    const f = fixture();
+    await f.link();
+    await f.change(add); // The reply is lost.
+    await f.sync({ items: [milk], receipts: [{ requestId: add.requestId, status }] });
+    // Still unresolved: listed, and a replay carries no mark.
+    expect((await f.change(add)).body.changes).toEqual([{ ...add, status }]);
+    await f.change({ requestId: id(3001), kind: 'add', title: 'eggs' });
+    await f.sync({ items: [milk, item(2, 'eggs')], receipts: [{ requestId: id(3001), status: 'confirmed' }] });
+    expect((await f.get()).changes.map(change => change.requestId)).toEqual([id(3001)]);
+    await otherEdits(f, 201);
+
+    const replayed = async () => (await f.change(add)).body.changes.filter(change => change.requestId === add.requestId);
+    expect(await replayed()).toEqual([{ ...add, status, superseded: true }]);
+    expect(await replayed()).toEqual([{ ...add, status, superseded: true }]);
+    const after = await f.get();
+    expect(outcomesOf(after, add.requestId)).toEqual([]);
+    expect(statuses(after)).not.toContain('pending');
+    expect(f.raw()).not.toContain('"title":"Eggs"');
+    expect((await f.change({ ...add, title: 'Bacon' })).body.error).toBe('grocery_request_reused');
+    await f.link({ linkId: linkB, previousLinkId: linkA, key: keyB });
+    expect((await f.change(add)).body.error).toBe('grocery_link_changed');
+  });
+
+  it('marks only what a later edit settled, not what lost its row or merely aged out', async () => {
+    const f = fixture();
+    const bread = item(2, 'Bread');
+    await f.link({ items: [milk, bread] });
+    const tick = { requestId: id(3002), kind: 'complete', itemId: milk.id, expectedRevision: 'r0' };
+    const gone = { requestId: id(3003), kind: 'rename', itemId: bread.id, expectedRevision: 'r0', title: 'Rye bread' };
+    const untick = { requestId: id(3004), kind: 'reopen', itemId: milk.id, expectedRevision: 'r0' };
+    await f.change(tick);
+    await f.change(gone);
+    await f.sync({ items: [milk, bread], receipts: [tick, gone].map(({ requestId }) => ({ requestId, status: 'uncertain' })) });
+    await f.change(untick);
+    await f.sync({ items: [milk, bread], receipts: [{ requestId: untick.requestId, status: 'confirmed' }] });
+    await f.sync({ items: [milk] });
+    await otherEdits(f, 201);
+    const replayed = async (request: typeof tick | typeof gone) =>
+      (await f.change(request)).body.changes.find(change => change.requestId === request.requestId);
+    expect(await replayed(tick)).toEqual({ ...tick, status: 'uncertain', superseded: true });
+    expect(await replayed(gone)).toEqual({ ...gone, status: 'uncertain' });
+    expect(await replayed(untick)).toEqual({ ...untick, status: 'confirmed' });
+  });
+
+  it('tells a repeated turn that a later edit settled it, without calling the first one saved', async () => {
+    const f = fixture();
+    await f.link();
+    const args = { operation: 'add', titles: ['Eggs', 'Jam'] };
+    await f.tool(args, '40');
+    await f.tool({ operation: 'complete', item: 'Milk' }, '41');
+    const [eggs, jam, tick] = (await f.get()).changes;
+    await f.sync({ items: [milk], receipts: [
+      { requestId: eggs!.requestId, status: 'uncertain' }, { requestId: jam!.requestId, status: 'failed' },
+      { requestId: tick!.requestId, status: 'uncertain' },
+    ] });
+    await f.change({ requestId: id(3001), kind: 'add', title: 'Eggs' });
+    await f.change({ requestId: id(3005), kind: 'add', title: 'Jam' });
+    await f.change({ requestId: id(3006), kind: 'reopen', itemId: milk.id, expectedRevision: 'r0' });
+    await f.sync({ items: [milk], receipts: [3001, 3005, 3006].map(n => ({ requestId: id(n), status: 'confirmed' })) });
+
+    expect(await f.tool({ operation: 'complete', item: 'Milk' }, '41')).toEqual({
+      status: 'unchanged', replayed: true, superseded: true,
+      confirmation: 'I could not confirm the earlier change to "Milk", but a later one was saved on "Groceries" in Apple Reminders.',
+    });
+    expect(await f.tool(args, '40')).toEqual({
+      status: 'unchanged', list: 'Groceries',
+      outcomes: [{ title: 'Eggs', status: 'unchanged', superseded: true }, { title: 'Jam', status: 'unchanged', superseded: true }],
+      confirmation: 'Later requests saved "Eggs", "Jam" on "Groceries"; the earlier ones were not confirmed.',
+    });
+    expect((await f.tool({ operation: 'read' })).unconfirmed).toEqual([]);
+    expect(statuses(await f.get())).not.toContain('pending');
   });
 
   it('takes later phone evidence for a listed edit instead of repeating the doubt', async () => {
@@ -240,9 +315,13 @@ describe('delayed replays after the histories have rolled over', () => {
     ] });
     const repeat = await f.tool(args, '50');
     expect(repeat).toMatchObject({ status: 'unverified', outcomes: [
-      { title: 'Eggs', status: 'failed' }, { title: 'Jam', status: 'uncertain' }, { title: 'Tea', status: 'conflict' },
-      { title: 'Rice', status: 'saved' }, { title: 'Oats', status: 'waiting' },
+      { title: 'Eggs', status: 'failed' }, { title: 'Jam', status: 'unverified' }, { title: 'Tea', status: 'conflict' },
+      { title: 'Rice', status: 'already_saved' }, { title: 'Oats', status: 'pending' },
     ] });
+    // None of them reads as a write this call completed.
+    for (const { status } of repeat.outcomes as { status: string }[]) {
+      expect(['requested_or_queued', 'unverified', 'not_done', 'unchanged']).toContain(classifyResultStatus(status));
+    }
     expect(repeat).not.toHaveProperty('queued');
     expect(repeat.confirmation).toBe('I could not confirm whether "Jam" was saved; check "Groceries" before adding again. ' +
       '"Eggs" was not saved in Apple Reminders. "Tea" was not added because the list changed meanwhile. ' +
@@ -560,7 +639,7 @@ describe('grocery_list tool for Chat and Voice', () => {
     expect(first).toMatchObject({ queued: true });
     expect(again).not.toHaveProperty('queued');
     expect((await f.get()).changes.map(change => change.title)).toEqual(['Eggs', 'Bread']);
-    expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '8')).toMatchObject({ status: 'pending', outcomes: [{ title: 'Eggs', status: 'waiting' }] });
+    expect(await f.tool({ operation: 'add', titles: ['Eggs'] }, '8')).toMatchObject({ status: 'pending', outcomes: [{ title: 'Eggs', status: 'pending' }] });
     const [eggs] = (await f.get()).changes;
     await f.sync({ items: [milk], receipts: [{ requestId: eggs!.requestId, status: 'uncertain' }] });
     expect(await f.tool({ operation: 'add', titles: ['eggs'] }, '9')).toMatchObject({ status: 'unverified' });
@@ -617,6 +696,14 @@ describe('grocery_list tool for Chat and Voice', () => {
     await expect.poll(() => f.sent.length).toBe(1);
     expect(f.recorded).toHaveLength(1);
     expect(JSON.stringify(f.recorded)).not.toMatch(/Oat milk|Groceries/u);
+    // Something already on the list is said so, and nothing is queued or claimed as written.
+    const listed = await f.call('POST', '/tools/grocery_list', { operation: 'add', titles: ['Milk'] }, { 'x-jarvis-message-id': '13' });
+    expect(listed.body).toMatchObject({
+      outcome: 'ok', confirmation: '"Milk" already on "Groceries".',
+      result: { status: 'already_exists', outcomes: [{ title: 'Milk', status: 'already_on_list' }] },
+    });
+    expect(listed.body).not.toHaveProperty('result.queued');
+    expect((await f.get()).changes.map(change => change.title)).toEqual(['Oat milk']);
   });
 
   it('reports a full queue plainly', async () => {

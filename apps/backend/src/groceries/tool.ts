@@ -3,7 +3,7 @@ import type { FastifyRequest } from 'fastify';
 import { receiptName } from '../core/tool-receipt.js';
 import { type JarvisTool, ToolRefusal } from '../core/tool-registry.js';
 import {
-  answeredStatus, GroceryError, groceryView, requestGroceryChange, titleKey,
+  answeredEdit, GroceryError, groceryView, requestGroceryChange, titleKey,
   type GroceryChange, type GroceryChangeKind, type GroceryChangeStatus, type GroceryItem, type GroceryRecord, type GroceryState,
 } from './state.js';
 import type { GroceryStore } from './store.js';
@@ -73,10 +73,18 @@ function readResult(record: GroceryRecord) {
 }
 
 /** A repeat of a change already made reports what became of it and writes nothing. */
-function replayResult(change: Pick<GroceryChange, 'requestId' | 'status'>, name: string, list: string) {
+function replayResult(change: Pick<GroceryChange, 'requestId' | 'status' | 'superseded'>, name: string, list: string) {
   const what = listNames([name]);
   if (change.status === 'confirmed') {
     return { status: 'already_done', replayed: true, confirmation: `${what} is already saved on "${list}" in Apple Reminders.` };
+  }
+  if (change.superseded) {
+    const earlier = change.status === 'uncertain' ? `I could not confirm the earlier change to ${what}`
+      : `The earlier change to ${what} was not ${change.status === 'conflict' ? 'applied' : 'saved'}`;
+    return {
+      status: 'unchanged', replayed: true, superseded: true,
+      confirmation: `${earlier}, but a later one was saved on "${list}" in Apple Reminders.`,
+    };
   }
   if (change.status === 'pending') {
     return {
@@ -98,22 +106,28 @@ function replayResult(change: Pick<GroceryChange, 'requestId' | 'status'>, name:
   };
 }
 
-/** Where one title of an add stands. A mixed repeat says each of them, never that everything was handled. */
-type AddStatus = 'queued' | 'uncertain' | 'failed' | 'conflict' | 'waiting' | 'saved' | 'on_list';
+/**
+ * Where one title of an add stands, in words Jarvis already classifies: none of them says this call wrote to Apple. A mixed
+ * repeat says each of them, never that everything was handled. `unchanged` is one a later request settled.
+ */
+type AddStatus = 'queued' | 'unverified' | 'failed' | 'conflict' | 'pending' | 'unchanged' | 'already_saved' | 'already_on_list';
 
 const replayedAs: Readonly<Record<GroceryChangeStatus, AddStatus>> = {
-  pending: 'waiting', confirmed: 'saved', uncertain: 'uncertain', failed: 'failed', conflict: 'conflict',
+  pending: 'pending', confirmed: 'already_saved', uncertain: 'unverified', failed: 'failed', conflict: 'conflict',
 };
 
 function addSentences(outcomes: readonly { title: string; status: AddStatus }[], list: string, access: string): string {
   const words: Readonly<Record<AddStatus, (names: string, was: string) => string>> = {
     queued: names => `Queued adding ${names} to "${list}". Waiting for your iPhone to save it in Apple Reminders.${access}`,
-    uncertain: (names, was) => `I could not confirm whether ${names} ${was} saved; check "${list}" before adding again.`,
+    unverified: (names, was) => `I could not confirm whether ${names} ${was} saved; check "${list}" before adding again.`,
     failed: (names, was) => `${names} ${was} not saved in Apple Reminders.`,
     conflict: (names, was) => `${names} ${was} not added because the list changed meanwhile.`,
-    waiting: names => `${names} already waiting to be added.`,
-    saved: names => `${names} already saved on "${list}" in Apple Reminders.`,
-    on_list: names => `${names} already on "${list}".`,
+    pending: names => `${names} already waiting to be added.`,
+    unchanged: (names, was) => was === 'was'
+      ? `A later request saved ${names} on "${list}"; the earlier one was not confirmed.`
+      : `Later requests saved ${names} on "${list}"; the earlier ones were not confirmed.`,
+    already_saved: names => `${names} already saved on "${list}" in Apple Reminders.`,
+    already_on_list: names => `${names} already on "${list}".`,
   };
   return (Object.keys(words) as AddStatus[]).flatMap(status => {
     const titles = outcomes.filter(entry => entry.status === status).map(entry => entry.title);
@@ -124,9 +138,11 @@ function addSentences(outcomes: readonly { title: string; status: AddStatus }[],
 /** The one status of an add in which nothing new was queued: doubt first, then what did not happen. */
 function addStatus(outcomes: readonly { status: AddStatus }[]) {
   const has = (...statuses: AddStatus[]) => outcomes.some(entry => statuses.includes(entry.status));
-  if (has('uncertain')) return 'unverified';
-  if (has('failed', 'conflict')) return has('waiting', 'saved', 'on_list') ? 'partial' : has('failed') ? 'failed' : 'conflict';
-  return has('waiting') ? 'pending' : 'already_exists';
+  if (has('unverified')) return 'unverified';
+  if (has('failed', 'conflict')) {
+    return has('pending', 'unchanged', 'already_saved', 'already_on_list') ? 'partial' : has('failed') ? 'failed' : 'conflict';
+  }
+  return has('pending') ? 'pending' : has('unchanged') ? 'unchanged' : 'already_exists';
 }
 
 async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
@@ -137,8 +153,8 @@ async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
   // Each run of the transition recomputes its outcome, so a retried write never reports a stale one.
   let list = '';
   let access = '';
-  let outcomes: { title: string; status: AddStatus }[] = [];
-  let replays: { change: Pick<GroceryChange, 'requestId' | 'status'>; title: string }[] = [];
+  let outcomes: { title: string; status: AddStatus; superseded?: true }[] = [];
+  let replays: { change: Pick<GroceryChange, 'requestId' | 'status' | 'superseded'>; title: string }[] = [];
   const record = await store.apply(current => {
     const link = current.link;
     if (!link) return current;
@@ -153,10 +169,11 @@ async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
       const requestId = requestIdFor(request, link.id, 'add', key);
       if (seen.has(requestId)) continue;
       seen.add(requestId);
-      const status = next.changes.find(change => change.requestId === requestId)?.status ?? answeredStatus(next, requestId);
-      if (status) {
-        replays.push({ change: { requestId, status }, title });
-        outcomes.push({ title, status: replayedAs[status] });
+      const past = next.changes.find(change => change.requestId === requestId) ?? answeredEdit(next, requestId);
+      if (past) {
+        replays.push({ change: { ...past, requestId }, title });
+        outcomes.push(past.superseded && past.status !== 'confirmed'
+          ? { title, status: 'unchanged', superseded: true } : { title, status: replayedAs[past.status] });
         continue;
       }
       const open = next.changes.find(change => change.kind === 'add' && titleKey(change.title!) === key &&
@@ -164,7 +181,7 @@ async function add(store: GroceryStore, input: Input, request: FastifyRequest) {
       // A possibly saved add is never sent again.
       if (open && !input.allowDuplicate) { outcomes.push({ title, status: replayedAs[open.status] }); continue; }
       if (!input.allowDuplicate && next.items.some(item => !item.completed && titleKey(item.title) === key)) {
-        outcomes.push({ title, status: 'on_list' }); continue;
+        outcomes.push({ title, status: 'already_on_list' }); continue;
       }
       next = requestGroceryChange(next, { linkId: link.id, requestId, kind: 'add', title });
       outcomes.push({ title, status: 'queued' });
@@ -225,10 +242,10 @@ async function change(store: GroceryStore, input: Input, request: FastifyRequest
     const requestId = requestIdFor(request, link.id, kind,
       JSON.stringify([input.itemId ?? titleKey(input.item ?? ''), title ?? null, after ?? null]));
     const known = current.changes.find(entry => entry.requestId === requestId);
-    const status = known?.status ?? answeredStatus(current, requestId);
-    if (status) {
+    const past = known ?? answeredEdit(current, requestId);
+    if (past) {
       const name = (known && itemTitle(current.items, known)) ?? current.items.find(item => item.id === input.itemId)?.title;
-      result = replayResult({ requestId, status }, name ?? input.item ?? '', link.name);
+      result = replayResult({ ...past, requestId }, name ?? input.item ?? '', link.name);
       return current;
     }
     const target = targetOf(current, input);

@@ -84,7 +84,8 @@ const stateSchema = object({
     items: object({
       requestId: { type: 'string' }, kind: { type: 'string' }, itemId: { type: 'string' }, title: { type: 'string' },
       expectedRevision: { type: 'string' }, afterRequestId: { type: 'string' }, status: { type: 'string' },
-    }, optionalChangeFields),
+      superseded: { type: 'boolean' },
+    }, [...optionalChangeFields, 'superseded']),
   },
 });
 const errorSchema = object({ error: { type: 'string' } });

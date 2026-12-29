@@ -20,6 +20,8 @@ export interface GroceryChange {
   /** The earlier edit of the same item this one was made on top of. The phone applies it only after that edit. */
   readonly afterRequestId?: string;
   readonly status: GroceryChangeStatus;
+  /** Only on a replayed edit: a later confirmed edit of the same thing settled it. `status` is still its own outcome. */
+  readonly superseded?: true;
 }
 export interface GroceryLink { readonly id: string; readonly name: string; readonly status: GroceryLinkStatus; readonly syncedAt: string }
 export interface GroceryState { readonly link: GroceryLink | null; readonly items: readonly GroceryItem[]; readonly changes: readonly GroceryChange[] }
@@ -31,8 +33,8 @@ export interface GroceryRecord {
   readonly items: readonly GroceryItem[];
   readonly changes: readonly GroceryChange[];
   /**
-   * Edits of this link that have left `changes`, by request ID: `<outcome>:<digest of what was asked>`. No titles are kept,
-   * and it goes with the link.
+   * Edits of this link that have left `changes`, by request ID: `<outcome>:<digest of what was asked>`, plus `:superseded`
+   * when a later confirmed edit settled it. No titles are kept, and it goes with the link.
    */
   readonly answered?: Readonly<Record<string, string>>;
   /** Links that were replaced or removed, so a delayed link request can never bring one back. */
@@ -78,8 +80,14 @@ const digestOf = (change: GroceryChange | GroceryChangeRequest) => createHash('s
   .update(JSON.stringify([change.kind, change.itemId, change.title, change.expectedRevision, change.afterRequestId]))
   .digest('base64url').slice(0, 16);
 
-export const answeredStatus = (record: GroceryRecord, requestId: string) =>
-  record.answered?.[requestId]?.split(':')[0] as GroceryReceiptStatus | undefined;
+/** What is known about an edit that has left `changes`. */
+export function answeredEdit(record: GroceryRecord, requestId: string) {
+  const [status, digest, mark] = record.answered?.[requestId]?.split(':') ?? [];
+  return status === undefined ? undefined : {
+    status: status as GroceryReceiptStatus, digest,
+    ...(mark === 'superseded' ? { superseded: true as const } : {}),
+  };
+}
 
 /** What an edit is about, so a later confirmed edit of the same thing can settle an earlier unconfirmed one. */
 const subjectOf = (change: GroceryChange) => change.kind === 'add'
@@ -102,14 +110,16 @@ function superseded(changes: readonly GroceryChange[]): string[] {
 function withHistory(record: GroceryRecord, changes: readonly GroceryChange[], offList: readonly string[] = []): GroceryRecord {
   const needed = new Set(changes.filter(change => change.status === 'pending').map(change => change.afterRequestId));
   const confirmed = changes.filter(change => change.status === 'confirmed' && !needed.has(change.requestId));
+  const settled = new Set(superseded(changes));
   const leaving = new Set([
     ...confirmed.slice(0, Math.max(0, confirmed.length - maxListedConfirmed)).map(change => change.requestId),
-    ...superseded(changes), ...offList,
+    ...settled, ...offList,
   ].filter(requestId => !needed.has(requestId)));
   if (leaving.size === 0) return { ...record, changes };
   const answered = { ...record.answered };
   for (const change of changes) {
-    if (leaving.has(change.requestId)) answered[change.requestId] = `${change.status}:${digestOf(change)}`;
+    if (!leaving.has(change.requestId)) continue;
+    answered[change.requestId] = `${change.status}:${digestOf(change)}${settled.has(change.requestId) ? ':superseded' : ''}`;
   }
   return { ...record, changes: changes.filter(change => !leaving.has(change.requestId)), answered };
 }
@@ -252,8 +262,10 @@ const changeOf = (request: GroceryChangeRequest, status: GroceryChangeStatus): G
 /** What the sender of an edit gets back. One that has left the list of changes is listed again, from the request itself. */
 export function groceryChangeView(record: GroceryRecord, request: GroceryChangeRequest): GroceryState {
   const view = groceryView(record);
-  const status = answeredStatus(record, request.requestId);
-  return status ? { ...view, changes: [...view.changes, changeOf(request, status)] } : view;
+  const past = answeredEdit(record, request.requestId);
+  if (!past) return view;
+  const replayed: GroceryChange = { ...changeOf(request, past.status), ...(past.superseded ? { superseded: true } : {}) };
+  return { ...view, changes: [...view.changes, replayed] };
 }
 
 export function requestGroceryChange(record: GroceryRecord, request: GroceryChangeRequest): GroceryRecord {
@@ -264,9 +276,9 @@ export function requestGroceryChange(record: GroceryRecord, request: GroceryChan
     if (!sameChange(existing, request)) throw new GroceryError('grocery_request_reused', 409);
     return record;
   }
-  const past = record.answered?.[request.requestId];
+  const past = answeredEdit(record, request.requestId);
   if (past) {
-    if (!past.endsWith(`:${digestOf(request)}`)) throw new GroceryError('grocery_request_reused', 409);
+    if (past.digest !== digestOf(request)) throw new GroceryError('grocery_request_reused', 409);
     return record;
   }
   if (record.changes.filter(change => change.status === 'pending').length >= maxPendingChanges) {
