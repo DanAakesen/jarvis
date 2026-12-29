@@ -95,7 +95,8 @@ struct JarvisCalendarDays: View {
                     // The day view's identifier sits on its scroll view, a container VoiceOver does not stop on, so
                     // the day heads and events keep their own.
                     .accessibilityIdentifier("calendar.days")
-                    .refreshable { await model.load() }
+                    .refreshable { await model.load(force: true) }
+                    .jarvisCalendarScrollMemory(model, .days)
                     .task(id: model.editor?.identity) {
                         if let session = model.editor {
                             // The grid gains its room for the box in this update; scroll once it has, and again
@@ -105,7 +106,7 @@ struct JarvisCalendarDays: View {
                             proxy.scrollTo(target, anchor: .top)
                             try? await Task.sleep(for: .milliseconds(120))
                             if !Task.isCancelled { proxy.scrollTo(target, anchor: .top) }
-                        } else if !placed {
+                        } else if !placed, model.scrollOffsets[.days] == nil {
                             proxy.scrollTo(hourId(JarvisCalendarMetrics.initialHour), anchor: .top)
                         }
                         placed = true

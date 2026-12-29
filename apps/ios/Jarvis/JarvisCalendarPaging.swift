@@ -107,9 +107,34 @@ private struct JarvisSidewaysClip: Shape {
     }
 }
 
+/// Keeps a view's vertical place in the session model, so coming back to Calendar shows it where it was left. Nothing
+/// is recorded until the kept place is back, so the first layout cannot overwrite it.
+private struct JarvisCalendarScrollMemory: ViewModifier {
+    let model: JarvisCalendarModel
+    let mode: JarvisCalendarMode
+    @State private var position = ScrollPosition()
+    @State private var isRestored = false
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, offset in
+                if isRestored { model.scrollOffsets[mode] = offset }
+            }
+            .task {
+                if let kept = model.scrollOffsets[mode] { position.scrollTo(y: kept) }
+                isRestored = true
+            }
+    }
+}
+
 extension View {
     /// The Calendar's sideways paging by period; see `JarvisCalendarPaging`.
     func jarvisCalendarPaging(_ model: JarvisCalendarModel) -> some View {
         modifier(JarvisCalendarPaging(model: model))
+    }
+
+    func jarvisCalendarScrollMemory(_ model: JarvisCalendarModel, _ mode: JarvisCalendarMode) -> some View {
+        modifier(JarvisCalendarScrollMemory(model: model, mode: mode))
     }
 }

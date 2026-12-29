@@ -244,6 +244,9 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     public private(set) var draftStored = false
     /// The calendar no longer has the event this draft edits; the draft is kept and nothing is recreated.
     public private(set) var deletedOnServer = false
+    /// A send may have changed the calendar without confirming it, or the calendar answered that it holds something
+    /// else, so what was read before cannot be trusted.
+    public private(set) var hasUnconfirmedChange = false
 
     private let source: JarvisBackendCalendarSource?
     private let drafts: JarvisDraftStore?
@@ -367,6 +370,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     // A successful split removes the old occurrence. Only a retry of the original PATCH can
     // confirm both resources. Never recreate the event or discard the draft on that 404.
     private func missingTarget() {
+        hasUnconfirmedChange = true
         if scope == .following, occurrence.calendarId?.hasPrefix("icloud:") == true {
             failure = "The series may have changed. Retry the same edit or check Apple Calendar."
         } else {
@@ -751,6 +755,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
                 reminders: reminders, transparency: transparency, noteLink: link, workMirror: workMirror,
                 following: savedScope == .following
             )
+            hasUnconfirmedChange = false
             if savedScope == .following {
                 isSplit = true
                 await onSaved()
@@ -777,14 +782,17 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         } catch JarvisCalendarSourceError.refused(let reason) {
             refusal = reason
         } catch let offer as CalendarRecoveryOffer {
+            hasUnconfirmedChange = true
             guard !discarded, needsMatchingMaster, savedScope == .following, active == draft, repeatRule == sentRule else { return false }
             recovery = (offer, draft, sentRule)
         } catch JarvisCalendarSourceError.partlyChanged(let reason) {
+            hasUnconfirmedChange = true
             persistDraft()
             failure = reason
         } catch JarvisCalendarSourceError.readOnly {
             failure = "This calendar is read only."
         } catch {
+            hasUnconfirmedChange = true
             persistDraft()
             failure = draftStored ? "Could not save. Kept on this phone." : "Could not save."
         }
@@ -839,6 +847,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     }
 
     private func presentConflict(_ latest: CalendarEventDraft, source: JarvisBackendCalendarSource) async -> Bool {
+        hasUnconfirmedChange = true
         conflictSeries = nil
         if needsMatchingMaster {
             guard latest.id == occurrence.id, latest.calendarId == occurrence.calendarId,
@@ -1030,6 +1039,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         } catch JarvisCalendarSourceError.readOnly {
             failure = "This calendar is read only."
         } catch {
+            hasUnconfirmedChange = true
             failure = "Could not delete the event."
         }
     }

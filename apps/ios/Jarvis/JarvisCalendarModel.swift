@@ -1,5 +1,7 @@
+import Combine
 import JarvisCore
 import SwiftUI
+import UIKit
 
 enum JarvisCalendarMode: String, CaseIterable, Identifiable {
     /// `days` shows `JarvisCalendarMetrics.spanDays` days side by side (#2455: it was a seven-day week).
@@ -50,7 +52,8 @@ struct JarvisCalendarUnsavedPrompt: Identifiable {
 enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
 /// The Calendar page's state: the window being shown, the calendars and which of them are on, the editor that is
-/// open, search and the short messages. Reads and writes go through `JarvisBackendCalendarSource`.
+/// open, search and the short messages. One model lives for the session: reads go through `JarvisCalendarWindowStore`,
+/// which keeps visited windows, and writes through `JarvisBackendCalendarSource`.
 @MainActor @Observable final class JarvisCalendarModel {
     private static let visibilityKey = "jarvis.calendar.visibility"
     private static let newEventKey = "jarvis.calendar.newEventCalendar"
@@ -59,19 +62,30 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     let calendar: Calendar
     let format: JarvisCalendarFormat
     private let onChanged: () async -> Void
+    @ObservationIgnored private let store: JarvisCalendarWindowStore?
 
     var mode: JarvisCalendarMode = .agenda {
         // The day view opens on the selected day as its first column.
-        didSet { if mode == .days, oldValue != .days { firstDay = calendar.startOfDay(for: selectedDay) } }
+        didSet {
+            if mode == .days, oldValue != .days { firstDay = calendar.startOfDay(for: selectedDay) }
+            showKnownWindow()
+        }
     }
     var selectedDay: Date {
         // Choosing a day the day view does not show starts its days there; a day it shows leaves them in place, so a
         // tap on a column's head or an event never moves the columns.
-        didSet { if !isInSpan(selectedDay) { firstDay = calendar.startOfDay(for: selectedDay) } }
+        didSet {
+            if !isInSpan(selectedDay) { firstDay = calendar.startOfDay(for: selectedDay) }
+            showKnownWindow()
+        }
     }
     /// The first of the days the day view shows (`spanDays` from here).
-    private(set) var firstDay: Date
+    private(set) var firstDay: Date {
+        didSet { showKnownWindow() }
+    }
     var now = Date()
+    /// The day last seen as today, so a view left on it follows when the date changes.
+    @ObservationIgnored private var today: Date
 
     var calendars: [JarvisCalendarInfo] = []
     var needsConsent = false
@@ -85,16 +99,22 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     var lastSynced: Date?
     var truncated = false
     var failedCalendarIds: [String] = []
-    @ObservationIgnored private var loadToken = 0
-    @ObservationIgnored private var calendarRead: Task<JarvisCalendarList, Error>?
     @ObservationIgnored private var displayedWindow: JarvisCalendarWindow?
+    /// The last read failed; an older copy keeps saying so until a read succeeds.
+    @ObservationIgnored private var lastFailure: JarvisCalendarLoadState?
+    @ObservationIgnored private var forcesNextLoad = false
+    @ObservationIgnored private var warmTask: Task<Void, Never>?
     var refreshStamp = 0
+    /// Where each view was scrolled, so coming back shows the same place.
+    @ObservationIgnored var scrollOffsets: [JarvisCalendarMode: CGFloat] = [:]
+    @ObservationIgnored private var observers: [AnyCancellable] = []
 
     var isSearching = false
     var searchText = ""
     var searchResults: [JarvisTodayCalendarEntry] = []
     var searchState = JarvisCalendarLoadState.idle
     @ObservationIgnored private var searchToken = 0
+    @ObservationIgnored private var searched: (query: String, at: Date)?
 
     var editor: JarvisCalendarEditSession?
     /// True while the day view moves an event or holds an empty slot, so the sideways paging stands aside.
@@ -120,10 +140,90 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         self.calendar = calendar
         self.format = JarvisCalendarFormat(calendar: calendar, language: language)
         self.onChanged = onChanged
-        selectedDay = calendar.startOfDay(for: Date())
-        firstDay = calendar.startOfDay(for: Date())
+        store = source.map { JarvisCalendarWindowStore(cache: JarvisAppCache.shared, source: $0) }
+        let start = calendar.startOfDay(for: Date())
+        selectedDay = start
+        firstDay = start
+        today = start
         visibility = UserDefaults.standard.dictionary(forKey: Self.visibilityKey) as? [String: Bool] ?? [:]
         preferredNewCalendar = UserDefaults.standard.string(forKey: Self.newEventKey)
+        store?.onReset = { [weak self] in self?.forgetSession() }
+        observeSession()
+#if DEBUG && targetEnvironment(simulator)
+        applyLaunchMode(ProcessInfo.processInfo.arguments)
+#endif
+    }
+
+    // MARK: Session
+
+    /// Lost account access drops everything read; time in the background makes it stale, because another device or
+    /// app may have changed the calendar.
+    private func observeSession() {
+        NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if JarvisComposition.accountAccessSuspended {
+                        self.persistEditorDraft()
+                        self.store?.reset()
+                    } else {
+                        self.refreshStamp += 1
+                    }
+                }
+            }
+            .store(in: &observers)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.store?.expire() } }
+            .store(in: &observers)
+    }
+
+    /// Another account, sign-out or lost access: nothing from the earlier session stays on screen.
+    private func forgetSession() {
+        warmTask?.cancel()
+        editor?.cancelPending()
+        editor = nil
+        answerUnsaved(.keepEditing)
+        calendarsLoaded = false
+        calendarsFailed = false
+        needsConsent = false
+        calendars = []
+        clearShown()
+        state = .idle
+        lastFailure = nil
+        endSearch()
+        dismissToast()
+        pendingMove = nil
+        waitingDrafts = []
+        draftedEvents = []
+        scrollOffsets = [:]
+        mode = .agenda
+        goToToday()
+        refreshStamp += 1
+    }
+
+    /// A day that passed while Calendar was away: a view left on today moves on with it, a chosen day stays.
+    func followToday() {
+        now = Date()
+        let current = calendar.startOfDay(for: now)
+        guard current != today else { return }
+        let wasOnToday = selectedDay == today
+        if firstDay == today { firstDay = current }
+        if wasOnToday { selectedDay = current }
+        today = current
+    }
+
+    /// Reads what Calendar opens on and the days a swipe reaches, so it is there at once. Safe at launch and on every
+    /// return to the app while signed in: only what is not fresh is read, one request at a time, with no permission
+    /// prompt.
+    @MainActor func prepareForDisplay() async {
+        guard let store, !JarvisComposition.accountAccessSuspended else { return }
+        followToday()
+        await JarvisAppCache.bindIfNeeded()
+        await store.sync()
+        if !calendarsLoaded || !store.calendarsAreFresh { await loadCalendars(force: false) }
+        guard !Task.isCancelled else { return }
+        await load()
+        await warmTask?.value
     }
 
     // MARK: Window
@@ -135,7 +235,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             let first = format.weekStart(selectedDay)
             return DateInterval(start: first, end: format.addDays(JarvisCalendarMetrics.agendaDays, to: first))
         case .days:
-            return DateInterval(start: firstDay, end: format.addDays(JarvisCalendarMetrics.spanDays, to: firstDay))
+            return JarvisCalendarWindowStore.span(from: firstDay, days: JarvisCalendarMetrics.spanDays, calendar: calendar)
         case .month:
             let grid = format.monthGrid(of: selectedDay)
             let first = grid.first ?? selectedDay
@@ -201,6 +301,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     func setShown(_ info: JarvisCalendarInfo, _ shown: Bool) {
         visibility[info.id] = shown
         UserDefaults.standard.set(visibility, forKey: Self.visibilityKey)
+        showKnownWindow()
     }
 
     var writableCalendars: [JarvisCalendarInfo] { calendars.filter { !$0.isReadOnly } }
@@ -241,7 +342,9 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     func discardEditor() {
         editor?.cancelPending()
+        let isUncertain = editor?.hasUnconfirmedChange == true
         editor = nil
+        if isUncertain { Task { await didChange() } }
     }
 
     // MARK: Drafts
@@ -299,7 +402,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
                                      systemImage: "exclamationmark.circle"))
             return
         }
-        editor = nil
+        discardEditor()
         reloadDrafts()
     }
 
@@ -316,27 +419,31 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
 
     func name(of entry: JarvisTodayCalendarEntry) -> String? { info(for: entry)?.name }
 
-    @MainActor func loadCalendars() async {
-        guard let source else {
+    /// Reads the calendar list now (identical reads share one request); `force` false keeps a fresh one.
+    @MainActor func loadCalendars(force: Bool = true) async {
+        guard let store else {
             state = .failed
             calendarsLoaded = true
             return
         }
-        // A notification, the calendar picker and the list can open together.
-        let read = calendarRead ?? Task { try await source.calendars() }
-        calendarRead = read
-        defer { if calendarRead == read { calendarRead = nil } }
+        await JarvisAppCache.bindIfNeeded()
         do {
-            let list = try await read.value
-            guard calendarRead == read else { return }
+            let list = try await store.calendars(force: force)
             calendars = list.calendars
             needsConsent = list.needsConsent
             calendarsFailed = false
+        } catch is CancellationError {
+            return
         } catch {
-            guard calendarRead == read else { return }
-            calendarsFailed = true
+            if case JarvisCalendarSourceError.accessLost = error {
+                calendars = []
+                clearShown()
+            }
+            // A held list stays in use; only without one does the page fall back to the main calendar.
+            calendarsFailed = calendars.isEmpty
         }
         calendarsLoaded = true
+        showKnownWindow()
     }
 
     func retryCalendars() {
@@ -344,59 +451,109 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     }
 
     func stopLoading() {
-        calendarRead?.cancel()
-        calendarRead = nil
-        loadToken += 1
+        store?.cancelReads()
     }
+
     // MARK: Events
 
-    @MainActor func load() async {
-        guard let source else {
+    /// What the calendars that are on are asked for; none is named until the other calendars are allowed.
+    private var readIds: [String] { needsConsent ? [] : visibleCalendarIds }
+
+    private var showsNoCalendar: Bool { !needsConsent && !calendars.isEmpty && visibleCalendarIds.isEmpty }
+
+    /// Reads the visible window when no fresh copy of it is held; `force` (pull to refresh) and Try again always read.
+    @MainActor func load(force: Bool = false) async {
+        guard let store else {
             state = .failed
             return
         }
+        await JarvisAppCache.bindIfNeeded()
+        await store.sync()
         guard calendarsLoaded, !Task.isCancelled else { return }
-        let range = window
-        let ids = needsConsent ? [] : visibleCalendarIds
-        loadToken += 1
-        let token = loadToken
-        let allHidden = !needsConsent && !calendars.isEmpty && ids.isEmpty
-        if allHidden || displayedWindow?.matches(range: range, calendars: ids) != true {
-            displayedWindow = nil
-            events = []
-            lastSynced = nil
-            truncated = false
-            failedCalendarIds = []
-        }
-        if allHidden {
-            state = .loaded
-            lastSynced = Date()
+        if !store.calendarsAreFresh { Task { await loadCalendars(force: false) } }
+        if showsNoCalendar {
+            showKnownWindow()
             return
         }
-        state = .loading
-        let repository: JarvisRepository<JarvisCalendarWindow> = await JarvisAppCache.repository(.calendar, scope: "window") { _ in
-            let page = try await source.fetch(from: range.start, to: range.end, calendarIds: ids)
-            return .modified(.init(range: range, calendars: ids, page: page, readAt: Date()), validator: nil)
+        let range = window
+        let ids = readIds
+        if store.snapshot(range: range, calendarIds: ids) == nil {
+            await store.restore(range: range, calendarIds: ids)
+            guard !Task.isCancelled, isShowing(range, ids) else { return }
         }
-        guard !Task.isCancelled, token == loadToken else { return }
-        // Keep external edits visible on every open, including a return inside the normal freshness window.
-        for await update in repository.updates(force: true) {
-            guard !Task.isCancelled, token == loadToken, range == window,
-                  ids == (needsConsent ? [] : visibleCalendarIds) else { return }
-            switch update {
-            case .cached(let copy, _):
-                if displayedWindow == nil, copy.matches(range: range, calendars: ids) { showWindow(copy) }
-            case .fresh(let copy):
-                showWindow(copy)
-                state = .loaded
-            case .failed(let error, _):
-                if case JarvisTodayDataError.offline = error { state = .offline } else { state = .failed }
-            case .refreshing: break
-            }
+        showKnownWindow()
+        let force = force || forcesNextLoad
+        forcesNextLoad = false
+        if !force, store.snapshot(range: range, calendarIds: ids)?.isFresh == true {
+            warmNeighbours()
+            return
+        }
+        if lastFailure == nil || displayedWindow == nil { state = .loading }
+        do {
+            let copy = try await store.read(range: range, calendarIds: ids, force: force, keptForNextStart: true)
+            guard !Task.isCancelled, isShowing(range, ids) else { return }
+            lastFailure = nil
+            show(copy)
+            state = .loaded
+            warmNeighbours()
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !Task.isCancelled, isShowing(range, ids) else { return }
+            if case JarvisCalendarSourceError.accessLost = error { clearShown() }
+            if case JarvisTodayDataError.offline = error { lastFailure = .offline } else { lastFailure = .failed }
+            state = lastFailure ?? .failed
         }
     }
 
-    private func showWindow(_ copy: JarvisCalendarWindow) {
+    /// Puts what is already known of the visible window on screen in the same update as a change of date, so a window
+    /// read before shows no loader and another window's events never sit under these dates.
+    private func showKnownWindow() {
+        guard let store, calendarsLoaded else { return }
+        if showsNoCalendar {
+            clearShown()
+            lastSynced = Date()
+            state = .loaded
+            return
+        }
+        let range = window
+        let ids = readIds
+        if let copy = store.snapshot(range: range, calendarIds: ids) {
+            show(copy.window)
+            state = copy.isFresh ? .loaded : lastFailure ?? .loading
+        } else if displayedWindow?.matches(range: range, calendars: ids) != true {
+            clearShown()
+            state = .loading
+        }
+    }
+
+    private func isShowing(_ range: DateInterval, _ ids: [String]) -> Bool {
+        range == window && ids == readIds
+    }
+
+    /// Reads ahead what a swipe reaches. In Agenda the weeks either side, which also hold every five-day span near the
+    /// shown day; in the day view the five days either side. Month reads only itself.
+    private func warmNeighbours() {
+        guard let store, mode != .month else { return }
+        warmTask?.cancel()
+        let spans = mode == .days
+            ? JarvisCalendarWindowStore.neighbours(
+                of: firstDay, days: JarvisCalendarMetrics.spanDays, step: JarvisCalendarMetrics.spanDays,
+                calendar: calendar)
+            : JarvisCalendarWindowStore.neighbours(
+                of: format.weekStart(selectedDay), days: JarvisCalendarMetrics.agendaDays, step: 7, calendar: calendar)
+        let ids = readIds
+        warmTask = Task {
+            do {
+                try await store.warm(spans, calendarIds: ids)
+            } catch JarvisCalendarSourceError.accessLost {
+                clearShown()
+                state = .failed
+            } catch {}
+        }
+    }
+
+    private func show(_ copy: JarvisCalendarWindow) {
         displayedWindow = copy
         events = copy.page.entries
         truncated = copy.page.truncated
@@ -404,14 +561,30 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         lastSynced = copy.readAt
     }
 
+    private func clearShown() {
+        displayedWindow = nil
+        events = []
+        lastSynced = nil
+        truncated = false
+        failedCalendarIds = []
+    }
+
     /// Events from an earlier load are on screen but the last try failed.
     var isStale: Bool { (state == .offline || state == .failed) && lastSynced != nil }
 
-    func refresh() { refreshStamp += 1 }
+    /// Try again: the next load reads the calendar even when the copy is fresh.
+    func refresh() {
+        forcesNextLoad = true
+        lastFailure = nil
+        refreshStamp += 1
+    }
 
+    /// The calendar changed: no copy counts as fresh, and the shown one is read again.
     func didChange() async {
-        loadToken += 1
+        store?.expire()
+        searched = nil
         await onChanged()
+        await store?.sync()
         refresh()
     }
 
@@ -422,6 +595,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         searchText = ""
         searchResults = []
         searchState = .idle
+        searched = nil
     }
 
     func endSearch() {
@@ -430,6 +604,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         searchResults = []
         searchState = .idle
         searchToken += 1
+        searched = nil
     }
 
     @MainActor func runSearch() async {
@@ -437,6 +612,12 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         guard let source, !query.isEmpty else {
             searchResults = []
             searchState = .idle
+            searched = nil
+            return
+        }
+        // Coming back to the page keeps fresh results instead of searching again.
+        if searchState == .loaded, let searched, searched.query == query,
+           Date().timeIntervalSince(searched.at) < JarvisCalendarWindowStore.freshness {
             return
         }
         try? await Task.sleep(for: .milliseconds(350))
@@ -453,8 +634,10 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             guard token == searchToken, !Task.isCancelled else { return }
             searchResults = page.entries.sorted { $0.start < $1.start }
             searchState = .loaded
+            searched = (query, Date())
         } catch {
             if Task.isCancelled || token != searchToken { return }
+            if case JarvisCalendarSourceError.accessLost = error { searchResults = [] }
             if case JarvisTodayDataError.offline = error { searchState = .offline } else { searchState = .failed }
         }
     }
@@ -638,6 +821,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
                                         self.dismissToast()
                                     }
                                 } catch {
+                                    await self.didChange()
                                     self.show(JarvisCalendarToast(
                                         text: "Could not bring the event back.",
                                         systemImage: "exclamationmark.circle"
@@ -658,10 +842,9 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     func closeEditor(confirmed: Bool = false) async -> Bool {
         guard let session = editor else { return true }
         let closes = await session.finish(confirmed: confirmed)
-        if closes {
-            if editor === session { editor = nil }
-            await didChange()
-        }
+        if closes, editor === session { editor = nil }
+        // Every confirmed write has already refreshed; this covers one whose answer never arrived.
+        if session.hasUnconfirmedChange { await didChange() }
         return closes
     }
 
@@ -716,7 +899,7 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
     /// A move is never offered again: if its answer was lost it may already have happened, and sending it twice would
     /// move the event twice. The page is read again so it shows where the event is now.
     private func moveFailed(_ error: Error, fallback: String) async {
-        refresh()
+        await didChange()
         var text = Self.reason(error, fallback: fallback)
         switch error {
         case JarvisCalendarSourceError.refused, JarvisCalendarSourceError.readOnly, JarvisCalendarSourceError.conflict,
