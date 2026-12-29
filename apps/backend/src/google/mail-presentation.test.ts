@@ -127,6 +127,28 @@ describe('GET /mail/messages/:messageId/presentation', () => {
       .toEqual(['/messages/m1/attachments/fake', '/messages/m1/attachments/seal']);
   });
 
+  it('keeps spacers thin, rules inside media styles and the styles after an oversized one', async () => {
+    const source = '<style>' + '.big{color:red}'.repeat(20_000) + '</style>' +
+      '<style media="screen">@media (max-width: 600px){.a{display:block!important}}</style>' +
+      '<style media="all">@media (max-width: 500px){.b{display:none}}</style><style>.later{color:blue}</style>' +
+      '<p>Receipt</p><img src="https://images.example.org/gap.gif" width="600" height="1">' +
+      '<img src="https://images.example.org/gap.gif" style="width:600px;height:20px">' +
+      '<img src="https://images.example.org/hero.png" width="700" height="200">';
+    const { get } = await fixture({ m1: message('m1', html(source)) });
+    const page: string = (await get('m1')).json().html;
+    expect(page).toContain('@media screen{@media (max-width: 600px){.a{display:block!important}}}');
+    expect(page).toContain('@media all{@media (max-width: 500px){.b{display:none}}}');
+    expect(page).toContain('.later{color:blue}');
+    expect(page).not.toContain('.big');
+    const [hairline, gap, hero] = page.match(/<img[^>]*>/gu)!;
+    expect(hairline).toContain('<img width="600" height="1" data-jarvis-wide data-jarvis-src=');
+    expect(gap).toContain('<img style="width:600px;height:20px" data-jarvis-wide data-jarvis-src=');
+    expect(hero).toContain('<img width="700" height="200" style="aspect-ratio:700/200" data-jarvis-wide data-jarvis-scale data-jarvis-src=');
+    // Only a marked picture gives up its declared height on a narrow screen.
+    expect(page).toContain(':where(img[data-jarvis-scale]){height:auto!important}');
+    expect(page).not.toContain('img[data-jarvis-wide]');
+  });
+
   it('answers null without formatted content, and never crosses account, thread or missing messages', async () => {
     const damaged = { mimeType: 'text/html', body: { ...data('<p>Cut</p>'), size: 99 } };
     const { get, paths, state } = await fixture({
@@ -155,6 +177,15 @@ describe('GET /mail/messages/:messageId/presentation', () => {
 });
 
 describe('email CSS rebuild', () => {
+  it('reads long whitespace and broken url() values in one pass', () => {
+    // A backtracking pattern needs minutes for either input and fails the test's time limit.
+    const spaces = ' '.repeat(500_000);
+    expect(sanitizeDeclarations('color:red' + spaces + 'x;width:1px' + spaces + '!' + spaces + 'IMPORTANT'))
+      .toBe('width:1px!important');
+    expect(sanitizeDeclarations('background:' + 'url('.repeat(200_000))).toBe('');
+    expect(sanitizeDeclarations('background:#eee url(a) ' + 'url('.repeat(200_000) + 'white')).toBe('background-color:#eee');
+  });
+
   it('keeps the selector and media shapes real receipts use', () => {
     const rules = 'a[x-apple-data-detectors]{color:inherit!important}\n#outlook a{padding:0}\n' +
       '.ExternalClass,.ExternalClass p{line-height:100%}\n' +

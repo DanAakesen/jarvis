@@ -1,5 +1,5 @@
 import { defaultTreeAdapter as tree, parse, type DefaultTreeAdapterMap } from 'parse5';
-import { fixesWideWidth, safeMedia, sanitizeDeclarations, sanitizeStylesheet, pixels, widePixels } from './mail-css.js';
+import { declared, fixesWideWidth, safeMedia, sanitizeDeclarations, sanitizeStylesheet, pixels, widePixels } from './mail-css.js';
 import { bytes, damage, decodeBodies, header, kindOf, parts, type Part, type RawMessage } from './mail-mime.js';
 import { boundedMap, check, fault, MiB, type Mailbox } from './mail-session.js';
 
@@ -44,27 +44,35 @@ type Element = DefaultTreeAdapterMap['element'];
 const attribute = (element: Element, name: string) => element.attrs.find(a => a.name === name && !a.prefix)?.value;
 
 const blocksWithWidth = new Set(['center', 'div', 'img', 'table', 'td', 'th']);
+/** A picture no taller than this is a spacer or a rule: a phone narrows it but keeps the height the sender gave it. */
+const spacerPixels = 32;
 
 function attributes(element: Element) {
   const own = elementAttributes[element.tagName] ?? [];
-  let out = '', wide = false;
+  const safeValues = new Map<string, string>();
   for (const { name, value, prefix } of element.attrs) {
     if (prefix) continue;
     let safe: string | undefined;
-    if (name === 'style') {
-      safe = sanitizeDeclarations(value) || undefined;
-      wide ||= !!safe && fixesWideWidth(safe);
-    }
+    if (name === 'style') safe = sanitizeDeclarations(value) || undefined;
     else if (name === 'class') safe = value.split(/\s+/u).filter(c => /^-?[a-z_][\w-]*$/iu.test(c)).join(' ') || undefined;
     else if (name === 'id') safe = /^[a-z][\w-]{0,127}$/iu.test(value) ? value : undefined;
     else if (texts.has(name)) safe = value.slice(0, 1000);
     else if (booleans.has(name) && (name === 'hidden' || own.includes(name))) safe = '';
     else if ((globalAttributes.includes(name) || own.includes(name)) && attributeRules[name]?.test(value)) safe = value.trim();
-    if (safe === undefined) continue;
-    wide ||= name === 'width' && pixels(safe) >= widePixels;
-    out += ' ' + name + '="' + escape(safe) + '"';
+    if (safe !== undefined) safeValues.set(name, safe);
   }
-  return out + (wide && blocksWithWidth.has(element.tagName) ? ' data-jarvis-wide' : '');
+  const style = safeValues.get('style') ?? '';
+  const attributeWidth = pixels(safeValues.get('width') ?? '');
+  const wide = blocksWithWidth.has(element.tagName) && (attributeWidth >= widePixels || fixesWideWidth(style));
+  let marks = wide ? ' data-jarvis-wide' : '';
+  // A taller wide picture keeps its declared shape when narrowed, whatever its file measures (often one pixel).
+  const width = pixels(declared(style, 'width') ?? '') || attributeWidth;
+  const height = pixels(declared(style, 'height') ?? safeValues.get('height') ?? '');
+  if (wide && element.tagName === 'img' && width && height > spacerPixels) {
+    safeValues.set('style', (style && style + ';') + 'aspect-ratio:' + width + '/' + height);
+    marks += ' data-jarvis-scale';
+  }
+  return [...safeValues].map(([name, value]) => ' ' + name + '="' + escape(value) + '"').join('') + marks;
 }
 
 /** Only an absolute web, mail or phone address without credentials becomes a link. */
@@ -148,8 +156,10 @@ function stylesheet(document: DefaultTreeAdapterMap['document']) {
     if (element.tagName !== 'style') return !dropped.has(element.tagName) || element.tagName === 'head';
     const source = element.childNodes.map(n => tree.isTextNode(n) ? n.value : '').join('');
     const media = attribute(element, 'media')?.trim();
-    if ((remaining -= source.length) < 0 || (media && !safeMedia(media))) return false;
-    const css = sanitizeStylesheet(source, !!media);
+    // A block that is too large costs only itself.
+    if (source.length > remaining || (media && !safeMedia(media))) return false;
+    remaining -= source.length;
+    const css = sanitizeStylesheet(source);
     if (css) out.push(media ? '@media ' + media + '{' + css + '}' : css);
     return false;
   });
@@ -161,7 +171,7 @@ function stylesheet(document: DefaultTreeAdapterMap['document']) {
 const base = ':where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}' +
   ':where(img,table,div,td,th,center){max-width:100%}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}' +
   ':where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}' +
-  ':where(img[data-jarvis-wide]){height:auto!important}}';
+  ':where(img[data-jarvis-scale]){height:auto!important}}';
 
 function render(document: DefaultTreeAdapterMap['document'], pictures: Map<string, string>) {
   const root = document.childNodes.find((n): n is Element => tree.isElementNode(n) && n.tagName === 'html');

@@ -75,9 +75,31 @@ function safeValue(value: string) {
 }
 
 export const pixels = (value: string) => Number(/^(\d{1,5}(?:\.\d+)?)(?:px)?$/iu.exec(value.trim())?.[1] ?? 0);
+/** The value rebuilt declarations give a property last, without !important. */
+export const declared = (declarations: string, property: string) => declarations.split(';')
+  .filter(d => d.startsWith(property + ':')).at(-1)?.slice(property.length + 1).replace(/!important$/u, '');
 /** Whether rebuilt declarations fix a width a phone cannot show. */
 export const fixesWideWidth = (declarations: string) => declarations.split(';')
   .some(d => d.startsWith('width:') && pixels(d.slice(6).replace(/!important$/u, '')) >= widePixels);
+
+// Both readers below make one forward pass: a sender's long whitespace or broken url( must not stall the server.
+function importance(raw: string): [value: string, important: boolean] {
+  if (raw.slice(-9).toLowerCase() !== 'important') return [raw, false];
+  const head = raw.slice(0, -9).trimEnd();
+  return head.endsWith('!') ? [head.slice(0, -1).trimEnd(), true] : [raw, false];
+}
+/** The text outside every url(…). An unclosed one takes the rest with it. */
+function outsideUrls(value: string) {
+  const opening = /url\(/giu;
+  let out = '', from = 0;
+  while (opening.exec(value)) {
+    out += value.slice(from, opening.lastIndex - 4) + ' ';
+    const close = value.indexOf(')', opening.lastIndex);
+    if (close < 0) return out;
+    from = opening.lastIndex = close + 1;
+  }
+  return out + value.slice(from);
+}
 
 /** The allowed declarations of one rule or style attribute. A fixed minimum width that would force sideways scrolling is dropped. */
 export function sanitizeDeclarations(text: string) {
@@ -86,13 +108,12 @@ export function sanitizeDeclarations(text: string) {
     const colon = declaration.indexOf(':');
     if (colon < 0) continue;
     let property = declaration.slice(0, colon).trim().toLowerCase();
-    const raw = declaration.slice(colon + 1).trim();
-    let value = raw.replace(/\s*!\s*important$/iu, '').trim();
-    const important = value !== raw;
+    const [stated, important] = importance(declaration.slice(colon + 1).trim());
+    let value = stated;
     if (!properties.has(property) || !value) continue;
     if (!safeValue(value)) {
       // A background shorthand that names an image keeps its colour.
-      const color = property === 'background' ? colorToken.exec(value.replace(/url\([^)]*\)/giu, ' '))?.[0] : undefined;
+      const color = property === 'background' ? colorToken.exec(outsideUrls(value))?.[0] : undefined;
       if (!color || !safeValue(color)) continue;
       property = 'background-color';
       value = color;
