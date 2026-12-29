@@ -91,7 +91,7 @@ final class ChatTranscriptTests: XCTestCase {
     @MainActor
     func testThreeNewLargeRepliesKeepTheShownRowsWithoutAHole() async throws {
         var paging = ChatHistoryPagingState()
-        paging.replaceHistory(nextCursor: "11")
+        paging.replaceHistory(nextCursor: "11", pageIDs: (11...50).map(String.init))
         var shown = Set(11...50)
         var replaced = false
         var reads: [String?] = []
@@ -154,6 +154,109 @@ final class ChatTranscriptTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? JarvisClientError, .networkFailure)
         }
+    }
+
+    /// The transcript a reader sees, fed only through History as the app feeds it.
+    @MainActor
+    private final class Transcript {
+        var shown: Set<Int> = []
+        var paging = ChatHistoryPagingState()
+        var reads: [String?] = []
+
+        func open(_ target: String, _ history: (Int, String?) throws -> ChatHistoryPage) async throws {
+            reads = []
+            _ = try await ChatHistoryPagingState.loadReplyTarget(
+                targetMessageID: target, existingServerIDs: shown.sorted().map(String.init), initialPaging: paging,
+                fetchPage: { limit, before in
+                    self.reads.append(before)
+                    return try history(limit, before)
+                },
+                applyPage: { page, replacing, _, updated in
+                    if replacing { self.shown = [] }
+                    self.shown.formUnion(page.messages.compactMap { Int($0.id) })
+                    self.paging = updated
+                    return true
+                }
+            )
+        }
+    }
+
+    @MainActor
+    func testAStreamedReplyReturnedAloneDoesNotHideRowsSentBeforeIt() async throws {
+        let transcript = Transcript()
+        try await transcript.open("50") { _, _ in
+            try self.makeHistoryPage(ids: (11...50).map(String.init), nextCursor: "11")
+        }
+        // A reply streams onto the screen: Dan's message 51 and the saved reply 55. Another device sends 52...54
+        // meanwhile, and the reply is over 8 MiB, so History returns it alone.
+        transcript.shown.formUnion([51, 55])
+
+        // A failed read back changes nothing, so the next one still has the gap to close.
+        do {
+            try await transcript.open("55") { limit, before in
+                guard before == nil else { throw JarvisClientError.networkFailure }
+                return try self.sizeLimitedPage(largeIDs: [55], newest: 55, limit: limit, before: before)
+            }
+            XCTFail("Expected the read to fail")
+        } catch {}
+        XCTAssertEqual(transcript.shown.sorted(), Array(11...51) + [55])
+
+        try await transcript.open("55") { limit, before in
+            try self.sizeLimitedPage(largeIDs: [55], newest: 55, limit: limit, before: before)
+        }
+
+        XCTAssertEqual(transcript.shown.sorted(), Array(11...55))
+        XCTAssertEqual(transcript.reads, [nil, "55"])
+        XCTAssertEqual(transcript.paging.nextCursor, "11")
+    }
+
+    @MainActor
+    func testAStreamedReplyBeyondALongGapLeavesTheGapReachable() async throws {
+        let transcript = Transcript()
+        try await transcript.open("50") { _, _ in
+            try self.makeHistoryPage(ids: (11...50).map(String.init), nextCursor: "11")
+        }
+        transcript.shown.insert(70)
+
+        try await transcript.open("70") { limit, before in
+            try self.sizeLimitedPage(largeIDs: Set(51...70), newest: 70, limit: limit, before: before)
+        }
+
+        // As for any long gap, the latest page is shown alone and Load earlier reads on from it.
+        XCTAssertEqual(transcript.shown.sorted(), [70])
+        XCTAssertEqual(transcript.paging.nextCursor, "70")
+        XCTAssertEqual(transcript.reads.count, 7)
+    }
+
+    @MainActor
+    func testANewConversationKeepsItsQuestionBesideAReplyReturnedAlone() async throws {
+        let transcript = Transcript()
+        try await transcript.open("1") { _, _ in try self.makeHistoryPage(ids: [], nextCursor: nil) }
+        transcript.shown.formUnion([1, 2])
+
+        try await transcript.open("2") { limit, before in
+            try self.sizeLimitedPage(largeIDs: [2], newest: 2, limit: limit, before: before)
+        }
+
+        XCTAssertEqual(transcript.shown.sorted(), [1, 2])
+        XCTAssertNil(transcript.paging.nextCursor)
+    }
+
+    func testOnlyRowsHistoryShowedDecideWhatALatestPageMustReach() {
+        var paging = ChatHistoryPagingState()
+        XCTAssertEqual(paging.joinIDs(shown: []), [])
+        XCTAssertEqual(paging.joinIDs(shown: ["52", "51"]), ["51"])
+
+        paging.replaceHistory(nextCursor: "11", pageIDs: ["11", "50"])
+        XCTAssertEqual(paging.joinIDs(shown: ["11", "50", "55"]), ["50"])
+        // A latest page that did not reach the screen, and an older page, move nothing forward.
+        paging.refreshLatestPage(nextCursor: "90")
+        paging.appendOlderPage(nextCursor: "1")
+        XCTAssertEqual(paging.joinIDs(shown: ["55"]), ["50"])
+
+        paging.refreshLatestPage(nextCursor: "40", pageIDs: ["40", "55"])
+        XCTAssertEqual(paging.joinIDs(shown: ["55", "57"]), ["55"])
+        XCTAssertEqual(paging.nextCursor, "1")
     }
 
     @MainActor

@@ -634,7 +634,7 @@ final class JarvisChatModel: ObservableObject {
                 }
                 guard !Task.isCancelled, !lifecycle.isObservationSuspended else { return .interrupted }
                 apply(page, replacing: true)
-                historyPaging.replaceHistory(nextCursor: page.nextCursor)
+                historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
                 historyError = nil
                 completedHistoryLoad = true
             } catch {
@@ -758,7 +758,7 @@ final class JarvisChatModel: ObservableObject {
             let page = try await client.history()
             guard !Task.isCancelled, isSessionValid, historyCoordinator.isCurrentGeneration(generation) else { return }
             apply(page, replacing: true)
-            historyPaging.replaceHistory(nextCursor: page.nextCursor)
+            historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
         } catch {
             guard !Task.isCancelled, isSessionValid, historyCoordinator.isCurrentGeneration(generation) else { return }
             historyError = message(for: error)
@@ -4625,7 +4625,10 @@ final class JarvisChatModel: ObservableObject {
             // While the typed stream runs only Voice rows are taken, so nothing older is read for it.
             if !(refresh == .liveUpdate && isSending) {
                 joined = try await ChatHistoryPagingState.joiningShownRows(
-                    latest, existingServerIDs: messages.filter { $0.sessionID != "local" }.map(\.id)
+                    latest,
+                    existingServerIDs: historyPaging.joinIDs(
+                        shown: messages.filter { $0.sessionID != "local" }.map(\.id)
+                    )
                 ) { before in
                     guard !Task.isCancelled, self.isSessionValid,
                           self.historyCoordinator.isCurrentGeneration(generation) else { throw CancellationError() }
@@ -4645,7 +4648,7 @@ final class JarvisChatModel: ObservableObject {
             let overlaps = ChatHistoryPagingState.latestPageOverlaps(
                 incomingIDs: page.messages.map(\.id),
                 incomingNextCursor: page.nextCursor,
-                existingServerIDs: existingServerIDs
+                existingServerIDs: historyPaging.joinIDs(shown: existingServerIDs)
             )
             if canReplace && !overlaps {
                 if supersedingGeneration == nil,
@@ -4655,11 +4658,13 @@ final class JarvisChatModel: ObservableObject {
                     isLoadingOlder = historyCoordinator.isLoadingOlder
                 }
                 apply(page, replacing: true, voiceOnly: false)
-                historyPaging.replaceHistory(nextCursor: page.nextCursor)
+                historyPaging.replaceHistory(nextCursor: page.nextCursor, pageIDs: page.messages.map(\.id))
             } else {
                 apply(page, replacing: false, voiceOnly: voiceOnly)
                 if !voiceOnly {
-                    historyPaging.refreshLatestPage(nextCursor: page.nextCursor)
+                    historyPaging.refreshLatestPage(
+                        nextCursor: page.nextCursor, pageIDs: overlaps ? page.messages.map(\.id) : []
+                    )
                 }
             }
             if !voiceOnly {
