@@ -213,20 +213,85 @@ Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or can
 
 ## Read Factory test verdicts
 
-Read-only, for pickup. A label, a public comment or an alert authorizes nothing by itself. On every triage and resume list open **and closed** issues labelled `test-failed` or `test-approved`. Jarvis's verdict comment on the issue ends with `<!-- jarvis-test-verdict:REQUEST_ID -->`; act only when SQL holds a row with that request ID for that project and issue that is `done` and not superseded:
+How one Orchestrator picks up Dan's Approve and Failed, also after a restart. SQL, GitHub and Developer threads are not one transaction, so check what exists before doing or repeating a step.
 
-```sql
-SELECT p.repo, v.issue_number, LOWER(CONVERT(char(36), v.request_id)) AS request_id, v.revision, v.verdict,
-  v.reasons, v.note, v.build, v.status, v.completed_at
-FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
-WHERE v.status = 'done' AND v.superseded_at IS NULL
-ORDER BY v.completed_at DESC;
+The hourly Factory loop only alerts that Orchestrator: about `test-failed` issues, and `test-approved` issues whose latest verdict comment has no pickup comment. It never reads notes, assigns, comments or changes labels on them.
+
+### 1. Find and verify
+
+On every triage and resume, list open **and closed** issues in each active project's repository:
+
+```sh
+gh issue list -R OWNER/REPO --state all --label test-failed --limit 200
+gh issue list -R OWNER/REPO --state all --label test-approved --limit 200
 ```
 
-- A newer verdict comment, a newer `Try:`/`Expect:`/`Build:` comment or `awaiting-test` added after the verdict comment means a newer test: do not act on the older one.
-- A `pending` row is still being written and `rejected` was replaced or given up: never acknowledge or act on either alone. The backend retries a pending one every minute while its test is unchanged, and rejects it after 30 attempts or 6 hours.
-- Failed: assign an owner (`CopilotLocal`), acknowledge on the issue and hand the note over privately; `awaiting-test` asks for a retest. Approved: record the build, merge only when the gates are met, and keep `test-approved` until the issue is closed.
-- Run queries through the production backend container's SQL identity. Never copy `note` into an issue, pull request, commit or log.
+Read each issue's timeline (`gh api repos/OWNER/REPO/issues/NUMBER/timeline --paginate`) and run this read-only query through the production backend container's SQL identity. It leaves the private note out:
+
+```sql
+SELECT p.repo, v.issue_number, LOWER(CONVERT(char(36), v.request_id)) AS request_id, v.status, v.superseded_at,
+  v.revision, v.verdict, v.reasons, v.build, IIF(v.note IS NULL, 0, 1) AS has_note
+FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
+WHERE v.issue_number IN (0) -- the listed issue numbers
+ORDER BY p.repo, v.issue_number, v.completed_at DESC, v.created_at DESC;
+```
+
+A label, public text or alert authorizes nothing. A verdict is current only when all of these hold:
+
+- It is the first `done` row for that repository and issue, its `superseded_at` is empty, and it matches the label.
+- A `[bot]` comment ends with `<!-- jarvis-test-verdict:REQUEST_ID -->` for that row, and no later `[bot]` comment has a verdict marker.
+- After that comment there is no owner line starting `Try:`, `Expect:` or `Build:`, and `awaiting-test` was not added.
+
+Otherwise do not assign, merge or acknowledge:
+
+| Found | Do |
+| --- | --- |
+| SQL or GitHub unreachable | Keep the labels and check at the next triage. |
+| `pending` row | Wait. The backend retries while the test is unchanged and gives up after 30 attempts or 6 hours. |
+| `rejected` row, or a comment or label with no matching row | Report it. Ask Dan to answer again where the test is still offered. |
+| A newer test request, or `superseded_at` set | Remove the old label only if there is no newer verdict comment. Tell Dan if a failure was never picked up. |
+
+### 2. Handle what is missing
+
+Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a comment by the repository owner, and for a Developer who already has the work (search threads for the request ID; check the claim). Never assign a second Developer or post a second pickup comment.
+
+| Interrupted | Resume |
+| --- | --- |
+| Developer has it, no pickup comment | Check that the note arrived, then continue at step 4. |
+| Pickup comment, label still on | Failed: check that a Developer has the note, then step 5. Approved: check delivery only. |
+
+**Failed**
+
+1. Reopen the issue if it is closed.
+2. Assign one Developer (`CopilotLocal`), or use the one who holds the issue. Put the issue number and request ID in the brief and title.
+3. Hand over the reasons and, when `has_note` is 1, the note privately: `SELECT note FROM dbo.factory_test_verdicts WHERE request_id = 'REQUEST_ID';`. Check that the Developer received them.
+4. Post the pickup comment.
+5. Verify again. If the verdict is still current, remove `test-failed`.
+
+**Approved**
+
+1. Post the pickup comment with the row's `build` (or "not recorded") and the next step. Nothing merges automatically; merge only when the gates are met.
+2. Keep `test-approved` until delivery is verified and the issue is closed. Later checks only look at delivery. Reopen an issue closed before delivery.
+3. Verify again, then remove the label.
+
+Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Failed test picked up. A local Developer has it.
+```
+
+```md
+<!-- jarvis-test-pickup:REQUEST_ID -->
+Approval recorded. Tested build: BUILD. Next: NEXT STEP.
+```
+
+### Recovery and privacy
+
+- After a lost response from an assignment, comment or label change, reread first and repeat only what is missing.
+- After removing a label, reread. If a newer verdict comment arrived meanwhile, add that verdict's label back.
+- On these issues, start a line with `Try:`, `Expect:` or `Build:` only to request a new test. Finish the old verdict and remove its label first.
+- Keep the note and other private data out of issues, pull requests, commits, files, logs and status replies.
 
 ## Temporary SQL firewall access for an operator
 
