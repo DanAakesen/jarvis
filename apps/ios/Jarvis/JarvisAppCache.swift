@@ -100,6 +100,7 @@ enum JarvisAppCache {
     static func invalidateAll(_ kind: JarvisRepositoryKind) async {
         await bindIfNeeded()
         await shared.invalidateAll(kind: kind)
+        if kind == .tasks { await JarvisWatchBridge.shared.tasksChanged() }
     }
 
     /// Invalidates cached `/settings` and `/models` entries after a verified model deployment change.

@@ -99,7 +99,7 @@ struct WatchNextEventRow: View {
                         Text(detail).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
                     }
                 } else {
-                    Text("No events coming up").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted)
+                    Text("No more events today").watchType(.rowTitle).foregroundStyle(WatchColor.inkMuted)
                 }
                 if !dashboard.isCurrent(at: now) { WatchSnapshotAge(date: dashboard.generatedAt) }
             }
