@@ -75,6 +75,8 @@ The Vault owns notes. Chat and Voice find them by title or content. List saved n
 
 List Tasks by their current state, not by stale chat text. Dan can create, find, update or complete a task from either conversation channel, then see the same outcome in Tasks. An actionable intention is a Task even when Dan gives no due date; casual remarks do not create records. Keep general tasks distinct from Factory issues and workers. Preserve the reminder's time and target; distinguish saved, failed delivery and confirmed delivery.
 
+**Shared grocery list.** Dan picks the Apple Reminders list he already shares. Grocery and shopping requests in Tasks, Chat and Voice on iPhone and Windows use that list automatically; ordinary tasks and reminders stay separate, and without a linked list requests are handled as before. Apple stays authoritative and sharing stays intact. Show the last sync and keep edits queued until the iPhone confirms them; never claim an Apple save without reading it back, add an item twice on retry, overwrite a collaborator's change or move an edit to another list.
+
 ### Calendar
 
 When the owner supplies a missing event location in Chat, Voice or Live, use the Maps driving time to add the missing drive in the same turn. Confirm what changed and show the map used. Respect travel the owner edited or removed. Leave an adjusted drive unchanged in later turns unless the owner asks to change it. Distinguish a missing driving time from a calendar conflict or an unverified write. When the owner asks in Chat, Voice or Live for the drive after an event to a named place, keep the event's own place and add one drive from the event's end, timed by what the owner said or by a Maps route from the event's place.

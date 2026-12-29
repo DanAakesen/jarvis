@@ -144,6 +144,11 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'conversation', en: 'what did we talk about yesterday', da: 'hvad snakkede vi om i går', tools: ['conversation_search'] },
   { intent: 'vision', en: 'watch my camera and tell me when a package arrives', da: 'hold øje med kameraet og sig til når en pakke kommer', tools: ['watch_for'] },
   // Everyday wording beyond the main intents (each row once failed or came close to failing)
+  { intent: 'tasks', en: 'add milk to my shopping list', da: 'tilføj mælk til indkøbslisten', tools: ['grocery_list'] },
+  { intent: 'groceries', en: 'what is on the grocery list', da: 'hvad står der på indkøbslisten', tools: ['grocery_list'] },
+  { intent: 'groceries', en: 'tick off milk on the shopping list', da: 'afkryds mælk på indkøbslisten', tools: ['grocery_list'] },
+  { intent: 'groceries', en: 'put eggs on the grocery list', da: 'sæt æg på handlelisten', tools: ['grocery_list'] },
+  // With no linked list the same words are still a task, so task creation must come back in the first search too.
   { intent: 'tasks', en: 'add milk to my shopping list', da: 'tilføj mælk til indkøbslisten', tools: ['vault_task_create'] },
   { intent: 'calendar', en: 'what is my schedule for tomorrow', da: 'hvad har jeg i kalenderen i morgen', tools: ['calendar_list_events', 'calendar_today_agenda'] },
   { intent: 'calendar', en: 'cancel the meeting tomorrow', da: 'aflys mødet i morgen', tools: ['calendar_delete_event'] },

@@ -1190,6 +1190,8 @@ export function createPiMcpRoutes(options: {
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }
                   : { 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': grant.messageId, ...(grant.activation?.type === 'voice' ? { 'x-jarvis-pi-channel': 'voice',
                     ...(grant.activation.source === 'carplay' ? { 'x-jarvis-voice-surface': 'carplay' } : {}) } : {}) }),
+              // A Home check reads without reaching Dan's devices, such as the grocery list's silent wake of his iPhone.
+              ...(grant.brain?.home ? { 'x-jarvis-no-device': '1' } : {}),
               ...(grant.activation ? { 'x-jarvis-activation': grant.activation.id } : {}),
             },
             payload: JSON.stringify(input.arguments),
@@ -1281,12 +1283,14 @@ export function createPiMcpRoutes(options: {
               });
             }
           }
-          // The capability catalogue has no page or range selector, so keep every tool and feature visible.
+          // The capability catalogue and the grocery list have no page or range selector, so keep every tool, feature and row
+          // visible: a shortened row could not be edited without cutting its title.
           const result = grant.brain && outcome === 'ok' && readOnly
             ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
           if (lookup && outcome === 'ok') home!.found(tool.name, result);
           if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
-          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
+          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
+            ? shortenResult(result) : undefined;
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
             : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
           return {
