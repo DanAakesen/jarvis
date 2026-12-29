@@ -60,6 +60,10 @@ helper then confirms that window before and after finding its app, and answers w
 `application` and no `elements`. That id takes no input, and the earlier snapshot is dropped as a reading would drop
 it; a picture stays valid. Chrome, a command without a `windowId` and an older helper read the whole window.
 
+Words are read on this PC by Windows. A control the picture closes in with thin lines, such as a button, field or table
+cell, is read apart from its neighbours, so crowded labels are neither merged nor missed, and its words on one row are
+one line. Highlights and coloured blocks are not controls. A picture with no such control is read whole.
+
 `click_point` takes a second picture and compares the area around the point with the first, whether that was a
 `window_capture`, with or without words, or a `window_text` read, which keeps the picture its words were read from only
 as fingerprints. The second picture has the first one's size, is compared from its pixels without being encoded, and is

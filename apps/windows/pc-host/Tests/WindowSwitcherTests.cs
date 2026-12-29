@@ -3967,6 +3967,115 @@ public sealed partial class WindowSwitcherTests
         Assert.DoesNotContain(words, word => word.Text.Contains("hunter") || word.Text.Any(char.IsDigit));
     }
 
+    // Rows of touching buttons, with a labelled field beside its value in the last row.
+    private static Bitmap TouchingButtons()
+    {
+        var picture = new Bitmap(1600, 400, PixelFormat.Format32bppArgb);
+        string[] names = ["Open orders", "Team billing", "Export data", "Audit log", "User roles", "New invoice"];
+        using var graphics = Graphics.FromImage(picture);
+        using var font = new Font("Segoe UI", 9);
+        using var fill = new SolidBrush(Color.FromArgb(221, 221, 221));
+        using var border = new Pen(Color.FromArgb(112, 112, 112));
+        graphics.Clear(Color.White);
+        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        var at = 0;
+        for (var row = 0; row < 5; row++)
+        for (var x = 8; ; at++)
+        {
+            var name = row switch
+            {
+                0 when at == 3 => "Sales reports",
+                4 => x == 8 ? "Recovery key" : "blue river stone",
+                _ => names[at % names.Length],
+            };
+            var size = graphics.MeasureString(name, font, PointF.Empty, StringFormat.GenericTypographic);
+            var button = new Rectangle(x, 100 + row * 26, (int)size.Width + 6, 26);
+            if (button.Right > (row == 4 ? 240 : 1590)) break;
+            graphics.FillRectangle(fill, button);
+            graphics.DrawRectangle(border, button);
+            graphics.DrawString(name, font, Brushes.Black, x + 3, button.Y + 5, StringFormat.GenericTypographic);
+            x = button.Right + 1;
+        }
+        return picture;
+    }
+
+    private static List<string> Labels(IReadOnlyList<WindowTextWord> words) => words.GroupBy(word => word.Line)
+        .Select(line => string.Join(' ', line.OrderBy(word => word.X).Select(word => word.Text))).ToList();
+
+    [Fact]
+    public void WindowText_ReadsEachBoxedControlApartAndKeepsSecretsOut()
+    {
+        using var picture = TouchingButtons();
+
+        var words = WindowsTextRecognizer.Read(picture, 800, 200, CancellationToken.None);
+
+        var labels = Labels(words);
+        var named = Assert.Single(labels, label => label == "Sales reports");
+        Assert.True(labels.Count(label => label == "Team billing") > 3);
+        var sales = words.First(word => word.Text == "Sales");
+        Assert.InRange(sales.Y, 50, 62);
+        // The secret's name and value are in two boxes of one row.
+        Assert.DoesNotContain(words, word => word.Text is "Recovery" or "river" or "stone");
+    }
+
+    // A highlight is no control: the rest of the label it is part of stays with it.
+    [Fact]
+    public void WindowText_KeepsAHighlightedPartInItsLabel()
+    {
+        using var picture = new Bitmap(900, 300, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(picture))
+        using (var font = new Font("Segoe UI", 11))
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawRectangle(Pens.Gray, 40, 100, 420, 30);
+            var selected = graphics.MeasureString("Sales reports", font, PointF.Empty, StringFormat.GenericTypographic);
+            graphics.FillRectangle(SystemBrushes.Highlight, 46, 104, selected.Width + 4, 22);
+            graphics.DrawString("Sales reports", font, Brushes.White, 48, 105, StringFormat.GenericTypographic);
+            graphics.DrawString("archive", font, Brushes.Black, 54 + selected.Width, 105,
+                StringFormat.GenericTypographic);
+        }
+
+        var words = WindowsTextRecognizer.Read(picture, 900, 300, CancellationToken.None);
+
+        Assert.DoesNotContain("Sales reports", Labels(words));
+    }
+
+    [Fact]
+    public void ControlSheets_ShowEveryBoxedControlOnceAndKeepBlocksWhereTheyAre()
+    {
+        using var picture = new Bitmap(600, 300, PixelFormat.Format32bppArgb);
+        Rectangle[] buttons = [new(10, 10, 80, 24), new(90, 10, 80, 24), new(10, 34, 80, 24), new(90, 34, 80, 24)];
+        using (var graphics = Graphics.FromImage(picture))
+        {
+            graphics.Clear(Color.White);
+            foreach (var button in buttons) graphics.DrawRectangle(Pens.DimGray, button);
+            // A highlighted part inside a field, and a coloured block with no lines around it.
+            graphics.DrawRectangle(Pens.DimGray, 10, 100, 300, 30);
+            graphics.FillRectangle(Brushes.RoyalBlue, 16, 104, 90, 22);
+            graphics.FillRectangle(Brushes.RoyalBlue, 10, 160, 120, 40);
+        }
+
+        var controls = ControlSheets.Find(picture);
+
+        Assert.Equal([new(11, 11, 79, 23), new(91, 11, 79, 23), new(11, 35, 79, 23), new(91, 35, 79, 23),
+            new(11, 101, 299, 29)], controls);
+        var sheets = ControlSheets.Lay(picture, controls, tallest: 60);
+        try
+        {
+            Assert.Equal(controls, sheets.SelectMany(sheet => sheet.Tiles).Select(tile => tile.From));
+            Assert.All(sheets, sheet => Assert.All(sheet.Tiles, tile =>
+                Assert.True(new Rectangle(System.Drawing.Point.Empty, sheet.Image.Size).Contains(tile.At))));
+            // The first sheet is the picture with its controls painted out.
+            Assert.Equal(Color.White.ToArgb(), sheets[0].Image.GetPixel(50, 22).ToArgb());
+            Assert.Equal(Color.RoyalBlue.ToArgb(), sheets[0].Image.GetPixel(60, 180).ToArgb());
+        }
+        finally
+        {
+            foreach (var sheet in sheets) sheet.Dispose();
+        }
+    }
+
     [Fact]
     public void WindowText_LeavesOutTheTitleBar()
     {
