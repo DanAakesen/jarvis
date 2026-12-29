@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { LogController } from 'fastify';
+import type { MailMessage } from '@jarvis/contracts';
 import { createGoogleApiClient } from './api-client.js';
 import { createMailModule } from './mail-routes.js';
 import { sanitizeDeclarations, sanitizeStylesheet } from './mail-css.js';
-import { receiptDownload, receiptHtml, receiptPictures } from './mail-receipt.testkit.js';
+import { linearText } from './mail-html.js';
+import { receiptDownload, receiptHtml, receiptPictures, sizingHtml } from './mail-receipt.testkit.js';
 import { digest } from './mail-session.js';
+import { gmailMessageContent } from './message-content.js';
 
 const owner = 'synthetic-owner';
 const email = 'fixture@example.org';
@@ -34,6 +37,8 @@ async function fixture(messages: Record<string, ReturnType<typeof message>>, att
       if (state.status !== 200) return new Response(null, { status: state.status, headers: { 'Retry-After': '9' } });
       const file = /\/attachments\/(\w+)$/u.exec(path ?? '')?.[1];
       if (file && attachments[file]) return Response.json(data(attachments[file]));
+      const thread = /^\/threads\/(\w+)$/u.exec(path ?? '')?.[1];
+      if (thread && messages[thread]) return Response.json({ id: thread, historyId: '7', messages: [{ ...messages[thread], threadId: thread }] });
       const found = messages[/^\/messages\/(\w+)$/u.exec(path ?? '')?.[1] ?? ''];
       return found ? Response.json(found) : new Response(null, { status: 404 });
     },
@@ -49,7 +54,9 @@ async function fixture(messages: Record<string, ReturnType<typeof message>>, att
     url: '/mail/messages/' + id + '/presentation' + query, headers: { 'x-jarvis-mail-account': account, ...headers } });
   const paths = () => calls.map(url => url.pathname.split('/users/me')[1] + url.search);
   const logs = () => info.mock.calls.filter(c => c[1] === 'mail.presentation').map(c => c[0] as { source: string; reason: string });
-  return { get, calls, paths, state, logs };
+  const read = async (id: string) => (await app.inject({ url: '/mail/threads/' + id,
+    headers: { 'x-jarvis-mail-account': account } })).json() as { messages: MailMessage[] };
+  return { get, read, calls, paths, state, logs };
 }
 
 const count = (value: string, part: string) => value.split(part).length - 1;
@@ -69,13 +76,13 @@ describe('GET /mail/messages/:messageId/presentation', () => {
     const page: string = body.html;
     expect(page.startsWith('<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">')).toBe(true);
     expect(count(page, '<table')).toBe(9);
-    expect(count(page, 'width="700"')).toBe(5);
+    expect(count(page, ' width="700"')).toBe(5);
     expect(count(page, 'data-jarvis-src=')).toBe(3);
     for (const url of receiptPictures) expect(page).toContain('data-jarvis-src="' + url.replaceAll('&', '&amp;') + '"');
     expect(page).not.toMatch(/\ssrc=/u);
     expect(page).toContain('width="30%"');
     expect(page).toContain('width="120"');
-    expect(page).toContain('style="width:100%;max-width:700px;height:auto"');
+    expect(page).toContain('style="width:100%;max-width:min(700px,100%);height:auto"');
     expect(page).toContain('<a class="button" style="display:inline-block;padding:14px 28px;background-color:#1a73e8;color:#ffffff;text-decoration:none;font-weight:bold" href="'
       + receiptDownload.replaceAll('&', '&amp;') + '" target="_blank" rel="noopener noreferrer">Download receipt</a>');
     expect(page).toContain('href="mailto:help@example.org"');
@@ -85,10 +92,11 @@ describe('GET /mail/messages/:messageId/presentation', () => {
     expect(page).toContain('@media only screen and (max-device-width: 480px){h1{font-size:22px!important}}');
     expect(page).toContain('.wrapper{background-color:#f4f4f4}');
     expect(page).not.toContain('min-width:600px');
-    // Narrow screens: every fixed wide element is marked, and a wide class gets its own rule.
-    expect(count(page, ' data-jarvis-wide')).toBe(5);
-    expect(page).toContain('.container{width:700px;max-width:700px;margin:0 auto;table-layout:fixed;background-color:#ffffff}\n' +
-      '@media (max-width:700px){:where(.container){width:100%!important}}');
+    // Narrow views: a wide class or attribute width is capped, with the auto tables around it; wide views keep it.
+    expect(page).toContain('.container{width:700px;max-width:min(700px,100%);margin:0 auto;table-layout:fixed;background-color:#ffffff}\n' +
+      '@media (max-width:800px){:where(table:not([width]):has(.container)){width:min(700px,100%)}' +
+      '.container:where(:not(img,td,th,col,colgroup,tr,thead,tbody,tfoot)){width:min(700px,100%)}}');
+    expect(page).toContain(':where(table[width="700"],hr[width="700"]){width:min(700px,100%)}');
     expect(page).toContain('<a>Unsafe</a>');
     expect(page).not.toMatch(/<script|<form|<input|<button|<link|@import|@font-face|url\(|javascript:|onclick|steal|<!--/u);
 
@@ -131,22 +139,58 @@ describe('GET /mail/messages/:messageId/presentation', () => {
     const source = '<style>' + '.big{color:red}'.repeat(20_000) + '</style>' +
       '<style media="screen">@media (max-width: 600px){.a{display:block!important}}</style>' +
       '<style media="all">@media (max-width: 500px){.b{display:none}}</style><style>.later{color:blue}</style>' +
-      '<p>Receipt</p><img src="https://images.example.org/gap.gif" width="600" height="1">' +
-      '<img src="https://images.example.org/gap.gif" style="width:600px;height:20px">' +
-      '<img src="https://images.example.org/hero.png" width="700" height="200">';
+      '<p>Receipt</p><img src="https://images.example.org/gap.gif" width="600" height="1">';
     const { get } = await fixture({ m1: message('m1', html(source)) });
     const page: string = (await get('m1')).json().html;
     expect(page).toContain('@media screen{@media (max-width: 600px){.a{display:block!important}}}');
     expect(page).toContain('@media all{@media (max-width: 500px){.b{display:none}}}');
     expect(page).toContain('.later{color:blue}');
     expect(page).not.toContain('.big');
-    const [hairline, gap, hero] = page.match(/<img[^>]*>/gu)!;
-    expect(hairline).toContain('<img width="600" height="1" data-jarvis-wide data-jarvis-src=');
-    expect(gap).toContain('<img style="width:600px;height:20px" data-jarvis-wide data-jarvis-src=');
-    expect(hero).toContain('<img width="700" height="200" style="aspect-ratio:700/200" data-jarvis-wide data-jarvis-scale data-jarvis-src=');
-    // Only a marked picture gives up its declared height on a narrow screen.
-    expect(page).toContain(':where(img[data-jarvis-scale]){height:auto!important}');
-    expect(page).not.toContain('img[data-jarvis-wide]');
+    expect(page).toContain('<img width="600" height="1" data-jarvis-src=');
+  });
+
+  it('keeps declared picture shapes and widths that no narrow view needs to change', async () => {
+    const { get } = await fixture({ m1: message('m1', html(sizingHtml)) });
+    const page: string = (await get('m1')).json().html;
+    const images = page.match(/<img[^>]*>/gu)!.map(tag => tag.replace(/ data-jarvis-src="[^"]*" referrerpolicy="no-referrer"/u, ''));
+    expect(images).toEqual([
+      '<img width="400" height="80" alt="Logo" style="aspect-ratio:400/80" data-jarvis-scale>',
+      '<img width="400" height="30" alt="Banner" style="aspect-ratio:400/30" data-jarvis-scale>',
+      '<img width="600" height="1" alt="">',
+      '<img class="hero" width="700" height="200" alt="Large" style="aspect-ratio:700/200" data-jarvis-scale>',
+      '<img width="600" height="200" style="width:100%;max-width:min(400px,100%);height:auto" alt="Fluid">',
+    ]);
+    // Nothing widens: a 400 px table is left alone until the view is near 400 px, and cells are never touched.
+    expect(page).toContain('@media (max-width:500px){:where(table:not([width]):has(table[width="400"],hr[width="400"])){width:min(400px,100%)}');
+    expect(page).toContain('<td width="640">');
+    expect(page).toContain('<div style="width:640px;padding:0 20px" data-jarvis-width="640">');
+    expect(page).toContain('<div style="width:min(500px,100%)!important">');
+    expect(page).toContain('.hero{max-width:min(700px,100%)}');
+    expect(page.replace(/@media \(max-width:\d+px\)\{(?:[^{}]*\{[^{}]*\})+\}/gu, '')).not.toMatch(/[^-]width:min\(\d+px,100%\)\}/u);
+  });
+
+  it('reads markup too complex to format as text, quickly, in every reader', async () => {
+    // Without the limits each of these holds the server for tens of seconds and fails the test's time limit.
+    const nested = '<div>word '.repeat(50_000);
+    const siblings = '<p>'.repeat(170_000) + 'end';
+    const deep = '<p ' + Array.from({ length: 100_000 }, (_, i) => 'a' + i).join(' ') + '>x</p><a href="https://x.example.org">late</a>';
+    const messages = { nested: message('nested', html(nested)), siblings: message('siblings', html(siblings)),
+      mixed: message('mixed', { mimeType: 'multipart/mixed', parts: [{ mimeType: 'text/plain', body: data('Cover note') }, html(nested)] }),
+      deep: message('deep', html(deep)) };
+    const { get, read } = await fixture(messages);
+    for (const id of ['nested','siblings']) expect((await get(id)).json().html).toBeNull();
+    const [first] = (await read('nested')).messages;
+    expect(first).toMatchObject({ contentGap: { status: 'alternative', parts: [{ part: 'html', reason: 'too_large' }] } });
+    expect(first!.text.split('\n')).toHaveLength(50_000);
+    expect(first).not.toHaveProperty('html');
+    expect((await read('siblings')).messages[0]).toMatchObject({ text: 'end', contentGap: { status: 'alternative' } });
+    expect((await read('mixed')).messages[0]).toMatchObject({ text: 'Cover note', contentGap: { status: 'partial' } });
+    // A very long attribute list is cut, and the message is still formatted.
+    expect((await get('deep')).json().html).toContain('<p>x</p><a href="https://x.example.org/"');
+    const tool = await gmailMessageContent({} as never, 'nested', messages.nested, new AbortController().signal);
+    expect(tool.body.startsWith('word word')).toBe(true);
+    expect(linearText('<p>Fish &amp; chips</p><script>x("<p>no</p>")</script><table><tr><td>a</td><td>b</td></tr></table>', () => false))
+      .toBe('Fish & chips\na b');
   });
 
   it('answers null without formatted content, and never crosses account, thread or missing messages', async () => {
