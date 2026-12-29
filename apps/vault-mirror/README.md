@@ -24,8 +24,11 @@ docker build --file apps/vault-mirror/Dockerfile --tag jarvis-vault-mirror:local
 
 The reusable component workflow runs the checks, builds the image without
 pushing, verifies `ob --version`, and runs the runner against in-memory fakes
-inside the image. Mirror-only changes qualify this component; they do not deploy
-an existing application or the Azure job.
+inside the image. Engine changes also select the backend checks. A mirror source
+change is an infrastructure input (`.github/scripts/pipeline_impact.py`), so its
+release selects `infra`, and `release_state.py` then re-applies backend, web and
+the Jarvis agent, runs the PI agent job and waits for a fresh mirror run.
+Markdown-only changes select no production part.
 
 When production enables the job, Deploy fails closed if the digest cannot be
 built or the mirror configuration is incomplete. Deterministic readiness then
@@ -109,11 +112,16 @@ temporary files and atomic rename, verifies those paths, uploads, and returns to
 `pull-only`. A failed/unconfirmed upload remains pending in state. The next `on`
 run does not replay it first: pending notes are planned and guarded together
 with new work before any write or upload, so a tripped guard changes neither
-side and keeps the base and pending entries. After the guards pass, a note
-Obsidian already holds is settled (that result becomes its base) without another
-upload for it; an unapplied write or delete whose Git source is unchanged is
-applied once; and a changed or restored Git source or a newer local edit is
-reconciled from current content, which replaces the old intent. Retries and
+side and keeps the base and pending entries. After the guards pass, a pending
+write already present in the runner's working copy (or a pending delete already
+absent there) is settled: it becomes the base without another upload. That
+proves only what the working copy holds, not what Obsidian's server received.
+After a failed or unacknowledged upload the note can be reported as synced while
+Obsidian still has the old content, and a later edit there then supersedes the
+Git change (#2934). Such a settled note is not due work, so no limit holds it,
+not even `maxDeletes` 0. An unapplied write or delete whose Git source is
+unchanged is applied once, and a changed or restored Git source or a newer local
+edit is reconciled from current content, which replaces the old intent. Retries and
 upload checks find a file by its NFC identity and keep its on-disk spelling.
 Skipped notes, such as two spellings of one note or of a folder it needs, stay
 pending. Fresh state suppresses all Obsidian writes even when configured `on`.
@@ -219,7 +227,8 @@ attention window.
 
 The runner applies GitHub actions as one atomic commit and only then applies
 planned Obsidian writes. It records a common base only after the required side
-writes succeed. A failed write never advances or forgets its base. GitHub's
+writes succeed. A failed run never advances or forgets a base itself, but a
+later run can by settling a working-copy result (see above). GitHub's
 non-force ref update rejects a moved branch; the runner reads and replans once,
 and a second rejection ends the run as `push-rejected`. The commit message is
 the fixed text `Update vault mirror`, and the request sets no author or
@@ -249,8 +258,9 @@ paths up to each cap and the rest is deferred to the next ten-minute run; this
 prevents a normal backlog from becoming a permanent `guard-tripped` result.
 Pending retries are part of the same plan and every limit and guard, counted once
 per note and selected first. Retries over a positive limit are ordinary deferred
-work: they keep their base and pending entry. A due retried delete while
-`maxDeletes` is 0 trips `max-deletes-O` exactly like a new one, and nothing is
+work: they keep their base and pending entry. A due retried delete (the note is
+still in the working copy) while `maxDeletes` is 0 trips `max-deletes-O` exactly
+like a new one, and nothing is
 applied on either side. In `dry-run` pending notes count toward the guards but
 get no action.
 Deleting more than 10% of distinct base paths across both directions, an empty
@@ -302,7 +312,12 @@ to the working copy with `--path`. The CLI keeps one `config.json` per vault
 below `$XDG_CONFIG_HOME/obsidian-headless/sync/<vault id>/`; the runner edits
 only the one whose `vaultPath` is the working copy and fails the run unless
 exactly one matches. The runner requests no machine-readable output from
-`ob sync`, so its exit code decides success. The production job has run these
+`ob sync`, so its exit code decides success. In the pinned CLI, a
+`bidirectional` `ob sync` compares the whole working copy with its own record of
+server files (`state.db`, archived with the runner state): it uploads every
+differing file and deletes every server file missing locally, not only the
+planned notes. `pull-only` applies new server changes and leaves local-only
+differences in place. The production job has run these
 interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.
