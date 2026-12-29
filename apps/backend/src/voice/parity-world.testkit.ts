@@ -621,11 +621,13 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
   const toolCallStore = { record: async (call: ToolCallRecord) => { store.toolCalls.push(call); } };
   const liveService: FakeFoundryService | undefined = options.live ? await startFakeFoundry() : undefined;
   const ownerPrincipal = { objectId: parityOwner, tenantId: config.auth.tenantId, displayName: 'Dan' };
-  // Use the device label that production checks against each scope.
+  // Use the device label that production checks against each scope. `session-ios-2` is a later login of the same owner.
   const ownerSessions = {
     isConnectionSessionActive: options.isConnectionSessionActive ?? (async () => true),
     verify: async (token: string) => token === liveIphoneToken
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-1', prefix: 'ios1', deviceLabel: 'iPhone' }, refresh: false }
+      : token === `${ownerSessionTokenPrefix}laterphone.session`
+      ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-ios-2', prefix: 'ios2', deviceLabel: 'iPhone' }, refresh: false }
       : token === liveWindowsToken
       ? { ok: true as const, principal: ownerPrincipal, session: { id: 'session-win-1', prefix: 'win1', deviceLabel: 'Jarvis Windows' }, refresh: false }
       : { ok: false as const, reason: 'unknown_session' as const, prefix: 'unk' },

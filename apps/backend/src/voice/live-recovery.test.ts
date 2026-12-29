@@ -26,11 +26,12 @@ async function processOn(database: ReturnType<typeof createMemoryCallDatabase>, 
   return { world, crash: () => own.kill() };
 }
 
-/** Dan's offer on a new socket; resolves with `ready` or the refusal's reason. */
-async function offer(world: ParityWorld, jarvisSessionId: string, scope: 'iphone' | 'windows' = 'iphone', recover = true) {
+/** Dan's offer on a new socket, under that device's first login unless told; resolves with `ready` or the refusal's reason. */
+async function offer(world: ParityWorld, jarvisSessionId: string, scope: 'iphone' | 'windows' = 'iphone', recover = true,
+  login: string = scope) {
   const port = (world.app.server.address() as { port: number }).port;
   const device = connectLiveDevice({ port, path: `/voice/live?scope=${scope}`, owner: parityOwner, newId: () => crypto.randomUUID(),
-    protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${ownerSessionTokenPrefix}${scope}.session`] });
+    protocols: [VOICE_SUBPROTOCOL, `jarvis.auth.${ownerSessionTokenPrefix}${login}.session`] });
   await until(() => device.state() === 'entry', 'the entry');
   device.offer(sdp, { resume: jarvisSessionId, ...(recover ? { onlyIfIdle: true as const } : {}) });
   await until(() => device.of('jarvis.live.refused').length > 0 || device.of('jarvis.live.ready').length > 0, 'the answer');
@@ -150,6 +151,22 @@ describe('a recovery goes on in the same conversation', () => {
 });
 
 describe('a recovery never takes over', () => {
+  it.each(['on the same server', 'after a restart'] as const)(
+    'a later login of Dan, as after an expired session, never goes on in it %s', async where => {
+      const database = createMemoryCallDatabase();
+      const host = await processOn(database);
+      const sessionId = await dropped(host.world);
+      let world = host.world;
+      if (where === 'after a restart') {
+        host.crash();
+        world = (await processOn(database, { restartOf: host.world })).world;
+      }
+      for (const recover of [false, true]) {
+        expect((await offer(world, sessionId, 'iphone', recover, 'laterphone')).answer).toBe('conversation_unavailable');
+      }
+      // The login that held it still goes on in it.
+      expect((await offer(world, sessionId)).answer).toBe('ready');
+    }, 90_000);
   it('a stale phone call another device replaces is not Dan ending it: one idle Start goes on, with what was cut off', async () => {
     const database = createMemoryCallDatabase();
     const host = await processOn(database);
