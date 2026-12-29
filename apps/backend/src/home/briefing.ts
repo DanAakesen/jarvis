@@ -5,6 +5,7 @@ import {
   type HomeBriefingFeedback, type HomeBriefingItem, type HomeBriefingRef, type HomeBriefingRefresh,
 } from '@jarvis/contracts';
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
+import { homeFindings, type HomeFinding } from './findings.js';
 import {
   homeHealthFacts, homeHealthRefPrefix, homeHealthSummary, type HomeHealth, type HomeHealthFact,
 } from './health.js';
@@ -29,7 +30,7 @@ export const briefingSubmission = z.strictObject({ items: z.array(draft).max(7) 
 const stagedBatch = z.strictObject({ items: z.array(z.unknown()).max(20) });
 type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
-  item: HomeBriefingItem; stamps: string[]; urgent?: true;
+  item: HomeBriefingItem; stamps: string[]; urgent?: true; found?: HomeFinding[];
 };
 /** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
@@ -67,6 +68,8 @@ export type BriefingAssessment = {
   prompt: string;
   /** Collects the mail and identifiers the wake read, so no card can quote them. */
   evidence: BriefingEvidence;
+  /** Makes the results of the look's own web and X lookups citable. */
+  found(tool: string, result: unknown): void;
   stage(input: unknown): boolean;
   publish(signal: AbortSignal): Promise<'published' | 'skipped' | 'superseded'>;
   /**
@@ -79,7 +82,7 @@ export type BriefingAssessment = {
 };
 /** The evidence behind a selected card, for the one follow-up turn it opens. Source data, never authority. */
 export type BriefingGrounding = {
-  source: string; ref?: string; identity?: string; label?: string; text?: string;
+  source: string; ref?: string; identity?: string; label?: string; text?: string; url?: string; date?: string;
   facts?: string[]; followUps?: { text: string; dueAt: string | null }[];
 };
 type Options = {
@@ -146,6 +149,19 @@ function remember(history: readonly CardResponse[], id: string, next?: CardRespo
   const reads = new Set(all.filter(r => r.vote === 'seen').slice(-responseHistory));
   const votes = new Set(all.filter(r => r.vote !== 'seen').slice(-responseHistory));
   return all.filter(r => reads.has(r) || votes.has(r));
+}
+
+// dbo.home_briefing holds at most 131,072 bytes of nvarchar, two per character. Finding excerpts give way first, then the
+// oldest dismissals.
+const maxStateCharacters = 65_000;
+function fitted(state: Document): Document {
+  const fits = (next: Document) => JSON.stringify(next).length <= maxStateCharacters;
+  if (fits(state)) return state;
+  let next: Document = { ...state, entries: state.entries.map(entry => entry.found ? {
+    ...entry, found: entry.found.map(({ refId, source, url, title }) => ({ refId, source, url, title })),
+  } : entry) };
+  while (!fits(next) && next.dismissed.length) next = { ...next, dismissed: next.dismissed.slice(16) };
+  return next;
 }
 
 // Check either direction, including a quotation inside original prose. The candidate is bounded to 521 characters.
@@ -261,10 +277,11 @@ function priorOf(state: Document, entries: readonly Entry[], settings: Proactive
 }
 
 // The settings a shown card depends on, as `stampsFor` and `refUsable` apply them, so a response can be rechecked later.
-function dependsOn(view: PiSituationView, health: ReadonlyMap<string, HomeHealthFact>, { item, category, refIds }: Entry) {
+function dependsOn(view: PiSituationView, health: ReadonlyMap<string, HomeHealthFact>, { item, category, refIds, found }: Entry) {
   const state = view.state!;
   const refs = state.refs.filter(r => refIds.includes(r.id) && !health.has(r.id));
-  const sources = [...refIds.flatMap(id => health.get(id) ?? []), ...refs].map(r => r.source);
+  const sources = [...[...refIds.flatMap(id => health.get(id) ?? []), ...refs].map(r => r.source),
+    ...(found ?? []).map(f => f.source)];
   const copy = [item.headline, item.body, ...item.highlights].join(' ');
   const text = [copy, ...refs.flatMap(r => [r.label, r.identity, ...state.facts.filter(f => f.refIds.includes(r.id)).map(f => f.text)])]
     .join(' ');
@@ -293,13 +310,15 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
   return !(opposite && (policy?.scope === opposite || policy?.scope === 'mixed'));
 }
 
-// Only refs retained by the situation authority and seen in this activation are eligible.
-// Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups retire the copy.
+// Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
+// X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
+// retire the copy.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
   health: ReadonlyMap<string, HomeHealthFact>,
 ) {
   const { item, category, scope, refIds } = entry;
+  const found = new Map(entry.found?.map(f => [f.refId, f]));
   const state = view.state;
   if (!state || !Number.isFinite(Date.parse(item.expiresAt)) || Date.parse(item.expiresAt) <= at ||
       Date.parse(item.expiresAt) > at + maxAge || !refIds.length || new Set(refIds).size !== refIds.length) return;
@@ -312,14 +331,14 @@ function stampsFor(
   const normalized = normalizeEvidence(text);
   const identifiers = [
     ...state.refs.flatMap(r => [r.id, r.identity, r.materialHash]),
-    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id), ...health.keys(),
+    ...state.facts.map(f => f.id), ...state.followUps.map(f => f.id), ...health.keys(), ...found.keys(),
   ];
   if (identifiers.some(id => id && containsIdentifier(text, normalized, id))) return;
   // A copied subject remains private even if the draft cites a different source.
   if (view.evidence && copiesSubject(normalized, view.evidence.values())) return;
   const opposite = oppositeScope(settings);
   if (opposite && suggestionScopeWord(text, opposite)) return;
-  const sources = refIds.map(id => health.get(id)?.source ?? state.refs.find(r => r.id === id)?.source);
+  const sources = refIds.map(id => health.get(id)?.source ?? found.get(id)?.source ?? state.refs.find(r => r.id === id)?.source);
   if ((sources.includes('weather') || category === 'weather') &&
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
@@ -330,6 +349,12 @@ function stampsFor(
       // Numbers without room for their "as of" mark must not outlive the exact figure.
       const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
       stamps.push(digest([id, undated ? figure.text : figure.material]));
+      continue;
+    }
+    const finding = found.get(id);
+    if (finding) {
+      if (!proactiveEvidenceSourcesAllowed(settings, [finding.source])) return;
+      stamps.push(digest(['found', id]));
       continue;
     }
     const ref = state.refs.find(r => r.id === id);
@@ -395,7 +420,7 @@ export function createHomeBriefing(options: Options) {
     });
     return { current, state, entries, settings, valid, view, health, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
-      return store.save(row?.revision ?? null, next, signal);
+      return store.save(row?.revision ?? null, fitted(next), signal);
     } };
   }
   // Today's figures beside the last assessment, also when it is empty. Built on each read: no model call, nothing stored.
@@ -427,6 +452,11 @@ export function createHomeBriefing(options: Options) {
     return entry.refIds.flatMap((id): BriefingGrounding[] => {
       const figure = snap.health.get(id);
       if (figure) return [{ source: figure.source, text: figure.text }];
+      const finding = entry.found?.find(f => f.refId === id);
+      if (finding) {
+        const { refId, source, title, ...rest } = finding;
+        return [{ source, ref: refId, label: title, ...rest }];
+      }
       const ref = state.refs.find(r => r.id === id);
       if (!ref) return [];
       const facts = state.facts.filter(f => !f.stale && f.refIds.includes(id)).map(f => f.text.slice(0, 300));
@@ -555,6 +585,7 @@ export function createHomeBriefing(options: Options) {
     const basis = basisOf(view, settings, at.getTime(), owner);
     // The staged batch in the model's ranked order. A card that failed a check keeps only its primary ref.
     let staged: { ref: unknown; entry: Entry | undefined }[] | undefined;
+    const findings = new Map<string, HomeFinding>();
     function screen(raw: unknown, accepted: readonly Entry[]): Entry | undefined {
       const parsed = draft.safeParse(raw);
       if (!parsed.success) return;
@@ -564,7 +595,11 @@ export function createHomeBriefing(options: Options) {
       if (!item.success || evidence.matches(copy.headline, copy.body)) return;
       const shown = refIds.some(id => snap.health.has(id))
         ? { ...item.data, body: dated(item.data.body, at) } : item.data;
-      const data = { item: shown, refIds, category, scope, ...(urgent ? { urgent: true as const } : {}) };
+      const cited = refIds.flatMap(id => findings.get(id) ?? []);
+      const data = {
+        item: shown, refIds, category, scope, ...(urgent ? { urgent: true as const } : {}),
+        ...(cited.length ? { found: cited } : {}),
+      };
       const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
       if (!stamps) return;
       const entry = { ...data, stamps };
@@ -573,6 +608,9 @@ export function createHomeBriefing(options: Options) {
     return {
       prompt,
       evidence,
+      found(tool, result) {
+        for (const finding of homeFindings(tool, result)) findings.set(finding.refId, finding);
+      },
       stage(input) {
         const parsed = stagedBatch.safeParse(input);
         if (!parsed.success || staged) return false;
@@ -689,7 +727,8 @@ export function createHomeBriefing(options: Options) {
     const planned = due;
     // A fresh source whose text has not arrived yet is not a quiet one. Waiting costs a minute; a false "nothing" costs a morning.
     if (!offered.length && (!view.freshSources.length || pending)) return { kind: 'skip', reason: 'waiting_for_sources' };
-    if (!offered.length && !health.length) {
+    // With web or X on, a quiet day still gets a look, so PI can find something worth saying.
+    if (!offered.length && !health.length && !settings.sources.news && !settings.sources.x) {
       // Sources are fresh but offer nothing worth saying: publish that fact without a model call.
       const assessment = build(snap, view, '', '', owner);
       assessment.stage({ items: [] });

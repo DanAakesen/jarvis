@@ -125,6 +125,7 @@ it('refreshes on a material change, renews after expiry and reports dismissal, e
   expect(g.model.complete).toHaveBeenCalledTimes(2);
 
   const e = await fixture();
+  await e.proactive.settings.patch({ sources: { news: false, x: false } });
   await e.observe('');
   const empty = e.generator();
   expect(await empty.tick()).toEqual({ result: 'empty', trigger: 'never' });
@@ -699,6 +700,7 @@ it('releases the hold on an outright provider rejection but keeps it for an unkn
 
 it('invites an admitted PI wake to surface new evidence right after an empty routine refresh, in both orders without rework', async () => {
   const f = await fixture('2026-12-19T10:00:00Z');
+  await f.proactive.settings.patch({ sources: { news: false, x: false } });
   await f.observe('');
   const generator = f.generator();
   expect(await generator.tick()).toEqual({ result: 'empty', trigger: 'never' });

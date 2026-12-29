@@ -42,8 +42,8 @@ const content: readonly Line[] = [
 const rules: Readonly<Record<HomePath, readonly Line[]>> = {
   look: [
     { kind: 'format', text: 'This wake is only for Home: find and call stage_home_briefing once with the complete Home feed.' },
-    { kind: 'format', text: 'Use read-only lookups where they help. No actions, outreach or Inbox writes.' },
-    { kind: 'format', text: 'The candidates in the data are current situation refs you can cite.' },
+    { kind: 'format', text: 'Read relevant sources and prepare the Home feed. Web and X lookups are allowed within the existing budget. No actions, outreach, Inbox writes or device access during this check.' },
+    { kind: 'format', text: 'The refs in candidates, and the evidence refs of web and X results from this check, are verified situation refs you can cite.' },
     ...content,
   ],
   review: [
@@ -71,6 +71,8 @@ const checks: readonly string[] = [
   'Money amounts are rejected in headlines and highlights, but not in the body.',
   'Numbers are rejected in the headlines and highlights of health and nutrition items.',
   'A changed source retires its item, and a dismissed item does not return.',
+  'A web or X result can back an item only when a Home check looked it up itself.',
+  'A Home check holds the most each web or X lookup can cost against the Home and monthly budget before it is sent.',
   'The other rules above are instructions to the model and are not all checked in code. That includes what counts as sensitive health or financial detail, and what is corrected, completed or already covered.',
 ];
 

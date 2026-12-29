@@ -2,7 +2,7 @@ import { deliveryCovers, workKeys, type WakeWorkStore, type WorkReference } from
 import { estimateUsageCost } from '../../proactive/budget.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
 import { createProactiveNudgeDelivery } from '../../inbox/proactive-hook.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../../app.js';
@@ -14,6 +14,12 @@ import type { SettingsStore } from '../../core/settings.js';
 import type { JarvisTool } from '../../core/tool-registry.js';
 import type { PiActionReceiptStore } from '../../database/pi-action-receipts.js';
 import { createHomeBriefing, type BriefingStore } from '../../home/briefing.js';
+import { createHomeGenerationStore, createHomeGenerator, createMemoryHomeBackend, nilRevision } from '../../home/generation.js';
+import { createMemoryWebSearchStore, createWebSearchModule, WebSearchProviderError, type WebSearchProvider } from '../../core/web-search.js';
+import { webSearchCreditDkk, xPostReadDkk } from '../../core/paid-lookup.js';
+import { settlementCeiling } from '../../core/usage-pricing.js';
+import { searchRecentX } from '../../proactive/sources/x.js';
+import { createXSearchTool } from '../x-search-tool.js';
 import { createPiHomeModel } from './home-look.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { createPriorityService } from '../../proactive/events/priority/service.js';
@@ -72,6 +78,8 @@ async function setup(replies: Reply[] = [], options: {
   beforeEffect?: () => void;
   /** Adds the PI-only wake tools, which the composed backend registers beside the gateway. */
   brainTools?: boolean;
+  /** Adds the real web and X search tools, over fake providers. */
+  search?: { web: WebSearchProvider; x: typeof fetch };
   /** Makes each probe's definition as long as a real tool's. */
   probeDetail?: string;
   /** Takes the transport and its tool door from the backend composition instead. */
@@ -123,10 +131,19 @@ async function setup(replies: Reply[] = [], options: {
     recordUsage: async (record) => { usage.push({ ...record }); }, log: (event, fields) => { logs.push([event, fields]); },
     onRuntimeTurn: runtime, ...(options.transport === false ? {} : { directBrain }),
   });
+  const search = options.search;
   const app = buildApp(config, undefined, {
-    modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, {
-      id: 'pi', tools: options.brainTools
-        ? createBrainTools({ registry, comms: {} as never, proactive, area: createPiArea({ vault: memoryVault() }), now }) : [],
+    modules: [coreModule, { id: 'probe', tools: probes, registerRoutes: async () => {} }, ...(search ? [createWebSearchModule({
+      provider: search.web, store: createMemoryWebSearchStore(now), monthlyCreditCap: 2000, now,
+    })] : []), {
+      id: 'pi', tools: [
+        ...(options.brainTools
+          ? createBrainTools({ registry, comms: {} as never, proactive, area: createPiArea({ vault: memoryVault() }), now }) : []),
+        ...(search ? [createXSearchTool({
+          registry, settings: proactive.settings, now,
+          search: (query, at, signal) => searchRecentX(query, 'fixture', { now: at, signal }, search.x),
+        })] : []),
+      ],
       registerRoutes: createPiRoutes({
         gateway, registry, auth, monthlyCapDkk: 20, situation, actionReceipts: options.actionReceipts,
         onDoor: composed?.onDoor ?? ((factory) => { door = factory; }),
@@ -727,11 +744,119 @@ describe('Home cards from a direct wake', () => {
     for (const part of ['source=home', 'more walks', 'I want to walk more.', 'lake path', 'This wake is only for Home', '"candidates"']) {
       expect(text).toContain(part);
     }
-    expect(outputs(t.sent[2]!.body)[1]).toContain('A Home look only reads');
+    expect(outputs(t.sent[2]!.body)[1]).toContain('A Home check only reads');
     expect(t.ran).toEqual([]);
     expect(home.saves).toEqual([['Time for the walk']]);
     expect(authorize).toHaveBeenCalledTimes(4);
     expect(t.store.turns).toMatchObject([{ kind: 'brain', activationSource: 'home', actionCount: 0, activationResult: 'silence' }]);
+  });
+
+  const webRef = 'web-source:' + createHash('sha256').update('https://example.org/lake-trail').digest('hex');
+  const webHits = { hits: [{ title: 'Lake trail guide', url: 'https://example.org/lake-trail', snippet: 'The lake trail reopens this week.' }], credits: 1 };
+  const xPosts = () => Response.json({ meta: { result_count: 2 }, data: [
+    { id: '1', text: 'Lake trail opens tomorrow', created_at: '2026-11-16T08:00:00Z' },
+    { id: '2', text: 'Path by the lake is clear', created_at: '2026-11-16T07:00:00Z' },
+  ] });
+  /** One Home look as production runs it: the real scheduler, budget, gateway, tool door and search tools. */
+  async function homeLook(replies: Reply[], search: { web: WebSearchProvider; x: typeof fetch }, ceiling?: number) {
+    const signal = new AbortController().signal;
+    const t = await setup(replies, { now: clock, brainTools: true, search });
+    // X is off until Dan switches it on in Proactive; a Home look honours that switch like any wake.
+    await t.proactive.settings.patch({ sources: { x: true } });
+    const home = homeFor(t, clock);
+    const [walk] = await home.observe('calendar', { Walk: 'Walk at 14' });
+    const backend = createMemoryHomeBackend(t.proactive);
+    if (ceiling !== undefined) await backend.patchSettings(nilRevision, ceiling, signal);
+    const generator = createHomeGenerator({
+      briefing: home.briefing, store: createHomeGenerationStore(backend), now: clock,
+      model: createPiHomeModel({
+        gateway: t.gateway, busy: () => false, now: clock, timeZone: 'Europe/Copenhagen', settings: () => t.proactive.settings.read(),
+        route: { claimable: async () => ({ pin: { route: 'direct', epoch: 1 } }), holds: async () => true }, readers: {},
+      }),
+    });
+    const spent = () => t.proactive.spend.monthTotalOfKind('2026-11', 'home');
+    const modelDkk = () => t.store.turns.filter(turn => turn.kind === 'brain').reduce((sum, turn) => sum + turn.costDkk, 0);
+    return { ...t, home, walk: walk!, generator, spent, modelDkk, signal };
+  }
+  const lookups = (...calls: Array<[string, string]>) => () => answered(calls.map(([name, query]) =>
+    call('call_tool', { name, arguments: { query } })));
+  const findSearch = () => answered([call('find_tools', { query: 'stage_home_briefing search_x search_web' })]);
+
+  it('meters web and X lookups inside Home’s budget and lets a card cite what they found', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>()
+      .mockRejectedValueOnce(new WebSearchProviderError('provider_error', { retryable: true, mayHaveCharged: true }))
+      .mockResolvedValue(webHits) };
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web, x });
+    const trail = { headline: 'The lake trail reopens this week', body: 'A good loop for your walk.', highlights: ['lake trail'],
+      expiresAt: '2026-11-16T20:00:00Z', category: 'suggestion', scope: 'personal', refIds: [webRef] };
+    const path = { ...trail, headline: 'People say the lake path is clear', highlights: ['lake path'], refIds: ['x:post:2', t.walk] };
+    replies.push(findSearch,
+      lookups(['search_web', 'lake trail opening'], ['search_x', 'lake trail']),
+      lookups(['search_x', 'Lake  trail']),
+      () => stageHome([trail, path]), () => answered([say('Done.')]));
+
+    expect(await t.generator.tick()).toEqual({ result: 'published', trigger: 'never' });
+    // The retried web search is two credits; the repeated X question is answered from the first read.
+    expect(web.search).toHaveBeenCalledTimes(2);
+    expect(x).toHaveBeenCalledTimes(1);
+    expect(await t.spent()).toBeCloseTo(t.modelDkk() + 2 * webSearchCreditDkk + 2 * xPostReadDkk, 3);
+    expect(t.ran).toEqual([]);
+    const items = (await t.home.briefing.read(t.signal)).items;
+    expect(items.map(i => i.headline)).toEqual([trail.headline, path.headline]);
+    expect(await t.home.briefing.resolve(items[0]!, t.signal)).toMatchObject({ grounding: [{
+      source: 'news', ref: webRef, label: 'Lake trail guide', url: 'https://example.org/lake-trail', text: 'The lake trail reopens this week.',
+    }] });
+    // A switched-off source retires what rests on it.
+    await t.proactive.settings.patch({ sources: { news: false } });
+    expect((await t.home.briefing.read(t.signal)).items.map(i => i.headline)).toEqual([path.headline]);
+  });
+
+  it('refuses a lookup the Home ceiling cannot cover, sends nothing and still finishes the feed', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>().mockResolvedValue(webHits) };
+    const x = vi.fn(async () => xPosts()) as unknown as typeof fetch;
+    const replies: Reply[] = [];
+    // Room for the model and no more: one request's worst case plus ten X posts is over it.
+    const t = await homeLook(replies, { web, x }, settlementCeiling(verifiedPiWakePreflightDkk(terra.underlyingModel)!));
+    replies.push(findSearch, lookups(['search_x', 'lake trail']),
+      () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toMatchObject({ result: 'published' });
+    expect(x).not.toHaveBeenCalled();
+    expect(web.search).not.toHaveBeenCalled();
+    expect(outputs(t.sent[2]!.body)[1]).toContain('cannot cover another web or X lookup');
+    expect(await t.spent()).toBeCloseTo(t.modelDkk(), 3);
+  });
+
+  it('charges an unknown lookup at its worst case and a refused one not at all', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>()
+      .mockRejectedValue(new WebSearchProviderError('provider_error', { retryable: false, mayHaveCharged: true })) };
+    const x = vi.fn<typeof fetch>()
+      .mockRejectedValueOnce(new Error('socket closed'))
+      .mockResolvedValue(new Response(null, { status: 402 }));
+    const replies: Reply[] = [];
+    const t = await homeLook(replies, { web, x });
+    replies.push(findSearch,
+      lookups(['search_web', 'lake trail'], ['search_x', 'lake trail'], ['search_x', 'lake path']),
+      () => stageHome([homeCard(t.walk, 'Time for the walk', 'walk')]), () => answered([say('Done.')]));
+    expect(await t.generator.tick()).toMatchObject({ result: 'published' });
+    expect(x).toHaveBeenCalledTimes(2);
+    expect(await t.spent()).toBeCloseTo(t.modelDkk() + webSearchCreditDkk + 10 * xPostReadDkk, 3);
+  });
+
+  it('leaves an ordinary wake’s searches unmetered and its Home invitation unable to cite them', async () => {
+    const web = { search: vi.fn<WebSearchProvider['search']>().mockResolvedValue(webHits) };
+    const replies: Reply[] = [];
+    const t = await setup(replies, { now: clock, brainTools: true, search: { web, x: vi.fn<typeof fetch>() } });
+    const home = homeFor(t, clock);
+    await home.observe('calendar', { Walk: 'Walk at 14' });
+    replies.push(findSearch, lookups(['search_web', 'lake trail']),
+      () => stageHome([{ ...homeCard(webRef, 'The lake trail reopens', 'Your') }]), () => answered([say('Done.')]));
+    await t.wake({ briefing: home.briefing, activationType: 'scheduled' });
+    expect(web.search).toHaveBeenCalledTimes(1);
+    expect(outputs(t.sent[3]!.body).at(-1)).toContain('refused');
+    expect(home.saves).toEqual([]);
+    expect(await t.proactive.spend.monthTotalOfKind('2026-11', 'home')).toBe(0);
   });
 
   it.each(['claim', 'cancel'] as const)('publishes nothing after losing its %s once cards are staged', async gate => {

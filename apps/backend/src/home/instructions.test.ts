@@ -111,9 +111,10 @@ describe('the fixed Home rules shown read-only', () => {
   it('give a Home look the same content rules, replacing only the lines about the wake', () => {
     const wake = (path: 'look' | 'review') => homeFixedRules(path).slice(0, 3);
     expect(homeFixedRules('look').slice(3)).toEqual(homeFixedRules('review').slice(3));
-    expect(wake('look').join(' ')).toContain('No actions, outreach or Inbox writes.');
+    expect(wake('look')).toContain('Read relevant sources and prepare the Home feed. Web and X lookups are allowed within the existing budget. No actions, outreach, Inbox writes or device access during this check.');
     expect(wake('look').join(' ')).not.toContain('No extra lookups');
     expect(wake('review').join(' ')).toContain('No extra lookups');
+    expect(wake('review').join(' ')).not.toContain('Web and X');
   });
 
   it('add no statement about authority, filtering or enforcement to either prompt', () => {

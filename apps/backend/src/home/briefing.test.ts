@@ -418,6 +418,23 @@ it('keeps a read that arrives while PI is publishing', async () => {
   expect((await f.feed()).map(i => i.headline)).toEqual([f.dinner.headline, f.walk.headline]);
 });
 
+it('trims old dismissals so a full feed still fits its column', async () => {
+  const f = await fixture();
+  let saved: Parameters<BriefingStore['save']>[1] | undefined;
+  const dismissed = Array.from({ length: 600 }, (_, n) => ({ copy: String(n).padStart(64, '0'), evidence: 'e'.repeat(64) }));
+  const service = createHomeBriefing({
+    store: {
+      read: async () => ({ revision: 'r', state: { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed } }),
+      save: async (_revision, state) => { saved = state; return true; },
+    },
+    situation: f.situation, settings: () => f.proactive.settings.read(), instruction: async () => '', budget: async () => 'ok',
+    now: () => new Date('2026-07-14T05:30:00Z'),
+  });
+  expect((await service.refresh(signal)).outcome).toBe('queued');
+  expect(JSON.stringify(saved).length * 2).toBeLessThanOrEqual(131_072);
+  expect(saved!.dismissed.at(-1)).toEqual(dismissed.at(-1));
+});
+
 it('publishes the usable cards beside a failing one and keeps the card a failed replacement was meant to update', async () => {
   const f = await calendarReplay();
   expect(await f.assess([f.item, { ...f.walk, highlights: ['Walk'] }, f.dinner])).toBe('published');
@@ -685,6 +702,9 @@ describe('observed source text', () => {
   it('keeps a quiet day, an unavailable source and withheld text apart', async () => {
     const quiet = await fixture();
     await quiet.observe('');
+    // With web or X on, PI still looks on a quiet day; with both off, "nothing" is published without a model call.
+    expect(await quiet.service.plan(signal)).toMatchObject({ kind: 'run' });
+    await quiet.proactive.settings.patch({ sources: { news: false, x: false } });
     expect(await quiet.service.plan(signal)).toMatchObject({ kind: 'empty' });
     expect(await quiet.service.inspect(signal)).toMatchObject({ starved: false });
 

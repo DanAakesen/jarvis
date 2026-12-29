@@ -36,7 +36,7 @@ import { inspectWork, wakeWork, type WakeProgress, type WakeWorkStore } from './
 import { actionSources, briefingInstruction } from './brain/wake.js';
 import { BriefingEvidence } from '../home/briefing-evidence.js';
 import { BriefingTurnError, type BriefingAssessment, type HomeBriefingService, type HomePublication } from '../home/briefing.js';
-import type { PiBrainRun, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
+import type { PiBrainRun, PiHomeLookups, PiRehearsalLog, PiTurnGrant, PiTurnRegistry } from './turns.js';
 import type { PiActivationService } from './activation.js';
 import type { OwnerGreetingContinuity } from './greeting-continuity.js';
 import type { PiActivationType } from './situation.js';
@@ -342,8 +342,8 @@ interface PiTurnInput extends ConversationAgentInput {
 }
 
 export interface BrainWakeInput {
-  /** A look made only for Home with this planned assessment: PI reads and stages cards, and nothing else is written. */
-  readonly home?: BriefingAssessment | undefined;
+  /** A look made only for Home: PI reads, looks up and stages cards, and nothing else is written. */
+  readonly home?: (Pick<PiHomeLookups, 'hold'> & { readonly assessment: BriefingAssessment }) | undefined;
   /** Direct telemetry only. The prompt already contains the chosen vote when available. */
   readonly feedbackContext?: 'none' | 'unavailable' | 'useful' | 'wrong';
   readonly feedbackSources?: string;
@@ -2283,7 +2283,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       reviewWatches: input.reviewWatches === true,
       excludedWatches: input.excludedWatches,
       mailContext: input.mailContext === true,
-      ...(input.home ? { homeOnly: true as const } : {}),
+      ...(input.home ? { home: { hold: input.home.hold, found: input.home.assessment.found } } : {}),
       startJob: input.startJob,
       holdsLease: input.holdsLease,
       watchChanges: input.changes?.filter(isWatchChange) ?? [],
@@ -2377,7 +2377,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         deadline.throwIfAborted();
         trace.stage = 'prepare';
         if (!rehearsal && input.home) {
-          assessment = input.home;
+          assessment = input.home.assessment;
         } else if (!rehearsal && input.briefing) {
           const briefing = input.briefing;
           const readSignal = AbortSignal.any([deadline, AbortSignal.timeout(2000)]);
