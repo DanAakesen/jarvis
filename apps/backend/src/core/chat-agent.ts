@@ -56,6 +56,8 @@ export interface ConversationAgentInput {
   readonly pcTurn?: import('../pc/pc-tools.js').PcTurn;
   /** Trusted note: the screen the originating Windows app shows and the visible controls it lists (WorkspaceCommandBroker.windowsScreen). */
   readonly windowsScreen?: string;
+  /** Trusted note for a selected-mail turn that has no Windows screen to carry it (the iPhone app). Never mail content or ids. */
+  readonly mailNote?: string;
   /** Trusted note: foreground Jarvis UI screen context or a verified reviewed local draft save request for PI. */
   readonly uiNavigationContext?: string;
   readonly smoke?: boolean;

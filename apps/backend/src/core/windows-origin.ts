@@ -201,6 +201,14 @@ export function blockWindowsActionsForTurn(messageId: string, ownerId: string, r
   turnScrollCues.delete(messageId);
   blockedActionTurns.set(messageId, { ownerId, reason });
 }
+/** Ends only a turn's Mail selection. Its window, tab grant, owner request and scroll cue stay for work still running. */
+export function releaseWindowsMail(messageId: string) {
+  const origin = turns.get(messageId);
+  if (!origin?.mail) return;
+  const kept = { ...origin };
+  Reflect.deleteProperty(kept, 'mail');
+  turns.set(messageId, kept);
+}
 export function releaseWindowsTurn(messageId: string) {
   turns.delete(messageId);
   turnOwnerRequests.delete(messageId);

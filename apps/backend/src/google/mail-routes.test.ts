@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyRequest } from 'fastify';
@@ -11,9 +11,21 @@ import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
 import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
 import { createQuota } from './mail-throttle.js';
-import { changes, matchesView } from './mail-read.js';
+import { changes, matchesView, summarize } from './mail-read.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
+import { buildApp } from '../app.js';
+import { createPiAuth } from '../auth/pi-credential.js';
+import { loadConfig } from '../config.js';
+import type { ConversationAgent, ConversationAgentInput } from '../core/chat-agent.js';
+import { createConversationModule } from '../core/conversation.js';
+import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
+import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError } from '../core/conversation-store.js';
+import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
+import { coreModule } from '../core/index.js';
+import { windowsOriginForMessage } from '../core/windows-origin.js';
+import { WorkspaceCommandBroker } from '../core/workspace-commands.js';
+import { createGoogleModule } from './tools.js';
 
 const owner = randomUUID();
 const profile = { emailAddress:'owner@example.org',historyId:'1234' };
@@ -505,6 +517,247 @@ describe('owner Mail', () => {
     raw().historyId = 'new';
     expect(envelope(raw(),box).revision).not.toBe(bound.selection.revision);
     await expect(verifySelection(request,bound,tool,signal)).rejects.toThrow();
+  });
+});
+
+describe('the message open on iPhone', () => {
+  const config = loadConfig({STATIC_WEB_APP_ORIGIN:'https://fixture.azurestaticapps.net'});
+  const dan = config.auth.ownerObjectId;
+  const bearer = (value: string) => `${['Bear','er'].join('')} ${value}`;
+  async function phone() {
+    const service = fake();
+    const original = service.call.getMockImplementation()!;
+    let current = mail();
+    service.call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1'
+      ? structuredClone(current) : original(path,options));
+    const box = await openMailbox(service.google,dan,signal);
+    const selection = {accountId:digest('mail',dan,profile.emailAddress),threadId:'t1',messageId:'m1',
+      revision:envelope(current,box).revision};
+    const messages: ConversationMessage[] = [];
+    const receipts = new Map<string,SubmissionReceipt>();
+    let unseen = false;
+    const store = {
+      getSession: async (id: string) => ({id,channel:'chat',language:'en',startedAt:new Date(),endedAt:null}),
+      readSubmission: async (_owner: string,id: string) => unseen ? null : receipts.get(id) ?? null,
+      // Claims the ID in the same step as the message, as the SQL store does in its transaction.
+      addMessage: async (input: {sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null;
+        submission?: {id: string; kind: SubmissionReceipt['kind']; payloadHash: string; turnId?: string}}) => {
+        const {submission} = input;
+        if (submission) {
+          const decision = decideSubmission(receipts.get(submission.id),submission.payloadHash);
+          if ('replay' in decision) throw new ConversationSubmissionReceivedError(decision.replay);
+          if ('conflict' in decision) throw new ConversationSubmissionConflictError(decision.reason);
+        }
+        const message = {id:String(messages.length + 41),sessionId:input.sessionId,role:input.role,text:input.text,
+          model:input.model,at:new Date()};
+        messages.push(message);
+        if (submission) receipts.set(submission.id,{kind:submission.kind,payloadHash:submission.payloadHash,
+          sessionId:input.sessionId,messageId:message.id,turnId:submission.turnId ?? message.id});
+        return message;
+      },
+      getHistory: async () => ({messages:[...messages],hasMore:false}),
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    let onTurn: (input: ConversationAgentInput, signal: AbortSignal) => Promise<void> = async () => {};
+    const agent: ConversationAgent = { stream: async function* (input,_authorization,turnSignal) {
+      await onTurn(input,turnSignal);
+      yield 'Done.';
+    } };
+    const auth = createPiAuth(config.auth.tenantId,'A'.repeat(43));
+    const record = vi.fn(async () => {});
+    const broker = new WorkspaceCommandBroker();
+    const app = buildApp(config,undefined,{
+      modules:[coreModule,createConversationModule(),createGoogleModule(service.google,{timeZone:'Europe/Copenhagen'}),
+        {id:'mail-fixture',tools:[],registerServices:server => { server.decorate('mailService',{google:service.google}); },
+          registerRoutes:async () => {}}],
+      auth:async token => ({objectId:token === 'stranger.token.fixture' ? randomUUID() : dan,tenantId:config.auth.tenantId,displayName:'Owner'}),
+      conversationStore:store,piAgent:agent,workspaceCommands:broker,piAuth:auth,toolCallStore:{record},
+    });
+    apps.push(app);
+    app.addHook('preHandler',async request => {
+      const id = request.headers['x-test-session'];
+      if (typeof id === 'string') request.ownerSession = {id,prefix:id.slice(0,8)};
+    });
+    const post = (path: string, payload: object, session: string | null = 'phone-session', token = 'owner.token.fixture',
+      extra: Record<string,string> = {}) => app.inject({method:'POST',url:'/conversation/sessions/7/' + path,payload,
+      headers:{authorization:bearer(token),...(session ? {'x-test-session':session} : {}),...extra}});
+    const read = async (messageId: string, pi = 'turn') => (await app.inject({method:'POST',url:'/tools/mail_search',
+      payload:{threadId:'selected'},headers:{authorization:bearer(auth.dispatch.token),'x-jarvis-message-id':messageId,
+        'x-jarvis-pi':pi}})).json() as {outcome: string; result: {threadId?: string; messages?: Record<string,unknown>[]}};
+    return {box,selection,messages,record,broker,post,read,receipts,
+      /** Another replica whose lookup ran before the first write was visible. */
+      otherReplica:() => { unseen = true; },
+      ask:(extra: object = {}) => post('turns',{text:'Summarize this email',mailSurface:'iphone',mailSelection:selection,...extra}),
+      onTurn:(work: typeof onTurn) => { onTurn = work; },
+      gmail:(next: ReturnType<typeof mail>) => { current = next; }};
+  }
+
+  it('is read by the PI turn that carried it and by no wake, other message or later turn',async () => {
+    const h = await phone();
+    let input!: ConversationAgentInput;
+    let during: Awaited<ReturnType<typeof h.read>>[] = [];
+    h.onTurn(async current => {
+      input = current;
+      during = [await h.read(current.messageId),await h.read(current.messageId,'wake'),await h.read('99')];
+    });
+    expect((await h.ask()).statusCode).toBe(200);
+    expect(during[0]).toMatchObject({outcome:'ok',result:{threadId:'t1',messages:[{id:'m1',subject:'Plans',
+      body:expect.stringContaining('Dinner?')}]}});
+    expect(during.slice(1).map(answer => answer.outcome)).toEqual(['refused','refused']);
+    expect(input.mailNote).toContain('mail_search');
+    expect(input.windowsSurface).toBeUndefined();
+    for (const secret of ['Plans','Dinner',h.selection.revision]) expect(JSON.stringify(input)).not.toContain(secret);
+    expect((await h.read(input.messageId)).outcome).toBe('refused');
+    let later!: ConversationAgentInput;
+    let laterRead!: Awaited<ReturnType<typeof h.read>>;
+    h.onTurn(async current => { later = current; laterRead = await h.read(current.messageId); });
+    expect((await h.post('turns',{text:'And what did it say?'})).statusCode).toBe(200);
+    expect(later.mailNote).toBeUndefined();
+    expect(laterRead.outcome).toBe('refused');
+    expect(JSON.stringify(h.record.mock.calls.map(call => (call as unknown[])[0]))).not.toMatch(/Plans|Dinner/u);
+  });
+
+  it('refuses a thread revision, the one from before mark-read and another conversation or account, and marks a partial read',async () => {
+    const h = await phone();
+    const answers: Awaited<ReturnType<typeof h.read>>[] = [];
+    h.onTurn(async input => { answers.push(await h.read(input.messageId)); });
+    const unread = envelope({...mail(),labelIds:['INBOX','UNREAD']},h.box).revision;
+    const thread = summarize(h.box,[mail()]).revision;
+    for (const wrong of [{revision:unread},{revision:thread},{threadId:'t2'},{accountId:'f'.repeat(64)}]) {
+      expect((await h.ask({mailSelection:{...h.selection,...wrong}})).statusCode).toBe(200);
+    }
+    expect(answers.map(answer => answer.outcome)).toEqual(['refused','refused','refused','refused']);
+    expect(JSON.stringify(answers)).not.toContain('Dinner');
+    const damaged = mail();
+    damaged.payload.parts[0]!.body.size += 7;
+    h.gmail(damaged);
+    await h.ask();
+    expect(answers.at(-1)).toMatchObject({outcome:'ok',result:{messages:[{contentGap:expect.anything(),
+      contentWarnings:expect.any(Array)}]}});
+  });
+
+  it('ends with a stop and is never carried into a steered follow-up',async () => {
+    const h = await phone();
+    let original = '';
+    let followUp: {read: string; earlier: string; note: string | undefined} | undefined;
+    h.onTurn(async input => {
+      if (input.steering) {
+        followUp = {read:(await h.read(input.messageId)).outcome,earlier:(await h.read(original)).outcome,note:input.mailNote};
+        return;
+      }
+      original = input.messageId;
+      const header = {'x-jarvis-turn-id':input.messageId};
+      expect((await h.post('steer',{text:'Also the next one',mailSelection:h.selection,mailSurface:'iphone'},
+        'phone-session','owner.token.fixture',header)).statusCode).toBe(400);
+      expect((await h.post('steer',{text:'Also the next one'},'phone-session','owner.token.fixture',header)).statusCode).toBe(202);
+    });
+    expect((await h.ask()).statusCode).toBe(200);
+    expect(followUp).toEqual({read:'refused',earlier:'refused',note:undefined});
+    let stopped: string | undefined;
+    let cancel: ReturnType<typeof h.post> | undefined;
+    h.onTurn(async (input,turnSignal) => {
+      cancel = h.post('turns/' + input.messageId + '/cancel',{});
+      void cancel.then(() => {});
+      if (!turnSignal.aborted) await new Promise(resolve => turnSignal.addEventListener('abort',resolve,{once:true}));
+      stopped = (await h.read(input.messageId)).outcome;
+    });
+    await h.ask();
+    await cancel;
+    expect(stopped).toBe('refused');
+  });
+
+  it('is bound only for the owner iPhone session, with no Windows origin and a whole selection',async () => {
+    const h = await phone();
+    const clientId = randomUUID();
+    const desktop = h.broker.connect(dan,() => true,false,clientId,undefined,'windows-session');
+    h.broker.updateSnapshot(dan,desktop.sessionId,{device:{kind:'desktop'},contextPanelOpen:false,windows:[]},clientId);
+    const windowsOrigin = {sessionId:desktop.sessionId,surface:'desktop'};
+    for (const refused of [
+      h.ask({mailSelection:undefined}),
+      h.ask({windowsOrigin}),
+      h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},null),
+      h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},'windows-session'),
+      h.post('turns',{text:'x',mailSelection:h.selection}),
+    ]) {
+      const answer = await refused;
+      expect([answer.statusCode,answer.json()]).toEqual([409,{error:'Mail selection unavailable',code:'mail_selection_unavailable'}]);
+    }
+    expect((await h.ask({mailSurface:'windows'})).statusCode).toBe(400);
+    expect((await h.post('turns',{text:'x',mailSurface:'iphone',mailSelection:h.selection},'phone-session','stranger.token.fixture'))
+      .statusCode).toBeGreaterThanOrEqual(400);
+    expect(h.messages).toEqual([]);
+  });
+
+  it('clears a Windows selection at a steered follow-up and leaves that message its window',async () => {
+    const h = await phone();
+    const clientId = randomUUID();
+    const connected = h.broker.connect(dan,() => true,false,clientId);
+    h.broker.updateSnapshot(dan,connected.sessionId,{device:{kind:'desktop'},contextPanelOpen:true,windows:[]},clientId);
+    const press = {submissionId:randomUUID(),mailSurface:undefined,
+      windowsOrigin:{sessionId:connected.sessionId,surface:'desktop'}};
+    let original = '';
+    const seen: unknown[] = [];
+    h.onTurn(async input => {
+      if (input.steering) {
+        const kept = windowsOriginForMessage(dan,original);
+        seen.push({read:(await h.read(input.messageId)).outcome,earlier:(await h.read(original)).outcome,
+          surface:kept?.surface,clientId:kept?.clientId,mail:kept?.mail});
+        return;
+      }
+      original = input.messageId;
+      seen.push((await h.read(original)).outcome);
+      expect((await h.post('steer',{text:'Also the next one'},'phone-session','owner.token.fixture',
+        {'x-jarvis-turn-id':original})).statusCode).toBe(202);
+    });
+    expect((await h.ask(press)).statusCode).toBe(200);
+    expect(seen).toEqual(['ok',{read:'refused',earlier:'refused',surface:'desktop',clientId,mail:undefined}]);
+    expect((await h.ask(press)).json().code).toBe('submission_received');
+    expect((await h.ask({...press,mailSelection:{...h.selection,messageId:'m2'}})).json().code).toBe('submission_conflict');
+  });
+
+  it('replays a press only for the exact email it asked about',async () => {
+    const h = await phone();
+    let asked = 0;
+    h.onTurn(async () => { asked++; });
+    const id = randomUUID();
+    expect((await h.ask({submissionId:id})).statusCode).toBe(200);
+    const stored = h.messages.length;
+    const receipt = [409,expect.objectContaining({code:'submission_received',kind:'turn',messageId:'41',sourceTurnId:'41'})];
+    const conflict = [409,{error:expect.any(String),code:'submission_conflict',submissionId:id}];
+    const answer = async (extra: object) => {
+      const response = await h.ask({submissionId:id,...extra});
+      return [response.statusCode,response.json()];
+    };
+    const reordered = Object.fromEntries(Object.entries(h.selection).reverse());
+    for (const exact of [{},{mailSelection:reordered}]) expect(await answer(exact)).toEqual(receipt);
+    const others = [{messageId:'m2'},{revision:'after-a-star'},{threadId:'t2'},{accountId:'f'.repeat(64)}]
+      .map(change => ({mailSelection:{...h.selection,...change}}));
+    for (const other of [...others,{mailSelection:undefined},{mailSelection:undefined,mailSurface:undefined}]) {
+      expect(await answer(other)).toEqual(conflict);
+    }
+    const steer = await h.post('steer',{text:'Summarize this email',submissionId:id});
+    expect([steer.statusCode,steer.json()]).toEqual(conflict);
+    h.otherReplica();
+    expect(await answer(others[0]!)).toEqual(conflict);
+    expect(await answer({})).toEqual(receipt);
+    expect([asked,h.messages.length,h.receipts.size]).toEqual([1,stored,1]);
+    expect(JSON.stringify([...h.receipts.values()])).not.toContain(h.selection.revision);
+  });
+
+  it('keeps words-only receipts as they were and refuses a selected replay of one',async () => {
+    const h = await phone();
+    const id = randomUUID();
+    // As stored before selections were part of a press: the words and attachments alone.
+    const payloadHash = createHash('sha256')
+      .update(JSON.stringify({text:'Summarize this email',attachmentIds:[]})).digest('hex');
+    h.receipts.set(id,{kind:'turn',payloadHash,sessionId:'7',messageId:'12',turnId:'12'});
+    const plain = await h.post('turns',{text:'Summarize this email',submissionId:id});
+    expect(plain.json()).toMatchObject({code:'submission_received',messageId:'12'});
+    expect((await h.ask({submissionId:id})).json()).toEqual(
+      {error:expect.any(String),code:'submission_conflict',submissionId:id});
+    expect(h.messages).toEqual([]);
   });
 });
 
