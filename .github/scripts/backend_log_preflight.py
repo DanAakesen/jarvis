@@ -145,7 +145,6 @@ class Azure:
             url = urlsplit(next_link)
             require(url.scheme == "https" and url.netloc == "management.azure.com" and url.path.lower() == expected_path and not url.fragment, "invalid_inventory_link")
             value = self._read(next_link, None)
-        raise PreflightBlocked("inventory_limit")
 
 
 def inspect(expected: dict, azure: Azure) -> dict:

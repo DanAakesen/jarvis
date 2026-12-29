@@ -29,5 +29,4 @@
   .health-data-page .health-toolbar > label { flex: 1 1 130px; }
   .health-data-page .health-freshness { flex: 1 1 100%; }
   .health-data-page .health-period { min-width: 0; }
-  .health-record-cards .ghost-button { max-width: 100%; text-align: left; overflow-wrap: anywhere; }
 }

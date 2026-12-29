@@ -265,7 +265,6 @@ export function createGitHubMirrorClient(options: {
           }
           const record = { sha: file.sha, hash: contentHash(text), size: contentSize(text), mode: file.mode, text };
           if (record.size !== file.size) throw new GitHubMirrorError('unexpected');
-          content.set(file.sha, text);
           files.set(file.path, record);
         }
       });

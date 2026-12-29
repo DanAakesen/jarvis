@@ -34,15 +34,12 @@
 .health-chart-target line { stroke: var(--text-muted); stroke-width: 1.5; stroke-dasharray: 6 4; }
 .health-chart-target text { fill: var(--text-muted); font: 12px var(--font-body); }
 .health-chart-bars path { opacity: .82; }
-.health-chart-series[data-series-index="1"] .health-chart-line { stroke-dasharray: 6 3; }
-.health-chart-series[data-series-index="2"] .health-chart-line { stroke-dasharray: 2 4; }
 .health-chart-active-point circle { fill: var(--surface); stroke: var(--focus); stroke-width: 2; }
 .health-chart-active-point text { fill: var(--text); font: 12px var(--font-body); }
 .health-chart-legend { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: 0; margin: var(--space-2) 0; list-style: none; font-size: var(--type-small); }
 .health-chart-legend li { display: inline-flex; align-items: center; gap: var(--space-2); }
 .health-chart-legend-mark { display: inline-block; width: 1.4rem; height: 0; border-top: 2px solid currentColor; }
 .health-chart-legend-mark--bar { height: .75rem; width: .75rem; border: 0; border-radius: var(--radius-control); background: currentColor; }
-.health-chart-legend-mark--area { height: .75rem; border: 0; border-bottom: 2px solid currentColor; background: color-mix(in srgb, currentColor 16%, transparent); }
 .health-chart-legend-range { width: 1.4rem; height: .75rem; border-radius: var(--radius-control); background: var(--text-muted); opacity: .22; }
 .app-shell .health-chart-legend .health-chart-legend-swatch { flex: 0 0 auto; width: 1.4rem; height: .75rem; }
 .health-chart-readout { min-height: 1.4em; margin: var(--space-1) 0; color: var(--text-muted); font-size: var(--type-small); font-variant-numeric: tabular-nums; }
@@ -103,9 +100,6 @@
 .health-scroll-table th, .health-scroll-table td { padding: var(--space-2) var(--space-3); text-align: start; border-bottom: 1px solid var(--rule); white-space: nowrap; word-break: normal; }
 .health-scroll-table-sticky tr > :first-child { position: sticky; inset-inline-start: 0; background: var(--surface); }
 .health-scroll-table caption { text-align: start; padding: var(--space-2) var(--space-3); }
-@media (pointer: coarse) {
-  .health-data-notes summary, .health-chart-table summary { min-height: 44px; }
-}
 @media (max-width: 640px) {
   .app-shell :is(.workouts-stats, .workouts-detail-stats, .nutrition-stats, .body-sleep-stats, .health-grid:not(.health-summary-grid)):has(> .health-stat-tile) { display: flex; flex-wrap: wrap; }
   .app-shell :is(.workouts-stats, .workouts-detail-stats, .nutrition-stats, .body-sleep-stats, .health-grid:not(.health-summary-grid)) > .health-stat-tile { flex: 1 1 calc(50% - var(--space-3)); height: auto; }

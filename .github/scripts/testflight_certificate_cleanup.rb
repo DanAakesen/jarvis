@@ -10,8 +10,6 @@ class TestFlightCertificateCleanup
   DEVELOPMENT_TYPES = %w[DEVELOPMENT IOS_DEVELOPMENT].freeze
 
   def initialize(key, key_id, issuer_id)
-    raise 'Missing API credentials' if [key, key_id, issuer_id].any? { |value| value.nil? || value.empty? }
-
     @token = AppStoreConnectJwt.generate(key, key_id, issuer_id)
   end
 

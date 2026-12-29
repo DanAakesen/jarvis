@@ -290,8 +290,6 @@ async def fetch_summary_state(
         if len(response.content) > MEMORY_MAX_RESPONSE_BYTES:
             raise MemorySummaryError("fetch", "too_large")
         return parse_summary_state(response.json())
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         _log_failed("fetch", exc)
         return None
@@ -535,8 +533,6 @@ async def refresh_summary(plan: RefreshPlan, summarize: Summarizer) -> str:
     _gate.attempts.append(_clock())
     try:
         completion = await summarize(SUMMARY_INSTRUCTIONS, prompt)
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         raise MemorySummaryError("summarise", failure_code(exc)) from exc
     summary, open_items = parse_summary_output(completion.text)
@@ -578,8 +574,6 @@ async def _run_refresh(plan: RefreshPlan, summarize: Summarizer) -> None:
         )
         if outcome != "saved":
             logger.info("chat.memory_summary_skipped reason=%s", outcome)
-    except asyncio.CancelledError:
-        raise
     except Exception as exc:
         gate.backoff_until = _clock() + MEMORY_FAILURE_BACKOFF_SECONDS
         _log_failed(exc.stage if isinstance(exc, MemorySummaryError) else "refresh", exc)

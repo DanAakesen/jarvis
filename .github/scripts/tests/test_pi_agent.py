@@ -125,7 +125,6 @@ class DefinitionTest(unittest.TestCase):
 
     def test_provision_first_run_posts_only_versions_then_pins(self):
         calls = []
-        spec, instructions = self.spec, self.instructions
         stored = {}
 
         class Fake(pi.Az):
@@ -286,8 +285,6 @@ class MainAgentInstructionsTest(unittest.TestCase):
         result, calls, _posted = self.run_provision(self.pinned("2", latest="3"), versions)
         self.assertEqual((result["version"], result["created"]), ("2", False))
         self.assertFalse([call for call in calls if call[0] in {"POST", "PATCH"} and not call[1].startswith("/skills")])
-        self.assertNotIn(("PATCH", "/agents/jarvis-pi"), calls)
-        self.assertNotIn(("POST", "/agents/jarvis-pi/versions"), calls)
 
     def test_without_a_pin_rule_the_verified_latest_version_is_pinned_without_a_new_version(self):
         versions = {"3": self.version()}
@@ -983,7 +980,6 @@ class SmokeReportTest(unittest.TestCase):
 
     def test_main_runs_the_three_parts_as_separate_requests_and_merges_what_they_observed(self):
         import io
-        import pathlib
         import tempfile
         parts = []
         turn = self.turn(1000)

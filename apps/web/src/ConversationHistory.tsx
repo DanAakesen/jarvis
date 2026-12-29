@@ -574,13 +574,11 @@ export function ConversationHistory({
       measure();
       schedule();
     };
-    measure();
     element.addEventListener('animationstart', animationChanged);
     element.addEventListener('animationend', animationChanged);
     element.addEventListener('animationcancel', animationChanged);
     element.addEventListener('scroll', schedule, { passive: true });
     const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(measure) : null;
-    resize?.observe(element);
     const watchChildren = () => {
       resize?.disconnect();
       resize?.observe(element);

@@ -204,8 +204,6 @@ if [[ "$vault_mirror_enabled" == true ]]; then
     vault_mirror_required_failure "apps/vault-mirror/Dockerfile is absent."
   elif [[ ! "${GITHUB_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
     vault_mirror_required_failure "GITHUB_SHA is unavailable."
-  elif [[ ! "${GITHUB_APP_ID:-}" =~ ^[1-9][0-9]{0,19}$ ]]; then
-    vault_mirror_required_failure "JARVIS_GITHUB_APP_ID is unavailable."
   else
     registry_outputs=$(az deployment group show --name "$INFRA_DEPLOYMENT" --resource-group "$RESOURCE_GROUP" \
       --subscription "$SUBSCRIPTION_ID" \
