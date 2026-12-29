@@ -24,7 +24,7 @@ it('registers an ordinary call again after a failure, and releases it even when 
 
 it('lets an end mark only the recorded conversation, and only its owner read it', async () => {
   const records = createCallRecovery(createMemoryCallDatabase().process().settings)!;
-  const record = { jarvisSessionId: '8', login: 'login', ended: false };
+  const record = { jarvisSessionId: '8', login: 'login', holder: 'server', ended: false };
   await records.write('dan', 'iphone', record);
   await records.end('dan', 'iphone', '7');
   expect(await records.read('dan', 'iphone')).toEqual(record);

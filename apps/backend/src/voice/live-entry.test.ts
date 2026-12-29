@@ -1921,7 +1921,8 @@ describe('Live entry: typed text, saved once and handed off once', () => {
     expect(harness.logs.filter(line => line.includes('"msg":"voice.live_entry.typed_refused"') && line.includes('"reason":"payload"'))).toHaveLength(1);
     third.sendRaw(JSON.stringify({ type: TYPED, clientMessageId: typedId(7), text: 'Words that were saved.' }));
     await third.waitFor(() => third.of(`${TYPED}.receipt`).length === 2, 'the saved receipt');
-    expect(third.of(`${TYPED}.receipt`)[1]).toMatchObject({ clientMessageId: typedId(7), status: 'accepted', messageId: '2' });
+    expect(third.of(`${TYPED}.receipt`)[1]).toMatchObject({ clientMessageId: typedId(7), status: 'accepted',
+      messageId: harness.store.messages.find(message => message.text === 'Words that were saved.')?.id });
     expect(third.closedWith()).toBeUndefined();
 
     await quiet();
@@ -2820,7 +2821,9 @@ describe('Live entry: Dan stops just the typed lookup, and only that dispatched 
     expect(harness.service.received(firstCall.sessionId)).toHaveLength(toFirst);
     expect(commentary(harness, firstCall.sessionId)).toEqual([]);
     expect(commentary(harness, secondCall.sessionId)).toEqual([]);
-    expect(harness.store.messages.filter(message => message.role === 'jarvis')).toEqual([]);
+    // The replaced call's request keeps its one unfinished line; the late answer adds nothing.
+    expect(harness.store.messages.filter(message => message.role === 'jarvis'))
+      .toEqual([expect.objectContaining({ text: LIVE_INTERRUPTED_STARTED, sourceItemId: 'typed-answer:1' })]);
     // The refused write is visible, never silent, and it is the only attempt.
     expect(harness.logged('voice.live_entry.typed_answer')).toBe(1);
     // The new grant has no such lookup, whatever its epoch or id: the old turn is not its to stop.

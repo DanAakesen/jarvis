@@ -29,7 +29,7 @@ import {
 } from './live-device-stop.js';
 import { closeLiveSession, type LiveFoundryTrialPorts } from './live-foundry-trial.js';
 import {
-  createCallRecovery, holdCallPresence, loginOf, type CallPresence, type CallPresenceHold, type CallRecovery,
+  callsHere, countCall, createCallRecovery, holdCallPresence, loginOf, type CallPresence, type CallPresenceHold, type CallRecovery,
 } from '../core/call-presence.js';
 import { interruptedTurn, tellInterrupted, type LiveSpokenRequest } from './live-interrupted.js';
 import type { LiveTypedSend } from './live-spoken-words.js';
@@ -482,8 +482,11 @@ export interface LiveEntryHost {
   open(connection: LiveEntryConnection): LiveEntry;
   /** Resolves when every transport's session cleanup (`settled()`) that this host has started has finished. */
   idle(): Promise<void>;
-  /** Ends the one conversation a lost socket left open for its owner to return to, if there is one. Never rejects. */
-  endRetained(): Promise<void>;
+  /**
+   * Ends the one conversation a lost socket left open for its owner to return to, if there is one. While this server is
+   * `stopping`, one another server's recovery goes on in stays open. Never rejects.
+   */
+  endRetained(stopping?: boolean): Promise<void>;
 }
 
 export const systemLiveClock: LiveClock = {
@@ -661,13 +664,21 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
   const notices = new Set<Promise<unknown>>();
   // Presence of ended calls still being released, awaited before a recovery asks whether anything runs.
   const releases = new Set<Promise<void>>();
+  // Names this server process in the recovery record.
+  const instance = randomUUID();
+  // A recovery on another server (a deploy) goes on in this conversation, so stopping this one leaves it open.
+  const continuedElsewhere = async (owner: string, scope: string, id: string): Promise<boolean> => {
+    const record = await options.calls?.()?.records?.read(owner, scope).catch(() => undefined);
+    return record?.jarvisSessionId === id && !record.ended && record.holder !== instance;
+  };
 
-  const endRetained = async (): Promise<void> => {
+  const endRetained = async (stopping = false): Promise<void> => {
     const retained = slot.retained;
     slot.retained = undefined;
     if (!retained) return;
     await Promise.allSettled([...notices]);
     try {
+      if (stopping && await continuedElsewhere(retained.owner, retained.scope, retained.id)) return;
       await retained.store.endSession(retained.id, { allowWallClockFallback: false });
     } catch (error) {
       retained.log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
@@ -742,9 +753,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // True once a `ready` went out: the client then knows the conversation and may return to it.
     let readySent = false;
     // This call's presence among Dan's running calls, and the recovery record it keeps (#2910).
-    let presence: CallPresenceHold | Omit<CallPresenceHold, 'alone'> | undefined;
-    // A recovery's presence, which must still be alone when its grant is given.
-    let idleCheck: CallPresenceHold | undefined;
+    let presence: Pick<CallPresenceHold, 'release'> | undefined;
+    // Whether a recovery's call is still the only one of Dan's, asked again when its grant is given.
+    let idleCheck: (() => Promise<boolean>) | undefined;
     let recorded = false;
     let records = Promise.resolve();
     const recordCall = (write: (to: CallRecovery) => Promise<void>): void => {
@@ -1009,7 +1020,9 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           answerDrain = { deadline, done };
           try { await done; } finally { answerDrain = undefined; }
         }
-        await store.endSession(await conversation, { allowWallClockFallback: false });
+        const id = await conversation;
+        if (reason === 'shutdown' && await continuedElsewhere(ownerKey, scope, id)) return;
+        await store.endSession(id, { allowWallClockFallback: false });
       } catch (error) {
         log.warn({ failure: safeFailure(error) }, 'voice.live_entry.conversation_end_failed');
       }
@@ -1023,9 +1036,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Register the drain before abort or close can synchronously re-enter socketClosed and drop revocation.
       // Only a lost connection or an unreachable provider can leave this conversation open for the owner's return.
       const retain = RETAINABLE.has(reason) && !hungUp && own !== undefined && (readySent || returned);
-      // A lost connection or a service stop cuts work off, also when a return replaces a half-open call; Dan ending the call does
-      // not. Read before anything is aborted or closed, which would end it like any other work of the session.
-      const lost = !hungUp && (RETAINABLE.has(reason) || reason === 'shutdown' || (reason === 'replaced' && handedOver));
+      // A lost connection, a service stop or another call taking its place cuts work off (a stale socket is only known to be dead
+      // then); Dan ending the call does not. Read before anything is aborted or closed, which would end it like any other work
+      // of the session.
+      const lost = !hungUp && (RETAINABLE.has(reason) || reason === 'shutdown' || reason === 'replaced');
       const cutOff = lost ? tellCutOff?.(entry => entry.outcome === 'running' || entry.outcome === 'detached' || entry.outcome === 'answered', true) : undefined;
       // The reply cut off now is stored once Dan's words before it are; a call that goes on here waits for it.
       const written = lost ? cutOffSpeech?.().catch(() => undefined) : undefined;
@@ -1065,9 +1079,10 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       // Recorded before anything awaits, so a return that arrives at once finds it; the call's own grant, transport, stop link and runs
       // are closed above and are never carried over.
       if (retain) slot.retained = { ...own!, store, log };
-      // Only a deliberate end stops a recovery from going on in the conversation: a loss or a failed rejoin does not.
+      // Only Dan's own end stops a recovery from going on in the conversation: a loss, a failed rejoin or another call taking its
+      // place does not.
       const deliberate = hungUp || reason === 'end' || reason === 'hangup' || reason === 'content' || reason === 'revoked' ||
-        reason === 'invalid' || (reason === 'replaced' && !handedOver);
+        reason === 'invalid';
       if (deliberate && own) {
         const ended = own.id;
         recordCall(to => to.end(ownerKey, scope, ended));
@@ -1230,7 +1245,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // Another process may have started a call since this recovery was let in: then it is refused, not run beside it.
         let alone: boolean | undefined;
         try {
-          alone = await check.alone();
+          alone = await check();
         } catch (error) {
           log.warn({ where: 'recovery_grant', failure: safeFailure(error) }, 'voice.call_presence_failed');
         }
@@ -1250,7 +1265,7 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         if (!recorded) {
           recorded = true;
           recordCall(to => to.write(ownerKey, scope, {
-            jarvisSessionId: result.jarvisSessionId, login: loginOf(connection.ownerSessionId), ended: false,
+            jarvisSessionId: result.jarvisSessionId, login: loginOf(connection.ownerSessionId), holder: instance, ended: false,
           }));
         }
         // The session, the grant and the epoch are the broker's own, on a first connect and on every resume.
@@ -1299,6 +1314,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
       let held: CallPresenceHold | undefined;
       try {
         await Promise.allSettled([...releases]);
+        // This process's own calls count even where their lock failed or was lost.
+        if (callsHere(calls.presence!, ownerKey)) return 'call_active';
         const entered = await calls.presence!.enter(ownerKey, true);
         if (entered === 'busy') return 'call_active';
         held = entered;
@@ -1314,10 +1331,15 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             return await refuse('conversation_unavailable');
           }
         }
+        // Said before reopening, so a server stopping meanwhile leaves the conversation open.
+        await calls.records!.write(ownerKey, scope, {
+          jarvisSessionId: wanted, login: loginOf(connection.ownerSessionId), holder: instance, ended: false,
+        });
         if (!await store.reopenSession!(wanted)) return await refuse('conversation_unavailable');
         if (finished || slot.active) return await refuse('call_active');
-        presence = held;
-        idleCheck = held;
+        const uncount = countCall(calls.presence!, ownerKey);
+        presence = { release: async () => { await entered.release(); uncount(); } };
+        idleCheck = async () => callsHere(calls.presence!, ownerKey) === 1 && entered.alone();
         return undefined;
       } catch (error) {
         await held?.release().catch(() => undefined);
@@ -2026,7 +2048,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         answerDrain = undefined;
         handedOver = handover;
         finish('replaced');
-        await teardown;
+        // A return waits, so it can be told what was cut off. Another call never waits on this one's writes.
+        if (handover) await teardown;
       },
       conversation: () => own,
     };
@@ -2191,7 +2214,7 @@ export function createLiveEntryModule(options: LiveEntryModuleOptions): BackendM
         calls: options.calls ?? (() => ({ presence: app.callPresence, records: createCallRecovery(app.settingsStore) })) });
       registerLiveEntryRoute(app, host);
       // A conversation a lost connection left open for its owner is not any connection's to end, so the app's own shutdown ends it.
-      app.shutdownConnections.add(() => host.endRetained());
+      app.shutdownConnections.add(() => host.endRetained(true));
     },
   };
 }

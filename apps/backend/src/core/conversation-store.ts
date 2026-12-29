@@ -328,6 +328,7 @@ export interface ConversationStore {
     readonly text: string;
     readonly model: string | null;
     readonly language?: ConversationLanguage;
+    /** A partial reply. With `replyToTurnId`, only a `live-answer:` key takes it: the line for a Live reply a lost connection cut off. */
     readonly interrupted?: boolean;
     readonly sourceItemId?: string;
     readonly allowEndedSession?: boolean;

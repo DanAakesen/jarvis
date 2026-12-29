@@ -1,5 +1,7 @@
+import type sql from 'mssql';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConversationStore } from '../core/conversation-store.js';
+import { createConversationStore } from '../database/conversation-store.js';
 import { manualClock } from './live-foundry-fake.testkit.js';
 import { LIVE_INTERRUPTED_NOT_STARTED, LIVE_INTERRUPTED_STARTED, tellInterrupted, type LiveInterruption } from './live-interrupted.js';
 import { LIVE_SPEECH_QUIET_MS } from './live-spoken-replies.js';
@@ -21,6 +23,20 @@ const replies = (world: ParityWorld, sessionId: string) => {
 };
 const turns = (world: ParityWorld) => world.foundry.requests.filter(request => request.kind === 'turn').length;
 const arrive = () => new Promise<void>(resolve => setTimeout(resolve, 300));
+/** An action of Dan's that stays running for as long as `run` does, and the model steps that call it. */
+const slowAction = (run: () => Promise<void>) => () => [{ id: 'slow', registerRoutes: async () => {}, tools: [{
+  name: 'slow_action', description: 'Cancel the gym booking.',
+  inputSchema: { type: 'object' as const, properties: {}, additionalProperties: false },
+  execution: { defaultEffect: 'action' as const },
+  execute: async () => { await run(); return { status: 'done' }; },
+}] }];
+const act = [
+  { mcp: { tool: 'find_tools' as const, args: { query: 'gym' } } },
+  { mcp: { tool: 'call_tool' as const, args: { name: 'slow_action', arguments: {} } } },
+  { say: 'Cancelled.' }];
+/** The quiet context a call that goes on was given. */
+const appended = (live: { sideband(): Array<Record<string, unknown>> }) => live.sideband()
+  .filter(frame => frame.type === 'session.thinking.append').map(frame => JSON.parse(String(frame.content)));
 
 describe('a dropped Live call says what it cut off, once, in the same conversation', () => {
   it('a spoken request cut off by a lost socket gets one line under his words; the late answer adds nothing and a return runs nothing', async () => {
@@ -247,8 +263,39 @@ describe('a service restart keeps the one conversation', () => {
 });
 
 describe('a reply a lost connection cut off is partial, and the call that goes on knows it', () => {
-  const appended = (live: { sideband(): Array<Record<string, unknown>> }) => live.sideband()
-    .filter(frame => frame.type === 'session.thinking.append').map(frame => JSON.parse(String(frame.content)));
+  it.each(['before any tool', 'with a tool started'] as const)(
+    'a spoken request lost %s gets one unfinished reply, which the returned call and the spoken follow-up see', async when => {
+      const gate = Promise.withResolvers<void>();
+      let runs = 0;
+      const world = await createParityWorld({ live: true, continuity: true,
+        modules: slowAction(async () => { runs += 1; await gate.promise; }) });
+      world.foundry.enqueue({ steps: when === 'before any tool' ? [{ hold: 'pi' }, { say: 'Cancelled.' }] : act });
+      const live = await world.openLive();
+      live.say('Cancel the gym booking.');
+      if (when === 'before any tool') await world.foundry.reached('pi');
+      else await until(() => runs === 1, 'the action');
+      live.device.close();
+      await until(() => replies(world, live.sessionId).length === 1, 'the line');
+
+      const back = await world.openLive(live.sessionId);
+      await until(() => appended(back).length === 1, 'the quiet context');
+      expect(appended(back)[0]).toEqual({ jarvis_live_interrupted: {
+        dan: 'Cancel the gym booking.', jarvis: [LIVE_INTERRUPTED_STARTED] } });
+      world.foundry.release('pi');
+      gate.resolve();
+      await arrive();
+      // The late reply adds nothing: History holds the one reply under his words, marked unfinished.
+      expect(world.store.messages.map(message => [message.role, message.text, message.interrupted])).toEqual([
+        ['dan', 'Cancel the gym booking.', false], ['jarvis', LIVE_INTERRUPTED_STARTED, true]]);
+      expect(turns(world)).toBe(1);
+
+      world.foundry.enqueue({ steps: [{ say: 'Check it first.' }] });
+      back.say('Did that go through?');
+      await until(() => replies(world, live.sessionId).length === 2, 'the follow-up answer');
+      const sent = world.foundry.requests.filter(request => request.kind === 'turn')[1]!;
+      expect(sent.text).toContain(`Jarvis (voice, cut off): "${LIVE_INTERRUPTED_STARTED}"`);
+      expect([turns(world), runs, back.sessionId]).toEqual([2, when === 'before any tool' ? 0 : 1, live.sessionId]);
+    }, 90_000);
 
   it('before any tool: the words are stored as partial and both the returned call and PI are told, with nothing run', async () => {
     const world = await createParityWorld({ live: true, continuity: true });
@@ -305,13 +352,15 @@ describe('the lost-connection line', () => {
         { messageId: delegationId.replace(/\D/gu, ''), answerKey: 'live-answer:' + delegationId, answered: answered[delegationId] }),
       typed: [], writes: [], written, onError, ...extra,
     });
-    return { lines: addMessage.mock.calls.map(([input]) => [input.replyToTurnId, input.text]), written, onError };
+    return { lines: addMessage.mock.calls.map(([input]) => [input.replyToTurnId, input.text]), written, onError,
+      partial: addMessage.mock.calls.map(([input]) => input.interrupted) };
   };
 
   it('claims no result: what started is unconfirmed, what never started was not done', async () => {
-    const { lines, written } = await told([call('1'), call('2', { dispatched: false }), call('3', { tool: 'report_observation' }),
+    const { lines, written, partial } = await told([call('1'), call('2', { dispatched: false }), call('3', { tool: 'report_observation' }),
       call('4', { delegationId: '1', tool: 'ask_jarvis' })]);
     expect(lines).toEqual([['1', LIVE_INTERRUPTED_STARTED], ['2', LIVE_INTERRUPTED_NOT_STARTED]]);
+    expect(partial).toEqual([true, true]);
     expect(written).toHaveBeenCalledTimes(2);
     expect(LIVE_INTERRUPTED_STARTED).not.toMatch(/failed|succeeded/u);
   });
@@ -326,6 +375,25 @@ describe('the lost-connection line', () => {
     ], answered, { writes });
     release(undefined);
     expect((await pending).lines).toEqual([['2', LIVE_INTERRUPTED_STARTED]]);
+  });
+
+  it('the SQL store keeps a cut-off Live reply as that request\'s one unfinished reply, and links no other partial reply', async () => {
+    const bound: Record<string, unknown> = {};
+    let inserted = '';
+    const request = {
+      input(name: string, _type: unknown, value: unknown) { bound[name] = value; return this; },
+      async query(text: string) {
+        inserted = text;
+        return { recordset: [{ id: '9', session_id: '3', role: 'jarvis', text: bound.text, model: bound.model, at: new Date(),
+          metadata: bound.metadata, source_item_id: bound.sourceItemId, interrupted: bound.interrupted }] };
+      },
+    };
+    const store = createConversationStore({ request: () => request } as unknown as sql.ConnectionPool);
+    const line = { sessionId: '3', role: 'jarvis' as const, text: LIVE_INTERRUPTED_STARTED, model: 'pi', replyToTurnId: '1',
+      sourceItemId: `live-answer:${'a'.repeat(64)}`, interrupted: true };
+    expect(await store.addMessage(line)).toMatchObject({ id: '9', replyToTurnId: '1' });
+    expect([bound.interrupted, inserted.includes('@language, @interrupted')]).toEqual([true, true]);
+    await expect(store.addMessage({ ...line, sourceItemId: 'realtime-answer:1' })).rejects.toThrow('Invalid reply turn ID');
   });
 
   it('reports a line it could not write and still writes the others', async () => {

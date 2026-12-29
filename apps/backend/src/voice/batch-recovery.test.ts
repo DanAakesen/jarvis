@@ -1122,8 +1122,9 @@ it.each(['end', 'hangup', 'lost ack', 'deadline', 'revoke after End', 'stop', 's
     const answers = messages.filter(message => message.role === 'jarvis' && message.text.includes('(Middag)'));
     expect(answers).toHaveLength(allowed ? 1 : 0);
     if (allowed) expect(answers[0]).toMatchObject({ model: 'pi', replyToTurnId: messages[0]!.id });
-    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
-    expect(interruptedLines(world)).toBe(reason === 'socket' ? 1 : 0);
+    const cut = reason === 'socket' || reason === 'replacement';
+    if (cut) await until(() => interruptedLines(world) === 1, 'interrupted line');
+    expect(interruptedLines(world)).toBe(cut ? 1 : 0);
     expect(posts()).toBe(2);
     expect(world.foundry.requests.filter(request => request.kind !== 'warmup')).toHaveLength(1);
   }, 30_000,
@@ -1179,8 +1180,9 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['end', 'hangup', 'revo
     if (deliberate) await until(() => !!world.store.sessions[0]?.endedAt, 'answer drain ended');
     const retry = reason === 'end' || reason === 'hangup';
     expect(await readBookingAnswers(world)).toHaveLength(retry ? 1 : 0);
-    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
-    expect(interruptedLines(world)).toBe(reason === 'socket' ? 1 : 0);
+    const cut = reason === 'socket' || reason === 'replacement';
+    if (cut) await until(() => interruptedLines(world) === 1, 'interrupted line');
+    expect(interruptedLines(world)).toBe(cut ? 1 : 0);
     expect(attempts).toBe(retry ? 2 : deliberate ? 1 : 0);
     expect(posts()).toBe(2);
   }, 90_000,
@@ -1239,9 +1241,10 @@ for (const mode of ['spoken', 'typed'] as const) it.each(['socket', 'replacement
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(attempts).toBe(reason === 'stop' ? 0 : 1);
     expect(posts()).toBe(2);
-    if (reason === 'socket') await until(() => interruptedLines(world) === 1, 'interrupted line');
+    const cut = reason === 'socket' || reason === 'replacement';
+    if (cut) await until(() => interruptedLines(world) === 1, 'interrupted line');
     expect(world.store.messages.filter(m => m.role === 'jarvis').map(m => m.text))
-      .toEqual(reason === 'socket' ? [LIVE_INTERRUPTED_STARTED] : []);
+      .toEqual(cut ? [LIVE_INTERRUPTED_STARTED] : []);
     if (mode === 'typed') expect(live.outputs()).toEqual([]);
     else if (reason === 'stop') {
       expect(live.outputs()).toMatchObject([{ output: { ok: false, status: 'interrupted_after_dispatch', uncertainEffect: true } }]);

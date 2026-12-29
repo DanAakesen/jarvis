@@ -4,7 +4,8 @@ import type { SettingsStore } from './settings.js';
 /*
  * Which of Dan's calls are running, and the Live conversation a recovery may continue (#2910). A call holds its presence for as
  * long as it runs, and the database drops it when the holding process dies, so "no call is running" is read across processes and
- * never guessed from a timeout.
+ * never guessed from a timeout. Each process also counts its own calls, so one that failed to register or lost its lock is still
+ * seen where it runs.
  */
 
 export interface CallPresenceHold {
@@ -23,10 +24,30 @@ export interface CallPresence {
 
 const RETRY_MS = 5_000;
 
+const running = new WeakMap<CallPresence, Map<string, number>>();
+
+/** Counts a call of `owner` this process runs, registered or not, until the returned function is called. */
+export function countCall(presence: CallPresence, owner: string): () => void {
+  const calls = running.get(presence) ?? new Map<string, number>();
+  running.set(presence, calls);
+  const key = owner.toLowerCase();
+  calls.set(key, (calls.get(key) ?? 0) + 1);
+  let counted = true;
+  return () => {
+    if (!counted) return;
+    counted = false;
+    calls.set(key, calls.get(key)! - 1);
+  };
+}
+
+/** How many calls of `owner` this process runs on `presence`. */
+export const callsHere = (presence: CallPresence, owner: string): number => running.get(presence)?.get(owner.toLowerCase()) ?? 0;
+
 /** The presence of an ordinary call: it never delays or fails the call, and is tried again while the call runs. */
 export function holdCallPresence(
   presence: CallPresence | null | undefined, owner: string, failed: (error: unknown) => void,
 ): Pick<CallPresenceHold, 'release'> {
+  const uncount = presence ? countCall(presence, owner) : undefined;
   let held: CallPresenceHold | undefined;
   let released = false;
   let retry: NodeJS.Timeout | undefined;
@@ -52,6 +73,7 @@ export function holdCallPresence(
       const current = held;
       held = undefined;
       await current?.release().catch(failed);
+      uncount?.();
     },
   };
 }
@@ -61,6 +83,8 @@ export interface RecoverableCall {
   readonly jarvisSessionId: string;
   /** The login that held it, hashed: only the same one continues it. */
   readonly login: string;
+  /** The server process holding it, so another one's shutdown leaves it open. */
+  readonly holder: string;
   /** Dan ended it, so it is not continued. */
   readonly ended: boolean;
 }
@@ -83,8 +107,8 @@ export function createCallRecovery(settings: SettingsStore | null | undefined): 
     if (raw === undefined) return undefined;
     const value = JSON.parse(raw) as Partial<RecoverableCall> & { owner?: unknown };
     if (value.owner !== owner || typeof value.jarvisSessionId !== 'string' || typeof value.login !== 'string' ||
-        typeof value.ended !== 'boolean') return undefined;
-    return { jarvisSessionId: value.jarvisSessionId, login: value.login, ended: value.ended };
+        typeof value.holder !== 'string' || typeof value.ended !== 'boolean') return undefined;
+    return { jarvisSessionId: value.jarvisSessionId, login: value.login, holder: value.holder, ended: value.ended };
   };
   return {
     read: async (owner, scope) => parse(await settings.readInternal!(key(scope)), owner),

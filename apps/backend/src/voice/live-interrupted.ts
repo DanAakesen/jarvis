@@ -4,10 +4,11 @@ import type { LiveLedgerEntry } from './live-webrtc.js';
 import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS } from './tool-contract.js';
 
 /*
- * What a lost connection or a service stop cut off (#2910). A request that had not ended, or whose answer never reached History,
- * gets one reply under Dan's own words through the path its answer would have used, so a saved answer stays the only reply.
- * Nothing is run again. Stop answers for the work Dan stopped, and a typed message that never started keeps History's unsent
- * mark. A process that dies without stopping writes no line.
+ * What a lost connection, a service stop or another call taking its place cut off (#2910). A request that had not ended, or whose answer never reached History,
+ * gets one reply under Dan's own words through the path its answer would have used, so a saved answer stays the only reply. It is
+ * marked `interrupted`, so clients show it as unfinished rather than as the answer. Nothing is run again. Stop answers for the
+ * work Dan stopped, and a typed message that never started keeps History's unsent mark. A process that dies without stopping
+ * writes no line.
  */
 
 export const LIVE_INTERRUPTED_STARTED =
@@ -23,8 +24,7 @@ const CUT_CHARACTERS = 500;
  */
 export async function interruptedTurn(store: ConversationStore, sessionId: string): Promise<string | undefined> {
   const { messages } = await store.getHistory({ limit: 8, sessionId, excludeLiveTranscripts: true });
-  const cut = (row: (typeof messages)[number]) => row.role === 'jarvis' &&
-    (row.interrupted || row.text === LIVE_INTERRUPTED_STARTED || row.text === LIVE_INTERRUPTED_NOT_STARTED);
+  const cut = (row: (typeof messages)[number]) => row.role === 'jarvis' && row.interrupted;
   const last = [...messages].reverse().find(row => row.role === 'jarvis');
   if (!last || !cut(last)) return undefined;
   const asked = messages.find(row => row.id === last.replyToTurnId)
@@ -83,11 +83,10 @@ export function tellInterrupted(options: LiveInterruption): Promise<void> {
     if (saved || (saved === undefined && calls.every(call => call.outcome === 'answered'))) return;
     const text = calls.some(call => call.dispatched) ? LIVE_INTERRUPTED_STARTED : LIVE_INTERRUPTED_NOT_STARTED;
     const message = await store.addMessage({ sessionId, role: 'jarvis', text, model: 'pi', replyToTurnId: words.messageId,
-      sourceItemId: words.answerKey });
+      sourceItemId: words.answerKey, interrupted: true });
     if (message?.text === text) options.written();
   };
   const typed = async (messageId: string) => {
-    // A typed request is linked to one reply, so the line itself is marked as unfinished: a client does not read it as the answer.
     const result = await saveTypedAnswer(store, { owner: options.owner, sessionId, requestMessageId: messageId,
       text: LIVE_INTERRUPTED_STARTED, model: null, interrupted: true });
     if (result.status === 'stored') options.written();

@@ -1048,10 +1048,11 @@ function preferBookingReceipts(
 const DIRECT_VOICE_MODELS: ReadonlySet<string> = new Set([GPT_REALTIME_DEPLOYMENT, LIVE_TRIAL_IDENTITY.model]);
 
 function channelLabel(channel: ConversationChannel, model: string | null, interrupted = false): string {
-  // A Live reply is stored as interrupted only when a lost connection cut it off.
-  const cut = interrupted && model === LIVE_TRIAL_IDENTITY.model ? ', cut off' : '';
+  // A voice reply stored as interrupted was cut off: Live's own speech, or the line for a reply a lost connection took.
+  const cut = interrupted && channel === 'voice' && (model === null || model === 'pi' || model === LIVE_TRIAL_IDENTITY.model)
+    ? ', cut off' : '';
   if (channel === 'voice' && model !== null && DIRECT_VOICE_MODELS.has(model)) return `voice direct / ${model}${cut}`;
-  return channel;
+  return `${channel}${cut}`;
 }
 
 export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOptions): OwnerGreetingContinuity {
@@ -1198,6 +1199,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     const hasCrossSurface = recentTurns.some((message) => message.channel !== input.channel) ||
       (includeLiveVoice && input.channel !== 'voice');
     const hasRecentTools = recentTurns.some((message) => (message.toolCalls?.length ?? 0) > 0);
+    // A reply that was cut off is what a follow-up is about, even with no tool run.
+    const lastReplyCutOff = lastStoredJarvis?.channel === 'voice' && lastStoredJarvis.interrupted === true;
     const precedingJarvisAskedQuestion = Boolean(
       (includeLiveVoice && recentDirectVoice && sanitizePlainText(recentDirectVoice.text).includes('?')) ||
       recentTurns.some((message) => message.role === 'jarvis' && sanitizePlainText(message.text).includes('?')),
@@ -1216,7 +1219,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     if (
       hasPrecedingJarvisTurn &&
       !alreadyCoveredByProactiveContext &&
-      (input.includeRecentDialogue || hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion)
+      (input.includeRecentDialogue || hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion ||
+        lastReplyCutOff)
     ) {
       const voiceGuidance = input.channel === 'voice'
         ? (input.carPlay

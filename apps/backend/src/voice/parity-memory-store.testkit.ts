@@ -114,7 +114,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
         if (!rows.some(row => row.role === 'dan' && row.id === input.replyToTurnId)) return null;
         const existing = rows.find(row => row.sourceItemId === input.sourceItemId);
         if (existing) return existing.role === input.role && existing.model === input.model && existing.text === input.text &&
-          existing.replyToTurnId === input.replyToTurnId ? existing : null;
+          existing.replyToTurnId === input.replyToTurnId && existing.interrupted === (input.interrupted ?? false) ? existing : null;
       }
       const message: StoredMessage = {
         id: String(nextMessage), sessionId: input.sessionId, role: input.role, text: input.text, model: input.model,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { createMemoryCallDatabase } from '../core/call-presence.testkit.js';
 import { connectLiveDevice } from './live-entry-client.testkit.js';
+import { LIVE_INTERRUPTED_STARTED } from './live-interrupted.js';
 import { closeParityWorlds, createParityWorld, parityOwner, savePressReplies, until, type ParityWorld, type WorldOptions } from './parity-world.testkit.js';
 import { VOICE_SUBPROTOCOL } from './relay.js';
 
@@ -112,6 +113,26 @@ describe('a recovery goes on in the same conversation', () => {
     expect(next.world.store.sessions.length).toBe(sessions);
   }, 90_000);
 
+  it.each(['a dropped call it kept', 'a call it could not register'] as const)(
+    'a recovery on a newer server keeps its conversation when the older one stops with %s', async held => {
+      const database = createMemoryCallDatabase();
+      const own = database.process();
+      const older = await createParityWorld({ live: true, continuity: true, appOptions: { settingsStore: own.settings,
+        callPresence: { enter: (owner: string, onlyIfIdle: boolean) => held === 'a call it could not register'
+          ? Promise.reject(new Error('registration failed')) : own.presence.enter(owner, onlyIfIdle) } } });
+      // The older server still holds the call as dropped, or does not yet know it is gone.
+      const sessionId = held === 'a dropped call it kept' ? await dropped(older) : (await older.openLive()).sessionId;
+      const newer = await processOn(database, { restartOf: older });
+      const back = await newer.world.openLive(sessionId, true);
+      await older.app.close();
+      expect(newer.world.store.sessions.find(session => session.id === sessionId)?.endedAt).toBeNull();
+
+      newer.world.foundry.enqueue({ steps: [{ say: 'Noon.' }] });
+      back.say('What time is it?');
+      await until(() => newer.world.store.messages.some(message => message.text === 'Noon.'), 'the saved answer');
+      expect(newer.world.store.messages.find(message => message.text === 'Noon.')?.sessionId).toBe(sessionId);
+    }, 90_000);
+
   it('a recovery the provider could not serve leaves the conversation recoverable by this and a later process', async () => {
     const database = createMemoryCallDatabase();
     const host = await processOn(database);
@@ -129,6 +150,43 @@ describe('a recovery goes on in the same conversation', () => {
 });
 
 describe('a recovery never takes over', () => {
+  it('a stale phone call another device replaces is not Dan ending it: one idle Start goes on, with what was cut off', async () => {
+    const database = createMemoryCallDatabase();
+    const host = await processOn(database);
+    host.world.foundry.enqueue({ steps: [{ hold: 'pi' }, { say: 'Cancelled.' }] });
+    const phone = await host.world.openLive();
+    phone.say('Cancel the gym booking.');
+    await host.world.foundry.reached('pi');
+    phone.transcript('One moment, I am');
+    await arrive();
+    const sessionId = phone.sessionId;
+    // The phone's socket is dead, but the host has not seen it close when Windows starts a call.
+    const windows = await host.world.openLive('windows');
+    await until(() => host.world.store.messages.filter(message => message.role === 'jarvis').length === 2, 'what was cut off');
+    host.world.foundry.release('pi');
+    for (const recover of [false, true, false, true]) {
+      expect((await offer(host.world, sessionId, 'iphone', recover)).answer).toBe(recover ? 'call_active' : 'conversation_unavailable');
+    }
+    expect(windows.device.state()).toBe('live');
+    await windows.end();
+    await until(() => database.running() === 0, 'the other call released');
+
+    const back = await host.world.openLive(sessionId, true);
+    expect(back.sessionId).toBe(sessionId);
+    await until(() => back.sideband().some(frame => frame.type === 'session.thinking.append'), 'the quiet context');
+    await arrive();
+    expect(host.world.store.messages.filter(message => message.sessionId === sessionId)
+      .map(message => [message.role, message.text, message.interrupted]).sort()).toEqual([
+      ['dan', 'Cancel the gym booking.', false],
+      ['jarvis', LIVE_INTERRUPTED_STARTED, true],
+      ['jarvis', 'One moment, I am', true],
+    ].sort());
+    expect(turns(host.world)).toBe(1);
+
+    await back.end();
+    await arrive();
+    expect((await offer(host.world, sessionId)).answer).toBe('conversation_unavailable');
+  }, 90_000);
   it.each(['a Windows Live call here', 'a Windows Live call on another process', 'a Windows Realtime call'] as const)(
     'refuses while %s runs, leaves it running, and works once it ended', async which => {
       const database = createMemoryCallDatabase();
@@ -148,6 +206,28 @@ describe('a recovery never takes over', () => {
       await other.end();
       await until(() => database.running() === 0, 'the other call released');
       expect((await offer(tried, sessionId)).answer).toBe('ready');
+    }, 90_000);
+
+  it.each(['a Windows Live call', 'a Windows Realtime call'] as const)(
+    '%s on this server that could not register is not read as idle', async which => {
+      const database = createMemoryCallDatabase();
+      const own = database.process();
+      let registering = true;
+      const world = await createParityWorld({ live: true, continuity: true, appOptions: {
+        settingsStore: own.settings,
+        callPresence: {
+          enter: (owner: string, onlyIfIdle: boolean) => registering || onlyIfIdle
+            ? own.presence.enter(owner, onlyIfIdle) : Promise.reject(new Error('registration failed')),
+        },
+      } });
+      const sessionId = await dropped(world);
+      await until(() => database.running() === 0, 'the dropped call released');
+      registering = false;
+      const other = which === 'a Windows Realtime call' ? await world.openVoice({ scope: 'windows' }) : await world.openLive('windows');
+      expect([(await offer(world, sessionId)).answer, database.running()]).toEqual(['call_active', 0]);
+      await other.end();
+      await arrive();
+      expect((await offer(world, sessionId)).answer).toBe('ready');
     }, 90_000);
 
   it('says the conversation is unavailable only once no call runs', async () => {
