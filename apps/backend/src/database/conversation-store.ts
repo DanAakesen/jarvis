@@ -1296,7 +1296,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,
-            CONVERT(varchar(20), tc.task_id) AS task_id,
+            CONVERT(varchar(20), COALESCE(tc.task_id, created.id)) AS task_id,
             CAST(CASE WHEN tc.outcome IN (N'error', N'ok') AND EXISTS (
               SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result ELSE N'{}' END)
               WHERE [key] = N'outcomeUnknown' AND [type] = 3 AND [value] = N'true'
@@ -1314,6 +1314,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
               ELSE NULL END AS status
           FROM dbo.tool_calls AS tc
           INNER JOIN @history AS h ON h.id = tc.message_id
+          -- Nothing writes tool_calls.task_id. A confirmed create_task still proves its task: the one it returned, which the
+          -- task store saved as created from this same message.
+          -- The tool test inside each CASE keeps these parses off every other tool's result, which can be large.
+          LEFT JOIN dbo.tasks AS created ON tc.tool = N'create_task' AND tc.outcome = N'ok'
+            AND created.origin_message_id = tc.message_id
+            AND created.id = TRY_CONVERT(bigint, CASE WHEN tc.tool = N'create_task' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.task.id') END)
+            AND CASE WHEN tc.tool = N'create_task' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.outcomeUnknown') END IS NULL
           ORDER BY tc.message_id, tc.id;
 
           SELECT CONVERT(varchar(20), ca.message_id) AS message_id,

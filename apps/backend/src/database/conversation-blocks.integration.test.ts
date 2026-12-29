@@ -15,6 +15,7 @@ import { consumeDraft } from './conversation-drafts.js';
 import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
 import { WorkspaceHtmlArtifactStore } from './workspace-html-artifact-store.js';
 import { createToolCallStore } from './tool-call-store.js';
+import { createTaskStore } from './task-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
@@ -3193,4 +3194,49 @@ describe('one Send, Steer or typed Voice press, named by its client ID, on SQL S
       expect(await objects(connection)).toEqual({ receipts: expect.any(Number), sentRevision: 4, handoff: 4, handoffRun: -1 });
     });
   });
+});
+
+it('links History only to the task a confirmed create_task made from that same message', async () => {
+  const store = createConversationStore(pool);
+  const calls = createToolCallStore(pool);
+  const tasks = createTaskStore(pool, { publish: () => {} });
+  const project = (await pool.request().input('repo', sql.NVarChar(140), `owner/links-${randomUUID()}`).query<{ id: string }>(
+    `INSERT dbo.projects (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
+     OUTPUT CONVERT(varchar(20), INSERTED.id) AS id VALUES (N'Links', @repo, N'main', N'codex', N'deliver_pr', N'1x2', N'node')`)).recordset[0]!.id;
+  const chat = await store.createSession({ channel: 'chat', language: 'en' });
+  const voice = await store.createSession({ channel: 'voice', language: 'en' });
+  const say = async (sessionId: string) => (await store.addMessage({ sessionId, role: 'dan', text: 'Make tasks', model: null }))!.id;
+  const first = await say(chat.id);
+  const second = await say(voice.id);
+  const made = async (originMessageId: string, title: string) =>
+    (await tasks.create({ projectId: project, title, request: title, source: 'chat', originMessageId }))!.id;
+  const lake = await made(first, 'Lake');
+  const boat = await made(first, 'Boat');
+  const tent = await made(second, 'Tent');
+  const result = (id: string) => ({ task: { id, title: 'Made' }, issue: { number: 7 } });
+  const record = (messageId: string, tool: string, value: unknown, outcome: 'ok' | 'error' | 'refused' = 'ok') =>
+    calls.record({ messageId, tool, arguments: {}, result: value, outcome });
+
+  await record(first, 'create_task', result(lake));
+  await record(first, 'create_task', result(boat));
+  // Nothing below proves a task: a failure, an unknown result, another message's task, no such task, an issue number,
+  // a redacted result and other tools.
+  await record(first, 'create_task', { error: 'The issue was created, but its task could not be queued.', outcomeUnknown: true }, 'error');
+  await record(first, 'create_task', result(lake), 'error');
+  await record(first, 'create_task', { ...result(lake), outcomeUnknown: true });
+  await record(first, 'create_task', result(tent));
+  await record(first, 'create_task', result('999999999'));
+  await record(first, 'create_task', { issue: { number: Number(lake) } });
+  await record(first, 'create_task', { redacted: true });
+  await record(first, 'vault_task_create', result(lake));
+  await record(first, 'set_task_model', result(lake));
+  await record(second, 'create_task', result(tent));
+
+  const linked = async (sessionId: string) =>
+    (await store.getHistory({ sessionId, limit: 10 })).messages[0]!.toolCalls.map(call => call.taskId);
+  expect(await linked(chat.id)).toEqual([lake, boat, null, null, null, null, null, null, null, null, null]);
+  expect(await linked(voice.id)).toEqual([tent]);
+  // Read from stored evidence: no row was rewritten.
+  expect((await pool.request().input('first', sql.BigInt, BigInt(first)).input('second', sql.BigInt, BigInt(second)).query<{ rows: number }>(
+    'SELECT COUNT(*) AS rows FROM dbo.tool_calls WHERE message_id IN (@first, @second) AND task_id IS NOT NULL')).recordset[0]!.rows).toBe(0);
 });
