@@ -66,6 +66,9 @@ public sealed record WindowTextResult(
 public interface IWindowCaptureProvider
 {
     WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false);
+    // A second picture, only to compare with the first one, taken around the tabs that one held.
+    WindowCaptureFrame? Recapture(Func<bool> heldTabs, CancellationToken cancellationToken) =>
+        Capture(cancellationToken);
     // The same window, read as words on this PC. Its frame carries no picture.
     (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(CancellationToken cancellationToken);
     void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
@@ -181,7 +184,14 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             if (snapshot.Ocr == "truncated" && !MatchesLabel(before.Words!, x, y, expectedLabel) ||
                 snapshot.Ocr == "unavailable" && !string.IsNullOrEmpty(expectedLabel))
                 throw new WindowCaptureRefusedException("stale");
-            var current = provider.Capture(cancellationToken) ?? throw new WindowCaptureRefusedException("stale");
+            // The click is checked against the tabs the first picture held, so those are asked around the second one
+            // instead of searching the window again, which takes longest where it cannot finish.
+            var held = before.SameTabs;
+            if (held?.Invoke() == false) throw new WindowCaptureRefusedException("stale");
+            var current = (held is null
+                    ? provider.Capture(cancellationToken)
+                    : provider.Recapture(held, cancellationToken)) ??
+                throw new WindowCaptureRefusedException("stale");
             try
             {
                 if (before.Identity != current.Identity || before.WindowId != current.WindowId ||

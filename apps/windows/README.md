@@ -56,6 +56,9 @@ helper then confirms that window before and after finding its app, and answers w
 `application` and no `elements`. That id takes no input, and the earlier snapshot is dropped as a reading would drop
 it; a picture stays valid. Chrome, a command without a `windowId` and an older helper read the whole window.
 
+`click_point` takes a second picture to compare with the first. Both are checked against the tabs held for the first,
+so the window is not searched for them again.
+
 A frozen app can hold a reading for as long as it stays frozen. Stop, or the 14-second command limit, ends the command
 at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. That window is not read
 again until it answers, and at most four frozen windows are waited on; other windows work as usual.

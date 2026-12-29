@@ -311,9 +311,15 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return dispatcher.InvokeRequired ? (T)dispatcher.Invoke((Func<T>)InvokeAction)! : InvokeAction();
     }
 
-    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+        TakePicture(cancellationToken, withText, heldTabs: null);
+
+    public WindowCaptureFrame? Recapture(Func<bool> heldTabs, CancellationToken cancellationToken) =>
+        TakePicture(cancellationToken, withText: false, heldTabs);
+
+    private WindowCaptureFrame TakePicture(CancellationToken cancellationToken, bool withText, Func<bool>? heldTabs)
     {
-        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken, heldTabs);
         using var picture = source;
         var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
 
@@ -379,7 +385,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // The front window at full size as it draws itself, refused while a secret field has the focus. The caller
     // disposes the picture.
     private (IntPtr Handle, NativeRect Rect, uint LastInput, Bitmap Picture, Func<bool>? SameTabs) PictureFrontWindow(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<bool>? heldTabs = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
@@ -400,7 +406,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         try
         {
             var sameTabs = WindowCaptureExecutor.PictureWithTabs(
-                () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
+                () => heldTabs ?? WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
                 () => picture = WindowPicture.Take(handle, new Rectangle(rect.Left, rect.Top, width, height),
                         ShownWindows(), this, OwnDrawing) ??
                     throw new WindowCaptureRefusedException("failed"));

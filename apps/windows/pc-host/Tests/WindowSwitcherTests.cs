@@ -2599,12 +2599,19 @@ public sealed partial class WindowSwitcherTests
         // What happens to the window between the reading of its tabs and the end of its picture.
         public Action WhilePictured { get; init; } = () => { };
 
-        private Func<bool>? HoldTabs(CancellationToken cancellationToken) => Tabs is null ? null : ShownTab.Hold(
-            new FakeTabbedWindow(() => desktop.Describe(Editor.Handle)?.Title ?? "")
-            {
-                IsChromium = Application == "chrome",
-            },
-            Tabs, cancellationToken);
+        // How often the window was searched for its tabs.
+        public int Searches { get; private set; }
+
+        private Func<bool>? HoldTabs(CancellationToken cancellationToken)
+        {
+            Searches++;
+            return Tabs is null ? null : ShownTab.Hold(
+                new FakeTabbedWindow(() => desktop.Describe(Editor.Handle)?.Title ?? "")
+                {
+                    IsChromium = Application == "chrome",
+                },
+                Tabs, cancellationToken);
+        }
 
         public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
             WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
@@ -2634,7 +2641,13 @@ public sealed partial class WindowSwitcherTests
         public bool HoldsText(UiAutomationControl control) => Field is { } field
             ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
             : ExistingText || Selection;
-        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+            Picture(() => HoldTabs(cancellationToken), withText);
+
+        public WindowCaptureFrame? Recapture(Func<bool> heldTabs, CancellationToken cancellationToken) =>
+            Picture(() => heldTabs, withText: false);
+
+        private WindowCaptureFrame Picture(Func<Func<bool>?> holdTabs, bool withText)
         {
             using var picture = new Bitmap(400, 300);
             using var png = new MemoryStream();
@@ -2643,7 +2656,7 @@ public sealed partial class WindowSwitcherTests
             picture.SetPixel(320, 55, Clock);
             picture.Save(png, ImageFormat.Png);
             return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
-                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured), _pointer.LastInput,
+                WindowCaptureExecutor.PictureWithTabs(holdTabs, WhilePictured), _pointer.LastInput,
                 withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
                     new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
                 withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
@@ -2867,6 +2880,50 @@ public sealed partial class WindowSwitcherTests
         var result = reply.RootElement.GetProperty("result");
         Assert.Equal(png, result.GetProperty("png").GetBytesFromBase64());
         Assert.Equal(100, result.GetProperty("words").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("nothing", 1, null)]
+    [InlineData("switched before the click", 1, "stale")]
+    [InlineData("switched back during the second picture", 1, "stale")]
+    [InlineData("switched during the second picture", 1, "stale")]
+    [InlineData("stopped during the second picture", 1, null)]
+    // Nothing was held, so the window is looked at again as before.
+    [InlineData("no tabs", 2, null)]
+    public async Task VisionClick_ChecksItsSecondPictureAgainstTheTabsTheFirstOneHeld(
+        string change, int searches, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        var sent = 0;
+        var during = () => { };
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Tabs = change == "no tabs" ? null : new(children: [first, second]), Application = "chrome",
+            WhilePictured = () => during(),
+        };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        using var stop = new CancellationTokenSource();
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop.Token);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }))
+            .GetProperty("SnapshotId").GetString();
+        void Switch() => (first.Selected, second.Selected) = (false, true);
+        if (change == "switched before the click") Switch();
+        else if (change == "switched back during the second picture")
+        {
+            Switch();
+            during = () => (first.Selected, second.Selected) = (true, false);
+        }
+        else if (change == "switched during the second picture") during = Switch;
+        else if (change == "stopped during the second picture") during = stop.Cancel;
+
+        var ended = await Record.ExceptionAsync(
+            () => Run("click_point", new { snapshotId, x = 10, y = 20, confirmed = false }));
+
+        if (change == "stopped during the second picture") Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as WindowCaptureRefusedException)?.Code);
+        Assert.Equal((searches, ended is null ? 1 : 0), (input.Searches, sent));
     }
 
     [Theory]
