@@ -43,10 +43,13 @@ export function countCall(presence: CallPresence, owner: string): () => void {
 /** How many calls of `owner` this process runs on `presence`. */
 export const callsHere = (presence: CallPresence, owner: string): number => running.get(presence)?.get(owner.toLowerCase()) ?? 0;
 
-/** The presence of an ordinary call: it never delays or fails the call, and is tried again while the call runs. */
+/**
+ * The presence of an ordinary call: it never delays or fails the call, and is tried again while the call runs. Its `alone` counts
+ * this process's calls too, and rejects until the call is registered.
+ */
 export function holdCallPresence(
   presence: CallPresence | null | undefined, owner: string, failed: (error: unknown) => void,
-): Pick<CallPresenceHold, 'release'> {
+): CallPresenceHold {
   const uncount = presence ? countCall(presence, owner) : undefined;
   let held: CallPresenceHold | undefined;
   let released = false;
@@ -66,6 +69,11 @@ export function holdCallPresence(
   };
   if (presence) enter(presence);
   return {
+    async alone() {
+      await entering;
+      if (!held) throw new Error('Call presence not registered');
+      return callsHere(presence!, owner) === 1 && held.alone();
+    },
     async release() {
       released = true;
       clearTimeout(retry);

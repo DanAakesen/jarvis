@@ -47,14 +47,19 @@ async function offer(...args: Parameters<typeof sendOffer>) {
     ready: device.of('jarvis.live.ready')[0] as { jarvisSessionId: string } | undefined };
 }
 
-/** A process whose next idle entry, or its grant-time check, waits until opened. */
-function gatedPresence(database: ReturnType<typeof createMemoryCallDatabase>, at: 'entry' | 'grant') {
+/** A process whose next idle entry, or a later `alone` proof (`skip` of them pass first), waits until opened. */
+function gatedPresence(database: ReturnType<typeof createMemoryCallDatabase>, at: 'entry' | 'alone') {
   const own = database.process();
   const reached = Promise.withResolvers<void>();
   const open = Promise.withResolvers<void>();
   let armed = false;
+  let skipped = 0;
   const wait = async () => {
     if (!armed) return;
+    if (skipped > 0) {
+      skipped -= 1;
+      return;
+    }
     armed = false;
     reached.resolve();
     await open.promise;
@@ -63,11 +68,12 @@ function gatedPresence(database: ReturnType<typeof createMemoryCallDatabase>, at
     async enter(owner, onlyIfIdle) {
       if (onlyIfIdle && at === 'entry') await wait();
       const held = await own.presence.enter(owner, onlyIfIdle);
-      if (held === 'busy' || !onlyIfIdle || at !== 'grant') return held;
+      if (held === 'busy' || at !== 'alone') return held;
       return { release: () => held.release(), alone: async () => { await wait(); return held.alone(); } };
     },
   };
-  return { own, presence, reached: reached.promise, open: () => open.resolve(), arm: () => { armed = true; } };
+  return { own, presence, reached: reached.promise, open: () => open.resolve(),
+    arm: (skip = 0) => { armed = true; skipped = skip; } };
 }
 
 /** An iPhone call whose socket dropped, so its conversation is left open for Dan. */
@@ -363,7 +369,7 @@ describe('a return without `onlyIfIdle`, the released phone\'s first ask, never 
   const open = (world: ParityWorld, sessionId: string) => world.store.sessions.find(session => session.id === sessionId)?.endedAt === null;
 
   /** A kept phone conversation on a host whose next idle proof waits at the gate. */
-  async function keptBehindGate(at: 'entry' | 'grant') {
+  async function keptBehindGate(at: 'entry' | 'alone') {
     const database = createMemoryCallDatabase();
     const gate = gatedPresence(database, at);
     const world = await createParityWorld({ live: true, continuity: true,
@@ -399,7 +405,7 @@ describe('a return without `onlyIfIdle`, the released phone\'s first ask, never 
     }, 90_000);
 
   it('is refused at the grant when a call starts elsewhere meanwhile, and keeps the conversation', async () => {
-    const { database, gate, world, sessionId } = await keptBehindGate('grant');
+    const { database, gate, world, sessionId } = await keptBehindGate('alone');
     const device = await sendOffer(world, sessionId, 'iphone', false);
     await gate.reached;
     const elsewhere = database.process();
@@ -451,5 +457,96 @@ describe('a return without `onlyIfIdle`, the released phone\'s first ask, never 
     await until(() => database.running() === 0, 'nothing held');
     expect((await plain(world, sessionId)).answer).toBe('conversation_unavailable');
     expect((await offer(world, sessionId)).answer).toBe('conversation_unavailable');
+  }, 90_000);
+});
+
+describe('a return to a call still half open replaces it only while it is the sole call', () => {
+  const open = (world: ParityWorld, sessionId: string) => world.store.sessions.find(session => session.id === sessionId)?.endedAt === null;
+
+  /** An iPhone call whose network went without the host seeing its socket close, on a host with a shared database. */
+  async function halfOpen() {
+    const database = createMemoryCallDatabase();
+    const gate = gatedPresence(database, 'alone');
+    const world = await createParityWorld({ live: true, continuity: true,
+      appOptions: { callPresence: gate.presence, settingsStore: gate.own.settings } });
+    const phone = await world.openLive();
+    await until(() => database.running() === 1, 'the phone registered');
+    return { database, gate, world, phone, sessionId: phone.sessionId };
+  }
+
+  it.each([
+    ['a Windows Realtime call here', false], ['a Windows Realtime call here', true],
+    ['a call on another server', false], ['a call on another server', true],
+  ] as const)('beside %s is refused and leaves both calls, then replaces alone (onlyIfIdle %s)', async (which, recover) => {
+    const { database, world, phone, sessionId } = await halfOpen();
+    const voice = which === 'a Windows Realtime call here' ? await world.openVoice({ scope: 'windows' }) : undefined;
+    const elsewhere = voice ? undefined : await database.process().presence.enter(parityOwner, false);
+    await until(() => database.running() === 2, 'both calls registered');
+    const sessions = world.store.sessions.length;
+
+    expect((await offer(world, sessionId, 'iphone', recover)).answer).toBe('call_active');
+    expect([phone.device.state(), open(world, sessionId), database.running()]).toEqual(['live', true, 2]);
+    expect(voice?.received.filter(event => event.type === 'jarvis.session.ended' || event.type === 'jarvis.session.failed') ?? [])
+      .toEqual([]);
+
+    await voice?.end();
+    if (elsewhere !== 'busy') await elsewhere?.release();
+    await until(() => database.running() === 1, 'only the half-open call');
+    const back = await offer(world, sessionId, 'iphone', recover);
+    expect([back.answer, back.ready?.jarvisSessionId, world.store.sessions.length]).toEqual(['ready', sessionId, sessions]);
+    await until(() => database.running() === 1, 'the old call let go');
+    expect(phone.device.of('jarvis.live.ended')[0]).toMatchObject({ reason: 'replaced' });
+  }, 90_000);
+
+  it('a call another server starts while it connects stops the return, keeping the conversation', async () => {
+    const { database, gate, world, sessionId } = await halfOpen();
+    gate.arm(1);
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    const elsewhere = database.process();
+    await elsewhere.presence.enter(parityOwner, false);
+    gate.open();
+    await until(() => device.of('jarvis.live.refused').length > 0, 'the refusal');
+    expect(device.of('jarvis.live.refused')[0]).toMatchObject({ reason: 'call_active' });
+    expect(device.of('jarvis.live.ready')).toEqual([]);
+    await until(() => database.running() === 1, 'only the other call');
+    elsewhere.kill();
+    const back = await offer(world, sessionId, 'iphone', false);
+    expect([back.answer, back.ready?.jarvisSessionId, open(world, sessionId)]).toEqual(['ready', sessionId, true]);
+  }, 90_000);
+
+  it('a socket seen to close while it asks is returned to as a kept conversation', async () => {
+    const { database, gate, world, phone, sessionId } = await halfOpen();
+    gate.arm();
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    phone.device.close();
+    await arrive();
+    gate.open();
+    await until(() => device.of('jarvis.live.ready').length > 0, 'the return');
+    expect(device.of('jarvis.live.ready')[0]).toMatchObject({ jarvisSessionId: sessionId });
+    await until(() => database.running() === 1, 'one call');
+  }, 90_000);
+
+  it('Dan\'s End while it asks ends the call and its conversation', async () => {
+    const { database, gate, world, phone, sessionId } = await halfOpen();
+    gate.arm();
+    const device = await sendOffer(world, sessionId, 'iphone', false);
+    await gate.reached;
+    device.end();
+    await arrive();
+    gate.open();
+    await until(() => phone.device.of('jarvis.live.ended').length > 0, 'the old call ended');
+    await until(() => !open(world, sessionId) && database.running() === 0, 'the conversation ended');
+    expect((await offer(world, sessionId)).answer).toBe('conversation_unavailable');
+  }, 90_000);
+
+  it('is refused while running calls cannot be read, and the half-open call stays', async () => {
+    const { database, world, phone, sessionId } = await halfOpen();
+    database.state.down = true;
+    expect((await offer(world, sessionId, 'iphone', false)).answer).toBe('call_state_unknown');
+    expect(phone.device.state()).toBe('live');
+    database.state.down = false;
+    expect((await offer(world, sessionId, 'iphone', false)).answer).toBe('ready');
   }, 90_000);
 });

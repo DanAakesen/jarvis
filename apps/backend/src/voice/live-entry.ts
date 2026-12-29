@@ -647,6 +647,10 @@ interface RetainedConversation extends LiveConversationRef {
 interface ActiveCall {
   /** Ends the call. With `handover` the conversation is not ended: the caller takes it over. */
   replace(handover?: boolean): Promise<void>;
+  /** Ends it as Dan's own End does. */
+  end(): void;
+  /** Whether no other call of Dan's runs, here or on another server; rejects when that cannot be established. */
+  alone(): Promise<boolean>;
   conversation(): LiveConversationRef | undefined;
 }
 
@@ -753,9 +757,16 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
     // True once a `ready` went out: the client then knows the conversation and may return to it.
     let readySent = false;
     // This call's presence among Dan's running calls, and the recovery record it keeps (#2910).
-    let presence: Pick<CallPresenceHold, 'release'> | undefined;
-    // Whether a recovery's call is still the only one of Dan's, asked again when its grant is given.
+    let presence: CallPresenceHold | undefined;
+    // Whether a return's call is still the only one of Dan's, asked again when its grant is given.
     let idleCheck: (() => Promise<boolean>) | undefined;
+    // Whether no call of Dan's runs beside this one, once the calls ended here have let go.
+    const soleCall = async (): Promise<boolean> => {
+      const held = presence;
+      await Promise.allSettled([...releases]);
+      if (!held) throw new Error('Call presence lost');
+      return held.alone();
+    };
     // The conversation a return under way has proven to be this login's, and whether Dan ended this entry: his End during the
     // proof ends it.
     let proven: string | undefined;
@@ -1350,8 +1361,11 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // A new call here that ran meanwhile ended what was kept.
         if (retained && slot.retained !== kept) return await refuse('conversation_unavailable');
         const uncount = countCall(calls.presence!, ownerKey);
-        presence = { release: async () => { await entered.release(); uncount(); } };
-        idleCheck = async () => callsHere(calls.presence!, ownerKey) === 1 && entered.alone();
+        presence = {
+          alone: async () => callsHere(calls.presence!, ownerKey) === 1 && entered.alone(),
+          release: async () => { await entered.release(); uncount(); },
+        };
+        idleCheck = soleCall;
         return undefined;
       } catch (error) {
         await held?.release().catch(() => undefined);
@@ -1442,9 +1456,35 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
             return;
           }
         }
-        const source = wanted === undefined ? undefined : claimReturn(wanted);
-        // A return to a call still half open replaces it. Any other one proves first that no call of Dan's runs, where that can be
-        // read, so a call elsewhere, as Windows Voice, is never joined by a second one.
+        let source = wanted === undefined ? undefined : claimReturn(wanted);
+        // A call still half open is replaced only while it is Dan's sole call, so a return never joins one begun since its socket
+        // was lost, as Windows `/voice`. Its own shared lock is the one left out, so calls on other servers count.
+        if (wanted !== undefined && source === 'active' && canRecover()) {
+          const previous = slot.active!;
+          let refusal: 'call_active' | 'call_state_unknown' | undefined;
+          try {
+            if (!await previous.alone()) refusal = 'call_active';
+          } catch (error) {
+            log.warn({ where: 'recovery', failure: safeFailure(error) }, 'voice.call_presence_failed');
+            refusal = 'call_state_unknown';
+          }
+          if (finished) {
+            // Dan's End while it asked ends the call he was returning to, and its conversation.
+            if (closedByDan) {
+              previous.end();
+              await giveUp(wanted);
+            }
+            return;
+          }
+          // It may have been seen to close meanwhile, and is then returned to as a kept one.
+          source = claimReturn(wanted);
+          if (source === 'active' && refusal) {
+            denyReturn(refusal);
+            return;
+          }
+        }
+        // Any other return proves first that no call of Dan's runs, where that can be read, so a call elsewhere is never joined by a
+        // second one.
         if (wanted !== undefined && source !== 'active' && (onlyIfIdle || (source === 'retained' && canRecover()))) {
           let refusal = await claimIdle(wanted, source === 'retained');
           if (finished) {
@@ -1478,6 +1518,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
           error => log.warn({ where: 'live', failure: safeFailure(error) }, 'voice.call_presence_failed'));
         if (previous) await previous.replace(source === 'active');
         if (finished) return;
+        // Checked again at the grant: a call may have begun elsewhere since.
+        if (source === 'active' && canRecover()) idleCheck = soleCall;
         // A recovery is a new call: a conversation another device left open does not outlive it either.
         if (onlyIfIdle && source === undefined) await endRetained();
         if (finished) return;
@@ -2078,6 +2120,8 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         // A return waits, so it can be told what was cut off. Another call never waits on this one's writes.
         if (handover) await teardown;
       },
+      end() { finish('end'); },
+      alone: soleCall,
       conversation: () => own,
     };
 
