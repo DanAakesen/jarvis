@@ -554,6 +554,8 @@ private final class JarvisGateModel: ObservableObject {
         JarvisComposition.setAccountAccessSuspended(true)
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
+        // Before anything can fail: a sign-out always forgets the Live conversation, unlike a lapsed session.
+        VoiceLiveRecovery().save(nil)
         defer { isSigningOut = false }
         presentation = .loading
         refreshOverlay()
@@ -568,7 +570,6 @@ private final class JarvisGateModel: ObservableObject {
             JarvisNativeAppearance.shared.resetSession()
             JarvisSharedChatDraft.clearAccount()
             JarvisTrainingLocalData.clear()
-            VoiceLiveRecovery().save(nil)
             JarvisSharedNotes.shared.resetSession()
             await JarvisAppCache.clear()
             contentEpoch += 1

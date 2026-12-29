@@ -398,8 +398,8 @@ public final class LivePeerSession {
     private let typedOwner: String?
     // The signed-in session the press scope is made under. Without it no press has a scope, so none can be matched.
     private let typedOwnerEpoch: Int?
-    // The conversation kept past this process, for a relaunched app.
-    private let recovery: VoiceLiveRecovery?
+    // The conversation kept past this process, for a relaunched app. Nil once the call may no longer change it.
+    private var recovery: VoiceLiveRecovery?
     private var typedDraft = LiveTypedComposer()
     // The press most recently sent: the one the core is waiting on while `typed.isSending`.
     private var typedLastSubmitted: String?
@@ -1159,6 +1159,10 @@ public final class LivePeerSession {
         endOffered = true
         offerTypedHandoff(for: knownSession)
     }
+
+    /// The call is being shut down without Dan ending it (access was lost): what is saved stays as it is, and nothing
+    /// this session does or hears later changes it.
+    public func stopSavingConversation() { recovery = nil }
 
     /// The host dropped the call it was keeping for a return (a stopping service): the words go to Chat now, and Dan's
     /// next start still asks for this conversation.
