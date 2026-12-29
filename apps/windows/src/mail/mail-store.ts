@@ -149,7 +149,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
   // The message the open conversation was last asked for, which is part of its cache key.
   let openedAt: string | undefined;
   // The conversation Dan opened and has not seen loaded yet, with the list he opened it from: it is marked read once when that load lands (`readOpened`).
-  let wanted: { id: string; folder: string; labelId?: string } | null = null;
+  type Opening = { id: string; folder: string; labelId?: string };
+  let wanted: Opening | null = null, openedFrom: Opening | null = null;
   // One change at a time per conversation, in the order asked. `latest` tells a finished change whether a later one waits behind it,
   // and `handoff` gives that one the revision it was answered with, or says that a quiet mark did not happen.
   const queue = new Map<string, Promise<void>>(), latest = new Map<string, number>(), handoff = new Map<string, { revision?: string; stillUnread?: { row: boolean } }>();
@@ -163,7 +164,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     void done.then(() => { for (const id of ids) if (queue.get(id) === done) { queue.delete(id); latest.delete(id); handoff.delete(id); } });
     return job;
   }
-  const forgetChanges = () => { wanted = null; queue.clear(); latest.clear(); handoff.clear(); };
+  const forgetChanges = () => { wanted = openedFrom = null; queue.clear(); latest.clear(); handoff.clear(); };
   const freshRead = (id: string) => adapter.current ? adapter.current(id) : adapter.detail(id);
   const seenOf = (t: Thread): Seen => ({ messageIds: state.detail?.thread.threadId === t.threadId ? [...state.detail.messages.map(m => m.messageId), t.messageId] : null, messageId: t.messageId, count: t.count });
   const shownIds = () => new Set(visibleItems(state).map(t => t.threadId));
@@ -207,7 +208,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     refreshing = read; refreshingId = threadId;
   }
   /** The revision each change names, read from Gmail again when a change before it did not answer with one. Throws rather than let a change reach a message the person had not seen. */
-  async function revisionsFor(known: Thread[], seen: Map<string, Seen>, account: string | null): Promise<Map<string, string> | null> {
+  async function revisionsFor(known: Thread[], seen: Map<string, Seen>, account: string | null, onRead?: (read: Detail) => void): Promise<Map<string, string> | null> {
     const revisions = new Map<string, string>();
     for (const t of known) {
       const id = t.threadId, passed = handoff.get(id);
@@ -225,6 +226,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       try {
         if (damaged) throw damaged;
         const read = await freshRead(id);
+        onRead?.(read);
         if (!sameMessages(read, seen.get(id)!)) throw new Error(changedWords);
         revision = read.thread.revision;
       } catch (error) {
@@ -266,8 +268,9 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     const { folder, labelId } = wanted;
     wanted = null;
     const detail = state.detail, account = state.accountId;
-    // Only a message unread in the list he opened it from counts, so a row shown as read never clears one in Archive, Trash or Spam.
-    if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread || !unreadIn(detail.messages.map(m => m.labelIds), folder, labelId)) return;
+    // Only a message unread in the list he opened it from counts, the service's rule for its rows, so one elsewhere stays unread.
+    const unreadHere = (d: Detail) => unreadIn(d.messages.map(m => m.labelIds), folder, labelId);
+    if (read.saved || !account || !state.status?.capabilities.modify || state.openId !== id || detail?.thread.threadId !== id || !detail.thread.unread || !unreadHere(detail)) return;
     const known = detail.thread, seen = new Map([[id, seenOf(known)]]);
     // Home can open from another list than the one here, so a refused mark restores only what this row showed.
     const rowUnread = state.items.find(x => x.threadId === id)?.unread ?? false;
@@ -286,10 +289,23 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
       if (account !== state.accountId) return;
       let result: ActionResult | null = null;
       try {
-        const revisions = await revisionsFor([known], seen, account);
+        const now: { read?: Detail } = {};
+        const revisions = await revisionsFor([known], seen, account, d => { now.read = d; });
         if (!revisions) return;
+        let revision = revisions.get(id)!;
+        // Anything that moved since the read that showed the unread message is read again before the mark.
+        if (!now.read && revision !== known.revision) now.read = await freshRead(id);
+        if (account !== state.accountId) return;
+        if (now.read) {
+          if (!unreadHere(now.read) || !sameMessages(now.read, seen.get(id)!)) {
+            // Show what the service holds, not the optimistic read.
+            if (state.openId === id) landDetail(now.read, id, confirmed.epoch); else void api.sync();
+            return;
+          }
+          revision = now.read.thread.revision;
+        }
         cache.changed(account, id);
-        result = answerFor(await adapter.act([{ threadId: id, expectedRevision: revisions.get(id)! }], "read"), id);
+        result = answerFor(await adapter.act([{ threadId: id, expectedRevision: revision }], "read"), id);
       } catch { /* quiet: it stays unread */ }
       if (account !== state.accountId) return;
       cache.changed(account, id);
@@ -571,7 +587,9 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
      */
     async open(threadId: string, messageId?: string, opts: { fresh?: boolean; current?: boolean; auto?: boolean; retry?: boolean; markRead?: boolean; folder?: FolderId } = {}) {
       const seq = ++detailSeq, account = state.accountId, since = confirmed.epoch, mine = account ?? "";
-      if (opts.markRead) wanted = { id: threadId, folder: opts.folder ?? (state.place.kind === "folder" ? state.place.id : "label"), ...(!opts.folder && state.place.kind === "label" ? { labelId: state.place.id } : {}) };
+      // The list he opened it from decides what counts as unread; Retry keeps it.
+      const from = opts.retry && openedFrom?.id === threadId ? openedFrom : { id: threadId, folder: opts.folder ?? (state.place.kind === "folder" ? state.place.id : "label"), ...(!opts.folder && state.place.kind === "label" ? { labelId: state.place.id } : {}) };
+      if (opts.markRead) wanted = openedFrom = from;
       else if (wanted?.id !== threadId) wanted = null;
       if (!opts.current) openedAt = messageId;
       if (!opts.auto) detailSpent = false;

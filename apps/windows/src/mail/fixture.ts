@@ -236,9 +236,20 @@ export function createFixture(options: FixtureOptions = {}) {
     const system = [["INBOX", "Inbox"], ["STARRED", "Starred"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
     return [...system, ...[...state.labels.values()].map(l => ({ id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision }))];
   };
+  // The mirror's folder query works on the conversation's labels, every message's together; an Inbox one keeps a binned sibling.
+  const mirrorHolds = (t: Thr, folder: string, labelId?: string) => {
+    const h = (l: string) => has(t, l) || t.messages.some(m => m.labelIds.includes(l)), gone = h("TRASH") || h("SPAM");
+    switch (folder) {
+      case "inbox": return h("INBOX");
+      case "sent": return h("SENT") && !gone;
+      case "archive": return !h("INBOX") && !h("SENT") && !h("DRAFT") && !gone;
+      case "label": return !!labelId && h(labelId) && !gone;
+      default: return inFolder(t, folder, labelId);
+    }
+  };
   const select = (q: Record<string, string>) => {
     const anywhere = !!q.q && /\bin:anywhere\b/.test(q.q);
-    return [...state.threads.values()].filter(t => inFolder(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q, unreadHere(t, q.folder ?? "inbox", q.labelId)))));
+    return [...state.threads.values()].filter(t => mirrorHolds(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q, unreadHere(t, q.folder ?? "inbox", q.labelId)))));
   };
 
   // The Mail mirror (`/mail/sync/*`): the same mailbox read from the service's own copy, with its own cursors, completeness and body states.
@@ -535,7 +546,7 @@ export function createFixture(options: FixtureOptions = {}) {
         case "inbox": relabel(t, ["INBOX"]); break;
         case "spam": relabel(t, ["SPAM"], ["INBOX"]); break;
         case "unspam": relabel(t, ["INBOX"], ["SPAM"]); break;
-        case "trash": relabel(t, ["TRASH"]); break;
+        case "trash": relabel(t, ["TRASH"], ["INBOX"]); break;
         case "restore": relabel(t, has(t, "SENT") || has(t, "DRAFT") ? [] : ["INBOX"], ["TRASH", "SPAM"]); break;
         case "add_label": if (labelId && state.labels.has(labelId)) relabel(t, [labelId]); break;
         case "remove_label": if (labelId) relabel(t, [], [labelId]); break;

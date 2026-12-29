@@ -123,7 +123,8 @@ export const derivable = (q: Pick<ThreadsQuery, "folder" | "q">) => q.folder !==
 export function inView(t: Thread, q: Pick<ThreadsQuery, "folder" | "labelId" | "q">): boolean {
   if (splitUnread(q.q).unread && !t.unread) return false;
   switch (q.folder) {
-    case "inbox": return has(t, "INBOX") && !out(t);
+    // A message in the Inbox is never also in Trash or Spam, so a binned one beside it keeps the conversation here.
+    case "inbox": return has(t, "INBOX");
     case "starred": return t.starred && !out(t);
     case "sent": return has(t, "SENT") && !out(t);
     case "drafts": return has(t, "DRAFT") || !!t.draftId;
@@ -139,37 +140,18 @@ export const viewKey = (q: Pick<ThreadsQuery, "folder" | "labelId" | "q">) => q.
 // ---- A list row speaks for its folder, the open conversation for all of it: each kept row holds both, so neither overwrites the other.
 
 export const folderKey = (q: Pick<ThreadsQuery, "folder" | "labelId">) => q.folder === "label" ? "label:" + (q.labelId ?? "") : q.folder;
-/** Folders a message's own labels decide; the others are about the whole conversation. */
-const byMessage = new Set(["inbox", "sent", "archive", "spam", "trash", "label"]);
-/** Whether a message with these labels puts its conversation in one of those folders, as Gmail scopes it. */
-function messageIn(labelIds: readonly string[], folder: string, labelId?: string): boolean {
-  const has = (l: string) => labelIds.includes(l), gone = has("TRASH") || has("SPAM");
-  switch (folder) {
-    case "inbox": return has("INBOX") && !gone;
-    case "sent": return has("SENT") && !has("TRASH");
-    case "archive": return !has("INBOX") && !has("SENT") && !has("DRAFT") && !gone;
-    case "spam": return has("SPAM");
-    case "trash": return has("TRASH");
-    default: return !!labelId && has(labelId) && !gone;
-  }
-}
 
 /** The conversation as the folder's list shows it: what that folder's list last said, or what its messages say. */
 export function scoped(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId">): Thread {
   const listed = row.f?.[folderKey(q)];
   return flagged(row.t, listed ?? (row.m?.length ? unreadIn(row.m, q.folder, q.labelId) : row.t.unread));
 }
-/** Whether this folder's list holds the conversation. */
+/** Whether this folder's list holds the conversation: the service listed it there, or its conversation-wide labels say so. */
 export function shows(row: Row, q: Pick<ThreadsQuery, "folder" | "labelId" | "q">): boolean {
   if (splitUnread(q.q).unread && !scoped(row, q).unread) return false;
-  const within = { ...q, q: undefined };
-  if (byMessage.has(q.folder)) {
-    if (row.f?.[folderKey(q)] !== undefined) return true;
-    if (row.m?.length) return row.m.some(l => messageIn(l, q.folder, q.labelId));
-  }
-  return inView(row.t, within);
+  return row.f?.[folderKey(q)] !== undefined || inView(row.t, { ...q, q: undefined });
 }
-/** The distinct label sets of a conversation's messages, enough to answer for any folder. */
+/** The distinct label sets of a conversation's messages, enough to answer unread for any folder. */
 const labelSets = (messages: readonly { labelIds: string[] }[]) => [...new Map(messages.map(m => { const set = [...m.labelIds].sort(); return [set.join(" "), set] as const; })).values()];
 
 /**
@@ -222,8 +204,9 @@ export function applyAction(t: Thread, action: string, labelId?: string): Thread
     case "inbox": add("INBOX"); break;
     case "spam": add("SPAM"); drop("INBOX"); break;
     case "unspam": drop("SPAM"); add("INBOX"); break;
-    case "trash": add("TRASH"); break;
-    case "restore": drop("TRASH", "SPAM"); if (!set.has("SENT") && !set.has("DRAFT")) add("INBOX"); break;
+    // As Gmail and the service do: Trash takes the conversation out of the Inbox, and Restore puts it back there.
+    case "trash": add("TRASH"); drop("INBOX"); break;
+    case "restore": drop("TRASH", "SPAM"); add("INBOX"); break;
     case "add_label": if (labelId) add(labelId); break;
     case "remove_label": if (labelId) drop(labelId); break;
   }
@@ -364,6 +347,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
       if (row.f && (action === "read" || action === "unread")) row.f = Object.fromEntries(Object.keys(row.f).map(k => [k, action === "unread"]));
       // A move changes which folders hold it; the next list says so again.
       else if (!["star", "unstar", "important", "unimportant"].includes(action)) delete row.f;
+      else if (action === "unstar") delete row.f?.starred;
       return true;
     },
     /** A change made here (an action, a removal): it outranks every network read that began earlier. */

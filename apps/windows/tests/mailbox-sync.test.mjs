@@ -921,7 +921,8 @@ for(const sync of [true,false])test(`folders: a read Inbox message with an unrea
     const row=async(mail,folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
     const check=async(mail,when)=>{
       assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox "+when);
-      assert.equal((await row(mail,"archive"))?.unread,true,"Archive "+when);
+      // The mirror files a conversation that has an Inbox message only there; Gmail's own search also lists it in Archive.
+      assert.equal((await row(mail,"archive"))?.unread,sync?undefined:true,"Archive "+when);
       assert.equal((await mail.detail("t08")).thread.unread,true,"the conversation "+when);
       assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox after the open conversation "+when);
       assert.ok(!(await row(mail,"inbox")).labelIds.includes("UNREAD"),when);
@@ -936,6 +937,40 @@ for(const sync of [true,false])test(`folders: a read Inbox message with an unrea
     await durable.release();
     r.fx.controls.offline=true;
     await check(r.open().adapterFor("acct-a"),"offline");
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`opening: after a restart a read Inbox row with an unread binned sibling writes nothing, a new Inbox message is marked once, and the Inbox keeps the row (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["TRASH","UNREAD"];t.labelIds.add("TRASH");t.unread=true;
+    const start=async()=>{
+      const durable=r.open(),store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+      return {durable,store};
+    };
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    const first=await start();
+    if(sync)await settleSync(r,first.durable);
+    await first.store.init();await flush();
+    await first.durable.release();
+    const {durable,store}=await start();
+    await store.init();await flush();
+    const row=()=>store.state.items.find(x=>x.threadId==="t08");
+    assert.equal(row().unread,false,"the kept Inbox row");
+    await store.open("t08",undefined,{markRead:true});await flush();
+    assert.equal(r.calls("mailActions"),0);
+    assert.ok(t.messages[1].labelIds.includes("UNREAD"));
+    await store.act("add_label",["t08"],"L-home");
+    assert.ok((await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50})).items.some(x=>x.threadId==="t08"),"the binned sibling does not hide it");
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"A new reply"});
+    await store.sync();await flush();
+    assert.equal(row().unread,true);
+    store.closeDetail();
+    await store.open("t08",undefined,{markRead:true});await flush();
+    assert.equal(r.calls("mailActions"),2,"the label and one read");
+    assert.ok(t.messages.every(m=>!m.labelIds.includes("UNREAD")),"opening an unread row marks the whole conversation");
+    await durable.release();
   }finally{await r.done();}
 });
 

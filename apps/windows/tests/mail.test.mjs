@@ -629,6 +629,45 @@ test("open: a read-looking Inbox row with an unread sibling in Archive, Trash or
     await store.act("read", ["t08"]); await flush();
     assert.deepEqual(sent, ["read t08"]);
     assert.ok(t.messages.every(m => !m.labelIds.includes("UNREAD")), "an explicit Mark read is the whole conversation");
+    await store.act("unread", ["t08"]); await flush();
+    assert.ok(t.messages.every(m => m.labelIds.includes("UNREAD")), "and so is Mark unread");
+  }
+});
+
+test("open: Retry after a failed load keeps the list he opened from, and writes nothing for a sibling alone", async () => {
+  for (const [folder, marks] of [[undefined, false], ["waiting", true]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    await store.init();
+    fx.controls.fail.set("mailDetail", { status: 503, once: true });
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.equal(store.state.detailState, "error");
+    r.clock.t += 5_000;
+    await store.open("t08", undefined, { retry: true, markRead: true }); await flush();
+    assert.equal(store.state.detailState, "idle");
+    assert.deepEqual(sent, marks ? ["read t08"] : [], String(folder));
+  }
+});
+
+test("open: a conversation that moved before the mark is checked again, so a message read elsewhere leaves the sibling unread", async () => {
+  for (const [readElsewhere, answered] of [[true, false], [true, true], [false, false]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX", "UNREAD"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    fx.controls.revisionOnApplied = answered;
+    const release = r.hold("mailActions star");
+    await store.init();
+    const starred = store.act("star", ["t08"]);
+    await r.opened("t08"); await flush();
+    // The Inbox message is read on the iPhone while the mark waits behind the star.
+    if (readElsewhere) t.messages[0].labelIds = ["INBOX"];
+    release(); await starred; await flush();
+    const what = JSON.stringify({ readElsewhere, answered });
+    assert.deepEqual(sent, readElsewhere ? ["star t08"] : ["star t08", "read t08"], what);
+    assert.equal(t.messages[1].labelIds.includes("UNREAD"), readElsewhere, what);
+    assert.equal(store.state.detail.thread.unread, readElsewhere, what);
+    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, false, what);
   }
 });
 
