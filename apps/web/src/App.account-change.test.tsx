@@ -1,0 +1,303 @@
+// @vitest-environment jsdom
+// The one conversation across account changes, through the real App, ShellLayout and JarvisPage. Synthetic accounts and data.
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { useState, type ReactNode } from 'react';
+import { createMemoryRouter, RouterProvider } from 'react-router-dom';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { App } from './App';
+import { backendFetch } from './backend-request';
+
+const auth = vi.hoisted(() => ({
+  account: null as string | null,
+  restored: [] as Array<(profile: { name: string } | null) => void>,
+  held: false,
+}));
+vi.mock('./auth', () => {
+  const account = () => auth.account ? { homeAccountId: auth.account } : null;
+  return {
+    createAuthClient: () => ({
+      initialize: async () => {},
+      getActiveAccount: account,
+      getAllAccounts: () => auth.account ? [account()] : [],
+      acquireTokenSilent: async () => ({ accessToken: `token-${auth.account}` }),
+    }),
+    // A held restore stands for the profile request: the chat stays mounted until it answers.
+    restoreProfile: () => auth.held ? new Promise((resolve) => { auth.restored.push(resolve); }) : Promise.resolve({ name: 'Dan' }),
+    hasSignedInDeviceBefore: () => false,
+    isSignInRedirectPending: () => false,
+    isSignInStorageEvent: () => true,
+    MicrosoftSignInError: class extends Error {},
+    needsSignInInteraction: () => false,
+    confirmOwnerSession: async () => 'temporary',
+    signIn: vi.fn(),
+    signInFailureMessage: () => 'Sign-in failed.',
+    signOut: async () => {},
+    revokeAllOwnerSessions: async () => {},
+    tryAutomaticSignInRedirect: async () => false,
+    saveSignInReturnPath: () => {},
+    takeSignInReturnPath: () => null,
+  };
+});
+vi.mock('./backend-request', async (original) => ({ ...await original<typeof import('./backend-request')>(), backendFetch: vi.fn() }));
+vi.mock('./JarvisStage', () => ({ JarvisStage: ({ children }: { children?: ReactNode }) => <div>{children}</div> }));
+vi.mock('./VoiceControls', () => ({
+  VoiceControls: ({ onActiveChange }: { onActiveChange?: (active: boolean) => void }) =>
+    <button type="button" onClick={() => onActiveChange?.(true)}>Start voice</button>,
+}));
+
+const config = { ...__JARVIS_CONFIG__, backendUrl: 'https://api.example.com' };
+const at = '2026-12-29T00:00:00.000Z';
+const row = (id: number, text = `Row ${id}`, extra: object = {}) => ({
+  id: String(id), sessionId: '7', channel: 'chat', language: 'en', role: 'jarvis', text, model: null, at,
+  interrupted: false, voiceMinutes: null, toolCalls: [], attachments: [], ...extra,
+});
+const rows = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => row(from + index));
+
+let stored: ReturnType<typeof row>[];
+let hold: ((url: URL) => boolean) | undefined;
+let release: Array<() => void>;
+let sends: string[];
+let turn: ReadableStreamDefaultController<Uint8Array> | undefined;
+let replay: () => Response;
+const frame = (event: string, data: unknown) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+const accepted = frame('user', { id: '20', sessionId: '7', role: 'dan', text: 'First question', model: null, at });
+
+beforeEach(() => {
+  localStorage.clear();
+  auth.account = 'dan';
+  auth.held = false;
+  auth.restored = [];
+  stored = rows(1, 2);
+  hold = undefined;
+  release = [];
+  sends = [];
+  turn = undefined;
+  replay = runningReplay;
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
+  vi.mocked(backendFetch).mockReset().mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    const owner = new Headers(init?.headers).get('authorization') === 'Bearer token-dan';
+    if (url.pathname === '/conversation/history') {
+      // One row to a page, and only Dan has any.
+      const before = Number(url.searchParams.get('before') ?? Infinity);
+      const older = owner ? stored.filter(({ id }) => Number(id) < before) : [];
+      const page = older.slice(-1);
+      const reply = () => Response.json({ messages: page, nextCursor: older.length > 1 ? page[0]!.id : null });
+      if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(reply())); });
+      return reply();
+    }
+    if (url.pathname === '/conversation/turns/active') return Response.json({ turns: [] });
+    if (url.pathname === '/conversation/sessions') return Response.json({ id: '7', channel: 'chat' });
+    if (url.pathname.endsWith('/turns')) {
+      sends.push(JSON.parse(String(init?.body)).text as string);
+      if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(Response.json({}, { status: 409 }))); });
+      return new Response(new ReadableStream({ start(controller) { turn = controller; } }));
+    }
+    if (url.pathname.endsWith('/events')) return replay();
+    return new Response('{}', { status: 404 });
+  });
+});
+
+/** A running turn replays its accepted message and stays open. */
+const runningReplay = () => new Response(new ReadableStream({ start(controller) { turn = controller; controller.enqueue(accepted); } }));
+
+function Router({ children }: { children: ReactNode }) {
+  const [router] = useState(() => createMemoryRouter([{ path: '*', element: children }]));
+  return <RouterProvider router={router} />;
+}
+
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+const composer = () => screen.getByLabelText('Message Jarvis') as HTMLTextAreaElement;
+const shows = (text: string) => screen.queryAllByText(text).length;
+const recovery = (account: string) =>
+  sessionStorage.getItem(`jarvis.chat.recovery.v1:${JSON.stringify([config.backendUrl, account])}`) ?? '';
+
+async function openChat() {
+  const view = render(<Router><App config={config} /></Router>);
+  await screen.findByText('Row 2', {}, { timeout: 8000 });
+  // Let the shell's own reads finish, so nothing but the account change can re-render the chat's parent.
+  await settle();
+  return view;
+}
+
+/** Another tab changes the MSAL account; this tab restores its profile until `answerRestore`. The parent does not
+ * re-render in between, so the mounted chat is still the previous account's. */
+async function changeAccount(account: string | null) {
+  auth.account = account;
+  auth.held = true;
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: 'msal.account', newValue: String(account) })); });
+}
+const answerRestore = () => act(async () => { auth.restored.splice(0).forEach((resolve) => resolve({ name: 'Someone' })); });
+/** Delivers the held responses; assertions right after see what arriving did, before anything else re-renders. */
+const lateSuccess = () => act(async () => { release.splice(0).forEach((resolve) => resolve()); });
+const comeBack = () => act(async () => { window.dispatchEvent(new Event('online')); });
+
+/** Types into the composer, then sends (Enter), queues (Ctrl+Enter) or leaves it as a draft. */
+async function type(text: string, then: 'send' | 'queue' | 'draft' = 'send') {
+  fireEvent.change(composer(), { target: { value: text } });
+  if (then === 'draft') return;
+  await act(async () => { fireEvent.keyDown(composer(), { key: 'Enter', ctrlKey: then === 'queue' }); });
+}
+
+/** Dan sends one message the server accepts and is still answering, then queues another. */
+async function askTwice() {
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  await act(async () => { turn!.enqueue(accepted); });
+  await type('Waiting question', 'queue');
+  expect(recovery('dan')).toContain('Waiting question');
+}
+
+it.each(['other', null])('keeps a late catch-up and Dan\'s pending message with Dan when the account becomes %s', async (next) => {
+  await openChat();
+  await askTwice();
+  stored = rows(1, 6);
+  hold = (url) => url.searchParams.get('before') === '5';
+  await comeBack();
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+
+  await changeAccount(next);
+  hold = undefined;
+  await lateSuccess();
+  expect(shows('Row 4'), 'a row that arrived after the change').toBe(0);
+  expect(recovery(next ?? 'owner'), 'recovery written for the new account').not.toContain('Waiting question');
+
+  await answerRestore();
+  await settle();
+  expect(shows('Row 6') + shows('Row 2') + shows('Waiting question'), 'Dan\'s conversation in the new chat').toBe(0);
+
+  await changeAccount('dan');
+  await answerRestore();
+  await screen.findByText('Row 6');
+  expect(screen.getByRole('button', { name: 'Send queued messages' })).not.toBeNull();
+  expect(shows('Waiting question')).toBe(1);
+  expect(sends).toEqual(['First question']);
+});
+
+it('does not send or move a queued message when the running reply ends under another account', async () => {
+  await openChat();
+  await askTwice();
+
+  await changeAccount('other');
+  await act(async () => {
+    turn!.enqueue(frame('done', { id: '21', sessionId: '7', role: 'jarvis', text: 'Late reply', model: null, at }));
+    turn!.close();
+  });
+  await settle();
+
+  expect(sends).toEqual(['First question']);
+  // The composer's draft is not kept per account, so Dan's message must not be moved into it.
+  expect(sessionStorage.getItem('jarvis.chat.draft') ?? '').not.toContain('Waiting question');
+  expect(recovery('dan')).toContain('Waiting question');
+  expect(recovery('other')).not.toContain('Waiting question');
+  expect(shows('Late reply')).toBe(0);
+});
+
+it('leaves the chat as it was when Dan\'s account returns before the parent re-renders', async () => {
+  await openChat();
+  await askTwice();
+  await type('Half written', 'draft');
+  stored = rows(1, 6);
+  hold = (url) => url.searchParams.get('before') === '5';
+  await comeBack();
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+
+  await changeAccount('other');
+  hold = undefined;
+  await lateSuccess();
+  expect(screen.queryByLabelText('Message Jarvis')).toBeNull();
+
+  auth.account = 'dan';
+  await comeBack();
+  await screen.findByText('Row 3');
+  for (let id = 2; id <= 6; id += 1) expect(shows(`Row ${id}`), `Row ${id}`).toBe(1);
+  expect(composer().value).toBe('Half written');
+  expect(shows('Waiting question')).toBe(1);
+  expect(screen.queryByText(/account changed|load conversation history/)).toBeNull();
+  expect(sends).toEqual(['First question']);
+});
+
+it('ends voice with the hidden chat, so Dan does not return to a composer waiting for it', async () => {
+  await openChat();
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Start voice' })); });
+  expect(composer().closest('form')!.hidden).toBe(true);
+
+  await changeAccount('other');
+  await comeBack();
+  expect(shows('Row 2')).toBe(0);
+  await changeAccount('dan');
+  await answerRestore();
+
+  await screen.findByText('Row 2');
+  expect(composer().closest('form')!.hidden).toBe(false);
+});
+
+it('keeps a send refused after the change as Dan\'s failed message, not as the shared draft', async () => {
+  await openChat();
+  hold = (url) => url.pathname.endsWith('/turns');
+  await type('First question');
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+
+  await changeAccount('other');
+  await lateSuccess();
+
+  expect(sessionStorage.getItem('jarvis.chat.draft') ?? '').not.toContain('First question');
+  expect(recovery('dan')).toContain('First question');
+  expect(recovery('other')).not.toContain('First question');
+});
+
+it('ignores a late older page after the account changes', async () => {
+  await openChat();
+  hold = (url) => url.searchParams.get('before') === '2';
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Load older history' })); });
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+
+  await changeAccount('other');
+  await lateSuccess();
+  expect(shows('Row 1')).toBe(0);
+});
+
+it('ignores a late reply found after its replay was evicted once the account changes', async () => {
+  await openChat();
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  stored = [...rows(1, 2), row(20, 'First question', { role: 'dan' }), row(21, 'The answer', { replyToTurnId: '20' })];
+  replay = () => new Response('{}', { status: 404 });
+  hold = (url) => url.searchParams.get('sessionId') === '7';
+  await act(async () => {
+    turn!.enqueue(frame('user', { id: '20', sessionId: '7', role: 'dan', text: 'First question', model: null, at }));
+    turn!.close();
+  });
+  await vi.waitFor(() => expect(release).toHaveLength(1), { timeout: 8000 });
+
+  await changeAccount('other');
+  await lateSuccess();
+  expect(shows('The answer')).toBe(0);
+});
+
+it('ignores a late response after sign-out in another tab and keeps Dan\'s pending message', async () => {
+  await openChat();
+  await askTwice();
+  stored = rows(1, 6);
+  hold = (url) => url.searchParams.get('before') === '5';
+  await comeBack();
+  await vi.waitFor(() => expect(release).toHaveLength(1));
+
+  localStorage.removeItem('jarvis.sign-in-device');
+  await act(async () => { window.dispatchEvent(new StorageEvent('storage', { key: 'jarvis.sign-in-device', newValue: null })); });
+  expect(screen.queryByLabelText('Message Jarvis')).toBeNull();
+  const reads = vi.mocked(backendFetch).mock.calls.length;
+  hold = undefined;
+  await lateSuccess();
+  expect(shows('Row 4')).toBe(0);
+  await settle();
+  expect(vi.mocked(backendFetch).mock.calls.length, 'requests after sign-out').toBe(reads);
+
+  await act(async () => {
+    localStorage.setItem('jarvis.sign-in-device', '1');
+    window.dispatchEvent(new StorageEvent('storage', { key: 'jarvis.sign-in-device', newValue: '1' }));
+  });
+  await screen.findByText('Row 6');
+  expect(shows('Waiting question')).toBe(1);
+  expect(screen.getByRole('button', { name: 'Send queued messages' })).not.toBeNull();
+});

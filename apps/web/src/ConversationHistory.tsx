@@ -302,7 +302,16 @@ export function ConversationHistory({
   }
   const [draft, setDraft] = useState(readDraft);
   const [sending, setSending] = useState(false);
-  const recoveryKey = conversationRecoveryKey(config.backendUrl, client.getActiveAccount?.()?.homeAccountId ?? 'owner');
+  // JarvisPage keys this chat by the active account but remounts it only when it next renders, and replies can
+  // still arrive until then. Its rows, pending messages and requests stay with the account it was mounted for.
+  const accountId = useCallback(() => client.getActiveAccount?.()?.homeAccountId ?? 'owner', [client]);
+  const [owner] = useState(accountId);
+  const isOwner = useCallback(() => accountId() === owner, [accountId, owner]);
+  const ownerToken = useCallback(async () => {
+    if (!isOwner()) throw new Error('The signed-in account changed.');
+    return tokenProvider();
+  }, [isOwner, tokenProvider]);
+  const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
   const [recovered] = useState(() => readConversationRecovery(recoveryKey));
   const [queue, setQueue] = useState<QueuedMessage[]>(recovered.queue);
   const [queuePaused, setQueuePaused] = useState(recovered.queue.length > 0);
@@ -381,16 +390,6 @@ export function ConversationHistory({
   // "Load older" continues below the oldest row read; null means the first message has been reached.
   const reachedBack = useCallback((cursor: string | null) =>
     setNextCursor((current) => current === null || cursor === null ? null : olderId(current, cursor)), []);
-  /** A token only for the account that started the work: a long read or turn never carries on as another. */
-  const ownerToken = useCallback(() => {
-    const account = () => (client.getActiveAccount?.() ?? client.getAllAccounts?.()?.[0])?.homeAccountId;
-    const owner = account();
-    return async () => {
-      const current = account();
-      if (owner && current && current !== owner) throw new Error('The signed-in account changed.');
-      return tokenProvider();
-    };
-  }, [client, tokenProvider]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
   const draftValue = useRef(draft);
@@ -434,6 +433,15 @@ export function ConversationHistory({
     setDictating(false);
     recognition?.abort();
   }, []);
+  // A chat hidden for another account drops its voice controls; end what they and dictation started.
+  const hidden = !isOwner();
+  useLayoutEffect(() => {
+    if (!hidden) return;
+    queueMicrotask(() => {
+      stopDictation();
+      updateVoiceActive(false);
+    });
+  }, [hidden, stopDictation, updateVoiceActive]);
   const toggleDictation = () => {
     if (dictationRecognition.current) {
       if (!dictationStopRequested.current) {
@@ -757,9 +765,8 @@ export function ConversationHistory({
 
   useEffect(() => {
     let active = true;
-    const token = ownerToken();
     const read = async (before?: string) => {
-      const page = await loadConversationHistory(token, config, before);
+      const page = await loadConversationHistory(ownerToken, config, before);
       if (active) {
         setMessages((current) => mergeMessages(current, page.messages));
         reachedBack(page.nextCursor);
@@ -792,7 +799,8 @@ export function ConversationHistory({
       }
     };
     void readHistory().catch((reason: unknown) => {
-      if (!active) return;
+      // A read refused because the account changed is not Dan's error to see when he returns.
+      if (!active || !isOwner()) return;
       setHistoryError(reason instanceof Error ? reason.message : 'Jarvis could not load conversation history.');
       setHistoryErrorSource('latest');
       setHistoryErrorId((value) => value + 1);
@@ -800,7 +808,7 @@ export function ConversationHistory({
       if (active) setLoading(false);
     });
     return () => { active = false; };
-  }, [ownerToken, reachedBack, config, historyRefresh, voiceRefresh, reload]);
+  }, [isOwner, ownerToken, reachedBack, config, historyRefresh, voiceRefresh, reload]);
 
   function retry() {
     setLoading(true);
@@ -813,7 +821,7 @@ export function ConversationHistory({
     setLoadingOlder(true);
     setHistoryError('');
     try {
-      const page = await loadConversationHistory(tokenProvider, config, nextCursor);
+      const page = await loadConversationHistory(ownerToken, config, nextCursor);
       setMessages((current) => mergeMessages(current, page.messages));
       reachedBack(page.nextCursor);
     } catch (reason) {
@@ -973,7 +981,7 @@ export function ConversationHistory({
       }
       const attachmentIds = queuedFiles.length ? queuedFiles.map((file) => file.id) : undefined;
       const assistant = await sendChatTurn(
-        ownerToken(),
+        ownerToken,
         config,
         activeSession,
         text,
@@ -1043,7 +1051,8 @@ export function ConversationHistory({
         setStreamedAcknowledgment('');
         unreadTurn.current ??= messageId ?? null;
         setReload((value) => value + 1);
-      } else {
+      } else if (isOwner()) {
+        // The composer's draft is not kept per account; otherwise the failed turn holds the message for Dan.
         restoreTurn(queued);
       }
 
@@ -1056,14 +1065,14 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreTurn, ownerToken, ensureChatSession]);
+  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession]);
 
   useEffect(() => {
-    if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0) return;
+    if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0 || !isOwner()) return;
     const next = queue[0]!;
     setQueue((current) => current.filter((message) => message.id !== next.id));
     void runTurn(next);
-  }, [queue, queuePaused, sending, voiceActive, runTurn]);
+  }, [queue, queuePaused, sending, voiceActive, runTurn, isOwner]);
 
   useEffect(() => {
     let active = true;
@@ -1071,7 +1080,7 @@ export function ConversationHistory({
       if (document.visibilityState === 'hidden') return;
       if (turnInFlight.current) return;
       void loadActiveChatTurns(tokenProvider, config).then(turns => {
-        if (!active || turnInFlight.current || !turns[0]) return;
+        if (!active || turnInFlight.current || !turns[0] || !isOwner()) return;
         const turn = turns[0];
         void runTurn({ id: Date.now(), text: '', recovery: turn });
       }).catch(() => { /* History remains available; never resubmit a turn. */ });
@@ -1089,7 +1098,7 @@ export function ConversationHistory({
       window.removeEventListener('online', onReturn);
       document.removeEventListener('visibilitychange', onReturn);
     };
-  }, [tokenProvider, config, runTurn]);
+  }, [tokenProvider, config, runTurn, isOwner]);
 
   function failedTurnFeedback(turn: FailedTurn) {
     // Dan's own Stop ends a turn; it is not a failure, so it is a status and not an alert.
@@ -1437,6 +1446,10 @@ export function ConversationHistory({
         </ol>}
     </>
   );
+
+  // Every request is refused for another account, so anything arriving late is this account's own. None of it is
+  // shown to another; if the account returns first, the chat is as it was.
+  if (hidden) return null;
 
   return (
     <section className="conversation-history" data-turn-active={sending || undefined} aria-label="Conversation"
