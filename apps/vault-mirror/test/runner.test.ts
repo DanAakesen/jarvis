@@ -87,8 +87,17 @@ class World {
   private version = 0;
   private staged: { path: string; sha: string | null }[] = [];
   private readonly blobs = new Map<string, Buffer>();
+  /** Obsidian gives every save a higher revision, even one with unchanged text; `seen` is the CLI's copy. */
+  private revision = 0;
+  private revisions = new Map<string, number>();
+  private seenRevisions = new Map<string, number>();
 
   constructor(private readonly root: string) {}
+
+  save(path: string, text: string): void {
+    this.server[path] = text;
+    this.revisions.set(path, ++this.revision);
+  }
 
   async seed(options: {
     disk: Files; git: Files; base: Files; server?: Files; pending?: Record<string, PendingWrite>;
@@ -98,6 +107,8 @@ class World {
     for (const [path, text] of Object.entries(options.disk)) await put(workspace.workingCopy, path, text);
     this.server = { ...options.server ?? options.disk };
     this.seen = { ...this.server };
+    for (const [path, text] of Object.entries(this.server)) this.save(path, text);
+    this.seenRevisions = new Map(this.revisions);
     this.git = new Map(Object.entries(options.git));
     this.treeChanges = [];
     this.archive = await encodeState({
@@ -130,9 +141,13 @@ class World {
       const text = this.server[path];
       if (text === this.seen[path]) continue;
       if (text === undefined) await rm(resolve(workingCopy, ...path.split('/')), { force: true });
-      else await put(workingCopy, path, text);
+      else {
+        await put(workingCopy, path, text);
+        this.save(path, text);
+      }
     }
     this.seen = { ...this.server };
+    this.seenRevisions = new Map(this.revisions);
     if (!this.onPull) return;
     // What a test changes here stands for server changes arriving with the pull.
     const before = await readNotes(workingCopy);
@@ -153,12 +168,14 @@ class World {
     await this.onUpload?.(workingCopy);
     const local = await readNotes(workingCopy);
     if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
+    for (const [path, text] of Object.entries(local)) if (this.server[path] !== text) this.save(path, text);
     this.server = local;
     const present = await Promise.all(this.folders.map(folder =>
       readdir(resolve(workingCopy, ...folder.split('/'))).then(() => true, () => false)));
     this.folders = this.folders.filter((_, index) => present[index]);
     if (this.failUpload === 'lose-ack') throw new ObCommandError('upload-failed');
     this.seen = { ...local };
+    this.seenRevisions = new Map(this.revisions);
   }
 
   private dependencies(): RunDependencies {
@@ -200,6 +217,8 @@ class World {
         },
         serverFiles: async () => new Map(Object.entries(this.seen).map(([path, text]) => [path, sha256(text)])),
         serverFolders: async () => this.folders,
+        serverRevisions: async () =>
+          new Map([...this.seenRevisions].filter(([path]) => Object.hasOwn(this.seen, path))),
         serverCopies: async paths => new Map(paths.map(path => [path, Buffer.from(this.seen[path]!)])),
       }),
       afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
@@ -822,13 +841,115 @@ describe('delivery is what the server holds, not the working copy', () => {
     database.exec('CREATE TABLE server_files (path TEXT PRIMARY KEY, data TEXT NOT NULL)');
     const insert = database.prepare('INSERT INTO server_files VALUES (?, ?)');
     for (const row of [
-      { path: 'Notes/A.md', hash: 'a'.repeat(64), folder: false, deleted: false },
-      { path: 'Notes/Old.md', hash: '', folder: false, deleted: true },
-      { path: 'Notes', hash: '', folder: true, deleted: false },
+      { path: 'Notes/A.md', hash: 'a'.repeat(64), folder: false, deleted: false, uid: 7 },
+      { path: 'Notes/B.md', hash: 'b'.repeat(64), folder: false, deleted: false },
+      { path: 'Notes/Old.md', hash: '', folder: false, deleted: true, uid: 8 },
+      { path: 'Notes', hash: '', folder: true, deleted: false, uid: 9 },
     ]) insert.run(row.path, JSON.stringify(row));
     database.close();
-    expect(await client.serverFiles()).toEqual(new Map([['Notes/A.md', 'a'.repeat(64)]]));
+    expect(await client.serverFiles()).toEqual(new Map([['Notes/A.md', 'a'.repeat(64)], ['Notes/B.md', 'b'.repeat(64)]]));
     expect(await client.serverFolders()).toEqual(['Notes']);
+    expect(await client.serverRevisions()).toEqual(new Map([['Notes/A.md', 7]]));
+  });
+});
+
+describe('a later Obsidian save wins over an unconfirmed upload', () => {
+  const plan = 'Notes/Plan.md';
+  const gone = 'Notes/Gone.md';
+  const before = { ...stable, [plan]: 'v1\n' };
+  const jarvis = { ...stable, [plan]: 'v1\njarvis\n' };
+
+  async function unconfirmed(git: Files, failUpload: 'drop' | 'lose-ack', disk: Files = before) {
+    const vault = await world();
+    await vault.seed({ disk, git, base: disk });
+    vault.failUpload = failUpload;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'upload-failed' });
+    delete vault.failUpload;
+    return vault;
+  }
+
+  it.each(['lose-ack', 'drop'] as const)('keeps the old text saved again after a %s upload', async failUpload => {
+    const vault = await unconfirmed(jarvis, failUpload);
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'ok', pushed: 1, writtenBack: 0, pendingWriteBack: 0,
+    });
+    expect([vault.git.get(plan), vault.server[plan], (await vault.saved()).disk[plan]]).toEqual(['v1\n', 'v1\n', 'v1\n']);
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok-noop' });
+
+    vault.git.set(plan, 'v1\nlater\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect(vault.server[plan]).toBe('v1\nlater\n');
+  });
+
+  it('retries an upload that never landed when nothing was saved since', async () => {
+    const vault = await unconfirmed(jarvis, 'drop');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, pendingWriteBack: 0 });
+    expect(vault.server[plan]).toBe('v1\njarvis\n');
+  });
+
+  it('keeps a note saved again after its delete and returns it to Git', async () => {
+    const disk = { ...stable, [gone]: 'keep\n' };
+    const vault = await unconfirmed(stable, 'lose-ack', disk);
+    expect(vault.server[gone]).toBeUndefined();
+    vault.save(gone, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, deleted: 0, pendingWriteBack: 0 });
+    expect([vault.git.get(gone), vault.server[gone]]).toEqual(['keep\n', 'keep\n']);
+  });
+
+  it('keeps the evidence when the run cannot save its state after the upload', async () => {
+    const vault = await world();
+    await vault.seed({ disk: before, git: jarvis, base: before });
+    vault.failUpload = 'lose-ack';
+    vault.onUpload = async () => { vault.failUploads = true; };
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', reason: 'upload-failed' });
+    delete vault.failUpload;
+    delete vault.onUpload;
+    vault.failUploads = false;
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, writtenBack: 0 });
+    expect(vault.git.get(plan)).toBe('v1\n');
+  });
+
+  it('changes nothing while a guard trips, then applies it with the rest of the batch', async () => {
+    const vault = await world();
+    const disk = { ...before, [gone]: 'keep\n' };
+    await vault.seed({ disk, git: jarvis, base: disk });
+    vault.failUpload = 'drop';
+    await vault.run();
+    delete vault.failUpload;
+    vault.save(plan, 'v1\n');
+
+    expect((await vault.run({ maxDeletes: 0 })).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'guard-tripped', pendingWriteBack: 2,
+    });
+    expect([vault.git.get(plan), vault.server[gone]]).toEqual(['v1\njarvis\n', 'keep\n']);
+
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, deleted: 1 });
+    expect([vault.git.get(plan), vault.server[plan], vault.server[gone]]).toEqual(['v1\n', 'v1\n', undefined]);
+  });
+
+  it('keeps one saved note and retries the other from a partly delivered batch', async () => {
+    const vault = await world();
+    const disk = { ...before, 'Notes/Other.md': 'a\n' };
+    await vault.seed({ disk, git: { ...jarvis, 'Notes/Other.md': 'b\n' }, base: disk });
+    vault.skipUpload = 'Notes/Other.md';
+    vault.failUpload = 'lose-ack';
+    await vault.run();
+    delete vault.failUpload;
+    delete vault.skipUpload;
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', pushed: 1, writtenBack: 1 });
+    expect([vault.server[plan], vault.git.get(plan), vault.server['Notes/Other.md']]).toEqual(['v1\n', 'v1\n', 'b\n']);
+  });
+
+  it('retries as before when no record shows what was uploaded', async () => {
+    const vault = await world();
+    // Pending entries from a release that kept no upload record.
+    await vault.seed({ disk: before, git: jarvis, base: before, pending: { [plan]: write('v1\njarvis\n') } });
+    vault.save(plan, 'v1\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
+    expect(vault.server[plan]).toBe('v1\njarvis\n');
   });
 });
 

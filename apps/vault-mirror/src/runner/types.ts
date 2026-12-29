@@ -72,6 +72,7 @@ export interface ObsidianClient {
   /** Path to SHA-256 of each file as Obsidian's server last reported it. */
   serverFiles(): Promise<ReadonlyMap<string, string>>;
   serverFolders(): Promise<readonly string[]>;
+  serverRevisions(): Promise<ReadonlyMap<string, number>>;
   /** The server's bytes of these files, without touching the working copy or sync state. */
   serverCopies(paths: readonly string[], beforeWrite: () => Promise<void>): Promise<ReadonlyMap<string, Buffer>>;
 }

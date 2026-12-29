@@ -159,7 +159,7 @@ export function createObsidianClient(options: ObOptions) {
     return matches[0]!;
   };
   /** The CLI's record of each live entry on the server. */
-  const serverEntries = async (): Promise<{ path: string; folder: boolean; hash: string }[]> => {
+  const serverEntries = async (): Promise<{ path: string; folder: boolean; hash: string; uid: unknown }[]> => {
     try {
       const database = new DatabaseSync(resolve(dirname(await configFile()), 'state.db'));
       try {
@@ -168,7 +168,7 @@ export function createObsidianClient(options: ObOptions) {
           if (record.deleted === true) return [];
           const folder = record.folder === true;
           if (typeof record.path !== 'string' || !folder && typeof record.hash !== 'string') throw new TypeError();
-          return [{ path: record.path, folder, hash: folder ? '' : record.hash as string }];
+          return [{ path: record.path, folder, hash: folder ? '' : record.hash as string, uid: record.uid }];
         });
       } finally {
         database.close();
@@ -236,6 +236,11 @@ export function createObsidianClient(options: ObOptions) {
     },
     async serverFolders(): Promise<readonly string[]> {
       return (await serverEntries()).filter(entry => entry.folder).map(entry => entry.path);
+    },
+    /** The server's revision id of each file; every save gets a higher one. Files without one are left out. */
+    async serverRevisions(): Promise<ReadonlyMap<string, number>> {
+      return new Map((await serverEntries()).flatMap(entry =>
+        !entry.folder && Number.isSafeInteger(entry.uid) ? [[entry.path, entry.uid as number]] : []));
     },
     /**
      * The server's bytes of these files, pulled into a throwaway copy of the CLI's state: nothing is queued or

@@ -12,6 +12,7 @@ import { ObCommandError } from './obsidian.js';
 import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordForState, type MirrorState, type PendingWrite, type StoredFile } from './state.js';
 import { StateCorruptError } from './storage.js';
 import { holdUnplanned, serverByName } from './upload-scope.js';
+import { preferSaved, readUploads, savedAgain, sentContent, writeUploads, type UploadRecord } from './upload-record.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
@@ -315,6 +316,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   let deferredOnObsidian = 0;
   const invalidPendingPaths = new Set<string>();
   let unconfirmed = new Set<string>();
+  let uploads = new Map<string, UploadRecord>();
   const skippedCount = (plan?: Plan): number => {
     const planned = new Set(plan?.skipped.map(item => normalizePath(item.path)) ?? []);
     return (plan?.counters.skipped ?? 0) +
@@ -407,7 +409,10 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     if (!state || !workspace || !lease) return;
     await assertLease();
     let archive: Uint8Array;
-    try { archive = await encodeState(state, workspace.workingCopy, workspace.configHome); }
+    try {
+      await writeUploads(workspace.configHome, uploads, state.pendingWriteBack);
+      archive = await encodeState(state, workspace.workingCopy, workspace.configHome);
+    }
     catch {
       stateCorrupt = true;
       throw new RunFailure('state-corrupt');
@@ -449,6 +454,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         if (lease.archive.byteLength > MAX_ARCHIVE_BYTES) throw new Error('too-large');
         workspace = await dependencies.createWorkspace(signal);
         state = await decodeState(lease.archive, workspace.workingCopy, workspace.configHome);
+        // Loaded with the state, so that any later save carries the records on.
+        uploads = await readUploads(workspace.configHome);
       } catch {
         stateCorrupt = true;
         throw new RunFailure('state-corrupt');
@@ -514,14 +521,20 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
     unconfirmed = unconfirmedNotes(before, server, secrets.policy, collisions);
+    const revisions = new Map([...await obsidian.serverRevisions()]
+      .map(([path, revision]) => [normalizePath(path), revision]));
+    // Planned as if the rewrite were saved; it is saved only once the guards pass.
+    const kept = savedAgain(state, uploads, revisions, server).filter(path => !collisions.has(path));
+    const planning = structuredClone(state);
+    preferSaved(planning, kept);
     const githubSnapshot = await github.snapshot(signal);
     let plan = await planWithReaders(
-      state, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(), collisions,
+      planning, options.config.writeBack, limits, secrets.policy, before, githubSnapshot, now(), collisions,
     );
     ownedPlan = plan;
     try {
       await preflightPlanArchives(
-        state, workspace.configHome, before, plan.actions, options.config.writeBack,
+        planning, workspace.configHome, before, plan.actions, options.config.writeBack,
       );
     } catch {
       stateCorrupt = true;
@@ -542,12 +555,12 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           if (!(error instanceof GitHubMirrorError) || error.reason !== 'push-rejected') throw error;
           const retrySnapshot = await github.snapshot(signal);
           plan = await planWithReaders(
-            state, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(), collisions,
+            planning, options.config.writeBack, limits, secrets.policy, before, retrySnapshot, now(), collisions,
           );
           ownedPlan = plan;
           try {
             await preflightPlanArchives(
-              state, workspace.configHome, before, plan.actions, options.config.writeBack,
+              planning, workspace.configHome, before, plan.actions, options.config.writeBack,
             );
           } catch {
             stateCorrupt = true;
@@ -572,6 +585,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           action.kind === 'createOnG' || action.kind === 'updateOnG').length;
         counts.deleted = committedGithubActions.filter(action => action.kind === 'deleteOnG').length;
         const writesToObsidian = obActions(plan.actions);
+        preferSaved(state, kept);
         if (options.config.writeBack === 'on') {
           // The guards passed. Retries Obsidian already holds are settled, and the plan replaces or
           // supersedes every other one it does not leave waiting. Unconfirmed notes stay pending.
@@ -585,9 +599,15 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         }
         for (const action of writesToObsidian) {
           const pending = pendingAction(action);
-          if (pending) state.pendingWriteBack[action.path] = pending;
+          if (!pending) continue;
+          state.pendingWriteBack[action.path] = pending;
+          const revision = revisions.get(action.path);
+          if (revision === undefined) uploads.delete(action.path);
+          else uploads.set(action.path, { revision, sent: sentContent(pending) });
         }
         if (options.config.writeBack === 'on' && writesToObsidian.length > 0) {
+          // Saved before anything changes: a run that dies mid-upload must still know what it sent.
+          await writeState();
           try {
             for (const action of writesToObsidian) {
               await assertLease();

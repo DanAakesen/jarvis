@@ -60,9 +60,11 @@ it reports `repo-not-private`. No credentials, Key Vault references or owner
 policy are part of the image or repository.
 
 The state container is `vault-mirror-state`; its `state.zip` blob holds the
-working copy, Headless Sync configuration, common-base content and pending
-write-back. Runs take a blob lease, verify the archive checksum and 64 MiB cap,
-and upload state with both the original ETag and active lease. The archive is
+working copy, Headless Sync configuration, common-base content, pending
+write-back and upload records. Runs take a blob lease, verify the archive
+checksum and 64 MiB cap, and upload state under the active lease, each save on
+the ETag of the one before. A run that writes to Obsidian saves state before the
+upload and again at the end. The archive is
 preflighted before GitHub or Obsidian writes. An oversized or corrupt archive
 reports the existing `state-corrupt` reason with `needs-attention`; the shared
 status schema and Status-page explanation remain unchanged. Status is written
@@ -140,17 +142,25 @@ pass, a pending write the server already holds is settled: it becomes the base
 without another upload. An unapplied write or delete whose Git source is
 unchanged is applied once, and a changed or restored Git source or a newer
 Obsidian edit is reconciled from current content, which replaces the old intent.
-One case cannot be told apart: restoring the old content in Obsidian after an
-upload landed unacknowledged, but before the next run, leaves the same evidence
-as saving the note unchanged after a lost upload, and the retry re-applies the
-change (#2934). Nothing protects an Obsidian change that reaches the server
-between a run's pull and the end of its upload: a save that ends with the old
-text can be overwritten, an older version can be merged with the new one, and a
-deleted note put back with the same text while that upload is still open is
-deleted again by the next run. Retries and upload checks find a file by its NFC
-identity and keep its on-disk spelling. Skipped notes, such as two spellings of
-one note or of a folder it needs, stay pending. Fresh state suppresses all
-Obsidian writes even when configured `on`.
+
+A later Obsidian save of the old text wins over an unconfirmed upload. The
+runner records the server revision (`uid`) each upload was planned against and
+what it sent in `jarvis-uploads.json`, beside the CLI state, and saves it before
+the upload so that a run that dies still has it. `mirror.json` is unchanged, so
+an older release loads the state and ignores the file. While an entry is
+unconfirmed, a newer revision that holds the old text counts as saved again: an
+update becomes the base, so the old text goes to Git and Jarvis's edit stays
+only in Git history, and a deleted note is kept and returns to Git. A save that
+sends nothing creates no revision, so the retry proceeds; different text is
+merged as usual; and an upload with no record, such as one an earlier release
+made, is retried as before. A save that reaches the server while the upload is
+open, before that note is written or deleted, can still be overwritten or
+merged.
+
+Retries and upload checks find a file by its NFC identity and keep its on-disk
+spelling. Skipped notes, such as two spellings of one note or of a folder it
+needs, stay pending. Fresh state suppresses all Obsidian writes even when
+configured `on`.
 
 The optional vault password is passed to `ob sync-setup` through its argument
 array because the pinned CLI exposes no password environment-variable or stdin

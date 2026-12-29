@@ -100,6 +100,7 @@ try {
           },
           async serverFiles() { return new Map(); },
           async serverFolders() { return []; },
+          async serverRevisions() { return new Map(); },
           async serverCopies() { return new Map(); },
           async sync(mode) {
             await assertPath();

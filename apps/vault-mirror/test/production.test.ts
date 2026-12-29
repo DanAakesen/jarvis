@@ -1,9 +1,43 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProductionDependencies } from '../src/runner/production.js';
+import { checksum } from '../src/runner/state.js';
+import { AzureMirrorStorage } from '../src/runner/storage.js';
 import { policyData } from './fixtures.js';
 
-const { getSecret } = vi.hoisted(() => ({ getSecret: vi.fn() }));
+const { getSecret, blob } = vi.hoisted(() => {
+  // One blob that enforces ETag conditions the way Azure does.
+  let version = 0;
+  let bytes = Buffer.alloc(0);
+  let metadata: Record<string, string> = {};
+  const etag = () => `"${version}"`;
+  return {
+    getSecret: vi.fn(),
+    blob: {
+      uploadData: async (data: Uint8Array, options: {
+        conditions?: { ifMatch?: string; ifNoneMatch?: string }; metadata?: Record<string, string>;
+      }) => {
+        const { ifMatch, ifNoneMatch } = options.conditions ?? {};
+        if (ifNoneMatch === '*' && version > 0 || ifMatch !== undefined && ifMatch !== etag()) {
+          throw Object.assign(new Error('condition not met'), { statusCode: 412 });
+        }
+        version++;
+        bytes = Buffer.from(data);
+        metadata = options.metadata ?? {};
+        return { etag: etag() };
+      },
+      getProperties: async () => ({ etag: etag(), contentLength: bytes.byteLength, metadata }),
+      downloadToBuffer: async () => bytes,
+      getBlobLeaseClient: () => ({
+        leaseId: 'synthetic-lease', acquireLease: async () => {}, renewLease: async () => {},
+        releaseLease: async () => {},
+      }),
+    },
+  };
+});
 
+vi.mock('@azure/storage-blob', () => ({
+  BlobServiceClient: class { getContainerClient() { return { getBlockBlobClient: () => blob }; } },
+}));
 vi.mock('@azure/keyvault-secrets', () => ({
   SecretClient: class { getSecret = getSecret; },
 }));
@@ -23,6 +57,20 @@ const config = {
 
 beforeEach(() => {
   getSecret.mockReset();
+});
+
+describe('mirror state storage', () => {
+  it('saves twice under one lease, each save built on the one before', async () => {
+    const storage = new AzureMirrorStorage(config.storageUrl, {} as never);
+    const signal = new AbortController().signal;
+    const acquired = await storage.acquireLease(signal);
+    if (acquired.busy) throw new Error('lease-busy');
+    for (const bytes of [Buffer.from('before upload'), Buffer.from('after upload')]) {
+      await acquired.lease.upload(bytes, checksum(bytes), signal);
+    }
+    const next = await storage.acquireLease(signal);
+    expect(next.busy ? null : Buffer.from(next.lease.archive!).toString()).toBe('after upload');
+  });
 });
 
 describe('Key Vault failure classification', () => {
