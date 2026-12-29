@@ -19,6 +19,8 @@ public enum JarvisMailDocument {
         <meta name="color-scheme" content="light">
         <style>
         :root { color-scheme: light; }
+        /* A mail that forces every element visible must not show the code of its styles or of Jarvis's. */
+        :root head, :root style { display: none !important; }
         html, body { height: auto !important; min-height: 0 !important; }
         body { margin: 0; font-family: -apple-system, sans-serif; overflow-wrap: break-word;
                -webkit-text-size-adjust: 100%; }
@@ -49,7 +51,7 @@ public enum JarvisMailDocument {
     return c && !(c[3] < 0.5) ? c.slice(0, 3).map(Number) : null; };
     \(readableText)
     let own = document.querySelector('style[data-jarvis-fit]');
-    if (!own) { own = body.appendChild(document.createElement('style')); own.dataset.jarvisFit = ''; }
+    if (!own) { own = document.head.appendChild(document.createElement('style')); own.dataset.jarvisFit = ''; }
     own.textContent = '';
     for (const image of document.images) if (image.getBoundingClientRect().width > root.clientWidth + 1) {
     image.style.setProperty('max-width', '100vw', 'important'); image.style.setProperty('height', 'auto', 'important'); }
