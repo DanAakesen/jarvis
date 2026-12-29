@@ -6,7 +6,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { DateInput, TimeInput } from "../design/DateInput";
 import { ArrowLeft, ArrowUpRight, Briefcase, House, CalendarBlank, Flag, Bell, Check, CheckCircle, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
 import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
-import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
+import { DeleteRecord, ListState, MoveButtons, PinTaskButton, Seg, useChange, usePinFocus, VaultFresh, type RecordPane } from "./DesktopParts";
 import { weekStrip } from "./task-week.mjs";
 import { doneShown, groupNames, groupOf, taskList } from "./task-list.mjs";
 import { useControl, useControlPart, useVisibleKeys, type ControlItem } from "../control/useWorkspaceControl";
@@ -192,7 +192,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   function add() {
     const title = adding.trim().slice(0, 400);
     quick.current = title;
-    library.suggestTask(title, day === "undated" ? "" : /^\d{4}-/.test(day) ? day : null, scope);
+    library.suggestTask(title, /^\d{4}-/.test(day) ? day : null, scope);
     setAdding("");
   }
 
@@ -214,6 +214,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
 
   // Voice and Chat can point at what is on screen: the scope choices, then the rows in the order drawn and in sight.
   const scroller = useRef<HTMLDivElement>(null);
+  const focusPin = usePinFocus(scroller, pins);
   const opened = (id: string) => (state: { surface: string; parts: Record<string, any> }) => state.surface === "tasks" && state.parts.tasks?.selected === id;
   const rows: ControlItem[] = [
     ...pending.map(edit => ({ key: "task-edit:" + edit.draft.id, label: "Unsaved task · " + (edit.draft.title || "Untitled task"), action: "open" as const, run: () => openEdit(edit.draft.id), check: opened(edit.draft.id) })),
@@ -253,7 +254,6 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
           <span className="jv-row">
             <Priority task={task} />
             <span className="jv-task__title jv-trunc" title={name(task)}>{name(task)}</span>
-            {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
           </span>
           <span className="jv-row"><TaskScope value={taskScope(task)} />
             <span className="jv-task__src jv-trunc" title={sourceName(task.noteId)}><span className="jv-trunc">{sourceName(task.noteId)}</span></span>
@@ -264,6 +264,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
           {late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}
         </span>}
       </button>
+      <PinTaskButton library={library} task={task} onPin={focusPin} />
       {pinnedIds && <MoveButtons name={task.title} ids={pinnedIds} index={pinnedIds.indexOf(library.taskPinId(task))} disabled={order.busy} onChange={reorder} />}
     </div>;
   }

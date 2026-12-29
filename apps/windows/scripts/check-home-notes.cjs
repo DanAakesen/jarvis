@@ -114,7 +114,6 @@ const check = async () => {
         await sleep(1500);
         fs.writeFileSync(path.join(shots, name + '.png'), (await window.webContents.capturePage()).toPNG());
     };
-    const resize = (w, h) => { window.setContentSize(w, h); return sleep(250); };
     await load();
     const log = [], pass = text => log.push(text);
     const rows = '[...document.querySelectorAll("[data-widget=notes] .jv-note")].length';

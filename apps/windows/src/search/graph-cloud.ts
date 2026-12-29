@@ -97,7 +97,6 @@ export function mountCloud(cv: HTMLCanvasElement, data: CloudData, options: { st
         if (n.id === sel) { al2 = 1; ctx.save(); ctx.globalCompositeOperation = 'source-over'; ctx.strokeStyle = rgba(ink, .9); ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(n.sx, n.sy, rr + 4, 0, 6.2832); ctx.stroke(); ctx.restore(); }
         ctx.fillStyle = rgba(n.hit ? mix(col, [255, 244, 214], light ? 0 : .35) : col, al2 * (light ? 1.3 : 1)); ctx.beginPath(); ctx.arc(n.sx, n.sy, rr, 0, 6.2832); ctx.fill(); n.rr = rr; }
       ctx.globalCompositeOperation = 'source-over';
-      /* labels: the matches nearest the front, or the kinds when nothing is searched */
       ctx.font = '600 12px ' + (getComputedStyle(cv).fontFamily || 'system-ui, sans-serif'); ctx.textBaseline = 'middle';
       /* labels: the best linked matches when searching; when zoomed in by hand, the points near the front, more of them the closer you are */
       var la = Math.max(fade > .3 ? fade : 0, Math.max(0, Math.min(1, (uzc - 1.3) / .6)) * (1 - fade));

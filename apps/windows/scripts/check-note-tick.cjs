@@ -146,7 +146,6 @@ void app.whenReady().then(async()=>{
      type(ctx,"Hamburg","-Altona");
      await wait(()=>draft(ctx).includes("Hamburg-Altona"),"the edit reaches the draft");
      check(ctx.l.notes.edits.has(PATH),"the note has unsaved edits");
-     const before=draft(ctx);
      check(!taskBox(ctx,"Pay rent",true)&&taskBox(ctx,"Pay rent",false),"the monthly task is open");
      if(kind==="page"){
        check(ctx.host.textContent.includes("Tasks in this note")||ctx.host.querySelector('[aria-label="Tasks in this note"]'),"the task list is available while the note has edits");

@@ -31,7 +31,6 @@ public sealed class BrowserActionRefusedException(string code) : Exception
 
 public sealed class BrowserExecutor : IDisposable
 {
-    private const int DevToolsPort = 9222;
     private const int MaxTargetsBytes = 1024 * 1024;
     private const int MaxSnapshotElements = 100;
     private const int TabsPerPage = 20;
@@ -228,7 +227,6 @@ public sealed class BrowserExecutor : IDisposable
                 continue;
             }
 
-            var index = elements.Count;
             elements.Add(new SnapshotReference(
                 nodeObjectId,
                 ReadString(role),

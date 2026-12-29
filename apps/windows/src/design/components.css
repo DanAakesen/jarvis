@@ -47,8 +47,6 @@ html[data-theme=light] .jv { --jv-depth-1: 0 0 0 1px #1a14100a, 0 2px 4px 0 #1a1
 .jv-trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .jv-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-.jv-cols { display: grid; gap: var(--jv-gap); min-height: 0; }
-
 /* A panel rests on the page with a shadow and a lit top edge. Under the pointer it lifts, and a soft light follows the pointer across it
    (design/pointer.ts writes --mx and --my; --jv-spot fades the light in and out). */
 @property --jv-spot { syntax: "<number>"; inherits: false; initial-value: 0; }
@@ -91,7 +89,6 @@ html[data-motion=reduced] .jv-panel { transition: none; }
 .jv-icon-btn:hover { background: var(--fill-selected); color: var(--ink); }
 .jv-icon-btn--sm { width: var(--size-control-sm); height: var(--size-control-sm); }
 .jv-icon-btn--fill { background: var(--fill-control); border: 1px solid var(--line); }
-.jv-icon-btn--primary { background: var(--accent); color: var(--on-accent); } .jv-icon-btn--primary:hover { background: color-mix(in oklab, var(--accent) 90%, var(--ink)); color: var(--on-accent); }
 .jv-icon-btn.is-on { background: var(--accent-soft); color: var(--accent-ink); }
 .jv [data-tip]::after { content: attr(data-tip); position: absolute; z-index: 5; left: 50%; bottom: calc(100% + 6px); transform: translate(-50%, 0); padding: 3px 7px; border-radius: var(--jv-r-tiny); background: var(--surface-raised); color: var(--ink); box-shadow: var(--shadow-float); font-size: 12px; line-height: 16px; font-weight: 500; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity var(--jv-fast); }
 .jv [data-tip]:hover::after, .jv [data-tip]:focus-visible::after { opacity: 1; }
@@ -219,7 +216,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-goal { stroke: var(--ink-muted); stroke-width: 1; stroke-dasharray: 2 3; }
 /* The words of a goal line stay readable over the marks behind them. */
 .jv-svg .jv-hl-goaltext { paint-order: stroke; stroke: var(--surface); stroke-width: 4px; stroke-linejoin: round; fill: var(--ink-muted); }
-.jv-mark-line { stroke: var(--line-strong); stroke-width: 1; stroke-dasharray: 1 3; }
 .jv-cross { stroke: var(--line-strong); stroke-width: 1; pointer-events: none; }
 .jv-dot-mark { stroke: var(--surface); stroke-width: 2; pointer-events: none; }
 .jv-legend { display: flex; flex-wrap: wrap; gap: 4px var(--space-4); font-size: 12px; color: var(--ink-muted); }
@@ -229,7 +225,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-tip { position: absolute; z-index: 4; left: 0; top: 0; min-width: 132px; padding: 6px 8px; border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: var(--shadow-float); font-size: 12px; line-height: 16px; pointer-events: none; opacity: 0; transition: opacity var(--jv-fast); white-space: nowrap; }
 .jv-tip > div { display: flex; align-items: center; gap: 6px; } .jv-tip span { color: var(--ink-muted); flex: 1; } .jv-tip b { font-weight: 600; font-variant-numeric: tabular-nums; margin-left: 12px; }
 .jv-tip .jv-tip__x { color: var(--ink-faint); margin-bottom: 3px; } .jv-tip .is-total { margin-top: 3px; padding-top: 3px; border-top: 1px solid var(--line); } .jv-tip .is-total i { width: 10px; }
-.jv-spark { display: inline-block; vertical-align: middle; line-height: 0; }
 
 .jv-kpi { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: var(--space-3) var(--jv-pad); }
 .jv-kpi__label { display: flex; align-items: center; gap: 6px; color: var(--ink-muted); font-size: 12px; font-weight: 500; white-space: nowrap; }
@@ -252,8 +247,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 
 .jv-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .jv-table th { position: sticky; top: 0; z-index: 1; height: 28px; padding: 0 var(--space-2); text-align: left; font-size: 12px; font-weight: 500; color: var(--ink-faint); background: color-mix(in srgb, var(--surface-sunken) calc((1 - var(--jv-glass) * .5) * 100%), transparent); -webkit-backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))); backdrop-filter: blur(calc(var(--jv-frost) * var(--blur-frost))); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none; }
-.jv-table th[data-sort] { cursor: pointer; } .jv-table th[data-sort]:hover { color: var(--ink); }
-.jv-table th[aria-sort]::after { content: " ▾"; color: var(--ink); } .jv-table th[aria-sort="ascending"]::after { content: " ▴"; }
 .jv-table td { height: var(--jv-row); padding: 0 var(--space-2); border-bottom: 1px solid var(--line); white-space: nowrap; }
 .jv-table tr:last-child td { border-bottom: 0; } .jv-table tbody tr:hover { background: var(--fill-control); } .jv-table tr[aria-selected="true"] { background: var(--accent-soft); }
 .jv-table th:first-child, .jv-table td:first-child { padding-left: var(--jv-pad); } .jv-table th:last-child, .jv-table td:last-child { padding-right: var(--jv-pad); }
@@ -277,7 +270,7 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-task__meta { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ink-faint); font-variant-numeric: tabular-nums; white-space: nowrap; } .jv-task__meta.is-late { color: var(--critical); }
 .jv-prio { flex: none; width: 3px; height: 14px; border-radius: 1.5px; background: var(--track); } .jv-prio.is-high { background: var(--critical); } .jv-prio.is-medium { background: var(--caution); }
 
-.jv-tools .is-running span, .jv-wait { background: linear-gradient(90deg, var(--ink-muted) 34%, var(--accent) 50%, var(--ink-muted) 66%) 0 / 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: jv-shimmer calc(1.8s / max(var(--jv-motion), .01)) linear infinite; }
+.jv-wait { background: linear-gradient(90deg, var(--ink-muted) 34%, var(--accent) 50%, var(--ink-muted) 66%) 0 / 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: jv-shimmer calc(1.8s / max(var(--jv-motion), .01)) linear infinite; }
 @keyframes jv-shimmer { to { background-position: -200% 0; } }
 
 .jv-toast { display: inline-flex; align-items: center; gap: var(--space-2); min-height: 36px; padding: 2px 4px 2px var(--space-3); border-radius: var(--jv-r-control); background: var(--surface-raised); box-shadow: var(--shadow-float); font-size: 13px; }
@@ -339,7 +332,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 }
 .jv-widget .jv-panel__head { position: relative; }
 .jv-widget h3 { padding: 2px 4px; margin: 0 -4px; border-radius: var(--jv-r-tiny); outline: 0; cursor: text; }
-.jv-widget h3[contenteditable="true"], .jv-widget h3.is-renaming { background: var(--fill-field); box-shadow: 0 0 0 1px var(--focus); }
 .jv-widget__grip { position: absolute; left: 0; top: 50%; width: 10px; height: 14px; margin-top: -7px; color: var(--ink-faint); opacity: 0; cursor: grab; transition: opacity var(--jv-fast); }
 .jv-widget__edit { display: none; } .jv-widget__edit svg { width: 13px; height: 13px; }
 .jv-widget__more { opacity: 1; }
@@ -354,7 +346,6 @@ line.jv-grid { stroke: var(--grid); stroke-width: 1; shape-rendering: crispEdges
 .jv-menu-row > svg:last-child { color: var(--accent-ink); }
 .is-editing .jv-widget { outline: 1px dashed var(--line-strong); outline-offset: 3px; }
 .is-editing .jv-widget h3 { background: var(--fill-field); box-shadow: 0 0 0 1px var(--line-strong); }
-.jv-edit-only { display: none !important; } .is-editing .jv-edit-only { display: inline-flex !important; } .is-editing .jv-menu.jv-edit-only { display: block !important; } .is-editing .jv-view-only { display: none !important; }
 
 .jv-home { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: none; margin: 0 calc(var(--space-5) * -1) calc(var(--space-4) * -1); padding: 4px var(--space-5) 132px; } .jv-home::-webkit-scrollbar { display: none; }
 .jv-dock { position: absolute !important; left: 50%; bottom: 16px; background: color-mix(in srgb, var(--surface-raised) calc((1 - var(--jv-glass) * .58) * 100%), transparent); z-index: 5 !important; transform: translateX(-50%); display: flex; flex-direction: column; gap: 2px; width: min(600px, calc(100% - 48px)); padding: 6px; border: 1px solid var(--line-strong); box-shadow: 0 12px 32px -12px #00000073, 0 2px 6px #0000001f; }
@@ -407,7 +398,6 @@ html[data-theme=light] .jv-dock__trace.is-glow { opacity: calc(var(--o, .5) * .3
 .jv-dock__go:not([data-slot=voice]) .i-voice rect { animation-play-state: paused; }
 @keyframes jv-dock-bar { to { transform: scaleY(var(--m)); } }
 .jv-dock__row { display: flex; align-items: center; gap: var(--space-1); }
-.jv-dock__row input { flex: 1; min-width: 0; height: 36px; padding: 0 var(--space-1); border: 0; outline: 0; background: transparent; font-size: 15px; color: var(--ink); } .jv-dock__row input::placeholder { color: var(--ink-faint); }
 
 .jv-pane { display: flex; flex-direction: column; flex: 1; min-height: 0; } .jv-pane[hidden] { display: none; }
 .jv-table tr.jv-table__group td { height: 24px; padding-top: 0; padding-bottom: 0; background: var(--fill-control); color: var(--ink-muted); font-size: 12px; font-weight: 600; } .jv-table__group span { float: right; font-weight: 400; color: var(--ink-faint); }

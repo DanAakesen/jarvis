@@ -35,7 +35,6 @@
 .is-live .jv-usage-kpis .jv-kpi__foot .jv-status svg { flex: none; margin-top: 1px; }
 .is-live .jv-panel__foot { padding-block: var(--space-2); }
 .jv-usage-grid .is-chart .jv-panel__head { flex-wrap: wrap; padding-block: 6px; }
-.jv-usage-grid:not(.is-custom) > .jv-panel-slot > .is-cats { grid-column: span 12; }
 .jv-usage-grid .jv-sub { overflow: hidden; text-overflow: ellipsis; }
 /* The overview card: two parts side by side that stack when the page is narrow. Each part is its own figure with its own scope and read time. */
 .jv-overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }

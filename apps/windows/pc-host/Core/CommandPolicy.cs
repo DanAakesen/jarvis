@@ -20,12 +20,8 @@ public static class CommandPolicy
             "open_app" => (HasOnly(arguments, "app") ||
                     HasOnly(arguments, new[] { "app", "newDocument" }) &&
                     arguments.GetProperty("newDocument").ValueKind is JsonValueKind.True or JsonValueKind.False) &&
-                arguments.TryGetProperty("app", out var app) &&
-                app.ValueKind == JsonValueKind.String &&
                 HasBoundedString(arguments, "app", 128),
             "close_app" => HasOnly(arguments, "app") &&
-                arguments.TryGetProperty("app", out var closeApp) &&
-                closeApp.ValueKind == JsonValueKind.String &&
                 HasBoundedString(arguments, "app", 128),
             "media" => HasOnly(arguments, "action") &&
                 arguments.TryGetProperty("action", out var mediaAction) &&

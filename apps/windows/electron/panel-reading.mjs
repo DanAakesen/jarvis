@@ -316,7 +316,6 @@ function readPage(operation, snapshotId, index, options) {
     return open.length===1?makeScroller("element",open[0]):null;
   }
   function runReadingScroll(scroller,direction,continuous){
-    stopActiveScroll();
     const sign=direction==="up"?-1:1;
     const startPos=scroller.readPos();
     const initialMax=scroller.readMax();

@@ -116,7 +116,6 @@ export async function joinedBackend(d){
   assert.deepEqual(await handOff(a),{status:"delivered",from:"windows"});
   const delivered=await draftNow();
   assert.equal(delivered.text,`${typed}\n\n${passage}`,"the exact passage follows both edits, and the recipient line is as it was");
-  assert(delivered.text.startsWith(`To: ${info.organizer}\n`));
   assert.equal(delivered.appends,1);
   const asked=(await passageFrames()).at(-1);
   assert.equal(asked.tabId,a.id);

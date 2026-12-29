@@ -92,9 +92,10 @@ public sealed class BrowserTabIdentityTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, "tab_41")]
-    [InlineData(true, null)]
-    public async Task OpeningAnAddress_NamesItsTab_AndOpensOnceWithAnExtensionNotYetReloaded(bool old, string? tabId)
+    [InlineData(false, true, "tab_41")]
+    [InlineData(false, false, "tab_41")]
+    [InlineData(true, true, null)]
+    public async Task OpeningAnAddress_NamesItsTab_AndOpensOnceWithAnExtensionNotYetReloaded(bool old, bool focused, string? tabId)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var name = $"jarvis-test-{Guid.NewGuid():N}";
@@ -111,6 +112,13 @@ public sealed class BrowserTabIdentityTests : IDisposable
         Assert.Equal(tabId, await opening);
         Assert.Equal(1, opens);
 
+        if (!old && !focused)
+        {
+            var rejected = port.OpenUrlAsync("https://example.com/", limit.Token);
+            await Answer(request => new { id = request.GetProperty("id").GetString(), type = "error", error = "not_created" });
+            Assert.Equal("not_created", (await Assert.ThrowsAsync<BrowserActionRefusedException>(() => rejected)).Code);
+        }
+
         object Opened(JsonElement request, string? tab)
         {
             opens++;
@@ -121,7 +129,7 @@ public sealed class BrowserTabIdentityTests : IDisposable
                 type = "result",
                 result = tab is null
                     ? (object)new { opened = true, focused = true }
-                    : new { opened = true, focused = true, tabId = tab },
+                    : new { opened = true, focused, tabId = tab },
             };
         }
 

@@ -514,6 +514,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if((operation==="discussOutreach"||operation==="discussFinding")&&session?.token!==owner.token)throw Error("The signed-in account changed.");
     // A fresh verification bypasses offline fallback, but its validated response is
     // authoritative for the next offline visit. Fence older reads and out-of-order saves.
+    // A fresh task read does the same.
     const saveCopy=()=>cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     if(goal){
       if(session?.token!==owner.token)throw Error("The signed-in account changed.");
@@ -526,7 +527,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
         goal.savedRead=goalWrite?goal.read:read;
         await saveCopy();
       }
-    }else if(remember)void saveCopy();
+    }else if(remember||operation==="tasks"&&input?.fresh)void saveCopy();
     return value;
   });
   // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer

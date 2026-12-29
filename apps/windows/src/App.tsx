@@ -19,7 +19,7 @@ import {
   useTransform,
 } from "motion/react";
 import {
-  NoteBlank,
+  Book,
   CheckCircle,
   ChatCircle,
   X,
@@ -89,7 +89,7 @@ const displayModes = [
 ];
 const sections = [
   { id: "chat" as const, label: "Chat", Icon: ChatCircle },
-  { id: "notes" as const, label: "Notes", Icon: NoteBlank },
+  { id: "notes" as const, label: "Notes", Icon: Book },
   { id: "tasks" as const, label: "Tasks", Icon: CheckCircle },
 ];
 // The top bar of the open widget and the mini bar are this high. The widget's box keeps the 64 px slot the window
@@ -911,7 +911,7 @@ export function App() {
                   )}
                   {!panelOpen && <>
                     <u aria-hidden="true" />
-                    <button type="button" className="jv-icon-btn" aria-label="Notes" title="Notes" onClick={() => select("notes")}><NoteBlank size={17} aria-hidden="true" /></button>
+                    <button type="button" className="jv-icon-btn" aria-label="Notes" title="Notes" onClick={() => select("notes")}><Book size={17} aria-hidden="true" /></button>
                     <button type="button" className={"jv-icon-btn" + (dueToday ? " is-n" : "")} aria-label="Tasks" title={dueToday ? "Tasks · " + dueToday + " due today" : "Tasks"} onClick={() => select("tasks")}><CheckCircle size={17} aria-hidden="true" /></button>
                   </>}
                   <button
@@ -972,13 +972,11 @@ export function App() {
                           ease: [0.16, 1, 0.3, 1],
                         }}
                       >
-                        <>
-                          {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
-                          <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
-                          {renderSection(false)}
-                          {/* Notes and Tasks have no voice screen: a running call keeps its bar under them, as in the desktop window. */}
-                          {desktopCallBar({voice:chat.state.voice,page:state.section,beside:false})&&<DesktopCallBar chat={chat} onOpen={openVoice}/>}
-                        </>
+                        {account&&(!library.connected||library.queued>0)&&<small role="status" className="sync-state">{library.connected?"Syncing":"Offline"}{library.queued?" · "+library.queued+" pending":""}</small>}
+                        <Activity key={account} feed={attention} widget library={library} openTask={id=>{library.tasks.open(id);select("tasks");}}/>
+                        {renderSection(false)}
+                        {/* Notes and Tasks have no voice screen: a running call keeps its bar under them, as in the desktop window. */}
+                        {desktopCallBar({voice:chat.state.voice,page:state.section,beside:false})&&<DesktopCallBar chat={chat} onOpen={openVoice}/>}
                       </motion.section>
                     </AnimatePresence>
                   </ActivityBoundary>

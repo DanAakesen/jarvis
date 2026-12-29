@@ -432,7 +432,6 @@ const bytes=Uint8Array.from(atob("${PNG.toString("base64")}"),c=>c.charCodeAt(0)
       const c=await showing(1,"overlay: document 1 loaded");
       if(c){
         const place=await cover(1),z=wc.getZoomFactor();
-        const full=place.w*place.h;
         const cases={
           menu:{l:place.l+place.w/2-90,t:place.t+place.h/2-55,w:180,h:110},
           toast:{l:place.r-170,t:place.t+8,w:160,h:46},

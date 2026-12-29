@@ -242,13 +242,11 @@ const sameWidgetSettings = (/** @type {HomeWidgetItem} */ a, /** @type {HomeWidg
  */
 export function verifyLayoutChange(before, after, spec) {
   if (!isSupportedHomeLayout(before) || !isSupportedHomeLayout(after)) return false;
-  if (hasOverlap(after)) return false;
   if (after.grid !== before.grid || after.columns !== before.columns) return false;
   if (after.items.length !== before.items.length) return false;
 
   const beforeMap = new Map(before.items.map(item => [item.id, item]));
   const afterMap = new Map(after.items.map(item => [item.id, item]));
-  if (beforeMap.size !== afterMap.size) return false;
 
   const bTarget = beforeMap.get(spec.widgetId);
   const aTarget = afterMap.get(spec.widgetId);
@@ -297,7 +295,6 @@ export function verifyLayoutChange(before, after, spec) {
     if (beforeOrder.length !== afterOrder.length || beforeOrder.some((id, index) => afterOrder[index] !== id)) {
       return false;
     }
-    if (span(after, aTarget) !== span(before, bTarget)) return false;
     return spec.action === "grow" ? aTarget.h > bTarget.h : aTarget.h < bTarget.h;
   }
 

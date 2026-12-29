@@ -56,6 +56,8 @@ function BriefingBody({ account, controls, reduced, voice, onChat, onVoice }: Pr
   const index = reselect(items, selected, last.current);
   const item: Item | undefined = items[index];
   useEffect(() => { last.current = index; }, [index]);
+  // The message in front of the owner stays by id, even before the first page turn: a new assessment may put it in another place.
+  useLayoutEffect(() => { if (item && item.id !== selected) setSelected(item.id); }, [item?.id, selected]);
   const count = items.length, editing = controls.editing;
 
   // One read when the widget is shown or the window comes back; the store decides whether its copy is still good.

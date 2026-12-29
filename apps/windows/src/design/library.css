@@ -1,5 +1,5 @@
 /* Notes and Tasks of the Jarvis design system, in the full window: lists on the left, the open record beside them.
-   Everything is under .jv-lib-page, so the widget's compact lists (library.css) are not touched. */
+   Everything is under .jv-lib-page, so the widget's compact lists are not touched. */
 .jv-lib-page { container-name: library; }
 .jv-lib-page .jv-pagehead { flex-wrap: nowrap; }
 .jv-lib-page .jv-pagehead > :is(.jv-fresh, .jv-sub, .jv-wait) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -174,7 +174,6 @@ button.jv-lib-twist:hover { color: var(--ink); } .jv-lib-twist svg { transition:
 .jv-lib-tools__gap { flex: none; width: 1px; height: 16px; margin: 0 5px; background: var(--line); }
 .jv-lib-sheet { padding: var(--space-6) max(clamp(var(--space-4), 5cqw, 48px), (100cqw - 800px) / 2); scroll-padding-block: var(--space-5); }
 .jv-lib-sheet > * { flex-shrink: 0; }
-.jv-lib-title { margin: 0; max-width: 660px; font-size: 24px; line-height: 30px; font-weight: 600; letter-spacing: -.015em; overflow-wrap: anywhere; }
 .jv-lib-sheet .jv-titlein { font-size: 24px; line-height: 30px; letter-spacing: -.015em; }
 .jv-lib-sheet .body-field { flex: 1 0 auto; display: flex; flex-direction: column; min-height: 160px; cursor: text; }
 /* The note is formatted text that takes the caret where it is read, so there is no second view to switch to. */
@@ -233,18 +232,10 @@ html[data-motion=reduced] :is(.jv-grid-add__guide, .jv-grid-add__btn, .jv-grid-a
 .jv-lib-tools--row { justify-content: flex-start; gap: var(--space-1); }
 .jv-lib-linkfield { flex: 1 1 220px; max-width: 360px; }
 .jv-lib-page .jv-doc { max-width: 660px; font-size: 14px; line-height: 23px; color: var(--ink); overflow-wrap: anywhere; }
-.jv-lib-page .jv-doc .jarvis-markdown { font-size: 14px; line-height: 23px; }
-.jv-lib-page .jv-doc .jarvis-markdown :is(h1, h2, h3) { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; color: var(--ink); }
-.jv-lib-page .jv-doc .jarvis-markdown h1 { font-size: 18px; line-height: 24px; }
-.jv-lib-page .jv-doc .jarvis-markdown > :first-child { margin-top: 0; }
-.jv-lib-page .jv-doc :is(a, .note-link) { padding: 0; border: 0; background: none; font: inherit; color: var(--accent-ink); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 3px; cursor: pointer; }
-.jv-lib-page .jv-doc code { padding: 1px 5px; border-radius: 4px; background: var(--fill-control); font: 12px var(--font-mono); }
-.jv-lib-page .jv-doc pre code { padding: 0; background: none; }
 .jv-lib-page section.jv-doc > h3 { margin: var(--space-5) 0 var(--space-2); font-size: 15px; line-height: 22px; font-weight: 600; }
 .jv-lib-page .jv-doc__task { display: flex; align-items: center; gap: var(--space-2); min-height: 30px; padding: 0 var(--space-2); margin: 0 calc(var(--space-2) * -1); border-radius: var(--jv-r-control); }
 .jv-lib-page .jv-doc__task:hover { background: var(--fill-control); } .jv-lib-page .jv-doc__task > span:nth-child(2) { flex: 1; min-width: 0; }
 .jv-lib-page .jv-doc__task[data-done=true] > span:nth-child(2) { color: var(--ink-faint); text-decoration: line-through; }
-.jv-lib-inline { color: var(--accent-ink); text-decoration: underline; text-underline-offset: 3px; }
 .jv-lib-movefield { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--ink-muted); }
 .jv-lib-movefield .jv-select { height: var(--size-control-sm); max-width: 150px; }
 .jv-lib-gym { display: flex; flex-direction: column; gap: var(--space-3); max-width: 660px; padding: var(--space-3); border-radius: var(--jv-r-control); background: var(--fill-control); box-shadow: inset 0 0 0 1px var(--line); }

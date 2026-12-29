@@ -13,11 +13,6 @@
   vertical-align: middle;
 }
 
-.jv .jv-ic-mini-orb.is-beat {
-  width: 22px;
-  height: 22px;
-}
-
 .jv .jv-ic-mini-orb__canvas {
   position: absolute;
   left: 50%;
@@ -421,28 +416,6 @@
   color: var(--accent-ink);
 }
 
-.jv .jv-composer-quote {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  margin-bottom: 6px;
-  border-radius: var(--radius-control);
-  border: 1px solid var(--line);
-  background: var(--fill-control);
-  color: var(--ink-muted);
-  font-size: 12.5px;
-  line-height: 1.35;
-}
-
-.jv .jv-composer-quote__text {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Interactive Browser ("Read together" & "Compare") above compact conversation */
 .jv .jv-ic-workspace {
   flex: 1 1 auto;
@@ -600,11 +573,7 @@
   gap: 12px;
 }
 
-/* The thread and the compact browser row keep clear of the floating composer and the Voice band above it. */
-.jv.jv-chat.is-voicing .jv-chatscroll {
-  padding-bottom: 214px;
-}
-
+/* The compact browser row keeps clear of the floating composer and the Voice band above it. */
 .jv .jv-ic-workspace {
   padding-bottom: 84px;
 }

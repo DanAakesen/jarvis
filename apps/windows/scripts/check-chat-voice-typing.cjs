@@ -640,7 +640,6 @@ run({name:"voice-typing",voiceTransport:true,windowsContext:true,receiptWait:900
 
     // Saved but never answered. The notice belongs to the typed message alone, in both render modes, and the conversation stays one.
     const un=await startCall(mode+" unanswered");
-    reported.clear();
     await press("Mute microphone");
     const unMark=un.sent.length,unChat=calls.send;
     const rowsBefore=(await p("turns")).length;

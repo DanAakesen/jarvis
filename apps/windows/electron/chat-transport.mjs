@@ -3,25 +3,36 @@ import { validMailSelection } from "../shared/mail-routes.mjs";
 import { briefingChatRefusals, validRef } from "../shared/home-briefing-wire.mjs";
 import { decodeStoredPress, sameSubmissionId, validSubmissionId } from "../shared/submission-history.mjs";
 import { chatExpectation, lookupSubmission } from "../shared/submission-lookup.mjs";
+// A saved reply arrives whole in one `done` or `interrupted` event, and again when the reply is reattached. The server keeps up to 4 Mi characters of its
+// blocks and native results (8 MiB as NVARCHAR, migration 0175) and streams at most 1 Mi of its words (recoverable-chat.ts).
+const chatEventLimit=6*1024*1024;
 export async function* readEvents(body, maxLength=2_000_000) {
   if(!body) throw new Error("The chat stream did not open.");
   const decoder=new TextDecoder();
-  let buffer="";
+  let pieces=[],length=0,tail="";
   for await (const chunk of body) {
-    buffer+=decoder.decode(chunk,{stream:true});
-    let boundary;
-    while ((boundary=buffer.match(/\r?\n\r?\n/))) {
-      if(boundary.index>maxLength)throw new Error("The event exceeded the supported size.");
-      const entry=buffer.slice(0,boundary.index);
-      buffer=buffer.slice(boundary.index+boundary[0].length);
-      let name="message";const lines=[];
-      for(const line of entry.split(/\r?\n/)){
-        if(line.startsWith("event:")) name=line.slice(6).trim();
-        else if(line.startsWith("data:")) lines.push(line.slice(5).replace(/^ /,""));
+    const text=decoder.decode(chunk,{stream:true});
+    pieces.push(text);length+=text.length;
+    // Only new text can end an event. Rescanning a large unfinished one on every chunk would stall the app.
+    const probe=tail+text;tail=probe.slice(-3);
+    if(/\r?\n\r?\n/.test(probe)){
+      let buffer=pieces.join(""),boundary;
+      while ((boundary=buffer.match(/\r?\n\r?\n/))) {
+        if(boundary.index>maxLength)throw new Error("The event exceeded the supported size.");
+        const entry=buffer.slice(0,boundary.index);
+        buffer=buffer.slice(boundary.index+boundary[0].length);
+        let name="message";const lines=[];
+        for(const line of entry.split(/\r?\n/)){
+          if(line.startsWith("event:")) name=line.slice(6).trim();
+          else if(line.startsWith("data:")) lines.push(line.slice(5).replace(/^ /,""));
+        }
+        if(lines.length)yield {name,data:JSON.parse(lines.join("\n"))};
       }
-      if(lines.length)yield {name,data:JSON.parse(lines.join("\n"))};
+      pieces=[buffer];length=buffer.length;tail=buffer.slice(-3);
     }
-    if(buffer.length>maxLength) throw new Error("A chat event exceeded the supported size.");
+    // A separator that has only partly arrived is not part of the event, so chunking cannot change what fits.
+    const arriving=tail.match(/(?:\r?\n\r?|\r)$/)?.[0].length??0;
+    if(length-arriving>maxLength) throw new Error("A chat event exceeded the supported size.");
   }
 }
 export function createChatTransport(request, emit, origins){
@@ -50,7 +61,7 @@ export function createChatTransport(request, emit, origins){
   async function pump(res,turn){
     let finished=false;
     try{
-      for await(const event of readEvents(res.body)){
+      for await(const event of readEvents(res.body,chatEventLimit)){
         if(active!==turn)break;
         // Only the first user message of a turn this app started can echo its press; any other turn carries no echo at this contract.
         let echo;

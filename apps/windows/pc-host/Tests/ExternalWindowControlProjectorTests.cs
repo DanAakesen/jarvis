@@ -57,7 +57,6 @@ public sealed class ExternalWindowControlProjectorTests
 
         Assert.Equal(ExternalWindowProjectionStatus.Projected, result.Status);
         Assert.NotNull(result.Snapshot);
-        Assert.Equal(2, result.Snapshot!.Controls.Count);
         Assert.Equal(["Pin tab", "Key bindings"], result.Snapshot.Controls.Select(c => c.Label).ToArray());
         Assert.Equal(0, provider.ActCalls);
     }
@@ -169,7 +168,6 @@ public sealed class ExternalWindowControlProjectorTests
         Assert.All(controls, control => Assert.False(control.TryGetProperty("checked", out _)));
 
         // Scrollable list exposes scroll_up / scroll_down and omits checked
-        Assert.False(controls[3].TryGetProperty("checked", out _));
         Assert.Equal(
             ["scroll_up", "scroll_down"],
             controls[3].GetProperty("actions").EnumerateArray().Select(e => e.GetString()!).ToArray());
@@ -510,12 +508,58 @@ public sealed class ExternalWindowControlProjectorTests
         var snapshot = executor.Observe(CancellationToken.None);
 
         Assert.Equal(view.Identity, executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None));
+        // Checking the window does not read its controls again.
+        Assert.Equal((1, 1), (provider.ObserveCalls, provider.WindowCalls));
         Assert.True(executor.Act(snapshot.SnapshotId, 0, UiAutomationAction.Type, "x", confirmed: true, CancellationToken.None));
         Assert.Equal(view.Identity, provider.Target);
         snapshot = executor.Observe(CancellationToken.None);
         provider.CurrentView = view with { Identity = view.Identity with { ProcessId = 8 } };
         Assert.Equal("stale", Assert.Throws<UiAutomationRefusedException>(() =>
             executor.EnsureCurrentWindow(snapshot.SnapshotId, CancellationToken.None)).Code);
+    }
+
+    [Theory]
+    [InlineData("unchanged", null, 1)]
+    // Read too slowly to search, so the whole window is read again.
+    [InlineData("cut short", null, 2)]
+    // So is a window that listed one of its windows twice: a search would go through every listing.
+    [InlineData("listed twice", null, 2)]
+    // A search that cannot tell, as for a replaced or doubled element, leaves it to a whole reading.
+    [InlineData("replaced", "stale", 2)]
+    [InlineData("doubled", "stale", 2)]
+    [InlineData("renamed", "stale", 1)]
+    [InlineData("disabled", "stale", 1)]
+    [InlineData("another process", "stale", 1)]
+    public void LegacyUiAutomationExecutor_SearchesAWindowReadToTheEndForTheChosenControl(
+        string change, string? refusal, int readings)
+    {
+        var seven = Control("7", "button", "Seven");
+        var view = View("calculator", "9009", seven)
+            with
+            {
+                Identity = new WindowIdentity(9009, 7, 1), Complete = change != "cut short",
+                Repeats = change == "listed twice",
+            };
+        var provider = new SyntheticUiAutomationProvider(view);
+        var executor = new UiAutomationExecutor(provider);
+        var snapshot = executor.Observe(CancellationToken.None);
+        // What the window holds by the press, and what a search for the control's id finds in it.
+        (provider.CurrentView, provider.Found) = change switch
+        {
+            "replaced" => (view with { Controls = [Control("8", "button", "Seven")] }, null),
+            "doubled" => (view with { Controls = [seven, seven] }, null),
+            "renamed" => (view, view with { Controls = [seven with { Name = "Eight" }] }),
+            "disabled" => (view, view with { Controls = [] }),
+            "another process" => (view, view with { Identity = view.Identity with { ProcessId = 8 } }),
+            _ => (view, view),
+        };
+        void Press() => executor.Act(
+            snapshot.SnapshotId, 0, UiAutomationAction.Click, null, confirmed: false, CancellationToken.None);
+
+        if (refusal is null) Press();
+        else Assert.Equal(refusal, Assert.Throws<UiAutomationRefusedException>(Press).Code);
+
+        Assert.Equal((readings, refusal is null ? 1 : 0), (provider.ObserveCalls, provider.ActCalls));
     }
 
     [Theory]
@@ -575,11 +619,22 @@ public sealed class ExternalWindowControlProjectorTests
         public UiAutomationView? CurrentView { get; set; } = initialView;
         public Action? OnObserve { get; set; }
         public int ObserveCalls { get; private set; }
+        public int WindowCalls { get; private set; }
         public int ActCalls { get; private set; }
         public WindowIdentity Target { get; private set; }
         public bool HasText { get; set; }
 
         public bool HoldsText(UiAutomationControl control) => HasText;
+
+        public UiAutomationView? Found { get; set; }
+
+        public UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken) =>
+            Found;
+        public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
+        {
+            WindowCalls++;
+            return CurrentView is { } view ? view with { Controls = [] } : null;
+        }
 
         public UiAutomationView? Observe(CancellationToken cancellationToken)
         {

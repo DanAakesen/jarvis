@@ -109,7 +109,6 @@ function freshSpeechWindow() {
     firstSpeechAt: null,
     lastSpeechAt: null,
     lastNonQuietAt: null,
-    quietSinceAt: null,
     estimatedEndOfSpeechAt: null,
     endOfSpeechSource: null,
     overlapWithPlayback: false,
@@ -186,10 +185,8 @@ export function createVoiceTiming(options) {
       group = {
         turnIndex: turn.turnIndex,
         speech: turn.speech,
-        closed: false,
         latestRevision: 0,
         latestDeltaAt: null,
-        completedAt: null,
         deltaAtByRevision: new Map(),
       };
       inputGroupsByItemId.set(itemId, group);
@@ -205,7 +202,6 @@ export function createVoiceTiming(options) {
   }
 
   function recordGroupDelta(group, at) {
-    if (!group) return 0;
     group.latestRevision += 1;
     group.latestDeltaAt = at;
     group.deltaAtByRevision.set(group.latestRevision, at);
@@ -213,7 +209,6 @@ export function createVoiceTiming(options) {
       const oldestRevision = group.deltaAtByRevision.keys().next().value;
       group.deltaAtByRevision.delete(oldestRevision);
     }
-    return group.latestRevision;
   }
 
   function lastVoicedAudioAtOf(speech) {
@@ -277,7 +272,6 @@ export function createVoiceTiming(options) {
       if (window.firstSpeechAt === null) window.firstSpeechAt = at;
       window.lastSpeechAt = at;
       window.lastNonQuietAt = at;
-      window.quietSinceAt = null;
       window.estimatedEndOfSpeechAt = null;
       window.endOfSpeechSource = null;
       if (playbackActive) window.overlapWithPlayback = true;
@@ -286,14 +280,12 @@ export function createVoiceTiming(options) {
     if (metrics.rms > quietRmsThreshold) {
       if (window.lastSpeechAt !== null) {
         window.lastNonQuietAt = at;
-        window.quietSinceAt = null;
         window.estimatedEndOfSpeechAt = null;
         window.endOfSpeechSource = null;
       }
       return;
     }
     if (window.lastSpeechAt !== null && window.estimatedEndOfSpeechAt === null) {
-      if (window.quietSinceAt === null) window.quietSinceAt = at;
       const anchor = window.lastNonQuietAt ?? window.lastSpeechAt;
       if (at - anchor >= quietHangoverMs) {
         window.estimatedEndOfSpeechAt = anchor;
@@ -478,7 +470,6 @@ export function createVoiceTiming(options) {
         const group = inputGroupsByItemId.get(finished.itemId);
         if (group) {
           group.speech = speechSnapshot;
-          group.closed = true;
         }
       }
       lastFlushedUtterance = {
@@ -797,13 +788,6 @@ export function createVoiceTiming(options) {
 
         case "jarvis.voice.input_transcript.completed": {
           const itemId = typeof event.itemId === "string" && event.itemId.length > 0 ? event.itemId : null;
-          if (itemId !== null) {
-            const existing = inputGroupsByItemId.get(itemId);
-            if (existing) {
-              existing.closed = true;
-              if (existing.completedAt === null) existing.completedAt = at;
-            }
-          }
           if (!currentTurn) {
             // Late completion for a direct turn whose playback already flushed: do not open a synthetic turn.
             if (lastFlushedUtterance && itemId !== null && lastFlushedUtterance.itemId === itemId) {

@@ -62,7 +62,6 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 .jv-hl-rowbtn { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 44px; padding: 6px var(--jv-pad); border: 0; border-bottom: 1px solid var(--line); background: transparent; text-align: left; }
 .jv-hl-rowbtn:hover { background: var(--fill-control); } .jv-hl-rowbtn > span { flex: 1; min-width: 0; display: flex; flex-direction: column; } .jv-hl-rowbtn b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .jv-hl-rowbtn small, .jv-hl-rowbtn em { font-size: 12px; font-style: normal; color: var(--ink-faint); white-space: nowrap; } .jv-hl-rowbtn > svg { flex: none; color: var(--ink-faint); }
-.jv-hl-metric { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) var(--jv-pad); border-bottom: 1px solid var(--line); } .jv-hl-metric:last-child { border-bottom: 0; }
 .jv-hl-stat > span > .jv-key { display: inline-block; margin-right: 6px; }
 .jv-hl-panel[data-layout-panel=Body] .jv-chart--fill { min-height: 190px; }
 /* Recovery: a figure, its level, where that sits between the worst and the best level, and what to aim for. */
@@ -165,7 +164,6 @@ button.jv-hl-cell:hover, button.jv-hl-cell:focus-visible { outline: 1.5px solid 
 /* Edit mode: a chart opens the choice of chart type and colour. */
 .jv-hl-grid.is-editing .jv-chart > .jv-plot { cursor: pointer; }
 .jv-hl-grid.is-editing .jv-chart > .jv-plot:hover { outline: 1px dashed var(--line-strong); outline-offset: 2px; }
-.jv-hl-part th { padding-top: var(--space-3); color: var(--ink-faint); font-size: 11px; font-weight: 500; text-align: left; } .jv-hl-part th.is-num { text-align: right; }
 
 .jv-hl-best { margin-left: var(--space-2); font-size: 11px; }
 .health-capture .jv-hl-groups { grid-column: 1 / -1; display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; margin: 0; padding: 0; border: 0; } .health-capture .jv-hl-groups > div { display: flex; flex-wrap: wrap; gap: var(--space-2); }

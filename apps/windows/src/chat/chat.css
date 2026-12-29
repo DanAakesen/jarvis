@@ -1,9 +1,7 @@
 :root {
   --reply-text: #f4d58c;
-  --chat-glass: rgb(26 29 33 / 82%);
   --chat-rule: rgb(207 209 211 / 16%);
   --listening: #52dcfa;
-  --chat-control-glass: rgb(39 43 48 / 32%);
 }
 .sr-only {
   position: absolute;
@@ -54,26 +52,6 @@
   height: 3px;
   border-radius: 3px;
   background: currentColor;
-}
-.is-busy .activity-mark i {
-  animation: activity-breathe 1.5s ease-in-out infinite;
-}
-.is-busy .activity-mark i:nth-child(2) {
-  animation-delay: 0.18s;
-}
-.is-busy .activity-mark i:nth-child(3) {
-  animation-delay: 0.36s;
-}
-@keyframes activity-breathe {
-  0%,
-  100% {
-    opacity: 0.35;
-    transform: scaleY(1);
-  }
-  50% {
-    opacity: 1;
-    transform: scaleY(2);
-  }
 }
 .state-shimmer {
   color: var(--reply-text);
@@ -137,9 +115,6 @@ html[data-motion=reduced] .share-preview {animation:none;transition:none;}
   flex-direction: column;
 }
 .voice-orb-space {
-  height: 146px;
-  min-height: 96px;
-  flex: 0 1 146px;
   display: grid;
   place-items: center;
 }
@@ -318,23 +293,6 @@ html[data-motion=reduced] .share-preview {animation:none;transition:none;}
   flex-direction: column;
   padding: 0 36px 22px;
 }
-.full-chat-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 24px 0 12px;
-  flex: none;
-}
-.full-chat-heading h1 {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 550;
-  letter-spacing: -0.5px;
-}
-.full-chat-heading > span {
-  font-size: 11px;
-  color: #96a7b5;
-}
 .full-heading-actions {
   display: flex;
   align-items: center;
@@ -345,10 +303,6 @@ html[data-motion=reduced] .share-preview {animation:none;transition:none;}
 .chat-view-full {
   width: 100%;
   align-self: center;
-}
-.chat-view-full .voice-orb-space {
-  min-height: 146px;
-  flex-basis: 200px;
 }
 .chat-view-full .voice-transcript {
   flex: 1;
@@ -387,17 +341,10 @@ html[data-motion="reduced"] .state-shimmer {
     -webkit-text-fill-color: currentColor;
     animation: none;
   }
-  .activity-mark i,
-  .voice-wave i {
-    animation: none !important;
-  }
 }
 @media (max-width: 700px) {
   .full-chat-main {
     padding: 0 16px 12px;
-  }
-  .full-chat-heading {
-    padding-top: 20px;
   }
   .window-app-title {
     padding: 0 12px;
@@ -433,23 +380,19 @@ html[data-motion="reduced"] .state-shimmer {
 .desktop-columns {display:flex;position:relative;min-height:0;min-width:0;flex:1;container-type:inline-size;}
 
 /* The orb stands behind the voice view, in the room the view leaves for it. */
-@property --chat-aperture {syntax:"<percentage>";inherits:false;initial-value:-18%;}
 .chat-view {position:relative;isolation:isolate;}
 .chat-orb-world {position:absolute;inset:0;overflow:clip;container-type:size;pointer-events:none;z-index:0;}
 .chat-orb-anchor {position:absolute;left:50%;top:30%;width:min(60cqw,46cqh,304px);aspect-ratio:1;transform:translate(-50%,-50%);}
 .chat-orb-anchor .orb-canvas {width:100%;height:100%;}
 .voice-view {position:absolute;inset:0;z-index:2;container-type:size;overflow:auto;scrollbar-width:thin;}
 .voice-view .voice-orb-space,.chat-view-full .voice-orb-space {min-height:0;height:auto;flex:0 0 calc(30% + min(30cqw,23cqh,152px) + 4px);}
-.voice-transcript p {color:var(--text);}
 
 /* The stage occupies the whole Chat column. Only the reading lane is width-limited. */
 .full-chat-main[data-chat=true] {position:relative;padding:0;isolation:isolate;--chat-gutter:clamp(16px,2.4vw,36px);--heading-room:68px;}
-.full-chat-main[data-chat=true] .full-chat-heading {position:absolute;inset:0 var(--chat-gutter) auto;z-index:2;pointer-events:none;}
 .full-chat-main[data-chat=true] .full-heading-actions {pointer-events:auto;}
 .full-chat-main[data-chat=true] .desktop-page-content {height:100%;}
 .chat-view-full {max-width:none;}
 .chat-view-full .jarvis-markdown > :is(p,ol,ul,blockquote) {max-width:112ch}
-@property --scroll-ink {syntax:"<percentage>";inherits:true;initial-value:12%}
 .voice-sharing {display:flex;align-items:center;justify-content:center;gap:8px;max-width:min(100%,460px);align-self:center;font-size:13px;}
 .voice-sharing span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .voice-sharing button {color:var(--amber);flex:none;font-size:inherit;}

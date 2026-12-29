@@ -299,7 +299,6 @@ export function registerPanelBrowser({window,owns,allowed,ipcMain,userData,profi
     // An earlier page that failed to load must not keep the pane on its error.
     tab.error="";
     const loaded=op(tab,"navigate",{url,wait:true},30000);
-    loaded.catch(()=>{});
     // The wait ends with the command (expired, cancelled, sharing ended) or when a newer open takes the tab; the page itself may still finish loading.
     await Promise.race([loaded,ended(signal),new Promise((_,reject)=>replaced.addEventListener("abort",()=>reject(Error("A newer address replaced this one.")),{once:true}))]);
     signal.throwIfAborted();

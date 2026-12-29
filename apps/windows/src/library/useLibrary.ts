@@ -42,6 +42,7 @@ export type QuickCreateTaskResult =
   | { ok: false; error: string; stale?: boolean };
 
 export const folders = ["Work", "Work/Projects", "Personal", "Personal/Home"];
+const addedKept = 3;
 const sampleNotes: Note[] = [
   {
     id: "release",
@@ -270,13 +271,62 @@ export function useLibrary(account: string | null) {
   const opening=useRef(0);
   const requestedNote=useRef<string|null>(null);
   const [loadError,setLoadError]=useState("");
+  const [tasksError,setTasksError]=useState("");
+  // The last tasks added on this PC, newest first, so Home's short list still shows them.
+  const [addedTasks,setAddedTasks]=useState<string[]>([]);
+  // Answers can arrive out of order: a task list is shown only when it was asked for after the one on screen.
+  const tasksAsked=useRef(0),tasksShown=useRef(0),tasksPending=useRef(0);
+  const [tasksAnswers,setTasksAnswers]=useState(0);
+  const [listedFor,setListedFor]=useState<string|null>(null);
+  const chasedPins=useRef(new Map<string,number>()),pinsBefore=useRef<string[]>([]),droppedPins=useRef(new Set<string>());
   const [revision,setRevision]=useState(0);
   // Counts the times the vault changed the open note by completing a task, so the editor takes the new text in place.
   const [noteCarry,setNoteCarry]=useState(0);
-  function refresh(){setRevision(n=>n+1);}
+  // After a confirmed change, a list asked for before it is out of date.
+  function refresh(){tasksShown.current=tasksAsked.current;setRevision(n=>n+1);}
+  function showTasks(at:number,items:RemoteTask[]){
+    if(at<=tasksShown.current)return false;
+    tasksShown.current=at;
+    const rows=items.map(fromTask);
+    for(const [id,change] of confirmedTasks.current){
+      const index=rows.findIndex(t=>t.id===id);
+      if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
+      confirmedTasks.current.delete(id);
+    }
+    localTasks.setItems(rows);setListedFor(account);setTasksError("");
+    return true;
+  }
+  async function askTasks(fresh=false){
+    tasksPending.current++;
+    try{
+      const result=await api!.workspace<{items:RemoteTask[]}>("tasks",{state:"all",...(fresh?{fresh}:{})});
+      setTasksAnswers(n=>n+1);
+      return result;
+    }finally{tasksPending.current--;}
+  }
+  /** Reads the tasks alone and says whether a new list is shown. The offline copy does not count as one. */
+  async function readTasks(){
+    const at=++tasksAsked.current,owner=generation.current;
+    try{
+      const result=await askTasks(true);
+      return owner===generation.current&&showTasks(at,result.items);
+    }catch(e){
+      if(owner===generation.current&&at>tasksShown.current)setTasksError(e instanceof Error?e.message:"Could not load tasks.");
+      return false;
+    }
+  }
   const [prefs,setPrefs]=useState<Preferences>(()=>api?defaultPreferences:{...defaultPreferences,pinnedNotePaths:sampleNotes.filter(n=>n.pinned).map(n=>n.id)});
   const notePins=prefs.pinnedNotePaths;
-  async function preference(op:Record<string,unknown>) {
+  // Nor may an older preference read, or one that began before a write finished, put old pins back.
+  const prefsAsked=useRef(0),prefsShown=useRef(0);
+  async function readPrefs(){
+    const at=++prefsAsked.current;
+    const next=await api!.workspace<Preferences>("preferences");
+    if(at<=prefsShown.current)return null;
+    prefsShown.current=at;
+    return next;
+  }
+  async function preference(op:Record<string,unknown>):Promise<boolean> {
     if(!api){
       setPrefs(prev=>{
         if(op.op==="noteSort"&&["updated","title","manual"].includes(String(op.value)))return {...prev,noteSort:op.value as Preferences["noteSort"]};
@@ -284,16 +334,22 @@ export function useLibrary(account: string | null) {
         if(op.op==="orderNotes"&&Array.isArray(op.paths))return {...prev,pinnedNotePaths:op.paths};
         if(op.op==="orderTasks"&&Array.isArray(op.ids))return {...prev,pinnedTaskIds:op.ids};
         return prev;
-      });return;
+      });return true;
     }
     const run=generation.current;
-    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run)setPrefs(next);}
-    catch(e){if(generation.current===run)setError(e instanceof Error?e.message:"Could not sync preferences.");}
+    prefsShown.current=prefsAsked.current;
+    try{const next=await api.workspace<Preferences>("preferenceOperations",{operations:[op]});if(generation.current===run){prefsShown.current=prefsAsked.current;setPrefs(next);}return true;}
+    catch(e){if(generation.current===run)setError(e instanceof Error?e.message:"Could not sync preferences.");return false;}
   }
   useEffect(()=>{
     if(!api || !account)return;
     let active=true;
-    async function sync(){if(document.hidden)return;try{const next=await api!.workspace<Preferences>("preferences");if(active)setPrefs(next);}catch(e){if(active)setError(e instanceof Error?e.message:"Could not sync preferences.");}}
+    async function sync(){
+      if(document.hidden)return;
+      try{
+        const next=await readPrefs();if(active&&next)setPrefs(next);
+      }catch(e){if(active)setError(e instanceof Error?e.message:"Could not sync preferences.");}
+    }
     let lastRead=Date.now(), delayed=0;
     const reload=()=>{
       clearTimeout(delayed);
@@ -309,34 +365,52 @@ export function useLibrary(account: string | null) {
   useEffect(()=>{
     if(!api) return;
     let active=true;
-    setLoading(!!account);setLoadError("");
+    setLoading(!!account);setLoadError("");setTasksError("");
     if(!account){setOrders({});setConflict(null);localNotes.setItems([]);localTasks.setItems([]);setDirectories([]);setPrefs(defaultPreferences);clearNoteTrail();localNotes.reset();localTasks.reset();return;}
     async function readLibrary(){
       const get=api!.workspace;
+      const tasksAt=++tasksAsked.current;
       const loadNotes=async()=>{
         const records = await collectNotes(offset => get<{notes:Summary[];hasMore:boolean}>("notes", {sort:"updated",offset,limit:100}), () => active,
           page=>localNotes.setItems(previous=>previous.length?previous:page));
         if(active) localNotes.setItems(records);
       };
       const results=await Promise.allSettled([loadNotes(),get<{directories:string[]}>("noteTree").then(x=>{if(active)setDirectories(x.directories);}),
-        get<{items:RemoteTask[]}>("tasks",{state:"all"}).then(x=>{
-          if(!active)return;
-          const rows=x.items.map(fromTask);
-          for(const [id,change] of confirmedTasks.current){
-            const index=rows.findIndex(t=>t.id===id);
-            if(index>=0 && rows[index].version===change.before && rows[index].done!==change.saved.done)rows[index]=change.saved;
-            confirmedTasks.current.delete(id);
-          }
-          localTasks.setItems(rows);
-        }),
+        askTasks().then(x=>{if(active)showTasks(tasksAt,x.items);}),
         get<{orders:{parent:string;folders:string[]}[]}>("folderOrder").then(result=>{if(active)setOrders(Object.fromEntries(result.orders.map(o=>[o.parent,o.folders])));}),
-        get<Preferences>("preferences").then(x=>{if(active)setPrefs(x);})]);
-      if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));}
+        readPrefs().then(x=>{if(active&&x)setPrefs(x);})]);
+      if(active){setLoading(false);const failed=results.find(x=>x.status==="rejected");if(failed?.status==="rejected")setLoadError(String(failed.reason?.message??"Could not load the library."));
+        const tasksRead=results[2];if(tasksRead.status==="rejected"&&tasksAt>tasksShown.current)setTasksError(String(tasksRead.reason?.message??"Could not load tasks."));}
     }
     void readLibrary();
     return ()=>{active=false;};
   },[account,api,revision]);
-  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");return ()=>{generation.current++;opening.current++;};},[account]);
+  useEffect(()=>{generation.current++;opening.current++;requestedNote.current=null;setError("");setAddedTasks([]);setListedFor(null);chasedPins.current.clear();droppedPins.current.clear();return ()=>{generation.current++;opening.current++;};},[account]);
+  // Pins and tasks are read separately, so a pin can arrive before the list that holds its task. Read the tasks
+  // again, at most twice per pin: a deleted, completed or unlisted task keeps its pin without a list row.
+  useEffect(()=>{
+    const pins=prefs.pinnedTaskIds;
+    for(const id of pinsBefore.current)if(!pins.includes(id))droppedPins.current.add(id);
+    pinsBefore.current=pins;
+    // The server shares one vault scan between reads made together, so the next one waits until the read on
+    // its way has answered: sent beside it, it would only repeat the same older list.
+    if(!api||!account||listedFor!==account||tasksPending.current||!online())return;
+    const rows=new Map(localTasks.items.map(task=>[taskPinId(task),task]));
+    const missing=pins.filter(id=>!rows.has(id)&&(chasedPins.current.get(id)??0)<2);
+    // A task still shown open that lost its pin elsewhere may have been completed or changed there.
+    const dropped=[...droppedPins.current].filter(id=>!pins.includes(id)&&rows.get(id)?.done===false);
+    droppedPins.current.clear();
+    if(!missing.length&&!dropped.length)return;
+    const count=(step:number)=>{for(const id of missing)chasedPins.current.set(id,(chasedPins.current.get(id)??0)+step);};
+    count(1);
+    const owner=generation.current;
+    // A read that fails is no attempt: it is made again at the next preference sync, never at once.
+    void readTasks().then(shown=>{
+      if(shown||owner!==generation.current)return;
+      count(-1);
+      for(const id of dropped)droppedPins.current.add(id);
+    });
+  },[prefs.pinnedTaskIds,listedFor,tasksAnswers]);
   function visit(id:string){
     const openedAt=new Date().toISOString();
     if(api)void preference({op:"visit",path:id,openedAt});
@@ -535,7 +609,9 @@ export function useLibrary(account: string | null) {
       refresh();
       throw new Error("The task save could not be verified. Check the list before retrying. Your edits are still here.");
     }
-    return fromTask(receipt);
+    const saved=fromTask(receipt);
+    if(!previous)setAddedTasks(keys=>[taskPinId(saved),...keys].slice(0,addedKept));
+    return saved;
   }
   function saveTask(){submitTask();}
   function submitTask(edit?:Pending<Task>){
@@ -709,7 +785,8 @@ export function useLibrary(account: string | null) {
       title:title.slice(0,400),
       noteId: (source ?? notes.items[0])?.id ?? "",
       ...(remote?{scope:targetScope==="Work"?"Work" as const:"Personal" as const}:{}),
-      due:dueAt===null?localDate():dueAt.slice(0,10),
+      // A task gets a date only when one was chosen.
+      due:dueAt?.slice(0,10)??"",
       time: "",
       priority: "Normal",
       done: false,
@@ -732,7 +809,16 @@ export function useLibrary(account: string | null) {
   function pinTask(task:Task){
     if(task.done || remote&&!task.version)return;
     const id=taskPinId(task), pinned=taskPinned(task);
-    if(remote){void preference({op:pinned?"unpinTask":"pinTask",id});return;}
+    if(remote){
+      const run=generation.current;
+      // Unpinning here says nothing new about the task.
+      if(pinned)pinsBefore.current=pinsBefore.current.filter(key=>key!==id);
+      // The row keeps the saved state; the change is kept on this PC and sent again with the next preference sync.
+      void preference({op:pinned?"unpinTask":"pinTask",id}).then(saved=>{
+        if(!saved&&run===generation.current)notify((pinned?"Unpin":"Pin")+" not confirmed. Jarvis tries again on the next sync.",{error:true,tag:"task-pin"});
+      });
+      return;
+    }
     setPrefs(p=>({...p,pinnedTaskIds:pinned?p.pinnedTaskIds.filter(key=>key!==id):[id,...p.pinnedTaskIds.filter(key=>key!==id)]}));
   }
   function copyTask(){
@@ -851,7 +937,7 @@ export function useLibrary(account: string | null) {
     notify(message,{task:{id,done,version:task.version}});
   }
   return {
-    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
+    account,remote,connected,queued,editsKept,error:error||loadError||recoveryError,tasksError,addedTasks,loading,saving,revision,noteCarry,refresh:()=>{setError("");refresh();},directories,orders,createFolder,changeFolder,orderFolders,deleteRecord,deleteNote,noteConflict,stageConflictCopy,saveNote,saveTask,prefs,preference,visit,
     notes,
     tasks,
     folder,branches,setBranches,

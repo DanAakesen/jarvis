@@ -119,7 +119,6 @@ const setup = (async () => {
             for (const k of Object.keys(accounts)) delete accounts[k];
             seed('a'); seed('b', { outreach: outreach().slice(0, 2).map(o => ({ ...o, id: u(200 + parseInt(o.id.slice(-2), 16)), title: 'Other owner ' + o.title })), wakes: [] });
         },
-        seed,
         mount(over = {}) {
             root?.unmount();
             document.body.replaceChildren();
@@ -132,7 +131,6 @@ const setup = (async () => {
         set(over) { Object.assign(state, over); state.bump(); },
         theme: name => document.documentElement.setAttribute('data-theme', name),
         body: () => document.body.innerText,
-        text: selector => q(selector)?.innerText ?? null,
         reads: () => requests.filter(r => r.method === 'GET').map(r => r.path),
         writes: () => requests.filter(r => r.method !== 'GET'),
         // What each write sent, with the guard shown as present or missing: no vote leaves without the revision it was based on.
@@ -157,7 +155,6 @@ const setup = (async () => {
         rate: (title, name) => rateButton(title, name).click(),
         rateTwice: (title, name) => { rateButton(title, name).click(); rateButton(title, name).click(); },
         pressedRatings: title => [...item(title).querySelectorAll('.pa-rate[aria-pressed]')].map(b => b.textContent.trim() + ':' + b.getAttribute('aria-pressed')),
-        noteLabel: title => [...item(title).querySelectorAll('.pa-rate')].map(b => b.textContent.trim()).filter(t => /note/i.test(t)),
         noteToggle: title => [...item(title).querySelectorAll('.pa-rate')].find(b => /note/i.test(b.textContent)).click(),
         noteValue: title => item(title)?.querySelector('.pa-noteinput')?.value ?? null,
         noteMax: title => item(title)?.querySelector('.pa-noteinput')?.maxLength ?? null,
@@ -173,7 +170,6 @@ const setup = (async () => {
         click: label => { const el = all('button').find(b => b.textContent.trim() === label || b.getAttribute('aria-label') === label); if (!el) throw new Error('No button ' + label + ' in ' + document.body.innerText.slice(0, 400)); el.click(); },
         state: () => document.querySelector('.pa-state')?.innerText.replace(/\s+/g, ' ').trim() ?? null,
         foot: () => document.querySelector('.pa-foot')?.innerText ?? null,
-        loading: () => !!q('.jv-loading'),
         overflow: () => { const box = q('.jv-proactive'); return { x: box.scrollWidth > box.clientWidth + 1, page: document.scrollingElement.scrollWidth > document.scrollingElement.clientWidth + 1 }; },
         cut: () => { const bad = []; const box = q('.jv-proactive').getBoundingClientRect(); for (const el of document.querySelectorAll('.pa button, .pa input, .pa a')) { const r = el.getBoundingClientRect(); if (r.width && (r.left < box.left - 1 || r.right > box.right + 1)) bad.push((el.getAttribute('aria-label') || el.textContent).trim().slice(0, 30)); } return bad; },
         nativeMarkers: () => document.querySelectorAll('details, summary').length,

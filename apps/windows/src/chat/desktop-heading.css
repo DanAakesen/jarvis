@@ -3,16 +3,6 @@
   --heading-inset:clamp(16px,2.4vw,36px); padding-inline:var(--heading-inset);
 }
 .desktop-columns .full-chat-main:is([data-chat=true],[data-home=true]) {padding-inline:0;}
-.desktop-columns .full-chat-main[data-chat]>.full-chat-heading {
-  position:absolute;inset:0 0 auto;height:var(--heading-room);z-index:3;
-  padding:0 var(--heading-inset);pointer-events:none;background:transparent;
-}
-.desktop-columns .full-chat-main[data-chat]>.full-chat-heading::before {
-  content:"";position:absolute;inset:0 0 -12px;z-index:-1;
-  background:color-mix(in srgb,var(--chrome) 34%,transparent);
-  backdrop-filter:blur(14px);
-  mask-image:linear-gradient(#000 52%,transparent);
-}
 .desktop-columns .full-heading-actions {pointer-events:auto;}
 .full-chat-main .desktop-page-content :is(.desktop-calendar,.insights-page,.factory-page,.appearance-page,.settings-layout>aside,.settings-content,.desktop-library>.library-view>.library-scroll,.desktop-record,.account-access) {
   padding-top:calc(var(--heading-room) + 8px);
@@ -38,4 +28,3 @@
 .composer-kept-body {min-width:0;display:grid;gap:1px;overflow-wrap:anywhere;}
 .composer-kept-text {color:var(--text);}
 .composer-kept-actions {display:flex;flex:none;gap:4px;}
-html[data-transparency=solid] .desktop-columns .full-chat-main[data-chat]>.full-chat-heading::before {background:var(--chrome);backdrop-filter:none;}

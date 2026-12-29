@@ -3,9 +3,9 @@ import { Loading } from "../design/Loading";
 import { tick } from "../design/motion";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { DateInput, DateTimeInput, TimeInput } from "../design/DateInput";
-import { ArrowUpRight, Bell, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, NoteBlank, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
+import { ArrowUpRight, Bell, Book, CaretLeft, Check, CheckCircle, FileText, FolderSimple, MagnifyingGlass, PencilSimple, Plus, PushPin, WarningCircle, X } from "@phosphor-icons/react";
 import { resolveNoteLink } from "../../shared/markdown-links.mjs";
-import { DeleteRecord } from "./DesktopParts";
+import { DeleteRecord, PinTaskButton, usePinFocus } from "./DesktopParts";
 import { gymSession, liftError, readLifts, sessions, sessionTitle } from "./gym-note";
 import { NoteEditor, type NoteEditorApi } from "./NoteEditor";
 import { NoteToolbar } from "./NoteToolbar";
@@ -202,7 +202,7 @@ export function WidgetNotes({ library }: { library: Library }) {
       </div>}
       {!!search && indexed.error && <div className="jv-wg__grp is-late" role="alert">{indexed.error}<button type="button" onClick={indexed.retry}>Retry search</button></div>}
       {!!search && indexed.pending && <Loading rows={4} />}
-      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} icon={<NoteBlank aria-hidden="true" />}>
+      {!listed.length && !indexed.pending && !(search && indexed.error) && <Empty library={library} icon={<Book aria-hidden="true" />}>
         <strong>{search ? "No matching notes" : folder ? "No notes in this folder" : "No notes yet"}</strong></Empty>}
     </div>
     <button type="button" className="jv-wg__quick" onClick={library.newNote}><Plus size={16} aria-hidden="true" /><span>New note</span></button>
@@ -332,6 +332,7 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
     filtered.sort((a, b) => ranks[a.priority] - ranks[b.priority]);
   }
   const pins = library.prefs.pinnedTaskIds;
+  const focusPin = usePinFocus(taskList, pins);
   const pending = [...tasks.edits.values()].filter(edit => edit.draft.id !== draft?.id);
   const card = draft && quick.current !== draft.title && <TaskCard key={draft.id} library={library} task={draft} existing={!!anchor} showSource={showSource} />;
 
@@ -345,9 +346,9 @@ export function WidgetTasks({ library, showSource }: { library: Library; showSou
       <button type="button" className="jv-task__open" data-record-id={task.id} aria-label={`Open task: ${task.title}`} onClick={() => tasks.open(task.id)}>
         <span className="jv-task__title">{task.title.replace(/\*\*|__|`/g, "")}</span>
         {task.priority !== "Normal" && <span className="jv-sr">{task.priority} priority</span>}
-        {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
         <span className={"jv-task__meta" + (late ? " is-late" : "")}>{task.priority === "High" && !!task.due && !!task.time && !task.done && <Bell aria-label="Reminder set" />}{late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}</span>
       </button>
+      <PinTaskButton library={library} task={task} onPin={focusPin} />
     </div>;
   }
 

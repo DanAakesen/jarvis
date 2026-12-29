@@ -77,7 +77,6 @@ export function daysOf(event, zone) {
 /** How an event meets one day: "all" fills the day, "from" and "until" are the first and last day of a longer one.
  * @param {ReturnType<typeof displayEvent> & {}} event @param {string} day @param {string} zone */
 function part(event, day, zone) {
-  if (event.allDay) return "all";
   const dayStart = localDayStartMs(day, zone), dayEnd = localDayStartMs(addCalendarDays(day, 1), zone);
   const before = Date.parse(event.start) < dayStart, after = Date.parse(event.end) > dayEnd;
   return before && after ? "all" : before ? "until" : after ? "from" : "within";

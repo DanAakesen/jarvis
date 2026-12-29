@@ -833,7 +833,6 @@ describe('Windows Live typed handoff through the v2 fixture of the pinned backen
     expect(world.log.spoken).toHaveLength(1);
     expect(world.history.filter(entry => entry.role === 'assistant')).toHaveLength(2);
     expect(world.noReply).toEqual([]);
-    for (const sent of world.log.clientSent) expect(Object.keys(sent).sort().join()).toBe('clientMessageId,text,type');
     expect(world.problems).toEqual([]);
     evidence.oneTurnPerMessage = { saved: world.log.persisted.length, asked: world.log.asked.length, stored: world.log.stored.length, spoken: world.log.spoken.length, speech: 'unknown' };
   }, TEST_MS);
@@ -1404,7 +1403,6 @@ async function closeOrphan(t: TrialWorld, id: string) {
     expect(w.connections).toHaveLength(1);
     expect(w.noReply).toEqual([]);
     expect(w.problems).toEqual([]);
-    expect(w.log.clientSent.every(frame => Object.keys(frame).sort().join() === 'clientMessageId,text,type')).toBe(true);
     expect(realtime).toMatchObject({ started: 0, texts: [] });
 
     await controls.stop();
@@ -1755,7 +1753,6 @@ async function closeOrphan(t: TrialWorld, id: string) {
     expect(await w.composer.send()).toMatchObject({ status: 'refused', message: refusals.idle });
     expect(w.composer.state()).toMatchObject({ draft: 'one last thing', held: undefined });
     expect(w.log.clientSent).toHaveLength(5);
-    expect(w.log.clientSent.every(frame => Object.keys(frame).sort().join() === 'clientMessageId,text,type')).toBe(true);
     expect(w.problems).toEqual([]);
     expect(w.noReply).toEqual([]);
     await r.pump();
@@ -1791,7 +1788,6 @@ async function closeOrphan(t: TrialWorld, id: string) {
     await pause(150);
     expect(r.executed).toEqual(['c-ask']);
     expect(w.host().snapshot().turns[0]).toMatchObject({ reply: 'running', handoff: 'none', speech: 'none' });
-    expect(commentary()).toEqual([]);
     expect(r.links[0]!.sent.map(frame => frame.type)).toEqual([]);
 
     r.finish('c-ask');

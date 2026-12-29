@@ -61,8 +61,8 @@ export const liveStopMessages = Object.freeze({
   unknown: "Jarvis does not list that item as running.",
   refused: "Jarvis refused the stop.",
   all: Object.freeze({
-    none: "Jarvis reports no work to stop.",
-    nothing: "Jarvis found nothing running.",
+    none: "Stop sent. Nothing was running in this call.",
+    nothing: "Stop sent. Nothing was running in this call.",
     unconfirmed: "Jarvis did not answer. Work may still be running.",
   }),
   movement: "Movement is not confirmed.",
@@ -513,7 +513,6 @@ export function createLiveVoice({ live, prepareMicrophone, openMicrophone, creat
     }
     mine.share = { source: result.share, label: mine.feed.label, state: mine.revoked.has(result.share) ? "revoked" : "running" };
     if (mine.share.state === "revoked") { releaseFeed(mine); say(mine, liveMessages.videoRevoked); }
-    publishShare(mine);
   }
 
   /** Dan's Stop: the capture ends on this PC before the host is asked, and the call goes on. */

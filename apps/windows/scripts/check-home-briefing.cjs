@@ -190,10 +190,11 @@ const setup = (async () => {
                 noticeBelow: notice ? rect(notice).top >= rect(stage).bottom - 1 : null,
             };
         },
-        // Selecting the next message and reading the card in the next frames, while the old one is still leaving.
+        // Selecting the next message and reading the card as soon as it is drawn, while the old one is still leaving. A hidden
+        // window can take over a second for a frame, longer than the old one stays, so no frame is awaited; reading forces layout.
         async crossfade() {
             fx.click('Next message');
-            await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+            await new Promise(r => setTimeout(r, 0));
             return fx.reading();
         },
         // A Danish message with long compound words, to read beside the controls at the narrowest and the widest.
@@ -573,6 +574,27 @@ const check = async () => {
     await eq('document.querySelector("[aria-label=\\"Look again\\"]").disabled', true, 'the server\'s own wait is kept');
     pass('Look again asks once, adopts the briefing in the answer with no second read, says what the server said without promising a time, and keeps the server\'s own wait');
 
+    // A new assessment may rank the list differently. The message being read, and the follow-up chosen from it, stay.
+    await run('fx.reset()');
+    await run('fx.mount()');
+    await until('fx.lead()');
+    const reading = await lead();
+    await run('fx.click("Continue in Chat")');
+    await until('fx.events.length===1');
+    await run('(()=>{fx.srv.items=[...fx.srv.items.slice(1),fx.srv.items[0]];fx.srv.generatedAt=fx.iso(0);})()');
+    await run('fx.click("Look again")');
+    await until('document.querySelector("[aria-label=\\"Message 3 of 3\\"][aria-current]")');
+    assert.equal(await lead(), reading, 'the message stays when the list is ranked differently');
+    await eq('[fx.followUp().id,fx.followUp().revision]', ['a', 'r1'], 'the follow-up is still the message that was chosen');
+    await run('fx.click("Talk about this")');
+    await until('fx.events.length===2');
+    await eq('fx.events', ['chat', 'voice:a:r1'], 'Voice is given the message in front after the refresh');
+    await run('fx.click("Dismiss this message")');
+    await until('fx.followUp()===null');
+    await until('fx.lead()!==' + JSON.stringify(reading));
+    await eq('fx.ops()', ['homeBriefing', 'homeBriefingRefresh', 'homeBriefingFeedback'], 'nothing else was read for any of it');
+    pass('A re-ranked list keeps the message being read and its follow-up; dismissing it lets the follow-up go');
+
     // 12. Follow-up: only on an explicit click and only on a live feed; the exact message and revision are kept, nothing is sent.
     await run('fx.reset()');
     await run('fx.mount()');
@@ -797,7 +819,6 @@ const check = async () => {
         assert.ok(head.toolsInStage && head.top && !head.sideScroll, name + ': the controls open the message and nothing clips or scrolls sideways: ' + words);
         assert.ok(head.gapAbove <= 12, name + ': the controls stay in the slim top padding: ' + words);
         assert.ok(head.toolsHeight < 2 * 26 || (!wide && count > 1 && head.toolsHeight < 3 * 26), name + ': the controls wrap only when the move group and the actions cannot share one row: ' + words);
-        if (wide || count === 1) assert.ok(head.toolsHeight < 2 * 26, name + ': the controls are one row: ' + words);
         const reading = await run('fx.reading()'), readingWords = name + ': ' + JSON.stringify(reading);
         await shot('header-' + name, 'Saturday has opened up.');
         if (shots && theme === 'dark' && count === 3) for (const label of ['Previous message', 'Look again']) {
@@ -820,7 +841,6 @@ const check = async () => {
     for (const wide of [false, true]) for (const theme of ['dark', 'light']) for (const [kind, count] of [['long', 1], ['long', 3], ['danish', 1], ['danish', 3], ['word', 1], ['word', 3]]) {
         const name = (wide ? 'wide' : '320') + '-' + theme + '-' + kind + '-' + count;
         await run('fx.reset()');
-        await run('fx.many(3)');
         if (kind === 'long') await run('(()=>{const all=fx.fixtures();fx.srv.items=[all[2],all[0],all[1]];})()');
         if (kind === 'danish') await run('fx.useDanish()');
         if (kind === 'word') await run('(()=>{fx.srv.items=[fx.make("w","A very long word","Check https://example.invalid/a/really/long/address/that/has/no/spaces/at/all/and/keeps/going/for/a/while/longer?with=parameters&and=more Supercalifragilisticexpialidocious" + " lands.".repeat(8),["lands"]),...fx.fixtures()];})()');

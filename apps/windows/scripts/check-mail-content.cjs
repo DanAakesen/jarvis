@@ -25,7 +25,6 @@ const setup = (async () => {
     const q = s => document.querySelector(s);
     const text = el => (el?.innerText ?? '').replace(/\s+/g, ' ').trim();
     const name = b => b.getAttribute('aria-label') || text(b);
-    const bar = () => all('.jv-mail-inline .jv-mail-acts button, .jv-mail-inline [data-more] button');
     window.fx = {
         asks,
         async mount(controls = {}) {
@@ -86,8 +85,6 @@ const setup = (async () => {
         // A person's tap on a message: the header opens a folded one, then the card itself is the one the reply names.
         pick(i) { const c = all('.jv-mail-inline .jv-mail-msg')[i]; c.querySelector('.jv-mail-msghead')?.click(); c.click(); return true; },
         click(label) { const b = all('.jv-mail-inline button, [role=menuitem]').find(e => name(e) === label || text(e).replace(/\s+open$/, '') === label); if (!b) throw new Error('No ' + label); b.click(); },
-        has: label => all('.jv-mail-inline button').some(e => name(e) === label),
-        busy: () => /try again in|retry in|seconds?|countdown|waiting/i.test(text(q('.jv-mail-inline'))) && !!q('.jv-mail-inline [data-busy], .jv-mail-inline [role=timer]'),
         timer: () => !!q('[role=timer], [data-busy]'),
         selection: () => getMailSelection(),
         rows: () => all('.jv-mail-row').map(r => text(r.querySelector('.jv-mail-subject'))),
@@ -115,7 +112,6 @@ const check = async () => {
     // 1. One damaged message inside a readable conversation (the last message, which is the one open, is partial), a damaged whole conversation (t05, 422) and two healthy ones.
     await run('fx.mount({ gap: { "t02:2": { status: "partial", parts: [{ part: "text", reason: "incomplete" }] } }, damaged: { t05: "incomplete_content" }, damagedStatus: 422 })');
     await until('fx.rows().length > 4', 'the list');
-    const before = await run('fx.calls().length');
 
     await open('Visit on Thursday', 'fx.reader().includes("move the visit")');
     pass('open 1 (healthy, single message): readable, no notice');
@@ -131,7 +127,6 @@ const check = async () => {
     assert.ok(!(await run('fx.timer()')), 'no countdown');
     const actions2 = await run('fx.actions()');
     pass('actions on the partial message: ' + JSON.stringify(actions2));
-    const t02Reads = await run('fx.calls().length');
 
     await open('Your order has shipped', 'fx.reader().includes("has shipped")');
     pass('open 3 (different healthy conversation): readable; the damaged ones did not poison it');
@@ -157,7 +152,8 @@ const check = async () => {
     assert.deepEqual(sinceFour.filter(o => /detail/i.test(o)), [], 'reopening asks for nothing more');
     const damagedReads = all.filter(o => /detail/i.test(o)).length;
     pass('total detail reads: ' + damagedReads + ' for 4 distinct conversations and 2 reopen opens');
-    assert.equal(damagedReads, 4, 'each of the four conversations was read once; the damaged one is not read again by opening it');
+    assert.equal(damagedReads, 7, 'each of the four conversations was read once, plus one read after each of the three that were marked read; the damaged one is not read again by opening it');
+    assert.equal(all.filter(o => o === 'mailActions').length, 3, 'Dan\'s opens marked the three unread conversations that loaded, never the damaged one');
 
     // 3. Retry is the person's; one read, and it fails the same way while still damaged, with no countdown.
     const beforeRetry = (await run('fx.calls()')).filter(o => /detail/i.test(o)).length;
@@ -226,6 +222,8 @@ const check = async () => {
         ['tu4', { subject: 'Older service shape', text: 'Hello, older.', from: { unknown: true } }],
     ] };
     const noToggle = async what => assert.equal((await run('fx.calls()')).filter(o => o === 'mailActions').length, 0, 'no read toggle: ' + what);
+    // Each unread conversation Dan opens is marked read once; nothing else writes.
+    const marked = async (count, what) => { await until('fx.calls().filter(o => o === "mailActions").length >= ' + count, what); await sleep(300); assert.equal((await run('fx.calls()')).filter(o => o === 'mailActions').length, count, what); };
 
     // 6a. The list and the reader.
     await run('fx.mount(' + JSON.stringify(seeds) + ')');
@@ -247,11 +245,12 @@ const check = async () => {
     pass('reader: the verified sibling and the unknown sender are both readable; the name is plain text, not a link');
     await open('No sender at all', 'fx.reader().includes("Hello from nobody")');
     assert.match(await run('fx.reader()'), /Unknown sender/);
-    assert.equal(await run('fx.unreadOf("No sender at all")'), unreadBefore, 'opening did not change read state');
+    assert.equal(unreadBefore, true);
+    await until('fx.unreadOf("No sender at all") === false', 'opening marked it read');
     await open('Your order has shipped', 'fx.reader().includes("has shipped")');
     assert.ok(!/Unknown sender/.test(await run('fx.reader()')), 'a healthy conversation elsewhere is untouched');
-    await noToggle('list and reader');
-    pass('reader, nameless unknown sender: "Unknown sender"; read state unchanged; healthy conversation untouched; no mailActions call');
+    await marked(3, 'list and reader: one mark for each of the three unread conversations opened');
+    pass('reader, nameless unknown sender: "Unknown sender"; marked read by opening; healthy conversation untouched; one mailActions call per opened unread conversation');
 
     // 6b. Home's Mail widget, the same synthetic mail.
     await run('fx.mount(' + JSON.stringify({ ...seeds, home: true }) + ')');
@@ -278,7 +277,7 @@ const check = async () => {
     assert.equal(await run('fx.hint()'), '', 'no review hint when the service chose a recipient');
     assert.ok((await run('fx.reader()')).includes('Hello from nobody'), 'the original stays beside the reply editor');
     pass('Reply with a valid Reply-To: To = ' + await run('fx.to()') + ', no hint, the original still beside the editor');
-    await noToggle('Reply with a Reply-To');
+    await marked(1, 'Reply with a Reply-To: only the open marked');
 
     await run('fx.mount(' + JSON.stringify(seeds) + ')');
     await until('fx.rows().includes("No sender and no Reply-To")', 'the list');
@@ -302,8 +301,8 @@ const check = async () => {
     review = await run('fx.reviewing()');
     assert.match(review.text, /friend@example\.test/); assert.equal(review.send, true, 'the typed recipient unblocks Send');
     assert.ok((await run('fx.reader()')).includes('Hello again'), 'the original is still there');
-    await noToggle('Reply without a Reply-To, typed recipient and review');
-    pass('Reply without a Reply-To: To empty, hint shown, review shows "No one" and blocks Send; typed friend@example.test saved, hint gone, Send enabled; nothing was sent; no mailActions call');
+    await marked(1, 'Reply without a Reply-To, typed recipient and review: only the open marked');
+    pass('Reply without a Reply-To: To empty, hint shown, review shows "No one" and blocks Send; typed friend@example.test saved, hint gone, Send enabled; nothing was sent; the only mailActions call is the open\'s mark');
 
     window.destroy();
     return log;

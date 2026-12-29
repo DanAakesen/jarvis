@@ -13,6 +13,46 @@ test("split UTF-8 SSE framing supports CRLF, LF, comments, multiple records and 
   const out=[];for await(const event of readEvents(body))out.push(event);
   assert.deepEqual(out,[{name:"commentary",data:{text:"dansk ø"}},{name:"food_invitation",data:null}]);
 });
+test("chunking does not change what fits the size limit, also when the separator arrives in parts",async()=>{
+  const payload='event: done\r\ndata: {"text":"👍å漢"}',size=encoder.encode(payload).length;
+  const read=async(parts,limit)=>{
+    const out=[];
+    const body=new ReadableStream({start(c){for(const part of parts)c.enqueue(part);c.close();}});
+    for await(const event of readEvents(body,limit))out.push(event.data.text);
+    return out;
+  };
+  for(const separator of ["\n\n","\r\n\n","\n\r\n","\r\n\r\n"]){
+    const bytes=encoder.encode(payload+separator);
+    const splits=[...bytes.keys()].map(at=>[bytes.subarray(0,at),bytes.subarray(at)]);
+    for(const parts of [...splits,[...bytes].map(byte=>Uint8Array.of(byte))]){
+      assert.deepEqual(await read(parts,payload.length),["👍å漢"]);
+      await assert.rejects(read(parts,payload.length-1),/exceeded the supported size/);
+    }
+    for(let end=size;end<bytes.length;end++)assert.deepEqual(await read([bytes.subarray(0,end)],payload.length),[]);
+  }
+});
+test("a large saved reply is delivered once; an oversized or unfinished one is reported and never sent again",async()=>{
+  const done=size=>"event: done\ndata: "+JSON.stringify({id:"82",text:"x".repeat(size)})+"\n\n";
+  const run=async reply=>{
+    const calls=[];let settle;
+    const ended=new Promise(resolve=>{settle=resolve;});
+    const bytes=encoder.encode('event: user\ndata: {"id":"81"}\n\n'+reply);
+    const transport=createChatTransport(async(method,path)=>{
+      calls.push(method+" "+path);
+      if(path==="/conversation/sessions")return Response.json({id:"14"});
+      return new Response(new ReadableStream({start(c){for(let at=0;at<bytes.length;at+=16384)c.enqueue(bytes.subarray(at,at+16384));c.close();}}));
+    },event=>{if(event.name==="done"||event.name==="disconnected")settle(event);});
+    await transport.send("Show everything");
+    const last=await ended;
+    assert.deepEqual(calls,["POST /conversation/sessions","POST /conversation/sessions/14/turns"]);
+    return last;
+  };
+  // The largest saved reply: 4 Mi characters of blocks and native results plus 1 Mi of words.
+  const delivered=await run(done(5*1024*1024));
+  assert.equal(delivered.name,"done");assert.equal(delivered.data.text.length,5*1024*1024);
+  assert.equal((await run(done(6*1024*1024))).name,"disconnected");
+  assert.equal((await run(done(3_000_000).slice(0,-1))).name,"disconnected");
+});
 test("send reuses a single session for consecutive turns and preserves draftRevision",async()=>{
   const calls=[],events=[];let finish;
   const transport=createChatTransport(async(method,path,body)=>{

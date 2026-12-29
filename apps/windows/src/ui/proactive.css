@@ -18,10 +18,7 @@
 .pi-suggestions footer { margin-top:5px; }
 .pi-suggestions summary, .pi-log summary { cursor:pointer; padding:8px 0; }
 .pi-suggestions summary .pi-meta { font-weight:400; margin-top:3px; }
-.pi-log summary .pi-meta { display:inline; }
-.pi-log summary strong { display:block; margin-top:3px; }
 .pi-log > article { padding:10px 0; }
-.pi-log .pi-detail { padding:4px 0 12px; }
 .jv-proactive-page [aria-pressed=true]:is(.jv-icon-btn,.jv-btn) { color:var(--accent); box-shadow:inset 0 0 0 1px currentColor; }
 .jv-proactive-page .jv-proactive__budget .jv-btn { margin-top:6px; }
 .jv-proactive-page .jv-proactive__actions { display:flex; flex-wrap:wrap; gap:var(--space-2); margin-top:6px; }

@@ -42,7 +42,11 @@ public sealed record UiAutomationView(
     string WindowId,
     IReadOnlyList<UiAutomationControl> Controls,
     WindowIdentity Identity = default,
-    Func<bool>? SameTabs = null);
+    Func<bool>? SameTabs = null,
+    // False when the reading left anything out: past its depth, size or time, or gone while it was read.
+    bool Complete = false,
+    // Some window was listed more than once. Searching such a tree for one control goes through every listing.
+    bool Repeats = false);
 
 public interface IUiAutomationProvider
 {
@@ -50,6 +54,16 @@ public interface IUiAutomationProvider
 
     // The reading input is bound to. It also holds the window's selected tabs, such as the Chrome tab.
     UiAutomationView? ObserveForInput(CancellationToken cancellationToken) => Observe(cancellationToken);
+
+    // The window in front, to tell one app's readings from another's.
+    IntPtr FrontWindow => default;
+
+    // Which window is in front. Its controls may be left unread.
+    UiAutomationView? ObserveWindow(CancellationToken cancellationToken) => Observe(cancellationToken);
+
+    // The front window with only this control, read afresh. Null when only a whole reading can tell: no element or
+    // several answer to its id, a reading would not take it in, or the app does not answer in time.
+    UiAutomationView? ObserveControl(UiAutomationControl control, CancellationToken cancellationToken) => null;
 
     // Whether the control is an editor that already has text, which setting its value would replace.
     bool HoldsText(UiAutomationControl control) => false;
@@ -81,6 +95,7 @@ public sealed class UiAutomationExecutor
     private const int MaxElements = 100;
     private readonly IUiAutomationProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly StoppableReads _reads;
     private volatile SnapshotState? _snapshot;
 
     public UiAutomationExecutor(IUiAutomationProvider provider)
@@ -88,10 +103,12 @@ public sealed class UiAutomationExecutor
     {
     }
 
-    internal UiAutomationExecutor(IUiAutomationProvider provider, Func<DateTimeOffset>? clock)
+    internal UiAutomationExecutor(IUiAutomationProvider provider, Func<DateTimeOffset>? clock,
+        StoppableReads? reads = null)
     {
         _provider = provider ?? throw new ArgumentNullException(nameof(provider));
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _reads = reads ?? new StoppableReads();
     }
 
     internal static TimeSpan DefaultSnapshotLifetime => SnapshotLifetime;
@@ -135,22 +152,29 @@ public sealed class UiAutomationExecutor
     {
         _snapshot = null;
         _namesakes = null;
+        _checked = null;
     }
 
-    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity;
+    // The window a check without controls saw. It keeps no snapshot, so nothing can be sent for it.
+    private WindowIdentity? _checked;
+
+    internal WindowIdentity? SnapshotIdentity => _snapshot?.View.Identity ?? _checked;
 
     // Called from the keyboard provider's last check, after it has resolved the actual focus.
-    internal void RequireInsertion(string snapshotId, bool destructive)
+    internal void RequireInsertion(string snapshotId, bool destructive, CancellationToken cancellationToken)
     {
-        if (_snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
-        if (string.Equals(_snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) && (destructive || _provider.HasSelection()))
+        var snapshot = _snapshot;
+        if (snapshot?.Id != snapshotId) throw new UiAutomationRefusedException("stale");
+        if (string.Equals(snapshot.View.Application, "notepad", StringComparison.OrdinalIgnoreCase) &&
+            (destructive || _reads.Run(snapshot.View.Identity.Handle, _provider.HasSelection, cancellationToken)))
             throw new UiAutomationRefusedException("has_text");
     }
 
     internal UiAutomationFreshness TryVerifyWindow(
         string snapshotId,
         CancellationToken cancellationToken,
-        out UiAutomationView? currentView)
+        out UiAutomationView? currentView,
+        Func<CancellationToken, UiAutomationView?>? observe = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         currentView = null;
@@ -161,7 +185,8 @@ public sealed class UiAutomationExecutor
             return UiAutomationFreshness.ExpiredOrMissing;
         }
 
-        var current = _provider.Observe(cancellationToken);
+        var current = _reads.Run(snapshot.View.Identity.Handle,
+            () => (observe ?? _provider.Observe)(cancellationToken), cancellationToken);
         if (current is null || current.Application != snapshot.View.Application ||
             current.WindowId != snapshot.View.WindowId || current.Identity != snapshot.View.Identity)
         {
@@ -181,7 +206,11 @@ public sealed class UiAutomationExecutor
         bool requireUniqueRuntimeId = false)
     {
         currentControl = null;
-        var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view);
+        // A window read whole can be searched for the one control; otherwise it is read whole again.
+        Func<CancellationToken, UiAutomationView?>? search = _snapshot?.View is { Complete: true, Repeats: false }
+            ? token => _provider.ObserveControl(selected, token) ?? _provider.Observe(token)
+            : null;
+        var windowFreshness = TryVerifyWindow(snapshotId, cancellationToken, out var view, search);
         if (windowFreshness != UiAutomationFreshness.Current || view is null)
             return windowFreshness;
 
@@ -226,9 +255,10 @@ public sealed class UiAutomationExecutor
             ? index
             : null;
 
-    internal void RequireSameTabs(string snapshotId)
+    internal void RequireSameTabs(string snapshotId, CancellationToken cancellationToken)
     {
-        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs?.Invoke() == false)
+        if (_snapshot is { } snapshot && snapshot.Id == snapshotId && snapshot.View.SameTabs is { } sameTabs &&
+            !_reads.Run(snapshot.View.Identity.Handle, sameTabs, cancellationToken))
             throw new UiAutomationRefusedException("stale");
     }
 
@@ -272,7 +302,8 @@ public sealed class UiAutomationExecutor
         cancellationToken.ThrowIfCancellationRequested();
         var previous = _namesakes;
         _namesakes = null;
-        var view = _provider.ObserveForInput(cancellationToken);
+        var view = _reads.Run(_provider.FrontWindow,
+            () => _provider.ObserveForInput(cancellationToken), cancellationToken);
         if (view is null) throw new UiAutomationRefusedException("not_found");
         if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
             throw new UiAutomationRefusedException("not_allowed");
@@ -291,11 +322,31 @@ public sealed class UiAutomationExecutor
             .ToArray());
     }
 
+    /// <summary>
+    /// Names the front window's app without reading its controls. The earlier snapshot is dropped, as a reading would
+    /// drop it, and nothing can act on the reply's id. Chrome is still read whole.
+    /// </summary>
+    public UiAutomationSnapshot CheckWindow(CancellationToken cancellationToken, bool controlIdentity = false)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var view = _reads.Run(_provider.FrontWindow,
+            () => _provider.ObserveWindow(cancellationToken), cancellationToken);
+        if (view is null) throw new UiAutomationRefusedException("not_found");
+        if (!UiAutomationPolicy.IsAllowedApplication(view.Application))
+            throw new UiAutomationRefusedException("not_allowed");
+        if (view.Application == "chrome") return Observe(cancellationToken, controlIdentity);
+        _snapshot = null;
+        // References live on for the same window only, as they would through a reading of it.
+        if (_namesakes?.Window != view.Identity) _namesakes = null;
+        _checked = view.Identity;
+        return new UiAutomationSnapshot(Guid.NewGuid().ToString("D"), view.Application, []);
+    }
+
     /// <summary>The snapshot's window, for input that has to re-check it at the last moment.</summary>
     public WindowIdentity EnsureCurrentWindow(string snapshotId, CancellationToken cancellationToken)
     {
-        if (TryVerifyWindow(snapshotId, cancellationToken, out var view) != UiAutomationFreshness.Current ||
-            view is null)
+        if (TryVerifyWindow(snapshotId, cancellationToken, out var view, _provider.ObserveWindow) !=
+                UiAutomationFreshness.Current || view is null)
             throw new UiAutomationRefusedException("stale");
         return view.Identity;
     }
@@ -343,6 +394,8 @@ public sealed class UiAutomationExecutor
 
         cancellationToken.ThrowIfCancellationRequested();
         var atInput = stillTargeted;
+        // Asking the app what its field holds waits for it, so a stop leaves that question behind.
+        var window = snapshot.View.Identity.Handle;
         // Text Dan has in Notepad is only replaced when the command says to, whatever named the editor. An
         // approval, such as one for its name, never implies that.
         if (replace)
@@ -352,7 +405,7 @@ public sealed class UiAutomationExecutor
                 throw new UiAutomationRefusedException("has_text");
             atInput = () =>
             {
-                if (!_provider.HasExactValue(current, expectedValueHash))
+                if (!_reads.Run(window, () => _provider.HasExactValue(current, expectedValueHash), cancellationToken))
                     throw new UiAutomationRefusedException("has_text");
                 stillTargeted?.Invoke();
             };
@@ -361,7 +414,8 @@ public sealed class UiAutomationExecutor
             atInput = () =>
             {
                 stillTargeted?.Invoke();
-                if (_provider.HoldsText(current)) throw new UiAutomationRefusedException("has_text");
+                if (_reads.Run(window, () => _provider.HoldsText(current), cancellationToken))
+                    throw new UiAutomationRefusedException("has_text");
             };
         _provider.Act(current, action, value, snapshot.View.Identity, cancellationToken, atInput);
         _snapshot = null;

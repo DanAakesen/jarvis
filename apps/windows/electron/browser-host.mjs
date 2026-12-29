@@ -62,7 +62,6 @@ export function startBrowserHost({ parent, profile, remember, onEvent = () => {}
   const ready = new Promise((resolve, reject) => { settle = { resolve, reject }; });
   ready.catch(() => {});
   if (spawn === nodeSpawn && !existsSync(executable)) {
-    alive = false;
     const message = startFailure(undefined, "missing");
     settle.reject(Error(message));
     queueMicrotask(() => onExit({ started: false, message }));

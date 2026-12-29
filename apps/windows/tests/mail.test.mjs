@@ -215,7 +215,7 @@ test("store: an empty search that may be partial says nothing was found yet, a c
   assert.equal(store.state.partial, true, "the flag follows the page, never an older view");
 });
 
-test("actions: a mixed bulk result keeps what applied, restores what did not, and reloads", async () => {
+test("actions: a mixed bulk result keeps what applied, puts back what was refused, claims nothing of an unsure one and offers no Undo", async () => {
   const fx = createFixture();
   const store = createMailStore({ adapterFor: () => createAdapter(fx.transport, () => fx.accountId) });
   await store.init();
@@ -223,15 +223,58 @@ test("actions: a mixed bulk result keeps what applied, restores what did not, an
   fx.controls.actionFault.set("t05", "failed");
   fx.controls.revisionOnApplied = true;
   const outcome = await store.act("archive", ["t02", "t03", "t05"]);
-  assert.equal(outcome.applied, 1);
-  assert.equal(outcome.refused, 2);
+  assert.deepEqual([outcome.applied, outcome.refused, outcome.unknown, outcome.undo], [1, 1, 1, null]);
   await settle(); await settle();
   const ids = store.state.items.map(t => t.threadId);
-  assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t02"));
-  assert.match(store.state.notice.text, /2 conversations could not be changed/);
-  assert.ok(outcome.undo && outcome.undo.action === "inbox" && outcome.undo.items[0].expectedRevision);
-  await store.undo(outcome.undo);
-  assert.ok(store.state.items.some(t => t.threadId === "t02"), "undo brings the conversation back");
+  assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t02"), "the fresh list shows what the service holds");
+  assert.match(store.state.notice.text, /1 conversation could not be changed and was put back\. Jarvis could not confirm 1 conversation/);
+  fx.controls.actionFault.clear();
+  const proven = await store.act("archive", ["t05"]);
+  assert.ok(proven.undo && proven.undo.action === "inbox" && proven.undo.items[0].expectedRevision);
+  await store.undo(proven.undo);
+  assert.ok(store.state.items.some(t => t.threadId === "t05"), "undo brings the conversation back");
+});
+
+test("actions: a missing, repeated or stray answer leaves the outcome unknown, never put back, restored or undoable", async () => {
+  for (const answer of ["missing", "repeated", "stray"]) {
+    const fx = createFixture();
+    fx.controls.revisionOnApplied = true;
+    const transport = async (operation, input) => {
+      const reply = await fx.transport(operation, input);
+      if (operation !== "mailActions") return reply;
+      const [first, second] = reply.body.results;
+      return { ...reply, body: { results: answer === "missing" ? [first] : answer === "repeated" ? [first, second, second] : [first, second, { ...second, threadId: "t07" }] } };
+    };
+    const store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId) });
+    await store.init();
+    const outcome = await store.act("archive", ["t02", "t03"]);
+    assert.equal(outcome.undo, null, answer);
+    assert.equal(outcome.refused, 0, answer);
+    assert.match(store.state.notice.text, /could not confirm/, answer);
+    assert.doesNotMatch(store.state.notice.text, /put back|restored|could not be changed/, answer);
+    await settle(); await settle();
+    assert.ok(!store.state.items.some(t => t.threadId === "t02" || t.threadId === "t03"), "the fresh list shows both archived");
+  }
+});
+
+test("actions: a server failure or an unreadable answer is unknown, not a refusal, and so is an Undo", async () => {
+  for (const reply of [{ status: 502, body: {} }, { status: 200, body: { nothing: true } }]) {
+    const fx = createFixture();
+    let broken = true;
+    fx.controls.revisionOnApplied = true;
+    const transport = async (operation, input) => operation === "mailActions" && broken ? reply : fx.transport(operation, input);
+    const store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId) });
+    await store.init();
+    const outcome = await store.act("archive", ["t03"]);
+    assert.deepEqual([outcome.refused, outcome.unknown, outcome.undo], [0, 1, null]);
+    assert.match(store.state.notice.text, /could not confirm that change/);
+    broken = false;
+    await settle(); await settle();
+    const done = await store.act("archive", ["t03"]);
+    broken = true;
+    await store.undo(done.undo);
+    assert.match(store.state.notice.text, /could not confirm the Undo/);
+  }
 });
 
 test("actions: a stale revision is a conflict, not a silent overwrite", async () => {
@@ -282,7 +325,7 @@ function timers() {
   return api;
 }
 
-test("unread: opening, navigating and syncing a conversation never change what is read", async () => {
+test("unread: an open Dan did not make (a restored view, a refresh, a sync) never changes what is read", async () => {
   const { fx, store, sent } = unreadRig();
   await store.init();
   await store.setUnreadOnly(true);
@@ -296,7 +339,9 @@ test("unread: opening, navigating and syncing a conversation never change what i
   const detail = await store.adapter.detail("t02");
   assert.equal(detail.messages.map(m => m.labelIds.includes("UNREAD")).join(), "true,true,true", "every message keeps the state Gmail has");
   assert.equal(store.state.items.find(t => t.threadId === "t02").unread, true);
-  assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "an opened unread conversation stays unread");
+  assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "a conversation Dan did not open stays unread");
+  const detail2 = await store.adapter.detail("t03");
+  assert.equal(detail2.thread.unread, true);
 });
 
 test("unread: an explicit read leaves the Unread view only after the service confirms, stays in All, and the reader stays open", async () => {
@@ -417,7 +462,7 @@ test("unread: a conflict, a failure and an unsure answer change nothing on scree
   fx.controls.actionFault.set("t05", "uncertain");
   const out = await store.act("read", ["t03", "t05", "t01"]);
   assert.equal(out.applied, 1);
-  assert.equal(out.refused, 2);
+  assert.deepEqual([out.refused, out.unknown], [1, 1]);
   await flush();
   const ids = visibleIds(store);
   assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t01"), "only the confirmed one left");
@@ -451,6 +496,175 @@ test("unread: a conflict on an explicit read changes nothing and is not replayed
   assert.equal(sent.length, 1, "sent once, never replayed");
   assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "still unread: the service did not confirm");
   assert.equal(store.state.openId, "t03");
+});
+
+/** A store over the synthetic service whose changes and reads a test can hold back, fail or answer without a revision. */
+function openRig() {
+  const fx = createFixture();
+  const sent = [], held = new Map(), clock = { t: T0 }, rig = { fx, clock, sent, strip: () => false, timers: timers() };
+  rig.hold = key => { let release; held.set(key, new Promise(r => { release = r; })); return () => { held.delete(key); release(); }; };
+  const transport = async (operation, input) => {
+    if (operation === "mailActions") sent.push(input.action + " " + input.items.map(i => i.threadId).join());
+    const gate = held.get(operation + " " + (input.threadId ?? input.action)) ?? held.get(operation);
+    if (gate) await gate;
+    const answer = await fx.transport(operation, input);
+    return operation !== "mailActions" ? answer : { ...answer, body: { results: answer.body.results.map(r => rig.strip(r, input.action) ? (({ revision: _, ...rest }) => rest)(r) : r) } };
+  };
+  rig.store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId), settleMs: 0, cache: createMailCache(() => clock.t), now: () => clock.t, schedule: rig.timers.schedule, visible: rig.timers.visible });
+  rig.opened = id => rig.store.open(id, undefined, { markRead: true });
+  return rig;
+}
+
+test("open: a slow read is followed at once by Archive or Mark as unread on a mixed thread, with the revision current then", async () => {
+  for (const next of ["archive", "unread"]) for (const revisions of [false, true]) {
+    const r = openRig(), { fx, store, sent } = r;
+    fx.deliver("t08", { subject: "Re: Contract draft", text: "One more point." });
+    fx.controls.revisionOnApplied = revisions;
+    await store.init();
+    const release = r.hold("mailActions read");
+    await r.opened("t08");
+    assert.equal(store.state.detail.thread.unread, false, "shown read as soon as it loaded");
+    const acting = store.act(next, ["t08"]);
+    await flush();
+    assert.deepEqual(sent, ["read t08"], "the next change waits for the read");
+    assert.equal(store.state.items.some(t => t.threadId === "t08"), next !== "archive", "and the screen does not wait");
+    release();
+    const out = await acting;
+    await flush();
+    assert.deepEqual(sent, ["read t08", next + " t08"]);
+    assert.deepEqual([out.applied, out.refused, store.state.notice], [1, 0, null], "no stale revision, returned or not");
+    assert.equal(fx.thread("t08").labelIds.has("INBOX"), next !== "archive");
+    assert.equal(fx.thread("t08").unread, next === "unread", "Mark as unread stands");
+    assert.equal(!!out.undo, revisions, "Undo only where the service returned the revision");
+  }
+});
+
+test("open: a new message that arrives after the read is never changed by the next action", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  await store.init();
+  const release = r.hold("mailActions read");
+  await r.opened("t03");
+  const acting = store.act("archive", ["t03"]);
+  await flush();
+  release();
+  fx.deliver("t03", { subject: "Re: shipped", text: "A newer message." });
+  const out = await acting;
+  await flush();
+  assert.equal(out.refused, 1);
+  assert.deepEqual(sent, ["read t03"], "no archive was sent");
+  assert.ok(fx.thread("t03").labelIds.has("INBOX") && fx.thread("t03").unread);
+  assert.ok(store.state.items.find(t => t.threadId === "t03").unread, "the row and its new arrival are shown");
+});
+
+test("open: a refused or lost read, or a thread holding a draft, stays quiet and unread and is never sent again", async () => {
+  for (const fault of ["failed", "uncertain", "draft"]) {
+    const r = openRig(), { fx, store, sent } = r;
+    if (fault === "draft") {
+      const t = fx.thread("t03");
+      t.messages.push({ ...t.messages[0], messageId: "t03d", revision: "rd", labelIds: ["DRAFT"] });
+      t.labelIds.add("DRAFT");
+    } else fx.controls.actionFault.set("t03", fault);
+    await store.init();
+    await r.opened("t03");
+    await flush();
+    assert.deepEqual([store.state.items.find(t => t.threadId === "t03").unread, store.state.detail.thread.unread, store.state.notice], [true, true, null], fault);
+    assert.deepEqual(store.state.detail.messages.filter(m => m.labelIds.includes("UNREAD")).map(m => m.messageId), ["t03m1"], fault);
+    fx.controls.actionFault.delete("t03");
+    await store.sync();
+    await store.load({ fresh: true });
+    await store.open("t03", undefined, { fresh: true });
+    await flush();
+    assert.deepEqual(sent, ["read t03"], fault);
+  }
+});
+
+test("open: a failed load marks nothing, not even when Mail reads it again by itself; Dan's Retry does", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  await store.init();
+  fx.controls.fail.set("mailDetail", { status: 503, once: true });
+  await r.opened("t03");
+  r.clock.t += 5_000;
+  await r.timers.fire();
+  assert.equal(store.state.detail.thread.threadId, "t03", "the automatic read landed");
+  assert.deepEqual(sent, []);
+  fx.controls.fail.set("mailDetail", { status: 503, once: true });
+  await store.open("t05", undefined, { markRead: true });
+  r.clock.t += 5_000;
+  await store.open("t05", undefined, { retry: true, markRead: true });
+  await flush();
+  assert.deepEqual(sent, ["read t05"]);
+});
+
+test("open: a conversation left or closed before it loaded is not marked, and one without permission or from the saved copy neither", async () => {
+  const r = openRig(), { store, sent } = r;
+  await store.init();
+  let release = r.hold("mailDetail t03");
+  const slow = r.opened("t03");
+  await r.opened("t05");
+  release();
+  await slow;
+  await flush();
+  assert.deepEqual(sent.splice(0), ["read t05"], "only the conversation Dan ended on");
+  release = r.hold("mailDetail t01");
+  const closed = r.opened("t01");
+  store.closeDetail();
+  release();
+  await closed;
+  await flush();
+  assert.deepEqual(sent, []);
+
+  const fx = createFixture(), base = createAdapter(fx.transport, () => fx.accountId);
+  let status, saved = false, acted = 0;
+  const adapter = { ...base, detail: async (...args) => ({ ...await base.detail(...args), ...(saved ? { saved: true } : {}) }), act: (...args) => { acted++; return base.act(...args); } };
+  const limited = createMailStore({ adapterFor: () => adapter, status: async () => status ?? base.status(), settleMs: 0 });
+  status = { ...await base.status(), capabilities: { ...(await base.status()).capabilities, modify: false } };
+  await limited.init();
+  await limited.open("t03", undefined, { markRead: true });
+  status = undefined;
+  await limited.init();
+  saved = true;
+  await limited.open("t05", undefined, { markRead: true });
+  await flush();
+  assert.equal(acted, 0);
+});
+
+test("open: the Unread view keeps the opened row through a refresh and a sync until it is closed", async () => {
+  const r = openRig(), { fx, store } = r;
+  await store.init();
+  await store.setUnreadOnly(true);
+  await r.opened("t03");
+  await flush();
+  await store.load({ fresh: true });
+  fx.deliver("t99", { subject: "Fresh arrival", text: "Hello." });
+  await store.sync();
+  await flush();
+  assert.ok(store.state.items.some(t => t.threadId === "t03" && !t.unread));
+  assert.equal(store.state.openId, "t03");
+});
+
+test("undo: part of what was applied is never offered as the whole, so one missing revision means no Undo", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.revisionOnApplied = true;
+  r.strip = result => result.threadId === "t05";
+  await store.init();
+  assert.equal((await store.act("archive", ["t03", "t05"])).undo, null);
+  assert.equal((await store.act("archive", ["t04", "t07"])).undo.items.length, 2);
+});
+
+test("undo: it names only the returned revision, so a later change is refused once with no new read and no second try", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  fx.controls.revisionOnApplied = true;
+  await store.init();
+  const out = await store.act("archive", ["t03"]);
+  assert.equal((await store.act("read", ["t04"])).undo, null, "unchanged: nothing to undo");
+  fx.deliver("t03", { subject: "Re: shipped", text: "A newer message." });
+  const reads = () => fx.controls.calls.filter(c => c.operation === "mailDetail").length;
+  const before = reads();
+  await store.undo(out.undo);
+  await flush();
+  assert.equal(sent.filter(s => s === "inbox t03").length, 1);
+  assert.equal(reads(), before);
+  assert.match(store.state.notice.text, /could not be restored/);
 });
 
 test("unread: the Home Unread view lists only unread conversations and says when more may follow", () => {

@@ -1,10 +1,10 @@
 // The parts of the Synapse chat that sit around the conversation: the sources on the left, the two dividers and the orb.
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
-import { Brain, CalendarBlank, Camera, CheckSquare, EnvelopeSimple, GithubLogo, Globe, Heartbeat, Microphone, Monitor, NoteBlank } from "@phosphor-icons/react";
+import { Book, Brain, CalendarBlank, Camera, CheckSquare, EnvelopeSimple, GithubLogo, Globe, Heartbeat, Microphone, Monitor } from "@phosphor-icons/react";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import { useVisualFeed } from "./useVisualFeed";
 import type { PreviewChat } from "./usePreviewChat";
-import { SOURCES, columnWidths, readShares, resizedShares, senseStatus, sourceUse, stepNote, widthRange, writeShares, type Columns, type Shares, type Side, type SourceKey, type Step } from "./synapse-model";
+import { SOURCES, columnWidths, orbStage, readShares, resizedShares, senseStatus, sourceUse, stepNote, widthRange, writeShares, type Columns, type OrbStage, type Shares, type Side, type SourceKey, type Step } from "./synapse-model";
 
 export type SynapseLayout = {
   width: number;
@@ -42,7 +42,7 @@ export function useSynapseLayout(root: RefObject<HTMLElement | null>, active: bo
 }
 
 const ICONS: Record<SourceKey, ComponentType<{ size?: number; "aria-hidden"?: boolean }>> = {
-  calendar: CalendarBlank, mail: EnvelopeSimple, notes: NoteBlank, memory: Brain, tasks: CheckSquare, health: Heartbeat,
+  calendar: CalendarBlank, mail: EnvelopeSimple, notes: Book, memory: Brain, tasks: CheckSquare, health: Heartbeat,
   github: GithubLogo, web: Globe, camera: Camera, screen: Monitor, voice: Microphone,
 };
 
@@ -152,12 +152,66 @@ export function SynapseDivider({ side, layout }: { side: Side; layout: SynapseLa
     onDoubleClick={() => layout.reset(side)} onKeyDown={onKeyDown} />;
 }
 
-/** The shipped orb, large, as the way in and out of a call. */
-export function SynapseOrb({ chat, still, reading, onToggle }: { chat: PreviewChat; still: boolean; reading: boolean; onToggle: () => void }) {
+/**
+ * Where the orb stands. The conversation is measured as it grows, streams and scrolls, so the large orb is only ever in
+ * free space. `expectContent` picks the place before the first measurement.
+ */
+export function useOrbStage(root: RefObject<HTMLElement | null>, scroller: RefObject<HTMLElement | null>, active: boolean, expectContent: boolean): OrbStage {
+  const [stage, setStage] = useState<OrbStage>(expectContent ? "docked" : "hero");
+  useLayoutEffect(() => {
+    const host = root.current, view = scroller.current, thread = view?.querySelector<HTMLElement>(":scope > .jv-thread");
+    if (!active || !host || !view || !thread) return;
+    let request = 0;
+    const measure = () => {
+      request = 0;
+      const first = thread.firstElementChild;
+      const cy = parseFloat(host.style.getPropertyValue("--syn-cy")), orb = parseFloat(host.style.getPropertyValue("--syn-orb"));
+      if (!cy || !orb) return;
+      setStage(current => orbStage({ stage: current, cy, orb, scrollable: view.scrollHeight > view.clientHeight + 1,
+        contentTop: first ? first.getBoundingClientRect().top - host.getBoundingClientRect().top : undefined }));
+    };
+    const later = () => { if (!request) request = requestAnimationFrame(measure); };
+    const size = new ResizeObserver(later);
+    const watch = () => { for (const child of thread.children) size.observe(child); };
+    const content = new MutationObserver(() => { watch(); later(); });
+    size.observe(view);
+    watch();
+    content.observe(thread, { childList: true, subtree: true, characterData: true });
+    measure();
+    return () => { cancelAnimationFrame(request); size.disconnect(); content.disconnect(); };
+  }, [root, scroller, active]);
+  return stage;
+}
+
+/** How long the orb rests before the next input wakes it again. */
+const SLEEP_AFTER_MS = 60_000;
+
+/** The wake: once as the orb rises from rest, on the first real input (typing, a paste or a send), never per keystroke. */
+export function useOrbWake(chat: PreviewChat) {
+  const working = chat.orbState !== "idle" || chat.state.voice || chat.turnBusy;
+  const empty = !chat.state.draft.trim();
+  const asleep = useRef(true);
+  const [wakeAt, setWakeAt] = useState<number>();
+  useEffect(() => {
+    if (working) { asleep.current = false; return; }
+    if (!empty) return;
+    const timer = window.setTimeout(() => { asleep.current = true; }, SLEEP_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [working, empty]);
+  const rouse = () => {
+    if (!asleep.current || working) return;
+    asleep.current = false;
+    setWakeAt(performance.now());
+  };
+  return { wakeAt, rouse };
+}
+
+/** The shipped orb as the way in and out of a call: large in free space, or docked above the conversation. */
+export function SynapseOrb({ chat, still, reading, stage, wakeAt, onToggle }: { chat: PreviewChat; still: boolean; reading: boolean; stage: OrbStage; wakeAt?: number; onToggle: () => void }) {
   const label = chat.state.voice ? "End the call" : "Call Jarvis";
-  return <div className="jv-syn-orb" data-activity={chat.orbState} data-voice={chat.state.voice || undefined} data-reading={reading || undefined}>
+  return <div className="jv-syn-orb" data-stage={stage} data-wake={wakeAt} data-activity={chat.orbState} data-voice={chat.state.voice || undefined} data-reading={reading || undefined}>
     <button type="button" className="jv-syn-orb__button" aria-label={label} title={label} disabled={chat.voiceStarting} onClick={onToggle}>
-      <span className="jv-syn-orb__box"><JarvisOrb reduced={still} activity={chat.orbState} levels={chat.levels} /></span>
+      <span className="jv-syn-orb__box"><JarvisOrb reduced={still} activity={chat.orbState} levels={chat.levels} wakeAt={wakeAt} /></span>
     </button>
   </div>;
 }

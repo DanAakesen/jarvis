@@ -31,7 +31,9 @@ public sealed record WindowCaptureFrame(
     WindowIdentity Identity = default,
     Func<bool>? SameTabs = null,
     uint? LastInput = null,
-    IReadOnlyList<WindowTextWord>? Words = null);
+    IReadOnlyList<WindowTextWord>? Words = null,
+    // The pixels of a second picture, which is only compared and so is never encoded. Whoever takes it disposes them.
+    Bitmap? Picture = null);
 
 public sealed record WindowCaptureResult(
     string SnapshotId,
@@ -65,8 +67,15 @@ public sealed record WindowTextResult(
 
 public interface IWindowCaptureProvider
 {
+    // The window a picture would be of, asked without waiting for its app.
+    IntPtr FrontWindow => default;
     WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false);
-    // The same window, read as words on this PC. Its frame carries no picture.
+    // A second picture, only to compare with the first one and never sent, at its size. It may hand over its pixels
+    // instead of a PNG. It is taken around the tabs that one held, when it held any.
+    WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height, CancellationToken cancellationToken) =>
+        Capture(cancellationToken);
+    // The same window, read as words on this PC. Its frame carries the picture they were read from, only to compare
+    // with a later one, and never sent.
     (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(CancellationToken cancellationToken);
     void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action, CancellationToken cancellationToken,
         Action? stillTargeted = null);
@@ -102,11 +111,16 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     private static readonly byte[] PngSignature = [137, 80, 78, 71, 13, 10, 26, 10];
     private SnapshotState? _snapshot;
 
+    // Shared with the control readings, so a window has one read out whichever kind it is.
+    internal StoppableReads Reads { get; init; } = new();
+
     public WindowCaptureResult Capture(CancellationToken cancellationToken, bool withText = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _snapshot = null;
-        var frame = provider.Capture(cancellationToken, withText);
+        // The window is read where a stop can leave it behind. Only this call publishes what it saw.
+        var frame = Reads.Run(provider.FrontWindow, () => provider.Capture(cancellationToken, withText),
+            cancellationToken, late => { if (late is not null) Array.Clear(late.Png); });
         if (frame is null) throw new WindowCaptureRefusedException("not_found");
 
         try
@@ -121,7 +135,7 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             };
             // Only a truncated result needs the remaining words locally for this one snapshot.
             _snapshot = new SnapshotState(id, ocr == "truncated" ? frame : frame with { Words = null },
-                DateTimeOffset.UtcNow, withText ? Fingerprints(frame) : null, ocr);
+                DateTimeOffset.UtcNow, Fingerprints(frame), ocr);
             return new WindowCaptureResult(id, frame.Application, frame.Width, frame.Height,
                 frame.Png.ToArray(), withText ? BoundedWords(frame.Words ?? [], 100) : null, ocr);
         }
@@ -136,12 +150,21 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
     {
         cancellationToken.ThrowIfCancellationRequested();
         _snapshot = null;
-        if (provider.ReadText(cancellationToken) is not var (frame, words))
+        var read = Reads.Run(provider.FrontWindow, () => provider.ReadText(cancellationToken), cancellationToken,
+            late => { if (late is { } found) Array.Clear(found.Frame.Png); });
+        if (read is not var (frame, words))
             throw new WindowCaptureRefusedException("not_found");
-        if (!IsValidWindow(frame)) throw new WindowCaptureRefusedException("failed");
-        var id = Guid.NewGuid().ToString("D");
-        _snapshot = new SnapshotState(id, frame, DateTimeOffset.UtcNow);
-        return new WindowTextResult(id, frame.Application, frame.Width, frame.Height, BoundedWords(words, MaxWords));
+        try
+        {
+            if (!IsValidWindow(frame) || frame.Png.Length == 0) throw new WindowCaptureRefusedException("failed");
+            var id = Guid.NewGuid().ToString("D");
+            _snapshot = new SnapshotState(id, frame, DateTimeOffset.UtcNow, Fingerprints(frame));
+            return new WindowTextResult(id, frame.Application, frame.Width, frame.Height, BoundedWords(words, MaxWords));
+        }
+        finally
+        {
+            Array.Clear(frame.Png);
+        }
     }
 
     // At most 100 words alongside a 1,000,000-character PNG fit the response limit even with escaped Unicode.
@@ -173,29 +196,52 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
             throw new WindowCaptureRefusedException("not_allowed");
 
         _snapshot = null;
-        // A tab, a view or just two icons can switch in place without any user input. This second picture
-        // is only a comparison. It must never replace the original input, tab or window evidence.
-        if (snapshot.Pixels is { } pixels)
-        {
-            var before = snapshot.Frame;
-            if (snapshot.Ocr == "truncated" && !MatchesLabel(before.Words!, x, y, expectedLabel) ||
-                snapshot.Ocr == "unavailable" && !string.IsNullOrEmpty(expectedLabel))
-                throw new WindowCaptureRefusedException("stale");
-            var current = provider.Capture(cancellationToken) ?? throw new WindowCaptureRefusedException("stale");
-            try
+        var handle = snapshot.Frame.Identity.Handle;
+        // Every click is compared with a second picture; a scroll only after a picture with words.
+        if (action == WindowPointAction.Click || snapshot.Ocr is not null)
+            Reads.Run(handle, () =>
             {
-                if (before.Identity != current.Identity || before.WindowId != current.WindowId ||
-                    before.Application != current.Application || before.Width != current.Width || before.Height != current.Height ||
-                    before.Left != current.Left || before.Top != current.Top ||
-                    before.WindowWidth != current.WindowWidth || before.WindowHeight != current.WindowHeight ||
-                    before.LastInput != current.LastInput || before.SameTabs?.Invoke() == false ||
-                    current.SameTabs?.Invoke() == false || !MatchesPoint(current, pixels, x, y) ||
-                    DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime)
-                    throw new WindowCaptureRefusedException("stale");
-            }
-            finally { Array.Clear(current.Png); }
+                RequireSamePoint(snapshot, x, y, expectedLabel, cancellationToken);
+                return true;
+            }, cancellationToken);
+        // The tabs are read once more right before the input, where a stop can leave that behind as well.
+        var frame = snapshot.Frame.SameTabs is { } sameTabs
+            ? snapshot.Frame with { SameTabs = () => Reads.Run(handle, sameTabs, cancellationToken) }
+            : snapshot.Frame;
+        provider.ActAt(frame, x, y, action, cancellationToken, stillTargeted);
+    }
+
+    // A tab, a view or just two icons can switch in place without any user input. The second picture is only a
+    // comparison. It must never replace the original input, tab or window evidence.
+    private void RequireSamePoint(SnapshotState snapshot, int x, int y, string? expectedLabel,
+        CancellationToken cancellationToken)
+    {
+        var before = snapshot.Frame;
+        if (snapshot.Ocr == "truncated" && !MatchesLabel(before.Words!, x, y, expectedLabel) ||
+            snapshot.Ocr == "unavailable" && !string.IsNullOrEmpty(expectedLabel))
+            throw new WindowCaptureRefusedException("stale");
+        // The click is checked against the tabs the first picture held, so those are asked around the second one
+        // instead of searching the window again, which takes longest where it cannot finish.
+        var held = before.SameTabs;
+        if (held?.Invoke() == false) throw new WindowCaptureRefusedException("stale");
+        var current = provider.Recapture(held, before.Width, before.Height, cancellationToken) ??
+            throw new WindowCaptureRefusedException("stale");
+        try
+        {
+            if (before.Identity != current.Identity || before.WindowId != current.WindowId ||
+                before.Application != current.Application || before.Width != current.Width || before.Height != current.Height ||
+                before.Left != current.Left || before.Top != current.Top ||
+                before.WindowWidth != current.WindowWidth || before.WindowHeight != current.WindowHeight ||
+                before.LastInput != current.LastInput || before.SameTabs?.Invoke() == false ||
+                current.SameTabs?.Invoke() == false || !MatchesPoint(current, snapshot.Pixels, x, y) ||
+                DateTimeOffset.UtcNow - snapshot.CreatedAt > SnapshotLifetime)
+                throw new WindowCaptureRefusedException("stale");
         }
-        provider.ActAt(snapshot.Frame, x, y, action, cancellationToken, stillTargeted);
+        finally
+        {
+            current.Picture?.Dispose();
+            Array.Clear(current.Png);
+        }
     }
 
     // The bridge preview omits later words. Only a single matching segment at the requested point is proof.
@@ -251,8 +297,10 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
 
     private static byte[] Fingerprints(WindowCaptureFrame frame, Rectangle? region = null)
     {
-        using var stream = new MemoryStream(frame.Png, writable: false);
-        using var bitmap = new Bitmap(stream);
+        // A PNG keeps every pixel, so pixels handed over as they are give the same fingerprints.
+        using var stream = frame.Picture is null ? new MemoryStream(frame.Png, writable: false) : null;
+        using var decoded = stream is null ? null : new Bitmap(stream);
+        var bitmap = frame.Picture ?? decoded!;
         if (bitmap.Width != frame.Width || bitmap.Height != frame.Height) throw new WindowCaptureRefusedException("stale");
         var area = region ?? new Rectangle(0, 0, bitmap.Width, bitmap.Height);
         var hashes = new byte[Tiles(area.Width) * Tiles(area.Height) * Digest];
@@ -383,5 +431,5 @@ public sealed class WindowCaptureExecutor(IWindowCaptureProvider provider)
         frame.Png.Length is >= 8 and <= MaxPngBytes &&
         frame.Png.AsSpan(0, PngSignature.Length).SequenceEqual(PngSignature);
 
-    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt, byte[]? Pixels = null, string? Ocr = null);
+    private sealed record SnapshotState(string Id, WindowCaptureFrame Frame, DateTimeOffset CreatedAt, byte[] Pixels, string? Ocr = null);
 }

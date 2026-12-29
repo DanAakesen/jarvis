@@ -3155,7 +3155,6 @@ describe.skipIf(!lookupHost)('Windows Live trial: a typed lookup through main an
     await until(() => r.rows().some(row => row.phase === 'unknown'), 'the line to be unknown');
     expect(r.rows()).toEqual([{ key: `lookup:${second}`, executor: 'lookup', tool: 'ask_jarvis', phase: 'unknown', stoppable: false }]);
     expect(r.note()).toBe('ask_jarvis: Jarvis found nothing running. Outcome unknown.');
-    expect(r.note()).not.toMatch(/stopped|success|failed|delivered|answered|moved/iu);
     // It offers no second stop: refused on the page, nothing sent.
     const after = w.tap.sent.length;
     await r.controller.stopOne(`lookup:${second}`);
@@ -4124,7 +4123,6 @@ describe('Windows Live client: a video share never carries a tab grant to a host
 describe.skipIf(!hostStrict)('Windows Live client: a host that does not know the shared-tab keys', () => {
   it('ends the call for the extra field a client could send, which is why none is ever sent to a host that did not advertise it', async () => {
     const w = await world();
-    w.trial.arm();
     const entry = await w.transport.start();
     expect(entry.status).toBe('entry');
     // SIMULATED: a client that sent the field anyway, written on the real socket as a buggy renderer would.

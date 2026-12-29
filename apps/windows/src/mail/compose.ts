@@ -158,7 +158,6 @@ export function createComposer(options: {
 
   async function save(): Promise<void> {
     if (disposed || state.phase !== "ready" || !state.draft) return;
-    if (!has()) { set({ dirty: false }); return; }
     if (state.final) return;
     const draftId = state.draft.draftId;
     set({ saving: true, saveError: "" });
@@ -208,7 +207,6 @@ export function createComposer(options: {
         return;
       }
     }
-    set({ saving: false, dirty: has() });
   }
   const run = (fn: () => Promise<void>) => { queue = queue.then(fn, fn); return queue; };
   // Retry belongs to this editor. An open is never turned into a create, and a create

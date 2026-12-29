@@ -29,6 +29,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private static readonly TimeSpan EditorSettle = TimeSpan.FromMilliseconds(1500);
     private static readonly HashSet<string> Browsers =
         new(["chrome", "msedge", "firefox", "brave", "opera", "vivaldi"], StringComparer.OrdinalIgnoreCase);
+    // A reading of a window, whether its controls or a picture of it, is left behind here when a command is stopped.
+    private readonly StoppableReads _reads = new();
     private readonly UiAutomationExecutor _uiAutomation;
     private readonly WindowCaptureExecutor _windowCapture;
     private readonly KeyboardExecutor _keyboard;
@@ -65,20 +67,25 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         UserInputCounter? userInput = null)
     {
         _userInput = userInput;
-        _openBlankTab = openBlankTab ?? WindowsUiAutomationProvider.OpenBlankTabAsync;
+        _openBlankTab = openBlankTab ?? ((window, cancellationToken) =>
+            WindowsUiAutomationProvider.OpenBlankTabAsync(window, _reads, cancellationToken));
         _launchLog = launchLog;
         _startApp = startApp ?? StartApp;
         _installedApps = installedApps ?? FindInstalledApps;
         _openableApps = new InstalledAppCache(InstalledAppsFingerprint, _installedApps);
-        _uiAutomation = new UiAutomationExecutor(uiAutomation ?? new WindowsUiAutomationProvider());
-        _windowCapture = new WindowCaptureExecutor(capture ?? this);
-        _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider());
+        _uiAutomation = new UiAutomationExecutor(
+            uiAutomation ?? new WindowsUiAutomationProvider { Reads = _reads }, null, _reads);
+        _windowCapture = new WindowCaptureExecutor(capture ?? this) { Reads = _reads };
+        _keyboard = keyboard ?? new KeyboardExecutor(new WindowsKeyboardProvider { Reads = _reads });
         _clipboardDispatcher = clipboardDispatcher;
         _windows = windows ?? this;
         _switcher = new WindowSwitcher(_windows);
     }
 
     internal WindowSwitcher Switcher => _switcher;
+
+    // Shared with the browser commands, so their typing checks can be left behind the same way.
+    internal KeyboardExecutor Keyboard => _keyboard;
 
     /// <summary>Reads the installed apps ahead of the first open, which would otherwise wait for them.</summary>
     public void WarmInstalledApps() => _ = _openableApps.Load();
@@ -109,7 +116,11 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             "previous_window" => ReadPreviousWindow(command.Arguments),
             "focus_window" => await FocusWindowAsync(command.Arguments, command.WindowIdentity, since,
                 cancellationToken).ConfigureAwait(false),
-            "uia_snapshot" => ObserveNamed(command.Arguments, () => _uiAutomation.Observe(cancellationToken, command.ControlIdentity)),
+            // Without a named window there is nothing to check against, so it is read as usual.
+            "uia_snapshot" => ObserveNamed(command.Arguments, () =>
+                command.WindowOnly && command.Arguments.TryGetProperty("windowId", out _)
+                    ? _uiAutomation.CheckWindow(cancellationToken, command.ControlIdentity)
+                    : _uiAutomation.Observe(cancellationToken, command.ControlIdentity)),
             "uia_act" => ActOnUiAutomation(command.Arguments, since, cancellationToken),
             "window_capture" => ObserveNamed(command.Arguments, () => _windowCapture.Capture(cancellationToken,
                 command.Arguments.TryGetProperty("withText", out _)),
@@ -307,25 +318,44 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         return dispatcher.InvokeRequired ? (T)dispatcher.Invoke((Func<T>)InvokeAction)! : InvokeAction();
     }
 
-    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+    IntPtr IWindowCaptureProvider.FrontWindow => GetForegroundWindow();
+
+    public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+        TakePicture(cancellationToken, withText, heldTabs: null);
+
+    public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+        CancellationToken cancellationToken) =>
+        TakePicture(cancellationToken, withText: false, heldTabs, (width, height));
+
+    private WindowCaptureFrame TakePicture(CancellationToken cancellationToken, bool withText, Func<bool>? heldTabs,
+        (int Width, int Height)? size = null)
     {
-        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken);
+        var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken, heldTabs);
         using var picture = source;
+        // A picture only compared with is never sent: its pixels are handed over at the size asked for, unencoded.
+        if (size is { } asked)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var scaled = Scaled(picture, asked.Width, asked.Height);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return FrontFrame(handle, rect, asked.Width, asked.Height, [], lastInput, sameTabs)
+                    with { Picture = scaled };
+            }
+            catch
+            {
+                scaled.Dispose();
+                throw;
+            }
+        }
         var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
 
         byte[] png;
         for (;;)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var target = new Bitmap(targetWidth, targetHeight, PixelFormat.Format32bppArgb);
-            using (var graphics = Graphics.FromImage(target))
-            {
-                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                graphics.DrawImage(picture, 0, 0, targetWidth, targetHeight);
-            }
-            using var stream = new MemoryStream();
-            target.Save(stream, ImageFormat.Png);
-            png = stream.ToArray();
+            png = ScaledPng(picture, targetWidth, targetHeight);
             if (png.Length <= MaxCapturePngBytes) break;
             Array.Clear(png);
             targetWidth = (int)(targetWidth * 0.8);
@@ -359,7 +389,41 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var (width, height) = FrameSize(picture.Width, picture.Height);
         var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, width, height, cancellationToken),
             TitleBarHeight(handle), rect.Bottom - rect.Top, height);
-        return (FrontFrame(handle, rect, width, height, [], lastInput, sameTabs), words);
+        var png = ScaledPng(picture, width, height);
+        try
+        {
+            return (FrontFrame(handle, rect, width, height, png, lastInput, sameTabs), words);
+        }
+        catch
+        {
+            Array.Clear(png);
+            throw;
+        }
+    }
+
+    internal static Bitmap Scaled(Bitmap picture, int width, int height)
+    {
+        var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        try
+        {
+            using var graphics = Graphics.FromImage(target);
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(picture, 0, 0, width, height);
+        }
+        catch
+        {
+            target.Dispose();
+            throw;
+        }
+        return target;
+    }
+
+    internal static byte[] ScaledPng(Bitmap picture, int width, int height)
+    {
+        using var target = Scaled(picture, width, height);
+        using var stream = new MemoryStream();
+        target.Save(stream, ImageFormat.Png);
+        return stream.ToArray();
     }
 
     // The window's title bar in screen pixels from its top edge, or 0 when it has none. A menu below it is not part.
@@ -375,11 +439,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // The front window at full size as it draws itself, refused while a secret field has the focus. The caller
     // disposes the picture.
     private (IntPtr Handle, NativeRect Rect, uint LastInput, Bitmap Picture, Func<bool>? SameTabs) PictureFrontWindow(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Func<bool>? heldTabs = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (WindowsUiAutomationProvider.IsSensitiveControlFocused())
             throw new WindowCaptureRefusedException("blocked");
+        // The app can take until long after a stop to answer; another window is in front by then.
+        cancellationToken.ThrowIfCancellationRequested();
 
         var handle = GetForegroundWindow();
         if (handle == IntPtr.Zero || IsIconic(handle) || !GetWindowRect(handle, out var rect))
@@ -396,7 +462,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         try
         {
             var sameTabs = WindowCaptureExecutor.PictureWithTabs(
-                () => WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
+                () => heldTabs ?? WindowsUiAutomationProvider.HoldShownTab(handle, cancellationToken),
                 () => picture = WindowPicture.Take(handle, new Rectangle(rect.Left, rect.Top, width, height),
                         ShownWindows(), this, OwnDrawing) ??
                     throw new WindowCaptureRefusedException("failed"));
@@ -457,7 +523,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var app = ProcessName(handle) switch
         {
             "code" => "vscode",
-            "explorer" => "explorer",
             var name => name,
         };
         return new WindowCaptureFrame(
@@ -484,7 +549,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             _ => throw new WindowCaptureRefusedException("not_allowed"),
         };
         WindowCaptureExecutor.SendAt(frame, x, y,
-            WindowsUiAutomationProvider.IsSensitiveControlFocused, this,
+            () => _reads.Run(frame.Identity.Handle, WindowsUiAutomationProvider.IsSensitiveControlFocused,
+                cancellationToken), this,
             () =>
             {
                 var sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
@@ -556,11 +622,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     private object ActOnUiAutomation(JsonElement arguments, long? since, CancellationToken cancellationToken)
     {
         var snapshotId = arguments.GetProperty("snapshotId").GetString()!;
+        // The window the input is for, whose readings a stop can leave behind.
+        var shownWindow = _uiAutomation.SnapshotIdentity?.Handle ?? IntPtr.Zero;
         // Asked again right before the input: the sensitive-field check takes long enough for a tab switch.
         void StillTargeted()
         {
             RequireStillNamed(_observedWindow);
-            _uiAutomation.RequireSameTabs(snapshotId);
+            _uiAutomation.RequireSameTabs(snapshotId, cancellationToken);
             RequireNoUserInput(since);
         }
         StillTargeted();
@@ -578,7 +646,7 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
             var editor = newDocument.Editor;
             var refusal = newDocument.Written ? "written"
                 : control is not null && control != editor.ControlId ? "other_control"
-                : WhyNotBlank(editor, control is null, StillTargeted, cancellationToken);
+                : WhyNotBlank(editor, control is null, shownWindow, StillTargeted, cancellationToken);
             if (refusal is not null)
             {
                 LogNewDocument(refusal);
@@ -591,13 +659,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         object Written(string wanted)
         {
             if (newDocument is null) return new { acted = true, action = actionName };
-            if (!Shows(newDocument.Editor, wanted, cancellationToken))
+            if (!Shows(newDocument.Editor, wanted, shownWindow, cancellationToken))
             {
                 LogNewDocument("readback_mismatch");
                 return new { acted = true, action = actionName, written = false };
             }
-            // A value set whole can leave the cursor before it.
-            newDocument.Editor.CaretToEnd();
+            // A value set whole can leave the cursor before it. A stop since then moves nothing more.
+            if (!cancellationToken.IsCancellationRequested) newDocument.Editor.CaretToEnd();
             return new { acted = true, action = actionName };
         }
         if (actionName is "keys" or "type_focused")
@@ -616,7 +684,8 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 else
                 {
                     if (newDocument is null)
-                        _uiAutomation.RequireInsertion(snapshotId, actionName == "keys" && MayErase(arguments.GetProperty("keys")));
+                        _uiAutomation.RequireInsertion(snapshotId,
+                            actionName == "keys" && MayErase(arguments.GetProperty("keys")), cancellationToken);
                     Write(null);
                 }
                 return true;
@@ -662,12 +731,13 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     // A tab just opened can take a moment to have the focus or to be read to the end. A reading that does not yet
     // prove its editor empty is tried again; nothing is written without one that does.
     private string? WhyNotBlank(
-        BlankEditor editor, bool needsFocus, Action stillTargeted, CancellationToken cancellationToken)
+        BlankEditor editor, bool needsFocus, IntPtr window, Action stillTargeted, CancellationToken cancellationToken)
     {
         for (var attempt = 1; ; attempt++)
         {
-            // Focus is asked last, after the slower reading of the window.
-            var refusal = !editor.StillEmpty() ? "not_empty" : needsFocus && !editor.HasFocus() ? "no_focus" : null;
+            // Focus is asked last, after the slower reading of the window. A stop leaves either question behind.
+            var refusal = !_reads.Run(window, editor.StillEmpty, cancellationToken) ? "not_empty"
+                : needsFocus && !_reads.Run(window, editor.HasFocus, cancellationToken) ? "no_focus" : null;
             // The input's own check of the front window ran before any waiting, so it is looked at again.
             if (refusal is null)
                 return attempt == 1 || _switcher.IsInFront(_observedWindow!) ? null : "not_in_front";
@@ -678,14 +748,18 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         }
     }
 
-    private static bool Shows(BlankEditor editor, string wanted, CancellationToken cancellationToken)
+    private bool Shows(BlankEditor editor, string wanted, IntPtr window, CancellationToken cancellationToken)
     {
         // An editor adds its own last paragraph mark and keeps one kind of line break.
         static string Plain(string text) => text.ReplaceLineEndings("\n").TrimEnd('\n');
         var waited = Stopwatch.StartNew();
         do
         {
-            if (editor.Text() is { } shown && Plain(shown) == Plain(wanted)) return true;
+            string? shown;
+            // A stop ends the wait, frozen app or not: what was sent then stays unproven.
+            try { shown = _reads.Run(window, editor.Text, cancellationToken); }
+            catch (OperationCanceledException) { return false; }
+            if (shown is not null && Plain(shown) == Plain(wanted)) return true;
         }
         while (waited.Elapsed < TimeSpan.FromSeconds(1) && !cancellationToken.WaitHandle.WaitOne(50));
         return false;
@@ -1668,8 +1742,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
                 Path.Combine(programFilesX86, "Google", "Chrome", "Application", "chrome.exe"),
                 Path.Combine(local, "Google", "Chrome", "Application", "chrome.exe"),
             ],
-            "explorer" => [Path.Combine(Environment.SystemDirectory, "explorer.exe")],
-            "terminal" => [Path.Combine(local, "Microsoft", "WindowsApps", "wt.exe")],
             _ => [],
         };
         return candidates.FirstOrDefault(File.Exists);

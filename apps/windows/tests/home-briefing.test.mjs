@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { accents, dwellMs, live, parseBriefing, reselect, stepIndex } from "../src/home/home-briefing.mjs";
-import { briefingFor, createBriefingStore, createHandoff, followUpReady, followUpRef, forgetBriefing, viewOf } from "../src/home/briefing-store.mjs";
+import { briefingFor, createBriefingStore, createHandoff, followUpReady, followUpRef, forgetBriefing, forgetFollowUpOf, viewOf } from "../src/home/briefing-store.mjs";
 import { briefingStatus } from "../src/home/briefing-status.mjs";
 import { workspaceRequest } from "../electron/workspace-request.mjs";
 import * as wire from "../shared/home-briefing-wire.mjs";
@@ -762,6 +762,131 @@ test("a status read still on its way when a save starts cannot overwrite the sav
   release(); await reading;
   assert.equal(h.store.getState().status.revision, "s2");
   assert.equal(h.store.getState().status.monthlyCeilingDkk, 8);
+});
+
+test("after a refused Talk about this, a changed message is read at once and the old one is never sent again", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  const card = (revision, headline) => item("a", { revision, headline, expiresAt: far });
+  let current = card("r1", "Old words."), generated = Date.now() - 1_000, reads = 0, down = false;
+  const { store } = briefingFor("retry", async () => { reads++; if (down) throw new Error("Jarvis could not reach the server."); return feed([current], { generatedAt: instant(generated) }); });
+  await store.ensure();
+  assert.equal((await store.confirm("a")).revision, "r1");
+  current = card("r2", "New words."); generated = Date.now();
+  assert.equal((await store.confirm("a")).revision, "r1", "a young copy is not read again on its own");
+  assert.equal(reads, 1);
+
+  // The server refuses the call as stale. The page was showing the old words; the press must not send the new ones unseen.
+  forgetFollowUpOf("a");
+  assert.equal(await store.confirm("a"), null);
+  assert.equal(store.getState().items[0].headline, "New words.");
+  assert.equal((await store.confirm("a")).revision, "r2");
+  assert.equal(reads, 2, "one read after the refusal, not one per press");
+
+  // When that read fails, the refused copy is not offered again.
+  down = true; forgetFollowUpOf("a");
+  assert.equal(await store.confirm("a"), null);
+  assert.equal(await store.confirm("a"), null);
+  forgetBriefing();
+});
+
+test("a confirmed dismissal lets go of that message's follow-up, and only that one", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  let items = [item("a", { expiresAt: far }), item("b", { expiresAt: far }), item("c", { expiresAt: far })], refuse = true;
+  const { store, handoff } = briefingFor("dismissal", async operation => {
+    if (operation === "homeBriefingFeedback") {
+      if (refuse) return { refused: { status: 503 } };
+      items = items.slice(1);
+    }
+    return feed(items);
+  });
+  await store.ensure();
+  handoff.begin(items[0]);
+  await store.act("a", "dismiss");
+  assert.equal(followUpRef("dismissal")?.id, "a", "an unconfirmed dismissal keeps it");
+  refuse = false;
+  await store.act("a", "dismiss");
+  assert.equal(followUpRef("dismissal"), null);
+
+  handoff.begin(items[1]);
+  await store.act("b", "dismiss");
+  assert.equal(followUpRef("dismissal")?.id, "c", "another message's dismissal keeps it");
+  forgetBriefing();
+});
+
+test("a refusal that lands during a read gets one fresh read for a page on screen, and none without one or during a hold", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  const card = revision => item("a", { revision, expiresAt: far });
+  let current = card("r1"), generated = Date.now() - 10_000, reads = 0, release = null, slow = false, refusal = null;
+  const { store } = briefingFor("in-flight", () => {
+    reads++;
+    if (refusal) return Promise.resolve(refusal);
+    const answer = feed([current], { generatedAt: instant(generated) });
+    return slow ? new Promise(done => { release = () => done(answer); }) : Promise.resolve(answer);
+  });
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(done => setImmediate(done)); };
+  await store.ensure();
+  const overtaken = async revision => {
+    slow = true; const old = store.retry(); await settle();
+    slow = false; current = card(revision); generated += 1_000; forgetFollowUpOf("a");
+    return old;
+  };
+
+  // No page on screen: the refusal reads nothing; the next look waits for the dropped read, then reads once.
+  let old = overtaken("r2"); await settle();
+  assert.equal(reads, 2);
+  const reopened = Promise.all([store.ensure(), store.ensure()]);
+  release(); await old; await reopened;
+  assert.deepEqual([reads, store.getState().items[0].revision], [3, "r2"]);
+
+  // A page on screen gets it without another visit, once.
+  const leave = store.subscribe(() => {});
+  old = overtaken("r3"); await settle();
+  release(); await old; await settle();
+  assert.deepEqual([reads, store.getState().items[0].revision], [5, "r3"]);
+  await store.ensure();
+  assert.equal(reads, 5);
+
+  // A named wait holds the read, and a failed read is not repeated.
+  refusal = { refused: { status: 429, retryAfterSeconds: 60 } };
+  forgetFollowUpOf("a"); await settle();
+  forgetFollowUpOf("a"); await store.ensure(); await settle();
+  assert.equal(reads, 6);
+  leave();
+  forgetBriefing();
+});
+
+test("a successful read that no longer has the chosen message marks it, and keeps the reference so words never go without it", async () => {
+  const far = new Date(Date.now() + 3_600_000).toISOString();
+  const card = (id, extra) => item(id, { expiresAt: far, ...extra });
+  let items = [card("a"), card("b")], generated = Date.now() - 10_000, offline = false, reads = 0;
+  const { store, handoff } = briefingFor("elsewhere", async () => {
+    reads++;
+    if (offline) throw new Error("Jarvis could not reach the server.");
+    return feed(items, { generatedAt: instant(generated += 1_000) });
+  });
+  await store.ensure();
+  handoff.begin(card("a"));
+  const chosen = handoff.get();
+  await store.retry();
+  assert.equal(handoff.get(), chosen, "an unchanged feed changes nothing");
+
+  items = [card("b")];
+  offline = true; await store.retry();
+  assert.equal(handoff.get().changed, undefined, "offline says nothing about it");
+  offline = false; await store.retry();
+  assert.equal(handoff.get().changed, true, "dismissed on another device");
+  assert.deepEqual(followUpRef("elsewhere"), { id: "a", revision: "r1" });
+
+  handoff.begin(card("b"));
+  await store.retry();
+  assert.equal(handoff.get().changed, undefined, "a newer selection is unaffected");
+  items = [card("b", { revision: "r2", headline: "It is raining again." })];
+  await store.retry();
+  assert.deepEqual([handoff.get().changed, handoff.get().revision], [true, "r1"], "other words are not adopted");
+  items = []; await store.retry();
+  assert.equal(handoff.get().changed, true, "an empty feed is an answer too");
+  assert.equal(reads, 7, "marking reads nothing of its own");
+  forgetBriefing();
 });
 
 test("each owner has their own briefing and handoff, and a result for a replaced owner is dropped", async () => {

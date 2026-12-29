@@ -233,7 +233,8 @@ export function HomeView({ beside, account, appearance, library, chat, reduced, 
         onChat={() => navigate("chat")} onVoice={talkAbout} />;
       case "activity": return <ActivityWidget account={account} today={today} period={item.view as Period} setPeriod={set} openHealth={openHealth} openTargets={() => navigate("settings")} onDayRows={setDayRows} />;
       case "calendar": return <CalendarWidget account={account} today={today} view={item.view as "agenda"} setView={set} tasks={library.tasks.items} openCalendar={() => navigate("calendar")} />;
-      case "tasks": return <TasksWidget library={library} today={today} scope={item.view as Scope} setScope={set} inspect={records.inspectTask} create={title => records.createRecord("tasks", undefined, item.view as Scope, title)} />;
+      case "tasks": return <TasksWidget library={library} today={today} scope={item.view as Scope} setScope={set} inspect={records.inspectTask} create={title => records.createRecord("tasks", undefined, item.view as Scope, title)}
+        openAll={() => { library.setScope(item.view as Scope); library.tasks.setQuery(""); library.tasks.close(); navigate("tasks"); }} />;
       case "notes": return <NotesWidget account={account} library={library} today={today} inspect={records.inspectNote} create={() => records.createRecord("notes")} openNotes={() => navigate("notes")} />;
       case "mail": return <MailWidget account={account} view={item.view} setView={set}
         open={thread => { openMailWith({ thread: { threadId: thread.threadId, messageId: thread.messageId } }); navigate("mail"); }}

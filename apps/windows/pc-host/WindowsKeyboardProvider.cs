@@ -28,10 +28,13 @@ public sealed class WindowsKeyboardProvider : IKeyboardProvider
         Func<NativeInput[], uint> send) =>
         (_foreground, _identify, _sensitive, _send) = (foreground, identify, sensitive, send);
 
+    // Asking the focused app about its field waits for it, so a stop leaves that question behind.
+    internal StoppableReads Reads { get; init; } = new();
+
     public bool IsSensitiveFieldFocused(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return _sensitive();
+        return Reads.Run(_foreground(), _sensitive, cancellationToken);
     }
 
     private static bool FocusedFieldIsSensitive()

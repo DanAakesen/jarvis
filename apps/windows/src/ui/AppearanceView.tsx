@@ -29,7 +29,6 @@ const what:Record<string,string>={
   motion:"Full: as designed. Calm: slower, and nothing drifts or slides in. Reduced: no animation.",
   "background-motion":"A fine dot grid drifting slowly behind the panels.",
   "opening-screen":"Open Jarvis with the orb before the first page.",
-  backdrop:"Dots is the designed page. A colour or a picture follows you to your other devices.",
 };
 /** The app icon in a theme's colour: the orb at rest, drawn by the same code as the live orb, on the dark tile of the icon. */
 function ThemeIcon({colour, size}: {colour: unknown; size: number}) {

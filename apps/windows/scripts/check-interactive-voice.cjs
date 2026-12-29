@@ -135,8 +135,6 @@ app.whenReady().then(async()=>{
     },
     async until(read,label){for(let i=0;i<100;i++){if(await read())return;await sleep(100);}throw Error("Timed out: "+label);},
     async press(label,scope){await h.until(()=>p("click",label,scope),"press "+label);await sleep(150);},
-    send:(name,data)=>queue.push(name,data),
-    close:()=>queue.close(),
   };
   try{await scenario(h);}catch(error){failures.push(String(error?.stack||error));}
   console.log(passed.map(x=>"ok   "+x).join("\n"));

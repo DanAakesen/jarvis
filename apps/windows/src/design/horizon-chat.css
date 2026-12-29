@@ -264,10 +264,6 @@
   }
 
   /* The header tools keep their names for assistive technology and show only their icons. */
-  .jv .jv-ic-tools .jv-btn > span {
-    display: none;
-  }
-
   .jv.jv-chat > .jv-pagehead:has(.jv-ic-tools) .jv-chatsearch input {
     text-overflow: ellipsis;
   }

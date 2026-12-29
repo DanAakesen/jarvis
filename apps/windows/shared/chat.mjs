@@ -1,4 +1,3 @@
-// UI preview only. No provider, microphone, audio playback or external action.
 import { replyUnavailableNotice } from "./voice-text-wire.mjs";
 /** @typedef {{key: string, executor: "lookup" | "provider", tool: string, phase: "running" | "unknown", stoppable: boolean, note?: string, effect?: "stopped" | "not_stopped"}} LiveWorkRow */
 /** @typedef {{source: "camera" | "screen", label: string, state: "running" | "stopped" | "revoked"}} LiveShareState */

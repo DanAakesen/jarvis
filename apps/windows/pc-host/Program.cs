@@ -13,6 +13,7 @@ namespace Jarvis.PcHost;
 //                                                        order, except that app opens and web pages start
 //                                                        together, and clipboard and volume do not wait for them.
 //                                                        "windowIdentity": true asks for window ids in results,
+//                                                        "windowOnly": true on a named uia_snapshot for no controls,
 //                                                        "userInput": true for a count of Dan's own keyboard and
 //                                                        mouse use, and "inputSince": <count> refuses the command
 //                                                        with "user_input" once that count has changed
@@ -74,11 +75,10 @@ sealed class HostContext : ApplicationContext
         _dispatcher.CreateControl();
         _ = _dispatcher.Handle;
         _cancellations = new CommandCancellations(_stopping.Token);
-        var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider());
+        _commands = new WindowsCommandExecutor(null, _dispatcher, _userInput.Counter);
         _browser = new BrowserExecutor(() => _chrome, WindowsCommandExecutor.ReadActiveWindowTitle,
-            extensionPort: _extension, keyboardExecutor: keyboard,
+            extensionPort: _extension, keyboardExecutor: _commands.Keyboard,
             focusedWindow: WindowsCommandExecutor.IdentifyForeground);
-        _commands = new WindowsCommandExecutor(keyboard, _dispatcher, _userInput.Counter);
         // Which windows Dan had in front, noted as it happens (EVENT_SYSTEM_FOREGROUND), starting with this one.
         _foregroundChanged = (_, _, window, _, _, _, _) =>
         {

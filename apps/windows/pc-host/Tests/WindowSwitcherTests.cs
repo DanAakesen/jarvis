@@ -1473,7 +1473,7 @@ public sealed partial class WindowSwitcherTests
 
     private sealed class FakePointDesktop : IPointDesktop
     {
-        private static readonly WindowIdentity Target = new(7, 70, 1);
+        public WindowIdentity Target { get; set; } = new(7, 70, 1);
         private (int X, int Y) _cursor;
 
         public IntPtr Foreground { get; set; } = 7;
@@ -2026,8 +2026,269 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Fact]
-    public void ShownTab_InAWindowWithoutTabs_HoldsNothing() => Assert.Null(
-        ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), new Element(children: [new()]), default));
+    public void ShownTab_InAWindowWithoutTabs_HoldsNothing()
+    {
+        Assert.Null(ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), new Element(children: [new()]), default));
+        // A tab list that cannot say what is selected, and has no tabs to ask, holds nothing either.
+        Assert.Null(ShownTab.Hold(new FakeTabbedWindow(() => "Editor"),
+            new Element(children: [new() { IsTabList = true }]), default));
+    }
+
+    // A tab list as .NET Windows Forms has it: only the page showing is among its children, and only the list
+    // itself says which tab that is.
+    private sealed class PagedTabs
+    {
+        public readonly Element First = new() { IsTab = true }, Second = new() { IsTab = true };
+
+        public PagedTabs(int controls = 1)
+        {
+            Selected = First;
+            Element page = new(children: [.. Enumerable.Range(0, controls).Select(_ => new Element())]);
+            Root = new(children:
+            [
+                new(children: [page])
+                {
+                    IsTabList = true,
+                    Selection = () => Gone ? throw new InvalidOperationException("The element is gone.") : [Selected],
+                },
+            ]);
+        }
+
+        public Element Root { get; }
+        public Element Selected { get; set; }
+        public bool Gone { get; set; }
+    }
+
+    [Theory]
+    [InlineData("unchanged", 1, true)]
+    [InlineData("switched", 1, false)]
+    [InlineData("switched back", 1, true)]
+    // A title of its own changes nothing where the tab list says which tab shows.
+    [InlineData("retitled", 1, true)]
+    [InlineData("gone", 1, false)]
+    // Too much to read to the end: the title is held as before, and the list as well.
+    [InlineData("switched", 600, false)]
+    [InlineData("retitled", 600, false)]
+    public void ShownTab_WhenOnlyTheTabListSaysWhichTabShows_HoldsThat(string change, int controls, bool same)
+    {
+        var tabs = new PagedTabs(controls);
+        var title = "Editor";
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => title), tabs.Root, default)!;
+        Assert.True(held());
+
+        if (change is "switched" or "switched back") tabs.Selected = tabs.Second;
+        if (change == "switched back") tabs.Selected = tabs.First;
+        if (change == "retitled") title = "Editor - 2";
+        if (change == "gone") tabs.Gone = true;
+
+        Assert.Equal(same, held());
+    }
+
+    [Fact]
+    public void ShownTab_WhenTheTabListCannotSay_StillHoldsItsTabs()
+    {
+        var first = new Element { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        Element root = new(children:
+        [
+            new(children: [first, second])
+            {
+                IsTabList = true,
+                Selection = () => throw new InvalidOperationException("This list cannot say."),
+            },
+        ]);
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), root, default)!;
+        Assert.True(held());
+
+        first.Selected = false;
+        second.Selected = true;
+
+        Assert.False(held());
+    }
+
+    // .NET Framework lists a page only inside its tab, where the search does not go.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void ShownTab_ATabControlTheSearchDoesNotReach_IsHeldByItsWindow(bool outOfTime, bool switched)
+    {
+        var first = new Element { IsTab = true };
+        var second = new Element { IsTab = true };
+        var shown = first;
+        var inner = new Element(children: [first, second]) { IsTabList = true, Selection = () => [shown] };
+        var page = new Element(children: [inner]);
+        var outer = new Element(children: [page]) { IsTab = true, Selected = true };
+        Element root = new(children:
+            [new(children: [outer]) { IsTabList = true, IsWindow = true, Selection = () => [outer] }]);
+        var window = new FakeTabbedWindow(() => "Editor") { OutOfTime = outOfTime, Windows = [inner] };
+        var held = ShownTab.Hold(window, root, default)!;
+
+        if (switched) shown = second;
+
+        Assert.Equal(!switched, held());
+    }
+
+    // WPF has the page inside the shown tab and no window for it.
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("inner switched", false)]
+    [InlineData("deeper switched", false)]
+    [InlineData("outer switched", false)]
+    public void ShownTab_TabControlsInsideTheShownPage_AreHeld(string change, bool same)
+    {
+        var deep = new Element { IsTab = true };
+        var deeper = new Element { IsTab = true };
+        var deepShown = deep;
+        var deepest = new Element(children: [deep, deeper]) { IsTabList = true, Selection = () => [deepShown] };
+        var first = new Element(children: [new(children: [deepest])]) { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        var innerShown = first;
+        var inner = new Element(children: [first, second]) { IsTabList = true, Selection = () => [innerShown] };
+        var outer = new Element(children: [new(), new(children: [inner])]) { IsTab = true, Selected = true };
+        var other = new Element { IsTab = true };
+        var outerShown = outer;
+        Element root = new(children:
+            [new(children: [outer, other]) { IsTabList = true, Selection = () => [outerShown] }]);
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor"), root, default)!;
+
+        if (change == "inner switched") innerShown = second;
+        if (change == "deeper switched") deepShown = deeper;
+        if (change == "outer switched") outerShown = other;
+
+        Assert.Equal(same, held());
+    }
+
+    [Fact]
+    public void ShownTab_WhenAPageCannotBeAskedInTime_HoldsTheTitle()
+    {
+        var tab = new Element { IsTab = true, Selected = true };
+        Element root = new(children: [new(children: [tab]) { IsTabList = true }]);
+        var title = "Editor";
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => title) { SlowPages = true }, root, default)!;
+
+        title = "Editor - 2";
+
+        Assert.False(held());
+    }
+
+    [Fact]
+    public void ShownTab_ATabListThatFailedToReadIsReadWhereItIsMetAgain()
+    {
+        var first = new Element { IsTab = true, Selected = true };
+        var second = new Element { IsTab = true };
+        var shown = first;
+        var reads = 0;
+        var list = new Element(children: [first, second])
+        {
+            IsTabList = true,
+            Selection = () => reads++ == 0 ? throw new InvalidOperationException("Not yet.") : [shown],
+        };
+        var held = ShownTab.Hold(
+            new FakeTabbedWindow(() => "Editor") { Windows = [list] }, new Element(children: [list]), default)!;
+        Assert.True(held());
+
+        shown = second;
+
+        Assert.False(held());
+    }
+
+    [Theory]
+    // Out of time already, so listing the whole desktop for a zero handle would show as not all read.
+    [InlineData("no window", true)]
+    [InlineData("desktop", false)]
+    public void TabWindows_AreOnlySoughtInsideAGivenWindowAndInTime(string root, bool all)
+    {
+        var (handles, read) = WindowsUiAutomationProvider.TabWindows(
+            root == "no window" ? IntPtr.Zero : GetDesktopWindow(), () => true, default);
+
+        Assert.Empty(handles);
+        Assert.Equal(all, read);
+    }
+
+    [Fact]
+    public void TabWindows_StopsWhenCancelled()
+    {
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() =>
+            WindowsUiAutomationProvider.TabWindows(GetDesktopWindow(), () => false, stop.Token));
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetDesktopWindow();
+
+    [Fact]
+    public void ShownTab_ATabControlFoundByItsWindowAndBySearch_IsReadOnce()
+    {
+        var reads = 0;
+        var tab = new Element { IsTab = true, Selected = true };
+        var list = new Element(children: [tab]) { IsTabList = true, Selection = () => { reads++; return [tab]; } };
+        var held = ShownTab.Hold(
+            new FakeTabbedWindow(() => "Editor") { Windows = [list] }, new Element(children: [list]), default)!;
+        Assert.Equal(1, reads);
+
+        Assert.True(held());
+        Assert.Equal(2, reads);
+    }
+
+    [Fact]
+    public void ShownTab_WhenTheTabWindowsCannotBeListed_StillHoldsWhatItSearches()
+    {
+        var tab = new Element { IsTab = true, Selected = true };
+        Element root = new(children: [new(children: [tab]) { IsTabList = true }]);
+        var gone = Enumerable.Range(0, 1)
+            .Select<int, Element>(_ => throw new InvalidOperationException("The window is gone."));
+        var held = ShownTab.Hold(new FakeTabbedWindow(() => "Editor") { Windows = gone }, root, default)!;
+
+        tab.Selected = false;
+
+        Assert.False(held());
+    }
+
+    [Theory]
+    [InlineData("click_point")]
+    [InlineData("keys")]
+    [InlineData("type_focused")]
+    [InlineData("type")]
+    public async Task Input_GoesOnlyToTheTabItWasChosenOn_WhenTwoTabsLookAlike(string action)
+    {
+        var editor = _desktop.Add(7, "Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var tabs = new PagedTabs();
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { Tabs = tabs.Root };
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, input.Sensitive,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input);
+        var point = action == "click_point";
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        async Task<string> Observe() =>
+            (await Run(point ? "window_capture" : "uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        Task<JsonElement> Act(string snapshotId) => action switch
+        {
+            "click_point" => Run(action, new { snapshotId, x = 10, y = 20, confirmed = false }),
+            "keys" => Run("uia_act",
+                new { snapshotId, action, keys = new[] { "Enter" }, closeIntent = false, confirmed = false }),
+            "type" => Run("uia_act", new { snapshotId, action, elementIndex = 0, text = "hi", confirmed = false }),
+            _ => Run("uia_act", new { snapshotId, action, text = "hi" }),
+        };
+
+        await Act(await Observe());
+        Assert.Equal(1, sent);
+
+        var observed = await Observe();
+        tabs.Selected = tabs.Second;
+
+        Assert.Equal("stale", await Refusal(() => Act(observed)));
+        Assert.Equal(1, sent);
+    }
 
     // A native element of a window: a tab, a tab strip, a page or whatever holds them.
     private sealed class Element(bool isDocument = false, params Element[] children)
@@ -2044,6 +2305,10 @@ public sealed partial class WindowSwitcherTests
         public bool Closed { get; set; }
         public bool IsTab { get; init; }
         public bool IsTabList { get; init; }
+        // A tab control that is a window of its own, as in .NET Framework.
+        public bool IsWindow { get; init; }
+        // What a tab list says is selected, when it says anything.
+        public Func<Element[]>? Selection { get; init; }
         // Set for a "new tab" button: what pressing it does.
         public Action? Pressed { get; init; }
         public string Text { get; set; } = "";
@@ -2095,7 +2360,22 @@ public sealed partial class WindowSwitcherTests
         public IEnumerable<Element> Children(Element element) => element.Children;
         public TabElement Kind(Element element) => element.Kind;
         public bool IsSelected(Element element) => element.Selected;
+        public Func<string>? Selection(Element element) => element.Selection is { } selected
+            ? () => string.Join(',', selected().Select(item => item.Id))
+            : null;
         public string Identify(Element element) => element.Id;
+        public IEnumerable<Element> Windows { get; init; } = [];
+        public (IEnumerable<Element> Lists, bool All) TabListWindows(CancellationToken cancellationToken) =>
+            (Windows, true);
+        // Set when the page inside a tab cannot be asked in time.
+        public bool SlowPages { get; init; }
+        public (IEnumerable<Element> Lists, bool All) TabListsIn(
+            Element tabList, Element tab, CancellationToken cancellationToken) =>
+            SlowPages ? ([], false)
+            : tabList.IsWindow ? ([], true)
+            : (Inside(tab).Where(element => element.IsTabList), true);
+        private static IEnumerable<Element> Inside(Element element) =>
+            element.Children.SelectMany(child => Inside(child).Prepend(child));
     }
 
     // Notepad's window: its tabs, the "new tab" button and the one editor in sight, which shows the selected tab.
@@ -2154,7 +2434,7 @@ public sealed partial class WindowSwitcherTests
 
     private (WindowsCommandExecutor Executor, Func<string, object, Task<JsonElement>> Run) NotepadHost(
         Func<IntPtr, TabbedEditor?> editor, Action start, Action? send = null, Func<bool>? sensitive = null,
-        Action<SyntheticInput>? provided = null)
+        Action<SyntheticInput>? provided = null, Action? reading = null)
     {
         var input = new SyntheticInput(_desktop, sensitive ?? (() => false), send ?? (() => { }))
         {
@@ -2177,7 +2457,11 @@ public sealed partial class WindowSwitcherTests
             {
                 var window = editor(handle);
                 return BlankTabs.OpenAsync(
-                    () => new FakeTabbedWindow(() => "Untitled - Notepad") { OutOfTime = window?.Unreadable == true },
+                    () =>
+                    {
+                        reading?.Invoke();
+                        return new FakeTabbedWindow(() => "Untitled - Notepad") { OutOfTime = window?.Unreadable == true };
+                    },
                     window?.Root ?? new Element(), _ => Task.CompletedTask, cancellationToken);
             });
         return (executor, async (command, arguments) => JsonSerializer.SerializeToElement(
@@ -2509,6 +2793,7 @@ public sealed partial class WindowSwitcherTests
     {
         CommandRefusedException refused => refused.Code,
         UiAutomationRefusedException refused => refused.Code,
+        WindowCaptureRefusedException refused => refused.Code,
         var other => other?.ToString(),
     };
 
@@ -2559,6 +2844,11 @@ public sealed partial class WindowSwitcherTests
 
         public Func<bool> Sensitive => sensitive;
 
+        public IntPtr FrontWindow => desktop.Foreground;
+
+        // What happens while the tabs held with a picture are read again.
+        public Action? TabCheck { get; set; }
+
         public List<string?> Values { get; } = [];
 
         public Action<IntPtr, string>? Typed { get; set; }
@@ -2566,13 +2856,31 @@ public sealed partial class WindowSwitcherTests
         // The window a reading binds to; the real providers take whichever is in front at that moment.
         public WindowIdentity Seen { get; set; } = Editor;
 
-        public string Application { get; init; } = "code";
+        public string Application { get; set; } = "code";
 
         // The window's elements, when the test gives it a tab strip.
         public Element? Tabs { get; init; }
 
-        public UiAutomationView? Observe(CancellationToken cancellationToken) => new(Application, "7",
-            [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
+        public int Readings { get; private set; }
+        public int Checks { get; private set; }
+
+        public UiAutomationView? Observe(CancellationToken cancellationToken)
+        {
+            Readings++;
+            WhileRead();
+            return new(Application, "7",
+                [new UiAutomationControl("1", "edit", "Editor", true, false, false, false, true, false)], Seen);
+        }
+
+        public UiAutomationView? ObserveWindow(CancellationToken cancellationToken)
+        {
+            Checks++;
+            WhileRead();
+            return new(Application, "7", [], Seen);
+        }
+
+        // What happens while the app is asked for its controls.
+        public Action WhileRead { get; set; } = () => { };
 
         public UiAutomationView? ObserveForInput(CancellationToken cancellationToken) =>
             Observe(cancellationToken)! with { SameTabs = HoldTabs(cancellationToken) };
@@ -2580,12 +2888,19 @@ public sealed partial class WindowSwitcherTests
         // What happens to the window between the reading of its tabs and the end of its picture.
         public Action WhilePictured { get; init; } = () => { };
 
-        private Func<bool>? HoldTabs(CancellationToken cancellationToken) => Tabs is null ? null : ShownTab.Hold(
-            new FakeTabbedWindow(() => desktop.Describe(Editor.Handle)?.Title ?? "")
-            {
-                IsChromium = Application == "chrome",
-            },
-            Tabs, cancellationToken);
+        // How often the window was searched for its tabs.
+        public int Searches { get; private set; }
+
+        private Func<bool>? HoldTabs(CancellationToken cancellationToken)
+        {
+            Searches++;
+            return Tabs is null ? null : ShownTab.Hold(
+                new FakeTabbedWindow(() => desktop.Describe(Editor.Handle)?.Title ?? "")
+                {
+                    IsChromium = Application == "chrome",
+                },
+                Tabs, cancellationToken);
+        }
 
         public void Act(UiAutomationControl control, UiAutomationAction action, string? value,
             WindowIdentity target, CancellationToken cancellationToken, Action? stillTargeted = null)
@@ -2607,15 +2922,38 @@ public sealed partial class WindowSwitcherTests
         public bool Selection { get; set; }
         // Where the written field sits, for the tests that run the real provider's Notepad rule.
         internal FieldPlace? Field { get; set; }
-        public bool HasSelection() => Selection && Field?.IsFileNameBox != true;
+        // What happens while the app is asked what its field holds.
+        public Action<string> Asked { get; set; } = _ => { };
+        public bool HasSelection()
+        {
+            Asked("selection");
+            return Selection && Field?.IsFileNameBox != true;
+        }
         public string CurrentText { get; set; } = "";
-        public bool HasExactValue(UiAutomationControl control, string expectedHash) =>
-            !Selection && HashOf(CurrentText) == expectedHash;
+        public bool HasExactValue(UiAutomationControl control, string expectedHash)
+        {
+            Asked("exact value");
+            return !Selection && HashOf(CurrentText) == expectedHash;
+        }
         public bool ExistingText { get; set; }
-        public bool HoldsText(UiAutomationControl control) => Field is { } field
-            ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
-            : ExistingText || Selection;
-        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false)
+        public bool HoldsText(UiAutomationControl control)
+        {
+            Asked("holds text");
+            return Field is { } field
+                ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
+                : ExistingText || Selection;
+        }
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+            Picture(() => HoldTabs(cancellationToken), withText);
+
+        public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+            CancellationToken cancellationToken) =>
+            Picture(() => heldTabs ?? HoldTabs(cancellationToken), withText: false);
+
+        // Every picture's bytes handed out, to see that they are cleared.
+        public List<byte[]> Pictures { get; } = [];
+
+        private WindowCaptureFrame Picture(Func<Func<bool>?> holdTabs, bool withText)
         {
             using var picture = new Bitmap(400, 300);
             using var png = new MemoryStream();
@@ -2623,8 +2961,17 @@ public sealed partial class WindowSwitcherTests
             picture.SetPixel(399, 299, Icon);
             picture.SetPixel(320, 55, Clock);
             picture.Save(png, ImageFormat.Png);
-            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
-                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured), _pointer.LastInput,
+            // The window and its picture are fixed before the app is asked for anything that can take long.
+            var (seen, bytes) = (Seen, png.ToArray());
+            Pictures.Add(bytes);
+            var held = WindowCaptureExecutor.PictureWithTabs(holdTabs, WhilePictured);
+            if (TabCheck is { } check)
+            {
+                var tabs = held;
+                held = () => { check(); return tabs?.Invoke() != false; };
+            }
+            return new WindowCaptureFrame(Application, seen.Handle.ToString(), 100, 200, 800, 600, 400, 300,
+                bytes, seen, held, _pointer.LastInput,
                 withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
                     new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
                 withText && DuplicateLabels ? [new("7", 0, 5, 15, 10, 10), new("7", 1, 45, 15, 10, 10)] : null);
@@ -2637,11 +2984,16 @@ public sealed partial class WindowSwitcherTests
         // Dan's mouse and keyboard, as the pointer checks read them.
         public void UseMouse() => _pointer.LastInput++;
 
+        // Another window comes to the front, to be read and clicked.
+        public void Front(WindowIdentity window)
+        {
+            Seen = _pointer.Target = window;
+            _pointer.Foreground = window.Handle;
+            _pointer.Hit = () => window.Handle;
+        }
+
         public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
-            CancellationToken cancellationToken) => (new WindowCaptureFrame(
-                Application, "7", 100, 200, 800, 600, 400, 300, [], Seen,
-                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
-                _pointer.LastInput),
+            CancellationToken cancellationToken) => (Picture(() => HoldTabs(cancellationToken), withText: false),
             [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
     }
 
@@ -2851,6 +3203,50 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Theory]
+    [InlineData("nothing", 1, null)]
+    [InlineData("switched before the click", 1, "stale")]
+    [InlineData("switched back during the second picture", 1, "stale")]
+    [InlineData("switched during the second picture", 1, "stale")]
+    [InlineData("stopped during the second picture", 1, null)]
+    // Nothing was held, so the window is looked at again as before.
+    [InlineData("no tabs", 2, null)]
+    public async Task VisionClick_ChecksItsSecondPictureAgainstTheTabsTheFirstOneHeld(
+        string change, int searches, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        Element first = new() { IsTab = true, Selected = true }, second = new() { IsTab = true };
+        var sent = 0;
+        var during = () => { };
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Tabs = change == "no tabs" ? null : new(children: [first, second]), Application = "chrome",
+            WhilePictured = () => during(),
+        };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        using var stop = new CancellationTokenSource();
+        Task<object> Run(string command, object arguments) => executor.ExecuteAsync(
+            new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop.Token);
+        var snapshotId = JsonSerializer.SerializeToElement(await Run("window_capture", new { withText = true }))
+            .GetProperty("SnapshotId").GetString();
+        void Switch() => (first.Selected, second.Selected) = (false, true);
+        if (change == "switched before the click") Switch();
+        else if (change == "switched back during the second picture")
+        {
+            Switch();
+            during = () => (first.Selected, second.Selected) = (true, false);
+        }
+        else if (change == "switched during the second picture") during = Switch;
+        else if (change == "stopped during the second picture") during = stop.Cancel;
+
+        var ended = await Record.ExceptionAsync(
+            () => Run("click_point", new { snapshotId, x = 10, y = 20, confirmed = false }));
+
+        if (change == "stopped during the second picture") Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as WindowCaptureRefusedException)?.Code);
+        Assert.Equal((searches, ended is null ? 1 : 0), (input.Searches, sent));
+    }
+
+    [Theory]
     [InlineData("icons")]
     [InlineData("edge swapped")]
     [InlineData("edge unchanged")]
@@ -2888,6 +3284,428 @@ public sealed partial class WindowSwitcherTests
         else input.Icon = Color.Red;
         Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
         Assert.Equal(0, sent);
+    }
+
+    // Whatever was read of the window, a later click is compared with that picture.
+    [Theory]
+    [InlineData("window_capture", "unchanged", null)]
+    [InlineData("window_capture", "replaced", "stale")]
+    [InlineData("window_capture", "elsewhere", null)]
+    [InlineData("window_capture with text", "unchanged", null)]
+    [InlineData("window_capture with text", "replaced", "stale")]
+    [InlineData("window_capture with text", "elsewhere", null)]
+    [InlineData("window_text", "unchanged", null)]
+    [InlineData("window_text", "replaced", "stale")]
+    [InlineData("window_text", "elsewhere", null)]
+    [InlineData("window_text", "stopped", "cancelled")]
+    public async Task ClickPoint_IsRefusedOnceWhatWasReadThereIsReplaced(string read, string change, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        using var stop = new CancellationTokenSource();
+        var during = () => { };
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { WhilePictured = () => during() };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), stop.Token));
+        var picture = read == "window_text"
+            ? await Run("window_text", new { })
+            : await Run("window_capture", read.EndsWith("text") ? new { withText = true } : new { });
+        var snapshotId = picture.GetProperty("SnapshotId").GetString();
+        if (change == "replaced") input.Icon = Color.Red;
+        if (change == "elsewhere") input.Clock = Color.Red;
+        if (change == "stopped") during = stop.Cancel;
+
+        var ended = await Record.ExceptionAsync(
+            () => Run("click_point", new { snapshotId, x = 10, y = 20, confirmed = false }));
+
+        if (refusal == "cancelled") Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as WindowCaptureRefusedException)?.Code);
+        Assert.Equal(refusal is null ? 1 : 0, sent);
+        // Neither picture is kept, however the click ended. A stopped one is let go by the thread still reading it.
+        Assert.Equal(2, input.Pictures.Count);
+        Assert.True(SpinWait.SpinUntil(() => input.Pictures.All(bytes => bytes.All(value => value == 0)),
+            TimeSpan.FromSeconds(5)));
+    }
+
+    // A frozen app is read only to look: Stop ends the command, the next window is served, and what the frozen one
+    // says later publishes and sends nothing.
+    [Theory]
+    [InlineData("picture")]
+    [InlineData("words")]
+    [InlineData("comparison")]
+    [InlineData("before input")]
+    public async Task StopLeavesAFrozenAppsPictureOrTabCheckBehind(string stalled)
+    {
+        var frozenApp = _desktop.Add(7, "Frozen", "editor", processId: 70);
+        var healthy = _desktop.Add(8, "Healthy", "editor", processId: 80);
+        _desktop.Foreground = frozenApp;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var left = new ManualResetEventSlim();
+        var frozen = false;
+        void Stall()
+        {
+            if (!Volatile.Read(ref frozen)) return;
+            entered.Set();
+            release.Wait();
+            left.Set();
+        }
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            WhilePictured = () => { if (stalled != "before input") Stall(); },
+        };
+        if (stalled == "before input") input.TabCheck = Stall;
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments, CancellationToken stop = default) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+                new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop));
+        Task<JsonElement> Point(string command, JsonElement read, CancellationToken stop = default) => Run(command,
+            command == "click_point"
+                ? new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, confirmed = false }
+                : new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, direction = "down" },
+            stop);
+        // The command runs away from the test's thread, as the frozen app would hold it.
+        async Task Stopped(Func<CancellationToken, Task<JsonElement>> command)
+        {
+            using var stop = new CancellationTokenSource();
+            var running = Task.Run(() => command(stop.Token));
+            if (!entered.IsSet) Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            stop.CancelAfter(50);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        var earlier = stalled is "comparison" or "before input" ? await Run("window_capture", new { }) : default;
+        frozen = true;
+        if (stalled == "comparison") await Stopped(stop => Point("click_point", earlier, stop));
+        else if (stalled == "before input") await Stopped(stop => Point("scroll_point", earlier, stop));
+        else
+        {
+            var read = stalled == "words" ? "window_text" : "window_capture";
+            await Stopped(stop => Run(read, new { }, stop));
+            // Asked again while still frozen, it is waited for, not read a second time.
+            var readings = input.Pictures.Count;
+            await Stopped(stop => Run(read, new { }, stop));
+            Assert.Equal(readings, input.Pictures.Count);
+        }
+        frozen = false;
+
+        _desktop.Foreground = healthy;
+        input.Front(_desktop.Describe(healthy)!.Identity);
+        await Point("click_point", await Run("window_capture", new { }));
+        var next = await Run("window_capture", new { });
+        release.Set();
+        Assert.True(left.Wait(TimeSpan.FromSeconds(5)));
+        Assert.True(SpinWait.SpinUntil(() => input.Pictures.All(bytes => bytes.All(value => value == 0)),
+            TimeSpan.FromSeconds(5)));
+        await Point("click_point", next);
+
+        // Only the healthy window's two clicks.
+        Assert.Equal(2, sent);
+    }
+
+    // Every channel random, with fully transparent pixels that still carry colour among them.
+    private static Bitmap Noise(int width, int height)
+    {
+        var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        var data = bitmap.LockBits(new Rectangle(System.Drawing.Point.Empty, bitmap.Size), ImageLockMode.WriteOnly,
+            PixelFormat.Format32bppArgb);
+        var bytes = new byte[data.Stride * height];
+        new Random(width * 31 + height).NextBytes(bytes);
+        for (var alpha = 3; alpha < bytes.Length; alpha += 20) bytes[alpha] = 0;
+        Marshal.Copy(bytes, 0, data.Scan0, bytes.Length);
+        bitmap.UnlockBits(data);
+        return bitmap;
+    }
+
+    private static byte[] Pixels(Bitmap bitmap)
+    {
+        var data = bitmap.LockBits(new Rectangle(System.Drawing.Point.Empty, bitmap.Size), ImageLockMode.ReadOnly,
+            PixelFormat.Format32bppArgb);
+        var bytes = new byte[data.Stride * data.Height];
+        Marshal.Copy(data.Scan0, bytes, 0, bytes.Length);
+        bitmap.UnlockBits(data);
+        return bytes;
+    }
+
+    // The second picture is compared from its pixels, which its PNG would have given back unchanged.
+    [Theory]
+    [InlineData(1, 1, 1, 1)]
+    [InlineData(17, 33, 17, 33)]
+    [InlineData(301, 199, 151, 99)]
+    [InlineData(1921, 1083, 1277, 719)]
+    public void AScaledPictureHasTheSamePixelsAsItsPng(int width, int height, int toWidth, int toHeight)
+    {
+        using var source = Noise(width, height);
+        using var scaled = WindowsCommandExecutor.Scaled(source, toWidth, toHeight);
+        using var stream = new MemoryStream(WindowsCommandExecutor.ScaledPng(source, toWidth, toHeight));
+        using var decoded = new Bitmap(stream);
+        Assert.Equal(Pixels(scaled), Pixels(decoded));
+    }
+
+    // A change of one pixel, at the edges of the tiles compared around the point, decides the same either way.
+    [Theory]
+    [InlineData(50, 40, -1, -1, true)]
+    [InlineData(50, 40, 50, 40, false)]
+    [InlineData(50, 40, 32, 16, false)]
+    [InlineData(50, 40, 31, 40, true)]
+    [InlineData(50, 40, 79, 63, false)]
+    [InlineData(50, 40, 80, 40, true)]
+    [InlineData(100, 66, 100, 66, false)]
+    [InlineData(100, 66, 79, 66, true)]
+    [InlineData(0, 0, 31, 31, false)]
+    [InlineData(0, 0, 32, 0, true)]
+    public void PixelsHandedOverDecideAClickAsTheirPngWould(int x, int y, int changedX, int changedY, bool sends)
+    {
+        using var first = Noise(101, 67);
+        using var second = (Bitmap)first.Clone();
+        if (changedX >= 0)
+        {
+            // Only the alpha differs, the hardest difference to keep.
+            var colour = second.GetPixel(changedX, changedY);
+            second.SetPixel(changedX, changedY, Color.FromArgb((colour.A + 1) % 256, colour));
+        }
+        foreach (var asPixels in new[] { false, true })
+        {
+            var provider = new TwoPictures(first, second, asPixels);
+            var executor = new WindowCaptureExecutor(provider);
+            var id = executor.Capture(default).SnapshotId;
+
+            var ended = Record.Exception(() => executor.ActAt(id, x, y, WindowPointAction.Click, default));
+
+            Assert.Equal(sends ? null : "stale", (ended as WindowCaptureRefusedException)?.Code);
+            Assert.Equal(sends ? 1 : 0, provider.Sent);
+            if (asPixels) Assert.True(Disposed(provider.Handed!));
+        }
+    }
+
+    [Fact]
+    public void AStoppedComparisonStillLetsGoOfThePixels()
+    {
+        using var picture = Noise(101, 67);
+        using var stop = new CancellationTokenSource();
+        var provider = new TwoPictures(picture, picture, asPixels: true) { Recaptured = stop.Cancel };
+        var executor = new WindowCaptureExecutor(provider);
+        var id = executor.Capture(default).SnapshotId;
+
+        Assert.ThrowsAny<OperationCanceledException>(
+            () => executor.ActAt(id, 50, 40, WindowPointAction.Click, stop.Token));
+
+        Assert.Equal(0, provider.Sent);
+        Assert.True(SpinWait.SpinUntil(() => provider.Handed is { } handed && Disposed(handed),
+            TimeSpan.FromSeconds(5)));
+    }
+
+    private static bool Disposed(Bitmap bitmap)
+    {
+        try
+        {
+            _ = bitmap.Width;
+            return false;
+        }
+        catch (ArgumentException) { return true; }
+        // Still being compared on another thread.
+        catch (InvalidOperationException) { return false; }
+    }
+
+    private sealed class TwoPictures(Bitmap first, Bitmap second, bool asPixels) : IWindowCaptureProvider
+    {
+        public Bitmap? Handed { get; private set; }
+        public int Sent { get; private set; }
+        public Action Recaptured { get; init; } = () => { };
+
+        public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
+            Frame(Png(first), null);
+
+        public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+            CancellationToken cancellationToken)
+        {
+            Recaptured();
+            return asPixels ? Frame([], Handed = (Bitmap)second.Clone()) : Frame(Png(second), null);
+        }
+
+        public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
+            CancellationToken cancellationToken) => null;
+
+        public void ActAt(WindowCaptureFrame frame, int x, int y, WindowPointAction action,
+            CancellationToken cancellationToken, Action? stillTargeted = null) => Sent++;
+
+        private static byte[] Png(Bitmap bitmap)
+        {
+            using var stream = new MemoryStream();
+            bitmap.Save(stream, ImageFormat.Png);
+            return stream.ToArray();
+        }
+
+        private WindowCaptureFrame Frame(byte[] png, Bitmap? picture) => new(
+            "editor", "7", 0, 0, first.Width, first.Height, first.Width, first.Height, png,
+            new WindowIdentity(7, 70, 1), Picture: picture);
+    }
+
+    // A frozen app holds one of these looks before input. Stop ends the command, another app is served, and the late
+    // answer types nothing, there or anywhere.
+    [Theory]
+    [InlineData("secret field")]
+    [InlineData("secret field at input")]
+    [InlineData("selection")]
+    [InlineData("holds text")]
+    [InlineData("exact value")]
+    public async Task StopLeavesAFrozenAppsInputChecksBehind(string stalled)
+    {
+        var frozenApp = _desktop.Add(7, "Frozen", "notepad", processId: 70);
+        var healthy = _desktop.Add(8, "Healthy", "notepad", processId: 80);
+        _desktop.Foreground = frozenApp;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var left = new ManualResetEventSlim();
+        var frozen = false;
+        void Stall()
+        {
+            if (!Volatile.Read(ref frozen)) return;
+            entered.Set();
+            release.Wait();
+            left.Set();
+        }
+        var sent = 0;
+        var looks = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Application = "notepad", CurrentText = "first",
+            Asked = look => { if (look == stalled) Stall(); },
+        };
+        var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+            handle => _desktop.Describe(handle)?.Identity, () =>
+            {
+                if (stalled == (++looks == 1 ? "secret field" : "secret field at input")) Stall();
+                return false;
+            }, events => { sent++; return (uint)events.Length; }));
+        var executor = new WindowsCommandExecutor(keyboard, null, _desktop, uiAutomation: input);
+        async Task<JsonElement> Run(string command, object arguments, CancellationToken stop = default) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+                new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop));
+        async Task<string> Snapshot() => (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        Task<JsonElement> Enter(string snapshotId, CancellationToken stop = default) => Run("uia_act",
+            new { snapshotId, action = "keys", keys = new[] { "Enter" }, closeIntent = false, confirmed = true }, stop);
+
+        var earlier = await Snapshot();
+        object request = stalled switch
+        {
+            "holds text" => new { snapshotId = earlier, action = "type", elementIndex = 0, text = "hi", confirmed = false },
+            "exact value" => new { snapshotId = earlier, action = "type", elementIndex = 0, text = "next",
+                confirmed = true, replace = true, expectedValueHash = HashOf("first") },
+            "selection" => new { snapshotId = earlier, action = "type_focused", text = "hi" },
+            _ => new { snapshotId = earlier, action = "keys", keys = new[] { "Enter" }, closeIntent = false,
+                confirmed = true },
+        };
+        frozen = true;
+        using (var stop = new CancellationTokenSource())
+        {
+            var running = Task.Run(() => Run("uia_act", request, stop.Token));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        frozen = false;
+
+        _desktop.Foreground = healthy;
+        input.Front(_desktop.Describe(healthy)!.Identity);
+        await Enter(await Snapshot());
+        var held = await Snapshot();
+        release.Set();
+        Assert.True(left.Wait(TimeSpan.FromSeconds(5)));
+        await Enter(held);
+
+        // Only the healthy app's two key presses.
+        Assert.Equal(2, sent);
+    }
+
+    // The same for the new document's own looks at its editor. A read-back that is stopped leaves what was sent
+    // unproven, and is answered rather than left waiting.
+    [Theory]
+    [InlineData("blank check")]
+    [InlineData("read back")]
+    public async Task StopLeavesAFrozenNewDocumentsReadingBehind(string stalled)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var (frozen, sent) = (false, 0);
+        var (executor, run) = NotepadHost(_ => editor, () => { }, () => sent++, reading: () =>
+        {
+            if (!Volatile.Read(ref frozen) || stalled == "read back" && sent == 0) return;
+            entered.Set();
+            release.Wait();
+        });
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString();
+        var snapshotId = (await run("uia_snapshot", new { windowId })).GetProperty("SnapshotId").GetString();
+        frozen = true;
+        using var stop = new CancellationTokenSource();
+        var running = Task.Run(() => executor.ExecuteAsync(new BridgeCommand("1", "command", "uia_act",
+            JsonSerializer.SerializeToElement(new { snapshotId, action = "type", elementIndex = 0, text = "hi",
+                confirmed = false })), stop.Token));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        stop.Cancel();
+
+        if (stalled == "read back")
+        {
+            var reply = JsonSerializer.SerializeToElement(await running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(reply.GetProperty("acted").GetBoolean());
+            Assert.False(reply.GetProperty("written").GetBoolean());
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        release.Set();
+        frozen = false;
+
+        Assert.Equal(stalled == "read back" ? 1 : 0, sent);
+    }
+
+    [Fact]
+    public async Task StopWhileANewTabIsLookedForPressesNothing()
+    {
+        TabbedEditor editor = new("Dan's text");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var stop = new CancellationTokenSource();
+
+        var opening = Task.Run(() => BlankTabs.OpenAsync(() =>
+            {
+                entered.Set();
+                release.Wait();
+                return new FakeTabbedWindow(() => "Untitled - Notepad");
+            }, editor.Root, _ => Task.CompletedTask, stop.Token, new StoppableReads(), 7));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening.WaitAsync(TimeSpan.FromSeconds(5)));
+        release.Set();
+        await Task.Delay(100);
+
+        Assert.Equal(0, editor.Presses);
+    }
+
+    [Fact]
+    public async Task ScrollPoint_TakesASecondPictureOnlyAfterAPictureWithWords()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        Task<JsonElement> Scroll(JsonElement read) => Run("scroll_point",
+            new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, direction = "down" });
+
+        await Scroll(await Run("window_capture", new { }));
+        await Scroll(await Run("window_text", new { }));
+        Assert.Equal((2, 2), (sent, input.Pictures.Count));
     }
 
     [Fact]
@@ -3054,6 +3872,181 @@ public sealed partial class WindowSwitcherTests
     }
 
     [Theory]
+    [InlineData("key", "user_input")]
+    [InlineData("window", "stale")]
+    [InlineData("stop", null)]
+    public async Task ControlInput_IsNotSentWhenTheAppAnswersAfterDanMovedOn(string what, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        var counter = new UserInputCounter();
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input,
+            userInput: counter);
+        using var stop = new CancellationTokenSource();
+        async Task<JsonElement> Run(string command, object arguments) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments), InputSince: counter.Generation), stop.Token));
+        var snapshotId = (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString();
+        // The app stops answering before the check ahead of the input.
+        using var asked = new ManualResetEventSlim();
+        using var answers = new ManualResetEventSlim();
+        input.WhileRead = () =>
+        {
+            asked.Set();
+            answers.Wait();
+        };
+
+        var write = Task.Run(() => Run("uia_act",
+            new { snapshotId, action = "type", elementIndex = 0, text = "hi", confirmed = false }));
+        Assert.True(asked.Wait(TimeSpan.FromSeconds(5)));
+        if (what == "key") Press(counter);
+        else if (what == "window") _desktop.Foreground = _chat;
+        else stop.Cancel();
+        if (refusal is not null) answers.Set();
+
+        var ended = await Record.ExceptionAsync(() => write.WaitAsync(TimeSpan.FromSeconds(5)));
+        if (refusal is null) Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as CommandRefusedException)?.Code ?? (ended as UiAutomationRefusedException)?.Code);
+        answers.Set();
+        Assert.Equal(0, sent);
+    }
+
+    // A frame as the desktop app writes it, with the flags the backend puts on a window snapshot.
+    private static BridgeCommand Frame(string command, object arguments, bool windowOnly = false, long? since = null) =>
+        JsonSerializer.Deserialize<BridgeCommand>(
+            $$"""{"type":"command","id":"{{Guid.NewGuid():D}}","command":"{{command}}","arguments":{{JsonSerializer.Serialize(arguments)}},"windowIdentity":true,"controlIdentity":true{{(windowOnly ? ",\"windowOnly\":true" : "")}}{{(since is null ? "" : $",\"inputSince\":{since}")}}}""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+
+    // The reply as the helper writes it.
+    private static async Task<JsonElement> Reply(WindowsCommandExecutor executor, BridgeCommand frame,
+        CancellationToken stop = default) => JsonSerializer.SerializeToElement(
+        await executor.ExecuteAsync(frame, stop), new JsonSerializerOptions(JsonSerializerDefaults.Web));
+
+    [Fact]
+    public async Task WindowCheck_NamesTheAppWithoutReadingControlsAndNothingCanBeSentWithItsId()
+    {
+        var editor = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(
+            new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+                handle => _desktop.Describe(handle)?.Identity, () => false,
+                events => { sent++; return (uint)events.Length; })),
+            null, _desktop, uiAutomation: input, capture: input);
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+
+        var read = await Reply(executor, Frame("uia_snapshot", new { windowId }));
+        var picture = await Reply(executor, Frame("window_capture", new { windowId, withText = true }));
+        var check = await Reply(executor, Frame("uia_snapshot", new { windowId }, windowOnly: true));
+
+        Assert.Equal(["snapshotId", "application", "elements"], check.EnumerateObject().Select(item => item.Name));
+        Assert.Equal("code", check.GetProperty("application").GetString());
+        Assert.Empty(check.GetProperty("elements").EnumerateArray());
+        Assert.NotEqual(read.GetProperty("snapshotId").GetString(), check.GetProperty("snapshotId").GetString());
+        Assert.Equal((1, 1), (input.Readings, input.Checks));
+        foreach (var snapshotId in new[] { check, read }.Select(item => item.GetProperty("snapshotId").GetString()))
+        {
+            object[] inputs =
+            [
+                new { snapshotId, action = "click", elementIndex = 0, confirmed = false },
+                new { snapshotId, action = "type", elementIndex = 0, text = "hi", confirmed = false },
+                new { snapshotId, action = "scroll_down", elementIndex = 0 },
+                new { snapshotId, action = "type_focused", text = "hi" },
+                new { snapshotId, action = "keys", keys = new[] { "Enter" }, closeIntent = false, confirmed = false },
+            ];
+            foreach (var arguments in inputs)
+                Assert.Equal("stale", await Refusal(() => Reply(executor, Frame("uia_act", arguments))));
+        }
+        Assert.Equal(0, sent);
+
+        // The picture taken before the check still takes its click.
+        await Reply(executor, Frame("click_point",
+            new { snapshotId = picture.GetProperty("snapshotId").GetString(), x = 10, y = 20, confirmed = false }));
+        Assert.Equal(1, sent);
+    }
+
+    [Theory]
+    [InlineData("chrome", true, "uia_snapshot")]
+    [InlineData("code", false, "uia_snapshot")]
+    [InlineData("code", true, "window_capture")]
+    public async Task WindowCheck_LeavesChromeAnUnnamedWindowAndOtherCommandsAsTheyWere(
+        string application, bool named, string command)
+    {
+        var editor = _desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+        _desktop.Foreground = editor;
+        var input = new SyntheticInput(_desktop, () => false, () => { }) { Application = application };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        var windowId = executor.Switcher.Remember(_desktop.Describe(editor)!.Identity)!;
+        object arguments = named ? new { windowId } : new { };
+
+        var reply = await Reply(executor, Frame(command, arguments, windowOnly: true));
+
+        if (command == "window_capture") Assert.NotEmpty(reply.GetProperty("png").GetString()!);
+        else
+        {
+            Assert.Single(reply.GetProperty("elements").EnumerateArray());
+            Assert.Equal(1, input.Readings);
+        }
+    }
+
+    [Theory]
+    [InlineData("behind", "not_found", false)]
+    [InlineData("switched while read", "not_found", true)]
+    [InlineData("another window read", "not_found", true)]
+    [InlineData("handle reused", "not_found", false)]
+    [InlineData("unknown id", "not_found", false)]
+    [InlineData("malformed id", "not_allowed", false)]
+    [InlineData("blocked app", "not_allowed", false)]
+    [InlineData("user input", "user_input", false)]
+    [InlineData("stop while read", null, false)]
+    public async Task WindowCheck_IsRefusedWhereAReadingIs(string what, string? refusal, bool dropsThePicture)
+    {
+        foreach (var windowOnly in new[] { false, true })
+        {
+            var desktop = new FakeDesktop();
+            var chat = desktop.Add(1, "Chat", "chat");
+            var editor = desktop.Add(7, "Draft - Editor", "editor", processId: 70);
+            desktop.Foreground = editor;
+            var counter = new UserInputCounter();
+            var sent = 0;
+            var input = new SyntheticInput(desktop, () => false, () => sent++);
+            var executor = new WindowsCommandExecutor(null, null, desktop, uiAutomation: input, capture: input,
+                userInput: counter);
+            var windowId = executor.Switcher.Remember(desktop.Describe(editor)!.Identity)!;
+            var picture = await Reply(executor, Frame("window_capture", new { windowId }));
+            var since = counter.Generation;
+            using var stop = new CancellationTokenSource();
+            switch (what)
+            {
+                case "behind": desktop.Foreground = chat; break;
+                case "blocked app": input.Application = "two words"; break;
+                case "switched while read": input.WhileRead = () => desktop.Foreground = chat; break;
+                // Another window was in front for just the moment it was read.
+                case "another window read": input.Seen = desktop.Describe(chat)!.Identity; break;
+                case "handle reused": desktop.Add(7, "Draft - Editor", "editor", processId: 99); break;
+                case "unknown id": windowId = Guid.NewGuid().ToString("D"); break;
+                case "malformed id": windowId = "7"; break;
+                case "user input": Press(counter); break;
+                case "stop while read": input.WhileRead = stop.Cancel; break;
+            }
+
+            var ended = await Record.ExceptionAsync(() => Reply(executor,
+                Frame("uia_snapshot", new { windowId }, windowOnly, since), stop.Token));
+
+            if (refusal is null) Assert.IsAssignableFrom<OperationCanceledException>(ended);
+            else Assert.Equal(refusal,
+                (ended as CommandRefusedException)?.Code ?? (ended as UiAutomationRefusedException)?.Code);
+            if (!dropsThePicture) continue;
+            desktop.Foreground = editor;
+            Assert.Equal("stale", await Refusal(() => Reply(executor, Frame("click_point",
+                new { snapshotId = picture.GetProperty("snapshotId").GetString(), x = 10, y = 20, confirmed = false }))));
+            Assert.Equal(0, sent);
+        }
+    }
+
+    [Theory]
     [InlineData("focus_window")]
     [InlineData("close_app")]
     [InlineData("open_app")]
@@ -3135,6 +4128,115 @@ public sealed partial class WindowSwitcherTests
         Assert.Contains(words, word => word.Text == "kladde" && word.Line == save.Line);
         Assert.Contains(words, word => word.Text == "shipped");
         Assert.DoesNotContain(words, word => word.Text.Contains("hunter") || word.Text.Any(char.IsDigit));
+    }
+
+    // Rows of touching buttons, with a labelled field beside its value in the last row.
+    private static Bitmap TouchingButtons()
+    {
+        var picture = new Bitmap(1600, 400, PixelFormat.Format32bppArgb);
+        string[] names = ["Open orders", "Team billing", "Export data", "Audit log", "User roles", "New invoice"];
+        using var graphics = Graphics.FromImage(picture);
+        using var font = new Font("Segoe UI", 9);
+        using var fill = new SolidBrush(Color.FromArgb(221, 221, 221));
+        using var border = new Pen(Color.FromArgb(112, 112, 112));
+        graphics.Clear(Color.White);
+        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        var at = 0;
+        for (var row = 0; row < 5; row++)
+        for (var x = 8; ; at++)
+        {
+            var name = row switch
+            {
+                0 when at == 3 => "Sales reports",
+                4 => x == 8 ? "Recovery key" : "blue river stone",
+                _ => names[at % names.Length],
+            };
+            var size = graphics.MeasureString(name, font, PointF.Empty, StringFormat.GenericTypographic);
+            var button = new Rectangle(x, 100 + row * 26, (int)size.Width + 6, 26);
+            if (button.Right > (row == 4 ? 240 : 1590)) break;
+            graphics.FillRectangle(fill, button);
+            graphics.DrawRectangle(border, button);
+            graphics.DrawString(name, font, Brushes.Black, x + 3, button.Y + 5, StringFormat.GenericTypographic);
+            x = button.Right + 1;
+        }
+        return picture;
+    }
+
+    private static List<string> Labels(IReadOnlyList<WindowTextWord> words) => words.GroupBy(word => word.Line)
+        .Select(line => string.Join(' ', line.OrderBy(word => word.X).Select(word => word.Text))).ToList();
+
+    [Fact]
+    public void WindowText_ReadsEachBoxedControlApartAndKeepsSecretsOut()
+    {
+        using var picture = TouchingButtons();
+
+        var words = WindowsTextRecognizer.Read(picture, 800, 200, CancellationToken.None);
+
+        var labels = Labels(words);
+        var named = Assert.Single(labels, label => label == "Sales reports");
+        Assert.True(labels.Count(label => label == "Team billing") > 3);
+        var sales = words.First(word => word.Text == "Sales");
+        Assert.InRange(sales.Y, 50, 62);
+        // The secret's name and value are in two boxes of one row.
+        Assert.DoesNotContain(words, word => word.Text is "Recovery" or "river" or "stone");
+    }
+
+    // A highlight is no control: the rest of the label it is part of stays with it.
+    [Fact]
+    public void WindowText_KeepsAHighlightedPartInItsLabel()
+    {
+        using var picture = new Bitmap(900, 300, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(picture))
+        using (var font = new Font("Segoe UI", 11))
+        {
+            graphics.Clear(Color.White);
+            graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+            graphics.DrawRectangle(Pens.Gray, 40, 100, 420, 30);
+            var selected = graphics.MeasureString("Sales reports", font, PointF.Empty, StringFormat.GenericTypographic);
+            graphics.FillRectangle(SystemBrushes.Highlight, 46, 104, selected.Width + 4, 22);
+            graphics.DrawString("Sales reports", font, Brushes.White, 48, 105, StringFormat.GenericTypographic);
+            graphics.DrawString("archive", font, Brushes.Black, 54 + selected.Width, 105,
+                StringFormat.GenericTypographic);
+        }
+
+        var words = WindowsTextRecognizer.Read(picture, 900, 300, CancellationToken.None);
+
+        Assert.DoesNotContain("Sales reports", Labels(words));
+    }
+
+    [Fact]
+    public void ControlSheets_ShowEveryBoxedControlOnceAndKeepBlocksWhereTheyAre()
+    {
+        using var picture = new Bitmap(600, 300, PixelFormat.Format32bppArgb);
+        Rectangle[] buttons = [new(10, 10, 80, 24), new(90, 10, 80, 24), new(10, 34, 80, 24), new(90, 34, 80, 24)];
+        using (var graphics = Graphics.FromImage(picture))
+        {
+            graphics.Clear(Color.White);
+            foreach (var button in buttons) graphics.DrawRectangle(Pens.DimGray, button);
+            // A highlighted part inside a field, and a coloured block with no lines around it.
+            graphics.DrawRectangle(Pens.DimGray, 10, 100, 300, 30);
+            graphics.FillRectangle(Brushes.RoyalBlue, 16, 104, 90, 22);
+            graphics.FillRectangle(Brushes.RoyalBlue, 10, 160, 120, 40);
+        }
+
+        var controls = ControlSheets.Find(picture);
+
+        Assert.Equal([new(11, 11, 79, 23), new(91, 11, 79, 23), new(11, 35, 79, 23), new(91, 35, 79, 23),
+            new(11, 101, 299, 29)], controls);
+        var sheets = ControlSheets.Lay(picture, controls, tallest: 60);
+        try
+        {
+            Assert.Equal(controls, sheets.SelectMany(sheet => sheet.Tiles).Select(tile => tile.From));
+            Assert.All(sheets, sheet => Assert.All(sheet.Tiles, tile =>
+                Assert.True(new Rectangle(System.Drawing.Point.Empty, sheet.Image.Size).Contains(tile.At))));
+            // The first sheet is the picture with its controls painted out.
+            Assert.Equal(Color.White.ToArgb(), sheets[0].Image.GetPixel(50, 22).ToArgb());
+            Assert.Equal(Color.RoyalBlue.ToArgb(), sheets[0].Image.GetPixel(60, 180).ToArgb());
+        }
+        finally
+        {
+            foreach (var sheet in sheets) sheet.Dispose();
+        }
     }
 
     [Fact]

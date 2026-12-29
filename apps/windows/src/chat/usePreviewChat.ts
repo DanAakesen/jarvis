@@ -14,7 +14,7 @@ import { mergeActivity, type ToolCall } from "./ToolActivity";
 import { belongsToQuestion, observeLiveRows, observeStep, settleSteps, type Step, type StepData } from "./synapse-model";
 import { mailToolFinished, mailTurnSubmitted } from "../mail/useMailBackground";
 import { getMailDraft, getMailSelection, type DraftTarget, type MailAsk } from "../mail/assist";
-import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf } from "../home/briefing-store.mjs";
+import { followUpRef, followUpSelection, forgetFollowUp, forgetFollowUpOf, outdateBriefing } from "../home/briefing-store.mjs";
 import { briefingStreamRefusal, isBriefingCallLoss, isBriefingChatRefusal } from "../../shared/home-briefing-wire.mjs";
 import {
   completeInsightTurn,
@@ -34,17 +34,21 @@ import { useAttachments } from "./useAttachments";
 import { useSharedDraft } from "./useSharedDraft";
 import { voiceKeeper, type VoicePress } from "../../shared/voice-presses.mjs";
 // A stored owner message with the press identity the server keeps on /conversation/history (contract 0b574edb4, voice presses 337a36814).
-type OwnerMessage={id:string;role:string;text:string;at:string;blocks?:unknown[];toolCalls?:unknown[];sessionId?:string;channel?:string;submissionId?:string;submissionKind?:string;submissionDispatch?:string;sourceTurnId?:string};
+type OwnerMessage={id:string;role:string;text:string;at:string;blocks?:unknown[];nativeResults?:unknown[];toolCalls?:unknown[];sessionId?:string;channel?:string;submissionId?:string;submissionKind?:string;submissionDispatch?:string;sourceTurnId?:string};
 type MailSelection={accountId:string;threadId:string;messageId:string;revision:string};
+// The revision moves when the email is read, so it does not make a question about that email a different message.
+const sameEmail=(a?:MailSelection,b?:MailSelection)=>a?.accountId===b?.accountId&&a?.threadId===b?.threadId&&a?.messageId===b?.messageId;
+type Guard={id:string;keys:string[];selection:number;same?:{text:string;mail?:MailSelection}};
 type VisualFrame={source:"screen"|"camera";frame:string};
 /** One Send or Steer exactly as it was made, so an explicit retry can post the same press again. `raw` is the words as typed (the box is
  *  compared with them), `text` the trimmed words. `keys` are the attachment items and `ids` their uploads, `selection` the Home message
  *  the press named (0: none). A press is minted new for every ordinary Send and Steer, also for identical words. `ticket` names this press to the
  *  draft hook (which tracks one message at a time and knows no ids); `box` and `edits` count how often the box changed and how often Dan typed into it
  *  when the press was made (its composer claim, never its words); `revision` is the draft revision it consumes, if any. */
-type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;mailDraft?:DraftTarget|null;visual?:VisualFrame;target?:string;apart?:boolean};
-// `apart`: the server refused this text as a composite whose earlier revisions were sent across more than one revision (draft_already_sent, superseded_composite). Nothing was stored for it and it is
-// never sent again or looked for by id, but which of its words the earlier message holds is not known, so it is kept in the list apart from the draft rather than assumed sent or unsent.
+type Press={kind:"turn"|"steer";id:string;text:string;raw:string;ids:string[];keys:string[];names?:string[];selection:number;ticket:number;box:number;edits:number;revision?:number;brief?:{id:string;revision:string};mail?:MailSelection;mailDraft?:DraftTarget|null;visual?:VisualFrame;target?:string;apart?:boolean;refused?:string};
+// `apart`: the server refused this press, so it is never sent again or looked for by id, and it is listed apart from the draft rather than assumed sent or unsent. Either the text is a composite
+// whose earlier revisions were sent across more than one revision (draft_already_sent, superseded_composite): nothing was stored, but which of its words the earlier message holds is not known.
+// Or the server refused the press id (submission_conflict) while its words were not in the box; `refused` says so in the list.
 /** One unconfirmed Send or Steer as the composer lists it, oldest first: enough to tell it apart from the others (its words, its files, the Home or Mail message it named), and whether it can be sent again right now or why not. */
 export type KeptRequest={id:string;kind:"turn"|"steer";text:string;files:string[];context:string|null;canRetry:boolean;why:string};
 const keptExcerpt=(raw:string)=>{const flat=raw.replace(/\s+/g," ").trim();return flat.length>90?flat.slice(0,89).trimEnd()+"…":flat;};
@@ -77,12 +81,17 @@ export const keptAttachedNotice=" Anything attached was not sent again and stays
  *  said to be saved in the conversation, never that anything succeeded. The conversation shows it. */
 export const receivedNotice=(received:{kind:"turn"|"steer";inThisConversation:boolean;answered?:boolean})=>
   "Jarvis already received this "+(received.kind==="steer"?"follow-up":"message")+(received.inThisConversation?"":" in another conversation")+", so nothing was sent again. It is saved there; "+(received.answered?"an answer to it is saved there too.":"Jarvis may not have answered it yet.");
-/** The server holds a different message under this press, so nothing was stored. Everything stays and nothing is sent again by itself. */
-export const conflictNotice="Jarvis holds a different message under this send, so this one was not stored. Your text, files and Home message are kept and nothing was sent again. Check the conversation, then send it again if you still want to.";
+/** The server refuses this press id: it holds it for different content, or an older record cannot show it was this message (one without the
+ *  Mail selection). So nothing is claimed about storage. The box, files and Home message are left as they are and nothing is sent again by itself. */
+export const conflictNotice="Jarvis could not confirm this message and may already have it. Nothing was sent again, and your draft, files and Home message are unchanged. Check the conversation before sending again.";
+/** A Mail selection is never carried into a later message. */
+export const conflictMailNote=" To ask about that email again, open it first.";
+export const conflictWhy="Jarvis could not confirm it, so it cannot be sent again from here.";
 /** The server said it may hold this press, but its answer did not match what this app sent (other conversation, other message, no proof). It is an unconfirmed send: nothing is released or replayed. */
 export const unprovenNotice="Jarvis said it may already hold this message, but that answer did not match what was sent, so nothing was changed. Your text, files and Home message are kept and nothing was sent again. Check the conversation before you send it again.";
 /** Files or a Home message that belonged to a message that was not confirmed are never carried silently into a different one. */
 export const heldAttachmentsNotice="Files or a Home message from your earlier message are still attached, and that message may already have been sent. Remove them to send something else, or send that message again.";
+export const removedContextNotice="Nothing was sent: a file or Home message from a request you removed is still attached, and Jarvis may already have it. Remove it, then add it again if you want it sent.";
 /** The files an unconfirmed message carried were removed, so it cannot be posted again as it was (the server compares the files too). */
 export const retryFilesGoneNotice="The files of that message were removed, so it cannot be sent again as it was. Your text is still here.";
 const stoppingRefusal=/is being stopped/;
@@ -138,9 +147,17 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   },[]);
   const attachments=useAttachments(owner);
   const attachmentBatch=useRef<string[]>([]);
-  // A message the server refused as already sent (a draft revision it holds), with the files and Home message it carried. No press id is
-  // stored for it, so it is never retried; it only stops an unrelated message from carrying those files and that Home message.
-  const unsent=useRef<{text:string;keys:string[];selection:number}|null>(null);
+  // Files and a Home message that Jarvis may already hold with an earlier message (already sent, conflicted, proven or dismissed) never go
+  // into another one. Only references are kept (attachment keys and the Home selection number, neither of which ever comes back), one entry
+  // per press, dropped once nothing it names is attached. `same` is the one message that may still take them, sent again on purpose.
+  const guards=useRef<Guard[]>([]);
+  const attachedKeys=useRef<string[]>([]);attachedKeys.current=attachments.items.map(item=>item.key);
+  const guard=(id:string,keys:string[],selection:number,same?:Guard["same"])=>{
+    const home=followUpRef(owner)?followUpSelection():0,before=guards.current.find(old=>old.id===id);
+    guards.current=[...guards.current.filter(old=>old!==before),{id,keys:[...new Set([...before?.keys??[],...keys])],selection:selection||before?.selection||0,same}]
+      .map(old=>({...old,keys:old.keys.filter(key=>attachedKeys.current.includes(key)),selection:old.selection===home?home:0}))
+      .filter(old=>old.keys.length||old.selection);
+  };
   // The press this app has posted and is waiting to see on the stream (`pending` holds its words), and the presses whose outcome is unknown:
   // a lost answer, a mismatched echo, an answer that proved nothing, a stream that ended before the echo. A held press keeps its id, words,
   // files, Home message and share exactly as they were. Only the owner's explicit retry posts one again (same id); every ordinary Send and
@@ -184,6 +201,9 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   const shared=useSharedDraft(owner,renderDraft);
   const sharedRef=useRef(shared);sharedRef.current=shared;
   const loaded=useRef(false), reading=useRef(false), again=useRef(false);
+  // Replies too large to stream arrive as words only. Their ids wait here, with their conversation, until the saved rows are read.
+  const omitted=useRef(new Map<string,string>());
+  useEffect(()=>()=>omitted.current.clear(),[owner]);
   const checkpoint=useRef<string|null>(null);
   const conversation=useRef(state);
   conversation.current=state;
@@ -238,6 +258,23 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       loaded.current=true;
       // A press whose answer was lost may be stored by now; look for it by its own id once the conversation has been read again.
       if(!before){proveRef.current();proveVoice(rows,generation);void lookVoice(generation);}
+      // A later message can fill the latest page, so each omitted reply not among these rows is read by its id. It stays
+      // listed until its saved detail is in hand: a read that cannot see it yet answers with nothing or the message before it.
+      let failed:unknown;
+      for(const [id,sessionId] of omitted.current){
+        let found=rows.find(row=>row.id===id);
+        if(!found)try{
+          const saved=await api.workspace<{messages:OwnerMessage[]}>("history",{sessionId,limit:1,before:String(BigInt(id)+1n)});
+          if(activeOwner.current!==generation)return;
+          found=saved.messages.find(row=>row.id===id);
+          if(found)reduce({type:"native-history",sync:false,messages:[message(found,true)]});
+        }catch(e){
+          if(activeOwner.current!==generation)return;
+          failed??=e;
+        }
+        if(found?.blocks||found?.nativeResults)omitted.current.delete(id);
+      }
+      if(failed)throw failed;
     }catch(e){if(activeOwner.current===generation)setHistoryError(e instanceof Error?e.message:"Could not load history.");}
     finally{if(activeOwner.current===generation){reading.current=false;setCursorBusy(false);
       if(again.current){again.current=false;void history();}}}
@@ -246,7 +283,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     if(!api)return;
     again.current=loaded.current=reading.current=false;turn.current=null;markActive(null);checkpoint.current=null;
     queued.current=null;lastPress.current="";
-    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();unsent.current=null;live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setSteps([]);earlySteps.current=[];setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
+    reduce({type:"native-reset",owner});forgetFollowUp();acceptedTurn.current=null;presses.clear();askedAt.current.clear();guards.current=[];live.current=null;held.current=[];record.current=0;latest.current=0;setHeldCount(0);setStopping(false);voiceSending.current=false;setTools([]);setSteps([]);earlySteps.current=[];setInsights(emptyInsightsStore());setActivity("");setError("");setHistoryError("");setNext(null);pending.current=null;setRecovery("");
     if(!owner)return;
     let active=true;
     let lost=false, retryTimer=0, attempts=0, recovering=false;
@@ -293,6 +330,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       if(["done","error","superseded"].includes(name))attempts=0;
       if(name==="user"||name==="continued"||name==="interrupted"||name==="done"){
         if(typeof data?.id!=="string"||typeof data.text!=="string")return;
+        if(data.detailOmitted===true&&typeof data.sessionId==="string"&&!conversation.current.messages.some((m:{id:string;blocks?:unknown[];nativeResults?:unknown[]})=>m.id===data.id&&(m.blocks||m.nativeResults)))omitted.current.set(data.id,data.sessionId);
         reduce({type:"native-message",message:message(data as OwnerMessage),continuing:name==="interrupted"||name==="continued"});
         if(name==="continued"||name==="interrupted"||name==="done")void history();
         if(name==="user"){
@@ -313,7 +351,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
             // The box is emptied by the draft hook only if it has not been edited since this press was saved.
             const mine=live.current;
             if(mine)settle(mine.ticket,"taken",owner);
-            attachments.clear(attachmentBatch.current);attachmentBatch.current=[];unsent.current=null;pending.current=null;live.current=null;
+            attachments.clear(attachmentBatch.current);attachmentBatch.current=[];pending.current=null;live.current=null;
             if(mine){release(mine.id);if(mine.selection!==0)forgetFollowUp(mine.selection);}
           }
         }
@@ -348,7 +386,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         if(refusal){
           const sent=acceptedTurn.current;
           if(sent&&turnId&&sent.id===turnId)sharedRef.current.restore(sent.text);
-          pending.current=null;
+          pending.current=null;outdateBriefing();
         }
         setInsights(prev=>completeInsightTurn(prev,{error:errText}));
         setError(errText);
@@ -592,7 +630,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // Only the single cut (`gap` 1: sent r, this text r+1, the draft that remains r+2) proves the earlier part is exactly the draft before the last passage, so only then is the press released.
   // Any longer span from `sentRevision` to `currentRevision` (stale @3 and stale @4 both span 2 to 5) leaves it unknown which words the earlier message holds, which is never read from `sentMessageId`:
   // the press stays in the list as it was, apart (no files, no Home message, never sent again or looked for by id), until Dan dismisses it. The reread ignores any draft older than `currentRevision`.
-  const alreadySent=(answer:DraftAlreadySent|DraftSuperseded,ticket:number,from:string|null,text:string,keys?:string[],mine?:Press)=>{
+  const alreadySent=(answer:DraftAlreadySent|DraftSuperseded,ticket:number,from:string|null,keys?:string[],mine?:Press)=>{
     if("currentRevision" in answer){
       if(answer.gap!==1&&mine){
         // Nothing was stored for this press, so it holds no files or Home message apart; only the words, the kind and the reply a Steer meant are kept.
@@ -606,7 +644,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       void history();return;
     }
     const attached=keys!==undefined&&(keys.length>0||!!followUpRef(owner));
-    if(keys!==undefined)unsent.current=attached?{text,keys,selection:followUpRef(owner)?followUpSelection():0}:null;
+    if(attached&&mine)guard(mine.id,keys,followUpRef(owner)?followUpSelection():0,{text:mine.text,mail:mine.mail});
     const kept=attached?keptAttachedNotice:"";
     if(answer.exact){settle(ticket,"taken",from);setError((answer.inThisConversation===false?alreadySentElsewhereNotice:alreadySentNotice)+kept);}
     else{settle(ticket,"released",from);shared.refresh();setError(newerSentNotice+kept);}
@@ -628,11 +666,11 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         attachments.clear(keys);
         if(carried)forgetFollowUp(mine.selection);
         kept=chip&&!carried;
-        unsent.current=kept?{text:mine.raw,keys:[],selection:followUpSelection()}:null;
+        if(kept)guard(mine.id,[],followUpSelection(),{text:mine.text,mail:mine.mail});
       }else{
         const carriedKeys=keys.filter(key=>attachments.items.some(item=>item.key===key));
         kept=carriedKeys.length>0||chip;
-        unsent.current=carriedKeys.length||carried?{text:mine.raw,keys:carriedKeys,selection:carried?mine.selection:0}:null;
+        guard(mine.id,carriedKeys,carried?mine.selection:0,{text:mine.text,mail:mine.mail});
       }
     }
     settle(mine.ticket,"taken",owner);
@@ -640,9 +678,14 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     setError(current=>current.startsWith(supersededNotice)||current.startsWith(supersededGapNotice)?current:receivedNotice(proof)+(kept?keptAttachedNotice:""));
     void history();
   };
-  // The server holds a different message under this press id. Nothing was stored; everything stays, the press is no longer held (a deliberate
-  // new press gets a fresh id anyway), and nothing is sent again.
-  const conflicted=(mine:Press)=>{release(mine.id);settle(mine.ticket,"released",owner);setError(conflictNotice);};
+  // The server refuses this press id (`conflictNotice`), and it is never posted again (a deliberate new press gets a fresh one). The box, files and
+  // Home message stay. Words that are not in the box (a Mail button's question, or a box edited since) stay listed, to be dismissed only.
+  const conflicted=(mine:Press)=>{
+    guard(mine.id,mine.keys,mine.selection,{text:mine.text,mail:mine.mail});
+    if(boxText.current.trim()===mine.text)release(mine.id);
+    else hold({...mine,apart:true,refused:conflictWhy,keys:[],ids:[],selection:0,visual:undefined});
+    settle(mine.ticket,"released",owner);setError(conflictNotice+(mine.mail?conflictMailNote:""));
+  };
   // A held press whose answer never came is looked for by its own id on the owner's reads: the active turn it opened, or the stored
   // message that names it, also after its reply finished or another device started a later one. Storage only. Nothing is posted, no reply
   // is attached and no Stop or Steer target moves. A message without this id (an older server, another device's identical words, a press still
@@ -677,6 +720,15 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
     const ticket=replay?replay.ticket:++tickets.current;
     try{
       const words=replay?replay.raw:text;
+      // The files and Home message of a message that may already be stored never go into a different one (other words, or another email), and
+      // those of a dismissed request into none. Checked before anything is saved, so a stopped press never takes over the draft's tracking.
+      if(!replay&&!steer){
+        const carries=(old:{keys:string[];selection:number})=>old.keys.some(key=>attachments.items.some(item=>item.key===key))||(old.selection!==0&&!!followUpRef(owner)&&followUpSelection()===old.selection);
+        const mail=followUpRef(owner)?undefined:mailSelection;
+        const another=(same?:Guard["same"])=>!same||same.text!==text.trim()||!sameEmail(same.mail,mail);
+        if(guards.current.some(old=>!old.same&&carries(old)))throw new Error(removedContextNotice);
+        if(held.current.some(old=>another(old)&&carries(old))||guards.current.some(old=>another(old.same)&&carries(old)))throw new Error(heldAttachmentsNotice);
+      }
       // An explicit retry never saves the box: it posts the press as it was made. A new press saves the box first when it is what is being sent, so the server
       // can consume that draft revision, and starts the draft hook's tracking of this message. The hook then knows this press only by `ticket`: if the box
       // changed before the hook began, it tracks nothing for it and no settlement of this press can touch the hook.
@@ -699,8 +751,8 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         if(!replay)latest.current=ticket;
         const row=await api.steerChat(mine.raw,revision,expectedTurn,explicitTarget,mine.id);
         if(activeOwner.current!==generation)return;
-        if("draftAlreadySent" in row){alreadySent(row.draftAlreadySent,ticket,generation,mine.raw);return;}
-        if("draftSuperseded" in row){alreadySent(row.draftSuperseded,ticket,generation,mine.raw,undefined,mine);return;}
+        if("draftAlreadySent" in row){alreadySent(row.draftAlreadySent,ticket,generation);return;}
+        if("draftSuperseded" in row){alreadySent(row.draftSuperseded,ticket,generation,undefined,mine);return;}
         if("submissionReceived" in row){alreadyReceived(row.submissionReceived,mine);return;}
         if("submissionConflict" in row){conflicted(mine);return;}
         if("submissionUnproven" in row){hold(mine);settle(ticket,"released",generation);setError(unprovenNotice);return;}
@@ -709,11 +761,7 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         reduce({type:"native-steer",message:{...row,role:"user"}});
         settle(ticket,"taken",generation);
       }else{
-        if(!replay){
-          // The words of a message that may already be stored, with its files and Home message, never carry them into a different message.
-          const other=(old:{text:string;keys:string[];selection:number})=>old.text.trim()!==text.trim()&&(old.keys.some(key=>attachments.items.some(item=>item.key===key))||(old.selection!==0&&!!followUpRef(owner)&&followUpSelection()===old.selection));
-          if(held.current.some(other)||(unsent.current&&other(unsent.current)))throw new Error(heldAttachmentsNotice);
-        }else if(replay.keys.some(key=>!attachments.items.some(item=>item.key===key)))throw new Error(retryFilesGoneNotice);
+        if(replay&&replay.keys.some(key=>!attachments.items.some(item=>item.key===key)))throw new Error(retryFilesGoneNotice);
         const batch=replay?null:await attachments.prepare();
         if(activeOwner.current!==generation)return;
         const keys=replay?replay.keys:batch!.map(item=>item.key);
@@ -728,15 +776,14 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
         const sent=await api.sendChat(mine.raw,revision,mine.ids,mine.visual,mine.brief?undefined:mine.mail,mine.brief,mine.id);
         if(activeOwner.current!==generation)return;
         const clearPending=()=>{pending.current=null;live.current=null;queued.current=null;attachmentBatch.current=[];reduce({type:"native-patch",patch:{phase:"idle"}});};
-        if(sent&&"draftAlreadySent" in sent){clearPending();alreadySent(sent.draftAlreadySent,ticket,generation,words,keys);return;}
-        if(sent&&"draftSuperseded" in sent){clearPending();alreadySent(sent.draftSuperseded,ticket,generation,words,keys,mine);return;}
+        if(sent&&"draftAlreadySent" in sent){clearPending();alreadySent(sent.draftAlreadySent,ticket,generation,keys,mine);return;}
+        if(sent&&"draftSuperseded" in sent){clearPending();alreadySent(sent.draftSuperseded,ticket,generation,keys,mine);return;}
         if(sent&&"submissionReceived" in sent){clearPending();alreadyReceived(sent.submissionReceived,mine,keys);return;}
         if(sent&&"submissionConflict" in sent){clearPending();conflicted(mine);return;}
         if(sent&&"submissionUnproven" in sent){
           // Same hold as an unconfirmed Send: the files and the Home message stay with these words, and an unrelated Send is stopped.
           clearPending();hold(mine);settle(ticket,"released",generation);setError(unprovenNotice);return;
         }
-        unsent.current=null;
       }
     }catch(e){if(activeOwner.current===generation){
       const raw=e instanceof Error?e.message:"Could not send this message.";
@@ -747,13 +794,12 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
       settle(ticket,"released",generation);
       if(stoppingRefusal.test(raw))setStopping(true);
       queued.current=null;
-      setError(reason);if(isBriefingChatRefusal(raw))forgetFollowUp(selected);if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;live.current=null;}}
+      setError(reason);if(isBriefingChatRefusal(raw)){forgetFollowUp(selected);outdateBriefing();}if(!steer)reduce({type:"native-patch",patch:{phase:"idle"}});pending.current=null;live.current=null;}}
     finally{sending.current=false;drain();}
   };
   // The one way words reach a running reply, this app's own or one it follows. It names that reply and is refused if another one is
   // running by then. Voice never reaches it.
   const steerReply=(target:string,text=conversation.current.draft,visual?:VisualFrame)=>{
-    if(!api||!owner)return;
     void sendLive(text,true,visual,undefined,target);
   };
   // Send while a reply runs adds the words to it. A press that cannot be posted yet (the reply has no id yet, or an earlier press is still on
@@ -861,8 +907,12 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // The owner's explicit decision to stop tracking one held press. Nothing is posted and nothing else changes: another held press stays, and the box, the
   // files and the Home message the owner has now are neither read nor cleared. The press may still be stored; the notice says so.
   const dismissHeld=(id:string)=>{
-    if(!owner||sending.current||!held.current.some(old=>old.id===id))return;
-    release(id);setError(dismissedNotice);
+    const mine=held.current.find(old=>old.id===id);
+    if(!owner||sending.current||!mine)return;
+    release(id);
+    // Of a dismissed request only the file and Home references stay, and no later message takes those along.
+    guard(id,mine.keys,mine.selection);
+    setError(dismissedNotice);
   };
   useEffect(() => {
     if (api || state.phase !== "thinking") return;
@@ -979,13 +1029,13 @@ export function usePreviewChat(tasks: Task[],owner:string|null) {
   // and, if not, why. Each is retried or dismissed on its own; nothing here acts by itself.
   const kept:KeptRequest[]=heldCount?held.current.map(mine=>{
     const files=mine.keys.every(key=>attachments.items.some(item=>item.key===key));
-    const why=mine.apart?supersededGapWhy
+    const why=mine.apart?mine.refused??supersededGapWhy
       :state.voice?"End the call first."
       :mine.kind==="steer"?(running?.id!==mine.target?"The reply it was meant for is not running any more.":stopping?"That reply is stopping.":"")
       :turnBusy?"A reply is still running."
       :!files?"Its files are no longer attached here.":"";
     return {id:mine.id,kind:mine.kind,text:keptExcerpt(mine.raw),files:mine.names??[],context:mine.brief?"Home message":mine.mail?"Mail message":null,canRetry:!!api&&!why,why};
   }):[];
-  return { state, dispatch, sendMail, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, conflict:shared.conflict, chooseDraft:shared.choose, tools, steps, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
+  return { state, dispatch, sendMail, voiceStarting:voice.starting, voiceSince, dictationText:dictatedText(state.draft,state.transcript,selection.current).text,dictationResult, attachments, busy, turnBusy, foreignTurn:turnBusy&&running&&!running.own?running.id:null, runningTurn:turnBusy?running:null, stopping, steerReply, retryHeld, dismissHeld, kept, held:heldCount, voiceWork, retrySync, levels:voice.levels, sharedTab:voice.sharedTab, stopSharing:voice.stopSharing, lookups:voice.lookups, stopLookup:voice.stopLookup, liveControls:state.liveCall?voice.controls:null, orbState, status:activity || status, error:recovery||statusError, errorIsNotice:!recovery&&[conflictNotice,heldAttachmentsNotice,removedContextNotice,dismissedNotice].some(notice=>statusError.startsWith(notice)), conflict:shared.conflict, chooseDraft:shared.choose, tools, steps, insights, insightPulse, live:!!api, more:next&&!cursorBusy?()=>void history(next):null };
 }
 export type PreviewChat = ReturnType<typeof usePreviewChat>;

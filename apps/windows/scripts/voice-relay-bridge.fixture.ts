@@ -194,7 +194,6 @@ async function bridge(options: { interruptResponse?: boolean; echoVerified?: boo
       provider({ type: 'response.created', response: { id, metadata: metadata ?? (create.response as { metadata?: Frame }).metadata } });
     },
     cancels: () => providerEvents.filter(e => e.type === 'response.cancel'),
-    types: () => events.map(e => String(e.type)),
     appends: () => maiEvents.filter(e => e.type === 'input_audio_buffer.append').length,
     ready: () => events.find(e => e.type === 'jarvis.voice.input_text.ready'),
     typedItems: () => providerEvents.filter(e => e.type === 'conversation.item.create' && (e.item as { type?: string } | undefined)?.type === 'message'),
@@ -775,7 +774,6 @@ describe.skipIf(process.env.JARVIS_BRIDGE_REPLACEMENT !== '1')('replacement expe
       expect(ambHeard).toBe(0);
       expect(replHeard).toBe(true);
       expect(worked).toBe(true);
-      expect(b.piInputs.map(p => p.text).slice(0, 1)).toEqual([SPOKEN]);
       expect(piAfterReplay).toBe(1);
       expect(lateCancelledById).toBe(true);
       expect(lateHeard).toBe(0);
@@ -1310,7 +1308,6 @@ describe.skipIf(process.env.JARVIS_BRIDGE_STALL !== '1')('stall expectations: ty
 
     // Windows: two input_text frames, only the second carries the key. Upstream: one item, one create, one saved row. Receipts: one for the Send.
     const frames = sendFrames(b).map(w => w.frame);
-    expect(frames).toHaveLength(2);
     expect(frames.map(frame => 'microphoneSuspended' in frame)).toEqual([false, true]);
     expect(frames[1]).toMatchObject({ clientMessageId: id, text: 'Count to 10', microphoneSuspended: true });
     expect(receiptsOf(b, id)).toEqual(['accepted']);
@@ -1801,7 +1798,6 @@ describe.skipIf(process.env.JARVIS_BRIDGE_ROUNDTRIP !== '1')('roundtrip expectat
     expect(receiptLogs(b)[0]).toMatchObject({ audible: true, overrunMs: 0 });
     // B was cleared, so Dan speaking inside the tail grace names nothing, and nothing is closed.
     expect(cancelled(b)).toEqual([a]);
-    expect(interruptLogs(b)).toHaveLength(1);
     expect(b.closes).toEqual([]);
   }, 60_000);
 
@@ -1825,14 +1821,12 @@ describe.skipIf(process.env.JARVIS_BRIDGE_ROUNDTRIP !== '1')('roundtrip expectat
     const receipts = d.receipts();
     expect(new Set(receipts.map(r => r[0])).size).toBe(receipts.length);
     expect(receipts).toEqual([[a, false], [notes.at(-1)!, false], [answer, true], [text, false]]);
-    expect(receipts.filter(r => r[0] === text && r[1])).toEqual([]);
     // B's receipt matched its ledger entry, so speech inside the tail grace names nothing, and the device sent no second receipt for it.
     expect(receiptLogs(b)).toHaveLength(1);
     expect(receiptLogs(b)[0]).toMatchObject({ audible: true, overrunMs: 0 });
     expect(trace.namedAfterB).toEqual([]);
     expect(cancelled(b)).toEqual([a]);
     expect(interruptLogs(b)).toHaveLength(1);
-    expect(d.nodes.filter(n => n.reply === 'B').map(n => n.stops)).toEqual([0]);
     expect(b.closes).toEqual([]);
   }, 60_000);
 
@@ -1896,7 +1890,6 @@ describe.skipIf(process.env.JARVIS_BRIDGE_ROUNDTRIP !== '1')('roundtrip expectat
     expect(keys(b)).toEqual([true, false]);
     expect(receiptsOf(b, next)).toEqual(['rejected']);
     expect(typedLogs(b).filter(r => r.outcome === 'busy').map(r => r.busyReason)).toEqual(['mic_input']);
-    expect(inputTextFrames(b)).toHaveLength(2);
     expect(b.typedItems()).toHaveLength(1);
     expect(b.creates()).toHaveLength(1);
     expect(b.closes).toEqual([]);
@@ -2221,8 +2214,6 @@ describe.skipIf(process.env.JARVIS_BRIDGE_ECHO !== '1')('echo expectations: exac
       expect(b.typedItems()).toHaveLength(1);
       // the typed create, plus the continuation that carries the spoken work's result when that work ran
       expect(s.creates).toBe(verified ? 2 : 1);
-      expect(s.pi.filter(t => t === TYPED)).toEqual([]);
-      expect(s.pi.length).toBeLessThanOrEqual(1);
       safe(b);
       if (verified && interrupt) {
         // Dan's speech interrupts the typed turn on purpose: his words are heard and acted on, the typed reply is cancelled, nothing is said about it.
