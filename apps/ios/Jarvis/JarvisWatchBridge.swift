@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import JarvisCore
+import Network
 import OSLog
 import UIKit
 import WatchConnectivity
@@ -607,18 +608,17 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             return try encode(updated)
         case .completeWatchTask:
             guard let task = r.completionWatchTask, let done = r.flag else { throw WatchFailure.invalidRequest }
-            let notes = JarvisNotesClient(client: client)
+            // Checked before anything leaves the iPhone, so the Watch may keep the tap and send it later.
+            let online = await Self.hasNetworkPath()
+            let write: VaultTaskWrite
             do {
-                let write = try await WatchDashboardReader.boundedRead {
-                    try await notes.setTaskDone(task, done: done)
-                }
+                write = try await JarvisWatchTasksClient(client: client).complete(task, done: done, online: online)
+            } catch {
                 await JarvisAppCache.invalidateAll(.tasks)
-                return try encode(write)
-            } catch JarvisClientError.signInRequired { throw WatchFailure.signInRequired }
-            catch {
-                await JarvisAppCache.invalidateAll(.tasks)
-                throw WatchTaskMutationFailure.completion(error)
+                throw error
             }
+            await JarvisAppCache.invalidateAll(.tasks)
+            return try encode(write)
         case .workouts:
             let since = WatchTraining.listStart(now: Date())
             let training = try await watchTraining(client: client).read(since: since)
@@ -991,6 +991,20 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
         default: break
         }
+    }
+    /// False only when the iPhone has no network path at all, so a request could not leave it.
+    private static func hasNetworkPath() async -> Bool {
+        let monitor = NWPathMonitor()
+        defer { monitor.cancel() }
+        let paths = AsyncStream<Bool> { continuation in
+            monitor.pathUpdateHandler = {
+                continuation.yield($0.status != .unsatisfied)
+                continuation.finish()
+            }
+            monitor.start(queue: .global(qos: .userInitiated))
+        }
+        for await path in paths { return path }
+        return true
     }
     private func todayTasks(client: JarvisClient, now: Date = Date(), calendar: Calendar = .current) async throws -> [VaultTask] {
         try await WatchDashboardReader(client: client).taskLists(now: now, calendar: calendar).today

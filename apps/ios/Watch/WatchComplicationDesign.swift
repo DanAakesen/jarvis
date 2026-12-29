@@ -610,7 +610,7 @@ struct WatchNextTaskCardView: View {
             switch card.status {
             case .ready:
                 if let task = card.task {
-                    Button(intent: WatchTaskDoneIntent(task: task)) {
+                    Button(intent: WatchTaskDoneIntent(task: task, revision: card.revision)) {
                         WatchCardButtonLabel(title: "\u{2713} Done", isPrimary: true)
                     }
                     .buttonStyle(.plain)
@@ -619,6 +619,7 @@ struct WatchNextTaskCardView: View {
                 status(state == .uncertain ? "Sent. Not confirmed yet." : "Not sent yet. Sends when Jarvis runs.",
                        color: palette.inkMuted)
             case .unconfirmed: stopped("Couldn't confirm. Check Tasks.", color: palette.caution)
+            case .changed: stopped("Task changed. Check Tasks.", color: palette.caution)
             case .failed: stopped("Not done. Check Tasks.", color: palette.critical)
             case .nothing:
                 status("No tasks due", color: palette.inkMuted)

@@ -139,10 +139,10 @@ final class WatchFaceTests: XCTestCase {
         }
     }
 
-    private func task(_ digit: String, done: Bool = false) -> VaultTask {
-        VaultTask(id: String(repeating: digit, count: 64), text: digit, done: done, dueDate: "2026-03-09", dueTime: nil,
-                  dueAt: nil, priority: .normal, path: "Personal/Personal tasks.md", line: 1, heading: nil,
-                  version: String(repeating: "f", count: 64))
+    private func task(_ digit: String, done: Bool = false, line: Int = 1, text: String? = nil) -> VaultTask {
+        VaultTask(id: String(repeating: digit, count: 64), text: text ?? digit, done: done, dueDate: "2026-03-09",
+                  dueTime: nil, dueAt: nil, priority: .normal, path: "Personal/Personal tasks.md", line: line,
+                  heading: nil, version: String(repeating: "f", count: 64))
     }
 
     /// The server's 200 body. A repeating task's completed line also carries its text and the next occurrence.
@@ -155,32 +155,18 @@ final class WatchFaceTests: XCTestCase {
             + #""version":"\#(String(repeating: "e", count: 64))"\#(nextTask)}"#
     }
 
-    /// The iPhone's side of one completion: the real notes client against a server answer, then the bridge's reply,
-    /// which the Watch's connection throws when it names a task failure.
+    /// The iPhone's side of one completion, as its bridge runs it, against one server answer.
     @MainActor
-    private func phone(_ request: WatchRequest, status: Int, body: String) async throws -> WatchReply {
+    private func phone(_ request: WatchRequest, status: Int = 200, body: String = "{}", online: Bool = true,
+                       server: TaskDoneServer? = nil) async throws -> WatchReply {
+        let transport = server ?? TaskDoneServer()
+        await transport.answer(HTTPResponse(statusCode: status, body: Data(body.utf8)))
         let client = try JarvisClient(
             configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
-            transport: TaskDoneTransport(response: HTTPResponse(statusCode: status, body: Data(body.utf8))),
-            tokenStore: TaskDoneTokenStore(), accessTokenProvider: TaskDoneTokenProvider())
-        do {
-            let write = try await JarvisNotesClient(client: client)
-                .setTaskDone(try XCTUnwrap(request.completionWatchTask), done: true)
-            return WatchReply(id: request.id, data: try WatchCodec.encode(write))
-        } catch {
-            throw WatchTaskMutationFailure.completion(error)
-        }
-    }
-
-    /// The Watch app's pass over the queue.
-    @MainActor
-    private func flush(
-        _ queue: WatchTaskDoneQueue,
-        send: @MainActor (WatchRequest, _ leaving: @escaping @MainActor () throws -> Void) async throws -> WatchReply
-    ) async throws {
-        for entry in queue.entries() where entry.isPending {
-            if let next = await queue.deliver(entry, send: send) { try queue.save(next) } else { queue.remove(entry.id) }
-        }
+            transport: transport, tokenStore: TaskDoneTokenStore(), accessTokenProvider: TaskDoneTokenProvider())
+        let write = try await JarvisWatchTasksClient(client: client)
+            .complete(try XCTUnwrap(request.completionWatchTask), done: true, online: online)
+        return WatchReply(id: request.id, data: try WatchCodec.encode(write))
     }
 
     private func temporaryQueue() -> WatchTaskDoneQueue {
@@ -190,116 +176,182 @@ final class WatchFaceTests: XCTestCase {
     }
 
     @MainActor
-    func testATapWaitsWhileTheWatchIsOfflineAndThenLeavesOnce() async throws {
+    func testATapWaitsWhileTheWatchOrTheIPhoneIsOfflineAndThenLeavesOnce() async throws {
         let queue = temporaryQueue()
-        let first = try queue.enqueue(task("a"))
-        XCTAssertEqual(try queue.enqueue(task("a")).requestID, first.requestID)
+        let first = try XCTUnwrap(queue.enqueue(task("a"), readAt: 0))
+        XCTAssertEqual(try queue.enqueue(task("a"), readAt: 0)?.requestID, first.requestID)
         XCTAssertTrue(try first.request().isValid)
 
-        try await flush(queue) { _, _ in throw WatchFailure.unavailable }
+        await queue.flush { _, _ in throw WatchFailure.unavailable }
         XCTAssertEqual(queue.entry(first.id), first)
-        let card = WatchNextTaskCard(tasks: [task("a"), task("b")], queue: queue.entries())
+        let card = queue.card(preview: [task("a"), task("b")])
         XCTAssertEqual(card.task?.id, task("b").id)
         XCTAssertEqual(card.pending, 1)
-        XCTAssertEqual(WatchNextTaskCard(tasks: [task("a")], queue: queue.entries()).status, .waiting(.queued))
+        XCTAssertEqual(queue.card(preview: [task("a")]).status, .waiting(.queued))
         XCTAssertEqual(WatchNextTaskCard(tasks: nil, queue: []).status, .unknown)
         XCTAssertEqual(WatchNextTaskCard(tasks: [], queue: []).status, .nothing)
 
-        var sent: [UUID] = []
-        try await flush(queue) { request, leaving in
+        let second = try XCTUnwrap(queue.enqueue(task("b", line: 2), readAt: 0))
+        let server = TaskDoneServer()
+        var handed: [UUID] = []
+        await queue.flush { request, leaving in
             try leaving()
-            XCTAssertEqual(queue.entry(first.id)?.state, .uncertain, "Recorded as sent before it leaves")
-            sent.append(request.id)
-            return try await self.phone(request, status: 200, body: self.saved(id: first.id, line: 1))
+            handed.append(request.id)
+            return try await self.phone(request, online: false, server: server)
         }
-        XCTAssertEqual(sent, [first.requestID])
+        let received = await server.received
+        XCTAssertEqual(received, 0, "An offline iPhone sends nothing")
+        XCTAssertEqual(handed, [first.requestID], "The next one waits for the iPhone too")
+        XCTAssertEqual(queue.entry(first.id), first)
+        XCTAssertEqual(queue.revision, 0)
+
+        handed = []
+        let resumed: WatchTaskDoneQueue.Send = { request, leaving in
+            try leaving()
+            let id = try XCTUnwrap(request.itemID)
+            XCTAssertEqual(queue.entry(id)?.state, .uncertain, "Recorded as sent before it leaves")
+            handed.append(request.id)
+            let line = try XCTUnwrap(request.completionWatchTask).line
+            return try await self.phone(request, body: self.saved(id: id, line: line), server: server)
+        }
+        await queue.flush(send: resumed)
+        await queue.flush(send: resumed)
+        XCTAssertEqual(handed, [first.requestID, second.requestID])
         XCTAssertEqual(queue.entries(), [])
+        XCTAssertNil(try queue.enqueue(task("a"), readAt: 0), "The row was read before the send")
     }
 
-    /// The server applies the tick, the reply is lost, and an identical line moves into its place: the same request
-    /// would tick that one too, so it never leaves again.
+    /// The server applies the tick, the reply is lost, and an identical line moves into its place: a replay, or another
+    /// tap on a row read before, would tick that one too.
     @MainActor
-    func testALostReplyIsUnconfirmedAndNeverSentAgain() async throws {
+    func testALostReplyIsUnconfirmedAndNoRowReadBeforeItIsSent() async throws {
         let queue = temporaryQueue()
-        let tapped = try queue.enqueue(task("a"))
+        let twin = task("c", line: 2, text: "a")
+        let tapped = try XCTUnwrap(queue.enqueue(task("a"), readAt: 0))
         var sends = 0
-        let lost: @MainActor (WatchRequest, @escaping @MainActor () throws -> Void) async throws -> WatchReply = { _, leaving in
+        let lost: WatchTaskDoneQueue.Send = { _, leaving in
             try leaving()
             sends += 1
             throw WatchFailure.unavailable
         }
-        try await flush(queue, send: lost)
-        try await flush(queue, send: lost)
+        await queue.flush(send: lost)
         XCTAssertEqual(queue.entry(tapped.id)?.state, .unconfirmed)
-        // A card drawn before the answer cannot start it again.
-        XCTAssertEqual(try queue.enqueue(task("a")).requestID, tapped.requestID)
-        try await flush(queue, send: lost)
+        XCTAssertNil(try queue.enqueue(task("a"), readAt: 0))
+        XCTAssertNil(try queue.enqueue(twin, readAt: 0))
+        await queue.flush(send: lost)
         XCTAssertEqual(sends, 1)
 
-        let card = WatchNextTaskCard(tasks: [task("b")], queue: queue.entries())
-        XCTAssertEqual(card.status, .unconfirmed)
-        XCTAssertEqual(card.task?.id, tapped.id)
-        XCTAssertEqual(card.pending, 0)
-        queue.remove(tapped.id)
-        XCTAssertNotEqual(try queue.enqueue(task("a")).requestID, tapped.requestID)
+        XCTAssertEqual(queue.card(preview: [twin]).status, .unconfirmed)
+        queue.dismiss(tapped.id)
+        // The preview on the Watch still shows the list from before: nothing is offered from it.
+        XCTAssertEqual(queue.card(preview: [task("a"), twin]).status, .unknown)
+        // A read asked for before the send was settled arrives late.
+        queue.previewRead(at: 0)
+        XCTAssertTrue(queue.previewIsStale)
+        queue.previewRead(at: queue.revision)
+        let fresh = queue.card(preview: [task("a")])
+        XCTAssertEqual(fresh.status, .ready)
+        let again = try XCTUnwrap(queue.enqueue(task("a"), readAt: fresh.revision))
+        XCTAssertNotEqual(again.requestID, tapped.requestID)
 
         // The app was closed between the send and its answer.
-        var cut = tapped
+        var cut = again
         cut.state = .uncertain
         try queue.save(cut)
-        try await flush(queue, send: lost)
+        await queue.flush(send: lost)
         XCTAssertEqual(queue.entry(tapped.id)?.state, .unconfirmed)
         XCTAssertEqual(sends, 1)
+        // Seen nowhere yet, a new tap on a fresh row still replaces it.
+        XCTAssertNotEqual(try queue.enqueue(task("a"), readAt: queue.revision)?.requestID, again.requestID)
+        queue.dismiss(tapped.id)
+        XCTAssertEqual(queue.entry(tapped.id)?.state, .queued, "A waiting tap is never dismissed")
     }
 
     @MainActor
-    func testAServerRefusalIsFinalAndAnyOtherFailureIsUnconfirmed() async throws {
-        let cases: [(Int, String, WatchTaskDoneEntry.State)] = [
-            (400, #"{"error":"Unsupported repeat pattern. Nothing was changed."}"#, .failed),
-            (403, #"{"error":"Owner only."}"#, .failed),
-            // Refused, but the task may have been ticked elsewhere, so it is not called undone.
-            (409, #"{"error":"This task changed in the vault. Refresh the list."}"#, .unconfirmed),
-            (500, "{}", .unconfirmed),
-            (503, #"{"error":"The task save outcome is unknown."}"#, .unconfirmed),
+    func testServerAnswersSayWhatHappenedAndNothingIsSentTwice() async throws {
+        let cases: [(Int, String, WatchTaskDoneEntry.State, WatchNextTaskCard.Status)] = [
+            (400, #"{"error":"Unsupported repeat pattern. Nothing was changed."}"#, .failed, .failed),
+            (403, #"{"error":"Owner only."}"#, .failed, .failed),
+            (429, "{}", .failed, .failed),
+            (409, #"{"error":"This task changed in the vault. Refresh the list."}"#, .changed, .changed),
+            (500, "{}", .unconfirmed, .unconfirmed),
+            (503, #"{"error":"The task save outcome is unknown."}"#, .unconfirmed, .unconfirmed),
         ]
-        for (status, body, expected) in cases {
+        for (status, body, state, shown) in cases {
             let queue = temporaryQueue()
-            let tapped = try queue.enqueue(task("a"))
-            var sends = 0
+            let server = TaskDoneServer()
+            let tapped = try XCTUnwrap(queue.enqueue(task("a"), readAt: 0))
             for _ in 0..<2 {
-                try await flush(queue) { request, leaving in
+                await queue.flush { request, leaving in
                     try leaving()
-                    sends += 1
-                    return try await self.phone(request, status: status, body: body)
+                    return try await self.phone(request, status: status, body: body, server: server)
                 }
             }
-            XCTAssertEqual(queue.entry(tapped.id)?.state, expected, "HTTP \(status)")
-            XCTAssertEqual(sends, 1, "HTTP \(status)")
+            let received = await server.received
+            XCTAssertEqual(received, 1, "HTTP \(status)")
+            XCTAssertEqual(queue.entry(tapped.id)?.state, state, "HTTP \(status)")
+            XCTAssertEqual(queue.card(preview: nil).status, shown, "HTTP \(status)")
+            XCTAssertEqual(queue.revision, 1, "HTTP \(status)")
         }
         // A request the Watch cannot build or send at all is not retried either.
         let queued = WatchTaskDoneEntry(task: task("a"), tappedAt: Date())
         let outcome = WatchTaskDoneResult.classify(.failure(WatchFailure.invalidRequest), task: queued.task)
-        XCTAssertEqual(queued.after(outcome)?.state, .failed)
+        XCTAssertEqual(queued.after(outcome).state, .failed)
+    }
+
+    @MainActor
+    func testATapMadeDuringASendGoesOutOnceAndASignOutWritesNothingBack() async throws {
+        let queue = temporaryQueue()
+        _ = try queue.enqueue(task("a"), readAt: 0)
+        var sent: [String] = []
+        await queue.flush { request, leaving in
+            try leaving()
+            let id = try XCTUnwrap(request.itemID)
+            sent.append(id)
+            if sent.count == 1 { _ = try queue.enqueue(self.task("b", line: 2), readAt: 0) }
+            return try await self.phone(request, body: self.saved(id: id, line: sent.count))
+        }
+        XCTAssertEqual(sent, [task("a").id, task("b").id])
+        XCTAssertEqual(queue.entries(), [])
+
+        _ = try queue.enqueue(task("a"), readAt: queue.revision)
+        var signedIn = true
+        var settled = 0
+        await queue.flush(isCurrent: { signedIn }, send: { request, leaving in
+            try leaving()
+            signedIn = false
+            queue.clear()
+            throw WatchFailure.signInRequired
+        }, settled: { _ in settled += 1 })
+        XCTAssertEqual(queue.entries(), [])
+        XCTAssertEqual(queue.revision, 0)
+        XCTAssertEqual(settled, 0)
     }
 
     /// The server writes a repeating task's completed line one below the tapped one, under its next occurrence, which
-    /// takes the tapped id. Nothing else one line below confirms the tick.
+    /// takes the tapped id. Nothing else one line below confirms the tick, and the old row never ticks that occurrence.
     @MainActor
     func testOnlyTheRepeatingTasksOwnCompletedLineConfirmsTheTick() async throws {
         let tapped = task("a"), other = task("b").id
+        let queue = temporaryQueue()
+        _ = try queue.enqueue(tapped, readAt: 0)
+        var states: [WatchTaskDoneEntry.State] = []
+        await queue.flush(send: { request, leaving in
+            try leaving()
+            return try await self.phone(request, body: self.saved(id: other, line: 2, next: (tapped.id, 1)))
+        }, settled: { states.append($0.state) })
+        XCTAssertEqual(states, [.confirmed])
+        XCTAssertNil(try queue.enqueue(tapped, readAt: 0))
+        XCTAssertNotNil(try queue.enqueue(tapped, readAt: queue.revision))
+
         let request = try WatchTaskDoneEntry(task: tapped, tappedAt: Date()).request()
-        func result(_ body: String) async throws -> WatchTaskDoneResult {
-            WatchTaskDoneResult.classify(.success(try await phone(request, status: 200, body: body)), task: tapped)
-        }
-        let repeated = try await result(saved(id: other, line: 2, next: (tapped.id, 1)))
-        XCTAssertEqual(repeated, .confirmed)
         for wrong in [saved(id: other, line: 2), saved(id: other, line: 2, text: "b", next: (tapped.id, 1)),
                       saved(id: other, line: 2, next: (task("c").id, 1)), saved(id: other, line: 1),
                       saved(id: other, line: 3, next: (tapped.id, 1)),
                       saved(id: other, line: 2, done: false, next: (tapped.id, 1)),
                       saved(id: other, line: 2, path: "Work/Work tasks.md", next: (tapped.id, 1))] {
-            let outcome = try await result(wrong)
-            XCTAssertEqual(outcome, .uncertain, wrong)
+            let reply = try await phone(request, body: wrong)
+            XCTAssertEqual(WatchTaskDoneResult.classify(.success(reply), task: tapped), .uncertain, wrong)
         }
     }
 
@@ -362,10 +414,16 @@ final class WatchFaceTests: XCTestCase {
     }
 }
 
-private struct TaskDoneTransport: HTTPTransport {
-    let response: HTTPResponse
+private actor TaskDoneServer: HTTPTransport {
+    private(set) var received = 0
+    private var response = HTTPResponse(statusCode: 500)
 
-    func send(_ request: HTTPRequest) async throws -> HTTPResponse { response }
+    func answer(_ response: HTTPResponse) { self.response = response }
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        received += 1
+        return response
+    }
 }
 
 private struct TaskDoneTokenStore: TokenStore {

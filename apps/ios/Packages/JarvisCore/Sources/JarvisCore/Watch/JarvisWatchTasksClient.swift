@@ -35,9 +35,14 @@ public struct WatchTaskMutationFailure: Error, Codable, Equatable, Sendable {
         retryable: true, outcomeUnknown: true
     )
 
+    /// Nothing left the iPhone, so the Watch may keep the tap and send it later.
+    public static let notSent = WatchTaskMutationFailure(
+        code: "not_sent", message: "The iPhone is offline. Nothing was sent.", retryable: true, outcomeUnknown: false
+    )
+
     /// What the Watch is told when the iPhone could not complete a task. A conflict or another 4xx answer wrote nothing;
     /// anything else may have.
-    public static func completion(_ error: any Error) -> Self {
+    static func completion(_ error: any Error) -> Self {
         let refused = Self(code: "invalid_task", message: "Jarvis refused this task. Open it on your iPhone.",
                            retryable: false, outcomeUnknown: false)
         switch error as? JarvisNotesClientError {
@@ -79,6 +84,20 @@ public final class JarvisWatchTasksClient: Sendable {
             throw JarvisWatchTasksClientError.failure(.unknown)
         }
         return task
+    }
+
+    /// A Done the Watch sent. `online` is the iPhone's network path before anything leaves it: without one the request
+    /// is never made.
+    public func complete(_ task: VaultTask, done: Bool, online: Bool) async throws -> VaultTaskWrite {
+        guard online else { throw WatchTaskMutationFailure.notSent }
+        let notes = JarvisNotesClient(client: client)
+        do {
+            return try await WatchDashboardReader.boundedRead { try await notes.setTaskDone(task, done: done) }
+        } catch JarvisClientError.signInRequired {
+            throw WatchFailure.signInRequired
+        } catch {
+            throw WatchTaskMutationFailure.completion(error)
+        }
     }
 
     private func mutate(method: HTTPMethod, body: Data) async throws -> VaultTask {

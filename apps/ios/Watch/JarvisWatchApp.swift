@@ -84,7 +84,8 @@ struct WatchRoot: View {
                 case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
-                case .taskDetail: WatchTaskDetailView(task: WatchPreview.captureTask()) { _ in }
+                case .taskDetail:
+                    WatchTaskDetailView(task: WatchPreview.captureTask(), revision: connection.taskRevision) { _ in }
                 case .taskEdit: WatchPersonalTaskEditor(task: WatchPreview.captureTask()) { _ in }
                 case .personalNewTask: WatchPersonalTaskEditor { _ in }
                 #endif

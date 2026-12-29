@@ -27,6 +27,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var isSignedOut = false
     /// The Home messages Dan pressed the eye for on this Watch.
     @Published private(set) var sentSeen: Set<JarvisHomeBriefingRef> = []
+    /// The Done taps the Watch holds, from the Smart Stack and the task screens.
+    @Published private(set) var taskDones: [WatchTaskDoneEntry] = []
+    /// Raised each time a Done is settled. Task rows read before it are not sent; screens read again.
+    @Published private(set) var taskRevision = 0
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -35,7 +39,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private var deadlines: [UUID: Task<Void, Never>] = [:]
     private var dashboardRefreshing = false
     private var cacheGeneration = UUID()
-    private var flushingQueue = false
+    private var flushing: Task<Void, Never>?
+    private var taskOutcomes: [UUID: WatchTaskDoneEntry.State] = [:]
     private var disconnectTask: Task<Void, Never>?
     private var credentialRevision = WatchCredentialRevision()
     override init() {
@@ -65,6 +70,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
            let cached = try? JSONDecoder().decode(WatchDashboardSnapshot.self, from: data), cached.version == 1 {
             saveDashboard(cached)
         }
+        publishTaskQueue()
         guard WCSession.isSupported() else { return }
         WCSession.default.delegate = self; WCSession.default.activate()
     }
@@ -197,44 +203,68 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         _ = await (health, dashboard)
         await flushTaskQueue()
     }
-    /// Sends completions tapped in the Smart Stack, only once the iPhone has confirmed it is signed in. Each leaves the
-    /// Watch at most once; one that has not left yet waits for the next connection.
+    /// A Done from a task row read at `revision`, with what it came to. Nil when a send settled since that read, so the
+    /// row is out of date and nothing was recorded.
+    func completeTask(_ task: VaultTask, readAt revision: Int) async -> WatchTaskDoneEntry.State? {
+        guard !isSignedOut, let queue = WatchTaskDoneQueue.appGroup(),
+              let entry = try? queue.enqueue(task, readAt: revision) else { return nil }
+        // Shown as waiting at once, also while an earlier send still holds the line.
+        publishTaskQueue()
+        await flushTaskQueue()
+        return taskOutcomes.removeValue(forKey: entry.requestID) ?? .queued
+    }
+    /// The list's messages about taps that did not complete, once Dan has seen them.
+    func dismissTaskDones(_ taskIDs: [String]) {
+        guard let queue = WatchTaskDoneQueue.appGroup(), !taskIDs.isEmpty else { return }
+        taskIDs.forEach(queue.dismiss)
+        publishTaskQueue()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+    /// Sends the Done taps the Watch holds. Calls run one after another, each in its own task: the wrist going down must
+    /// not drop the answer to a tap that cannot be sent again.
     func flushTaskQueue() async {
-        guard !flushingQueue, reachable, sessionConfirmed, !isSignedOut, let queue = WatchTaskDoneQueue.appGroup() else { return }
-        flushingQueue = true
-        defer { flushingQueue = false }
+        let previous = flushing
+        let next = Task {
+            await previous?.value
+            await sendTaskQueue()
+        }
+        flushing = next
+        await next.value
+    }
+    private func sendTaskQueue() async {
+        publishTaskQueue()
+        // A tap is only sent for a sign-in the iPhone has just confirmed; `refresh()` sends it once it has.
+        guard reachable, sessionConfirmed, !isSignedOut, let queue = WatchTaskDoneQueue.appGroup() else { return }
         let epoch = cacheGeneration
         var settled = false
-        for entry in queue.entries() where entry.isPending {
-            guard epoch == cacheGeneration, reachable else { break }
-            // Its own task: the wrist going down must not drop the answer to a tap that cannot be sent again.
-            let next = await Task {
-                await queue.deliver(entry) { request, leaving in
-                    try await self.request(request) {
-                        // A sign-out while the link woke cleared the queue: the earlier account's tap is not sent.
-                        guard epoch == self.cacheGeneration else { throw WatchFailure.signInRequired }
-                        try leaving()
-                        WidgetCenter.shared.reloadAllTimelines()
-                    }
-                }
-            }.value
-            guard epoch == cacheGeneration else { return }
-            if next?.state == .queued { continue }
-            settled = true
-            if let next {
-                try? queue.save(next)
-            } else {
-                queue.remove(entry.id)
-                removeFromPreview(entry.id)
+        await queue.flush(isCurrent: { epoch == self.cacheGeneration }, send: { request, leaving in
+            try await self.request(request) {
+                // A sign-out while the link woke cleared the queue: the earlier account's tap is not sent.
+                guard epoch == self.cacheGeneration else { throw WatchFailure.signInRequired }
+                try leaving()
+                self.publishTaskQueue()
+                WidgetCenter.shared.reloadAllTimelines()
             }
+        }, settled: { entry in
+            self.taskOutcomes[entry.requestID] = entry.state
+            if entry.state != .queued { settled = true }
+            if entry.state == .confirmed { self.removeFromPreview(entry.id) }
+            self.publishTaskQueue()
             WidgetCenter.shared.reloadAllTimelines()
-        }
-        // Also after an unconfirmed tap: the next card must come from what the server holds now.
-        if settled {
+        })
+        // Whatever the answer: the next card must come from what the server holds now.
+        if settled, epoch == cacheGeneration {
             async let health: Void = refreshHealth()
             async let dashboard: Void = refreshDashboard()
             _ = await (health, dashboard)
         }
+    }
+    private func publishTaskQueue() {
+        let queue = WatchTaskDoneQueue.appGroup()
+        let dones = queue?.entries() ?? []
+        let revision = queue?.revision ?? 0
+        if dones != taskDones { taskDones = dones }
+        if revision != taskRevision { taskRevision = revision }
     }
     private func removeFromPreview(_ taskID: String) {
         guard var value = dashboard, let list = value.todayTasks, list.tasks.contains(where: { $0.id == taskID }) else { return }
@@ -269,7 +299,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             if WCSession.default.activationState == .notActivated { WCSession.default.activate() }
             let current = WCSession.default.activationState == .activated && WCSession.default.isReachable
             if current != reachable { updateReachability() }
-            if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true) {
+            if reachable && (first || dashboardError != nil || dashboard?.isCurrent(at: Date()) != true || snapshot?.isCurrent(at: Date()) != true ||
+                             WatchTaskDoneQueue.appGroup()?.previewIsStale == true) {
                 await refresh()
             } else if reachable && snapshot?.trainingIncomplete == true {
                 // Ask again until the iPhone can read Apple Health and its uploaded rows.
@@ -299,8 +330,11 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         defer { dashboardRefreshing = false }
         let epoch = cacheGeneration
         do {
+            let revision = WatchTaskDoneQueue.appGroup()?.revision ?? 0
             let value: WatchDashboardSnapshot = try await load(.dashboard)
             guard epoch == cacheGeneration else { return }
+            // Only a preview asked for after the last send may offer Done again.
+            if value.todayTasks != nil { WatchTaskDoneQueue.appGroup()?.previewRead(at: revision) }
             saveDashboard(value)
             dashboardError = nil
             // Only a dashboard read proves the iPhone's backend session: other replies (health, voice, dictation) can be
@@ -428,6 +462,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         snapshot = nil; dashboard = nil; sentSeen = []
         WatchSnapshotStore.appGroup()?.clear()
         WatchTaskDoneQueue.appGroup()?.clear()
+        taskOutcomes = [:]
+        publishTaskQueue()
         JarvisSharedThemeProfile.clear()
         themeProfile = .init()
         signOutGeneration += 1

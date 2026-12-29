@@ -38,16 +38,21 @@ struct WatchTaskDoneIntent: AppIntent {
     @Parameter(title: "Task")
     var task: String
 
+    @Parameter(title: "Revision")
+    var revision: Int
+
     init() {}
 
-    init(task: VaultTask) {
+    init(task: VaultTask, revision: Int) {
         self.task = (try? JSONEncoder().encode(task)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        self.revision = revision
     }
 
     func perform() async throws -> some IntentResult {
         let value = try JSONDecoder().decode(VaultTask.self, from: Data(task.utf8))
         guard let queue = WatchTaskDoneQueue.appGroup() else { throw WatchFailure.failed }
-        try queue.enqueue(value)
+        // A card drawn before the last send records nothing; it redraws with what is open now.
+        try queue.enqueue(value, readAt: revision)
         return .result()
     }
 }
@@ -65,7 +70,7 @@ struct WatchTaskFailureDismissIntent: AppIntent {
     init(taskID: String) { self.taskID = taskID }
 
     func perform() async throws -> some IntentResult {
-        WatchTaskDoneQueue.appGroup()?.remove(taskID)
+        WatchTaskDoneQueue.appGroup()?.dismiss(taskID)
         return .result()
     }
 }
