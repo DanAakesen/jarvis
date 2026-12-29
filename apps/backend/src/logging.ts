@@ -59,6 +59,7 @@ const failureEvents = new Set([
   'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
+  'groceries.request_failed', 'groceries.wake_unavailable',
   'daily.health_processing_retry',
   'telemetry.close_failed', 'server.shutdown_failed', 'request.failed', 'connection.upgrade_failed',
   'attachment.extraction_failed',

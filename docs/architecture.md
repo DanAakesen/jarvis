@@ -486,6 +486,21 @@ To roll back, switch to `legacy` on the compatible image. Retain the schema, wor
 - **Restart coverage.** The action and message checks above depend on durable receipts. Earlier binaries have no operation identity and must drain before handover. Evidence cannot distinguish two interpretations of identical source material without an explicit distinction from the model.
 - **Valid outcomes and health.** A completed reply with any text counts as a successful assessment, even one that decides nothing about its changes (they stay queued). Health reads ledger turns by deployment name, and backoff and scorer failures are in memory per instance; none of these is per route or epoch.
 
+## Shared grocery list
+
+The grocery list Dan shares in Apple Reminders stays Apple's. The linked iPhone alone reads and writes it through EventKit and mirrors the chosen list's name, rows and access state to the backend, where one owner-scoped JSON record in `dbo.settings` (no table of its own) holds them with the queued edits. Windows, Chat and Voice read that record and queue edits in it; compare-and-write serialises edits, syncs and receipts. An edit is confirmed only by the phone's receipt, sent after it reads the change back. A silent APNs hint without grocery data goes to the linked phone's token only. [`groceries/`](../apps/backend/src/groceries/index.ts) owns the routes and the `grocery_list` tool; the [contract](ios/integration-contract.md#19-shared-grocery-list-apple-reminders) defines keys, chaining and apply rules.
+
+```mermaid
+flowchart LR
+    Apple[(Apple Reminders list)] <-->|EventKit| Phone[Linked iPhone]
+    Phone -->|link, sync, receipts| API[Groceries routes]
+    API --> Record[(dbo.settings record)]
+    Windows[Windows] -->|read, queue| API
+    Chat[Chat and Voice] -->|grocery_list| Record
+    API -.->|silent hint| Phone
+    Note[Legend: solid = data, dashed = content-free wake]
+```
+
 ## Reply push and reminders
 
 Finding details and conversation selection are backend routes independent of browser push. The backend can start, schedule reminders and deliver through APNs without `STATIC_WEB_APP_ORIGIN`. When set, the HTTPS site origin also enables browser access and Web Push with the push switch on. Without it, the backend creates no browser push store and ignores saved browser subscriptions. Alerts and reminders check native recipients first. A registered phone needs no browser subscription lookup or Web Push signing key. Only occurrences without a native recipient or outstanding native delivery evidence can fall back to Web Push.

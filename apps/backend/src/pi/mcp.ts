@@ -1264,10 +1264,12 @@ export function createPiMcpRoutes(options: {
               });
             }
           }
-          // The capability catalogue has no page or range selector, so keep every tool and feature visible.
+          // The capability catalogue and the grocery list have no page or range selector, so keep every tool, feature and row
+          // visible: a shortened row could not be edited without cutting its title.
           const result = grant.brain && outcome === 'ok' && readOnly
             ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
-          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' ? shortenResult(result) : undefined;
+          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
+            ? shortenResult(result) : undefined;
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
             : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
           return {
