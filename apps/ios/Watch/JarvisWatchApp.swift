@@ -22,7 +22,7 @@ struct JarvisWatchApp: App {
 enum WatchRoute: String, Hashable {
     case chat, startChat, tasks, health, workouts, lifts, agenda, bodyFat, notes, home, homeMessage, logLift, logSession
     #if DEBUG
-    case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, newLift
+    case complications, taskDetail, taskEdit, personalNewTask, newLift
     #endif
 }
 struct WatchRoot: View {
@@ -65,7 +65,6 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=new-lift") { path = [.newLift] }
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
         if arguments.contains("--watch-screen=log-session") { path = [.logSession] }
-        if arguments.contains("--watch-screen=log-lift-complication") { path = [.logLiftComplication] }
         _path = State(initialValue: path)
         #endif
     }
@@ -101,11 +100,6 @@ struct WatchRoot: View {
                 case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
-                case .logLiftComplication:
-                    WatchLogLiftComplicationView().frame(width: 52, height: 52)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .navigationTitle("Log lift")
-                        .watchCaptureReady("log-lift-complication")
                 case .taskDetail: WatchTaskDetailView(task: WatchPreview.captureTask()) { _ in }
                 case .taskEdit: WatchPersonalTaskEditor(task: WatchPreview.captureTask()) { _ in }
                 case .personalNewTask: WatchPersonalTaskEditor { _ in }

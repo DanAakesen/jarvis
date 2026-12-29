@@ -2,10 +2,10 @@ import Foundation
 
 /// The iPhone's Home briefing as the Watch reads it: the copy `JarvisHomeBriefingStore` keeps for the Lock Screen
 /// widget (`widgetSection()`), plus the full text of each message in it, handed over whenever that store changes
-/// (`watchBriefing(sentAt:)`). The glance draws the headline; a tap opens the full text of the same message. It is the
-/// briefing behind `/home/briefing`, not the Daily brief (`WatchDashboardSnapshot.brief`, `/home/brief`), which the
-/// Watch's Home brief page and Home complication keep using. Nothing here is read again or written by the Watch, and
-/// no model runs for it.
+/// (`watchBriefing(sentAt:)`). The Watch's Home, Smart Stack briefing card and message page draw it; a tap opens the
+/// full text of the same message. It is the briefing behind `/home/briefing`, not the Daily brief
+/// (`WatchDashboardSnapshot.brief`, `/home/brief`), which the Watch's Home brief page keeps using. Nothing here is read
+/// again or written by the Watch except #2690's seen receipt, and no model runs for it.
 public struct WatchHomeBriefing: Codable, Equatable, Sendable {
     /// The full text of one message. It belongs to exactly that revision: text is never paired with another one.
     public struct Body: Codable, Equatable, Sendable {

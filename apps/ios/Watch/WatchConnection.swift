@@ -403,7 +403,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard epoch == cacheGeneration,
               let updated = WatchHealthSnapshot.applying(reading, to: snapshot), updated != snapshot else { return }
         persist(updated)
-        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.steps)
+        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.today)
+        WidgetCenter.shared.reloadTimelines(ofKind: WatchComplicationKind.healthCard)
     }
     private func saveDashboard(_ incoming: WatchDashboardSnapshot) {
         guard incoming.version == 1 else { return }

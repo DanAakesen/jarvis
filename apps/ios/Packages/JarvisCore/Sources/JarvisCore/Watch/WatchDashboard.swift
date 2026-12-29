@@ -16,7 +16,7 @@ public struct WatchDashboardSnapshot: Codable, Equatable, Sendable {
     /// Today's timed events, past ones too, for the date ring.
     public var dayEvents: [WatchDayEvent]?
     public var brief: WatchBriefSummary?
-    /// The iPhone's Home briefing (`/home/briefing`, via its briefing store), which the glance shows. Separate from
+    /// The iPhone's Home briefing (`/home/briefing`, via its briefing store). Separate from
     /// `brief`, the Daily brief. Nil in a snapshot from an iPhone that does not send it.
     public var homeBriefing: WatchHomeBriefing?
     /// Actual source timestamps when provided; generatedAt only describes this companion read.

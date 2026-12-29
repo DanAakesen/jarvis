@@ -64,6 +64,41 @@ public enum WatchTaskDoneResult: Equatable, Sendable {
     }
 }
 
+/// What the Smart Stack's next-task card shows.
+public struct WatchNextTaskCard: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case ready
+        /// Tapped and waiting for the Watch app or for a confirmed answer.
+        case waiting(WatchTaskDoneEntry.State)
+        case failed
+        case nothing
+        /// The Watch holds no task list.
+        case unknown
+    }
+
+    public let task: VaultTask?
+    public let status: Status
+    /// Taps not yet confirmed, besides a shown failure.
+    public let pending: Int
+
+    /// A tap that failed comes first, then the first task not tapped, then one still waiting. A tapped task is never
+    /// shown as done.
+    public init(tasks: [VaultTask]?, queue: [WatchTaskDoneEntry]) {
+        let waiting = queue.filter { $0.state != .failed }
+        pending = waiting.count
+        let queued = Set(queue.map(\.id))
+        if let failed = queue.first(where: { $0.state == .failed }) {
+            task = failed.task; status = .failed
+        } else if let next = tasks?.first(where: { !$0.done && !queued.contains($0.id) }) {
+            task = next; status = .ready
+        } else if let first = waiting.first {
+            task = first.task; status = .waiting(first.state)
+        } else {
+            task = nil; status = tasks == nil ? .unknown : .nothing
+        }
+    }
+}
+
 /// One file per task, so the widget extension and the app never rewrite each other's entries.
 public struct WatchTaskDoneQueue: Sendable {
     private let directory: URL

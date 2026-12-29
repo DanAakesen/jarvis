@@ -65,28 +65,13 @@ final class WatchHomeSummaryTests: XCTestCase {
         XCTAssertNil(WatchHomeSummary.trainingMinutes(Array(rows.dropFirst(4)), now: now, calendar: calendar))
     }
 
-    func testUpNextTimelineRaisesTheCardBeforeTheEventAndMovesOnAtItsEnd() {
+    func testAllDayEventsAreNeverCountedInHours() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
-        func event(_ id: String, start: TimeInterval, length: TimeInterval, allDay: Bool? = nil) -> JarvisTodayCalendarEntry {
-            .init(id: id, title: id, start: now.addingTimeInterval(start), end: now.addingTimeInterval(start + length), allDay: allDay)
-        }
-        let agenda = [event("holiday", start: 0, length: 86_400, allDay: true), event("past", start: -7200, length: 1800),
-                      event("first", start: 7200, length: 1800), event("second", start: 12_000, length: 600)]
-
-        let steps = WatchUpNext.steps(agenda, now: now)
-        XCTAssertEqual(steps.map { $0.date.timeIntervalSince(now) }, [0, 3600, 7200, 8400, 9000, 12_000, 12_600])
-        XCTAssertEqual(steps.map { $0.event?.id }, ["first", "first", "first", "first", "second", "second", nil])
-        XCTAssertEqual(steps.map(\.relevanceScore), [5, 60, 100, 100, 60, 100, 0])
-        XCTAssertEqual(steps[1].relevanceDuration, 3600)
-        XCTAssertEqual(steps[2].relevanceDuration, 1800)
-        XCTAssertTrue(WatchUpNext.steps(nil, now: now).allSatisfy { $0.event == nil })
-        XCTAssertEqual(WatchUpNext.steps(nil, now: now).count, 1)
-        let bounded = WatchUpNext.steps(agenda, now: now, dayEnd: now.addingTimeInterval(9500))
-        XCTAssertEqual(bounded.map { $0.date.timeIntervalSince(now) }, [0, 3600, 7200, 8400, 9000])
-
-        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("soon", start: 600, length: 1800)), 0.25, accuracy: 0.0001)
-        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("far", start: 6000, length: 600)), 0.8, accuracy: 0.0001)
-        XCTAssertEqual(WatchUpNext.leadFraction(now: now, event: event("running", start: -60, length: 600)), 0)
+        let trip = JarvisTodayCalendarEntry(id: "trip", title: "Trip", start: now, end: now.addingTimeInterval(10 * 86_400),
+                                            allDay: true)
+        XCTAssertNil(WatchHomeSummary.durationText(for: trip))
+        let call = JarvisTodayCalendarEntry(id: "call", title: "Call", start: now, end: now.addingTimeInterval(1800))
+        XCTAssertEqual(WatchHomeSummary.durationText(for: call), "30 min")
     }
 
     func testWatchDayFollowsTheSnapshotTimeZone() {
