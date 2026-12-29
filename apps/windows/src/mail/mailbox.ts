@@ -216,7 +216,7 @@ export function applyAction(t: Thread, action: string, labelId?: string): Thread
 // ---- The box of one account.
 
 export type Meta = {
-  v: 1; account: string; epoch: number;
+  v: 2; account: string; epoch: number;
   /** The last position of the service's change feed that is applied here. Only `changes` and a first list move it. It is opaque and belongs to `source`. */
   syncCursor: string | null;
   /** Which feed the rows and the cursor come from: Gmail through the direct routes, or the service's Mail mirror. A switch starts the box over. */
@@ -240,7 +240,7 @@ export type View = { query: Pick<ThreadsQuery, "folder" | "labelId" | "q">; ids:
 const SHARDS = 128, VIEWS = 24, PERSISTED_IDS = 2000, DETAILS_IN_MEMORY = 30;
 const shardOf = (id: string) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0; return h % SHARDS; };
 const shardName = (n: number) => "t." + n.toString(16).padStart(2, "0");
-const blank = (account: string): Meta => ({ v: 1, account, epoch: 1, syncCursor: null, source: "gmail", labels: null, backfill: { folder: 0, cursor: null, rows: 0, done: false, complete: false, partial: false }, warmed: false });
+const blank = (account: string): Meta => ({ v: 2, account, epoch: 1, syncCursor: null, source: "gmail", labels: null, backfill: { folder: 0, cursor: null, rows: 0, done: false, complete: false, partial: false }, warmed: false });
 
 export type BoxOptions = { defer?: (run: () => void) => void; now?: () => number };
 export async function openBox(vault: Vault, blobs: Blobs, account: string, options: BoxOptions = {}) {
@@ -260,7 +260,17 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     catch { await io.remove(name); return null; }
   };
 
-  let meta = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 1 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number") ?? blank(account);
+  const stored = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 2 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number");
+  let meta = stored ?? blank(account);
+  /** Meta is written with the first rows or lists, so a copy without one is not this format's. */
+  let metaStored = !!stored;
+  /** Everything but downloaded attachments goes, to be read again from the service. */
+  const clear = async () => {
+    const files = await vault.use(gen, lease => blobs.list(lease, account, ""));
+    await Promise.all(files.filter(f => !f.name.startsWith("a.")).map(f => io.remove(f.name)));
+  };
+  // A row saved in an earlier format may hold another folder's unread, so such a copy is rebuilt.
+  if (!stored) await clear();
   const rows = new Map<string, Row>();
   const shardLoad = await Promise.all(Array.from({ length: SHARDS }, (_, n) => readJson<Record<string, Row>>(shardName(n), v => !!v && typeof v === "object")));
   for (const shard of shardLoad) for (const [id, row] of Object.entries(shard ?? {})) {
@@ -288,7 +298,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     if (closed) return;
     return run(async () => {
       const work = [...dirty.shards];
-      const writeMeta = dirty.meta, writeViews = dirty.views;
+      const writeViews = dirty.views, writeMeta = dirty.meta || (!metaStored && (writeViews || work.length > 0));
       dirty.shards.clear(); dirty.meta = false; dirty.views = false;
       try {
         for (const n of work) {
@@ -300,7 +310,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
           const items = [...views].sort((a, b) => b[1].used - a[1].used).slice(0, VIEWS).map(([key, { used: _used, ...view }]) => [key, view.ids.length > PERSISTED_IDS ? { ...view, ids: view.ids.slice(0, PERSISTED_IDS), dirty: true as const } : view] as [string, View]);
           await io.write("views", encode({ items }));
         }
-        if (writeMeta) await io.write("meta", encode(meta));
+        if (writeMeta) { await io.write("meta", encode(meta)); metaStored = true; }
       } catch (error) {
         for (const n of work) dirty.shards.add(n);
         dirty.meta ||= writeMeta; dirty.views ||= writeViews;
@@ -440,9 +450,9 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
       rows.clear(); views.clear(); kept.clear(); touched.clear();
       dirty.shards.clear(); dirty.meta = false; dirty.views = false;
       await run(async () => {
-        const files = await vault.use(gen, lease => blobs.list(lease, account, ""));
-        await Promise.all(files.filter(f => !f.name.startsWith("a.")).map(f => io.remove(f.name)));
+        await clear();
         await io.write("meta", encode(meta));
+        metaStored = true;
       });
     },
     /** The account was disconnected or is another one now: nothing of it stays, and nothing late can write into it. */

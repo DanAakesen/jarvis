@@ -974,6 +974,51 @@ for(const sync of [true,false])test(`opening: after a restart a read Inbox row w
   }finally{await r.done();}
 });
 
+// The release before this kept one row per conversation with no status per folder, so its unread was whatever list came last.
+for(const sync of [true,false])test(`update: a row the previous release saved from the Sent list is rebuilt, so the Inbox stays unread after update, refresh and restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    for(const t of r.fx.state.threads.values()){for(const m of t.messages)m.labelIds=m.labelIds.filter(l=>l!=="UNREAD");t.unread=false;}
+    const t=r.fx.thread("t08");t.messages[0].labelIds=["INBOX","UNREAD"];t.messages[1].labelIds=["SENT"];t.labelIds.add("SENT");t.unread=true;
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50});
+    await durable.adapterFor("acct-a").labels();
+    await durable.release();
+
+    const store=mailboxStore(r.dir,crypto,()=>r.state.session),{lease}=await store.begin();
+    let saved=0;
+    for(const {name} of await store.list(lease,"acct-a","")){
+      if(name!=="meta"&&!name.startsWith("t."))continue;
+      const data=JSON.parse(new TextDecoder().decode(await store.read(lease,"acct-a",name)));
+      if(name==="meta")data.v=1;
+      else for(const [id,row] of Object.entries(data)){
+        delete row.f;delete row.m;
+        if(id==="t08"){row.t={...row.t,unread:false,labelIds:row.t.labelIds.filter(l=>l!=="UNREAD")};saved++;}
+      }
+      await store.write(lease,"acct-a",name,new TextEncoder().encode(JSON.stringify(data)));
+    }
+    assert.equal(saved,1);
+
+    const check=async(mail,when)=>{
+      const row=async(folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
+      assert.equal((await row("inbox"))?.unread,true,"Inbox "+when);
+      assert.equal((await row("sent"))?.unread,false,"Sent "+when);
+      assert.equal((await row("inbox"))?.unread,true,"Inbox after Sent "+when);
+      assert.equal((await row("inbox","is:unread"))?.unread,true,"under Unread "+when);
+      assert.equal((await mail.labels()).find(l=>l.id==="INBOX").unread,1,when);
+    };
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after the update");
+    if(sync)await settleSync(r,durable);
+    await check(durable.adapterFor("acct-a"),"after the background copy");
+    await durable.release();
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after a restart");
+    await durable.release();
+  }finally{await r.done();}
+});
+
 test("counts: the saved numbers are read again after every change made or heard of; an earlier slow read is never kept and callers share one read",async()=>{
   const r=await rig();
   try{

@@ -4,9 +4,11 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { mkdtemp, rm } from "node:fs/promises";
 import { act, createElement, Fragment } from "react";
 import { createServer } from "vite";
 import { createFixture } from "../src/mail/fixture.ts";
+import { mailboxStore } from "../electron/mailbox-blobs.mjs";
 
 // jsdom belongs to the repository's web workspace. A Windows-only checkout can
 // run this test with NODE_PATH pointing at the existing root node_modules.
@@ -51,6 +53,7 @@ async function withMailPage(run) {
       remount: async () => { await act(async () => root.unmount()); root = createRoot(document.querySelector("#root")); await page.mount(); },
       /** Lets the page's reads and their short click pauses finish. */
       settle: async () => { for (let i = 0; i < 6; i++) await act(async () => new Promise(resolve => setTimeout(resolve, 100))); },
+      load: path => vite.ssrLoadModule(path),
     };
     await run(page);
   } finally {
@@ -125,6 +128,59 @@ test("Dan's own opening marks an unread conversation read once; a restored view,
   assert.deepEqual(sent, [], "nothing marked by opening a saved draft");
   assert.equal(fx.thread("drafted").unread, true);
 }));
+
+test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
+  for (const sync of [true, false]) await withMailPage(async page => {
+    const { window, document, fx } = page;
+    for (const t of fx.state.threads.values()) { for (const m of t.messages) m.labelIds = m.labelIds.filter(l => l !== "UNREAD"); t.unread = false; }
+    const thread = fx.thread("t08");
+    thread.messages[0].labelIds = ["INBOX", "UNREAD"]; thread.messages[1].labelIds = ["SENT"]; thread.labelIds.add("SENT"); thread.unread = true;
+    fx.controls.sync = sync;
+    const dir = await mkdtemp(join(tmpdir(), "jarvis-mail-page-"));
+    // The app's own saved copy, over the owner service's encrypted store with a reversible fake seal.
+    const session = { ownerKey: "owner-1", token: "t1" };
+    const files = mailboxStore(dir, { isEncryptionAvailable: () => true, encryptString: s => Buffer.from("sealed:" + s), decryptString: b => b.toString().slice(7) }, () => session);
+    const mailbox = (op, i = {}) => op === "begin" ? files.begin() : op === "write" ? files.write(i.lease, i.account, i.name, i.data) : op === "list" ? files.list(i.lease, i.account, i.prefix) : op === "purge" ? files.purge(i.lease, i.account) : files[op](i.lease, i.account, i.name);
+    window.jarvisWindow = { mail: fx.transport, mailbox };
+    const button = (scope, label) => [...document.querySelectorAll(scope + " button")].find(b => b.textContent.trim().startsWith(label));
+    const click = async element => { await act(async () => element.click()); await page.settle(); };
+    // A narrow page keeps the folders behind a button.
+    const folder = async name => { if (!document.querySelector(".jv-mail-side")) await click(document.querySelector("[aria-label='Folders'], [aria-label='Show folders']")); await click(button(".jv-mail-side", name)); };
+    const row = () => document.querySelector("#mail-row-t08");
+    const inbox = what => {
+      assert.ok(row()?.classList.contains("is-unread"), "unread " + what);
+      assert.ok(row().querySelector("[aria-label='Mark as read']"), "offers Mark read " + what);
+      assert.equal(document.querySelector(".jv-mail-unread")?.textContent, "1 unread", what);
+    };
+    const durable = async () => (await page.load("/src/mail/runtime.ts")).mailRuntime().durable;
+    // Past the 20 s the page reuses a list it just showed, so coming back reads the saved copy.
+    const later = async () => (await page.load("/src/mail/runtime.ts")).mailRuntime().cache.clear();
+    const sent = async what => { await folder("Sent"); assert.ok(row() && !row().classList.contains("is-unread"), "Sent is read " + what); await later(); };
+    try {
+      await page.mount(); await page.settle();
+      inbox("at first");
+      assert.ok(await (await durable()).peek("acct-a"), "the page reads through the saved copy");
+      await sent("at first");
+      await folder("Inbox");
+      inbox("after Sent");
+      const copy = await durable();
+      for (let i = 0; i < 40 && (await copy.step("acct-a")).more; i++);
+      await sent("after the background copy");
+      await folder("Inbox");
+      inbox("after the background copy");
+      await click(button(".jv-mail-page", "Unread"));
+      inbox("under Unread");
+      await sent("before a restart");
+      await copy.release();
+      (await page.load("/src/mail/runtime.ts")).resetMailRuntime(null);
+      await page.remount(); await page.settle();
+      await folder("Inbox");
+      inbox("after a restart");
+      assert.equal(fx.thread("t08").messages[0].labelIds.includes("UNREAD"), true, "browsing marked nothing");
+      await (await durable()).release();
+    } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+});
 
 test("the page offers Undo only when the service proved what the action changed", options, () => withMailPage(async page => {
   const { window, document, fx } = page;
