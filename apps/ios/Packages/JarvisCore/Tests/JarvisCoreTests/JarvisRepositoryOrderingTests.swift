@@ -169,13 +169,13 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         var rows = await Self.visit(repository, changes).last ?? []
         clock.advance(600)
         let beforeCompletion = changes
-        let stale = Task { await Self.visit(repository, beforeCompletion) }
+        let stale = Task { await JarvisRepositoryOrderingTests.visit(repository, beforeCompletion) }
         try await gate.wait()
 
         // Completed on the PC: its pin goes while that read is still on the way, and the follow-up fails.
         changes.pinsChanged(to: [Self.task("kept").pinKey], at: clock.advance(), fromServer: true)
         let completed = changes, shown = rows
-        let syncing = Task { await Self.sync(repository, completed, showing: shown) }
+        let syncing = Task { await JarvisRepositoryOrderingTests.sync(repository, completed, showing: shown) }
         _ = try? await withDeadline(.milliseconds(50)) { await syncing.value }
         clock.advance()
         gate.open()
@@ -213,13 +213,13 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
             if call == 1 { await gate.pause() }
             return .modified(Self.list(call == 1 ? ["old"] : ["old", "first", "second"]), validator: "\(call)")
         }
-        let running = Task { await Self.visit(repository) }
+        let running = Task { await JarvisRepositoryOrderingTests.visit(repository) }
         try await gate.wait()
         // Two pins arrive back to back while that read is still on its way.
         let first = Self.pins(["first"], at: clock.advance())
         let second = Self.pins(["first", "second"], at: clock.advance(), after: first)
-        let onePin = Task { await Self.visit(repository, first) }
-        let twoPins = Task { await Self.visit(repository, second) }
+        let onePin = Task { await JarvisRepositoryOrderingTests.visit(repository, first) }
+        let twoPins = Task { await JarvisRepositoryOrderingTests.visit(repository, second) }
         _ = try? await withDeadline(.milliseconds(50)) { await running.value }
         let started = clock.advance()
         gate.open()
@@ -246,10 +246,10 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
             await gate.pause()
             return .modified(Self.list(["new"]), validator: "1")
         }
-        let running = Task { await Self.visit(repository) }
+        let running = Task { await JarvisRepositoryOrderingTests.visit(repository) }
         try await gate.wait()
         let pinned = Self.pins(["new"], at: clock.advance())
-        let joining = Task { await Self.visit(repository, pinned) }
+        let joining = Task { await JarvisRepositoryOrderingTests.visit(repository, pinned) }
         _ = try? await withDeadline(.milliseconds(50)) { await running.value }
         gate.open()
 
@@ -356,7 +356,7 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
             if call == 1 { await gate.pause() }
             return .modified(Self.list(call == 1 ? ["old"] : ["old", "windows"]), validator: "\(call)")
         }
-        let prefetch = Task { await Self.visit(repository) }
+        let prefetch = Task { await JarvisRepositoryOrderingTests.visit(repository) }
         try await gate.wait()
         let pinned = Self.pins(["windows"], at: clock.advance())
         clock.advance()
@@ -379,10 +379,10 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
             if call == 1 { await gate.pause() }
             return .modified(Self.list([call == 1 ? "theirs" : "mine"]), validator: "\(call)")
         }
-        let running = Task { await Self.visit(repository) }
+        let running = Task { await JarvisRepositoryOrderingTests.visit(repository) }
         try await gate.wait()
         let pinned = Self.pins(["windows"], at: clock.advance())
-        let waiting = Task { await Self.visit(repository, pinned) }
+        let waiting = Task { await JarvisRepositoryOrderingTests.visit(repository, pinned) }
         _ = try? await withDeadline(.milliseconds(50)) { await running.value }
         await cache.bind(account: "two")
         gate.open()
