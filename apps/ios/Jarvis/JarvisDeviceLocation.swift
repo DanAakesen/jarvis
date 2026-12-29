@@ -34,6 +34,11 @@ final class JarvisDeviceLocation: NSObject, CLLocationManagerDelegate, Observabl
     private static let latestLocationTimestampKey = "jarvis.deviceLocation.latestRequestedTimestamp"
     private static let persistedLocationTimestampKey = "jarvis.deviceLocation.latestPersistedTimestamp"
 
+    /// The Location source is on and iPhone lets Jarvis read it.
+    var isSharingLocation: Bool {
+        locationSourceEnabled == true && [.authorizedAlways, .authorizedWhenInUse].contains(authorizationStatus)
+    }
+
     override init() {
         super.init()
         manager.delegate = self

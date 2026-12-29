@@ -194,14 +194,14 @@ Waking takes 1.05 s, sleeping 0.7 s (`jarvis-orb-motion.ts`).
 
 | Effects | Where | Max signals | Rate × | Speed × | Brightness | Breathing | Frame rate (quality / cheap) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `full` (alive) | Voice, Chat, opening and loading | 9 | 1 | 1 | 1 | 0.16 | 60 fps / 20 fps |
+| `full` (alive) | Voice, Chat and loading | 9 | 1 | 1 | 1 | 0.16 | 60 fps / 20 fps |
 | `calm` | every other page (with the orb behind it since 16 Nov, #1923); sheets draw the network without an orb | 2 | 0.6 | 0.55 | 0.55 (energy ×0.4) | 0.1 | 20 fps / 10 fps |
 | `still` | sheets, drawer, privacy cover, Reduce Motion, previews | 0 | 0 | 0 | 0 | 0 | the network is drawn once; no timeline |
 
 - **Calm vs alive (Decision):** the same network everywhere; only the amount of life changes. Calm is "not zero, but
-  less". The opening drives the network with the *working* state while its orb stays calm; loading never implies listening.
+  less". Loading never implies listening.
 - **Chat (Decision):** a live orb at about 30% of the height, diameter `min(0.54 × width, 240)`, at 42% opacity in dark and
-  62% in light, with lines at `intensity` 0.7 so text stays legible. Voice and the opening use intensity 1.
+  62% in light, with lines at `intensity` 0.7 so text stays legible. Voice uses intensity 1.
 - **Still pose (Token):** `stillTime = stillFlow = 2.6` (`jarvis-orb-motion.ts`). Reduce Motion and a Settings
   switch ("Background motion") both draw it. A Live Activity or widget draws the still orb for its state.
 - **Token (Windows):** Windows draws no field. Its orb is the filament orb of the Jarvis design system

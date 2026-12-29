@@ -20,6 +20,14 @@ public enum JarvisOpeningStepStatus: Equatable, Sendable {
 }
 
 public extension JarvisOpeningStepStatus {
+    /// Calendar's open view. `read` is nil while still reading and false when the read failed or left a calendar out.
+    /// Without the calendar list or its permission only the main calendar is read, so that is never "ready".
+    static func calendar(read: Bool?, allHidden: Bool, mainCalendarOnly: Bool) -> Self? {
+        if allHidden { return .disabled }
+        guard let read else { return nil }
+        return read && !mainCalendarOnly ? .fresh : .failed
+    }
+
     /// Home's briefing: the server's answer, else the read's failure, else still waiting. A hidden card is not waited for.
     static func briefing(
         server: JarvisHomeBriefing.State?, failure: JarvisHomeBriefingStore.Failure?, isShown: Bool

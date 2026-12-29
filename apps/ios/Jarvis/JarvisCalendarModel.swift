@@ -227,15 +227,15 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
         await warmTask?.value
     }
 
-    /// What reading the open view ended in, for the opening's Calendar tick; nil while still reading. A calendar that
-    /// failed counts as a failure, so the opening never claims a partial day is ready.
+    /// What reading the open view ended in, for the opening's Calendar tick; nil while still reading.
     var openingStatus: JarvisOpeningStepStatus? {
-        if showsNoCalendar { return .disabled }
-        return switch state {
-        case .loaded: failedCalendarIds.isEmpty ? .fresh : .failed
-        case .offline, .failed: .failed
+        let read: Bool? = switch state {
+        case .loaded: failedCalendarIds.isEmpty
+        case .offline, .failed: false
         case .idle, .loading: nil
         }
+        return JarvisOpeningStepStatus.calendar(
+            read: read, allHidden: showsNoCalendar, mainCalendarOnly: needsConsent || calendarsFailed)
     }
 
     // MARK: Window

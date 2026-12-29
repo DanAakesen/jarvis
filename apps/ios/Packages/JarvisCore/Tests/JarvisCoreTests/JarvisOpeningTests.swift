@@ -151,31 +151,115 @@ final class JarvisOpeningTests: XCTestCase {
         XCTAssertNil(JarvisOpeningSummary.givenName(" "))
     }
 
-    func testRememberedSourcesShowOnlyWhatLastAnsweredAsConnected() throws {
+    func testALateAnswerFromAnEarlierSignInRecordsNothing() throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "opening-tests-\(UUID().uuidString)"))
         let memory = JarvisOpeningMemory(defaults: defaults)
-        XCTAssertEqual(memory.sources, [])
-        memory.record(.mail, connected: true)
-        memory.record(.calendar, connected: true)
-        memory.record(.github, connected: true)
-        memory.record(.mail, connected: false)
-        memory.ownerName = "Dan"
+        let first = memory.account
+        XCTAssertEqual(memory.account, first, "one scope until a sign-in or sign-out")
+        XCTAssertTrue(memory.record(.mail, connected: true, account: first))
+        memory.record(.calendar, connected: true, account: first)
+        memory.record(.github, connected: true, account: first)
+        memory.record(.mail, connected: false, account: first)
+        XCTAssertTrue(memory.setOwnerName("Dan", account: first))
         XCTAssertEqual(memory.sources, [.calendar, .github])
-        memory.clear()
+
+        memory.startAccount()
         XCTAssertEqual(memory.sources, [])
         XCTAssertNil(memory.ownerName)
+        XCTAssertFalse(memory.record(.mail, connected: true, account: first))
+        XCTAssertFalse(memory.setOwnerName("Dan", account: first))
+        XCTAssertEqual(memory.sources, [])
+        XCTAssertNil(memory.ownerName)
+    }
+
+    func testCalendarIsNeverReadyWithoutItsPermissionOrAFullRead() {
+        typealias S = JarvisOpeningStepStatus
+        XCTAssertNil(S.calendar(read: nil, allHidden: false, mainCalendarOnly: true))
+        XCTAssertEqual(S.calendar(read: true, allHidden: false, mainCalendarOnly: false), .fresh)
+        XCTAssertEqual(S.calendar(read: true, allHidden: false, mainCalendarOnly: true), .failed)
+        XCTAssertEqual(S.calendar(read: false, allHidden: false, mainCalendarOnly: false), .failed)
+        XCTAssertEqual(S.calendar(read: nil, allHidden: true, mainCalendarOnly: false), .disabled)
+
+        var run = unlocked()
+        answer(&run, at: 1)
+        var missing = unlocked()
+        missing.report(.calendar, S.calendar(read: true, allHidden: false, mainCalendarOnly: true)!, count: 0,
+                       at: at(1), timing: motion)
+        missing.report(.tasks, .fresh, at: at(1), timing: motion)
+        missing.report(.health, .fresh, at: at(1), timing: motion)
+        missing.report(.briefing, .fresh, at: at(1), timing: motion)
+        XCTAssertNotNil(run.plan(motion).ready)
+        XCTAssertNil(missing.plan(motion).ready)
+        XCTAssertNil(missing.summary.details(language: .en), "no \"No events\" from a partial calendar")
+    }
+
+    @MainActor
+    func testMailNeedsAStatusReadNotJustASavedInbox() async {
+        struct Saved: JarvisMailSnapshotKeeping {
+            func load() async -> JarvisMailSnapshot? {
+                JarvisMailSnapshot(accountId: "account", savedAt: Date(), rows: [])
+            }
+            func save(_ value: JarvisMailSnapshot) async {}
+        }
+        struct NoSends: JarvisMailPendingSendStore, JarvisMailFollowedSendKeeping {
+            func load() -> [JarvisMailPendingSend] { [] }
+            func save(_ sends: [JarvisMailPendingSend]) {}
+            func load() -> [String: String] { [:] }
+            func save(_ sends: [String: String]) {}
+        }
+        func backend(_ status: @escaping @Sendable () async throws -> JarvisMailStatus) -> JarvisMailBackend {
+            JarvisMailBackend(status: status, adapter: { _ in fatalError("never connected") },
+                              pendingSends: NoSends(), followedSends: NoSends())
+        }
+        let offline = JarvisMailStore(
+            backend: backend { throw JarvisMailError(.network, message: "-") }, snapshots: Saved())
+        await offline.prepareForDisplay()
+        XCTAssertNil(offline.openingConnection)
+
+        let gone = JarvisMailStore(backend: backend {
+            let none = ["read", "modify", "labels", "drafts", "send", "attachments", "assist"]
+                .map { "\"\($0)\":false" }.joined(separator: ",")
+            return try JSONDecoder().decode(JarvisMailStatus.self, from: Data(
+                "{\"state\":\"not_connected\",\"undoSeconds\":10,\"capabilities\":{\(none)}}".utf8))
+        })
+        await gone.prepareForDisplay()
+        XCTAssertEqual(gone.openingConnection, false)
+    }
+
+    func testGitHubNeedsACurrentDeliveryReport() {
+        let now = Date()
+        let data = JarvisDeliveryWidgetData(
+            generatedAt: now, needsDan: 1, working: 0, queued: 0, done: 0,
+            items: [.init(id: 1, title: "Synthetic", tone: .needsDan, line: "Synthetic")])
+        var state = FactoryDeliveryHomeState()
+        let request = state.begin()
+        state.finish(request, .failure(CancellationError()))
+        XCTAssertTrue(state.isAvailable, "Home says it could not load")
+        XCTAssertFalse(state.provesGitHub(at: now))
+
+        let next = state.begin(opening: true)
+        state.showCached(JarvisDeliveryLoad(data: data), for: next)
+        XCTAssertFalse(state.provesGitHub(at: now), "the phone's copy")
+        state.finish(next, .success(JarvisDeliveryLoad(data: data, failure: CancellationError())))
+        XCTAssertFalse(state.provesGitHub(at: now), "an older copy")
+        state.finish(state.begin(), .success(JarvisDeliveryLoad(data: data)))
+        XCTAssertTrue(state.provesGitHub(at: now))
     }
 }
 
 final class JarvisGravityTests: XCTestCase {
-    private let field = JarvisGravityField(sources: [.calendar, .mail, .health])
+    private var field: JarvisGravityField {
+        var field = JarvisGravityField()
+        for source in [JarvisOpeningSource.calendar, .mail, .health] { field.add(source, at: 0) }
+        return field
+    }
 
     private func distance(_ p: JarvisGravityField.Point) -> Double {
         hypot(p.x - JarvisGravityField.centreX, p.y - JarvisGravityField.centreY)
     }
 
     func testTheSpiralWindsIntoTheOrbWithoutJumping() {
-        XCTAssertEqual(field.particles.count, JarvisGravityField.particleCount)
+        XCTAssertEqual(JarvisGravityField().particles.count, JarvisGravityField.particleCount)
         let outside = field.particles.filter {
             distance(JarvisGravityField.position($0, at: max($0.born, 0.05))) > JarvisGravityField.radius
         }.count
@@ -201,7 +285,28 @@ final class JarvisGravityTests: XCTestCase {
         let pose = JarvisGravityField.pose(field.cards[0], at: 0.6, width: 140)!
         XCTAssertGreaterThanOrEqual(pose.x - 70 * pose.scale, 0, "held inside the screen")
         XCTAssertNil(JarvisGravityField.pose(field.cards[0], at: 1.2, width: 140), "broken up")
-        XCTAssertTrue(JarvisGravityField(sources: []).particles.allSatisfy { $0.born == 0 })
+        XCTAssertTrue(JarvisGravityField().particles.allSatisfy { $0.born == 0 })
+    }
+
+    func testSourcesLearnedAfterUnlockJoinWithoutDisturbingTheSpiral() {
+        var field = JarvisGravityField()
+        let spiral = field.particles.map { JarvisGravityField.position($0, at: 1.5).x }
+        field.add(.calendar, at: 1.2, latestBreak: 3.65)
+        field.add(.tasks, at: 1.2, latestBreak: 3.65)
+        field.add(.calendar, at: 2, latestBreak: 3.65)
+        XCTAssertEqual(field.cards.map(\.source), [.calendar, .tasks], "once each")
+        XCTAssertEqual(field.cards[0].from, 1.2, accuracy: 0.001)
+        XCTAssertEqual(field.cards[1].from, 1.34, accuracy: 0.001)
+        XCTAssertEqual(field.particles.prefix(spiral.count).map { JarvisGravityField.position($0, at: 1.5).x }, spiral)
+        XCTAssertTrue(field.particles.filter { $0.source == .tasks }.allSatisfy { $0.born == field.cards[1].breaks })
+
+        field.add(.mail, at: 3.4, latestBreak: 3.65)
+        XCTAssertFalse(field.cards.contains { $0.source == .mail }, "too late to arrive before the burst")
+        field.remove(.tasks, at: 1.5)
+        XCTAssertEqual(field.cards.map(\.source), [.calendar])
+        XCTAssertFalse(field.particles.contains { $0.source == .tasks })
+        field.remove(.calendar, at: 3)
+        XCTAssertEqual(field.cards.map(\.source), [.calendar], "already part of the orb")
     }
 
     func testTheBurstEndsOnHomeOutlinesAndTheLayoutRoundTrips() {

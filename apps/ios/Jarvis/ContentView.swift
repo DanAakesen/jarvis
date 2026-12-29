@@ -287,10 +287,12 @@ struct ContentView: View {
             guard scenePhase == .active,
                   !fixtureMode, let settingsClient else { return }
             let location = JarvisDeviceLocation.shared
+            let account = JarvisOpeningEvidence.account
             if let proactiveClient, let proactiveSettings = try? await proactiveClient.settings(), !Task.isCancelled {
                 location.setLocationSourceEnabled(
                     proactiveSettings.sources.first(where: { $0.id == .location })?.enabled ?? false
                 )
+                JarvisOpeningEvidence.record(.location, connected: location.isSharingLocation, account: account)
             }
             location.activate(using: settingsClient, proactive: proactiveClient)
             _ = await location.sync(using: settingsClient, force: true)
@@ -853,29 +855,33 @@ struct ContentView: View {
         }
         let calendar = sessionDependencies.calendarModel(epoch: epoch, language: language)
         let mail = sessionDependencies.mailStore
-        async let chatRead: Void = warmUpChat(chat)
-        async let calendarRead: Void = warmUpCalendar(calendar)
-        async let mailRead: Void = warmUpMail(mail)
+        // Taken before the reads, so an answer after sign-out or another sign-in records nothing.
+        let account = JarvisOpeningEvidence.account
+        async let chatRead: Void = warmUpChat(chat, account: account)
+        async let calendarRead: Void = warmUpCalendar(calendar, account: account)
+        async let mailRead: Void = warmUpMail(mail, account: account)
         _ = await (chatRead, calendarRead, mailRead)
         guard !Task.isCancelled else { return }
         sessionDependencies.warmedEpoch = epoch
     }
 
-    private func warmUpChat(_ chat: JarvisChatModel) async {
+    private func warmUpChat(_ chat: JarvisChatModel, account: String) async {
         await chat.prepareForDisplay()
-        guard chat.hasReadHistory else { return }
-        JarvisOpeningMemory().record(.chats, connected: true)
-        JarvisOpeningMemory().record(.memory, connected: true)
+        if chat.hasReadHistory { JarvisOpeningEvidence.record(.chats, connected: true, account: account) }
     }
 
-    private func warmUpCalendar(_ calendar: JarvisCalendarModel) async {
+    private func warmUpCalendar(_ calendar: JarvisCalendarModel, account: String) async {
         guard calendar.source != nil else {
             opening?.step(.calendar, .unavailable)
             return
         }
         await calendar.prepareForDisplay {
+            if calendar.openingStatus == .disabled {
+                JarvisOpeningEvidence.record(.calendar, connected: false, account: account)
+            } else if calendar.state == .loaded {
+                JarvisOpeningEvidence.record(.calendar, connected: true, account: account)
+            }
             guard let status = calendar.openingStatus else { return }
-            if status == .fresh { JarvisOpeningMemory().record(.calendar, connected: true) }
             // Count only when the open view holds today and all of it.
             let count = calendar.window.contains(Date()) && !calendar.truncated
                 ? calendar.entries(on: Date()).count : nil
@@ -883,13 +889,11 @@ struct ContentView: View {
         }
     }
 
-    private func warmUpMail(_ mail: JarvisMailStore?) async {
+    private func warmUpMail(_ mail: JarvisMailStore?, account: String) async {
         guard let mail else { return }
         await mail.prepareForDisplay()
-        switch mail.phase {
-        case .ready: JarvisOpeningMemory().record(.mail, connected: true)
-        case .reconnect, .notConnected: JarvisOpeningMemory().record(.mail, connected: false)
-        case .idle, .loading, .failed: break
+        if let connected = mail.openingConnection {
+            JarvisOpeningEvidence.record(.mail, connected: connected, account: account)
         }
     }
 

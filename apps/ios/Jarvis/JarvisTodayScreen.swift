@@ -71,8 +71,11 @@ private struct HomeOpeningUpdates: ViewModifier {
             .onChange(of: model.briefing.isConnected) { _, connected in
                 if connected, opening != nil { Task { await model.briefing.ensure() } }
             }
-            .onChange(of: delivery.isAvailable, initial: true) { _, available in
-                if available { JarvisOpeningMemory().record(.github, connected: true) }
+            // Only a current report: a failed or saved copy is not evidence that GitHub is connected.
+            .onChange(of: delivery.state.provesGitHub(at: Date()), initial: true) { _, proven in
+                if proven {
+                    JarvisOpeningEvidence.record(.github, connected: true, account: JarvisOpeningEvidence.account)
+                }
             }
     }
 }

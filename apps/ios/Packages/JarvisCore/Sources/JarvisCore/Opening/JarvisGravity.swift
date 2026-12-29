@@ -31,8 +31,9 @@ public struct JarvisGravityField: Sendable {
         public var start: Double
         public var duration: Double
         var spiralSpeed: Double
-        /// Zero for the first particles; a card particle appears when its card breaks.
+        /// Zero for the spiral's own particles; a source's particles appear when its card breaks.
         public var born: Double = 0
+        public var source: JarvisOpeningSource?
         var cardAngle = 0.0
         var phase = 0.0, delta = 0.0, nodeDelta = 0.0
         var settles: Double { start + duration }
@@ -60,17 +61,33 @@ public struct JarvisGravityField: Sendable {
         var x: Double, y: Double, z: Double, brightness: Double, radius: Double, angle: Double, k: Double
     }
 
-    public let particles: [Particle]
-    public let cards: [Card]
+    public private(set) var particles: [Particle]
+    public private(set) var cards: [Card]
 
-    public init(sources: [JarvisOpeningSource]) {
-        let cards = sources.enumerated().map { index, source in
-            Card(source: source,
-                 angle: Self.cardAngles[JarvisOpeningSource.allCases.firstIndex(of: source) ?? 0],
-                 from: 0.16 + Double(index) * 0.14, breaks: 0.98 + Double(index) * 0.14)
-        }
-        self.cards = cards
-        particles = Self.particles(cards)
+    /// The spiral alone. Sources join later with `add`, once Dan has unlocked.
+    public init() {
+        particles = Self.spiral
+        cards = []
+    }
+
+    /// Flies a source's card in from `time`, `0.82` long and staggered behind the last one; it breaks into particles
+    /// that join the orb. A card that could not break at least `0.4` after starting and by `latestBreak` is left out.
+    public mutating func add(_ source: JarvisOpeningSource, at time: Double, latestBreak: Double? = nil) {
+        guard !cards.contains(where: { $0.source == source }) else { return }
+        let from = max(time, 0.16, (cards.last?.from ?? -1) + 0.14)
+        let breaks = min(from + 0.82, latestBreak ?? .infinity)
+        guard breaks - from >= 0.4 else { return }
+        let index = JarvisOpeningSource.allCases.firstIndex(of: source) ?? 0
+        let card = Card(source: source, angle: Self.cardAngles[index], from: from, breaks: breaks)
+        cards.append(card)
+        particles.append(contentsOf: Self.particles(for: card, seed: UInt32(52 + index)))
+    }
+
+    /// Takes a card back before it has broken; afterwards it is already part of the orb.
+    public mutating func remove(_ source: JarvisOpeningSource, at time: Double) {
+        guard let card = cards.first(where: { $0.source == source }), time < card.breaks else { return }
+        cards.removeAll { $0.source == source }
+        particles.removeAll { $0.source == source }
     }
 
     // MARK: Easing
@@ -101,7 +118,8 @@ public struct JarvisGravityField: Sendable {
 
     // MARK: Particles
 
-    private static func particles(_ cards: [Card]) -> [Particle] {
+    /// The spiral's own particles, the same for every start.
+    private static let spiral: [Particle] = {
         let guides = JarvisFilamentOrbBody.guides
         var random = JarvisFilamentOrbBody.Random(seed: 1207)
         func r() -> Double { random.next() }
@@ -150,37 +168,35 @@ public struct JarvisGravityField: Sendable {
                 spiralSpeed: 0.55 + 190 / (spiral + 70)))
         }
 
-        // Each card breaks into particles that join the orb from where the card was.
-        var claim = JarvisFilamentOrbBody.Random(seed: 52)
-        var used = Set<Int>()
-        for card in cards {
-            var claimed = 0
-            let (rho, th) = cardPath(card.angle, 1)
-            for i in list.indices where claimed < particlesPerCard {
-                if list[i].band == 0 || used.contains(i) { continue }
-                if claim.next() > 0.45 { continue }
-                used.insert(i)
-                claimed += 1
-                list[i].born = card.breaks
-                list[i].start = card.breaks + list[i].k * 0.2
-                list[i].duration = 0.66 + list[i].j * 0.3
-                list[i].spiralRadius = (rho + (claim.next() - 0.5) * 110) / (contract(card.breaks) * enter(card.breaks))
-                list[i].spiralSpeed = 0.55 + 190 / (rho + 70)
-                list[i].cardAngle = th + (claim.next() - 0.5) * 1.3
-                list[i].tiltOffset = (claim.next() - 0.5) * 0.1
-            }
-        }
-
         // Each orbit is phased so the swirl winds forward into it, never jumping.
         var phasing = JarvisFilamentOrbBody.Random(seed: 99)
         for i in list.indices {
-            var p = list[i]
-            p.delta = -phasing.next() * 0.5
-            p.nodeDelta = wrap(p.orientation - spiralNode)
-            p.phase = p.born > 0
-                ? p.cardAngle - p.delta - p.spiralSpeed * (p.born - p.settles) - p.speed * (p.born * 0.9 + 2.6)
-                : p.spiralAngle - p.delta + p.spiralSpeed * p.settles - p.speed * 2.6
-            list[i] = p
+            list[i].delta = -phasing.next() * 0.5
+            list[i].nodeDelta = wrap(list[i].orientation - spiralNode)
+            let p = list[i]
+            list[i].phase = p.spiralAngle - p.delta + p.spiralSpeed * p.settles - p.speed * 2.6
+        }
+        return list
+    }()
+
+    /// A card's particles: copies of spiral orbits that instead join the orb from where the card broke.
+    private static func particles(for card: Card, seed: UInt32) -> [Particle] {
+        var claim = JarvisFilamentOrbBody.Random(seed: seed)
+        var list: [Particle] = []
+        let (rho, th) = cardPath(card.angle, 1)
+        for base in spiral where list.count < particlesPerCard {
+            if base.band == 0 || claim.next() > 0.45 { continue }
+            var p = base
+            p.source = card.source
+            p.born = card.breaks
+            p.start = card.breaks + p.k * 0.2
+            p.duration = 0.66 + p.j * 0.3
+            p.spiralRadius = (rho + (claim.next() - 0.5) * 110) / (contract(card.breaks) * enter(card.breaks))
+            p.spiralSpeed = 0.55 + 190 / (rho + 70)
+            p.cardAngle = th + (claim.next() - 0.5) * 1.3
+            p.tiltOffset = (claim.next() - 0.5) * 0.1
+            p.phase = p.cardAngle - p.delta - p.spiralSpeed * (p.born - p.settles) - p.speed * (p.born * 0.9 + 2.6)
+            list.append(p)
         }
         return list
     }
@@ -302,13 +318,13 @@ public struct JarvisGravityField: Sendable {
     ]
 
     /// A point on the borders of `rects` for each particle, longer borders taking more.
-    public static func homeTargets(_ rects: [CGRect]) -> [(x: Double, y: Double)] {
+    public static func homeTargets(_ rects: [CGRect], count: Int = particleCount) -> [(x: Double, y: Double)] {
         let rects = rects.filter { $0.width > 0 && $0.height > 0 }
         let list = rects.isEmpty ? fallbackHome : rects
         let weights = list.map { 2 * Double($0.width + $0.height) }
         let total = weights.reduce(0, +)
         var random = JarvisFilamentOrbBody.Random(seed: 31)
-        return (0..<particleCount).map { _ in
+        return (0..<count).map { _ in
             var v = random.next() * total, i = 0
             while i < list.count - 1 && v > weights[i] {
                 v -= weights[i]

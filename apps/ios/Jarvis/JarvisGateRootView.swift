@@ -1,4 +1,3 @@
-import CoreLocation
 import JarvisCore
 import LocalAuthentication
 import SwiftUI
@@ -154,7 +153,7 @@ private final class JarvisGateModel: ObservableObject {
     @Published private(set) var openingRevealsHome = false
     let openingReporter = JarvisOpeningReporter()
     let openingTiming: JarvisOpeningTiming
-    private(set) var openingField: JarvisGravityField?
+    @Published private(set) var openingField: JarvisGravityField?
     private let openingMemory = JarvisOpeningMemory()
     private var openingSchedule: Task<Void, Never>?
     @Published private(set) var contentEpoch = 0
@@ -330,8 +329,7 @@ private final class JarvisGateModel: ObservableObject {
         openingState = showsOpening ? .visible : .finished
         openingTiming = .make(motionScale: JarvisNativeAppearance.shared.themeProfile.motionScale,
                               reduceMotion: UIAccessibility.isReduceMotionEnabled)
-        openingField = showsOpening
-            ? JarvisGravityField(sources: Self.openingSources(JarvisOpeningMemory())) : nil
+        openingField = showsOpening ? JarvisGravityField() : nil
         if Self.isNavigationFixture {
             tokenStore = nil
             provider = nil
@@ -496,17 +494,30 @@ private final class JarvisGateModel: ObservableObject {
 
     // MARK: Opening screen
 
-    /// The sources known connected from earlier starts, plus Location when it is on and allowed right now.
-    private static func openingSources(_ memory: JarvisOpeningMemory) -> [JarvisOpeningSource] {
-        var sources = Set(memory.sources)
-        let location = JarvisDeviceLocation.shared
-        if location.locationSourceEnabled == true,
-           [.authorizedAlways, .authorizedWhenInUse].contains(location.authorizationStatus) {
+    /// Source cards fly in only after Face ID: the ones last answered as connected for this sign-in, plus Location when
+    /// it is on and allowed right now. Reads that answer meanwhile add to them or take them back.
+    private func revealOpeningSources() {
+        var sources = Set(openingMemory.sources)
+        if JarvisDeviceLocation.shared.isSharingLocation {
             sources.insert(.location)
         } else {
             sources.remove(.location)
         }
-        return JarvisOpeningSource.allCases.filter(sources.contains)
+        for source in JarvisOpeningSource.allCases where sources.contains(source) {
+            openingSource(source, connected: true)
+        }
+    }
+
+    private func openingSource(_ source: JarvisOpeningSource, connected: Bool) {
+        guard openingState == .visible, presentation == .unlocked, openingRun.unlockedAt != nil,
+              openingRun.plan(openingTiming).ending == nil, var field = openingField else { return }
+        let frame = openingRun.frame(at: Date(), timing: openingTiming)
+        if connected {
+            field.add(source, at: frame.time, latestBreak: openingTiming.isStill ? nil : frame.burst.map { $0 - 0.2 })
+        } else {
+            field.remove(source, at: frame.time)
+        }
+        openingField = field
     }
 
     private func connectOpening() {
@@ -514,6 +525,11 @@ private final class JarvisGateModel: ObservableObject {
             self?.openingStep(step, status, count: count)
         }
         openingReporter.onRouteAway = { [weak self] in self?.openingRoutedAway() }
+        if openingState == .visible {
+            JarvisOpeningEvidence.onSource = { [weak self] source, connected in
+                self?.openingSource(source, connected: connected)
+            }
+        }
     }
 
     private func updateOpening() {
@@ -522,23 +538,34 @@ private final class JarvisGateModel: ObservableObject {
         case .loading, .lock(.waiting):
             break
         case .unlocked:
+            let isFirst = openingRun.unlockedAt == nil
             openingRun.unlock(at: Date())
-            if firstRunStep == nil { loadOwnerName() } else { openingRun.end(.attention, at: Date()) }
+            if firstRunStep != nil {
+                openingRun.end(.attention, at: Date())
+            } else if isFirst {
+                revealOpeningSources()
+                loadOwnerName()
+            }
         case .signIn, .lock:
+            // Nothing personal stays on the way to the gate.
+            openingRun.summary = JarvisOpeningSummary()
+            if openingField?.cards.isEmpty == false { openingField = JarvisGravityField() }
             openingRun.end(.attention, at: Date())
         }
         scheduleOpening()
     }
 
-    /// The given name for the Ready line: the one kept from before, else read once after unlock.
+    /// The given name for the Ready line: the one kept for this sign-in, else read once after unlock.
     private func loadOwnerName() {
+        let account = openingMemory.account
         openingRun.summary.ownerName = openingMemory.ownerName
         guard openingMemory.ownerName == nil, let client else { return }
         Task { [weak self] in
             guard let name = try? await JarvisSettingsClient(client: client).loadOwnerProfile().name,
                   let given = JarvisOpeningSummary.givenName(name), let self,
-                  !JarvisComposition.accountAccessSuspended else { return }
-            self.openingMemory.ownerName = given
+                  !JarvisComposition.accountAccessSuspended,
+                  self.openingMemory.setOwnerName(given, account: account),
+                  self.presentation == .unlocked else { return }
             self.openingRun.summary.ownerName = given
         }
     }
@@ -596,6 +623,7 @@ private final class JarvisGateModel: ObservableObject {
         openingSchedule = nil
         openingState = .finished
         openingField = nil
+        JarvisOpeningEvidence.onSource = nil
         refreshOverlay()
     }
 
@@ -609,6 +637,7 @@ private final class JarvisGateModel: ObservableObject {
 
         do {
             _ = try await client.createOwnerSession()
+            openingMemory.startAccount()
             watchRevocationNotice = nil
             JarvisWatchBridge.shared.configure(client: client)
             await JarvisAppCache.clear()
@@ -637,12 +666,16 @@ private final class JarvisGateModel: ObservableObject {
         // Only a deliberate sign-out discards what Home still owes; a lapsed session keeps it for the owner. Said here
         // because the line above does nothing while access is already suspended.
         JarvisWidgetSnapshotPublisher.shared.briefing.signOut()
+        // Before anything can fail: the opening drops what it knows, and reads still on their way record nothing.
+        openingMemory.startAccount()
+        openingRun.summary = JarvisOpeningSummary()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
         // Before anything can fail: a sign-out always forgets the Live conversation, unlike a lapsed session.
         VoiceLiveRecovery().save(nil)
         defer { isSigningOut = false }
         presentation = .loading
+        if openingState == .visible { finishOpening() }
         refreshOverlay()
         let watchRevoked = await JarvisWatchBridge.shared.disconnect()
         // While the session still exists, so Jarvis can be told the grocery list is unlinked.
@@ -659,7 +692,6 @@ private final class JarvisGateModel: ObservableObject {
             JarvisTrainingLocalData.clear()
             JarvisFactoryVerdicts.shared.clear()
             JarvisSharedNotes.shared.resetSession()
-            openingMemory.clear()
             await JarvisAppCache.clear()
             contentEpoch += 1
             chatTurnRecovery.reset(toEpoch: contentEpoch)
@@ -939,7 +971,8 @@ private struct JarvisGateOverlayView: View {
             if model.openingState == .visible, !model.hidesOpening, let field = model.openingField {
                 JarvisOpeningView(
                     run: model.openingRun, timing: model.openingTiming, field: field,
-                    reporter: model.openingReporter, onSkip: model.skipOpening
+                    reporter: model.openingReporter, isUnlocked: model.presentation == .unlocked,
+                    onSkip: model.skipOpening
                 )
                 // A gate that needs Dan takes taps while the particles still leave.
                 .allowsHitTesting(model.openingRun.plan(model.openingTiming).ending != .attention)

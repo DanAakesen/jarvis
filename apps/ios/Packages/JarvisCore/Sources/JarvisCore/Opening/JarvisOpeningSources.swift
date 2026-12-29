@@ -20,9 +20,11 @@ public enum JarvisOpeningSource: String, CaseIterable, Sendable {
     }
 }
 
-/// Which sources last answered as connected, and the owner's given name, kept on this iPhone so the next opening
-/// knows them without asking. Only reads the app already makes write here; sign-out clears it.
+/// Which sources last answered as connected, and the owner's given name, kept on this iPhone for the signed-in account
+/// so the next opening knows them without asking. Only reads the app already makes write here. A sign-in or sign-out
+/// starts a new account scope, and a read started under an earlier one records nothing.
 public struct JarvisOpeningMemory {
+    public static let accountKey = "jarvis.opening.account"
     public static let sourcesKey = "jarvis.opening.sources"
     public static let nameKey = "jarvis.opening.ownerName"
 
@@ -30,6 +32,22 @@ public struct JarvisOpeningMemory {
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+    }
+
+    /// The current sign-in's scope, made on first use so a session signed in before this existed has one. A read keeps
+    /// the value it started with and records under it.
+    public var account: String {
+        if let account = defaults.string(forKey: Self.accountKey) { return account }
+        let account = UUID().uuidString
+        defaults.set(account, forKey: Self.accountKey)
+        return account
+    }
+
+    /// A sign-in or sign-out: nothing from before survives.
+    public func startAccount() {
+        defaults.set(UUID().uuidString, forKey: Self.accountKey)
+        defaults.removeObject(forKey: Self.sourcesKey)
+        defaults.removeObject(forKey: Self.nameKey)
     }
 
     private var stored: Set<String> { Set(defaults.stringArray(forKey: Self.sourcesKey) ?? []) }
@@ -40,19 +58,42 @@ public struct JarvisOpeningMemory {
         return JarvisOpeningSource.allCases.filter { stored.contains($0.rawValue) }
     }
 
-    public func record(_ source: JarvisOpeningSource, connected: Bool) {
+    /// False, and nothing changes, when the account has changed since `account` was taken.
+    @discardableResult
+    public func record(_ source: JarvisOpeningSource, connected: Bool, account: String) -> Bool {
+        guard account == self.account else { return false }
         var stored = stored
         let changed = connected ? stored.insert(source.rawValue).inserted : stored.remove(source.rawValue) != nil
         if changed { defaults.set(stored.sorted(), forKey: Self.sourcesKey) }
+        return true
     }
 
-    public var ownerName: String? {
-        get { defaults.string(forKey: Self.nameKey) }
-        nonmutating set { defaults.set(newValue, forKey: Self.nameKey) }
-    }
+    public var ownerName: String? { defaults.string(forKey: Self.nameKey) }
 
-    public func clear() {
-        defaults.removeObject(forKey: Self.sourcesKey)
-        defaults.removeObject(forKey: Self.nameKey)
+    @discardableResult
+    public func setOwnerName(_ name: String, account: String) -> Bool {
+        guard account == self.account else { return false }
+        defaults.set(name, forKey: Self.nameKey)
+        return true
+    }
+}
+
+@MainActor
+public extension JarvisMailStore {
+    /// Connected only after a successful status read: a saved Inbox alone proves nothing. Nil when unknown.
+    var openingConnection: Bool? {
+        switch phase {
+        case .reconnect, .notConnected: false
+        case .ready: isConnected ? true : nil
+        case .idle, .loading, .failed: nil
+        }
+    }
+}
+
+public extension FactoryDeliveryHomeState {
+    /// GitHub is shown only for a current delivery report with work in it: never a failed, older or cached one.
+    func provesGitHub(at now: Date) -> Bool {
+        guard let data, !couldNotLoad, !isUpdating, !isStale(at: now) else { return false }
+        return !data.isEmpty
     }
 }

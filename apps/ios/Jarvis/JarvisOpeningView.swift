@@ -14,6 +14,22 @@ enum JarvisOpening {
     }
 }
 
+/// Connection evidence from the reads the app already makes. A read takes `account` before it starts and records under
+/// it, so an answer that arrives after sign-out, another sign-in, lost access or cancellation changes nothing.
+@MainActor
+enum JarvisOpeningEvidence {
+    /// Set while the opening is up, so a source it learns of can fly in.
+    static var onSource: ((JarvisOpeningSource, Bool) -> Void)?
+
+    static var account: String { JarvisOpeningMemory().account }
+
+    static func record(_ source: JarvisOpeningSource, connected: Bool, account: String) {
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended,
+              JarvisOpeningMemory().record(source, connected: connected, account: account) else { return }
+        onSource?(source, connected)
+    }
+}
+
 /// Where the shell and Home say what their own cold-start reads answered. It exists only while the opening is up.
 @MainActor
 final class JarvisOpeningReporter {
@@ -61,6 +77,8 @@ struct JarvisOpeningView: View {
     let timing: JarvisOpeningTiming
     let field: JarvisGravityField
     let reporter: JarvisOpeningReporter
+    /// Source cards, the name and the counts are drawn and spoken only while unlocked.
+    let isUnlocked: Bool
     let onSkip: () -> Void
 
     @Environment(\.jarvisDesign) private var design
@@ -100,9 +118,9 @@ struct JarvisOpeningView: View {
 
     private var statuses: [JarvisOpeningStepStatus] { JarvisOpeningStep.allCases.map { run.status(of: $0) } }
 
-    /// Counts and the name are spoken only after unlock and once everything has answered.
+    /// Counts and the name are spoken only while unlocked and once everything has answered.
     private var spokenProgress: String {
-        if run.unlockedAt != nil, run.settledAt != nil, !run.hasFailure {
+        if isUnlocked, run.settledAt != nil, !run.hasFailure {
             return [run.summary.title(language: .default), run.summary.details(language: .default)]
                 .compactMap { $0 }.joined(separator: ". ")
         }
@@ -119,14 +137,14 @@ struct JarvisOpeningView: View {
 
     private func gravity(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
         let home = frame.burst.map { frame.time > $0 } == true
-            ? JarvisGravityField.homeTargets(homeRects(layout)) : []
+            ? JarvisGravityField.homeTargets(homeRects(layout), count: field.particles.count) : []
         return Canvas { context, size in
             var drawing = context
             zoom(&drawing, frame, layout)
             JarvisGravityPainter(field: field, colors: colors, time: frame.time, ready: frame.ready,
                                  burst: frame.burst, home: home)
                 .paint(&drawing, size: size)
-            drawCards(&drawing, frame, layout)
+            if isUnlocked { drawCards(&drawing, frame, layout) }
         } symbols: {
             ForEach(Array(field.cards.enumerated()), id: \.offset) { index, card in
                 chip(card.source).tag(index * 2)
@@ -144,17 +162,19 @@ struct JarvisOpeningView: View {
 
     private func drawCards(_ context: inout GraphicsContext, _ frame: JarvisOpeningFrame,
                            _ layout: JarvisGravityLayout) {
+        let burst = frame.burst ?? .infinity
+        let leaving = 1 - JarvisGravityField.phase(frame.time, burst - 0.1, burst + 0.15)
         for (index, card) in field.cards.enumerated() {
-            guard let resting = context.resolveSymbol(id: index * 2),
+            guard leaving > 0, let resting = context.resolveSymbol(id: index * 2),
                   let lit = context.resolveSymbol(id: index * 2 + 1),
                   let pose = JarvisGravityField.pose(card, at: frame.time, width: resting.size.width) else { continue }
             var copy = context
             let centre = layout.point(pose.x, pose.y)
             copy.translateBy(x: centre.x, y: centre.y)
             copy.scaleBy(x: pose.scale * layout.scale, y: pose.scale * layout.scale)
-            copy.opacity = pose.opacity
+            copy.opacity = pose.opacity * leaving
             copy.draw(resting, at: .zero)
-            copy.opacity = pose.opacity * pose.lit
+            copy.opacity = pose.opacity * pose.lit * leaving
             copy.draw(lit, at: .zero)
         }
     }
@@ -178,17 +198,17 @@ struct JarvisOpeningView: View {
     private func stillField(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
         let t = frame.time, burst = frame.burst ?? .infinity
         let leaving = 1 - JarvisGravityField.phase(t, burst, burst + 0.3)
-        let rows = [field.cards.prefix(4), field.cards.dropFirst(4).prefix(3), field.cards.dropFirst(7)]
+        let shown = isUnlocked ? field.cards : []
+        let rows = [shown.prefix(4), shown.dropFirst(4).prefix(3), shown.dropFirst(7)]
         return ZStack {
-            JarvisOpeningStillOrb(field: field, colors: colors)
+            JarvisOpeningStillOrb(colors: colors)
                 .equatable()
                 .opacity(JarvisGravityField.phase(t, 0, 0.5) * leaving)
             ForEach(Array(rows.enumerated()), id: \.offset) { row, cards in
                 HStack(spacing: 8) {
                     ForEach(Array(cards), id: \.source) { card in
-                        let n = Double(field.cards.firstIndex { $0.source == card.source } ?? 0)
                         chip(card.source, isCompact: true)
-                            .opacity(JarvisGravityField.phase(t, 0.3 + n * 0.1, 0.55 + n * 0.1) * leaving)
+                            .opacity(JarvisGravityField.phase(t, card.from, card.from + 0.25) * leaving)
                     }
                 }
                 .scaleEffect(layout.scale)
@@ -205,7 +225,7 @@ struct JarvisOpeningView: View {
         let visible = JarvisGravityField.phase(t, 0.15, 0.4)
             * (1 - JarvisGravityField.phase(t, burst - 0.1, burst + 0.15))
         let x = JarvisGravityField.centreX
-        if t < ready {
+        if t < ready || !isUnlocked {
             JarvisStepTicks(statuses: statuses)
                 .position(layout.point(x, 657.5))
                 .opacity(visible * (1 - JarvisGravityField.phase(t, ready - 0.2, ready)))
@@ -227,18 +247,18 @@ struct JarvisOpeningView: View {
     }
 }
 
+/// The spiral as it settles, without sources, so it stays still as their chips appear.
 private struct JarvisOpeningStillOrb: View, Equatable {
-    let field: JarvisGravityField
     let colors: JarvisFilamentOrbColors
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.colors == rhs.colors && lhs.field.cards.map(\.source) == rhs.field.cards.map(\.source)
+        lhs.colors == rhs.colors
     }
 
     var body: some View {
         Canvas { context, size in
-            JarvisGravityPainter(field: field, colors: colors, time: 3.1, ready: nil, burst: nil, home: [],
-                                 showsRing: false)
+            JarvisGravityPainter(field: JarvisGravityField(), colors: colors, time: 3.1, ready: nil, burst: nil,
+                                 home: [], showsRing: false)
                 .paint(&context, size: size)
         }
     }

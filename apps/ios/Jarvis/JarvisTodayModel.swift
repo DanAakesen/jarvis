@@ -167,14 +167,16 @@ final class JarvisTodayModel: ObservableObject {
         now = dependencies.now()
         if let fixture = dependencies.fixture {
             apply(fixture)
-            reportTasks(to: opening)
-            reportSteps(to: opening)
+            reportTasks(to: opening, account: nil)
+            reportSteps(to: opening, account: nil)
             await (force ? briefing.reload() : briefing.ensure())
             return
         }
+        // Taken before the reads, so an answer after sign-out or another sign-in records nothing.
+        let account = JarvisOpeningEvidence.account
         async let loadedSleepGoal: Void = loadSleepGoal()
-        async let loadedTasks: Void = loadTasks(force: force, reportingTo: opening)
-        async let loadedSteps: Void = loadSteps(reportingTo: opening)
+        async let loadedTasks: Void = loadTasks(force: force, reportingTo: opening, account: account)
+        async let loadedSteps: Void = loadSteps(reportingTo: opening, account: account)
         async let loadedWorkouts: Void = loadWorkouts()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = refreshEnergy()
@@ -186,23 +188,22 @@ final class JarvisTodayModel: ObservableObject {
         if !Task.isCancelled { lastLoadedAt = dependencies.now() }
     }
 
-    private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?) async {
+    private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?, account: String) async {
         await loadTasks(force: force)
-        if !Task.isCancelled { reportTasks(to: opening) }
+        if !Task.isCancelled { reportTasks(to: opening, account: account) }
     }
 
-    private func loadSteps(reportingTo opening: JarvisOpeningReporter?) async {
+    private func loadSteps(reportingTo opening: JarvisOpeningReporter?, account: String) async {
         await loadSteps()
-        if !Task.isCancelled { reportSteps(to: opening) }
+        if !Task.isCancelled { reportSteps(to: opening, account: account) }
     }
 
-    /// The tasks tick and due count; a list the server cut short gives no count.
-    private func reportTasks(to opening: JarvisOpeningReporter?) {
+    /// The tasks tick and due count; a list the server cut short gives no count. A nil `account` records no source.
+    private func reportTasks(to opening: JarvisOpeningReporter?, account: String?) {
         guard let status = Self.openingStatus(taskData) else { return }
-        if !isFixture, status == .fresh || status == .unavailable {
-            let memory = JarvisOpeningMemory()
-            memory.record(.tasks, connected: status == .fresh)
-            memory.record(.vault, connected: status == .fresh)
+        if let account, status == .fresh || status == .unavailable {
+            JarvisOpeningEvidence.record(.tasks, connected: status == .fresh, account: account)
+            JarvisOpeningEvidence.record(.vault, connected: status == .fresh, account: account)
         }
         var due: Int?
         if let data = taskData.value, data.total <= data.tasks.count {
@@ -213,12 +214,16 @@ final class JarvisTodayModel: ObservableObject {
     }
 
     /// The Health tick and today's steps. Zero steps says nothing: HealthKit answers that when reading is refused.
-    private func reportSteps(to opening: JarvisOpeningReporter?) {
+    private func reportSteps(to opening: JarvisOpeningReporter?, account: String?) {
         guard let status = Self.openingStatus(steps) else { return }
         let today = steps.value.map { $0.daily[timeCalendar.startOfDay(for: now)] ?? $0.hourly.reduce(0, +) }
-        if !isFixture {
-            if let today, today > 0, status == .fresh { JarvisOpeningMemory().record(.health, connected: true) }
-            if status == .unavailable { JarvisOpeningMemory().record(.health, connected: false) }
+        if let account {
+            if let today, today > 0, status == .fresh {
+                JarvisOpeningEvidence.record(.health, connected: true, account: account)
+            }
+            if status == .unavailable {
+                JarvisOpeningEvidence.record(.health, connected: false, account: account)
+            }
         }
         opening?.step(.health, status, count: today)
     }
