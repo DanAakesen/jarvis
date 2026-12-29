@@ -21,6 +21,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Resume a lost Live call in the same conversation ([#2947](https://github.com/DanAakesen/jarvis/pull/2947))
+
+One deliberate Start may resume the same conversation only when the service can verify no other call is active. A dropped iPhone connection can still appear active. Check that it is the only call before replacing it and check again before declaring the new call ready. If another device has a call or the check fails, keep the conversation for the next Start. Share the partial reply with Voice without replaying the interrupted turn.
+
+### 2026-12-29 · Windows Vision follows the continuous Live screen feed ([#2948](https://github.com/DanAakesen/jarvis/pull/2948))
+
+Dan directs Windows by voice while watching the screen or walking away. All contributors, including the Orchestrator, must base screen decisions on the continuously updated screen feed sent to Live 1.2. The resulting view verifies the effect and supplies the spoken result. Only Dan can authorize a different approach. The [Windows Vision architecture](vision-architecture.md) excludes screenshots, including for verification.
+
 ### 2026-12-29 · Preserve the layout of an opened email ([#2940](https://github.com/DanAakesen/jarvis/pull/2940))
 
 Opening or expanding an email should show its layout and load its pictures automatically. A sender can learn that a message was opened. Lists, search previews, background sync and collapsed messages must make no remote image requests. Links and downloads require a tap.

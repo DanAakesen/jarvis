@@ -162,6 +162,17 @@ function makeHistoryMessage(
 }
 
 describe('owner shared greeting and continuity', () => {
+  it.each([['gpt-live-1.2', true], ['gpt-realtime-2.1', true], ['gpt-live-1', false], ['pi', false]] as const)(
+    'replays a spoken follow-up after a reply %s gave itself: %s', (model, replayed) => {
+      const continuity = createOwnerGreetingContinuity({ now: () => NOW });
+      const voice = { sessionId: '7', channel: 'voice' as const, at: NOW };
+      const notes = continuity.buildPiTurnNotes({ messageId: '99', channel: 'voice', situation: null, localState: { nowFeed: null, history: [
+        makeHistoryMessage({ ...voice, id: '1', role: 'dan', text: 'Remember the blue folder.' }),
+        makeHistoryMessage({ ...voice, id: '2', role: 'jarvis', text: 'I will.', model }),
+      ] } }).notes.join('\n');
+      expect(notes.includes('Remember the blue folder.')).toBe(replayed);
+    });
+
   it.each(['live', 'realtime'])('keeps the %s booking receipt when its late Calendar card alone would displace it', origin => {
     const continuity = createOwnerGreetingContinuity({ now: () => NOW });
     const voice = { sessionId: '7', channel: 'voice' as const, at: NOW };
