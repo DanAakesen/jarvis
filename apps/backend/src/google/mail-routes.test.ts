@@ -12,6 +12,7 @@ import { digest, MiB, openMailbox } from './mail-session.js';
 import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
 import { createQuota } from './mail-throttle.js';
 import { changes, matchesView, summarize } from './mail-read.js';
+import { gmailMessageContent } from './message-content.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
 import { buildApp } from '../app.js';
@@ -230,6 +231,37 @@ describe('owner Mail', () => {
     expect((await app.inject({url:'/mail/threads/t1?messageId=other',headers})).statusCode).toBe(404);
     expect(inertHtml('<svg><script>alert()</script></svg><a href="javascript:x"><b>Safe</b></a><style>url(x)</style>'))
       .toEqual({html:'<b>Safe</b>',text:'Safe'});
+  });
+  it('keeps hidden words out of Chat, reading and forwarding when a message is too complex to format',async () => {
+    const {box,store,call,google} = await setup();
+    const message = (html: string) => gmailMessage.parse({...mail('m1'),payload:{...mail().payload,
+      parts:[{mimeType:'text/html',body:encoded(html)}]}});
+    // Past the element limit, so the words are read without a tree.
+    const complex = '<br>'.repeat(30_001);
+    const long = message('<html><body><span style="display:none">' + 'Preview '.repeat(800) + '</span><p>Visible receipt</p>' +
+      complex + '<p>Last line</p></body></html>');
+    const chat = async (raw: ReturnType<typeof message>) => (await gmailMessageContent(google,'m1',raw,signal)).body;
+    expect(await chat(long)).toBe('Visible receipt Last line');
+    expect((await readMessage(box,long)).text).toBe('Visible receipt\nLast line');
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/messages/m1' ? long : original(path,options));
+    await saveDraft(box,store,{mode:'forward',messageId:'m1'});
+    const sent = call.mock.calls.filter(([path,options]) => path.startsWith('/drafts') && options?.method).at(-1)![1]!.body as {message:{raw:string}};
+    const block = /base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/u.exec(Buffer.from(sent.message.raw,'base64url').toString())![1]!;
+    const forwarded = Buffer.from(block,'base64').toString();
+    expect(forwarded).toContain('Visible receipt\nLast line');
+    expect(forwarded).not.toContain('Preview');
+    // Both ways of reading agree on where a hidden element ends, so nothing visible is lost.
+    for (const [html,expected] of [
+      ['<head><title>Title</title><style>p{}</style></head><body><p>a</p>','a'],
+      ['<p hidden>x<p>a</p><div style="visibility:hidden"><p>x</div><p>b</p>','a b'],
+      ['<table><tr><td><div style="mso-hide:all">x</td><td>a</td></tr><tr style="display:none"><td>x<tr><td>b</table>','a b'],
+      ['<ul><li hidden>x<ul><li>x</ul><li>a</ul><img style="display:none"><br hidden><svg hidden/><p>b</p>','a b'],
+      ['<template><p>x</p></div></template><p>a</p><div hidden><table><tr><td>x</div>x</td></tr></table></div><p>b</p>','a b'],
+    ] as const) {
+      expect(await chat(message(html)),html).toBe(expected);
+      expect(await chat(message(html + complex)),html).toBe(expected);
+    }
   });
   it('uses the same message\'s whole alternative, and otherwise names exactly what is missing',async () => {
     const {box} = await setup();

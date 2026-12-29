@@ -7,6 +7,9 @@ import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from 
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
 const skip = new Set('head title script style template noscript svg math object embed iframe audio video canvas input textarea select button'.split(' '));
+/** An element whose content the sender does not show as text. */
+const unshown = (element: { tagName: string; attrs: { name: string; value: string }[] }) => skip.has(element.tagName) ||
+  element.attrs.some(a => a.name === 'hidden' || (a.name === 'style' && /display\s*:\s*none|visibility\s*:\s*hidden/iu.test(a.value)));
 const escapeText = (s: string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 
 /** Rebuild from text and fixed tag names only. Never serialize attributes, CSS, references or foreign content. */
@@ -25,8 +28,7 @@ export function inertHtml(input: string) {
     }
     const element = tree.isElementNode(node) ? node : undefined;
     const tag = element?.tagName ?? '';
-    if (skip.has(tag) || element?.attrs.some(a => a.name === 'hidden' ||
-        (a.name === 'style' && /display\s*:\s*none|visibility\s*:\s*hidden/iu.test(a.value)))) return;
+    if (element && unshown(element)) return;
     if (tags.has(tag)) html.push('<' + tag + '>');
     if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
     if (tags.has(tag) && tag !== 'br' && tag !== 'hr') html.push('</' + tag + '>');
@@ -217,7 +219,7 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
   catch (error) {
     const reason = damage(error);
     if (!reason) throw error;
-    unformatted = linearText(html.join('\n'));
+    unformatted = linearText(html.join('\n'), unshown);
     for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
   }
   const plain = content('text').join('\n');

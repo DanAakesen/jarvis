@@ -189,7 +189,7 @@ describe('GET /mail/messages/:messageId/presentation', () => {
     expect((await get('deep')).json().html).toContain('<p>x</p><a href="https://x.example.org/"');
     const tool = await gmailMessageContent({} as never, 'nested', messages.nested, new AbortController().signal);
     expect(tool.body.startsWith('word word')).toBe(true);
-    expect(linearText('<p>Fish &amp; chips</p><script>x("<p>no</p>")</script><table><tr><td>a</td><td>b</td></tr></table>'))
+    expect(linearText('<p>Fish &amp; chips</p><script>x("<p>no</p>")</script><table><tr><td>a</td><td>b</td></tr></table>', () => false))
       .toBe('Fish & chips\na b');
   });
 

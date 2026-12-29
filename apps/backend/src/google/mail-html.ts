@@ -86,13 +86,50 @@ const breaks = new Set(`address article blockquote br caption center dd div dl d
 const unread = new globalThis.Map<string, Tokenizer['state']>([['script', TokenizerMode.SCRIPT_DATA], ['style', TokenizerMode.RAWTEXT],
   ['title', TokenizerMode.RCDATA], ['textarea', TokenizerMode.RCDATA], ['noscript', TokenizerMode.RAWTEXT],
   ['iframe', TokenizerMode.RAWTEXT], ['noframes', TokenizerMode.RAWTEXT], ['noembed', TokenizerMode.RAWTEXT], ['xmp', TokenizerMode.RAWTEXT]]);
+const empty = new Set('area base basefont bgsound br col embed hr image img input keygen link meta param source track wbr'.split(' '));
+const endsParagraph = new Set(`address article aside blockquote center dd details dialog dir div dl dt fieldset figcaption figure
+  footer h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav ol p pre section summary table ul`.split(/\s+/u));
+/** A start tag that ends an earlier element, unless one of the second list was opened inside that element. */
+const implied: [starts: string[], ends: string[], unlessInside: string[]][] = [
+  [['li'], ['li'], ['ul', 'ol', 'table', 'template']], [['dd', 'dt'], ['dd', 'dt'], ['dl', 'table', 'template']],
+  [['tr'], ['tr'], ['table', 'template']], [['td', 'th'], ['td', 'th'], ['table', 'template']],
+  [['tbody', 'thead', 'tfoot'], ['tbody', 'thead', 'tfoot'], ['table', 'template']],
+];
 
-/** The words of markup of any shape, one line per block, without building a tree. */
-export function linearText(html: string) {
+/** Which elements are open, only as far as needed to know where an excluded one ends. Each step takes constant time. */
+function openElements() {
+  const names: string[] = [];
+  const at = new globalThis.Map<string, number[]>();
+  let excludedAt = Infinity;
+  const innermost = (tags: string[]) => Math.max(-1, ...tags.map(tag => at.get(tag)?.at(-1) ?? -1));
+  return {
+    excluding: () => excludedAt < Infinity,
+    has: (...tags: string[]) => innermost(tags) >= 0,
+    push(tag: string, excluded: boolean) {
+      if (excluded) excludedAt = Math.min(excludedAt, names.length);
+      let positions = at.get(tag);
+      if (!positions) at.set(tag, positions = []);
+      positions.push(names.push(tag) - 1);
+    },
+    end(tags: string[], unlessInside: string[]) {
+      const target = innermost(tags);
+      if (target < 0 || innermost(unlessInside) > target) return;
+      while (names.length > target) at.get(names.pop()!)!.pop();
+      if (names.length <= excludedAt) excludedAt = Infinity;
+    },
+  };
+}
+
+interface Tag { tagName: string; attrs: { name: string; value: string }[] }
+
+/** The words of markup of any shape, one line per block, without building a tree. `excluded` elements are not read. */
+export function linearText(html: string, excluded: (element: Tag) => boolean) {
   const out: string[] = [];
+  const open = openElements();
   let skipped = '';
-  const characters = (token: { chars: string }) => { if (!skipped) out.push(token.chars); };
+  const characters = (token: { chars: string }) => { if (!skipped && !open.excluding()) out.push(token.chars); };
   const boundary = (tag: string) => {
+    if (open.excluding()) return;
     if (breaks.has(tag)) out.push('\n');
     else if (tag === 'td' || tag === 'th') out.push(' ');
   };
@@ -100,16 +137,31 @@ export function linearText(html: string) {
     onCharacter: characters, onWhitespaceCharacter: characters, onNullCharacter: () => {}, onComment: () => {},
     onDoctype: () => {}, onEof: () => {},
     onStartTag: token => {
-      boundary(token.tagName);
-      const state = unread.get(token.tagName);
-      if (state === undefined) return;
-      skipped = token.tagName;
-      tokenizer.state = state;
-      tokenizer.lastStartTagName = token.tagName;
+      const tag = token.tagName;
+      if (endsParagraph.has(tag)) open.end(['p'], ['table', 'td', 'th', 'caption', 'button', 'template']);
+      for (const [starts, ends, unlessInside] of implied) if (starts.includes(tag)) open.end(ends, unlessInside);
+      const state = unread.get(tag);
+      const hidden = state === undefined && excluded(token);
+      if (!hidden || !empty.has(tag)) boundary(tag);
+      if (state !== undefined) {
+        skipped = tag;
+        tokenizer.state = state;
+        tokenizer.lastStartTagName = tag;
+        return;
+      }
+      // Nothing excluded lives in a head that is not excluded by its own name, and a repeated body opens nothing.
+      if (empty.has(tag) || tag === 'head' || ((tag === 'html' || tag === 'body') && open.has(tag))) return;
+      if (token.selfClosing && (tag === 'svg' || tag === 'math' || open.has('svg', 'math'))) return;
+      open.push(tag, hidden);
     },
     onEndTag: token => {
-      if (token.tagName === skipped) skipped = '';
-      boundary(token.tagName);
+      const tag = token.tagName;
+      if (tag === skipped) skipped = '';
+      // Text after </body> still belongs to the body, and an end tag never reaches out of a table or template.
+      else if (tag !== 'body' && tag !== 'html') {
+        open.end([tag], tag === 'template' ? [] : tag === 'table' ? ['template'] : ['table', 'template']);
+      }
+      boundary(tag);
     },
   });
   boundAttributes(tokenizer);
