@@ -215,10 +215,14 @@ public final class JarvisHomeBriefingStore {
 
     static let maxUnsentSeen = 20
     static let seenKey = "home.briefing.seen.v1"
+    /// Receipts a lapsed sign-in interrupted, waiting for the owner to sign in again.
+    static let lapsedSeenKey = "home.briefing.seen.lapsed.v1"
     private struct SavedSeen: Codable {
         var account: String
         var unsent: [[String]]
     }
+    /// What the last disconnect forgot, in case a request it cut off turns out to have found a lapsed sign-in.
+    @ObservationIgnored private var dropped: (session: UUID, seen: SavedSeen)?
 
     // MARK: Visit
 
@@ -283,7 +287,10 @@ public final class JarvisHomeBriefingStore {
         guard !isConnected else { return }
         self.reader = reader
         isConnected = true
-        let saved = savedSeen()
+        // Only the owner's session reaches this, so what a lapse left is theirs.
+        let saved = savedSeen(Self.lapsedSeenKey) ?? savedSeen(Self.seenKey)
+        defaults?.removeObject(forKey: Self.lapsedSeenKey)
+        dropped = nil
         account = saved?.account ?? UUID().uuidString
         unsentSeen = (saved?.unsent ?? []).compactMap { pair in
             pair.count == 2 ? JarvisHomeBriefingRef(id: pair[0], revision: pair[1]) : nil
@@ -299,6 +306,9 @@ public final class JarvisHomeBriefingStore {
 
     /// Forgets everything: another account, a sign-out. The widget copy is cleared through `onChange`.
     public func disconnect() {
+        if let account {
+            dropped = (session, SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] }))
+        }
         session = UUID()
         inflight?.cancel()
         expiry?.cancel()
@@ -432,6 +442,7 @@ public final class JarvisHomeBriefingStore {
     private func finishRead(
         _ result: Result<JarvisHomeBriefingClient.Reading, Error>, session read: UUID, epoch started: Int, seenBefore: Int
     ) {
+        if case .failure(let error) = result { keepIfLapsed(error, session: read) }
         guard read == session else { return }
         inflight = nil
         isLoading = false
@@ -592,10 +603,11 @@ public final class JarvisHomeBriefingStore {
     /// the app has connected; then it goes with the first read.
     public func receive(_ receipt: JarvisHomeSeenReceipt) async {
         guard isConnected else {
-            guard var saved = savedSeen(), saved.account == receipt.account else { return }
+            let key = savedSeen(Self.lapsedSeenKey) == nil ? Self.seenKey : Self.lapsedSeenKey
+            guard var saved = savedSeen(key), saved.account == receipt.account else { return }
             if !saved.unsent.contains([receipt.id, receipt.revision]) { saved.unsent.append([receipt.id, receipt.revision]) }
             saved.unsent = Array(saved.unsent.suffix(Self.maxUnsentSeen))
-            defaults?.set(try? JSONEncoder().encode(saved), forKey: Self.seenKey)
+            write(saved, to: key)
             return
         }
         guard receipt.account == account else { return }
@@ -616,7 +628,7 @@ public final class JarvisHomeBriefingStore {
 
     /// The sign-in the copies name, also while the app is starting in the background and has not connected yet. It is
     /// nil once signed out.
-    public var signedInAccount: String? { account ?? savedSeen()?.account }
+    public var signedInAccount: String? { account ?? savedSeen(Self.seenKey)?.account }
 
     private func sendSeen() {
         guard seenSend == nil, isConnected, let reader, !unsentSeen.isEmpty else { return }
@@ -631,6 +643,7 @@ public final class JarvisHomeBriefingStore {
             do { result = .success(try await reader.markSeen(id: ref.id, expectedRevision: ref.revision)) } catch {
                 result = .failure(error)
             }
+            if case .failure(let error) = result { keepIfLapsed(error, session: current) }
             guard session == current else { return }
             switch result {
             case .success(.recorded):
@@ -654,20 +667,33 @@ public final class JarvisHomeBriefingStore {
     private static func isTransient(_ error: Error) -> Bool {
         if error is CancellationError || isOffline(error) { return true }
         switch error {
+        // Not answered: the receipt is still owed once the sign-in is good again.
+        case JarvisClientError.signInRequired: return true
         case JarvisClientError.serviceUnavailable, JarvisClientError.rateLimited: return true
         case JarvisClientError.httpStatus(let status): return status >= 500
         default: return false
         }
     }
 
-    private func savedSeen() -> SavedSeen? {
-        defaults?.data(forKey: Self.seenKey).flatMap { try? JSONDecoder().decode(SavedSeen.self, from: $0) }
+    private func savedSeen(_ key: String) -> SavedSeen? {
+        defaults?.data(forKey: key).flatMap { try? JSONDecoder().decode(SavedSeen.self, from: $0) }
+    }
+
+    private func write(_ seen: SavedSeen, to key: String) {
+        defaults?.set(try? JSONEncoder().encode(seen), forKey: key)
     }
 
     private func saveSeen() {
         guard let account else { return }
-        let saved = SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] })
-        defaults?.set(try? JSONEncoder().encode(saved), forKey: Self.seenKey)
+        write(SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] }), to: Self.seenKey)
+    }
+
+    /// A lapsed sign-in disconnects the store before the request that found it throws. Those receipts are still owed,
+    /// unlike after a sign-out.
+    private func keepIfLapsed(_ error: Error, session ended: UUID) {
+        guard case JarvisClientError.signInRequired = error, let dropped, dropped.session == ended else { return }
+        write(dropped.seen, to: Self.lapsedSeenKey)
+        self.dropped = nil
     }
 
     /// Called before a press acts on the selected message. Right after an automatic turn the previous message is
