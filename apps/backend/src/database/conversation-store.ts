@@ -333,6 +333,7 @@ async function addTypedAnswer(
         .input('text', sql.NVarChar(sql.MAX), input.text)
         .input('model', sql.NVarChar(100), input.model)
         .input('language', sql.NVarChar(8), input.language ?? null)
+        .input('interrupted', sql.Bit, input.interrupted ?? false)
         .input('answerKey', sql.NVarChar(128), typedAnswerSourceItemId(input.requestMessageId))
         .input('metadata', sql.NVarChar(sql.MAX), JSON.stringify({ replyToTurnId: input.requestMessageId }))
         .query<MessageRow>(`INSERT INTO dbo.messages
@@ -340,7 +341,7 @@ async function addTypedAnswer(
           OUTPUT CONVERT(varchar(20), INSERTED.id) AS id,
             CONVERT(varchar(20), INSERTED.jarvis_session_id) AS session_id,
             INSERTED.role, INSERTED.text, INSERTED.model, INSERTED.at, INSERTED.metadata
-          SELECT id, N'jarvis', @text, @model, @language, 0, @answerKey, @metadata
+          SELECT id, N'jarvis', @text, @model, @language, @interrupted, @answerKey, @metadata
           FROM dbo.jarvis_sessions WHERE id = @sessionId;`)
       : await transaction.request().input('id', sql.BigInt, BigInt(savedId))
         .query<MessageRow>(`SELECT CONVERT(varchar(20), id) AS id, CONVERT(varchar(20), jarvis_session_id) AS session_id,
@@ -397,7 +398,9 @@ async function markPressUndispatched(
 
 function messageMetadata(input: Parameters<ConversationStore['addMessage']>[0]): string | null {
   const { replyToTurnId } = input;
-  if (replyToTurnId !== undefined && (input.role !== 'jarvis' || input.interrupted || !validReplyToTurnId(replyToTurnId))) {
+  // A Live reply a lost connection cut off is still that request's one reply (#2910); other partial replies are never linked.
+  const cutLiveReply = input.interrupted && input.sourceItemId?.startsWith('live-answer:');
+  if (replyToTurnId !== undefined && (input.role !== 'jarvis' || (input.interrupted && !cutLiveReply) || !validReplyToTurnId(replyToTurnId))) {
     throw new TypeError('Invalid reply turn ID');
   }
   if (input.nativeResults !== undefined) {
@@ -666,6 +669,16 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return result.recordset[0]?.session_exists === 1;
     },
 
+    async reopenSession(sessionId) {
+      const result = await pool.request()
+        .input('sessionId', sql.BigInt, BigInt(sessionId))
+        .query<{ open: number }>(`UPDATE dbo.jarvis_sessions SET ended_at = NULL
+          WHERE id = @sessionId AND channel = N'voice' AND ended_at IS NOT NULL;
+          SELECT CONVERT(int, COUNT(*)) AS [open] FROM dbo.jarvis_sessions
+          WHERE id = @sessionId AND channel = N'voice' AND ended_at IS NULL;`);
+      return result.recordset[0]?.open === 1;
+    },
+
     saveVoiceWindow: (owner, turnId, sourceItemId, block, nativeResult) =>
       saveWindow('voice', owner, turnId, sourceItemId, block, nativeResult),
     saveChatWindow: (owner, turnId, sourceItemId, block, nativeResult) =>
@@ -692,14 +705,14 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         .input('metadata', sql.NVarChar(sql.MAX), messageMetadata(input));
       const realtime = input.sourceItemId?.startsWith('realtime-answer:');
       if (input.role === 'jarvis' && (realtime || input.sourceItemId?.startsWith('live-answer:'))) {
-        if (!validReplyToTurnId(input.replyToTurnId) || input.interrupted || !input.text.trim()) return null;
+        if (!validReplyToTurnId(input.replyToTurnId) || (realtime && input.interrupted) || !input.text.trim()) return null;
         if (realtime ? input.sourceItemId !== `realtime-answer:${input.replyToTurnId}` || !input.model : input.model !== 'pi') return null;
         request.input('requestId', sql.BigInt, BigInt(input.replyToTurnId));
         // A retry can race a late first commit. Lock the key range in the insert itself, then return only an exact match.
         // Never treat a row with a different role, request or payload as the acknowledgement of this write.
         const save = () => request.query<MessageRow & { source_item_id: string; interrupted: boolean }>(`
           INSERT INTO dbo.messages (jarvis_session_id, role, text, model, language, interrupted, source_item_id, metadata)
-          SELECT s.id, @role, @text, @model, @language, 0, @sourceItemId, @metadata
+          SELECT s.id, @role, @text, @model, @language, @interrupted, @sourceItemId, @metadata
           FROM dbo.jarvis_sessions s
           JOIN dbo.messages d ON d.id = @requestId AND d.jarvis_session_id = s.id AND d.role = N'dan'
           WHERE s.id = @sessionId AND s.ended_at IS NULL
@@ -715,7 +728,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
         const saved = input.signal ? await execute(request, input.signal, save) : await save();
         const row = saved.recordset[0];
         if (saved.recordset.length !== 1 || !row || row.source_item_id !== input.sourceItemId || row.role !== input.role ||
-            row.session_id !== input.sessionId || row.model !== input.model || row.text !== input.text || row.interrupted) return null;
+            row.session_id !== input.sessionId || row.model !== input.model || row.text !== input.text ||
+            row.interrupted !== (input.interrupted ?? false)) return null;
         const message = messageFromRow(row);
         return message.replyToTurnId === input.replyToTurnId ? message : null;
       }

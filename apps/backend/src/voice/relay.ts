@@ -40,6 +40,7 @@ import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
 import type { OwnerGreetingContinuity, SpokenGreetingBrief } from '../pi/greeting-continuity.js';
 import { isVoiceServerToolName, refuseVoiceToolCall, voiceToolIdentity, voiceToolIdentityMatches } from './tool-contract.js';
 import { scrollMotionAtCue } from '../core/reflex.js';
+import { holdCallPresence } from '../core/call-presence.js';
 import { createVoiceCorrections } from './correction.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { handOffToPi } from './tool-policy.js';
@@ -570,6 +571,10 @@ function registerVoiceRoute(
     const uiNavSessionId = activityId;
     const ownerObjectId = request.principal.objectId;
     const ownerSessionId = request.ownerSession?.id;
+    // Registered for as long as this call runs, so a Live recovery is not started beside it (#2910).
+    const presence = holdCallPresence(app.callPresence, ownerObjectId,
+      error => log.warn({ where: 'relay', failure: error instanceof Error ? error.name : 'unknown' }, 'voice.call_presence_failed'));
+    browser.once('close', () => { void presence.release(); });
     let uiNavBindingToken: string | undefined;
     let uiNavDeviceInstanceId: string | undefined;
     let detachUiNavConnection: (() => void) | undefined;
