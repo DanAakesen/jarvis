@@ -165,6 +165,34 @@ public sealed class ControlContinuityTests
             default);
 
         Assert.Equal(complete, read);
+        Assert.InRange(visited, 0, ControlWalk.MaxElements - 1);
+    }
+
+    [Theory]
+    [InlineData("all", "a b c d e", true)]
+    // Out of time while the children are still being listed: those reached are already taken in.
+    [InlineData("out of time", "a b", false)]
+    // One that vanished takes its own children with it, not its siblings.
+    [InlineData("a vanished", "a b e", false)]
+    public void ChildrenAreTakenInBreadthFirstAsTheyAreReached(string window, string expected, bool complete)
+    {
+        static Node Named(string name, params Node[] children) => new(children) { Window = name };
+        var root = new Node(Named("a", Named("c"), Named("d")), Named("b", Named("e")));
+        var read = new List<string?>();
+        var steps = 0;
+
+        var result = ControlWalk.Read(root,
+            node => node.First,
+            node => { steps++; return node.Next; },
+            node =>
+            {
+                read.Add(node.Window);
+                return window == "a vanished" && node.Window == "a" ? throw new ElementNotAvailableException() : true;
+            },
+            () => window == "out of time" && steps >= 2,
+            default);
+
+        Assert.Equal((expected, complete), (string.Join(' ', read), result));
     }
 
     // As Microsoft's proxy lists a .NET Framework page under every tab with its title.

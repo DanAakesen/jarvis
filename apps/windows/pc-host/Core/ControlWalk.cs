@@ -25,27 +25,41 @@ internal static class ControlWalk
         var queue = new Queue<(T Element, int Depth)>([(root, 0)]);
         var windows = new HashSet<string>();
         var visited = 0;
+        var taken = 0;
         var complete = true;
         while (queue.Count > 0 && visited < MaxElements && !outOfTime())
         {
             cancellationToken.ThrowIfCancellationRequested();
             var (element, depth) = queue.Dequeue();
             visited++;
+            if (depth >= MaxDepth)
+            {
+                // Its children are never asked for, so the window was not read to the end.
+                complete = false;
+                continue;
+            }
             try
             {
-                if (depth > 0 && !visit(element)) complete = false;
-                if (depth >= MaxDepth)
-                {
-                    // Its children are never asked for, so the window was not read to the end.
-                    complete = false;
-                    continue;
-                }
+                // Each child is visited as it is reached, in the same order. Stepping through many siblings can use
+                // up the time, and waiting for the last one would then take in none of them.
                 var child = firstChild(element);
-                while (child is not null && queue.Count < MaxElements && !outOfTime())
+                while (child is not null && taken < MaxElements - 1 && !outOfTime())
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (FirstListing(child, window, windows)) queue.Enqueue((child, depth + 1));
-                    else repeated?.Invoke();
+                    if (!FirstListing(child, window, windows)) repeated?.Invoke();
+                    else
+                    {
+                        taken++;
+                        try
+                        {
+                            if (!visit(child)) complete = false;
+                            queue.Enqueue((child, depth + 1));
+                        }
+                        catch (ElementNotAvailableException)
+                        {
+                            complete = false;
+                        }
+                    }
                     child = nextSibling(child);
                 }
                 complete &= child is null;
