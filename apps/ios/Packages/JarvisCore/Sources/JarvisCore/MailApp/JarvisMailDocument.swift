@@ -18,12 +18,12 @@ public enum JarvisMailDocument {
         <style>
         :root { color-scheme: light; }
         html, body { height: auto !important; min-height: 0 !important; }
-        body { margin: 0; padding: 12px; background: #fff; color: #000; font: 16px/1.4 -apple-system, sans-serif;
+        body { margin: 0; background: #fff; color: #000; font-family: -apple-system, sans-serif;
                overflow-wrap: break-word; -webkit-text-size-adjust: 100%; }
-        img { max-width: 100% !important; }
-        img[width] { height: auto !important; }
-        table { max-width: 100% !important; }
-        pre { white-space: pre-wrap; }
+        /* Weightless defaults: whatever the sender says wins. A picture with its own height is left alone. */
+        :where(body:not(:has(table))) { padding: 12px; line-height: 1.4; }
+        :where(img:not([height]), table) { max-width: 100%; }
+        :where(pre) { white-space: pre-wrap; }
         </style>
 
         """ + (loadsRemotePictures ? loadingPictures(html) : html)
