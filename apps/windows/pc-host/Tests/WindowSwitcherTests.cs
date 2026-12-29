@@ -2434,7 +2434,7 @@ public sealed partial class WindowSwitcherTests
 
     private (WindowsCommandExecutor Executor, Func<string, object, Task<JsonElement>> Run) NotepadHost(
         Func<IntPtr, TabbedEditor?> editor, Action start, Action? send = null, Func<bool>? sensitive = null,
-        Action<SyntheticInput>? provided = null)
+        Action<SyntheticInput>? provided = null, Action? reading = null)
     {
         var input = new SyntheticInput(_desktop, sensitive ?? (() => false), send ?? (() => { }))
         {
@@ -2457,7 +2457,11 @@ public sealed partial class WindowSwitcherTests
             {
                 var window = editor(handle);
                 return BlankTabs.OpenAsync(
-                    () => new FakeTabbedWindow(() => "Untitled - Notepad") { OutOfTime = window?.Unreadable == true },
+                    () =>
+                    {
+                        reading?.Invoke();
+                        return new FakeTabbedWindow(() => "Untitled - Notepad") { OutOfTime = window?.Unreadable == true };
+                    },
                     window?.Root ?? new Element(), _ => Task.CompletedTask, cancellationToken);
             });
         return (executor, async (command, arguments) => JsonSerializer.SerializeToElement(
@@ -2918,14 +2922,27 @@ public sealed partial class WindowSwitcherTests
         public bool Selection { get; set; }
         // Where the written field sits, for the tests that run the real provider's Notepad rule.
         internal FieldPlace? Field { get; set; }
-        public bool HasSelection() => Selection && Field?.IsFileNameBox != true;
+        // What happens while the app is asked what its field holds.
+        public Action<string> Asked { get; set; } = _ => { };
+        public bool HasSelection()
+        {
+            Asked("selection");
+            return Selection && Field?.IsFileNameBox != true;
+        }
         public string CurrentText { get; set; } = "";
-        public bool HasExactValue(UiAutomationControl control, string expectedHash) =>
-            !Selection && HashOf(CurrentText) == expectedHash;
+        public bool HasExactValue(UiAutomationControl control, string expectedHash)
+        {
+            Asked("exact value");
+            return !Selection && HashOf(CurrentText) == expectedHash;
+        }
         public bool ExistingText { get; set; }
-        public bool HoldsText(UiAutomationControl control) => Field is { } field
-            ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
-            : ExistingText || Selection;
+        public bool HoldsText(UiAutomationControl control)
+        {
+            Asked("holds text");
+            return Field is { } field
+                ? WindowsUiAutomationProvider.HoldsPlainText(CurrentText, () => field)
+                : ExistingText || Selection;
+        }
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
             Picture(() => HoldTabs(cancellationToken), withText);
 
@@ -3525,6 +3542,152 @@ public sealed partial class WindowSwitcherTests
         private WindowCaptureFrame Frame(byte[] png, Bitmap? picture) => new(
             "editor", "7", 0, 0, first.Width, first.Height, first.Width, first.Height, png,
             new WindowIdentity(7, 70, 1), Picture: picture);
+    }
+
+    // A frozen app holds one of these looks before input. Stop ends the command, another app is served, and the late
+    // answer types nothing, there or anywhere.
+    [Theory]
+    [InlineData("secret field")]
+    [InlineData("secret field at input")]
+    [InlineData("selection")]
+    [InlineData("holds text")]
+    [InlineData("exact value")]
+    public async Task StopLeavesAFrozenAppsInputChecksBehind(string stalled)
+    {
+        var frozenApp = _desktop.Add(7, "Frozen", "notepad", processId: 70);
+        var healthy = _desktop.Add(8, "Healthy", "notepad", processId: 80);
+        _desktop.Foreground = frozenApp;
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var left = new ManualResetEventSlim();
+        var frozen = false;
+        void Stall()
+        {
+            if (!Volatile.Read(ref frozen)) return;
+            entered.Set();
+            release.Wait();
+            left.Set();
+        }
+        var sent = 0;
+        var looks = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++)
+        {
+            Application = "notepad", CurrentText = "first",
+            Asked = look => { if (look == stalled) Stall(); },
+        };
+        var keyboard = new KeyboardExecutor(new WindowsKeyboardProvider(() => _desktop.Foreground,
+            handle => _desktop.Describe(handle)?.Identity, () =>
+            {
+                if (stalled == (++looks == 1 ? "secret field" : "secret field at input")) Stall();
+                return false;
+            }, events => { sent++; return (uint)events.Length; }));
+        var executor = new WindowsCommandExecutor(keyboard, null, _desktop, uiAutomation: input);
+        async Task<JsonElement> Run(string command, object arguments, CancellationToken stop = default) =>
+            JsonSerializer.SerializeToElement(await executor.ExecuteAsync(
+                new BridgeCommand("1", "command", command, JsonSerializer.SerializeToElement(arguments)), stop));
+        async Task<string> Snapshot() => (await Run("uia_snapshot", new { })).GetProperty("SnapshotId").GetString()!;
+        Task<JsonElement> Enter(string snapshotId, CancellationToken stop = default) => Run("uia_act",
+            new { snapshotId, action = "keys", keys = new[] { "Enter" }, closeIntent = false, confirmed = true }, stop);
+
+        var earlier = await Snapshot();
+        object request = stalled switch
+        {
+            "holds text" => new { snapshotId = earlier, action = "type", elementIndex = 0, text = "hi", confirmed = false },
+            "exact value" => new { snapshotId = earlier, action = "type", elementIndex = 0, text = "next",
+                confirmed = true, replace = true, expectedValueHash = HashOf("first") },
+            "selection" => new { snapshotId = earlier, action = "type_focused", text = "hi" },
+            _ => new { snapshotId = earlier, action = "keys", keys = new[] { "Enter" }, closeIntent = false,
+                confirmed = true },
+        };
+        frozen = true;
+        using (var stop = new CancellationTokenSource())
+        {
+            var running = Task.Run(() => Run("uia_act", request, stop.Token));
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        frozen = false;
+
+        _desktop.Foreground = healthy;
+        input.Front(_desktop.Describe(healthy)!.Identity);
+        await Enter(await Snapshot());
+        var held = await Snapshot();
+        release.Set();
+        Assert.True(left.Wait(TimeSpan.FromSeconds(5)));
+        await Enter(held);
+
+        // Only the healthy app's two key presses.
+        Assert.Equal(2, sent);
+    }
+
+    // The same for the new document's own looks at its editor. A read-back that is stopped leaves what was sent
+    // unproven, and is answered rather than left waiting.
+    [Theory]
+    [InlineData("blank check")]
+    [InlineData("read back")]
+    public async Task StopLeavesAFrozenNewDocumentsReadingBehind(string stalled)
+    {
+        AddNotepad(7);
+        _desktop.Foreground = _chat;
+        TabbedEditor editor = new("Dan's text");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        var (frozen, sent) = (false, 0);
+        var (executor, run) = NotepadHost(_ => editor, () => { }, () => sent++, reading: () =>
+        {
+            if (!Volatile.Read(ref frozen) || stalled == "read back" && sent == 0) return;
+            entered.Set();
+            release.Wait();
+        });
+        var windowId = (await run("open_app", new { app = "Notepad", newDocument = true }))
+            .GetProperty("windowId").GetString();
+        var snapshotId = (await run("uia_snapshot", new { windowId })).GetProperty("SnapshotId").GetString();
+        frozen = true;
+        using var stop = new CancellationTokenSource();
+        var running = Task.Run(() => executor.ExecuteAsync(new BridgeCommand("1", "command", "uia_act",
+            JsonSerializer.SerializeToElement(new { snapshotId, action = "type", elementIndex = 0, text = "hi",
+                confirmed = false })), stop.Token));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        stop.Cancel();
+
+        if (stalled == "read back")
+        {
+            var reply = JsonSerializer.SerializeToElement(await running.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(reply.GetProperty("acted").GetBoolean());
+            Assert.False(reply.GetProperty("written").GetBoolean());
+        }
+        else
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => running.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+        release.Set();
+        frozen = false;
+
+        Assert.Equal(stalled == "read back" ? 1 : 0, sent);
+    }
+
+    [Fact]
+    public async Task StopWhileANewTabIsLookedForPressesNothing()
+    {
+        TabbedEditor editor = new("Dan's text");
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var stop = new CancellationTokenSource();
+
+        var opening = Task.Run(() => BlankTabs.OpenAsync(() =>
+            {
+                entered.Set();
+                release.Wait();
+                return new FakeTabbedWindow(() => "Untitled - Notepad");
+            }, editor.Root, _ => Task.CompletedTask, stop.Token, new StoppableReads(), 7));
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5)));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening.WaitAsync(TimeSpan.FromSeconds(5)));
+        release.Set();
+        await Task.Delay(100);
+
+        Assert.Equal(0, editor.Presses);
     }
 
     [Fact]

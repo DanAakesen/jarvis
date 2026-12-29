@@ -79,8 +79,10 @@ again until it does, while other windows still are, with at most four unanswered
 
 A frozen app can hold a reading or a picture for as long as it stays frozen. Stop, or the 14-second command limit, ends
 the command at once: the reading is left to finish on its own, only ever reads, and its answer is dropped. This includes
-the checks a click makes of the window right before it is sent. That window is not read again until it answers, and at
-most four frozen windows are waited on; other windows work as usual.
+the checks made of the window right before a click, a press or typing, and a new document's look at its editor. What
+sends input or changes the window is never left behind. A read-back cut short after typing is reported as sent but not
+proven. That window is not read again until it answers, and at most four frozen windows are waited on; other windows
+work as usual.
 
 To see where a slow launch spent its time, read `%LOCALAPPDATA%\Jarvis\PcHost\launch-timing.log`. Each confirmed
 launch adds one line with the UTC time the helper took it up and the milliseconds until the app was found
