@@ -144,5 +144,15 @@ final class JarvisMailDocumentTests: XCTestCase {
         XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
         shrunk.forgetHeight()
         XCTAssertTrue(shrunk.measure(contentWidth: 390, contentHeight: 900, width: 390))
+
+        // Pictures arriving one by one in equal small steps must not leave the last one cut off.
+        var arriving = JarvisMailDocumentFit()
+        for step in 0...13 {
+            _ = arriving.measure(contentWidth: 390, contentHeight: 500 + 32 * Double(step), width: 390)
+        }
+        XCTAssertEqual(arriving.height, 884)
+        arriving.loadingFinished()
+        XCTAssertTrue(arriving.measure(contentWidth: 390, contentHeight: 916, width: 390))
+        XCTAssertEqual(arriving.height, 916)
     }
 }

@@ -690,9 +690,18 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNil(store.presentations["m3"])
 
         store.toggleExpanded("m1")
-        await store.requestPresentation(of: older)?.value
+        await gmail.holdLayout()
+        let collapsing = try XCTUnwrap(store.requestPresentation(of: older))
+        store.toggleExpanded("m1")
+        await gmail.releaseLayout()
+        await collapsing.value
+        XCTAssertNil(store.requestPresentation(of: older), "collapsed before the answer: still quiet")
         store.closeConversation()
         XCTAssertNil(store.requestPresentation(of: latest), "nothing open, nothing asked")
+        await store.open(try row(store, "t1")).value
+        XCTAssertNil(store.requestPresentation(of: latest), "reopened from memory")
+        XCTAssertNotNil(store.presentations["m2"]?.html)
+        XCTAssertEqual(store.conversation?.expanded, ["m2"], "the sibling is collapsed again")
         reads = await gmail.layoutReads
         XCTAssertEqual(reads, ["m2", "m1"])
 
