@@ -11,6 +11,7 @@ Index of the documentation folders. The source of truth for which files matter a
 | [../PRODUCT.md](../PRODUCT.md) | What Jarvis is for, the daily core, priorities P0/P1/P2, Dan's standing rules. |
 | [../PLAN.md](../PLAN.md) | Current state, what is in flight, next steps, open decisions. Its task tables are read by the plan-status bot. |
 | [architecture.md](architecture.md) | Components, data flows, deployment, invariants and known limits. |
+| [Windows Vision architecture](vision-architecture.md) | Target design for Live 1.2, screen feedback, Windows actions and spoken results. |
 | [agent-context.md](agent-context.md) | How to work here: agent context and log sources, setup, workflow, merge and TestFlight. |
 | [decisions.md](decisions.md) | Confirmed decisions and learnings, newest first. Older ones are indexed in [archive/](archive/). |
 
