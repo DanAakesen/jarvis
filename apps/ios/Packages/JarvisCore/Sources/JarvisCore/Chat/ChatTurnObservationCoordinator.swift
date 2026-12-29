@@ -470,6 +470,8 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     /// An accepted reply whose stream was lost and whose end nothing has confirmed yet. While it is set, a request
     /// that waits for Chat to be idle stays kept, on this screen or a rebuilt one, and can still be released.
     public private(set) var unsettledReply: ActiveChatTurn?
+    /// The conversation this account session last used, so a rebuilt screen stays in it without reading it again.
+    public private(set) var chatSessionID: String?
     /// The Home message chosen for the next message, so a recreated Chat still shows it beside the synced draft.
     public private(set) var homeFollowUp: ChatHomeFollowUp?
     /// Root messages of the turns this device started. Any other running turn belongs to another device, so a model
@@ -505,6 +507,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         unsettledReply = nil
+        chatSessionID = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
     }
@@ -523,6 +526,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         unsettledReply = nil
+        chatSessionID = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
         return true
@@ -539,6 +543,7 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
         preAckSubmissionID = nil
         keptRequests.removeAll()
         unsettledReply = nil
+        chatSessionID = nil
         ownedTurnMessageIDs = []
         homeFollowUp = nil
     }
@@ -684,6 +689,11 @@ public struct ChatTurnRecoveryLedger<PendingPayload> {
     ) -> UUID? {
         guard isCurrent(epoch: epoch) else { return nil }
         return keptRequests.keep(payload, id: id, sendsWhenIdle: sendsWhenIdle)
+    }
+
+    public mutating func setChatSessionID(_ id: String, epoch: Int) {
+        guard isCurrent(epoch: epoch) else { return }
+        chatSessionID = id
     }
 
     /// Nil clears it. False when nothing changed or the epoch moved on.
@@ -895,6 +905,14 @@ public final class ChatTurnRecoveryStore<PendingPayload> {
         }
         notifyObservers()
         return kept
+    }
+
+    public func chatSessionID(epoch: Int) -> String? {
+        ledger.isCurrent(epoch: epoch) ? ledger.chatSessionID : nil
+    }
+
+    public func setChatSessionID(_ id: String, epoch: Int) {
+        ledger.setChatSessionID(id, epoch: epoch)
     }
 
     public func unsettledReply(epoch: Int) -> ActiveChatTurn? {

@@ -899,6 +899,25 @@ final class ChatTurnObservationCoordinatorTests: XCTestCase {
         XCTAssertNil(store.takeWaitingRequest(epoch: 2), "another account session starts empty")
     }
 
+    /// A rebuilt screen keeps the conversation the account session was using, and another account never gets it.
+    @MainActor
+    func testTheKnownConversationSurvivesARebuiltScreenButNeverAnotherAccount() {
+        let store = ChatTurnRecoveryStore<String>(initialEpoch: 1)
+        XCTAssertNil(store.chatSessionID(epoch: 1), "nothing known is not an empty conversation")
+        store.setChatSessionID("7", epoch: 1)
+        store.activate(epoch: 1)
+        XCTAssertEqual(store.chatSessionID(epoch: 1), "7")
+        store.setChatSessionID("8", epoch: 2)
+        XCTAssertEqual(store.chatSessionID(epoch: 1), "7", "a stale or future epoch writes nothing")
+        store.activate(epoch: 2)
+        XCTAssertNil(store.chatSessionID(epoch: 2))
+        store.setChatSessionID("9", epoch: 1)
+        XCTAssertNil(store.chatSessionID(epoch: 2), "a screen of the earlier account writes nothing")
+        store.setChatSessionID("9", epoch: 2)
+        store.invalidate()
+        XCTAssertNil(store.chatSessionID(epoch: 2))
+    }
+
     /// While a lost reply may still be running, a waiting request stays kept and can still be cancelled. Settling it
     /// tells every screen, and nothing of it carries into another account.
     @MainActor

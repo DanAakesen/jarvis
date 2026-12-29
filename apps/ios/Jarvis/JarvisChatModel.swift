@@ -435,7 +435,9 @@ final class JarvisChatModel: ObservableObject {
     private var prependAnchorRevision = 0
     private var replyTarget: JarvisReplyNotificationTarget?
     private var retryReplyTarget: JarvisReplyNotificationTarget?
-    private var sessionID: String?
+    private var sessionID: String? {
+        didSet { if let sessionID { turnRecovery?.setChatSessionID(sessionID, epoch: sessionEpoch) } }
+    }
     private var activeMessageID: String? { lifecycle.activeMessageID }
     private var turnAcceptance: AsyncStream<String>.Continuation?
     private var acceptedTurnID: Task<String?, Never>?
@@ -3481,8 +3483,13 @@ final class JarvisChatModel: ObservableObject {
             }
             if (targetSessionID ?? self.sessionID) == nil {
                 statusLine = thinkingPhrase
-                let session = try await client.createSession()
-                sessionID = session.id
+                // A screen with no session is no proof there is no conversation, and starting one would leave it.
+                if let existing = try await existingSessionID(client) {
+                    sessionID = existing
+                } else {
+                    let session = try await client.createSession()
+                    sessionID = session.id
+                }
             }
             statusLine = thinkingPhrase
             guard let sessionID = targetSessionID ?? self.sessionID else { throw JarvisClientError.invalidRequest }
@@ -3558,6 +3565,23 @@ final class JarvisChatModel: ObservableObject {
         guard let id = optimisticMessageID else { return }
         optimisticMessageID = nil
         removeMessages(ids: [id])
+    }
+
+    /// The conversation Dan already has, for a screen that holds none: the one this signed-in session last used, else
+    /// the newest History names. Nil only when what was read holds no Chat message. A failed read throws, so nothing
+    /// is started. A long Voice call can fill whole pages, so up to six older ones are read for it.
+    private func existingSessionID(_ client: JarvisChatClient) async throws -> String? {
+        if let known = turnRecovery?.chatSessionID(epoch: sessionEpoch) { return known }
+        // History was read to its start and held no Chat message, so there is nothing to look for.
+        if hasReadHistory && historyPaging.nextCursor == nil { return nil }
+        var page = try await client.history()
+        for _ in 0..<6 {
+            guard !page.messages.contains(where: { $0.channel == .chat }), let cursor = page.nextCursor else { break }
+            page = try await client.history(before: cursor)
+        }
+        try Task.checkCancellation()
+        guard isSessionValid else { throw CancellationError() }
+        return page.messages.last { $0.channel == .chat }?.sessionId
     }
 
     private func reattach(_ turn: ActiveChatTurn, token: ChatTurnObservationCoordinator.ObservationToken) async {
