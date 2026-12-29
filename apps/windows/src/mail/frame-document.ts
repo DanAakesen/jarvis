@@ -2,13 +2,13 @@ import { safeLink } from "./sanitize.ts";
 
 /**
  * Turns the service's presentation document into what the message frame draws. The service already rebuilds it from an allowlist; this is
- * the second lock: nothing that runs, submits, navigates or loads by itself survives, and the frame's own policy allows only inline styles
- * and `data:` pictures. A remote picture keeps only its `data-jarvis-src`; the reader fills it with bytes the app fetched.
+ * the second lock: nothing that runs, submits, navigates or loads by itself survives, and the frame's own policy allows only inline styles,
+ * `data:` pictures and the app's mail pictures. A remote picture keeps only its `data-jarvis-src`; the reader points it at the app.
  */
 const drop = "script,noscript,iframe,frame,frameset,object,embed,applet,input,button,select,textarea,meta,link,base,svg,math,video,audio,source,track,canvas,map,area,template,dialog,portal";
 const unsafe = new Set(["srcset", "ping", "action", "formaction", "srcdoc", "target", "download", "poster", "xlink:href"]);
 const raster = /^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i;
-const policy = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const policy = "default-src 'none'; img-src data: jarvis-artifact://mail-picture; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 // `:where` carries no weight, so the sender's own rules and widths win. The page never scrolls or grows by itself: the reader is the one scroller.
 const base = "html{overflow:hidden!important}html,body{height:auto!important;min-height:0!important}" +
   ":where(html){color-scheme:light;background:#fff;color:#1f1f1f}" +
@@ -16,7 +16,7 @@ const base = "html{overflow:hidden!important}html,body{height:auto!important;min
   ":where(img:not([width]):not([height])){max-width:100%}";
 
 export function remotePicture(value: string | null): string | null {
-  if (!value || value.length > 4096) return null;
+  if (!value || value.length > 8192) return null;
   try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password ? url.href : null; } catch { return null; }
 }
 

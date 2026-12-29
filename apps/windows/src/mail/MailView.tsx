@@ -114,7 +114,7 @@ export function MailView({ account }: { account: string | null }) {
   const { runtime, store, state } = useMailStore(account);
   const accountId = state.accountId;
   // One per connected account, so nothing read for an earlier one can be shown under this one.
-  const reading = useMemo(() => accountId ? createReading(store.adapter, window.jarvisWindow?.mailPicture) : undefined, [store, accountId]);
+  const reading = useMemo(() => accountId ? createReading(store.adapter, window.jarvisWindow?.mailPictures) : undefined, [store, accountId]);
   const writing = useWriting(store, accountId);
   const { composer } = writing;
   const [layout, setLayoutState] = useState(readLayout);

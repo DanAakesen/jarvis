@@ -129,8 +129,8 @@ export function createAdapter(transport: Transport, account: () => string | null
     async presentation(threadId, messageId) {
       needAccount();
       const o = object(await json("mailPresentation", { threadId, messageId }));
-      // Only the answer for the message that was asked may be shown under it.
-      if (o.messageId !== messageId || o.threadId !== threadId || (o.html !== null && typeof o.html !== "string") || (typeof o.html === "string" && o.html.length > 8_000_000)) throw fail();
+      // Only the answer for the message that was asked may be shown under it. The service's own ceiling is 8 MiB.
+      if (o.messageId !== messageId || o.threadId !== threadId || (o.html !== null && typeof o.html !== "string") || (typeof o.html === "string" && o.html.length > 8 * 1024 * 1024)) throw fail();
       return o.html as string | null;
     },
     async changes(cursor) {

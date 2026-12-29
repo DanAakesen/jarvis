@@ -27,7 +27,6 @@ import {createHash} from "node:crypto";
 import {validGoalReport,confirmsTargets} from "../shared/goal-reports.mjs";
 import {offlineStore,cachedReads} from "./offline-store.mjs";
 import {mailboxStore} from "./mailbox-blobs.mjs";
-import {createMailPictures} from "./mail-pictures.mjs";
 import {readQueue} from "./read-queue.mjs";
 const origin = "https://ca-jarvis-backend-rmw7kae3bza6a.gentlewave-c06098a7.swedencentral.azurecontainerapps.io";
 
@@ -39,7 +38,7 @@ const liveAccount = session => typeof session.ownerKey === "string" && session.o
   ? session.ownerKey
   : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
 
-export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
+export function registerOwnerService({ owns, userData, send, artifacts, mailPictures, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
   const file = join(userData, "owner-session.dat");
   let session;
   const splitRecovery = calendarRecovery(() => session, request);
@@ -362,10 +361,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     send("owner:media-stop",null);
   }
   // A sign-out also clears what a Live call left in doubt; a session expiry or a closed window keeps it for the same account.
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();mailPictures?.clear();closeDocuments?.();}
   handle("mail-selection",value=>{voice.selectMail(value);live?.selectMail?.(value);});
-  // A remote picture of the message the reader shows open: fetched without this sign-in's session (see mail-pictures.mjs).
-  handle("mail-picture",createMailPictures());
+  // Pictures of the message the reader shows open (mail-pictures.mjs); closing it cancels what is still queued or loading.
+  handle("mail-pictures-open",urls=>mailPictures.open(urls));
+  handle("mail-pictures-close",id=>mailPictures.close(id));
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-find",chat.find);

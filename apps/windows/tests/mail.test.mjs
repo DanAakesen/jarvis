@@ -57,14 +57,13 @@ test("a formatted view is read for exactly the message asked for, once, and a fa
   assert.equal(await reading.page("t1", "m2"), null);
   assert.deepEqual(seen, [["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m2"]]);
 
-  const fetched = [];
-  let online = false;
-  const pictures = createReading(adapter, async url => { fetched.push(url); return online ? "data:image/png;base64,AA==" : null; });
-  assert.equal(await pictures.picture("https://a.example.test/1.png"), null);
-  online = true;
-  assert.equal(await pictures.picture("https://a.example.test/1.png"), "data:image/png;base64,AA==", "a failed picture is tried again");
-  await pictures.picture("https://a.example.test/1.png");
-  assert.equal(fetched.length, 2, "a loaded picture is not fetched again");
+  const calls = [];
+  const host = { open: async urls => { calls.push("open " + urls.length); return { id: "o1", urls: ["jarvis-artifact://mail-picture/o1/0"] }; }, close: async id => { calls.push("close " + id); } };
+  const opening = createReading(adapter, host).pictures(["https://a.example.test/1.png"]);
+  opening.close();
+  assert.deepEqual(await opening.urls, ["jarvis-artifact://mail-picture/o1/0"]);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["open 1", "close o1"], "closing before the app answered still cancels it");
 });
 
 test("Retry never substitutes a newer message, changed revision or different mailbox after create fails", async () => {

@@ -90,9 +90,9 @@ export function Body({ message, open, reading, pick = () => {}, frozen = false }
         }} /> : <div className="jv-mail-body is-text">{message.text}</div>)}
       {source && typeof formatted === "string" && <MailFrame html={formatted} reading={source} open={open} pick={pick} shown={() => setLaidOut(formatted)} hidden={!framed} />}
     </div>}
-    {/* Once a formatted view loads pictures, nothing here may claim the sender cannot see the opening. */}
+    {/* The count only: a later opening may load them, so nothing here says what the sender can know. */}
     {!framed && (!source || formatted === null) && <>
-      {!!clean?.blocked && <p className="jv-mail-note">{clean.blocked === 1 ? "1 remote item" : clean.blocked + " remote items"} blocked, so the sender cannot see that you read this.</p>}
+      {!!clean?.blocked && <p className="jv-mail-note">{clean.blocked === 1 ? "1 remote item" : clean.blocked + " remote items"} not loaded.</p>}
       {clean?.truncated && <p className="jv-mail-note">This message is long and was shortened.</p>}
     </>}
   </>;

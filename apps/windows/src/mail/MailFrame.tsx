@@ -1,16 +1,22 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { safeLink } from "./sanitize.ts";
 import type { Reading } from "./reading.ts";
 
-/** The most remote pictures one message loads. */
-const PICTURES = 30;
 /** Keys the reader takes as shortcuts on a message; the rest stay in the page. */
 const shortcut = (event: KeyboardEvent) => !event.ctrlKey && !event.metaKey && !event.altKey && event.key !== " " && (event.key === "Escape" || event.key === "Delete" || event.key.length === 1);
 
+/** A picture that did not load takes no more room than its alt text, or none without one. */
+function compact(image: HTMLImageElement) {
+  image.removeAttribute("width");
+  image.removeAttribute("height");
+  for (const property of ["width", "height", "min-width", "min-height"]) image.style.setProperty(property, "auto", "important");
+  if (!image.alt.trim()) image.style.setProperty("display", "none", "important");
+}
+
 /**
  * One formatted message in a frame with no scripts, forms, popups or navigation. The app's own page reads it to size it to its content,
- * so the letter stays the only scroller, to open a tapped link in the browser and to fill in pictures. A page wider than the frame is
- * scaled to fit. Its colours are the sender's, on white paper.
+ * so the letter stays the only scroller, to open a tapped link in the browser and to point its remote pictures at the app, which fetches
+ * them until the frame goes. A page wider than the frame is scaled to fit. Its colours are the sender's, on white paper.
  */
 export function MailFrame({ html, reading, open, pick, shown, hidden }: {
   html: string; reading: Reading; open: (url: string) => void; pick: () => void;
@@ -20,6 +26,8 @@ export function MailFrame({ html, reading, open, pick, shown, hidden }: {
   const frame = useRef<HTMLIFrameElement>(null);
   const latest = useRef({ open, pick, shown, reading });
   latest.current = { open, pick, shown, reading };
+  const pictures = useRef<ReturnType<Reading["pictures"]> | null>(null);
+  const [failed, setFailed] = useState(0);
 
   const fit = () => {
     const element = frame.current, body = element?.contentDocument?.body;
@@ -38,7 +46,8 @@ export function MailFrame({ html, reading, open, pick, shown, hidden }: {
       if (next !== width) { width = next; fit(); }
     });
     observer.observe(frame.current!);
-    return () => observer.disconnect();
+    // Folding, leaving or changing account takes the frame away: nothing of it is still fetched.
+    return () => { observer.disconnect(); pictures.current?.close(); };
   }, []);
 
   // Runs again when the row moves and the frame loads its page anew.
@@ -62,15 +71,28 @@ export function MailFrame({ html, reading, open, pick, shown, hidden }: {
       element.closest(".jv-mail-msg")?.dispatchEvent(forwarded);
       if (forwarded.defaultPrevented) event.preventDefault();
     });
-    for (const image of Array.from(doc.images)) { image.addEventListener("load", fit); image.addEventListener("error", fit); }
-    for (const image of Array.from(doc.querySelectorAll<HTMLImageElement>("img[data-jarvis-src]")).slice(0, PICTURES)) {
-      void latest.current.reading.picture(image.getAttribute("data-jarvis-src")!).then(data => {
-        if (data && element.isConnected && element.contentDocument === doc) image.setAttribute("src", data);
+    setFailed(0);
+    for (const image of Array.from(doc.images)) {
+      image.addEventListener("load", fit);
+      image.addEventListener("error", () => {
+        // A tracking pixel that fails is nothing Dan misses.
+        if (image.hasAttribute("data-jarvis-src") && image.getAttribute("width") !== "1" && image.getAttribute("height") !== "1") setFailed(count => count + 1);
+        compact(image);
+        fit();
       });
     }
+    const remote = Array.from(doc.querySelectorAll<HTMLImageElement>("img[data-jarvis-src]"));
+    pictures.current?.close();
+    pictures.current = latest.current.reading.pictures(remote.map(image => image.getAttribute("data-jarvis-src")!));
+    void pictures.current.urls.then(urls => {
+      if (element.isConnected && element.contentDocument === doc) urls.forEach((url, index) => remote[index]!.setAttribute("src", url));
+    });
     fit();
     latest.current.shown();
   };
 
-  return <iframe ref={frame} className={"jv-mail-frame" + (hidden ? " is-loading" : "")} title="Formatted message" sandbox="allow-same-origin" srcDoc={html} onLoad={ready} />;
+  return <>
+    <iframe ref={frame} className={"jv-mail-frame" + (hidden ? " is-loading" : "")} title="Formatted message" sandbox="allow-same-origin" srcDoc={html} onLoad={ready} />
+    {!hidden && failed > 0 && <p className="jv-mail-note" role="status" data-pictures="">{failed === 1 ? "1 picture" : failed + " pictures"} could not be loaded.</p>}
+  </>;
 }
