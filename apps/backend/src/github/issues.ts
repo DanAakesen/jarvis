@@ -51,6 +51,8 @@ export interface GitHubIssueClient {
   createComment(repository: string, issue: number, body: string, signal?: AbortSignal, receipt?: string): Promise<void>;
   addLabels(repository: string, issue: number, labels: readonly string[]): Promise<void>;
   removeLabel(repository: string, issue: number, label: string): Promise<void>;
+  /** Creates a repository label when it does not exist; an existing one keeps its colour. */
+  ensureLabel?(repository: string, name: string, color: string, description: string): Promise<void>;
   publishIssueImage?(repository: string, issue: number, bytes: Buffer, extension: 'png' | 'jpeg' | 'webp', signal?: AbortSignal): Promise<string>;
   /** Changes only the colour of labels that already exist. It never creates, renames or assigns a label. */
   recolorLabels?(repository: string, colours: Readonly<Record<string, string>>): Promise<Record<string, LabelColourResult>>;
@@ -411,6 +413,19 @@ export function createGitHubIssueClient(
         }
       }
       return results;
+    },
+    async ensureLabel(repository, name, color, description) {
+      const path = repositoryPath(repository);
+      if (!name.trim() || name.length > 50 || !/^[0-9a-f]{6}$/iu.test(color) || description.length > 100) {
+        throw new Error('Invalid label');
+      }
+      const token = await issueToken(repository, 'write');
+      try {
+        await request(fetchImpl, token, `/repos/${path}/labels`, 'POST', { name, color, description });
+      } catch (error) {
+        // 422: the label already exists.
+        if (!(error instanceof GitHubIssueRequestError && error.status === 422)) throw error;
+      }
     },
     async removeLabel(repository, issue, label) {
       const path = repositoryPath(repository);

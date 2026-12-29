@@ -92,6 +92,7 @@ import {
 } from './core/approval-interpreter-foundry.js';
 import { jsonReservationDkk, settlementCeiling } from './core/usage-pricing.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
+import { createTestVerdictStore } from './database/test-verdict-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
 import { createRecipeModule } from './core/recipe-management.js';
@@ -1177,6 +1178,7 @@ try {
     : undefined;
   const webhookDeliveryStore = database ? createWebhookDeliveryStore(database.pool, alertNotifier) : null;
   const releaseViewStore = database ? createReleaseViewStore(database.pool) : undefined;
+  const testVerdictStore = database ? createTestVerdictStore(database.pool) : undefined;
   const releaseGraphReader = githubAppTokenIssuer
     ? createGitHubReleaseGraphReader(githubAppTokenIssuer)
     : undefined;
@@ -2212,6 +2214,7 @@ try {
     ...(browserAgent ? { browserAgent } : {}),
     ...(database ? { databaseStatus: () => database.isWaking() } : {}),
     ...(releaseViewStore ? { releaseViewStore } : {}),
+    ...(testVerdictStore ? { testVerdictStore } : {}),
     ...(releaseGraphReader ? { releaseGraphReader } : {}),
     ...(database && taskStore && settingsStore && nowFeedStore ? {
       ...(projectStore ? { projectStore } : {}),

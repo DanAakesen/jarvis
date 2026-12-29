@@ -209,6 +209,19 @@ Chat and Voice can read, sleep or wake the Jarvis backend with `backend_sleep`. 
 
 Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or cancel via the supported control. On wake, wait for backend and SQL readiness instead of repeating a write. Do not scale the backend directly while using the switch.
 
+## Read Factory test verdicts
+
+Read-only, for the Orchestrator's pickup. The work list is GitHub: open issues labelled `test-failed` (rework) or `test-approved` (merge, then close once live). Leave `test-approved` on until the issue is closed; when picking a failed one up, add `CopilotLocal`, and add `awaiting-test` to ask for a retest. What Dan wrote is in SQL only:
+
+```sql
+SELECT p.repo, v.issue_number, v.verdict, v.reasons, v.note, v.build, v.status, v.completed_at
+FROM dbo.factory_test_verdicts v JOIN dbo.projects p ON p.id = v.project_id
+WHERE v.status IN ('pending', 'done') AND v.superseded_at IS NULL
+ORDER BY COALESCE(v.completed_at, v.created_at) DESC;
+```
+
+Run it through the production backend container's SQL identity. Never copy `note` into an issue, pull request, commit or log. A `pending` row is still being written to GitHub; the backend retries it every minute and marks it `rejected` after 30 attempts or 6 hours.
+
 ## Temporary SQL firewall access for an operator
 
 Use Entra access through the authorised administrator group. If needed, add a temporary rule for only the operator's current public IP, then remove and verify removal. Do not broaden the Bicep-managed Azure services rule or add password auth.
