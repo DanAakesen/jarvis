@@ -7,6 +7,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { normalizePath } from '../engine/normalize.js';
 import { snapshotWorkspace } from './workspace.js';
+import type { ServerSnapshot } from './types.js';
 
 export type ObReason = 'auth' | 'pull-failed' | 'upload-failed' | 'timeout';
 
@@ -27,8 +28,33 @@ export interface ObOptions {
   readonly excludedFolders?: readonly string[];
 }
 
-const outputLimit = 32 * 1024;
+const outputLimit = 4 * 1024 * 1024;
 const graceMs = 1_000;
+
+/** The CLI's record of each live entry on the server, in one of its state databases. */
+function readServer(databasePath: string): { path: string; folder: boolean; hash: string; uid: unknown }[] {
+  const database = new DatabaseSync(databasePath);
+  try {
+    return database.prepare('SELECT data FROM server_files').all().flatMap(row => {
+      const record = JSON.parse(String(row.data)) as Record<string, unknown>;
+      if (record.deleted === true) return [];
+      const folder = record.folder === true;
+      if (typeof record.path !== 'string' || !folder && typeof record.hash !== 'string') throw new TypeError();
+      return [{ path: record.path, folder, hash: folder ? '' : record.hash as string, uid: record.uid }];
+    });
+  } finally {
+    database.close();
+  }
+}
+
+type ServerEntry = ReturnType<typeof readServer>[number];
+const filesOf = (entries: readonly ServerEntry[]): Map<string, string> =>
+  new Map(entries.filter(entry => !entry.folder).map(entry => [entry.path, entry.hash]));
+const foldersIn = (entries: readonly ServerEntry[]): string[] =>
+  entries.filter(entry => entry.folder).map(entry => entry.path);
+const revisionsOf = (entries: readonly ServerEntry[]): Map<string, number> =>
+  new Map(entries.flatMap(entry =>
+    !entry.folder && Number.isSafeInteger(entry.uid) ? [[entry.path, entry.uid as number]] : []));
 
 async function readRegularFile(path: string): Promise<string | undefined> {
   if (constants.O_NOFOLLOW === undefined) {
@@ -56,11 +82,12 @@ function classify(text: string, timeout: boolean, operation: 'setup' | 'pull' | 
   return operation === 'setup' || operation === 'pull' ? 'pull-failed' : 'upload-failed';
 }
 
+/** Runs the CLI and returns what it printed, line by line. */
 export async function runOb(
   args: readonly string[],
   options: ObOptions,
   operation: 'setup' | 'pull' | 'upload',
-): Promise<void> {
+): Promise<readonly string[]> {
   if (options.signal.aborted) throw options.signal.reason;
   const executable = options.executable ?? 'ob';
   const timeoutMs = typeof options.timeoutMs === 'function' ? options.timeoutMs() : options.timeoutMs;
@@ -81,7 +108,7 @@ export async function runOb(
   } catch {
     throw new ObCommandError(classify('', false, operation));
   }
-  return new Promise<void>((resolvePromise, reject) => {
+  return new Promise<readonly string[]>((resolvePromise, reject) => {
     const output: Buffer[] = [];
     let size = 0;
     let timedOut = false;
@@ -131,7 +158,7 @@ export async function runOb(
     child.once('close', code => {
       if (settled) return;
       cleanup();
-      if (code === 0 && !timedOut) resolvePromise();
+      if (code === 0 && !timedOut) resolvePromise(Buffer.concat(output).toString('utf8').split(/\r?\n/u));
       else reject(new ObCommandError(classify(Buffer.concat(output).toString('utf8'), timedOut, operation)));
     });
   });
@@ -158,23 +185,40 @@ export function createObsidianClient(options: ObOptions) {
     if (matches.length !== 1) throw new TypeError();
     return matches[0]!;
   };
-  /** The CLI's record of each live entry on the server. */
-  const serverEntries = async (): Promise<{ path: string; folder: boolean; hash: string; uid: unknown }[]> => {
+  const serverEntries = async (): Promise<ServerEntry[]> => {
     try {
-      const database = new DatabaseSync(resolve(dirname(await configFile()), 'state.db'));
-      try {
-        return database.prepare('SELECT data FROM server_files').all().flatMap(row => {
-          const record = JSON.parse(String(row.data)) as Record<string, unknown>;
-          if (record.deleted === true) return [];
-          const folder = record.folder === true;
-          if (typeof record.path !== 'string' || !folder && typeof record.hash !== 'string') throw new TypeError();
-          return [{ path: record.path, folder, hash: folder ? '' : record.hash as string, uid: record.uid }];
-        });
-      } finally {
-        database.close();
-      }
+      return readServer(resolve(dirname(await configFile()), 'state.db'));
     } catch {
       throw new ObCommandError('pull-failed');
+    }
+  };
+  /**
+   * Runs `use` with a throwaway copy of the CLI's state and an empty vault folder that only pulls, so that nothing is
+   * queued or changed in the real state or working copy.
+   */
+  const inScratch = async <T>(
+    use: (copy: string, database: string, pull: () => Promise<unknown>) => Promise<T>,
+  ): Promise<T> => {
+    const scratch = await mkdtemp(resolve(tmpdir(), 'jarvis-vault-server-'));
+    try {
+      const source = dirname(await configFile());
+      const config = JSON.parse((await readRegularFile(resolve(source, 'config.json')))!) as object;
+      const copy = resolve(scratch, 'copy');
+      const directory = resolve(scratch, 'headless', 'obsidian-headless', 'sync', basename(source));
+      await Promise.all([copy, directory].map(target => mkdir(target, { recursive: true, mode: 0o700 })));
+      await writeFile(resolve(directory, 'config.json'),
+        JSON.stringify({ ...config, vaultPath: copy, syncMode: 'pull-only' }), { mode: 0o600 });
+      const state = resolve(directory, 'state.db');
+      const database = new DatabaseSync(resolve(source, 'state.db'));
+      try { database.prepare('VACUUM INTO ?').run(state); }
+      finally { database.close(); }
+      return await use(copy, state, () =>
+        runOb(['sync', '--path', copy], { ...options, configHome: scratch, workingCopy: copy }, 'pull'));
+    } catch (error) {
+      if (error instanceof ObCommandError) throw error;
+      throw new ObCommandError('pull-failed');
+    } finally {
+      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
     }
   };
   const configure = async (
@@ -215,14 +259,17 @@ export function createObsidianClient(options: ObOptions) {
       await runOb(args, options, 'setup');
       await configure('pull-only', 'setup', beforeWrite);
     },
+    /** `beforeSync` runs after the CLI is configured and right before it connects. */
     async sync(
       mode: 'pull-only' | 'bidirectional',
       operation: 'pull' | 'upload',
       beforeWrite: () => Promise<void>,
-    ): Promise<void> {
+      beforeSync?: () => Promise<void>,
+    ): Promise<readonly string[]> {
       await configure(mode, operation, beforeWrite);
+      await beforeSync?.();
       await beforeWrite();
-      await runOb(['sync', ...common.slice(0, 2)], options, operation);
+      return runOb(['sync', ...common.slice(0, 2)], options, operation);
     },
     async setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void> {
       await configure(mode, 'upload', beforeWrite);
@@ -232,38 +279,32 @@ export function createObsidianClient(options: ObOptions) {
      * SHA-256 of its bytes. A local file that differs was never received by the server, or it has not said so yet.
      */
     async serverFiles(): Promise<ReadonlyMap<string, string>> {
-      return new Map((await serverEntries()).filter(entry => !entry.folder).map(entry => [entry.path, entry.hash]));
+      return filesOf(await serverEntries());
     },
     async serverFolders(): Promise<readonly string[]> {
-      return (await serverEntries()).filter(entry => entry.folder).map(entry => entry.path);
+      return foldersIn(await serverEntries());
     },
     /** The server's revision id of each file; every save gets a higher one. Files without one are left out. */
     async serverRevisions(): Promise<ReadonlyMap<string, number>> {
-      return new Map((await serverEntries()).flatMap(entry =>
-        !entry.folder && Number.isSafeInteger(entry.uid) ? [[entry.path, entry.uid as number]] : []));
+      return revisionsOf(await serverEntries());
     },
-    /**
-     * The server's bytes of these files, pulled into a throwaway copy of the CLI's state: nothing is queued or
-     * changed in the real state or working copy.
-     */
+    /** What the server holds now, including changes since the last pull, without applying them. */
+    async serverNow(beforeWrite: () => Promise<void>): Promise<ServerSnapshot> {
+      return inScratch(async (_copy, database, pull) => {
+        await beforeWrite();
+        await pull();
+        const entries = readServer(database);
+        return { files: filesOf(entries), revisions: revisionsOf(entries), folders: foldersIn(entries) };
+      });
+    },
+    /** The server's bytes of these files. */
     async serverCopies(
       paths: readonly string[],
       beforeWrite: () => Promise<void>,
     ): Promise<ReadonlyMap<string, Buffer>> {
-      const scratch = await mkdtemp(resolve(tmpdir(), 'jarvis-vault-server-'));
-      try {
-        const source = dirname(await configFile());
-        const config = JSON.parse((await readRegularFile(resolve(source, 'config.json')))!) as object;
-        const copy = resolve(scratch, 'copy');
-        const directory = resolve(scratch, 'headless', 'obsidian-headless', 'sync', basename(source));
-        await Promise.all([copy, directory].map(target => mkdir(target, { recursive: true, mode: 0o700 })));
-        await writeFile(resolve(directory, 'config.json'),
-          JSON.stringify({ ...config, vaultPath: copy, syncMode: 'pull-only' }), { mode: 0o600 });
-        const database = new DatabaseSync(resolve(source, 'state.db'));
-        try { database.prepare('VACUUM INTO ?').run(resolve(directory, 'state.db')); }
-        finally { database.close(); }
+      return inScratch(async (copy, database, pull) => {
         const hashes = new Map<string, string>();
-        const queue = new DatabaseSync(resolve(directory, 'state.db'));
+        const queue = new DatabaseSync(database);
         try {
           queue.exec('DELETE FROM local_files; DELETE FROM pending_files');
           const select = queue.prepare('SELECT data FROM server_files WHERE path = ?');
@@ -278,7 +319,7 @@ export function createObsidianClient(options: ObOptions) {
           queue.close();
         }
         await beforeWrite();
-        await runOb(['sync', '--path', copy], { ...options, configHome: scratch, workingCopy: copy }, 'pull');
+        await pull();
         // Found by name: the CLI writes a file into whichever spelling of its folder it made first.
         const written = [...(await snapshotWorkspace(copy)).bytes];
         const files = new Map<string, Buffer>();
@@ -290,12 +331,7 @@ export function createObsidianClient(options: ObOptions) {
           files.set(path, found[0]![1]);
         }
         return files;
-      } catch (error) {
-        if (error instanceof ObCommandError) throw error;
-        throw new ObCommandError('pull-failed');
-      } finally {
-        await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
-      }
+      });
     },
   };
 }

@@ -7,6 +7,7 @@ import type { VaultMirrorStatus } from '@jarvis/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeContent } from '../src/engine/normalize.js';
 import { validatePolicy } from '../src/engine/policy.js';
+import { preflight } from '../src/preflight.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
 import { createObsidianClient, ObCommandError } from '../src/runner/obsidian.js';
@@ -87,6 +88,10 @@ class World {
   onPull?: (workingCopy: string) => Promise<void>;
   onUpload?: (workingCopy: string) => Promise<void>;
   afterWriteBack?: (workingCopy: string) => Promise<void>;
+  /** Changes other devices make after the plan, before the upload connects. */
+  afterPlan?: () => void;
+  /** What the CLI prints during an upload. */
+  uploadLog: string[] = [];
   private version = 0;
   private staged: { path: string; sha: string | null }[] = [];
   private readonly blobs = new Map<string, Buffer>();
@@ -186,6 +191,8 @@ class World {
     await this.onUpload?.(workingCopy);
     const local = await readNotes(workingCopy);
     if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
+    // The CLI takes server changes first, so it never deletes a note it has only just heard of.
+    for (const [path, text] of Object.entries(this.server)) if (!Object.hasOwn(this.seen, path)) local[path] ??= text;
     for (const [path, text] of Object.entries(local)) if (this.server[path] !== text) this.save(path, text);
     this.server = local;
     const present = await Promise.all(this.folders.map(folder =>
@@ -230,13 +237,22 @@ class World {
       createObsidian: ({ workingCopy }) => ({
         setup: async () => {},
         setMode: async () => {},
-        sync: async (_mode, operation) => {
-          await (operation === 'pull' ? this.pull(workingCopy) : this.upload(workingCopy));
+        sync: async (_mode, operation, _beforeWrite, beforeSync) => {
+          if (operation === 'pull') return this.pull(workingCopy);
+          await this.afterPlan?.();
+          await beforeSync?.();
+          await this.upload(workingCopy);
+          return this.uploadLog;
         },
         serverFiles: async () => new Map(Object.entries(this.seen).map(([path, text]) => [path, sha256(text)])),
         serverFolders: async () => this.folders,
         serverRevisions: async () =>
           new Map([...this.seenRevisions].filter(([path]) => Object.hasOwn(this.seen, path))),
+        serverNow: async () => ({
+          files: new Map(Object.entries(this.server).map(([path, text]) => [path, sha256(text)])),
+          revisions: new Map([...this.revisions].filter(([path]) => Object.hasOwn(this.server, path))),
+          folders: this.folders,
+        }),
         serverCopies: async paths => {
           if (this.failCopies) throw new ObCommandError('pull-failed');
           return new Map(paths.map(path => [path, Buffer.from(this.seen[path]!)]));
@@ -1232,6 +1248,96 @@ describe('a later save is matched against what Obsidian held before the change',
     });
     expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1 });
     expect(vault.server[plan]).toBe('v2\n');
+  });
+});
+
+describe('name preflight', () => {
+  it('counts the names that would pause uploads and names none', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'vault-mirror-test-'));
+    roots.push(root);
+    for (const path of [
+      'Notes/plain.md', composed, decomposed, decomposedOther, 'Notes/A\u00a0B/in.md', 'Notes/Archive/old.md',
+      'Notes/.hidden/x.md', 'Notes/picture.png',
+    ]) await put(root, path, 'synthetic\n');
+    expect(await preflight(root, ['Notes/Archive'])).toEqual({
+      notes: 5, folders: 2, notesAtRisk: 3, foldersAtRisk: 1, twinNotes: 2,
+    });
+  });
+});
+
+describe('changes that reach the server after the plan', () => {
+  const plan = 'Notes/Plan.md';
+  const gone = 'Notes/Gone.md';
+  const other = 'Notes/Other.md';
+  const held = { ...stable, [plan]: 'v1\n', [gone]: 'keep\n' };
+
+  async function planned(git: Files) {
+    const vault = await world();
+    await vault.seed({ disk: held, git, base: held });
+    return vault;
+  }
+
+  it('sends nothing when a planned note was saved again, and keeps that save next run', async () => {
+    const git: Files = { ...held, [plan]: 'v1\njarvis\n' };
+    delete git[gone];
+    const vault = await planned(git);
+    vault.afterPlan = () => {
+      vault.save(plan, 'v1\n');
+      vault.save(gone, 'keep\n');
+    };
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', writtenBack: 0, deleted: 0, pendingWriteBack: 2,
+      conflictPaths: [gone, plan],
+    });
+    expect(vault.uploads).toBe(0);
+    delete vault.afterPlan;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 0, deleted: 0 });
+    expect([vault.server[plan], vault.git.get(plan), vault.server[gone], vault.git.get(gone)])
+      .toEqual(['v1\n', 'v1\n', 'keep\n', 'keep\n']);
+  });
+
+  it('sends nothing when a name an upload would change arrives', async () => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    vault.afterPlan = () => vault.save(decomposed, 'phone\n');
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'upload-paused', conflictPaths: [decomposed], pendingWriteBack: 1,
+    });
+    expect([vault.uploads, vault.server[plan], vault.server[decomposed]]).toEqual([0, 'v1\n', 'phone\n']);
+  });
+
+  it('uploads as planned when only other notes changed', async () => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    vault.afterPlan = () => vault.save(other, 'dan\n');
+    vault.uploadLog = [`Push: ${other} (updated)`, `Uploading file ${plan}`, `Upload complete ${plan}`];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, conflictPaths: [] });
+    expect([vault.server[plan], vault.server[other]]).toEqual(['v1\njarvis\n', 'dan\n']);
+  });
+
+  it.each([
+    ['another device saved a planned note during it', [`Push: ${plan} (updated)`, `Rejected server change ${plan}`], plan],
+    ['another device saved a note it deleted', [`Deleting remote file ${gone}`, `Push: ${gone} (updated)`], gone],
+    ['the CLI removed an unplanned name', [`Deleting remote file ${decomposed}`], decomposed],
+    ['the CLI wrote an unplanned note', [`Uploading file ${other}`], other],
+    ['the CLI removed a folder', ['Deleting remote folder Notes/Sub'], 'Notes/Sub'],
+  ])('does not report success when, during an upload, %s', async (_name, lines, listed) => {
+    const git: Files = { ...held, [plan]: 'v1\njarvis\n' };
+    delete git[gone];
+    const vault = await planned(git);
+    vault.uploadLog = [`Deleting remote file ${gone}`, `Uploading file ${plan}`, ...lines];
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'needs-attention', reason: 'conflict', writtenBack: 1, deleted: 1, conflictPaths: [listed],
+    });
+  });
+
+  it('accepts its own writes, folders and a deletion both sides made', async () => {
+    const git: Files = { ...held, 'Notes/New/deep.md': 'deep\n' };
+    delete git[gone];
+    const vault = await planned(git);
+    vault.uploadLog = [
+      `Deleting remote file ${gone}`, `Push: ${gone} (deleted)`, 'Uploading Notes/New',
+      'Uploading file Notes/New/deep.md', 'Push: Notes (updated)', 'Fully synced',
+    ];
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', writtenBack: 1, deleted: 1, conflictPaths: [] });
   });
 });
 

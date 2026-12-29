@@ -61,18 +61,29 @@ export interface MirrorStorage {
   writeStatus(status: VaultMirrorStatus, signal: AbortSignal): Promise<void>;
 }
 
+/** What the server holds: files and folders spelled exactly, with file hashes and revision ids. */
+export interface ServerSnapshot {
+  readonly files: ReadonlyMap<string, string>;
+  readonly revisions: ReadonlyMap<string, number>;
+  readonly folders: readonly string[];
+}
+
 export interface ObsidianClient {
   setup(vault: string, beforeWrite: () => Promise<void>): Promise<void>;
+  /** Returns what the CLI printed. `beforeSync` runs right before it connects. */
   sync(
     mode: 'pull-only' | 'bidirectional',
     operation: 'pull' | 'upload',
     beforeWrite: () => Promise<void>,
-  ): Promise<void>;
+    beforeSync?: () => Promise<void>,
+  ): Promise<readonly string[] | void>;
   setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void>;
   /** Path to SHA-256 of each file as Obsidian's server last reported it. */
   serverFiles(): Promise<ReadonlyMap<string, string>>;
   serverFolders(): Promise<readonly string[]>;
   serverRevisions(): Promise<ReadonlyMap<string, number>>;
+  /** What the server holds now, without applying changes to the working copy or sync state. */
+  serverNow(beforeWrite: () => Promise<void>): Promise<ServerSnapshot>;
   /** The server's bytes of these files, without touching the working copy or sync state. */
   serverCopies(paths: readonly string[], beforeWrite: () => Promise<void>): Promise<ReadonlyMap<string, Buffer>>;
 }

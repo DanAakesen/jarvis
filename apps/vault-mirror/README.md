@@ -179,14 +179,27 @@ no record until a later run decides it again, and a save in between is not
 recognised.
 
 Two gaps remain. A note deleted in Obsidian after a create or update of it was
-not confirmed is created again from Git. And a save of the old text that reaches
-the server after the run's pull, but before its write or delete of that note
-arrives, is overwritten or deleted while the run reports `ok`; other text saved
-then is merged by the CLI or fails the run. The CLI's push names no expected
-revision, it offers no conditional write or history command, and it discards its
-own change when the server echoes it, so the runner can neither prevent nor
-detect this. Obsidian's version history may still hold the text; this is not
-verified.
+not confirmed is created again from Git. And the CLI's own session, below, is a
+window the runner cannot close.
+
+Right before the upload connects, the runner reads what the server holds now
+through a throwaway copy of the CLI state. If a planned note changed since the
+plan, in revision, spelling or content, or a name an upload would change has
+arrived, it sends nothing: `needs-attention` / `conflict` or `upload-paused`,
+listing the notes. The next run pulls those changes and plans again, where a save
+of the old text wins as above. Changes to other notes do not stop the upload.
+
+Once connected, the CLI compares a late change by content, not revision, sends no
+expected revision and has no hook before it writes. The runner reads its log
+afterwards: if it received a change to a planned note from another device, or
+wrote or deleted anything the run did not plan, the run is `needs-attention` /
+`conflict` and lists it. That reports the write; it does not undo it. A same-text
+save made then is overwritten, as are an emptied note, a save arriving while the
+note itself is being sent and a save while its delete is being sent, and a new
+spelling can be renamed or replace a twin's text. The earlier version is in Git
+history; Obsidian's version history may hold the rest (not verified). This relies
+on the CLI receiving the change before its session ends, as the stand-in server
+delivers it; the live service is not verified.
 
 Retries and upload checks find a file by its NFC identity and keep its on-disk
 spelling. Skipped notes, such as two spellings of one note or of a folder it
@@ -202,8 +215,8 @@ explicit invalid/expired-token output are classified as `auth`. Transient Key
 Vault or GitHub errors, timeouts and network failures remain failed outcomes
 for the next scheduled retry. Windows-invalid names are counted skips. Upload
 verification checks only the paths applied by that run, so an unrelated remote
-edit downloaded by bidirectional sync does not create a false upload failure,
-and an unplanned change the upload made is not detected.
+edit downloaded by bidirectional sync does not create a false upload failure;
+changes the upload made without a plan are found in the CLI's log.
 
 The container can be smoke-tested locally with:
 
@@ -378,9 +391,10 @@ device name `jarvis-vault-mirror`), `sync-config --mode pull-only|bidirectional`
 to the working copy with `--path`. The CLI keeps one `config.json` per vault
 below `$XDG_CONFIG_HOME/obsidian-headless/sync/<vault id>/`; the runner edits
 only the one whose `vaultPath` is the working copy and fails the run unless
-exactly one matches. The runner requests no machine-readable output from
-`ob sync`, so its exit code and the server record decide success. In the pinned
-CLI, a `bidirectional` `ob sync` compares the whole working copy with its own
+exactly one matches. `ob sync` has no machine-readable output, so its exit code
+and the server record decide delivery; its log is read only for the changes it
+received and made. In the pinned CLI, a `bidirectional` `ob sync` compares the
+whole working copy with its own
 record of server files (`state.db`, archived with the runner state): it uploads
 every differing file and deletes every server file and folder missing locally.
 `pull-only` applies new server changes and leaves local-only differences in
@@ -411,13 +425,17 @@ name in each download. If that fails, the run fails `pull-failed` without saving
 state, so the next run pulls the changes again. Names the server holds twice, by
 the CLI's comparison, are path collisions, written to neither Git nor Obsidian.
 
-A name that reaches the server after the run's pull is not protected: the upload
-can re-spell it, or replace a composed note's text with that of its decomposed
-twin, in a run that reports `ok`. Git then keeps the older text and lists the
+A name that reaches the server after the run's pull stops the upload at the
+check before it connects. One that arrives during the CLI's session is reported
+but not prevented: the upload can re-spell it, or replace a composed note's text
+with that of its decomposed twin. Git then keeps the older text and lists the
 note until it is saved again in Obsidian, after which the older text is only in
 Git history. A file and a folder whose names differ only in form stop the pull
 itself (`pull-failed`). Case-only pairs on the production file system are
-untested. The production job has run
+untested. To count the names that would pause uploads, run
+`node apps/vault-mirror/dist/preflight.js <local vault folder> [excluded folder...]`:
+it lists folders, opens no file, writes nothing and prints counts only; hidden
+entries are not counted. The production job has run
 these interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.

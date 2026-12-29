@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { contentHash, contentSize, foldPath, normalizeContent, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
-import { cliName } from './names.js';
+import { contentHash, contentSize, normalizeContent, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
+import { noteName } from './names.js';
 import type { MirrorState } from './state.js';
 import type { GitHubSnapshot } from './types.js';
 import type { WorkspaceSnapshot } from './workspace.js';
@@ -61,9 +61,6 @@ export async function writeUploads(
     JSON.stringify({ checkpoint: checkpoint(state), records: Object.fromEntries(current) }), { mode: 0o600 });
 }
 
-/** A note's name as the CLI and Git compare them. */
-const nameOf = (path: string): string => foldPath(cliName(path));
-
 /** The server's copy of each note it holds under one name only: twin names show nothing about either. */
 export function serverCopies(
   files: ReadonlyMap<string, string>,
@@ -71,10 +68,10 @@ export function serverCopies(
   local: WorkspaceSnapshot,
 ): Map<string, ServerCopy> {
   const held = new Map<string, number>();
-  for (const path of files.keys()) held.set(nameOf(path), (held.get(nameOf(path)) ?? 0) + 1);
+  for (const path of files.keys()) held.set(noteName(path), (held.get(noteName(path)) ?? 0) + 1);
   const spellings = spellingsByIdentity(local.bytes.keys());
   return new Map([...revisions].flatMap(([name, revision]) => {
-    if (held.get(nameOf(name)) !== 1) return [];
+    if (held.get(noteName(name)) !== 1) return [];
     const heldBytes = files.get(name) ?? null;
     const bytes = spellings.get(normalizePath(name))?.map(spelled => local.bytes.get(spelled)!)
       .find(copy => sha256(copy) === heldBytes);
@@ -95,10 +92,10 @@ export function recordEarlierPending(
   local: WorkspaceSnapshot,
 ): void {
   const known = serverCopies(files, revisions, local);
-  const listed = new Set([...files.keys()].map(nameOf));
+  const listed = new Set([...files.keys()].map(noteName));
   for (const [path, pending] of Object.entries(state.pendingWriteBack)) {
     const seen = known.get(path) ??
-      (listed.has(nameOf(path)) ? undefined : { revision: 0, name: null, heldBytes: null, heldText: null });
+      (listed.has(noteName(path)) ? undefined : { revision: 0, name: null, heldBytes: null, heldText: null });
     if (!uploads.has(path) && seen) {
       uploads.set(path, { ...seen, change: pending.kind === 'write' ? pending.file.text : null });
     }

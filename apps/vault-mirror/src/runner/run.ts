@@ -13,6 +13,7 @@ import { checksum, decodeState, emptyState, encodeState, mapBaseRecords, recordF
 import { StateCorruptError } from './storage.js';
 import { holdUnplanned, serverByName } from './upload-scope.js';
 import { cliName, followServer, namesAtRisk } from './names.js';
+import { changedSince, uploadSurprises } from './upload-check.js';
 import { gitText, preferSaved, readUploads, recordEarlierPending, savedAgain, serverCopies, writeUploads, type UploadRecord } from './upload-record.js';
 import { emptyCounts, isMirrorReason, MAX_ARCHIVE_BYTES, OVERALL_RUN_MS, type MirrorReason, type RunDependencies, type RunOptions, type RunResult, type StateLease } from './types.js';
 import { deleteWorkspaceFile, restoreWorkspace, restoreWorkspaceFile, samePaths, snapshotWorkspace, workspaceDiff, writeWorkspaceFile, type WorkspaceSnapshot } from './workspace.js';
@@ -229,19 +230,21 @@ async function planWithReaders(
 async function bidirectionalUpload(
   obsidian: ReturnType<RunDependencies['createObsidian']>,
   assertLease: () => Promise<void>,
-): Promise<void> {
+  recheck: () => Promise<void>,
+): Promise<readonly string[]> {
   let failure: unknown;
-  try { await obsidian.sync('bidirectional', 'upload', assertLease); }
+  let log: readonly string[] = [];
+  try { log = await obsidian.sync('bidirectional', 'upload', assertLease, recheck) ?? []; }
   catch (error) { failure = error; }
   try { await obsidian.setMode('pull-only', assertLease); }
   catch (error) { failure ??= error; }
+  if (failure instanceof RunFailure) throw failure;
   if (failure !== undefined) throw new RunFailure(failedUploadReason(failure));
+  return log;
 }
 
 function failedUploadReason(error: unknown): MirrorReason {
-  if (error instanceof RunFailure) return error.reason;
-  if (error instanceof ObCommandError) return error.reason;
-  return 'unexpected';
+  return error instanceof ObCommandError ? error.reason : 'unexpected';
 }
 
 async function preflightPlanArchives(
@@ -323,6 +326,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
   let paused: string[] = [];
   // Notes whose later save won over a Git edit made since, which only Git history now holds.
   let lost: string[] = [];
+  // Planned notes another device changed after the plan, and changes an upload made without one.
+  let overtaken: string[] = [];
   let unsaved = false;
   const skippedCount = (plan?: Plan): number => {
     const planned = new Set(plan?.skipped.map(item => normalizePath(item.path)) ?? []);
@@ -330,11 +335,12 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       [...invalidPendingPaths].filter(path => !planned.has(normalizePath(path))).length;
   };
   // Unconfirmed notes are reported with conflicts: Obsidian and the runner's copy disagree. So are the names that
-  // paused uploads, listed first, and Git edits a later save replaced.
+  // paused uploads, listed first, late changes, and Git edits a later save replaced.
   const reportConflicts = (plan: Plan): void => {
-    const others = [...new Set([...paused, ...lost].map(normalizePath))].filter(path => !unconfirmed.has(path)).length;
+    const listed = [...paused, ...overtaken, ...lost];
+    const others = [...new Set(listed.map(normalizePath))].filter(path => !unconfirmed.has(path)).length;
     counts.conflicts = plan.counters.conflicts + unconfirmed.size + others;
-    conflictPaths = [...new Set([...paused, ...lost, ...syncConflictState(state!, plan), ...unconfirmed])]
+    conflictPaths = [...new Set([...listed, ...syncConflictState(state!, plan), ...unconfirmed])]
       .filter(path => path.length <= 1024).slice(0, 10);
   };
   const writeBack = (): RunOptions['config']['writeBack'] =>
@@ -552,7 +558,8 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     }
     const before = await snapshotWorkspace(workspace.workingCopy);
     unconfirmed = unconfirmedNotes(before, server, secrets.policy, collisions);
-    const copies = serverCopies(held, await obsidian.serverRevisions(), before);
+    const revisions = await obsidian.serverRevisions();
+    const copies = serverCopies(held, revisions, before);
     const githubSnapshot = await github.snapshot(signal);
     let kept = new Map<string, UploadRecord>();
     const recordedNow = new Set<string>();
@@ -693,8 +700,20 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
               planned: expected,
               beforeWrite: assertLease,
             });
+            // Nothing is sent if a planned note changed on the server, or a risky name arrived, since the plan.
+            const recheck = async (): Promise<void> => {
+              const now = await obsidian.serverNow(assertLease);
+              paused = namesAtRisk({
+                files: now.files.keys(), folders: now.folders, excluded: secrets.policy.syncExcludedFolders,
+                actions: writesToObsidian,
+              });
+              if (paused.length > 0) throw new RunFailure('upload-paused', 'needs-attention');
+              overtaken = changedSince(writesToObsidian, { files: held, revisions }, now);
+              if (overtaken.length > 0) throw new RunFailure('conflict', 'needs-attention');
+            };
             try {
-              await bidirectionalUpload(obsidian, assertLease);
+              const log = await bidirectionalUpload(obsidian, assertLease, recheck);
+              overtaken = uploadSurprises(log, writesToObsidian);
               const uploaded = await snapshotWorkspace(workspace.workingCopy);
               const confirmed = spellingsByIdentity(uploaded.files.keys());
               const delivered = await serverNotes(obsidian);
@@ -734,9 +753,9 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
         if (paused.length > 0) {
           outcome = 'needs-attention';
           reason = 'upload-paused';
-        } else if (plan.verdict === 'needs-attention' || unconfirmed.size > 0 || lost.length > 0) {
+        } else if (plan.verdict === 'needs-attention' || unconfirmed.size > 0 || lost.length + overtaken.length > 0) {
           outcome = 'needs-attention';
-          reason = planReason ?? (unconfirmed.size > 0 || lost.length > 0 ? 'conflict' : undefined);
+          reason = planReason ?? (unconfirmed.size > 0 || lost.length + overtaken.length > 0 ? 'conflict' : undefined);
         } else {
           outcome = plan.actions.length > 0 || counts.pushed > 0 || counts.writtenBack > 0
             ? 'ok' : 'ok-noop';

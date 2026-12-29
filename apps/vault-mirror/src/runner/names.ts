@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizePath } from '../engine/normalize.js';
+import { foldPath, normalizePath } from '../engine/normalize.js';
 import type { Action } from '../engine/types.js';
 import type { ObsidianClient } from './types.js';
 import { pruneEmptyFolders, removeSpelling, restoreWorkspaceFile, snapshotWorkspace } from './workspace.js';
@@ -12,12 +12,15 @@ const parent = (path: string): string => path.slice(0, Math.max(0, path.lastInde
 export const cliName = (path: string): string =>
   path.replace(/[\\/]+/gu, '/').replace(/^\/|\/$/gu, '').replace(/[\u00a0\u202f]/gu, ' ').normalize('NFC');
 
+/** A note's name as the CLI and Git compare them; two server entries with one name are twins. */
+export const noteName = (path: string): string => foldPath(cliName(path));
+
 // An upload renames an entry the CLI keeps under another name, and deletes one below a dot name, which its local
 // scan skips. A dot name at the root is filtered out of the sync altogether.
 const changedByUpload = (path: string): boolean =>
   cliName(path) !== path || path.split('/').some((segment, depth) => depth > 0 && segment.startsWith('.'));
 
-const synced = (excluded: readonly string[]) => (path: string): boolean =>
+export const synced = (excluded: readonly string[]) => (path: string): boolean =>
   !path.startsWith('.') && !excluded.some(folder => `${path}/`.startsWith(`${folder}/`));
 
 /** Names an upload would rename or remove, other than by deleting a note this run means to delete. */
