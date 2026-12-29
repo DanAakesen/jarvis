@@ -539,6 +539,7 @@ function openRig() {
     const gate = held.get(operation + " " + (input.threadId ?? input.action)) ?? held.get(operation);
     if (gate) await gate;
     const answer = await fx.transport(operation, input);
+    if (operation === "mailDetail" && rig.shape) return { ...answer, body: rig.shape(answer.body) };
     return operation !== "mailActions" ? answer : { ...answer, body: { results: answer.body.results.map(r => rig.strip(r, input.action) ? (({ revision: _, ...rest }) => rest)(r) : r) } };
   };
   rig.store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId), settleMs: 0, cache: createMailCache(() => clock.t), now: () => clock.t, schedule: rig.timers.schedule, visible: rig.timers.visible });
@@ -682,6 +683,24 @@ test("open: from Archive, an unread Sent or Draft message beside a read archived
     await r.opened("t08"); await flush();
     assert.deepEqual(sent, [], sibling.join());
     assert.deepEqual(t.messages[1].labelIds, sibling);
+  }
+});
+
+test("open: nothing is written without an unread message of the opening list: an unread draft, the Drafts list, or a reply lacking the message", async () => {
+  const lacking = body => ({ ...body, messages: body.messages.map(m => ({ ...m, labelIds: m.labelIds.filter(l => l !== "UNREAD") })) });
+  for (const [what, first, second, folder, shape] of [
+    ["an unread draft", ["INBOX"], ["DRAFT", "UNREAD"]],
+    ["opened from Drafts", ["INBOX", "UNREAD"], ["DRAFT"], "drafts"],
+    ["the unread message missing", ["INBOX", "UNREAD"], ["INBOX"], undefined, lacking],
+  ]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = first; t.messages[1].labelIds = second; t.unread = true;
+    r.shape = shape;
+    await store.init();
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.deepEqual([store.state.detailState, store.state.detail.thread.unread], ["idle", true], what);
+    assert.deepEqual(sent, [], what);
   }
 });
 

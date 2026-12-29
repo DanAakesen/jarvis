@@ -999,6 +999,66 @@ for(const sync of [true,false])test(`opening: after a restart a read Inbox row w
   }finally{await r.done();}
 });
 
+for(const sync of [true,false])test(`opening: a read Inbox row with an unread archived sibling writes nothing during a refresh, at a new revision and through Sent and back (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    t.messages.push({...t.messages[0],messageId:"t08s",revision:"rs",labelIds:["SENT"]});
+    let gate=null,held=0;
+    const durable=r.open({hold:op=>gate&&/Threads|Changes/.test(op)?(held++,gate):undefined});
+    if(sync)await settleSync(r,durable);
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    const row=()=>store.state.items.find(x=>x.threadId==="t08");
+    const total=()=>store.state.labels.find(l=>l.id==="INBOX").unread;
+    const open=async()=>{await store.open("t08",undefined,{markRead:true});await flush();assert.equal(store.state.detailState,"idle");};
+    const go=async id=>{store.closeDetail();await store.setPlace({kind:"folder",id});await flush();};
+    const untouched=when=>{assert.equal(r.calls("mailActions"),0,when);assert.ok(t.messages[1].labelIds.includes("UNREAD"),when);};
+    await store.init();await flush();
+    const before=total();
+    assert.equal(row().unread,false);
+
+    let release;gate=new Promise(done=>{release=done;});
+    r.clock.t+=60_000;
+    const refresh=store.sync();
+    await flush();
+    assert.ok(held>0,"a refresh is in flight");
+    await open();
+    untouched("during a refresh");
+    gate=null;release();await refresh;await flush();
+    untouched("after the refresh");
+
+    const revision=row().revision;
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"Archived elsewhere"});
+    t.messages.at(-1).labelIds=["UNREAD"];
+    store.closeDetail();await store.sync();await flush();
+    assert.notEqual(row().revision,revision);
+    await open();
+    assert.equal(store.state.detail.thread.revision,row().revision);
+    untouched("at a new revision");
+
+    await go("sent");
+    await open();
+    untouched("from Sent");
+    await go("inbox");
+    assert.equal(row().unread,false);
+    await open();
+    untouched("back in the Inbox");
+    assert.equal(total(),before,"the service's Inbox number stands");
+
+    store.closeDetail();
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"A new reply"});
+    await store.sync();await flush();
+    assert.equal(row().unread,true);
+    await open();
+    assert.equal(r.calls("mailActions"),1,"a new unread Inbox message is marked");
+    store.closeDetail();await open();
+    assert.equal(r.calls("mailActions"),1,"once");
+    await durable.release();
+  }finally{await r.done();}
+});
+
 // The release before this kept one row per conversation with no status per folder, so its unread was whatever list came last.
 for(const sync of [true,false])test(`update: a row the previous release saved from the Sent list is rebuilt, so the Inbox stays unread after update, refresh and restart (${sync?"mirror":"direct"})`,async()=>{
   const r=await rig({sync});
