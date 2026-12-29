@@ -442,7 +442,7 @@ export function workspaceRequest(operation, input={}) {
     case "note": return {method:"GET",path:query("/notes/note",input,["path"])};
     case "tasks": return {method:"GET",path:query("/vault/tasks",input,["q","state"])};
     case "conversationSearch": return {method:"GET",path:query("/conversation/search",input,["q","source","from","limit"])};
-    case "history": return {method:"GET",path:query("/conversation/history",input,["before","limit","sourceMessageId"])};
+    case "history": return {method:"GET",path:query("/conversation/history",input,["before","limit","sessionId","sourceMessageId"])};
     case "calendarSources": return {method:"GET",path:"/calendar/calendars"};
     case "calendar": return {method:"GET",path:query("/calendar/events",input,["from","to","calendarIds"]),headers:{"X-Jarvis-iCloud-Series":"1"}};
     case "resultTasks": return {method:"GET",path:"/vault/tasks?state=all"};
