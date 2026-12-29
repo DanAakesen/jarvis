@@ -560,10 +560,16 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             startingChat = true; defer { startingChat = false }
             let epoch = generation
             let chat = JarvisChatClient(client: client)
-            if chatSession == nil { chatSession = try await chat.createSession().id }
-            guard let sessionID = chatSession else { throw WatchFailure.failed }
+            let briefing = JarvisWidgetSnapshotPublisher.shared.briefing
             let stream = try await WatchChatTurn.send(
-                r, through: chat, sessionId: sessionID, account: JarvisWidgetSnapshotPublisher.shared.briefing.account)
+                r, through: chat, account: { briefing.signedInAccount }, session: {
+                    if let chatSession = self.chatSession { return chatSession }
+                    let created = try await chat.createSession().id
+                    // Signed out while it was created: the session is the earlier sign-in's and is not kept.
+                    guard epoch == self.generation else { throw WatchFailure.signInRequired }
+                    self.chatSession = created
+                    return created
+                })
             guard epoch == generation else { throw WatchFailure.signInRequired }
             chatTask = Task {
                 defer { if self.generation == epoch { self.chatTask = nil } }

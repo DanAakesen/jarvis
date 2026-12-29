@@ -108,7 +108,8 @@ public final class JarvisChatClient: Sendable {
         draftRevision: Int? = nil,
         submissionId: ChatSubmissionID? = nil,
         homeBriefingRef: JarvisHomeBriefingRef? = nil,
-        mailSelection: JarvisMailSelection? = nil
+        mailSelection: JarvisMailSelection? = nil,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -129,7 +130,8 @@ public final class JarvisChatClient: Sendable {
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
             body: body,
-            additionalSuccessStatuses: homeBriefingRef == nil ? [409] : [400, 409, 503]
+            additionalSuccessStatuses: homeBriefingRef == nil ? [409] : [400, 409, 503],
+            beforeSend: beforeSend
         )
         if [400, 409, 503].contains(response.statusCode) {
             let refused = try await Self.readBoundedBody(response)

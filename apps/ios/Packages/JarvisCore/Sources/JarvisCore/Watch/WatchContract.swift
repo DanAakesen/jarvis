@@ -99,19 +99,21 @@ public struct WatchRequest: Codable, Equatable, Sendable {
 }
 
 /// A Watch Chat turn about one exact Home message ("tell me more", "yes, do that"). The iPhone sends it with that id
-/// and revision, or not at all.
+/// and revision, for the sign-in whose copy showed it, or not at all.
 public extension WatchRequest {
-    private struct HomeMessage: Codable { let id: String; let revision: String; let account: String? }
+    private struct HomeMessage: Codable { let id: String; let revision: String; let account: String }
 
-    /// `account` is the sign-in of the copy that showed the message (`WatchHomeBriefing.section.value?.account`).
-    static func sendTurn(_ text: String, about message: JarvisHomeBriefingRef, account: String? = nil) throws -> WatchRequest {
-        .init(action: .sendHomeTurn, text: text,
-              data: try WatchCodec.encode(HomeMessage(id: message.id, revision: message.revision, account: account)))
+    /// `account` is the sign-in of the copy that showed the message (`WatchHomeBriefing.section.value?.account`). A copy
+    /// that names none cannot be followed up.
+    static func sendTurn(_ text: String, about message: JarvisHomeBriefingRef, account: String?) throws -> WatchRequest {
+        guard let account, !account.isEmpty else { throw WatchFailure.messageChanged }
+        return .init(action: .sendHomeTurn, text: text,
+                     data: try WatchCodec.encode(HomeMessage(id: message.id, revision: message.revision, account: account)))
     }
 
     private var homeContext: HomeMessage? {
         guard action == .sendHomeTurn, let data, let value = try? JSONDecoder().decode(HomeMessage.self, from: data),
-              !value.id.isEmpty, value.id.utf16.count <= 128, !value.revision.isEmpty, value.revision.utf16.count <= 128
+              [value.id, value.revision, value.account].allSatisfy({ !$0.isEmpty && $0.utf16.count <= 128 })
         else { return nil }
         return value
     }
@@ -123,22 +125,37 @@ public extension WatchRequest {
     var homeAccount: String? { homeContext?.account }
 }
 
-/// The iPhone's side of a Watch Chat turn. A turn about a Home message goes with exactly that id and revision, for the
-/// sign-in whose copy showed it, or is not sent; it is never sent as ordinary Chat instead.
+/// The iPhone's side of a Watch Chat turn. A turn about a Home message goes with exactly that id and revision, only
+/// while the iPhone's sign-in is the one whose copy showed it; it is never sent as ordinary Chat instead.
 public enum WatchChatTurn {
+    /// `account` is the iPhone's sign-in now. It is checked before `session` gives the Chat session, again after it and
+    /// once more as the request leaves, so a sign-out or another sign-in during any of those waits sends nothing.
+    @MainActor
     public static func send(
-        _ request: WatchRequest, through chat: JarvisChatClient, sessionId: String, account: String?
+        _ request: WatchRequest, through chat: JarvisChatClient,
+        account: @escaping @MainActor @Sendable () -> String?, session: @MainActor () async throws -> String
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
-        let message = request.homeMessage
+        try require(request, signedInAs: account())
+        let sessionId = try await session()
+        try require(request, signedInAs: account())
+        var beforeSend: (@Sendable () async throws -> Void)?
         if request.action == .sendHomeTurn {
-            guard message != nil else { throw WatchFailure.invalidRequest }
-            if let expected = request.homeAccount, expected != account { throw WatchFailure.messageChanged }
+            beforeSend = { try await require(request, signedInAs: account()) }
         }
         do {
-            return try await chat.sendTurn(sessionId: sessionId, text: request.text ?? "", homeBriefingRef: message)
+            return try await chat.sendTurn(
+                sessionId: sessionId, text: request.text ?? "", homeBriefingRef: request.homeMessage,
+                beforeSend: beforeSend)
         } catch let error as JarvisChatClientError where error.homeFollowUpRefusal != nil {
             throw WatchFailure.messageChanged
         }
+    }
+
+    @MainActor
+    private static func require(_ request: WatchRequest, signedInAs account: String?) throws {
+        guard request.action == .sendHomeTurn else { return }
+        guard let expected = request.homeAccount else { throw WatchFailure.invalidRequest }
+        guard expected == account else { throw WatchFailure.messageChanged }
     }
 
     /// What the Watch is told when a reply fails, from the server's code or the error the stream threw.

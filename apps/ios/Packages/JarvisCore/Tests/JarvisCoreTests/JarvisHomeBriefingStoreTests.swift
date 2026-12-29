@@ -1339,37 +1339,113 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         struct Earlier: Decodable { let action: EarlierAction }
         XCTAssertThrowsError(try JSONDecoder().decode(Earlier.self, from: WatchCodec.encode(request)))
 
+        let signIn = SignIn("one")
         let accepted = RecordingTransport(body: "")
-        _ = try await WatchChatTurn.send(
-            request, through: JarvisChatClient(client: try apiClient(accepted)), sessionId: "12", account: "one")
+        try await watchSend(request, to: accepted, signIn: signIn)
         let requests = await accepted.sent
         let body = try XCTUnwrap(requests.first?.body)
         let turn = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
         XCTAssertEqual(turn["text"] as? String, "Yes, do that")
         XCTAssertEqual(turn["homeBriefingRef"] as? [String: String], ["id": "a", "revision": "r1"])
+        XCTAssertEqual(signIn.sessions, 1)
 
-        // Another sign-in: nothing is sent. A replaced message: refused once, never retried as ordinary Chat.
-        let unsent = RecordingTransport(body: "")
-        let refused = RecordingTransport(status: 409, body: #"{"error":"stale_briefing"}"#)
-        for (transport, account) in [(unsent, "two"), (refused, "one")] {
-            do {
-                _ = try await WatchChatTurn.send(
-                    request, through: JarvisChatClient(client: try apiClient(transport)), sessionId: "12", account: account)
-                XCTFail("Expected a refusal")
-            } catch {
-                XCTAssertEqual(error as? WatchFailure, .messageChanged)
-            }
+        // A replaced message: refused once, never retried as ordinary Chat.
+        let replaced = RecordingTransport(status: 409, body: #"{"error":"stale_briefing"}"#)
+        await assertRefused(.messageChanged, request, to: replaced, signIn: SignIn("one"), sent: 1)
+
+        // Another sign-in or none: refused before a Chat session is asked for.
+        for account in ["two", "", nil] {
+            let other = SignIn(account)
+            await assertRefused(.messageChanged, request, to: RecordingTransport(body: ""), signIn: other, sent: 0)
+            XCTAssertEqual(other.sessions, 0)
         }
-        let none = await unsent.sent.count, once = await refused.sent.count
-        XCTAssertEqual([none, once], [0, 1])
-        XCTAssertFalse(WatchRequest(action: .sendHomeTurn, text: "Yes").isValid)
-        XCTAssertNil(WatchRequest(action: .sendTurn, text: "Hi").homeMessage)
+        // A sign-out while the session is made or while the token is read: nothing leaves.
+        let duringSession = SignIn("one")
+        duringSession.duringSession = { duringSession.account = "two" }
+        await assertRefused(.messageChanged, request, to: RecordingTransport(body: ""), signIn: duringSession, sent: 0)
+        let duringToken = SignIn("one")
+        await assertRefused(
+            .messageChanged, request, to: RecordingTransport(body: ""), signIn: duringToken, sent: 0,
+            whileReadingToken: { duringToken.account = nil })
     }
 
-    private func apiClient(_ transport: RecordingTransport) throws -> JarvisClient {
+    func testAWatchFollowUpWithoutASignInIsNeverBuiltOrSent() async throws {
+        for account in [nil, ""] {
+            XCTAssertThrowsError(try WatchRequest.sendTurn("Yes", about: ref("a"), account: account)) {
+                XCTAssertEqual($0 as? WatchFailure, .messageChanged)
+            }
+        }
+        // Built by hand, or by an earlier build, it is refused where it arrives.
+        for data in [#"{"id":"a","revision":"r1"}"#, #"{"id":"a","revision":"r1","account":""}"#] {
+            let request = WatchRequest(action: .sendHomeTurn, text: "Yes", data: Data(data.utf8))
+            XCTAssertFalse(request.isValid)
+            let signIn = SignIn("one")
+            await assertRefused(.invalidRequest, request, to: RecordingTransport(body: ""), signIn: signIn, sent: 0)
+            XCTAssertEqual(signIn.sessions, 0)
+        }
+
+        // Ordinary Chat names no message and needs no sign-in of a copy.
+        let plain = RecordingTransport(body: "")
+        try await watchSend(WatchRequest(action: .sendTurn, text: "Hi"), to: plain, signIn: SignIn(nil))
+        let sent = await plain.sent
+        let body = try XCTUnwrap(sent.first?.body)
+        let turn = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertNil(turn["homeBriefingRef"])
+    }
+
+    func testTheSignInIsKnownBeforeTheAppConnectsAndGoneAfterSignOut() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = store(FakeBriefingReader(), defaults: defaults)
+        let starting = JarvisHomeBriefingStore(defaults: defaults)
+        XCTAssertNotNil(first.account)
+        XCTAssertEqual(starting.signedInAccount, first.account)
+        first.disconnect()
+        XCTAssertNil(starting.signedInAccount)
+        XCTAssertNil(first.signedInAccount)
+    }
+
+    /// The sign-in the iPhone holds, and how often a Chat session was asked for.
+    @MainActor private final class SignIn {
+        var account: String?
+        var sessions = 0
+        var duringSession: () -> Void = {}
+        init(_ account: String?) { self.account = account }
+    }
+
+    private func watchSend(
+        _ request: WatchRequest, to transport: RecordingTransport, signIn: SignIn,
+        whileReadingToken: (@MainActor @Sendable () -> Void)? = nil
+    ) async throws {
+        let chat = JarvisChatClient(client: try apiClient(transport, whileReadingToken: whileReadingToken))
+        _ = try await WatchChatTurn.send(request, through: chat, account: { signIn.account }, session: {
+            signIn.sessions += 1
+            signIn.duringSession()
+            return "12"
+        })
+    }
+
+    private func assertRefused(
+        _ failure: WatchFailure, _ request: WatchRequest, to transport: RecordingTransport, signIn: SignIn, sent: Int,
+        whileReadingToken: (@MainActor @Sendable () -> Void)? = nil, line: UInt = #line
+    ) async {
+        do {
+            try await watchSend(request, to: transport, signIn: signIn, whileReadingToken: whileReadingToken)
+            XCTFail("Expected a refusal", line: line)
+        } catch {
+            XCTAssertEqual(error as? WatchFailure, failure, line: line)
+        }
+        let count = await transport.sent.count
+        XCTAssertEqual(count, sent, line: line)
+    }
+
+    private func apiClient(
+        _ transport: RecordingTransport, whileReadingToken: (@MainActor @Sendable () -> Void)? = nil
+    ) throws -> JarvisClient {
         try JarvisClient(
             configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
-            transport: transport, tokenStore: StoreTokenStore(), accessTokenProvider: StoreTokenProvider())
+            transport: transport, tokenStore: StoreTokenStore(whileReading: whileReadingToken),
+            accessTokenProvider: StoreTokenProvider())
     }
 
     // MARK: Fixtures
@@ -1533,7 +1609,11 @@ private actor RecordingTransport: HTTPTransport {
 }
 
 private struct StoreTokenStore: TokenStore {
-    func read() async throws -> String? { "session.fixture.token" }
+    var whileReading: (@MainActor @Sendable () -> Void)?
+    func read() async throws -> String? {
+        if let whileReading { await whileReading() }
+        return "session.fixture.token"
+    }
     func write(_ token: String) async throws {}
     func delete() async throws {}
 }

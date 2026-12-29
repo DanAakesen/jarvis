@@ -361,7 +361,8 @@ public final class JarvisClient: Sendable {
         body: Data? = nil,
         accept: String = "text/event-stream",
         headers: [String: String] = [:],
-        additionalSuccessStatuses: Set<Int> = []
+        additionalSuccessStatuses: Set<Int> = [],
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPStreamResponse {
         let request = try await makeRequest(
             method: method,
@@ -378,6 +379,8 @@ public final class JarvisClient: Sendable {
             timeout: .seconds(240)
         )
         try Task.checkCancellation()
+        // The last word of a caller whose request must not leave once something changed while the token was read.
+        try await beforeSend?()
         do {
             let response = try await transport.stream(request)
             switch response.statusCode {
