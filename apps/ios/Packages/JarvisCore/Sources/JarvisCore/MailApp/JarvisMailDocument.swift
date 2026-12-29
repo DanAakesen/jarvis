@@ -5,8 +5,9 @@ import Foundation
 public enum JarvisMailDocument {
     /// The page as it is rendered, for a message Dan has open and nothing else. Its hosted HTTPS pictures load at once
     /// (Dan's choice, though it can tell the sender the mail was opened); no other network load, script, form or frame
-    /// does. The page keeps the sender's colours on white. It is laid out at the view's width and never scaled by the
-    /// web view; `fit` scales only content that is wider than the phone.
+    /// does. It has the sender's colours, and black on white only where the mail gives none: a background or text
+    /// colour set here would outrank `bgcolor`. It is laid out at the view's width and never scaled by the web view;
+    /// `fit` scales only content that is wider than the phone.
     public static func page(_ html: String) -> String {
         """
         <!DOCTYPE html>
@@ -19,8 +20,8 @@ public enum JarvisMailDocument {
         <style>
         :root { color-scheme: light; }
         html, body { height: auto !important; min-height: 0 !important; }
-        body { margin: 0; background: #fff; color: #000; font-family: -apple-system, sans-serif;
-               overflow-wrap: break-word; -webkit-text-size-adjust: 100%; }
+        body { margin: 0; font-family: -apple-system, sans-serif; overflow-wrap: break-word;
+               -webkit-text-size-adjust: 100%; }
         /* Weightless defaults: whatever the sender says wins. A picture with its own height is left alone. */
         :where(body:not(:has(table))) { padding: 12px; line-height: 1.4; }
         :where(img:not([height]), table) { max-width: 100%; }
@@ -39,12 +40,16 @@ public enum JarvisMailDocument {
     /// Run by the app, never by the mail, after the page is parsed and again whenever it may have changed. It first
     /// undoes its own earlier scaling, so an early or passing wide layout never stays shrunk. A picture wider than the
     /// screen is narrowed to it; only content still wider than the screen is scaled down to fit. Answers `null` while
-    /// the page is being parsed, else the viewport width, the unscaled content width and the height as shown.
+    /// the page is being parsed, else the viewport width, the unscaled content width, the height as shown and the
+    /// page's background colour.
     public static let fit = """
     (() => { const root = document.documentElement, body = document.body;
     if (!body || document.readyState === 'loading') return null;
-    const own = document.getElementById('jarvis-fit') || body.appendChild(Object.assign(document.createElement('style'),
-    { id: 'jarvis-fit' }));
+    const paint = e => { const c = getComputedStyle(e).backgroundColor.match(/[0-9.]+/g);
+    return c && !(c[3] < 0.5) ? c.slice(0, 3).map(Number) : null; };
+    \(readableText)
+    let own = document.querySelector('style[data-jarvis-fit]');
+    if (!own) { own = body.appendChild(document.createElement('style')); own.dataset.jarvisFit = ''; }
     own.textContent = '';
     for (const image of document.images) if (image.getBoundingClientRect().width > root.clientWidth + 1) {
     image.style.setProperty('max-width', '100vw', 'important'); image.style.setProperty('height', 'auto', 'important'); }
@@ -55,7 +60,28 @@ public enum JarvisMailDocument {
     'transform-origin: 0 0 !important; ' + extra + '}';
     own.textContent = rule('');
     own.textContent = rule('margin-bottom: ' + -(body.offsetHeight * (1 - scale)) + 'px !important; '); }
-    return { viewport, natural, height: Math.ceil(root.getBoundingClientRect().height) }; })()
+    return { viewport, natural, height: Math.ceil(root.getBoundingClientRect().height),
+    paper: paint(root) || paint(body) || [255, 255, 255] }; })()
+    """
+
+    /// Part of `fit`, once per width. A mail that darkens its page and gives no text colour would be black on black, so
+    /// the text nothing colours turns white on the dark, and stays black on a light card. Two marker colours find it.
+    private static let readableText = """
+    let ink = document.querySelector('style[data-jarvis-ink]');
+    if (ink?.dataset.jarvisInk !== String(root.clientWidth)) {
+    if (!ink) { ink = document.createElement('style'); document.head.prepend(ink); }
+    ink.dataset.jarvisInk = root.clientWidth;
+    for (const element of document.querySelectorAll('[data-jarvis-text]')) delete element.dataset.jarvisText;
+    ink.textContent = ':where(html){color:#010203}:where(a:link){color:#010204}';
+    const unset = e => ['rgb(1, 2, 3)', 'rgb(1, 2, 4)'].includes(getComputedStyle(e).color);
+    const dark = e => { while (e && !paint(e)) e = e.parentElement;
+    return !!e && paint(e).reduce((sum, v, i) => sum + (v / 255) ** 2.2 * [0.2126, 0.7152, 0.0722][i], 0) < 0.18; };
+    if (unset(body) && dark(body)) for (const element of [body, ...body.getElementsByTagName('*')]) {
+    if (!unset(element)) continue;
+    const onDark = dark(element);
+    if (onDark || !element.matches('a:link')) element.dataset.jarvisText = onDark ? 'light' : 'dark'; }
+    ink.textContent = ':where([data-jarvis-text=light]){color:#fff}:where([data-jarvis-text=dark]){color:#000}';
+    }
     """
 
     /// Run by the app after loading, never by the mail: a hosted picture that failed becomes its description, so it
@@ -123,9 +149,11 @@ public struct JarvisMailDocumentMeasure: Equatable, Sendable {
     public let viewport: Double
     public let natural: Double
     public let height: Double
+    /// The page's background as red, green and blue from 0 to 255, so the view behind it matches before it is painted.
+    public let paper: [Double]
 
-    public init(viewport: Double, natural: Double, height: Double) {
-        (self.viewport, self.natural, self.height) = (viewport, natural, height)
+    public init(viewport: Double, natural: Double, height: Double, paper: [Double] = [255, 255, 255]) {
+        (self.viewport, self.natural, self.height, self.paper) = (viewport, natural, height, paper)
     }
 
     public init?(_ answer: Any?) {
@@ -133,7 +161,9 @@ public struct JarvisMailDocumentMeasure: Equatable, Sendable {
               let viewport = (fields["viewport"] as? NSNumber)?.doubleValue,
               let natural = (fields["natural"] as? NSNumber)?.doubleValue,
               let height = (fields["height"] as? NSNumber)?.doubleValue else { return nil }
-        self.init(viewport: viewport, natural: natural, height: height)
+        let paper = (fields["paper"] as? [NSNumber])?.map(\.doubleValue)
+        self.init(viewport: viewport, natural: natural, height: height,
+                  paper: paper?.count == 3 ? paper! : [255, 255, 255])
     }
 }
 

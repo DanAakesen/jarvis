@@ -196,6 +196,12 @@ private struct JarvisMailWebView: UIViewRepresentable {
                     // A view collapsed, closed or reloaded meanwhile is left alone.
                     guard let self, let webView, self.shown == page else { return }
                     self.isMeasuring = false
+                    if let measure {
+                        // An area not painted yet shows the mail's own colour, never a white flash on a dark mail.
+                        let paper = measure.paper.map { CGFloat($0 / 255) }
+                        webView.backgroundColor = UIColor(red: paper[0], green: paper[1], blue: paper[2], alpha: 1)
+                        webView.scrollView.backgroundColor = webView.backgroundColor
+                    }
                     if let measure, self.sizing.take(measure, viewWidth: Double(webView.bounds.width)) {
                         self.onHeight(CGFloat(self.sizing.height))
                     }
