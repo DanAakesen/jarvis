@@ -82,12 +82,13 @@ function classify(text: string, timeout: boolean, operation: 'setup' | 'pull' | 
   return operation === 'setup' || operation === 'pull' ? 'pull-failed' : 'upload-failed';
 }
 
-/** Runs the CLI and returns what it printed, line by line. */
+/** Runs the CLI. `onOutput` gets each complete line it printed, whether it succeeded, failed or timed out. */
 export async function runOb(
   args: readonly string[],
   options: ObOptions,
   operation: 'setup' | 'pull' | 'upload',
-): Promise<readonly string[]> {
+  onOutput?: (lines: readonly string[]) => void,
+): Promise<void> {
   if (options.signal.aborted) throw options.signal.reason;
   const executable = options.executable ?? 'ob';
   const timeoutMs = typeof options.timeoutMs === 'function' ? options.timeoutMs() : options.timeoutMs;
@@ -108,7 +109,7 @@ export async function runOb(
   } catch {
     throw new ObCommandError(classify('', false, operation));
   }
-  return new Promise<readonly string[]>((resolvePromise, reject) => {
+  const { text, failure } = await new Promise<{ text: string; failure?: ObCommandError }>(resolvePromise => {
     const output: Buffer[] = [];
     let size = 0;
     let timedOut = false;
@@ -153,15 +154,19 @@ export async function runOb(
     child.once('error', () => {
       if (settled) return;
       cleanup();
-      reject(new ObCommandError(classify('', timedOut, operation)));
+      resolvePromise({ text: '', failure: new ObCommandError(classify('', timedOut, operation)) });
     });
     child.once('close', code => {
       if (settled) return;
       cleanup();
-      if (code === 0 && !timedOut) resolvePromise(Buffer.concat(output).toString('utf8').split(/\r?\n/u));
-      else reject(new ObCommandError(classify(Buffer.concat(output).toString('utf8'), timedOut, operation)));
+      const text = Buffer.concat(output).toString('utf8');
+      resolvePromise(code === 0 && !timedOut ? { text } :
+        { text, failure: new ObCommandError(classify(text, timedOut, operation)) });
     });
   });
+  // The last element is empty, or a line cut off by a kill or the output limit.
+  onOutput?.(text.split(/\r?\n/u).slice(0, -1));
+  if (failure) throw failure;
 }
 
 export function createObsidianClient(options: ObOptions) {
@@ -259,17 +264,18 @@ export function createObsidianClient(options: ObOptions) {
       await runOb(args, options, 'setup');
       await configure('pull-only', 'setup', beforeWrite);
     },
-    /** `beforeSync` runs after the CLI is configured and right before it connects. */
+    /** `beforeSync` runs after the CLI is configured and right before it connects; `onOutput` as for `runOb`. */
     async sync(
       mode: 'pull-only' | 'bidirectional',
       operation: 'pull' | 'upload',
       beforeWrite: () => Promise<void>,
       beforeSync?: () => Promise<void>,
-    ): Promise<readonly string[]> {
+      onOutput?: (lines: readonly string[]) => void,
+    ): Promise<void> {
       await configure(mode, operation, beforeWrite);
       await beforeSync?.();
       await beforeWrite();
-      return runOb(['sync', ...common.slice(0, 2)], options, operation);
+      await runOb(['sync', ...common.slice(0, 2)], options, operation, onOutput);
     },
     async setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void> {
       await configure(mode, 'upload', beforeWrite);

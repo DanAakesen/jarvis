@@ -231,16 +231,15 @@ async function bidirectionalUpload(
   obsidian: ReturnType<RunDependencies['createObsidian']>,
   assertLease: () => Promise<void>,
   recheck: () => Promise<void>,
-): Promise<readonly string[]> {
+  onOutput: (lines: readonly string[]) => void,
+): Promise<void> {
   let failure: unknown;
-  let log: readonly string[] = [];
-  try { log = await obsidian.sync('bidirectional', 'upload', assertLease, recheck) ?? []; }
+  try { await obsidian.sync('bidirectional', 'upload', assertLease, recheck, onOutput); }
   catch (error) { failure = error; }
   try { await obsidian.setMode('pull-only', assertLease); }
   catch (error) { failure ??= error; }
   if (failure instanceof RunFailure) throw failure;
   if (failure !== undefined) throw new RunFailure(failedUploadReason(failure));
-  return log;
 }
 
 function failedUploadReason(error: unknown): MirrorReason {
@@ -712,8 +711,9 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
               if (overtaken.length > 0) throw new RunFailure('conflict', 'needs-attention');
             };
             try {
-              const log = await bidirectionalUpload(obsidian, assertLease, recheck);
-              overtaken = uploadSurprises(log, writesToObsidian);
+              // Checked when the upload fails too: a write may have landed before the failure.
+              await bidirectionalUpload(obsidian, assertLease, recheck,
+                log => { overtaken = uploadSurprises(log, writesToObsidian); });
               const uploaded = await snapshotWorkspace(workspace.workingCopy);
               const confirmed = spellingsByIdentity(uploaded.files.keys());
               const delivered = await serverNotes(obsidian);

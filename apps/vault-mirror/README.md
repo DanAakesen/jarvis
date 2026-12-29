@@ -191,15 +191,24 @@ of the old text wins as above. Changes to other notes do not stop the upload.
 
 Once connected, the CLI compares a late change by content, not revision, sends no
 expected revision and has no hook before it writes. The runner reads its log
-afterwards: if it received a change to a planned note from another device, or
-wrote or deleted anything the run did not plan, the run is `needs-attention` /
-`conflict` and lists it. That reports the write; it does not undo it. A same-text
-save made then is overwritten, as are an emptied note, a save arriving while the
-note itself is being sent and a save while its delete is being sent, and a new
-spelling can be renamed or replace a twin's text. The earlier version is in Git
-history; Obsidian's version history may hold the rest (not verified). This relies
-on the CLI receiving the change before its session ends, as the stand-in server
-delivers it; the live service is not verified.
+afterwards, also when the upload fails or times out. If the CLI reported a change
+to a planned note from another device, or a write or delete the run did not plan,
+the run lists it in `conflictPaths`; a run that would otherwise succeed is
+`needs-attention` / `conflict`, and a failed one keeps its own reason. That
+reports the write; it does not undo it, and the next run's status replaces the
+list. The CLI can still overwrite:
+
+- a Markdown note re-saved with its old text, emptied, or saved while it is being
+  sent;
+- any late change to a `.canvas` or `.base` file, which it never merges;
+- a late deletion, which Jarvis's update undoes, and a note saved while its
+  delete is being sent;
+- a new spelling, which it can rename or use to replace a twin's text.
+
+The earlier version is in Git history; Obsidian's version history may hold the
+rest (not verified). A connection that drops before the CLI has processed a
+change leaves no record of it, so that loss is not reported. The live service's
+message order is not verified either.
 
 Retries and upload checks find a file by its NFC identity and keep its on-disk
 spelling. Skipped notes, such as two spellings of one note or of a folder it
@@ -412,9 +421,11 @@ So while such a name is in a synced folder, or a waiting write would create one,
 nothing is uploaded: the run plans Obsidian writes as `dry-run` does. Pulls and
 GitHub changes continue, waiting writes and deletes stay waiting, guards and
 limits are unchanged, and the status is `needs-attention` / `upload-paused` with
-those names first in `conflictPaths`. Nothing is reported when nothing is waiting
-for Obsidian. Deleting such a note, when no other name is affected, is an
-ordinary delete and is sent. Uploads resume on the first run after the name is
+those names first in `conflictPaths`. A note whose earlier upload is waiting to
+be retried is held in both directions, so Git can lag behind it: an Obsidian
+edit to it reaches Git only once uploads resume. Nothing is reported when nothing
+is waiting for Obsidian. Deleting such a note, when no other name is affected, is
+an ordinary delete and is sent. Uploads resume on the first run after the name is
 renamed or removed in Obsidian. A listed name can look normal; give it a new
 name, since a phone may treat retyping the same one as no change.
 

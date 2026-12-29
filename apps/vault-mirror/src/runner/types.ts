@@ -70,13 +70,14 @@ export interface ServerSnapshot {
 
 export interface ObsidianClient {
   setup(vault: string, beforeWrite: () => Promise<void>): Promise<void>;
-  /** Returns what the CLI printed. `beforeSync` runs right before it connects. */
+  /** `beforeSync` runs right before the CLI connects; `onOutput` gets its log, also when the sync fails. */
   sync(
     mode: 'pull-only' | 'bidirectional',
     operation: 'pull' | 'upload',
     beforeWrite: () => Promise<void>,
     beforeSync?: () => Promise<void>,
-  ): Promise<readonly string[] | void>;
+    onOutput?: (lines: readonly string[]) => void,
+  ): Promise<void>;
   setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void>;
   /** Path to SHA-256 of each file as Obsidian's server last reported it. */
   serverFiles(): Promise<ReadonlyMap<string, string>>;

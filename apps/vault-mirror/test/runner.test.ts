@@ -10,7 +10,7 @@ import { validatePolicy } from '../src/engine/policy.js';
 import { preflight } from '../src/preflight.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
-import { createObsidianClient, ObCommandError } from '../src/runner/obsidian.js';
+import { createObsidianClient, ObCommandError, runOb } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
 import { decodeState, emptyState, encodeState, recordForState, type MirrorState, type PendingWrite } from '../src/runner/state.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY, type RunDependencies, type RunOptions } from '../src/runner/types.js';
@@ -66,6 +66,10 @@ class World {
   private seen: Files = {};
   /** 'drop': the server receives nothing. 'lose-ack': it stores everything, the CLI never hears. */
   failUpload?: 'drop' | 'lose-ack';
+  /** How a failed upload ends. */
+  uploadError: 'upload-failed' | 'timeout' = 'upload-failed';
+  /** The runner's log summaries. */
+  logs: unknown[] = [];
   /** A note the CLI leaves unsent while still succeeding, as it does with an oversized file. */
   skipUpload?: string;
   /** Server changes the CLI's pull records without applying, as it does for some names it spells differently. */
@@ -187,7 +191,7 @@ class World {
   /** One bidirectional sync sends every difference in the working copy, as the pinned CLI does. */
   private async upload(workingCopy: string): Promise<void> {
     this.uploads++;
-    if (this.failUpload === 'drop') throw new ObCommandError('upload-failed');
+    if (this.failUpload === 'drop') throw new ObCommandError(this.uploadError);
     await this.onUpload?.(workingCopy);
     const local = await readNotes(workingCopy);
     if (this.skipUpload) local[this.skipUpload] = this.server[this.skipUpload]!;
@@ -198,7 +202,7 @@ class World {
     const present = await Promise.all(this.folders.map(folder =>
       readdir(resolve(workingCopy, ...folder.split('/'))).then(() => true, () => false)));
     this.folders = this.folders.filter((_, index) => present[index]);
-    if (this.failUpload === 'lose-ack') throw new ObCommandError('upload-failed');
+    if (this.failUpload === 'lose-ack') throw new ObCommandError(this.uploadError);
     this.seen = { ...local };
     this.seenRevisions = new Map(this.revisions);
   }
@@ -237,12 +241,12 @@ class World {
       createObsidian: ({ workingCopy }) => ({
         setup: async () => {},
         setMode: async () => {},
-        sync: async (_mode, operation, _beforeWrite, beforeSync) => {
+        sync: async (_mode, operation, _beforeWrite, beforeSync, onOutput) => {
           if (operation === 'pull') return this.pull(workingCopy);
           await this.afterPlan?.();
           await beforeSync?.();
-          await this.upload(workingCopy);
-          return this.uploadLog;
+          try { await this.upload(workingCopy); }
+          finally { onOutput?.(this.uploadLog); }
         },
         serverFiles: async () => new Map(Object.entries(this.seen).map(([path, text]) => [path, sha256(text)])),
         serverFolders: async () => this.folders,
@@ -259,6 +263,7 @@ class World {
         },
       }),
       afterWriteBack: async workingCopy => { await this.afterWriteBack?.(workingCopy); },
+      log: summary => { this.logs.push(summary); },
     };
   }
 
@@ -909,6 +914,22 @@ describe('delivery is what the server holds, not the working copy', () => {
     expect(await client.serverFolders()).toEqual(['Notes']);
     expect(await client.serverRevisions()).toEqual(new Map([['Notes/A.md', 7]]));
   });
+
+  it.each(['upload-failed', 'timeout'] as const)('hands over what the CLI printed when it ends in %s', async reason => {
+    const root = await mkdtemp(join(tmpdir(), 'vault-mirror-test-'));
+    roots.push(root);
+    // Node stands in for the CLI: `node sync` runs sync.js from the working copy.
+    await writeFile(join(root, 'sync.js'), `console.log('Push: Notes/Plan.md (updated)');
+      process.stdout.write('Uploading file Notes/Pl');
+      ${reason === 'timeout' ? 'setInterval(() => {}, 1000);' : 'process.exitCode = 1;'}`);
+    const lines: string[] = [];
+    await expect(runOb(['sync'], {
+      executable: process.execPath, workingCopy: root, configHome: root, token: 'synthetic',
+      timeoutMs: reason === 'timeout' ? 8_000 : 20_000, signal: new AbortController().signal,
+    }, 'upload', output => { lines.push(...output); })).rejects.toMatchObject({ reason });
+    // The line the process left unfinished is not evidence.
+    expect(lines).toEqual(['Push: Notes/Plan.md (updated)']);
+  });
 });
 
 describe('a later Obsidian save wins over an unconfirmed upload', () => {
@@ -1326,6 +1347,30 @@ describe('changes that reach the server after the plan', () => {
     vault.uploadLog = [`Deleting remote file ${gone}`, `Uploading file ${plan}`, ...lines];
     expect((await vault.run()).status).toMatchObject({
       outcome: 'needs-attention', reason: 'conflict', writtenBack: 1, deleted: 1, conflictPaths: [listed],
+    });
+  });
+
+  it.each(['upload-failed', 'timeout'] as const)('keeps a known conflict when the upload then ends in %s', async reason => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    // Another device saves the note during the upload, Jarvis's write lands and the run never hears it did.
+    vault.uploadLog = [`Uploading file ${plan}`, `Push: ${plan} (updated)`];
+    vault.failUpload = 'lose-ack';
+    vault.uploadError = reason;
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', reason, writtenBack: 0, pendingWriteBack: 1, conflicts: 1, conflictPaths: [plan],
+    });
+    expect(JSON.stringify(vault.logs)).not.toContain('Plan');
+    delete vault.failUpload;
+    expect((await vault.run()).status).toMatchObject({ pendingWriteBack: 0, conflictPaths: [] });
+    expect([vault.server[plan], vault.git.get(plan)]).toEqual(['v1\njarvis\n', 'v1\njarvis\n']);
+  });
+
+  it('lists nothing when an upload fails without another device saving', async () => {
+    const vault = await planned({ ...held, [plan]: 'v1\njarvis\n' });
+    vault.uploadLog = [`Uploading file ${plan}`];
+    vault.failUpload = 'lose-ack';
+    expect((await vault.run()).status).toMatchObject({
+      outcome: 'failed', reason: 'upload-failed', pendingWriteBack: 1, conflicts: 0, conflictPaths: [],
     });
   });
 
