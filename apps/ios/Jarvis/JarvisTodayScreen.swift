@@ -360,9 +360,9 @@ struct JarvisTodayScreen: View {
     /// message does not mark it seen.
     private func openVoice() {
         let briefing = model.briefing
-        voiceModel?.stageHomeBriefing(briefingToDiscuss) {
+        voiceModel?.stageHomeBriefing(briefingToDiscuss, onRefused: {
             Task { await briefing.reloadAfterRefusal() }
-        }
+        })
         onVoice()
     }
 
