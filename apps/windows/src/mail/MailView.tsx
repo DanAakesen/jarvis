@@ -613,6 +613,12 @@ export function MailView({ account }: { account: string | null }) {
     if (!el.closest(".jv-mail-over, [role=dialog]")) outside.current = remember(el);
   };
 
+  // A message whose formatted view landed may make its row taller: keep it in view unless the person has scrolled past it.
+  useEffect(() => {
+    const area = box.current, row = height.settled ? document.getElementById("mail-row-" + height.settled) : null;
+    if (area && row && row.getBoundingClientRect().top >= area.getBoundingClientRect().top) reveal(height.settled!);
+  }, [height.settled]);
+
   // Fit takes the open row to the top of the list and Restore returns the list to where it was, both from where it is now.
   const listAt = useRef<number | null>(null);
   const fitWas = useRef(false);

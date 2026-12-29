@@ -1614,6 +1614,7 @@ const check = async () => {
         await focused(review17k, 'L1 ' + at + 'Review moves focus to its heading');
         await original();
         assert.deepEqual(await run('fx.links'), [], at + 'nothing opened yet');
+        await until('[...document.querySelectorAll(".jv-mail-body a")].some(a => a.textContent === "Track the parcel")', at + 'the text stands in when there is no formatted page');
         await run('[...document.querySelectorAll(".jv-mail-body a")].find(a => a.textContent === "Track the parcel").click()');
         assert.deepEqual(await run('fx.links'), ['https://shop.example.test/track/4821'], at + 'the link opened exactly its own target');
         assert.equal(await run('!!document.querySelector(".jv-mail-step .jv-sub")'), true, at + 'the review is still open');
@@ -1630,6 +1631,7 @@ const check = async () => {
             // A letter with an unsafe link and a safe one: only the safe one opens.
             await run('fx.links.length = 0');
             await letter('Weekend letter');
+            await until('[...document.querySelectorAll(".jv-mail-body a")].some(a => a.textContent === "Read online")', 'the letter text stands in');
             await run('[...document.querySelectorAll(".jv-mail-body a")].filter(a => a.textContent === "Open the offer").forEach(a => a.click())');
             assert.deepEqual(await run('fx.links'), [], at + 'a script address opens nothing');
             await run('[...document.querySelectorAll(".jv-mail-body a")].find(a => a.textContent === "Read online").click()');

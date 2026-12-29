@@ -61,6 +61,16 @@ const gone = [10, 30, 50];
 const newsletter = '<h1>Weekly harbor news</h1>' + Array.from({ length: 60 }, (_, i) => '<h2>Story ' + (i + 1) + '</h2><p>A short synthetic story.</p><img data-jarvis-src="' + news + (gone.includes(i) ? 'gone/' : 'story/') + i + '.png" width="320" height="180" alt="' + (i === 50 ? '' : 'Story picture ' + (i + 1)) + '">').join('') +
   '<img data-jarvis-src="' + news + 'photo/large.png" width="600" alt="The big photo"><img data-jarvis-src="' + news + 'gone/pixel.gif" width="1" height="1" alt="">';
 const slow = tag => Array.from({ length: 12 }, (_, i) => '<img data-jarvis-src="' + news + 'held/' + tag + '-' + i + '.png" width="100" alt="Held ' + i + '">').join('');
+// A long multicolumn letter as the service serves it: its narrow-screen rules, wide marks, and the sender's unbroken line of spaces.
+const serviceBase = ':where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}:where(img,table,div,td,th,center){max-width:100%}' +
+  '@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}:where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}:where(img[data-jarvis-scale]){height:auto!important}}';
+const story2 = i => '<tr><td style="padding:16px 24px"><h2>Offer ' + i + '</h2><p>A short synthetic paragraph about an imaginary offer that runs over a couple of lines.</p></td></tr>';
+const telco = '<!doctype html><html><head><style>' + serviceBase + '</style><style>@media only screen and (max-width:480px){.col{display:block!important;width:100%!important}}</style></head><body>' +
+  '<div style="white-space:nowrap;font:15px courier;line-height:0">' + '&nbsp; '.repeat(40) + '</div>' +
+  '<table width="100%" cellpadding="0" cellspacing="0" bgcolor="#eeeeee"><tr><td align="center"><table width="640" cellpadding="0" cellspacing="0" bgcolor="#ffffff" id="main" data-jarvis-wide>' +
+  '<tr><td><img data-jarvis-src="' + news + 'hero.png" width="640" alt="Hero" style="display:block;width:100%;height:auto" data-jarvis-wide></td></tr>' + story2(1) +
+  '<tr><td style="padding:0 24px"><table width="100%"><tr><td class="col" width="296" valign="top"><img data-jarvis-src="' + news + 'card.png" width="296" alt="Card A"></td><td class="col" width="296" valign="top"><img data-jarvis-src="' + news + 'card.png?b" width="296" alt="Card B"></td></tr></table></td></tr>' +
+  story2(2) + story2(3) + '</table></td></tr></table></body></html>';
 
 const setup = `(async (pages) => {
   const { React: R, createRoot } = window.testRenderer;
@@ -68,7 +78,10 @@ const setup = `(async (pages) => {
   const { MailView } = await import('/src/mail/MailView.tsx');
   const { mailRuntime, resetMailRuntime } = await import('/src/mail/runtime.ts');
   const opened = [], pictureCalls = [], held = [], closed = [];
-  const state = { hold: new Set(), account: 'acct', width: 1180, generation: 0, away: false };
+  const state = { hold: new Set(), account: 'acct', width: 1180, generation: 0, away: false, deaf: false };
+  // A frame that never reports: its load event is stopped before the reader hears it.
+  document.addEventListener('load', event => { if (state.deaf && event.target instanceof HTMLIFrameElement) event.stopImmediatePropagation(); }, true);
+  let flashed = false, watcher;
   window.jarvisWindow = {
     openWebLink: url => { opened.push(url); return Promise.resolve(true); }, mailSelect: () => Promise.resolve(),
     mailPictures: { open: urls => { pictureCalls.push(...urls); return window.checkBridge.open(urls); }, close: id => { closed.push(id); return window.checkBridge.close(id); } },
@@ -95,19 +108,35 @@ const setup = `(async (pages) => {
       await window.checkBridge.reset(offline);
       const runtime = mailRuntime(), fixture = runtime.fixture;
       for (const [id, html] of Object.entries({ ...pages, ...override })) fixture.controls.presentations.set(id, html);
+      // HTML mail carries its tags-only body too; it must never show while the page is on its way.
+      for (const id of ['t02m1', 't02m3']) fixture.damage('t02', id, { html: '<p>.brand{color:#16324f}</p><p>Provisional ' + id + '</p>' });
       Object.assign(fixture.controls, controls);
       const transport = fixture.transport;
       fixture.transport = async (operation, input) => {
         if (operation === 'mailPresentation' && state.hold.has(input.messageId)) await new Promise(release => held.push(release));
         return transport(operation, input);
       };
-      Object.assign(state, { width, account: 'acct', hold: new Set(hold), away: false });
+      Object.assign(state, { width, account: 'acct', hold: new Set(hold), away: false, deaf: false });
       opened.length = 0; pictureCalls.length = 0; held.length = 0; closed.length = 0;
       reactRoot = createRoot(document.body.appendChild(document.createElement('div')));
       reactRoot.render(R.createElement(Page, { key: ++state.generation }));
       await runtime.hub.refresh().catch(() => {});
     },
     switchAccount() { state.account = 'other'; rerender(); },
+    resize(width) { state.width = width; rerender(); },
+    deaf(value) { state.deaf = value; },
+    fail(operation, status) { mailRuntime().fixture.controls.fail.set(operation, { status }); },
+    watch() {
+      flashed = false; watcher?.disconnect();
+      watcher = new MutationObserver(records => { for (const r of records) for (const n of r.addedNodes) if (n.nodeType === 1 && (n.matches('.jv-mail-body') || n.querySelector('.jv-mail-body'))) flashed = true; });
+      watcher.observe(document.documentElement, { childList: true, subtree: true });
+    },
+    flashed: () => flashed,
+    loading: id => !!card(id)?.querySelector('.jv-mail-view .jv-loading'),
+    text: id => card(id)?.innerText ?? '',
+    frames: () => all('iframe').length,
+    slot: () => Math.round(q('.jv-mail-slot:not([data-ghost])')?.getBoundingClientRect().height ?? 0),
+    main(id) { const f = frame(id), d = f.contentDocument; return { width: Math.round(d.getElementById('main').getBoundingClientRect().width), frame: f.clientWidth, zoom: d.body.style.zoom, over: d.documentElement.scrollWidth - f.clientWidth }; },
     leave() { state.away = true; rerender(); },
     reads: () => mailRuntime().fixture.controls.calls.filter(c => c.operation === 'mailPresentation').map(c => c.path.match(/messages\\/([\\w-]+)\\//)[1]),
     open(subject) { const row = all('.jv-mail-row').find(r => r.innerText.includes(subject)); if (!row) throw new Error('No row ' + subject); row.querySelector('.jv-mail-main, button').click(); },
@@ -142,7 +171,8 @@ void app.whenReady().then(async () => {
   const drawn = (width, height, colour) => nativeImage.createFromBitmap(Buffer.alloc(width * height * 4, Buffer.from([...colour, 255])), { width, height }).toPNG();
   const large = nativeImage.createFromBitmap(randomBytes(1600 * 1100 * 4), { width: 1600, height: 1100 }).toPNG();
   assert.ok(large.length > 4 * 1024 * 1024, 'the big photo is several megabytes: ' + large.length);
-  const served = { 'logo.png': drawn(240, 80, [79, 50, 22]), 'banner.png': drawn(1400, 320, [83, 122, 11]), 'beans.png': drawn(400, 400, [33, 74, 122]), 'older.png': drawn(160, 160, [85, 85, 85]), 'badge.png': drawn(240, 60, [120, 90, 60]), 'large.png': large };
+  const served = { 'logo.png': drawn(240, 80, [79, 50, 22]), 'banner.png': drawn(1400, 320, [83, 122, 11]), 'beans.png': drawn(400, 400, [33, 74, 122]), 'older.png': drawn(160, 160, [85, 85, 85]), 'badge.png': drawn(240, 60, [120, 90, 60]), 'large.png': large,
+    'hero.png': drawn(1280, 480, [30, 90, 160]), 'card.png': drawn(592, 300, [160, 90, 30]) };
   const story = drawn(640, 360, [150, 100, 40]);
   const network = [], waiting = new Set();
   let offline = false, running = 0, peak = 0;
@@ -193,7 +223,7 @@ void app.whenReady().then(async () => {
     window.setContentSize(width, 1500);
     await run('document.querySelector(".jv-mail-fit").click()');
     await sleep(600);
-    await run('fx.frame("' + id + '").scrollIntoView({ block: "start" })');
+    await run('(fx.frame("' + id + '") ?? fx.card("' + id + '")).scrollIntoView({ block: "start" })');
     await sleep(400);
     fs.writeFileSync(path.join(shots, name + '.png'), (await window.webContents.capturePage()).toPNG());
     await run('document.querySelector(".jv-mail-fit").click()');
@@ -426,6 +456,99 @@ void app.whenReady().then(async () => {
   await sleep(500);
   assert.equal(await run('document.querySelectorAll("iframe").length'), 0);
   pass('a late page is dropped after another message is opened and after the account changes');
+
+  // While its page is on the way a formatted message shows the loading outline, never its text first and then the page.
+  await mount({ hold: ['t02m3'] });
+  await run('fx.watch()');
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.held.length === 1 && fx.loading("t02m3")', 'the loading outline');
+  await sleep(600);
+  assert.equal(await run('fx.frames()'), 0);
+  assert.doesNotMatch(await run('fx.text("t02m3")'), /Provisional|brand/);
+  const outline = await run('fx.slot()');
+  await shot('loading', 't02m3');
+  await run('fx.held.splice(0).forEach(release => release())');
+  await until('fx.shown("t02m3")', 'the page after the wait');
+  await loaded('t02m3', 3);
+  await sleep(700);
+  const full = await run('fx.slot()');
+  assert.deepEqual([await run('fx.loading("t02m3")'), await run('fx.flashed()'), full > outline], [false, false, true], outline + ' → ' + full);
+  // A live resize refits the same frame.
+  for (const [width, stacked] of [[420, true], [1180, false]]) {
+    await run('fx.resize(' + width + ')'); await sleep(700);
+    layout = await run('fx.layout("t02m3")');
+    assert.ok(layout.overflow <= 0 && layout.content <= layout.height + 1 && (layout.stack[1] > layout.stack[0]) === stacked, width + ' ' + JSON.stringify(layout));
+  }
+  await run('fx.toggle("t02m1")');
+  await until('fx.shown("t02m1")', 'the older formatted message');
+  await run('fx.card("t02m2").click()'); await sleep(300); await run('fx.toggle("t02m1")');
+  await until('!fx.frame("t02m1")', 'the fold');
+  await run('fx.toggle("t02m1")');
+  await until('fx.shown("t02m1")', 'the older message unfolded');
+  assert.equal(await run('fx.flashed()'), false);
+  pass('a held page shows the loading outline and no text, then the page; the row grows ' + outline + ' → ' + full + 'px; resizing and expand/collapse never show the text');
+
+  // A page that never comes, or a frame that never reports, gives the text after a while; a late page does not replace it.
+  await mount({ hold: ['t02m3'] });
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.loading("t02m3")', 'the outline of the slow page');
+  let since = Date.now();
+  await until('fx.plain("t02m3")', 'the text after the wait', 300);
+  const slowFor = Date.now() - since;
+  assert.ok(slowFor > 8000, 'waited ' + slowFor);
+  assert.match(await run('fx.plain("t02m3")'), /Provisional t02m3/);
+  await run('fx.held.splice(0).forEach(release => release())');
+  await sleep(700);
+  assert.deepEqual([await run('fx.frames()'), await run('fx.loading("t02m3")')], [0, false]);
+  await run('fx.open("Visit on Thursday")');
+  await until('fx.plain("t01m1")', 'another conversation');
+  await run('fx.watch()');
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.shown("t02m3")', 'the kept page on the next opening');
+  assert.equal(await run('fx.flashed()'), false);
+  await mount();
+  await run('fx.deaf(true)');
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.loading("t02m3")', 'the outline while the frame stays silent');
+  await until('fx.plain("t02m3")', 'the text when the frame never loads', 300);
+  assert.deepEqual([await run('fx.frames()'), await run('fx.loading("t02m3")')], [0, false]);
+  await run('fx.deaf(false)');
+  await mount();
+  await run('fx.fail("mailPresentation", 503)');
+  since = Date.now();
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.plain("t02m3")', 'the text when the page fails');
+  assert.ok(Date.now() - since < 4000, 'a failed read falls back at once');
+  assert.deepEqual([await run('fx.frames()'), await run('fx.loading("t02m3")')], [0, false]);
+  pass('a slow page or silent frame falls back to the text after ' + Math.round(slowFor / 1000) + ' s with no later swap; a failed read falls back at once');
+
+  // Another conversation opened while one is loading keeps only its own page.
+  await mount({ hold: ['t02m3'] });
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.loading("t02m3")', 'the held page');
+  await run('fx.watch()');
+  await run('fx.open("Weekend letter")');
+  await until('fx.shown("t04m1")', 'the other page');
+  await run('fx.held.splice(0).forEach(release => release())');
+  await sleep(600);
+  assert.deepEqual([await run('fx.frames()'), await run('fx.flashed()')], [1, false]);
+  assert.match(await run('fx.frame("t04m1").contentDocument.body.innerText'), /Offer/);
+  pass('switching while loading shows only the new conversation, with no text flash');
+
+  // A sender's unbroken line of spaces, meant to hold a phone app's width, no longer shrinks the whole message.
+  await mount({ width: 1440, override: { t02m3: telco } });
+  await run('fx.open("Quarterly planning notes")');
+  await until('fx.shown("t02m3")', 'the telco letter');
+  await loaded('t02m3', 3);
+  const widths = [];
+  for (const width of [1440, 900, 620, 420]) {
+    await run('fx.resize(' + width + ')'); await sleep(700);
+    const m = await run('fx.main("t02m3")');
+    assert.ok(m.zoom === '' && m.over <= 0 && m.width >= Math.min(640, m.frame - 30), width + ' ' + JSON.stringify(m));
+    widths.push(m.width + '/' + m.frame);
+  }
+  pass('a long multicolumn letter fills its reader at full size, main/frame ' + widths.join(', '));
+  await shot('telco-narrow', 't02m3');
 
   // The service's own output, when given: the same journeys on what the backend really serves.
   const artifact = process.env.MAIL_RECEIPT;

@@ -14,6 +14,10 @@ const base = "html{overflow:hidden!important}html,body{height:auto!important;min
   ":where(html){color-scheme:light;background:#fff;color:#1f1f1f}" +
   ":where(body){margin:0;padding:12px;display:flow-root;font:14px/1.5 \"Segoe UI\",Arial,sans-serif;overflow-wrap:break-word}" +
   ":where(img:not([width]):not([height])){max-width:100%}";
+// Invisible filler. Senders hold a phone app's width with a long unbroken line of spaces, which would shrink the whole message to fit it.
+const blank = /^[\s\u00ad\u034f\u200b-\u200f\u2060]*$/u;
+const unbroken = /[\u00a0\u2007\u202f]/gu;
+const harmless = ";white-space:normal!important;overflow:hidden!important;overflow-wrap:anywhere!important;max-width:100%!important";
 
 export function remotePicture(value: string | null): string | null {
   if (!value || value.length > 8192) return null;
@@ -40,6 +44,10 @@ export function frameDocument(source: string, parse: (html: string) => Document 
       if (href) { element.setAttribute("href", href); element.setAttribute("title", href); element.setAttribute("rel", "noopener noreferrer"); }
       else element.removeAttribute("href");
     }
+  }
+  for (const element of Array.from(doc.body.querySelectorAll("*"))) {
+    const text = element.textContent ?? "";
+    if (blank.test(text) && (text.match(unbroken)?.length ?? 0) >= 10 && !element.querySelector("img,table,hr")) element.setAttribute("style", (element.getAttribute("style") ?? "") + harmless);
   }
   const meta = (attributes: Record<string, string>) => {
     const element = doc.createElement("meta");
