@@ -48,6 +48,9 @@ public enum WatchCodec {
 /// Allow-listed paired-device operations. Credentials use a separate Keychain-only channel.
 public enum WatchAction: String, Codable, Sendable {
     case snapshot, history, sendTurn, tasks, workouts, lifts, saveLift, deleteLift, captureLift, logWorkout
+    /// A Chat turn about one Home message. Its own action, so an iPhone without it refuses the whole request instead
+    /// of sending the words as ordinary Chat.
+    case sendHomeTurn
     case dashboard, brief, agenda, bodyFat, notes, note, nutrition
     case createWatchTask, updateWatchTask, completeWatchTask
     case projects, factoryTasks, createFactoryTask, startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
@@ -68,7 +71,9 @@ public struct WatchRequest: Codable, Equatable, Sendable {
     }
     public var isValid: Bool {
         version == 1 && (sequence == nil || action == .audio) && (text?.utf8.count ?? 0) <= 8_000 && (itemID?.utf8.count ?? 0) <= 200 &&
-        (data?.count ?? 0) <= WatchLimits.payloadBytes && (action != .sendTurn || !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+        (data?.count ?? 0) <= WatchLimits.payloadBytes &&
+            ((action != .sendTurn && action != .sendHomeTurn) || !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+            (action != .sendHomeTurn || homeMessage != nil) &&
             (action != .createFactoryTask || factorySubmission != nil) &&
             (action != .createWatchTask || createWatchTaskRequest != nil) &&
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
@@ -90,6 +95,59 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         default:
             return true
         }
+    }
+}
+
+/// A Watch Chat turn about one exact Home message ("tell me more", "yes, do that"). The iPhone sends it with that id
+/// and revision, or not at all.
+public extension WatchRequest {
+    private struct HomeMessage: Codable { let id: String; let revision: String; let account: String? }
+
+    /// `account` is the sign-in of the copy that showed the message (`WatchHomeBriefing.section.value?.account`).
+    static func sendTurn(_ text: String, about message: JarvisHomeBriefingRef, account: String? = nil) throws -> WatchRequest {
+        .init(action: .sendHomeTurn, text: text,
+              data: try WatchCodec.encode(HomeMessage(id: message.id, revision: message.revision, account: account)))
+    }
+
+    private var homeContext: HomeMessage? {
+        guard action == .sendHomeTurn, let data, let value = try? JSONDecoder().decode(HomeMessage.self, from: data),
+              !value.id.isEmpty, value.id.utf16.count <= 128, !value.revision.isEmpty, value.revision.utf16.count <= 128
+        else { return nil }
+        return value
+    }
+
+    var homeMessage: JarvisHomeBriefingRef? {
+        homeContext.map { JarvisHomeBriefingRef(id: $0.id, revision: $0.revision) }
+    }
+
+    var homeAccount: String? { homeContext?.account }
+}
+
+/// The iPhone's side of a Watch Chat turn. A turn about a Home message goes with exactly that id and revision, for the
+/// sign-in whose copy showed it, or is not sent; it is never sent as ordinary Chat instead.
+public enum WatchChatTurn {
+    public static func send(
+        _ request: WatchRequest, through chat: JarvisChatClient, sessionId: String, account: String?
+    ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
+        let message = request.homeMessage
+        if request.action == .sendHomeTurn {
+            guard message != nil else { throw WatchFailure.invalidRequest }
+            if let expected = request.homeAccount, expected != account { throw WatchFailure.messageChanged }
+        }
+        do {
+            return try await chat.sendTurn(sessionId: sessionId, text: request.text ?? "", homeBriefingRef: message)
+        } catch let error as JarvisChatClientError where error.homeFollowUpRefusal != nil {
+            throw WatchFailure.messageChanged
+        }
+    }
+
+    /// What the Watch is told when a reply fails, from the server's code or the error the stream threw.
+    public static func failure(code: String?) -> WatchFailure {
+        code.flatMap(ChatHomeFollowUpRefusal.init(rawValue:)) != nil ? .messageChanged : .failed
+    }
+
+    public static func failure(for error: any Error) -> WatchFailure {
+        (error as? JarvisChatClientError)?.homeFollowUpRefusal != nil ? .messageChanged : .failed
     }
 }
 
@@ -129,8 +187,11 @@ public struct WatchVoiceBackpressure: Sendable {
 
 public enum WatchFailure: String, Error, Codable, Sendable {
     case unavailable, healthUnavailable, signInRequired, network, credentialStorage, dictationSetup, invalidRequest, failed, busy
+    /// A turn about a Home message the server no longer has; nothing was sent.
+    case messageChanged
     public var message: String {
         switch self {
+        case .messageChanged: "That Home message changed or is gone. Open the current one first."
         case .unavailable: "Connect to your iPhone and open Jarvis."
         case .healthUnavailable: "Health history is unavailable. Try again on your iPhone."
         case .signInRequired: "Sign in to Jarvis on your iPhone."

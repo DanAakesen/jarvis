@@ -221,6 +221,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var stagedHomeBriefing: JarvisHomeBriefingRef?
     /// Tells Home that the call could not use the message it staged, once, so Home reads its briefing again.
     @ObservationIgnored private var homeBriefingRefusal = JarvisHomeBriefingRefusal()
+    @ObservationIgnored private var homeBriefingUsed: (@MainActor () -> Void)?
     /// The originating Chat of the call, copied onto every press made in it and kept for a Retry of that call.
     private var callLaunchOrigin: VoiceHeldPress.LaunchOrigin?
     var typedHandoffRevision: Int { typedHandoffInbox.revision }
@@ -770,6 +771,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 }
             }
         live.start(origin: callLaunchOrigin, sharing: source, homeBriefing: homeBriefing)
+        if homeBriefing != nil { homeBriefingUsed?() }
+        homeBriefingUsed = nil
     }
 
     /// Dan left the app (another app, the Home Screen, the lock screen). A live call goes on with its audio, under the
@@ -1905,12 +1908,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     /// Home names the message Dan has selected just before it opens Voice. Only a call that has not started takes it, so
-    /// a call already running is never given one; nothing stages a message that is not there.
-    func stageHomeBriefing(_ ref: JarvisHomeBriefingRef?, onRefused: (@MainActor () -> Void)? = nil) {
+    /// a call already running is never given one; nothing stages a message that is not there. `onUsed` runs when a
+    /// Live call takes it.
+    func stageHomeBriefing(
+        _ ref: JarvisHomeBriefingRef?, onUsed: (@MainActor () -> Void)? = nil, onRefused: (@MainActor () -> Void)? = nil
+    ) {
         let canStage = sessionClient == nil && !isStarting && !startResolver.isResolving
             && !live.isPreparing && !live.isRunning
         stagedHomeBriefing = canStage ? ref : nil
-        if canStage { homeBriefingRefusal = JarvisHomeBriefingRefusal(onRefused) }
+        if canStage {
+            homeBriefingUsed = onUsed
+            homeBriefingRefusal = JarvisHomeBriefingRefusal(onRefused)
+        }
     }
 
     func clearHomeBriefing() {

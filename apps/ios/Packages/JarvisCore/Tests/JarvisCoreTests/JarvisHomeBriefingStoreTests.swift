@@ -1057,6 +1057,321 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(latest?.items.first?.revision, "r2")
     }
 
+    // MARK: Seen (#2690)
+
+    private func seenDefaults() -> (UserDefaults, String) {
+        let suite = "home.briefing.seen." + UUID().uuidString
+        return (UserDefaults(suiteName: suite)!, suite)
+    }
+
+    private func store(_ reader: FakeBriefingReader, defaults: UserDefaults?, sleeper: ManualSleeper? = nil) -> JarvisHomeBriefingStore {
+        let clock = clock
+        let store = JarvisHomeBriefingStore(
+            now: { clock.value },
+            sleep: { seconds in
+                if let sleeper { try await sleeper.sleep(seconds) } else { try await Task.sleep(for: .seconds(3_600)) }
+            },
+            defaults: defaults)
+        store.connect(reader)
+        return store
+    }
+
+    /// Starts one reading time of the selected message and returns once the store waits for it.
+    private func startReading(_ store: JarvisHomeBriefingStore, _ sleeper: ManualSleeper) async -> Task<Void, Never> {
+        let waits = { sleeper.waits.filter { $0 == 18 }.count }
+        let before = waits()
+        let reading = Task { await store.readSelected() }
+        await settle { waits() > before }
+        return reading
+    }
+
+    private func ref(_ id: String, _ revision: String = "r1") -> JarvisHomeBriefingRef {
+        JarvisHomeBriefingRef(id: id, revision: revision)
+    }
+
+    private func pair(_ generated: TimeInterval = -60, _ ids: [String] = ["a", "b"]) -> Result<JarvisHomeBriefingClient.Reading, Error> {
+        .success(.briefing(briefing(ids.map { item($0, expires: 3_000) }, generated: generated)))
+    }
+
+    func testAMessageIsSeenOnlyAfterItsReadingTimeInViewNeverForAReadADrawOrAQuickTurn() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [pair()])
+        let store = store(reader, defaults: nil, sleeper: sleeper)
+        await store.reload()
+        XCTAssertEqual(store.selectedID, "a", "selected before any reading time")
+        _ = store.widgetSection()
+        _ = store.watchBriefing(sentAt: start)
+        // Out of view before the reading time is over, and quick steps past it.
+        let skimmed = await startReading(store, sleeper)
+        skimmed.cancel()
+        await skimmed.value
+        store.step(1)
+        store.step(1)
+        await store.settleSeen()
+        var seen = await reader.seen
+        XCTAssertEqual(seen, [])
+
+        for _ in 0..<2 {
+            let reading = await startReading(store, sleeper)
+            sleeper.fire(sleeper.waits.lastIndex(of: 18) ?? 0)
+            await reading.value
+            await store.settleSeen()
+        }
+        // The turning card records each message it kept for its whole reading time, once.
+        for _ in 0..<3 {
+            let turn = Task { await store.turnAfterDwell() }
+            let waits = sleeper.waits.count
+            await settle { sleeper.waits.count > waits }
+            sleeper.fire(sleeper.waits.lastIndex(of: 18) ?? 0)
+            await turn.value
+            await store.settleSeen()
+        }
+        seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a"), ref("b")])
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "a receipt alone reads nothing while the card is on screen")
+    }
+
+    func testAReceiptThatCannotBeSentWaitsAcrossARestartAndNeverCrossesSignIns() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let offline = FakeBriefingReader(reads: [pair()], seeing: [.failure(JarvisClientError.networkFailure)])
+        let first = store(offline, defaults: defaults)
+        await first.reload()
+        first.markSeen(ref("a"))
+        await first.settleSeen()
+        let tried = await offline.seen
+        XCTAssertEqual(tried, [ref("a")])
+
+        // The app starts again: the same sign-in, and the receipt goes after the first read.
+        let back = FakeBriefingReader(reads: [pair()])
+        let restarted = store(back, defaults: defaults)
+        XCTAssertEqual(restarted.account, first.account)
+        await restarted.reload()
+        await restarted.settleSeen()
+        var sent = await back.seen
+        XCTAssertEqual(sent, [ref("a")])
+
+        // Sign-out forgets the sign-in and whatever waited.
+        let account = restarted.account
+        let failing = FakeBriefingReader(reads: [pair()], seeing: [.failure(JarvisClientError.timedOut)])
+        restarted.disconnect()
+        restarted.connect(failing)
+        await restarted.reload()
+        restarted.markSeen(ref("b"))
+        await restarted.settleSeen()
+        restarted.disconnect()
+        let next = FakeBriefingReader(reads: [pair()])
+        restarted.connect(next)
+        XCTAssertNotEqual(restarted.account, account)
+        await restarted.reload()
+        await restarted.settleSeen()
+        sent = await next.seen
+        XCTAssertEqual(sent, [])
+    }
+
+    func testAWatchReceiptCountsOnlyForTheSignInThatShowedItEvenWhileTheAppStarts() async throws {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let earlier = store(FakeBriefingReader(reads: [pair()]), defaults: defaults)
+        await earlier.reload()
+        let watch = earlier.watchBriefing(sentAt: start)
+        let receipt = try XCTUnwrap(watch.receipt(for: ref("b")))
+        let queued = try XCTUnwrap(JarvisHomeSeenReceipt(userInfo: receipt.userInfo))
+        XCTAssertEqual(queued, receipt)
+
+        // It arrives before the app has connected, and one from another sign-in too.
+        let reader = FakeBriefingReader(reads: [pair(), pair(-60, ["b", "a"])])
+        let starting = JarvisHomeBriefingStore(now: { [clock] in clock.value }, defaults: defaults)
+        await starting.receive(JarvisHomeSeenReceipt(account: "someone else", ref: ref("a")))
+        await starting.receive(queued)
+        starting.connect(reader)
+        await starting.reload()
+        await starting.settleSeen()
+        var seen = await reader.seen
+        XCTAssertEqual(seen, [ref("b")])
+
+        // Connected, an opened message is recorded and read again, so the next one gets its turn on the Watch.
+        await starting.receive(JarvisHomeSeenReceipt(account: "someone else", ref: ref("a")))
+        await starting.receive(try XCTUnwrap(starting.watchBriefing(sentAt: start).receipt(for: ref("a"))))
+        seen = await reader.seen
+        XCTAssertEqual(seen, [ref("b"), ref("a")])
+        XCTAssertEqual(starting.watchBriefing(sentAt: start).section.value?.entries.map(\.id), ["b", "a"])
+
+        XCTAssertNil(WatchHomeBriefing(section: .init(), sentAt: start).receipt(for: ref("a")))
+    }
+
+    func testAStaleOrUnknownReceiptIsNotRepeatedOrMovedToAReplacement() async {
+        let replaced = Result<JarvisHomeBriefingClient.Reading, Error>.success(.briefing(briefing(
+            [item("a", revision: "r2", expires: 3_000), item("b", expires: 3_000)], generated: -30)))
+        let reader = FakeBriefingReader(
+            reads: [pair(), replaced], seeing: [.success(.stale), .success(.olderServer)])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        XCTAssertEqual(store.items.map(\.revision), ["r1", "r1"], "nothing moves under him")
+        // The next usual refresh reads the change.
+        await store.ensure()
+        XCTAssertEqual(store.selected?.ref, ref("a", "r2"))
+        store.markSeen(ref("b"))
+        await store.settleSeen()
+        store.markSeen(ref("a"))
+        store.markSeen(ref("b"))
+        await store.settleSeen()
+        let seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a"), ref("b")])
+    }
+
+    func testANewOrderKeepsTheMessageBeingReadAndUpdatesTheCopiesWhenTheTimeIsUnchanged() async {
+        let sleeper = ManualSleeper()
+        let reader = FakeBriefingReader(reads: [pair(), pair(-60, ["b", "a"])])
+        let store = store(reader, defaults: nil, sleeper: sleeper)
+        await store.reload()
+        var published: [[String]] = []
+        store.onChange = { [unowned store] in published.append(store.widgetSection().value?.entries.map(\.id) ?? []) }
+        await store.reload()
+        XCTAssertEqual(store.selected?.id, "a")
+        XCTAssertEqual(store.items.map(\.id), ["b", "a"])
+        XCTAssertEqual(published.last, ["b", "a"])
+        XCTAssertEqual(store.watchBriefing(sentAt: start).section.value?.entries.map(\.id), ["b", "a"])
+
+        // Turning still moves through the new order.
+        let turn = Task { await store.turnAfterDwell() }
+        await settle { sleeper.waits.contains(18) }
+        sleeper.fire(sleeper.waits.lastIndex(of: 18) ?? 0)
+        await turn.value
+        XCTAssertEqual(store.selected?.id, "b")
+    }
+
+    func testAVisitStartsAtTheServersFirstAndALateReadNeverChangesTheSubject() async {
+        let reader = FakeBriefingReader(reads: [pair(), pair(-60, ["b", "a"]), pair(), pair(-60, ["b", "a"])])
+        let store = store(reader, defaults: nil)
+        await store.beginVisit()
+        XCTAssertEqual(store.selected?.id, "a")
+        await store.reload()
+        XCTAssertEqual(store.selected?.id, "a", "a refresh while reading keeps it")
+        await store.beginVisit()
+        XCTAssertEqual(store.selected?.id, "b", "the next visit opens on the new first")
+
+        // A read that answers long after arriving keeps what is on screen; so does a touch.
+        for touched in [false, true] {
+            await reader.holdReads()
+            clock.advance(JarvisHomeBriefingStore.freshOnVisit)
+            let visit = Task { await store.beginVisit() }
+            await settle { store.isLoading }
+            let shown = store.selected?.id
+            if touched { store.readerHolds() } else { clock.advance(5) }
+            await reader.openReads()
+            await visit.value
+            XCTAssertEqual(store.selected?.id, shown)
+        }
+    }
+
+    func testAnOlderTapOpensItsOwnMessageAndCountsAsSeen() async {
+        let reader = FakeBriefingReader(reads: [pair(-60, ["b", "a"]), pair(-60, ["b", "a"])])
+        let store = store(reader, defaults: nil)
+        await store.focus(ref("a"))
+        XCTAssertEqual(store.selected?.id, "a")
+        await store.beginVisit()
+        XCTAssertEqual(store.selected?.id, "a", "a tap's message is not replaced by the visit")
+        await store.settleSeen()
+        var seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a")])
+
+        clock.advance(JarvisHomeBriefingStore.freshOnVisit)
+        await store.focus(nil)
+        await store.settleSeen()
+        seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a")], "a tap that named no message records nothing")
+    }
+
+    func testAVoteStaysOnTheRevisionShownAndAVanishedMessageTakesNoAction() async {
+        let voted = briefing([item("a", revision: "r2", expires: 3_000, feedback: .up), item("b", expires: 3_000)], generated: -5)
+        let reader = FakeBriefingReader(
+            reads: [pair(), pair(-4, ["b"])], writes: [.success(.briefing(voted))])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        await store.act(.up, on: "a", revision: "r0")
+        XCTAssertEqual(store.notice, .changed)
+        var sent = await reader.sent
+        XCTAssertEqual(sent, [])
+        await store.act(.up, on: "a", revision: "r1")
+        await store.settleSeen()
+        let seen = await reader.seen
+        XCTAssertEqual(seen, [ref("a", "r2")], "voting is using the message, under its new revision")
+
+        await store.reload()
+        XCTAssertEqual(store.selected?.id, "b")
+        await store.act(.dismiss, on: "a", revision: "r2")
+        sent = await reader.sent
+        XCTAssertEqual(sent.map(\.id), ["a"], "nothing is moved to the message now shown")
+    }
+
+    func testSeenIsAPostOfTheRevisionThatAnswersRecordedStaleOrOlderServer() async throws {
+        for (status, expected) in [(204, JarvisHomeBriefingClient.Seeing.recorded), (409, .stale), (404, .olderServer)] {
+            let transport = RecordingTransport(status: status, body: "")
+            let client = JarvisHomeBriefingClient(client: try apiClient(transport))
+            let result = try await client.markSeen(id: "a.b_c~1-2", expectedRevision: "r1")
+            XCTAssertEqual(result, expected)
+            let sent = await transport.sent
+            XCTAssertEqual(sent.map(\.url.path), ["/api/home/briefing/a.b_c~1-2/seen"])
+            XCTAssertEqual(sent.map(\.method), [.post])
+            let body = try XCTUnwrap(sent.first?.body)
+            XCTAssertEqual(try JSONSerialization.jsonObject(with: body) as? [String: String], ["expectedRevision": "r1"])
+        }
+        let client = JarvisHomeBriefingClient(client: try apiClient(RecordingTransport()))
+        do {
+            _ = try await client.markSeen(id: "a/b", expectedRevision: "r1")
+            XCTFail("An id is a path segment")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .invalidRequest)
+        }
+    }
+
+    func testAWatchFollowUpGoesWithItsExactMessageOrNotAtAll() async throws {
+        let request = try WatchRequest.sendTurn("Yes, do that", about: ref("a"), account: "one")
+        XCTAssertTrue(request.isValid)
+        XCTAssertEqual(request.homeMessage, ref("a"))
+
+        // An iPhone without follow-ups cannot read the request at all, so it can never send the words alone.
+        enum EarlierAction: String, Decodable { case sendTurn }
+        struct Earlier: Decodable { let action: EarlierAction }
+        XCTAssertThrowsError(try JSONDecoder().decode(Earlier.self, from: WatchCodec.encode(request)))
+
+        let accepted = RecordingTransport(body: "")
+        _ = try await WatchChatTurn.send(
+            request, through: JarvisChatClient(client: try apiClient(accepted)), sessionId: "12", account: "one")
+        let requests = await accepted.sent
+        let body = try XCTUnwrap(requests.first?.body)
+        let turn = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(turn["text"] as? String, "Yes, do that")
+        XCTAssertEqual(turn["homeBriefingRef"] as? [String: String], ["id": "a", "revision": "r1"])
+
+        // Another sign-in: nothing is sent. A replaced message: refused once, never retried as ordinary Chat.
+        let unsent = RecordingTransport(body: "")
+        let refused = RecordingTransport(status: 409, body: #"{"error":"stale_briefing"}"#)
+        for (transport, account) in [(unsent, "two"), (refused, "one")] {
+            do {
+                _ = try await WatchChatTurn.send(
+                    request, through: JarvisChatClient(client: try apiClient(transport)), sessionId: "12", account: account)
+                XCTFail("Expected a refusal")
+            } catch {
+                XCTAssertEqual(error as? WatchFailure, .messageChanged)
+            }
+        }
+        let none = await unsent.sent.count, once = await refused.sent.count
+        XCTAssertEqual([none, once], [0, 1])
+        XCTAssertFalse(WatchRequest(action: .sendHomeTurn, text: "Yes").isValid)
+        XCTAssertNil(WatchRequest(action: .sendTurn, text: "Hi").homeMessage)
+    }
+
+    private func apiClient(_ transport: RecordingTransport) throws -> JarvisClient {
+        try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: transport, tokenStore: StoreTokenStore(), accessTokenProvider: StoreTokenProvider())
+    }
+
     // MARK: Fixtures
 
     func testTheFixtureReaderAnswersLikeTheBackend() async throws {
@@ -1146,19 +1461,30 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
     private var writeGate: [CheckedContinuation<Void, Never>] = []
     private(set) var readCount = 0
     private(set) var sent: [Sent] = []
+    private var seeing: [Result<JarvisHomeBriefingClient.Seeing, Error>]
+    private(set) var seen: [JarvisHomeBriefingRef] = []
 
     /// `holdsReads` and `holdsWrites` keep an answer back until the test opens the gate, so the order of events is
-    /// the test's and no real time is involved.
+    /// the test's and no real time is involved. Without a scripted answer a receipt is recorded.
     init(
         reads: [Result<JarvisHomeBriefingClient.Reading, Error>] = [],
         writes: [Result<JarvisHomeBriefingClient.Writing, Error>] = [],
+        seeing: [Result<JarvisHomeBriefingClient.Seeing, Error>] = [],
         holdsReads: Bool = false,
         holdsWrites: Bool = false
     ) {
         self.reads = reads
         self.writes = writes
+        self.seeing = seeing
         readsOpen = !holdsReads
         writesOpen = !holdsWrites
+    }
+
+    func holdReads() { readsOpen = false }
+
+    func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing {
+        seen.append(JarvisHomeBriefingRef(id: id, revision: expectedRevision))
+        return seeing.isEmpty ? .recorded : try seeing.removeFirst().get()
     }
 
     func openReads() {

@@ -213,16 +213,17 @@ public enum JarvisHomeBriefingAction: String, Equatable, Sendable {
     case up, down, dismiss
 }
 
-/// The two requests the Home briefing needs. A fake stands in for the client in tests.
+/// The requests the Home briefing needs. A fake stands in for the client in tests.
 public protocol JarvisHomeBriefingReading: Sendable {
     func read() async throws -> JarvisHomeBriefingClient.Reading
     func send(_ action: JarvisHomeBriefingAction, id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Writing
+    func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing
 }
 
-/// Reads the briefing and records feedback on one message. The requests are `GET /home/briefing` with no query and
-/// `POST /home/briefing/:id/feedback`: the server never calls a model for either, and nothing here can start a new
-/// briefing (no `/refresh`). The status and settings of the briefing belong to the Proactive page and extend this
-/// client, not a second one.
+/// Reads the briefing, records feedback on one message and that Dan saw it. The requests are `GET /home/briefing` with
+/// no query, `POST /home/briefing/:id/feedback` and `POST /home/briefing/:id/seen`: the server never calls a model for
+/// any of them, and nothing here can start a new briefing (no `/refresh`). The status and settings of the briefing
+/// belong to the Proactive page and extend this client, not a second one.
 public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
     public enum Reading: Equatable, Sendable {
         case briefing(JarvisHomeBriefing)
@@ -235,6 +236,14 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
         case briefing(JarvisHomeBriefing)
         /// The message changed since the app drew it; the server's current briefing when it sent a usable one.
         case stale(current: JarvisHomeBriefing?)
+        case olderServer
+    }
+
+    public enum Seeing: Equatable, Sendable {
+        /// Recorded, now or before (204).
+        case recorded
+        /// Another revision is current (409); it is never applied to that one.
+        case stale
         case olderServer
     }
 
@@ -254,11 +263,7 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
     }
 
     public func send(_ action: JarvisHomeBriefingAction, id: String, expectedRevision: String) async throws -> Writing {
-        // The id becomes a path segment: only the characters an id is made of are let through.
-        guard !id.isEmpty, id.utf16.count <= JarvisHomeBriefingWire.maxToken,
-              id.unicodeScalars.allSatisfy({ Self.idScalars.contains($0) }),
-              !expectedRevision.isEmpty, expectedRevision.utf16.count <= JarvisHomeBriefingWire.maxToken
-        else { throw JarvisClientError.invalidRequest }
+        try Self.validate(id: id, expectedRevision: expectedRevision)
         struct Body: Encodable { let expectedRevision: String; let action: String }
         do {
             let response = try await client.performAuthenticatedRequest(
@@ -281,5 +286,61 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
         }
     }
 
+    public func markSeen(id: String, expectedRevision: String) async throws -> Seeing {
+        try Self.validate(id: id, expectedRevision: expectedRevision)
+        struct Body: Encodable { let expectedRevision: String }
+        do {
+            let response = try await client.performAuthenticatedRequest(
+                method: .post,
+                path: ["home", "briefing", id, "seen"],
+                body: try JSONEncoder().encode(Body(expectedRevision: expectedRevision)),
+                idempotent: true,
+                additionalSuccessStatuses: [409]
+            )
+            return response.statusCode == 409 ? .stale : .recorded
+        } catch JarvisClientError.httpStatus(let status) where [404, 405, 501].contains(status) {
+            return .olderServer
+        }
+    }
+
+    /// The id becomes a path segment: only the characters an id is made of are let through.
+    private static func validate(id: String, expectedRevision: String) throws {
+        guard !id.isEmpty, id.utf16.count <= JarvisHomeBriefingWire.maxToken,
+              id.unicodeScalars.allSatisfy({ idScalars.contains($0) }),
+              !expectedRevision.isEmpty, expectedRevision.utf16.count <= JarvisHomeBriefingWire.maxToken
+        else { throw JarvisClientError.invalidRequest }
+    }
+
     private static let idScalars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-")
+}
+
+/// That Dan saw one exact message, for one sign-in. The Watch queues it to the iPhone, which records it only while the
+/// same sign-in holds, so a receipt from a signed-out copy reaches no other account.
+public struct JarvisHomeSeenReceipt: Codable, Equatable, Sendable {
+    public static let userInfoKey = "homeSeen"
+
+    public let account: String
+    public let id: String
+    public let revision: String
+
+    public init(account: String, ref: JarvisHomeBriefingRef) {
+        self.account = account
+        id = ref.id
+        revision = ref.revision
+    }
+
+    public var ref: JarvisHomeBriefingRef { JarvisHomeBriefingRef(id: id, revision: revision) }
+
+    /// The queued transfer the Watch sends.
+    public var userInfo: [String: Any] {
+        guard let data = try? JSONEncoder().encode(self) else { return [:] }
+        return [Self.userInfoKey: data]
+    }
+
+    public init?(userInfo: [String: Any]) {
+        guard let data = userInfo[Self.userInfoKey] as? Data, data.count <= 4_096,
+              let value = try? JSONDecoder().decode(Self.self, from: data),
+              !value.account.isEmpty, !value.id.isEmpty, !value.revision.isEmpty else { return nil }
+        self = value
+    }
 }

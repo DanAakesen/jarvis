@@ -35,6 +35,10 @@ public actor JarvisHomeBriefingFixtureReader: JarvisHomeBriefingReading {
         .briefing(briefing)
     }
 
+    public func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing {
+        briefing.items.contains { $0.id == id && $0.revision == expectedRevision } ? .recorded : .stale
+    }
+
     public func send(
         _ action: JarvisHomeBriefingAction, id: String, expectedRevision: String
     ) async throws -> JarvisHomeBriefingClient.Writing {

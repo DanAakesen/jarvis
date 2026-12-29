@@ -25,6 +25,7 @@ struct JarvisHomeBriefingPanel: View {
     @Environment(\.jarvisComposerCovered) private var covered
     @State private var isTouched = false
     @State private var isInView = true
+    @State private var hasLeft = false
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
         JarvisTodayLocalization.string(key, language: language)
@@ -74,17 +75,65 @@ struct JarvisHomeBriefingPanel: View {
         })
         .overlay(alignment: .topTrailing) { overlayActions }
         // A finger on the card (reading, scrolling or pressing) holds the message.
-        .gesture(JarvisTouchObserver { isTouched = $0 })
+        .gesture(JarvisTouchObserver {
+            isTouched = $0
+            if $0 { store.readerHolds() }
+        })
         .onScrollVisibilityChange(threshold: 0.5) { isInView = $0 }
         .task(id: Turn(isTurning: isTurning, ref: store.selected?.ref)) {
             if isTurning { await store.turnAfterDwell() }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { store.expire() }
+        // A message in view for its whole reading time is seen, whether or not the card turns.
+        .task(id: Exposure(isExposed: isExposed, ref: store.selected?.ref)) {
+            if isExposed { await store.readSelected() }
         }
+        .task { await store.beginVisit() }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .active:
+                store.expire()
+                if hasLeft {
+                    hasLeft = false
+                    Task { await store.beginVisit() }
+                }
+            case .background:
+                hasLeft = true
+                settleSeen()
+            default:
+                break
+            }
+        }
+        .onDisappear { settleSeen() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.panelBriefing))
         .accessibilityIdentifier("today.panel")
+    }
+
+    // MARK: Seen
+
+    private struct Exposure: Equatable {
+        let isExposed: Bool
+        let ref: JarvisHomeBriefingRef?
+    }
+
+    private var isExposed: Bool {
+        !holdsMessage && !covered && !backgroundPaused && scenePhase == .active && isInView
+    }
+
+    /// Leaving the card: a receipt may have changed the server's order, so it is read now, while nothing is on screen,
+    /// and the next visit and the Lock Screen start from it.
+    private func settleSeen() {
+        let store = store
+        var lease = UIBackgroundTaskIdentifier.invalid
+        lease = UIApplication.shared.beginBackgroundTask(withName: "Home briefing seen") {
+            UIApplication.shared.endBackgroundTask(lease)
+            lease = .invalid
+        }
+        Task { @MainActor in
+            await store.refreshAfterSeen()
+            if lease != .invalid { UIApplication.shared.endBackgroundTask(lease) }
+            lease = .invalid
+        }
     }
 
     // MARK: States
@@ -266,13 +315,15 @@ struct JarvisHomeBriefingPanel: View {
     private func continueInChat(_ rendered: JarvisHomeBriefingItem) {
         let item = store.settleRecentTurn() ? store.selected ?? rendered : rendered
         guard store.canFollowUp(item) else { return }
+        store.markSeen(item.ref)
         onContinueInChat(item)
     }
 
-    /// A press right after a turn lands on the message that was there before (see `settleRecentTurn`).
+    /// A press right after a turn lands on the message that was there before (see `settleRecentTurn`). A vote is sent
+    /// only for the revision that was on screen.
     private func answer(_ action: JarvisHomeBriefingAction, _ item: JarvisHomeBriefingItem) {
-        let id = store.settleRecentTurn() ? store.selected?.id ?? item.id : item.id
-        Task { await store.act(action, on: id) }
+        let shown = store.settleRecentTurn() ? store.selected ?? item : item
+        Task { await store.act(action, on: shown.id, revision: shown.revision) }
     }
 
     private func answering(_ item: JarvisHomeBriefingItem) -> some View {

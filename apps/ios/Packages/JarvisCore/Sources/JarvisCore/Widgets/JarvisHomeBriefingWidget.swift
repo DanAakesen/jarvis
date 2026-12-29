@@ -36,12 +36,16 @@ public struct JarvisHomeBriefingWidgetData: Codable, Equatable, Sendable {
     /// The server's own time for the briefing, kept so an older answer never replaces a newer one.
     public var serverGeneratedAt: Date?
     public var entries: [Entry]
+    /// Names the sign-in this copy was read for; a seen receipt carries it back. Absent in older copies.
+    public var account: String?
 
-    public init(generatedAt: Date, state: State, serverGeneratedAt: Date? = nil, entries: [Entry] = []) {
+    public init(generatedAt: Date, state: State, serverGeneratedAt: Date? = nil, entries: [Entry] = [],
+                account: String? = nil) {
         self.generatedAt = generatedAt
         self.state = state
         self.serverGeneratedAt = serverGeneratedAt
         self.entries = entries
+        self.account = account
     }
 
     public var isEmpty: Bool { entries.isEmpty }

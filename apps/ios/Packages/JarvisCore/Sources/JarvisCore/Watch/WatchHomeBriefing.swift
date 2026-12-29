@@ -76,6 +76,11 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
             highlights: entry.highlights, body: text?.isEmpty == false ? text : nil, expiresAt: entry.expiresAt)
     }
 
+    /// What to queue to the iPhone when Dan opens this message; nil from a copy that names no sign-in.
+    public func receipt(for ref: JarvisHomeBriefingRef) -> JarvisHomeSeenReceipt? {
+        section.value?.account.map { JarvisHomeSeenReceipt(account: $0, ref: ref) }
+    }
+
     /// The copy to keep when two meet: the one the iPhone handed over last.
     public static func newer(_ first: Self?, _ second: Self?) -> Self? {
         guard let first else { return second }

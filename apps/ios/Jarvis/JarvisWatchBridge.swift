@@ -240,6 +240,12 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
         }
     }
+    /// A message Dan opened on the Watch. The store records it only for the sign-in whose copy showed it, also when this
+    /// arrives while the app is starting.
+    nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        guard let receipt = JarvisHomeSeenReceipt(userInfo: userInfo) else { return }
+        Task { @MainActor in await JarvisWidgetSnapshotPublisher.shared.briefing.receive(receipt) }
+    }
     nonisolated func session(_ session: WCSession, didReceiveMessageData messageData: Data, replyHandler: @escaping (Data) -> Void) {
         guard messageData.count < WatchLimits.wireBytes, case .request(let request) = try? JSONDecoder().decode(WatchWire.self, from: messageData) else {
             replyHandler(Data()); return
@@ -549,14 +555,15 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             return try encode(try await WatchChatHistory.recent(isCurrent: { self.generation == epoch }) { limit, before in
                 try await chat.history(limit: limit, before: before)
             })
-        case .sendTurn:
+        case .sendTurn, .sendHomeTurn:
             guard chatTask == nil, !startingChat else { throw WatchFailure.busy }
             startingChat = true; defer { startingChat = false }
             let epoch = generation
             let chat = JarvisChatClient(client: client)
             if chatSession == nil { chatSession = try await chat.createSession().id }
             guard let sessionID = chatSession else { throw WatchFailure.failed }
-            let stream = try await chat.sendTurn(sessionId: sessionID, text: r.text ?? "")
+            let stream = try await WatchChatTurn.send(
+                r, through: chat, sessionId: sessionID, account: JarvisWidgetSnapshotPublisher.shared.briefing.account)
             guard epoch == generation else { throw WatchFailure.signInRequired }
             chatTask = Task {
                 defer { if self.generation == epoch { self.chatTask = nil } }
@@ -566,11 +573,14 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                         switch event {
                         case .delta(let text): self.emit(.init(.chatDelta, requestID: r.id, text: text))
                         case .done(let message), .interrupted(let message): self.emit(.init(.chatDone, requestID: r.id, text: message.text))
-                        case .error: self.emit(.init(.chatError, requestID: r.id, text: WatchFailure.failed.message))
+                        case .error(let failure):
+                            self.emit(.init(.chatError, requestID: r.id, text: WatchChatTurn.failure(code: failure.code).message))
                         default: break
                         }
                     }
-                } catch { self.emit(.init(.chatError, requestID: r.id, text: WatchFailure.failed.message)) }
+                } catch {
+                    self.emit(.init(.chatError, requestID: r.id, text: WatchChatTurn.failure(for: error).message))
+                }
             }
             return nil
         case .tasks:

@@ -20,7 +20,7 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
     /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
-    let briefing = JarvisHomeBriefingStore()
+    let briefing = JarvisHomeBriefingStore(defaults: .standard)
 
     private init() {
         briefing.onChange = { [weak self] in self?.publishBriefing() }

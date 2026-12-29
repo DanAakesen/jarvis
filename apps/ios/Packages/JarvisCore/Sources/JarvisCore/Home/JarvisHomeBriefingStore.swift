@@ -198,12 +198,45 @@ public final class JarvisHomeBriefingStore {
 
     static let deferredFocusWindow: TimeInterval = 30
 
+    // MARK: Seen
+
+    /// Names this sign-in in the copies the widgets and the Watch keep, so a receipt that arrives later is recorded only
+    /// while it still holds.
+    public private(set) var account: String?
+    /// Messages Dan saw whose receipt the server has not answered, oldest first. Kept across a restart of the app.
+    @ObservationIgnored private var unsentSeen: [JarvisHomeBriefingRef] = []
+    /// Receipts already answered in this run: the same revision is never sent twice.
+    @ObservationIgnored private var sentSeen: [JarvisHomeBriefingRef] = []
+    @ObservationIgnored private var seenSend: Task<Void, Never>?
+    /// Accepted receipts, and how many of them the briefing held was read after.
+    @ObservationIgnored private var recordedSeen = 0
+    @ObservationIgnored private var reflectedSeen = 0
+    @ObservationIgnored private let defaults: UserDefaults?
+
+    static let maxUnsentSeen = 20
+    static let seenKey = "home.briefing.seen.v1"
+    private struct SavedSeen: Codable {
+        var account: String
+        var unsent: [[String]]
+    }
+
+    // MARK: Visit
+
+    /// A new visit reads again when the copy is older than this, or a receipt may have changed the server's order.
+    public static let freshOnVisit: TimeInterval = 30
+    @ObservationIgnored private var visitedOrder: [String] = []
+    /// Counts what Dan did with the card, so a visit still reading does not move it under him.
+    @ObservationIgnored private var holds = 0
+    @ObservationIgnored private var focusing = 0
+
     public init(
         now: @escaping @Sendable () -> Date = { Date() },
-        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }
+        sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
+        defaults: UserDefaults? = nil
     ) {
         self.now = now
         self.sleep = sleep
+        self.defaults = defaults
     }
 
     // MARK: Derived
@@ -250,6 +283,12 @@ public final class JarvisHomeBriefingStore {
         guard !isConnected else { return }
         self.reader = reader
         isConnected = true
+        let saved = savedSeen()
+        account = saved?.account ?? UUID().uuidString
+        unsentSeen = (saved?.unsent ?? []).compactMap { pair in
+            pair.count == 2 ? JarvisHomeBriefingRef(id: pair[0], revision: pair[1]) : nil
+        }
+        saveSeen()
         if let deferred = deferredFocus {
             deferredFocus = nil
             if now().timeIntervalSince(deferred.at) <= Self.deferredFocusWindow {
@@ -293,6 +332,15 @@ public final class JarvisHomeBriefingStore {
         checkedAt = nil
         isOutdated = false
         gone = []
+        seenSend?.cancel()
+        seenSend = nil
+        account = nil
+        unsentSeen = []
+        sentSeen = []
+        recordedSeen = 0
+        reflectedSeen = 0
+        defaults?.removeObject(forKey: Self.seenKey)
+        visitedOrder = []
         epoch += 1
         releaseVoteWaiters()
         onChange?()
@@ -327,11 +375,12 @@ public final class JarvisHomeBriefingStore {
         }
         let current = session
         let started = epoch
+        let seenBefore = recordedSeen
         isLoading = true
         let task = Task { [weak self] in
             let result: Result<JarvisHomeBriefingClient.Reading, Error>
             do { result = .success(try await reader.read()) } catch { result = .failure(error) }
-            self?.finishRead(result, session: current, epoch: started)
+            self?.finishRead(result, session: current, epoch: started, seenBefore: seenBefore)
         }
         inflight = task
         await task.value
@@ -380,7 +429,9 @@ public final class JarvisHomeBriefingStore {
         adopt(briefing)
     }
 
-    private func finishRead(_ result: Result<JarvisHomeBriefingClient.Reading, Error>, session read: UUID, epoch started: Int) {
+    private func finishRead(
+        _ result: Result<JarvisHomeBriefingClient.Reading, Error>, session read: UUID, epoch started: Int, seenBefore: Int
+    ) {
         guard read == session else { return }
         inflight = nil
         isLoading = false
@@ -393,7 +444,10 @@ public final class JarvisHomeBriefingStore {
         checkedAt = now()
         switch result {
         case .success(.briefing(let briefing)):
+            reflectedSeen = seenBefore
             adopt(briefing)
+            // The server answered, so receipts kept while it could not be reached go now.
+            sendSeen()
         case .success(.olderServer):
             items = []
             server = nil
@@ -444,6 +498,7 @@ public final class JarvisHomeBriefingStore {
 
     public func select(id: String) {
         guard items.contains(where: { $0.id == id }) else { return }
+        holds += 1
         lastTurn = nil
         selectedID = id
     }
@@ -451,8 +506,44 @@ public final class JarvisHomeBriefingStore {
     /// Steps to the previous (-1) or next (+1) message, wrapping.
     public func step(_ offset: Int) {
         guard items.count > 1 else { return }
+        holds += 1
         lastTurn = nil
         selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: items.count)].id
+    }
+
+    // MARK: Visit
+
+    /// Home comes into view again. When the server's order changed since he last saw the card, it starts from the
+    /// first, so an unseen or more important message gets its turn; otherwise he keeps his place. A read that answers
+    /// at once is part of arriving. A later one, a tap that asked for a message and Dan holding the card all keep what
+    /// is shown, so a refresh never changes the subject while he reads.
+    public func beginVisit() async {
+        guard isConnected else { return }
+        let current = session
+        let started = now()
+        let held = holds
+        startFromFirstIfReordered()
+        let age = checkedAt.map { now().timeIntervalSince($0) }
+        if recordedSeen > reflectedSeen || age.map({ $0 >= Self.freshOnVisit }) ?? true { await reload() }
+        guard session == current else { return }
+        if holds == held, now().timeIntervalSince(started) < Self.settleWindow {
+            let before = selected?.id
+            startFromFirstIfReordered()
+            // A press right after still lands on the message that was there.
+            if let before, selected?.id != before { lastTurn = (before, now()) }
+        }
+        if visitedOrder.isEmpty { visitedOrder = items.map(\.id) }
+    }
+
+    /// Dan is touching the card.
+    public func readerHolds() { holds += 1 }
+
+    private func startFromFirstIfReordered() {
+        let order = items.map(\.id)
+        guard focusing == 0, !order.isEmpty, order != visitedOrder else { return }
+        visitedOrder = order
+        lastTurn = nil
+        selectedID = order.first
     }
 
     // MARK: Turning
@@ -469,8 +560,110 @@ public final class JarvisHomeBriefingStore {
         try? await sleep(JarvisHomeBriefingSelection.dwell(for: shown))
         guard !Task.isCancelled, session == current, pending.isEmpty, items.count > 1,
               selected?.ref == shown.ref else { return }
+        markSeen(shown.ref)
         selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: 1, count: items.count)].id
         lastTurn = (shown.id, now())
+    }
+
+    /// The selected message stayed in view for its whole reading time, so Dan has seen it. The card cancels this as
+    /// soon as it leaves view; it turns nothing.
+    public func readSelected() async {
+        guard let shown = selected else { return }
+        let current = session
+        try? await sleep(JarvisHomeBriefingSelection.dwell(for: shown))
+        guard !Task.isCancelled, session == current, selected?.ref == shown.ref else { return }
+        markSeen(shown.ref)
+    }
+
+    // MARK: Seen
+
+    /// Records that Dan saw exactly this revision: after its reading time in view or when he used it, never for a read,
+    /// a widget drawing it or a quick turn past it. Once per revision and sign-in. It never votes, dismisses, changes
+    /// the message or moves what the card shows.
+    public func markSeen(_ ref: JarvisHomeBriefingRef) {
+        guard isConnected, !unsentSeen.contains(ref), !sentSeen.contains(ref) else { return }
+        unsentSeen.append(ref)
+        if unsentSeen.count > Self.maxUnsentSeen { unsentSeen.removeFirst() }
+        saveSeen()
+        sendSeen()
+    }
+
+    /// A receipt from the Watch. It counts only for the sign-in whose copy the Watch showed, also when it arrives before
+    /// the app has connected; then it goes with the first read.
+    public func receive(_ receipt: JarvisHomeSeenReceipt) async {
+        guard isConnected else {
+            guard var saved = savedSeen(), saved.account == receipt.account else { return }
+            if !saved.unsent.contains([receipt.id, receipt.revision]) { saved.unsent.append([receipt.id, receipt.revision]) }
+            saved.unsent = Array(saved.unsent.suffix(Self.maxUnsentSeen))
+            defaults?.set(try? JSONEncoder().encode(saved), forKey: Self.seenKey)
+            return
+        }
+        guard receipt.account == account else { return }
+        markSeen(receipt.ref)
+        await refreshAfterSeen()
+    }
+
+    /// Reads once after receipts, so the server's new order reaches the widgets and the Watch, and Home's next visit
+    /// opens on it. The message on screen stays. It reads only; nothing is generated.
+    public func refreshAfterSeen() async {
+        await seenSend?.value
+        guard isConnected, recordedSeen > reflectedSeen || checkedAt == nil else { return }
+        await reload()
+    }
+
+    /// Waits for the receipts on their way.
+    func settleSeen() async { await seenSend?.value }
+
+    private func sendSeen() {
+        guard seenSend == nil, isConnected, let reader, !unsentSeen.isEmpty else { return }
+        let current = session
+        seenSend = Task { [weak self] in await self?.sendSeenReceipts(reader, session: current) }
+    }
+
+    private func sendSeenReceipts(_ reader: any JarvisHomeBriefingReading, session current: UUID) async {
+        defer { if session == current { seenSend = nil } }
+        while session == current, !isHeld, let ref = unsentSeen.first {
+            let result: Result<JarvisHomeBriefingClient.Seeing, Error>
+            do { result = .success(try await reader.markSeen(id: ref.id, expectedRevision: ref.revision)) } catch {
+                result = .failure(error)
+            }
+            guard session == current else { return }
+            switch result {
+            case .success(.recorded):
+                recordedSeen += 1
+            case .success(.stale):
+                // The message changed: the next usual refresh reads it, without moving what he reads now.
+                checkedAt = nil
+            case .success(.olderServer):
+                break
+            case .failure(let error):
+                hold(after: error)
+                if Self.isTransient(error) { return } // Kept for after the next successful read.
+            }
+            unsentSeen.removeAll { $0 == ref }
+            sentSeen.append(ref)
+            if sentSeen.count > Self.rememberedGone { sentSeen.removeFirst() }
+            saveSeen()
+        }
+    }
+
+    private static func isTransient(_ error: Error) -> Bool {
+        if error is CancellationError || isOffline(error) { return true }
+        switch error {
+        case JarvisClientError.serviceUnavailable, JarvisClientError.rateLimited: return true
+        case JarvisClientError.httpStatus(let status): return status >= 500
+        default: return false
+        }
+    }
+
+    private func savedSeen() -> SavedSeen? {
+        defaults?.data(forKey: Self.seenKey).flatMap { try? JSONDecoder().decode(SavedSeen.self, from: $0) }
+    }
+
+    private func saveSeen() {
+        guard let account else { return }
+        let saved = SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] })
+        defaults?.set(try? JSONEncoder().encode(saved), forKey: Self.seenKey)
     }
 
     /// Called before a press acts on the selected message. Right after an automatic turn the previous message is
@@ -498,6 +691,12 @@ public final class JarvisHomeBriefingStore {
         }
         let current = session
         let before = confirmations
+        focusing += 1
+        defer {
+            focusing -= 1
+            visitedOrder = items.map(\.id)
+            holds += 1
+        }
         await untilNoVote()
         guard isConnected, session == current else { return }
         await reload()
@@ -505,12 +704,17 @@ public final class JarvisHomeBriefingStore {
         // A turn during the read is not what he asked for, so no press goes back past the tapped message.
         lastTurn = nil
         guard failure == nil, confirmations > before else {
-            if let ref, items.contains(where: { $0.id == ref.id }) { selectedID = ref.id }
+            if let ref, let held = items.first(where: { $0.id == ref.id }) {
+                selectedID = held.id
+                if held.ref == ref { markSeen(ref) }
+            }
             return
         }
         switch JarvisHomeBriefingOpening.resolve(ref, live: items, state: server ?? .empty) {
         case .current(let item):
             selectedID = item.id
+            // Opening the exact message is using it.
+            if ref != nil { markSeen(item.ref) }
         case .revised(let item):
             selectedID = item.id
             notice = .latest
@@ -525,10 +729,15 @@ public final class JarvisHomeBriefingStore {
     // MARK: Feedback
 
     /// A vote or a dismissal. Repeating the vote the message already has, and a second tap while one is running, do
-    /// nothing. The server's answer replaces the whole briefing, so the new revision and a dismissed message are
-    /// never guessed here.
-    public func act(_ action: JarvisHomeBriefingAction, on id: String) async {
+    /// nothing. `revision` is the one on screen when it was pressed: a message replaced since is said to have changed
+    /// and nothing is sent. The server's answer replaces the whole briefing, so the new revision and a dismissed
+    /// message are never guessed here.
+    public func act(_ action: JarvisHomeBriefingAction, on id: String, revision: String? = nil) async {
         guard isConnected, let reader, !pending.contains(id), let item = items.first(where: { $0.id == id }) else { return }
+        if let revision, item.revision != revision {
+            notice = .changed
+            return
+        }
         if (action == .up && item.feedback == .up) || (action == .down && item.feedback == .down) { return }
         let current = session
         pending.insert(id)
@@ -541,6 +750,11 @@ public final class JarvisHomeBriefingStore {
             case .briefing(let briefing):
                 if action == .dismiss { forget(id) }
                 adopt(briefing)
+                // A vote is deliberate use, and it gives the same words a new revision.
+                if action != .dismiss, let voted = briefing.items.first(where: { $0.id == id }),
+                   voted.headline == item.headline, voted.body == item.body {
+                    markSeen(voted.ref)
+                }
             case .stale(let latest):
                 notice = .changed
                 if let latest {
@@ -762,7 +976,8 @@ public extension JarvisHomeBriefingStore {
                 id: $0.id, revision: $0.revision, headline: $0.headline, highlights: $0.highlights, expiresAt: $0.expiresAt
             )
         }
-        let data = JarvisHomeBriefingWidgetData(generatedAt: readAt, state: state, serverGeneratedAt: generatedAt, entries: entries)
+        let data = JarvisHomeBriefingWidgetData(
+            generatedAt: readAt, state: state, serverGeneratedAt: generatedAt, entries: entries, account: account)
         let status: JarvisWidgetSnapshot.Section<JarvisHomeBriefingWidgetData>.Status =
             failure == .offline ? .offline : (failure == .error ? .error : .ok)
         return .init(status: status, value: data)

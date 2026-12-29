@@ -365,12 +365,16 @@ struct JarvisTodayScreen: View {
     }
 
     /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
-    /// it, and the root clears it when the navigation is refused. A refusal reads the briefing again.
+    /// it, and the root clears it when the navigation is refused. A call that takes it has used the message; a refusal
+    /// reads the briefing again.
     private func openVoice() {
         let briefing = model.briefing
         // A press just after a turn talks about the message he was reading.
         briefing.settleRecentTurn()
-        voiceModel?.stageHomeBriefing(briefingToDiscuss) { Task { await briefing.reloadAfterRefusal() } }
+        let ref = briefingToDiscuss
+        voiceModel?.stageHomeBriefing(ref, onUsed: { if let ref { briefing.markSeen(ref) } }) {
+            Task { await briefing.reloadAfterRefusal() }
+        }
         onVoice()
     }
 
