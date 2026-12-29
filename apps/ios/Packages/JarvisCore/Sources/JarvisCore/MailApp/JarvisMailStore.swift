@@ -44,6 +44,8 @@ public struct JarvisMailChatRequest: Equatable, Sendable {
 public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let threadId: String
+    /// Where Dan opened it from, which decides what counts as unread here.
+    public let place: JarvisMailPlace
     public var row: JarvisMailRow
     public var messages: [JarvisMailMessage]
     public var isLoading: Bool
@@ -710,11 +712,12 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     /// The revision to change a conversation with. After a change without one, a fresh read supplies it, unless mail
     /// Dan has not seen arrived in the meantime.
-    private func revision(for row: JarvisMailRow, adapter: any JarvisMailAdapter) async throws -> String? {
+    private func revision(for row: JarvisMailRow, adapter: any JarvisMailAdapter,
+                          where holds: (JarvisMailDetail) -> Bool = { _ in true }) async throws -> String? {
         let id = row.threadId
         guard outdated.contains(id) else { return known[id] ?? row.revision }
         let detail = try await adapter.detail(threadId: id, messageId: nil)
-        guard row.holdsSameMessages(as: detail, seen: seenMessages[id]) else { return nil }
+        guard row.holdsSameMessages(as: detail, seen: seenMessages[id]), holds(detail) else { return nil }
         outdated.remove(id)
         known[id] = detail.thread.revision
         return detail.thread.revision
@@ -790,7 +793,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         let opening = UUID()
         if filter == .unread { keep.insert(row.id) }
         let saved = details[row.threadId]?.messages ?? []
-        var next = JarvisMailConversation(id: opening, threadId: row.threadId, row: row, messages: saved,
+        var next = JarvisMailConversation(id: opening, threadId: row.threadId, place: place, row: row, messages: saved,
                                           isLoading: true, error: nil, expanded: [])
         if let latest = next.latest { next.expanded = [latest.messageId] }
         conversation = next
@@ -864,9 +867,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 outdated.remove(id)
             }
             isOffline = false
-            if markedOpening != opening, detail.thread.unread, capabilities?.modify != false {
+            // Only an unread message of the folder Dan opened from: one filed elsewhere stays unread.
+            if markedOpening != opening, detail.messages.contains(where: current.place.showsUnread),
+               capabilities?.modify != false {
                 markedOpening = opening
-                await markRead(detail, authoritative: authoritative, adapter: adapter)
+                await markRead(detail, in: current.place, authoritative: authoritative, adapter: adapter)
             }
         } catch {
             guard conversation?.id == opening else { return }
@@ -886,7 +891,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     /// The quiet read mark of an opening. A failure leaves the row unread and is never tried again later.
-    private func markRead(_ detail: JarvisMailDetail, authoritative: Bool, adapter: any JarvisMailAdapter) async {
+    private func markRead(_ detail: JarvisMailDetail, in place: JarvisMailPlace, authoritative: Bool,
+                          adapter: any JarvisMailAdapter) async {
         let id = detail.thread.threadId
         let intent = readIntents[id, default: 0]
         await recounting(enqueue([id]) { [weak self] in
@@ -895,7 +901,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             var expected = detail.thread.revision
             do {
                 if self.outdated.contains(id) {
-                    guard let fresh = try await self.revision(for: row, adapter: adapter) else { return }
+                    guard let fresh = try await self.revision(for: row, adapter: adapter, where: {
+                        $0.messages.contains(where: place.showsUnread)
+                    }) else { return }
                     expected = fresh
                 }
                 var result = try await adapter.act([JarvisMailActionItem(threadId: id, expectedRevision: expected)],
@@ -909,7 +917,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 if result?.status == .conflict && !authoritative {
                     // The saved copy was behind. One direct read, and only if it holds the same mail.
                     let fresh = try await adapter.detail(threadId: id, messageId: nil)
-                    guard fresh.thread.unread, row.holdsSameMessages(as: fresh, seen: self.seenMessages[id]) else { return }
+                    guard fresh.messages.contains(where: place.showsUnread),
+                          row.holdsSameMessages(as: fresh, seen: self.seenMessages[id]) else { return }
                     expected = fresh.thread.revision
                     result = try await adapter.act([JarvisMailActionItem(threadId: id, expectedRevision: expected)],
                                                    .read, labelId: nil, key: JarvisMailKey.new()).first
