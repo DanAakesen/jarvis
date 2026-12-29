@@ -107,8 +107,6 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public internal(set) var composer: JarvisMailComposer?
     /// The sender's layout of opened messages, by message id. Memory only.
     public internal(set) var presentations: [String: JarvisMailPresentation] = [:]
-    /// Messages whose hosted pictures Dan asked for while this conversation is open.
-    public internal(set) var picturesAllowed: Set<String> = []
     /// Opened or read while the Unread view was up; they stay until Dan leaves that filter.
     private var keep: Set<String> = []
     private var nextCursor: String?
@@ -746,7 +744,6 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                                           isLoading: true, error: nil, expanded: [])
         if let latest = next.latest { next.expanded = [latest.messageId] }
         conversation = next
-        picturesAllowed = []
         presentationFailures = []
         let task = Task { await load(opening) }
         loading = task
@@ -766,7 +763,6 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     public func closeConversation() {
         conversation = nil
-        picturesAllowed = []
     }
 
     public func toggleExpanded(_ messageId: String) {
@@ -1064,7 +1060,6 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         presentationOrder = []
         presentationReads = []
         presentationFailures = []
-        picturesAllowed = []
     }
 
     private func clearList() {

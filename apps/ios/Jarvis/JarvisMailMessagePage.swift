@@ -12,7 +12,7 @@ private enum JarvisMailMessageMetrics {
 }
 
 /// One conversation: earlier messages folded, the newest open, attachments, Reply with Jarvis and Summarize.
-/// An opened message shows the sender's layout when there is one; hosted pictures load only when Dan asks.
+/// An opened message shows the sender's layout and pictures when there is one.
 struct JarvisMailMessagePage: View {
     let store: JarvisMailStore
     let conversation: JarvisMailConversation

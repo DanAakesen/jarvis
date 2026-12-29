@@ -5,10 +5,10 @@ import WebKit
 private enum JarvisMailHTMLMetrics {
     /// The page is laid out, unseen, in this height until it has drawn.
     static let unseen: CGFloat = 1
-    static let inset: CGFloat = 20
 }
 
 /// One message's body: the plain text at once, then the sender's own layout when Jarvis has it and it has drawn.
+/// Only an expanded message has one, so only its pictures are ever fetched.
 struct JarvisMailBodyView<Plain: View>: View {
     let store: JarvisMailStore
     let message: JarvisMailMessage
@@ -30,22 +30,13 @@ struct JarvisMailBodyView<Plain: View>: View {
     var body: some View {
         let id = message.messageId
         let presentation = store.presentations[id]
-        let loadsPictures = store.picturesAllowed.contains(id)
         let html = hasFailed ? nil : presentation?.html
         let isShown = isDrawn && html != nil
         VStack(alignment: .leading, spacing: 0) {
             if !isShown { plain() }
-            if isShown && presentation?.hasRemotePictures == true && !loadsPictures {
-                JarvisStatusBanner(systemImage: "photo", title: "Pictures not loaded.", actionTitle: "Load pictures") {
-                    store.loadPictures(of: id)
-                }
-                .padding(.horizontal, JarvisMailHTMLMetrics.inset)
-                .padding(.top, theme.spacing.small)
-                .accessibilityIdentifier("mail.loadPictures")
-            }
             if let html {
                 JarvisMailWebView(
-                    html: html, loadsPictures: loadsPictures,
+                    html: html,
                     onLink: { openURL($0) },
                     onHeight: { next in
                         height = next
@@ -68,10 +59,9 @@ struct JarvisMailBodyView<Plain: View>: View {
 }
 
 /// An email's page, shut off from the app: no scripts, no bridge, no stored data or account cookies, nothing from the
-/// network unless Dan asked for the pictures, and no navigation. A tapped safe link goes to the app's own handler.
+/// network but its pictures, and no navigation. A tapped safe link goes to the app's own handler.
 private struct JarvisMailWebView: UIViewRepresentable {
     let html: String
-    let loadsPictures: Bool
     let onLink: (URL) -> Void
     let onHeight: (CGFloat) -> Void
     let onFailure: () -> Void
@@ -103,7 +93,7 @@ private struct JarvisMailWebView: UIViewRepresentable {
         coordinator.onLink = onLink
         coordinator.onHeight = onHeight
         coordinator.onFailure = onFailure
-        coordinator.show(html, loadsPictures: loadsPictures, in: webView)
+        coordinator.show(html, in: webView)
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -115,7 +105,7 @@ private struct JarvisMailWebView: UIViewRepresentable {
         var onLink: (URL) -> Void = { _ in }
         var onHeight: (CGFloat) -> Void = { _ in }
         var onFailure: () -> Void = {}
-        private var shown: (html: String, loadsPictures: Bool)?
+        private var shown: String?
         private var fit = JarvisMailDocumentFit()
         private var sizeObservation: NSKeyValueObservation?
         private var isLoaded = false
@@ -139,29 +129,23 @@ private struct JarvisMailWebView: UIViewRepresentable {
             webView.stopLoading()
         }
 
-        /// Loads the page once, and again only when Dan asks for its pictures. Nothing is loaded without the
-        /// network rules in place.
-        func show(_ html: String, loadsPictures: Bool, in webView: WKWebView) {
-            if let shown, shown.html == html, shown.loadsPictures == loadsPictures { return }
-            shown = (html, loadsPictures)
+        /// Loads the page once. Nothing is loaded without the network rules in place.
+        func show(_ html: String, in webView: WKWebView) {
+            guard shown != html else { return }
+            shown = html
             isLoaded = false
             fit = JarvisMailDocumentFit()
             webView.pageZoom = 1
-            let identifier = loadsPictures ? "jarvis-mail-pictures" : "jarvis-mail-blocked"
             WKContentRuleListStore.default().compileContentRuleList(
-                forIdentifier: identifier,
-                encodedContentRuleList: JarvisMailDocument.contentRules(loadsRemotePictures: loadsPictures)
+                forIdentifier: "jarvis-mail", encodedContentRuleList: JarvisMailDocument.contentRules
             ) { [weak self, weak webView] list, _ in
                 Task { @MainActor in
-                    guard let self, let webView, let current = self.shown, current.html == html,
-                          current.loadsPictures == loadsPictures else { return }
+                    guard let self, let webView, self.shown == html else { return }
                     guard let list else { return self.onFailure() }
                     let content = webView.configuration.userContentController
                     content.removeAllContentRuleLists()
                     content.add(list)
-                    webView.loadHTMLString(
-                        JarvisMailDocument.page(html, loadsRemotePictures: loadsPictures), baseURL: nil
-                    )
+                    webView.loadHTMLString(JarvisMailDocument.page(html), baseURL: nil)
                 }
             }
         }
@@ -174,10 +158,26 @@ private struct JarvisMailWebView: UIViewRepresentable {
             if isLoaded { onHeight(CGFloat(fit.height)) }
         }
 
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        /// The text and layout show as soon as they are drawn; slow or failed pictures never hold them back.
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
             isLoaded = true
             measure(webView)
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            measure(webView)
             if fit.height > 1 { onHeight(CGFloat(fit.height)) }
+            // Every picture has settled. The app's own script, in its own world; the mail's scripts stay off.
+            webView.evaluateJavaScript(
+                JarvisMailDocument.replaceFailedPictures, in: nil, in: .defaultClient
+            ) { [weak self] result in
+                let replaced = (try? result.get()) as? Int ?? 0
+                Task { @MainActor in
+                    guard let self, replaced > 0 else { return }
+                    self.fit.forgetHeight()
+                    self.onHeight(1)
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -194,7 +194,7 @@ private struct JarvisMailWebView: UIViewRepresentable {
             terminations += 1
             guard terminations == 1, let current = shown else { return onFailure() }
             shown = nil
-            show(current.html, loadsPictures: current.loadsPictures, in: webView)
+            show(current, in: webView)
         }
 
         func webView(
@@ -202,15 +202,18 @@ private struct JarvisMailWebView: UIViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            let url = navigationAction.request.url
-            if navigationAction.navigationType == .linkActivated {
-                if let url, let link = JarvisMailDocument.externalLink(url) { onLink(link) }
+            switch JarvisMailDocument.navigation(
+                to: navigationAction.request.url, isTap: navigationAction.navigationType == .linkActivated,
+                isMainFrame: navigationAction.targetFrame?.isMainFrame == true
+            ) {
+            case .load:
+                decisionHandler(.allow)
+            case .open(let link):
+                onLink(link)
                 decisionHandler(.cancel)
-                return
+            case .refuse:
+                decisionHandler(.cancel)
             }
-            // Only the message's own page ever loads here.
-            let isOwnPage = navigationAction.targetFrame?.isMainFrame == true && url?.scheme == "about"
-            decisionHandler(isOwnPage ? .allow : .cancel)
         }
     }
 }

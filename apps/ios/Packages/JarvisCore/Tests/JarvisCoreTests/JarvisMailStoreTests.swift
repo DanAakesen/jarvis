@@ -665,33 +665,34 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertEqual(store.accountId, "other")
     }
 
-    func testOnlyTheExpandedMessageAsksForItsLayoutOnceAndPicturesAreAllowedPerOpening() async throws {
+    /// A layout is what carries pictures, so who gets one decides whose pictures are fetched.
+    func testOnlyTheExpandedMessageGetsALayoutAndItsCollapsedSiblingNone() async throws {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "m2", labels: ["INBOX"])])
         await gmail.add("t2", [Message(id: "m3", labels: ["INBOX"])])
-        await gmail.setLayout(#"<img data-jarvis-src="https://images.example.test/logo.png">"#, of: "m2")
+        for id in ["m1", "m2", "m3"] {
+            await gmail.setLayout(#"<img data-jarvis-src="https://images.example.test/\#(id).png">"#, of: id)
+        }
         let store = await connected(gmail)
         await store.reload()
+        await store.search("Subject")
+        await store.endSearch()
         var reads = await gmail.layoutReads
-        XCTAssertEqual(reads, [], "a list never asks")
+        XCTAssertEqual(reads, [], "lists and search never ask")
 
         await store.open(try row(store, "t1")).value
         let older = try XCTUnwrap(store.conversation?.messages.first)
         let latest = try XCTUnwrap(store.conversation?.latest)
-        XCTAssertNil(store.requestPresentation(of: older), "a folded message never asks")
+        XCTAssertNil(store.requestPresentation(of: older), "a collapsed message never asks")
         await store.requestPresentation(of: latest)?.value
         XCTAssertNil(store.requestPresentation(of: latest), "asked once")
-        store.loadPictures(of: "m2")
-        XCTAssertEqual(store.picturesAllowed, ["m2"])
+        XCTAssertNil(store.presentations["m1"])
+        XCTAssertNil(store.presentations["m3"])
 
         store.toggleExpanded("m1")
         await store.requestPresentation(of: older)?.value
-        XCTAssertEqual(store.presentations["m1"], JarvisMailPresentation(html: nil, hasRemotePictures: false))
-        store.loadPictures(of: "m1")
         store.closeConversation()
-        await store.open(try row(store, "t1")).value
-        XCTAssertNil(store.requestPresentation(of: latest))
-        XCTAssertEqual(store.picturesAllowed, [], "reopened, pictures are off again")
+        XCTAssertNil(store.requestPresentation(of: latest), "nothing open, nothing asked")
         reads = await gmail.layoutReads
         XCTAssertEqual(reads, ["m2", "m1"])
 
@@ -708,6 +709,7 @@ final class JarvisMailStoreTests: XCTestCase {
     func testAFailedOfflineOrLateLayoutLeavesTheText() async throws {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
         await gmail.setLayout("<p>Hello</p>", of: "m1")
         let store = await connected(gmail)
         await store.open(try row(store, "t1")).value
@@ -727,7 +729,14 @@ final class JarvisMailStoreTests: XCTestCase {
 
         await gmail.holdLayout()
         message = try XCTUnwrap(store.conversation?.latest)
-        let late = try XCTUnwrap(store.requestPresentation(of: message))
+        let switched = try XCTUnwrap(store.requestPresentation(of: message))
+        await store.open(try row(store, "t2")).value
+        await gmail.releaseLayout()
+        await switched.value
+        XCTAssertNil(store.presentations["m2"], "a late answer stays with its own message")
+
+        await gmail.holdLayout()
+        let late = try XCTUnwrap(store.requestPresentation(of: try XCTUnwrap(store.conversation?.latest)))
         store.reset()
         await gmail.releaseLayout()
         await late.value
