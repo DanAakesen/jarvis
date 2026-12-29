@@ -21,6 +21,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Keep web retries and delayed replies with the original request ([#2932](https://github.com/DanAakesen/jarvis/pull/2932))
+
+Keep a browser draft and its attachments with the account and request that created them. When a reply is lost, read the saved answer before retrying. Keep the same request identity for an exact retry. If History confirms an earlier send owned a queued file, hold the changed question for its author and explain how to attach the file again. Preserve the saved upload. Allow unrelated queued messages to proceed.
+
+Keep pending task, workout and memory updates with the item acted on. Report uncertain task saves accurately. Stop cancels a pending Voice connection even during sign-in.
+
 ### 2026-12-29 · Skip unused Windows control scans before input ([#2935](https://github.com/DanAakesen/jarvis/pull/2935))
 
 When `pc_act` only needs to check the application in a known non-Chrome window, it can request `windowOnly` before the first input. Older hosts still return the full list of controls. Preserve the picture used to locate the target. Resume full checks as soon as any tool dispatches input for that request, even if its reply is lost or the bridge is rebuilt. Skipping scans after input made a simulated delayed result arrive too late for verification.
