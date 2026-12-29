@@ -2924,8 +2924,12 @@ public sealed partial class WindowSwitcherTests
         public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
             Picture(() => HoldTabs(cancellationToken), withText);
 
-        public WindowCaptureFrame? Recapture(Func<bool> heldTabs, CancellationToken cancellationToken) =>
-            Picture(() => heldTabs, withText: false);
+        public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+            CancellationToken cancellationToken) =>
+            Picture(() => heldTabs ?? HoldTabs(cancellationToken), withText: false);
+
+        // Every picture's bytes handed out, to see that they are cleared.
+        public List<byte[]> Pictures { get; } = [];
 
         private WindowCaptureFrame Picture(Func<Func<bool>?> holdTabs, bool withText)
         {
@@ -2935,7 +2939,8 @@ public sealed partial class WindowSwitcherTests
             picture.SetPixel(399, 299, Icon);
             picture.SetPixel(320, 55, Clock);
             picture.Save(png, ImageFormat.Png);
-            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, png.ToArray(), Seen,
+            Pictures.Add(png.ToArray());
+            return new WindowCaptureFrame(Application, "7", 100, 200, 800, 600, 400, 300, Pictures[^1], Seen,
                 WindowCaptureExecutor.PictureWithTabs(holdTabs, WhilePictured), _pointer.LastInput,
                 withText && Dense ? [.. Enumerable.Range(0, 100).Select(i => new WindowTextWord("X", i, 230, i, 5, 1)),
                     new("7", 100, 5, 15, 10, 10), new("3", 101, 45, 15, 10, 10)] :
@@ -2950,10 +2955,7 @@ public sealed partial class WindowSwitcherTests
         public void UseMouse() => _pointer.LastInput++;
 
         public (WindowCaptureFrame Frame, IReadOnlyList<WindowTextWord> Words)? ReadText(
-            CancellationToken cancellationToken) => (new WindowCaptureFrame(
-                Application, "7", 100, 200, 800, 600, 400, 300, [], Seen,
-                WindowCaptureExecutor.PictureWithTabs(() => HoldTabs(cancellationToken), WhilePictured),
-                _pointer.LastInput),
+            CancellationToken cancellationToken) => (Picture(() => HoldTabs(cancellationToken), withText: false),
             [new WindowTextWord("Gem", 0, 40, 20, 30, 10), new WindowTextWord(new string('x', 80), 1, 0, 40, 200, 10)]);
     }
 
@@ -3244,6 +3246,66 @@ public sealed partial class WindowSwitcherTests
         else input.Icon = Color.Red;
         Assert.Equal("stale", (await Assert.ThrowsAsync<WindowCaptureRefusedException>(Click)).Code);
         Assert.Equal(0, sent);
+    }
+
+    // Whatever was read of the window, a later click is compared with that picture.
+    [Theory]
+    [InlineData("window_capture", "unchanged", null)]
+    [InlineData("window_capture", "replaced", "stale")]
+    [InlineData("window_capture", "elsewhere", null)]
+    [InlineData("window_capture with text", "unchanged", null)]
+    [InlineData("window_capture with text", "replaced", "stale")]
+    [InlineData("window_capture with text", "elsewhere", null)]
+    [InlineData("window_text", "unchanged", null)]
+    [InlineData("window_text", "replaced", "stale")]
+    [InlineData("window_text", "elsewhere", null)]
+    [InlineData("window_text", "stopped", "cancelled")]
+    public async Task ClickPoint_IsRefusedOnceWhatWasReadThereIsReplaced(string read, string change, string? refusal)
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        using var stop = new CancellationTokenSource();
+        var during = () => { };
+        var input = new SyntheticInput(_desktop, () => false, () => sent++) { WhilePictured = () => during() };
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), stop.Token));
+        var picture = read == "window_text"
+            ? await Run("window_text", new { })
+            : await Run("window_capture", read.EndsWith("text") ? new { withText = true } : new { });
+        var snapshotId = picture.GetProperty("SnapshotId").GetString();
+        if (change == "replaced") input.Icon = Color.Red;
+        if (change == "elsewhere") input.Clock = Color.Red;
+        if (change == "stopped") during = stop.Cancel;
+
+        var ended = await Record.ExceptionAsync(
+            () => Run("click_point", new { snapshotId, x = 10, y = 20, confirmed = false }));
+
+        if (refusal == "cancelled") Assert.IsAssignableFrom<OperationCanceledException>(ended);
+        else Assert.Equal(refusal, (ended as WindowCaptureRefusedException)?.Code);
+        Assert.Equal(refusal is null ? 1 : 0, sent);
+        // Neither picture is kept, however the click ended.
+        Assert.Equal(2, input.Pictures.Count);
+        Assert.All(input.Pictures, bytes => Assert.All(bytes, value => Assert.Equal(0, value)));
+    }
+
+    [Fact]
+    public async Task ScrollPoint_TakesASecondPictureOnlyAfterAPictureWithWords()
+    {
+        _desktop.Foreground = _desktop.Add(7, "Editor", "editor", processId: 70);
+        var sent = 0;
+        var input = new SyntheticInput(_desktop, () => false, () => sent++);
+        var executor = new WindowsCommandExecutor(null, null, _desktop, uiAutomation: input, capture: input);
+        async Task<JsonElement> Run(string command, object arguments) => JsonSerializer.SerializeToElement(
+            await executor.ExecuteAsync(new BridgeCommand("1", "command", command,
+                JsonSerializer.SerializeToElement(arguments)), CancellationToken.None));
+        Task<JsonElement> Scroll(JsonElement read) => Run("scroll_point",
+            new { snapshotId = read.GetProperty("SnapshotId").GetString(), x = 10, y = 20, direction = "down" });
+
+        await Scroll(await Run("window_capture", new { }));
+        await Scroll(await Run("window_text", new { }));
+        Assert.Equal((2, 2), (sent, input.Pictures.Count));
     }
 
     [Fact]

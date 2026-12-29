@@ -314,29 +314,24 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
     public WindowCaptureFrame? Capture(CancellationToken cancellationToken, bool withText = false) =>
         TakePicture(cancellationToken, withText, heldTabs: null);
 
-    public WindowCaptureFrame? Recapture(Func<bool> heldTabs, CancellationToken cancellationToken) =>
-        TakePicture(cancellationToken, withText: false, heldTabs);
+    public WindowCaptureFrame? Recapture(Func<bool>? heldTabs, int width, int height,
+        CancellationToken cancellationToken) =>
+        TakePicture(cancellationToken, withText: false, heldTabs, (width, height));
 
-    private WindowCaptureFrame TakePicture(CancellationToken cancellationToken, bool withText, Func<bool>? heldTabs)
+    private WindowCaptureFrame TakePicture(CancellationToken cancellationToken, bool withText, Func<bool>? heldTabs,
+        (int Width, int Height)? size = null)
     {
         var (handle, rect, lastInput, source, sameTabs) = PictureFrontWindow(cancellationToken, heldTabs);
         using var picture = source;
-        var (targetWidth, targetHeight) = FrameSize(picture.Width, picture.Height);
+        var (targetWidth, targetHeight) = size ?? FrameSize(picture.Width, picture.Height);
 
         byte[] png;
         for (;;)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            using var target = new Bitmap(targetWidth, targetHeight, PixelFormat.Format32bppArgb);
-            using (var graphics = Graphics.FromImage(target))
-            {
-                graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                graphics.DrawImage(picture, 0, 0, targetWidth, targetHeight);
-            }
-            using var stream = new MemoryStream();
-            target.Save(stream, ImageFormat.Png);
-            png = stream.ToArray();
-            if (png.Length <= MaxCapturePngBytes) break;
+            png = ScaledPng(picture, targetWidth, targetHeight);
+            // A picture only compared with is never sent, so it keeps the size asked for.
+            if (size is not null || png.Length <= MaxCapturePngBytes) break;
             Array.Clear(png);
             targetWidth = (int)(targetWidth * 0.8);
             targetHeight = (int)(targetHeight * 0.8);
@@ -369,7 +364,29 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider, IWindowSyst
         var (width, height) = FrameSize(picture.Width, picture.Height);
         var words = TitleBar.Without(WindowsTextRecognizer.Read(picture, width, height, cancellationToken),
             TitleBarHeight(handle), rect.Bottom - rect.Top, height);
-        return (FrontFrame(handle, rect, width, height, [], lastInput, sameTabs), words);
+        var png = ScaledPng(picture, width, height);
+        try
+        {
+            return (FrontFrame(handle, rect, width, height, png, lastInput, sameTabs), words);
+        }
+        catch
+        {
+            Array.Clear(png);
+            throw;
+        }
+    }
+
+    private static byte[] ScaledPng(Bitmap picture, int width, int height)
+    {
+        using var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        using (var graphics = Graphics.FromImage(target))
+        {
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(picture, 0, 0, width, height);
+        }
+        using var stream = new MemoryStream();
+        target.Save(stream, ImageFormat.Png);
+        return stream.ToArray();
     }
 
     // The window's title bar in screen pixels from its top edge, or 0 when it has none. A menu below it is not part.
