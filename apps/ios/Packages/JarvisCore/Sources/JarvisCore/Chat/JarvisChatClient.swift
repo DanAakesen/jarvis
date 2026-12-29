@@ -107,7 +107,8 @@ public final class JarvisChatClient: Sendable {
         visualContext: ChatVisualContext? = nil,
         draftRevision: Int? = nil,
         submissionId: ChatSubmissionID? = nil,
-        homeBriefingRef: JarvisHomeBriefingRef? = nil
+        homeBriefingRef: JarvisHomeBriefingRef? = nil,
+        mailSelection: JarvisMailSelection? = nil
     ) async throws -> AsyncThrowingStream<ChatEvent, any Error> {
         try validateTurn(text: text, attachmentIds: attachmentIds, screenContext: screenContext)
         guard screenContext == nil || visualContext == nil else { throw JarvisChatClientError.invalidScreenContext }
@@ -119,7 +120,9 @@ public final class JarvisChatClient: Sendable {
             visualContext: visualContext,
             draftRevision: draftRevision,
             submissionId: submissionId?.rawValue,
-            homeBriefingRef: homeBriefingRef.map { SendTurnRequest.HomeRef(id: $0.id, revision: $0.revision) }
+            homeBriefingRef: homeBriefingRef.map { SendTurnRequest.HomeRef(id: $0.id, revision: $0.revision) },
+            mailSelection: mailSelection,
+            mailSurface: mailSelection == nil ? nil : "iphone"
         ))
         // Only a turn with a Home reference reads 400 and 503 bodies: they say why the server would not take it.
         let response = try await client.performChatStream(
@@ -135,6 +138,9 @@ public final class JarvisChatClient: Sendable {
                 if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
                 if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
                     throw JarvisChatClientError.draftAlreadySent(refusal)
+                }
+                if mailSelection != nil, Self.refusalCode(from: refused) == "mail_selection_unavailable" {
+                    throw JarvisChatClientError.mailSelectionUnavailable
                 }
             }
             if homeBriefingRef != nil,
@@ -816,6 +822,8 @@ private struct SendTurnRequest: Encodable {
     let draftRevision: Int?
     let submissionId: String?
     let homeBriefingRef: HomeRef?
+    let mailSelection: JarvisMailSelection?
+    let mailSurface: String?
 }
 
 private struct PiFailureBody: Decodable {

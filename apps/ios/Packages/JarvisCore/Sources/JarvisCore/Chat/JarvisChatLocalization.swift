@@ -207,6 +207,8 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case homeFollowUpUnsupported = "chat.homeFollowUp.unsupported"
     case homeFollowUpStaleReply = "chat.homeFollowUp.staleReply"
     case homeFollowUpUnavailableReply = "chat.homeFollowUp.unavailableReply"
+    case mailAskWaits = "chat.mail.waits"
+    case mailSelectionUnavailable = "chat.mail.selectionUnavailable"
     case pickKeptApart = "chat.pickKeptApart"
     case pickSignedOut = "chat.pickSignedOut"
     case pickConversationChanged = "chat.pickConversationChanged"

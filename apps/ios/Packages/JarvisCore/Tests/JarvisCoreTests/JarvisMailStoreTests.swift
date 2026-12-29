@@ -34,6 +34,7 @@ private actor FakeGmail: JarvisMailAdapter {
     private var account = "acct"
     private var dropNextSend = false
     private var isHoldingSend = false
+    private var isHoldingDetail = false
     private var nextUncertain = false
 
     func add(_ thread: String, _ messages: [Message]) {
@@ -63,6 +64,9 @@ private actor FakeGmail: JarvisMailAdapter {
     func dropSend() { dropNextSend = true }
     func holdSend() { isHoldingSend = true }
     func releaseSend() { isHoldingSend = false }
+    /// Holds the conversation load, not the read of one message's revision.
+    func holdDetail() { isHoldingDetail = true }
+    func releaseDetail() { isHoldingDetail = false }
     func failSends() { receipts = receipts.mapValues { _ in "failed" } }
     func switchAccount() { account = "other" }
     /// The next action reaches Gmail but its answer is uncertain.
@@ -152,7 +156,8 @@ private actor FakeGmail: JarvisMailAdapter {
         return try decode(JarvisMailDetail.self, body(threadId, value))
     }
 
-    func savedDetail(_ threadId: String) throws -> JarvisMailDetail {
+    func savedDetail(_ threadId: String) async throws -> JarvisMailDetail {
+        while isHoldingDetail { try await Task.sleep(for: .milliseconds(5)) }
         try online()
         guard let value = (savedCopy ?? conversations)[threadId] else {
             throw JarvisMailError(.notFound, message: "gone")
@@ -505,6 +510,26 @@ final class JarvisMailStoreTests: XCTestCase {
         await store.open(try row(store, "t2")).value
         let stale = await store.chatRequest(summarizing: shown)
         XCTAssertNil(stale)
+    }
+
+    func testSummarizeTappedWhileAReopenedConversationLoadsWaitsForItsReadMark() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        await store.open(try row(store, "t1")).value
+        await store.perform(.unread, on: ["t1"])?.value
+        store.closeConversation()
+        await gmail.holdDetail()
+        let opening = store.open(try row(store, "t1"))
+        let cached = try XCTUnwrap(store.conversation?.latest)
+        let asked = Task { await store.chatRequest(summarizing: cached) }
+        try await Task.sleep(for: .milliseconds(100))
+        await gmail.releaseDetail()
+        await opening.value
+        let request = await asked.value
+        let current = try await gmail.detail(threadId: "t1", messageId: "m1").messages.first?.revision
+        XCTAssertEqual(request?.selection.revision, current, "the revision the server holds after marking read")
+        XCTAssertFalse(store.conversation?.row.isUnread ?? true)
     }
 
     func testAReplyKeepsTypedTextAndSendsOnlyTheReviewedRevisionWithAWorkingCancel() async throws {

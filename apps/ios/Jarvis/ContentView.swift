@@ -668,8 +668,12 @@ struct ContentView: View {
                 await JarvisAppCache.invalidateAll(.calendar)
             }
         } else if destination == .mail, let mailStore = sessionDependencies.mailStore {
-            // Summarize stays unavailable until Chat can carry the exact mail selection (`onSummarize`).
-            JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink)
+            JarvisMailArea(store: mailStore, language: language, pendingLink: $mailLink) { request in
+                // A confirmation that arrives after Dan left Mail never pulls him into Chat.
+                guard navigation.currentDestination == .mail else { return }
+                chatTurnRecovery.askAboutMail(request, epoch: sessionEpoch)
+                navigate(to: .chat)
+            }
         } else if destination == .chat {
             JarvisChatScreen(
                 client: chatClient,

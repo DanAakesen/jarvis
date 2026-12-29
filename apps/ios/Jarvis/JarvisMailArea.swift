@@ -24,8 +24,8 @@ struct JarvisMailArea: View {
     let language: JarvisAppLanguage
     /// A `mailto:` link tapped in Jarvis, opened as a new mail once Mail is connected.
     @Binding var pendingLink: JarvisMailLink?
-    /// Sends the exact message to Chat; `nil` until Chat can carry a mail selection.
-    var onSummarize: ((JarvisMailChatRequest) -> Void)?
+    /// Hands the exact message Dan is reading to Chat.
+    let onSummarize: (JarvisMailChatRequest) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -51,7 +51,7 @@ struct JarvisMailArea: View {
                 .allowsHitTesting(!isOpen)
                 .accessibilityHidden(isOpen)
             if let conversation = store.conversation {
-                JarvisMailMessagePage(store: store, conversation: conversation, onSummarize: summarizeAction)
+                JarvisMailMessagePage(store: store, conversation: conversation, onSummarize: summarize)
                     .offset(x: backOffset)
                     .jarvisEdgeDrag(isEnabled: true, onChange: { backOffset = $0 }, onEnd: endBackDrag)
                     .accessibilityAction(.escape) { store.closeConversation() }
@@ -119,12 +119,9 @@ struct JarvisMailArea: View {
         }
     }
 
-    private var summarizeAction: ((JarvisMailMessage) -> Void)? {
-        guard let onSummarize else { return nil }
-        return { message in
-            Task {
-                if let request = await store.chatRequest(summarizing: message) { onSummarize(request) }
-            }
+    private func summarize(_ message: JarvisMailMessage) {
+        Task {
+            if let request = await store.chatRequest(summarizing: message) { onSummarize(request) }
         }
     }
 

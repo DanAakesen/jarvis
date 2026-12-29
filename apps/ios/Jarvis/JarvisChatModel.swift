@@ -193,20 +193,36 @@ struct PendingDispatchedSubmission {
     }
 
     /// The same request with one more file, for a file picked for a kept request. A request with another file is a
-    /// different message, so it is a new press; it still continues the same Home message.
+    /// different message, so it is a new press; it still continues the same Home message or asks about the same email.
     func adding(_ attachment: PendingChatAttachment) -> PendingDispatchedSubmission {
         PendingDispatchedSubmission(
             sessionID: sessionID, text: text, attachments: attachments + [attachment],
             uploadedAttachmentIDs: uploadedAttachmentIDs, visualFrame: visualFrame,
             draftRevision: draftRevision, priorServerMessageIDs: priorServerMessageIDs,
             failureMessage: failureMessage,
-            press: press?.homeFollowUp.map { ChatHeldPress.begin(homeFollowUp: $0) }
+            press: press?.renewed()
         )
     }
 }
 
 typealias JarvisBackgroundTaskLease = ChatBackgroundTaskLease
 typealias JarvisChatTurnRecoveryStore = ChatTurnRecoveryStore<PendingDispatchedSubmission>
+
+extension ChatTurnRecoveryStore where PendingPayload == PendingDispatchedSubmission {
+    /// Mail's Summarize, kept here rather than in Chat's single hand-off, so a second tap before Chat takes the first
+    /// never replaces it. Each tap is a request of its own, with its email and a new press id, that Chat sends once it
+    /// is free: never into a running reply, the composer or the shared draft. Nil for another account session.
+    @discardableResult
+    func askAboutMail(_ request: JarvisMailChatRequest, epoch: Int) -> UUID? {
+        guard ChatSteeringContinuationPolicy.keptRequestIsSendable(text: request.words) else { return nil }
+        return keepRequest(PendingDispatchedSubmission(
+            sessionID: nil, text: request.words, attachments: [], visualFrame: nil, draftRevision: nil,
+            priorServerMessageIDs: [],
+            failureMessage: JarvisChatLocalization.string(.mailAskWaits, language: .en),
+            press: .begin(mailSelection: request.selection)
+        ), epoch: epoch, sendsWhenIdle: true)
+    }
+}
 
 extension ChatBackgroundTaskLease {
     func install(_ identifier: UIBackgroundTaskIdentifier) {
@@ -259,7 +275,12 @@ final class JarvisChatModel: ObservableObject {
     }
     @Published var isLoading = true
     @Published private(set) var isReadyForHandoff = false {
-        didSet { if isReadyForHandoff { sendArmedHomeFollowUpIfIdle() } }
+        didSet {
+            if isReadyForHandoff {
+                sendArmedHomeFollowUpIfIdle()
+                sendWaitingRequestIfIdle()
+            }
+        }
     }
     @Published var isLoadingOlder = false
     @Published var isSending = false
@@ -1608,6 +1629,23 @@ final class JarvisChatModel: ObservableObject {
         keepHandoffRequest(text, visualFrame: visualFrame, voicePress: nil) != nil
     }
 
+    /// Only a loaded Chat on screen with no running, unaccepted or unconfirmed turn takes a waiting request, and the
+    /// take removes it, so it never goes twice.
+    private func sendWaitingRequest() {
+        guard isSessionValid, !lifecycle.isObservationSuspended, isReadyForHandoff, !lifecycle.isSending,
+              !hasActiveSharedPreAckSubmission, !hasPendingDispatchedSubmission,
+              let next = turnRecovery?.takeWaitingRequest(epoch: sessionEpoch) else { return }
+        refreshKeptRequests()
+        startTurn(text: next.text, attachments: next.attachments, visualFrame: nil, draftRevision: nil,
+                  press: next.press, targetSessionID: next.sessionID)
+    }
+
+    /// Deferred, so a send never starts in the middle of the state change that reported the reply's end.
+    private func sendWaitingRequestIfIdle() {
+        guard currentKeptRequests.contains(where: \.sendsWhenIdle) else { return }
+        Task { @MainActor [weak self] in self?.sendWaitingRequest() }
+    }
+
     /// Who this Chat is, taken at the moment a call is started from it: the signed-in session and this conversation.
     /// Nil when the session is not usable or no conversation exists yet, so nothing is ever inferred later.
     func voiceLaunchOrigin() -> VoiceHeldPress.LaunchOrigin? {
@@ -1796,6 +1834,8 @@ final class JarvisChatModel: ObservableObject {
     /// request is never refused, so it always waits for the reply to end.
     var canRetryFailedTurn: Bool {
         guard isSessionValid, let turn = retryCandidate, !hasActiveSharedPreAckSubmission else { return false }
+        // A waiting question sends itself once Chat is free; sending it earlier could open a second conversation.
+        if retryCandidateIsKept, keptRequests.first?.sendsWhenIdle == true { return false }
         if retryCandidateIsKept, !ChatSteeringContinuationPolicy.keptRequestIsSendable(text: turn.text) { return false }
         return retryAvailability(for: turn) != .afterReplyEnds
     }
@@ -2449,7 +2489,7 @@ final class JarvisChatModel: ObservableObject {
         intent: ChatSteeringContinuationPolicy.FollowUpIntent,
         press: ChatHeldPress? = nil
     ) -> ChatFailedRequestPlacement {
-        if intent == .newTurnAfterRunningTurn, failedTurn == nil {
+        if intent == .newTurnAfterRunningTurn, failedTurn == nil, press?.mailSelection == nil {
             var failed = FailedTurn(text: text, attachments: attachments, visualFrame: visualFrame)
             failed.restoredDraftRevision = restoreDraftIfUntouched(PendingDispatchedSubmission(
                 sessionID: sessionID,
@@ -2465,9 +2505,10 @@ final class JarvisChatModel: ObservableObject {
             failedTurn = failed
             return failed.restoredDraftRevision == nil ? .keptApart : .backInComposer
         }
-        // A request that carried a live frame stays a whole request of its own, so its frame is never dropped.
+        // A request that carried a live frame or asks about an email stays a whole request of its own, so neither is
+        // ever dropped.
         let placement: ChatFailedRequestPlacement
-        if visualFrame != nil {
+        if visualFrame != nil || press?.mailSelection != nil {
             placement = .keptApart
         } else {
             placement = ChatSteeringContinuationPolicy.failedFollowUpPlacement(
@@ -2860,6 +2901,7 @@ final class JarvisChatModel: ObservableObject {
             needsPostLoadResumeRecovery = false
         }
         sendArmedHomeFollowUpIfIdle()
+        sendWaitingRequestIfIdle()
     }
 
     func suspendObservation() {
@@ -2891,6 +2933,7 @@ final class JarvisChatModel: ObservableObject {
         syncSharedSubmissionState()
         refreshKeptRequests()
         sendArmedHomeFollowUpIfIdle()
+        sendWaitingRequestIfIdle()
     }
 
     private func handleSessionInvalidation(authFailure: Bool = false) {
@@ -3023,7 +3066,10 @@ final class JarvisChatModel: ObservableObject {
         let cancelAvailable = lifecycle.activeMessageID != nil
         if canCancel != cancelAvailable { canCancel = cancelAvailable }
         syncSharedSubmissionState()
-        if !sending { sendArmedHomeFollowUpIfIdle() }
+        if !sending {
+            sendArmedHomeFollowUpIfIdle()
+            sendWaitingRequestIfIdle()
+        }
     }
 
     private func beginSendHandoffBackgroundTask() {
@@ -3457,7 +3503,8 @@ final class JarvisChatModel: ObservableObject {
                 visualContext: visualContext,
                 draftRevision: sentRevision,
                 submissionId: held.id,
-                homeBriefingRef: held.homeFollowUp?.ref
+                homeBriefingRef: held.homeFollowUp?.ref,
+                mailSelection: held.mailSelection
             )
             try await consume(
                 events,
@@ -3684,6 +3731,10 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
+            if retry.press?.mailSelection != nil {
+                keepMailQuestion(undispatched)
+                return
+            }
             // Restoring is only allowed while the composer is untouched, so a newer draft is never consumed or replaced.
             // A 409 alone never queues anything, and neither does the lookup that shows the running reply: only the
             // server's typed busy confirmation for this exact session and submission, under the shared idempotency key,
@@ -3823,6 +3874,10 @@ final class JarvisChatModel: ObservableObject {
             }
             let ownsFailure = turnRecovery?.finishPreAckSubmission(id: submissionRegistrationID, epoch: sessionEpoch) ?? true
             guard ownsFailure else { return }
+            if retry.press?.mailSelection != nil {
+                keepMailQuestion(undispatched)
+                return
+            }
             var failed = retry
             failed.restoredDraftRevision = restoreDraftIfUntouched(undispatched)
             dismissTurnNotice()
@@ -3834,6 +3889,14 @@ final class JarvisChatModel: ObservableObject {
             finishActivePreAckSubmission(id: submissionRegistrationID)
             await resolveUnconfirmedTurn(turn, shouldDiscoverActive: false)
         }
+    }
+
+    /// A question about an email that did not go waits apart, with its email and the reason, where a rebuilt screen
+    /// still finds it, until Retry or Dismiss. It is never restored to the composer.
+    private func keepMailQuestion(_ request: PendingDispatchedSubmission) {
+        dismissTurnNotice()
+        actionError = nil
+        keepRequest(request)
     }
 
     /// The server refused this request because that revision of the shared draft was already sent (`draft_already_sent`),
@@ -4145,9 +4208,10 @@ final class JarvisChatModel: ObservableObject {
     }
 
     /// Restores an unconfirmed turn into the composer only when the owner has not typed a newer draft or added
-    /// attachments on either the original model or a recreated model after tab switches.
+    /// attachments on either the original model or a recreated model after tab switches. A question about an email never
+    /// goes back: in the composer it would be a shared draft, or a Steer, without its email.
     private func restoreDraftIfUntouched(_ pending: PendingDispatchedSubmission) -> UUID? {
-        guard pendingAttachments.isEmpty else { return nil }
+        guard pendingAttachments.isEmpty, pending.press?.mailSelection == nil else { return nil }
         if let revision = pending.draftRevision,
            composerDraft.value.restore(pending.text, revision: revision) {
             pendingAttachments = pending.attachments
@@ -4734,6 +4798,7 @@ final class JarvisChatModel: ObservableObject {
             case .homeFollowUpRefused(.stale): chatCopy(.homeFollowUpStale)
             case .homeFollowUpRefused(.unavailable): chatCopy(.homeFollowUpUnavailable)
             case .homeFollowUpRefused(.unsupported): chatCopy(.homeFollowUpUnsupported)
+            case .mailSelectionUnavailable: chatCopy(.mailSelectionUnavailable)
             default: chatCopy(.errTurn)
             }
         } else if let error = error as? JarvisNowFeedClientError,

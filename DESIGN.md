@@ -74,6 +74,8 @@ Swiping right toggles Read/Unread from 72 pt. Swiping left archives from 72 pt a
 
 A conversation opens over the list and follows a swipe from the left edge back. Earlier messages are folded, the newest is open; remote images are never loaded. Dan's own opening of an unread conversation marks it read once; a manual Mark unread stays.
 
+**Summarize** hands the message Dan is reading, by account, conversation, message and confirmed revision, to the one Chat; no mail text is copied into a prompt or the composer, and an unsent Chat draft stays.
+
 Compose, reply and forward open a full sheet that saves to Gmail drafts. **Review and send** shows exactly what will be sent; Send shows a countdown with Undo. An unconfirmed send is named as unconfirmed, with Retry (same request, never a duplicate) or Check. Offline, saved mail stays readable and changes are refused with a short explanation.
 
 ## Gate, first run and notifications (iPhone)

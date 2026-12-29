@@ -11,12 +11,12 @@ private enum JarvisMailMessageMetrics {
     static let skeletonShort: CGFloat = 140
 }
 
-/// One conversation: earlier messages folded, the newest open, attachments and Reply with Jarvis.
+/// One conversation: earlier messages folded, the newest open, attachments, Reply with Jarvis and Summarize.
 /// Remote images are never loaded; the service sends plain text.
 struct JarvisMailMessagePage: View {
     let store: JarvisMailStore
     let conversation: JarvisMailConversation
-    let onSummarize: ((JarvisMailMessage) -> Void)?
+    let onSummarize: (JarvisMailMessage) -> Void
 
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -172,11 +172,8 @@ struct JarvisMailMessagePage: View {
                     JarvisChip(title: "Reply with Jarvis", systemImage: "sparkles", identifier: "mail.replyWithJarvis") {
                         store.reply(.reply, to: message, suggest: true)
                     }
-                    // Hidden until Chat can take the exact message.
-                    if let onSummarize {
-                        JarvisChip(title: "Summarize", identifier: "mail.summarize") { onSummarize(message) }
-                            .disabled(store.isPreparingChat)
-                    }
+                    JarvisChip(title: "Summarize", identifier: "mail.summarize") { onSummarize(message) }
+                        .disabled(store.isPreparingChat)
                 }
                 .padding(.horizontal, JarvisMailMessageMetrics.inset)
                 .padding(.top, theme.spacing.medium)

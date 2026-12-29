@@ -133,6 +133,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var detailOrder: [String] = []
     @ObservationIgnored private var markedOpening: UUID?
     @ObservationIgnored private var readIntents: [String: Int] = [:]
+    /// The load of the open conversation, including its read mark.
+    @ObservationIgnored private var loading: Task<Void, Never>?
     @ObservationIgnored var heldComposers: [String: JarvisMailComposer] = [:]
     /// The compose each send came from, by send id, so it is let go once Gmail has sent it.
     @ObservationIgnored var watchedSends: [String: JarvisMailComposer] = [:]
@@ -735,7 +737,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                                           isLoading: true, error: nil, expanded: [])
         if let latest = next.latest { next.expanded = [latest.messageId] }
         conversation = next
-        return Task { await load(opening) }
+        let task = Task { await load(opening) }
+        loading = task
+        return task
     }
 
     @discardableResult
@@ -743,7 +747,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         guard let current = conversation else { return nil }
         conversation?.error = nil
         conversation?.isLoading = true
-        return Task { await load(current.id) }
+        let task = Task { await load(current.id) }
+        loading = task
+        return task
     }
 
     public func closeConversation() {
@@ -873,6 +879,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         isPreparingChat = true
         defer { isPreparingChat = false }
         let run = generation
+        // Cached messages show before the opening has loaded and marked the mail read, which changes the revision.
+        await loading?.value
         await chains[message.threadId]?.value
         do {
             let revision = try await adapter.currentRevision(threadId: message.threadId, messageId: message.messageId)
