@@ -812,11 +812,13 @@ struct ContentView: View {
         !fixtureMode && scenePhase == .active && !backgroundPaused && appliedSessionEpoch == sessionEpoch
     }
 
-    /// Reads the pages Dan opens next, one at a time and behind the page on screen, so they open on their content.
-    /// Reads only: nothing is marked, sent or downloaded, and a page opened meanwhile reuses the same read.
+    /// Reads the pages Dan opens next, behind the page on screen, so they open on their content. Reads only: nothing is
+    /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The three run independently, so a
+    /// slow service never holds back the others; leaving the foreground or locking cancels them.
     private func warmUp() async {
         // The launch page draws and starts its own reads first.
         do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        guard !JarvisComposition.accountAccessSuspended else { return }
         await JarvisAppCache.bindIfNeeded()
         let epoch = sessionEpoch
         let chat = sessionDependencies.chatPage.model(epoch: epoch) {
@@ -825,11 +827,12 @@ struct ContentView: View {
                 turnRecovery: chatTurnRecovery, sessionEpoch: epoch, onHomeFollowUpRefused: rereadHomeBriefing
             )
         }
-        await chat.prepareForDisplay()
-        guard !Task.isCancelled else { return }
-        await sessionDependencies.calendarModel(epoch: epoch, language: language).prepareForDisplay()
-        guard !Task.isCancelled else { return }
-        await sessionDependencies.mailStore?.prepareForDisplay()
+        let calendar = sessionDependencies.calendarModel(epoch: epoch, language: language)
+        let mail = sessionDependencies.mailStore
+        async let chatRead: Void = chat.prepareForDisplay()
+        async let calendarRead: Void = calendar.prepareForDisplay()
+        async let mailRead: Void? = mail?.prepareForDisplay()
+        _ = await (chatRead, calendarRead, mailRead)
         guard !Task.isCancelled else { return }
         sessionDependencies.warmedEpoch = epoch
     }
@@ -1332,9 +1335,6 @@ struct ContentView: View {
                 source: chatClient.map(JarvisBackendCalendarSource.init(client:)), language: language,
                 calendar: JarvisHealthSyncWindow.calendar, onChanged: { await JarvisAppCache.invalidateAll(.calendar) }
             )
-#if DEBUG && targetEnvironment(simulator)
-            model.applyLaunchMode(ProcessInfo.processInfo.arguments)
-#endif
             calendar = (epoch, language, model)
             return model
         }
