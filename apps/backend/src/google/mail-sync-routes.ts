@@ -5,7 +5,7 @@ import { mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSync
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { bindMailbox, check, cursor, digest, fault, MailFault, MiB, resume } from './mail-session.js';
-import { message } from './mail-read.js';
+import { message, unreadIn } from './mail-read.js';
 import { bytes, parts } from './mail-mime.js';
 import type { createCooldown, Quota } from './mail-throttle.js';
 import type { MailStore } from './mail-store.js';
@@ -73,6 +73,7 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     const stale = !current.recentReady || current.phase === 'recovering' || current.phase === 'error' || current.phase === 'reconnect';
     let page: ThreadPage;
     let unsupported: string[] = [];
+    let unreadOnly = false;
     // Exhaustive only when the mirror is whole and current, every term was applied and the mirror can answer each term.
     // Free text reads a bounded set of body words per thread, and an attachment filter needs the bodies, so neither is proof of "no more".
     let answerable = true;
@@ -82,12 +83,17 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     } else {
       const parsed = folderQuery(q, at);
       unsupported = parsed.unsupported;
-      const { terms, hasAttachment } = parsed.query;
+      const { terms, hasAttachment, labels } = parsed.query;
+      unreadOnly = labels.includes('UNREAD');
       answerable = !terms.some(t => t.kind === 'x');
       if (answerable && (hasAttachment !== undefined || terms.some(t => t.kind === 'a'))) answerable = (await store.counts(account)).bodiesUnavailable === 0;
       page = await store.threads(account, parsed.query);
     }
-    return { items: page.items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
+    // A row is unread only for a message in this folder; an unread view drops the rows that have none.
+    const unread = await store.unreadLabels(account, page.items.filter(t => t.unread).map(t => t.threadId));
+    const items = page.items.map(t => t.unread ? { ...t, unread: unreadIn(unread.get(t.threadId) ?? [], q.folder, q.labelId) } : t)
+      .filter(t => !unreadOnly || t.unread);
+    return { items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
       syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
       source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
   };
