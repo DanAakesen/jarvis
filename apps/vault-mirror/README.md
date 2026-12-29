@@ -118,12 +118,12 @@ reports `upload-failed`, keeps it pending and restores the previous bytes, so a
 later run compares against Obsidian's content and retries under every guard and
 limit; a write that did land arrives with the next pull.
 
-Only the run's planned notes may change on the server, but the CLI sends every
-difference in the working copy, and it keys files and folders by composed (NFC)
-name, reading only one folder per name. Before an upload the runner therefore
-leaves it one file per name, at its composed path: the server's own copy
-(downloaded into a throwaway copy of the CLI state) of every other note that
-differs or is missing, and none for a note the server does not have. It also
+The runner tries to change only its planned notes on the server, but the CLI
+sends every difference in the working copy, and it keys files and folders by
+composed (NFC) name, reading only one folder per name. Before an upload the
+runner therefore leaves it one file per name, at its composed path: the server's
+own copy (downloaded into a throwaway copy of the CLI state) of every other note
+that differs or is missing, and none for a note the server does not have. It also
 recreates the server folders that the files-only state archive cannot keep, and
 puts its copy back afterwards. If the download fails, nothing is sent.
 A pending write that an earlier version left applied in the working copy is
@@ -143,8 +143,11 @@ Obsidian edit is reconciled from current content, which replaces the old intent.
 One case cannot be told apart: restoring the old content in Obsidian after an
 upload landed unacknowledged, but before the next run, leaves the same evidence
 as saving the note unchanged after a lost upload, and the retry re-applies the
-change (#2934). A restore that reaches the server between a run's pull and its
-upload is overwritten too. Retries and upload checks find a file by its NFC
+change (#2934). Nothing protects an Obsidian change that reaches the server
+between a run's pull and the end of its upload: a save that ends with the old
+text can be overwritten, an older version can be merged with the new one, and a
+deleted note put back with the same text while that upload is still open is
+deleted again by the next run. Retries and upload checks find a file by its NFC
 identity and keep its on-disk spelling. Skipped notes, such as two spellings of
 one note or of a folder it needs, stay pending. Fresh state suppresses all
 Obsidian writes even when configured `on`.
@@ -158,7 +161,8 @@ explicit invalid/expired-token output are classified as `auth`. Transient Key
 Vault or GitHub errors, timeouts and network failures remain failed outcomes
 for the next scheduled retry. Windows-invalid names are counted skips. Upload
 verification checks only the paths applied by that run, so an unrelated remote
-edit downloaded by bidirectional sync does not create a false upload failure.
+edit downloaded by bidirectional sync does not create a false upload failure,
+and an unplanned change the upload made is not detected.
 
 The container can be smoke-tested locally with:
 
@@ -344,21 +348,24 @@ server's own record in `pending_files` of a copy of `state.db` and runs
 `pull-only` there. Both use the pinned version's schema; the run fails
 `pull-failed` if they cannot be used.
 
-One change cannot be held back. The CLI keys local files in composed (NFC) form,
-so any upload deletes a name the server holds decomposed (NFD), even with
-`VAULT_MIRROR_MAX_DELETES` 0, and re-creates it composed unless the server also
-holds that spelling. Its only exclusion matches folders, not files, and a
-skipped folder is sent by the next upload that includes it.
+Among names present at a run's pull, one change cannot be held back. The CLI keys
+local files in composed (NFC) form, so any upload deletes a name the server holds
+decomposed (NFD), even with `VAULT_MIRROR_MAX_DELETES` 0, and re-creates it
+composed unless the server also holds that spelling. Its only exclusion matches
+folders, not files, and a skipped folder is sent by the next upload that includes
+it.
 
-A name the server holds in both spellings is a path collision: neither text is
-written to Git or Obsidian, and only the composed copy is shown to an upload, so
-its text is unchanged. The upload still removes the decomposed note, whose text
-then remains only in Obsidian's version history (and in the runner's copy when
-the pull kept both files). Any run whose upload removed or re-spelled a note it
-did not plan to change lists it with the conflicts. A file and a folder whose
-names differ only in form stop the pull itself (`pull-failed`), as before. The
-production job has
-run these interactions against the live service since 20 October 2026 (environment
+A name the server holds in both spellings at the pull is a path collision:
+neither text is written to Git or Obsidian, and only the composed copy is shown
+to the upload, so its text is unchanged. The upload still removes the decomposed
+note. The runner keeps that text only when the pull kept both files; otherwise
+neither the runner nor Git has it. Obsidian documents version history, which has
+not been checked for this vault. A second spelling that arrives after the pull
+gets none of this: the upload can replace the composed text with it in a run that
+reports `ok`. A run lists the notes present at its pull that its upload removed
+or re-spelled without planning to. A file and a folder whose names differ only in
+form stop the pull itself (`pull-failed`), as before. The production job has run
+these interactions against the live service since 20 October 2026 (environment
 authentication, setup, pull-only mode) and, since 22 October 2026, the upload
 with the bidirectional mode switch.
 Delivery of an upload to a second device and the timeout recovery path are not
