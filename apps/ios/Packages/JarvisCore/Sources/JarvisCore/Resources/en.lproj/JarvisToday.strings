@@ -117,7 +117,6 @@
 "today.activity.includedInActive" = "Included in active burn";
 "today.activity.viewWorkout" = "View workout";
 "today.activity.noWorkoutToday" = "No workout today";
-"today.briefing.openHealth" = "Open Health Briefing";
 "today.notAvailable" = "Not available";
 "today.couldNotLoadNamed" = "Could not load %@";
 "today.noOpenTasks.message" = "Tasks you add show up here, with or without a date.";
@@ -163,12 +162,11 @@
 "today.briefing.position" = "%@ of %@";
 "today.briefing.previous" = "Previous message";
 "today.briefing.next" = "Next message";
-"today.briefing.pause" = "Pause messages";
-"today.briefing.play" = "Play messages";
 "today.briefing.continueChat" = "Continue in Chat";
-"today.briefing.helpful" = "Helpful";
-"today.briefing.notHelpful" = "Not helpful";
-"today.briefing.dismiss" = "Dismiss this message";
+"today.briefing.seen.mark" = "Mark as seen";
+"today.briefing.seen.saving" = "Marking as seen";
+"today.briefing.seen.done" = "Seen";
+"today.briefing.seen.retry" = "Not saved. Mark as seen again";
 "today.briefing.notice.changed" = "Not saved. A newer version of that message is available. Showing the latest.";
 "today.briefing.notice.saveFailed" = "Could not save that. Try again.";
 "today.briefing.notice.busy" = "Jarvis is limiting requests. Try again shortly.";

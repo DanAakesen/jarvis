@@ -3356,8 +3356,6 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let transport = OwnerFakeTransport([
             ("GET", "/api/home/briefing", 200, homeBriefingJSON(count: 3, expired: 2)),
             ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
-            ("POST", "/api/home/briefing/i0/feedback", 200, homeBriefingJSON(count: 3, generatedAt: "2027-01-15T08:30:00Z")),
-            ("GET", "/api/home/briefing/status", 200, homeStatusJSON()),
         ])
         let store = sharedBriefingStore()
         let model = try homeModel(transport, store: store)
@@ -3369,8 +3367,8 @@ final class JarvisOwnerControlsTests: XCTestCase {
         let reads = await briefingReads(transport)
         XCTAssertEqual(reads, 1, "opening the page after a fresh read sends no second briefing read")
 
-        await store.act(.dismiss, on: "i0")
-        XCTAssertEqual(model.messageCount, 2, "a dismissal made on Home is seen here at once")
+        store.accept(try XCTUnwrap(JarvisHomeBriefing.decode(homeBriefingJSON(count: 2, generatedAt: "2027-01-15T08:30:00Z"))))
+        XCTAssertEqual(model.messageCount, 2, "a change to Home's copy is seen here at once")
         XCTAssertEqual(model.briefingGeneratedAt, store.generatedAt)
         let after = await briefingReads(transport)
         XCTAssertEqual(after, 1, "no read is sent to learn what the store already knows")

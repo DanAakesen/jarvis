@@ -1,10 +1,9 @@
 import Foundation
 
-/// A briefing that never touches a server, for the fixture and UI-test builds of Home. It answers reads and feedback
-/// like the backend: a vote changes the revision and stores the vote, a dismissal removes the message.
+/// A briefing that never touches a server, for the fixture and UI-test builds of Home. It answers reads and receipts
+/// like the backend.
 public actor JarvisHomeBriefingFixtureReader: JarvisHomeBriefingReading {
     private var briefing: JarvisHomeBriefing
-    private var counter = 1
 
     public init(now: Date, state: JarvisHomeBriefing.State = .ready) {
         briefing = Self.make(now: now, state: state)
@@ -15,7 +14,7 @@ public actor JarvisHomeBriefingFixtureReader: JarvisHomeBriefingReading {
         func item(_ id: String, _ headline: String, _ body: String, _ highlights: [String], hours: Double) -> JarvisHomeBriefingItem {
             JarvisHomeBriefingItem(
                 id: id, revision: "\(id)-1", headline: headline, body: body, highlights: highlights,
-                expiresAt: now.addingTimeInterval(hours * 3_600)
+                expiresAt: now.addingTimeInterval(hours * 3_600), seen: false
             )
         }
         return JarvisHomeBriefing(state: .ready, generatedAt: now, items: [
@@ -37,31 +36,5 @@ public actor JarvisHomeBriefingFixtureReader: JarvisHomeBriefingReading {
 
     public func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing {
         briefing.items.contains { $0.id == id && $0.revision == expectedRevision } ? .recorded : .stale
-    }
-
-    public func send(
-        _ action: JarvisHomeBriefingAction, id: String, expectedRevision: String
-    ) async throws -> JarvisHomeBriefingClient.Writing {
-        guard let item = briefing.items.first(where: { $0.id == id }), item.revision == expectedRevision else {
-            return .stale(current: briefing)
-        }
-        counter += 1
-        var items = briefing.items
-        switch action {
-        case .dismiss:
-            items.removeAll { $0.id == id }
-        case .up, .down:
-            let vote: JarvisHomeBriefingItem.Feedback = action == .up ? .up : .down
-            items = items.map {
-                $0.id == id
-                    ? JarvisHomeBriefingItem(
-                        id: $0.id, revision: "\($0.id)-\(counter)", headline: $0.headline, body: $0.body,
-                        highlights: $0.highlights, expiresAt: $0.expiresAt, feedback: vote
-                    )
-                    : $0
-            }
-        }
-        briefing = JarvisHomeBriefing(state: items.isEmpty ? .empty : .ready, generatedAt: briefing.generatedAt, items: items)
-        return .briefing(briefing)
     }
 }

@@ -333,9 +333,7 @@ struct JarvisTodayScreen: View {
         JarvisHomeBriefingPanel(
             store: model.briefing,
             language: language,
-            holdsMessage: holdsBriefingMessage,
             onRetry: { Task { await model.briefing.reload() } },
-            openHealth: { onOpenHealth(.overview) },
             onContinueInChat: continueInChat
         )
     }
@@ -348,13 +346,6 @@ struct JarvisTodayScreen: View {
         onChat(JarvisChatHandoff(text: words, homeFollowUp: ChatHomeFollowUp(ref: item.ref, headline: item.headline)))
     }
 
-    /// Something else on Home has Dan's attention, so the briefing keeps the message he was reading. Covers from
-    /// above (search, More, workspace sheets) reach the card through `jarvisComposerCovered`.
-    private var holdsBriefingMessage: Bool {
-        sheet != nil || pendingPinDeletion != nil || taskCompletionFailed || composerFocused || canSend
-            || dictation.isListening || dictation.isTranscribing || capture.isBusy || voiceModel?.isMinimized == true
-    }
-
     /// The Home message a Live call opened from here is for: the one Dan has selected on the card, only while the card is
     /// shown and the message is true now. A card he hid, an expired message and a read that failed offer nothing, so the
     /// call is a plain one. Its id and revision go to Live; its text never does.
@@ -365,14 +356,11 @@ struct JarvisTodayScreen: View {
     }
 
     /// Voice from Home. The message is staged just before Voice opens; only a call that is about to start in Live takes
-    /// it, and the root clears it when the navigation is refused. A call that takes it has used the message; a refusal
-    /// reads the briefing again.
+    /// it, and the root clears it when the navigation is refused. A refusal reads the briefing again. Talking about a
+    /// message does not mark it seen.
     private func openVoice() {
         let briefing = model.briefing
-        // A press just after a turn talks about the message he was reading.
-        briefing.settleRecentTurn()
-        let ref = briefingToDiscuss
-        voiceModel?.stageHomeBriefing(ref, onUsed: { if let ref { briefing.markSeen(ref) } }) {
+        voiceModel?.stageHomeBriefing(briefingToDiscuss) {
             Task { await briefing.reloadAfterRefusal() }
         }
         onVoice()

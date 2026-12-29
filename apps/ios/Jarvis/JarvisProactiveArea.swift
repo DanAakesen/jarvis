@@ -1222,9 +1222,6 @@ struct JarvisProactiveArea: View {
 
     private func openItem(_ item: JarvisProactiveItem) {
         expandedID = item.id
-        if item.state == .new {
-            Task { await perform(.seen, on: item) }
-        }
     }
 
     private func sendFeedback(_ action: JarvisProactiveItemAction, on item: JarvisProactiveItem) async {

@@ -91,8 +91,8 @@ public struct JarvisHomeBriefingRefusal {
 
 /// The one iPhone holder of the Home briefing. The Home card, the Lock Screen widget and the tap from the widget all
 /// read and change this store; nothing else asks the backend for the briefing. It reads `GET /home/briefing` only
-/// when its copy is old, records a vote or a dismissal through the feedback endpoint, and never asks for a new
-/// briefing or calls a model. It follows the Windows store (`apps/windows/src/home/briefing-store.mjs`).
+/// when its copy is old, records that Dan saw a message only when he says so with the eye, and never asks for a new
+/// briefing or calls a model.
 @MainActor @Observable
 public final class JarvisHomeBriefingStore {
     public enum Failure: Equatable, Sendable {
@@ -104,7 +104,7 @@ public final class JarvisHomeBriefingStore {
 
     /// A line the card says once about what just happened.
     public enum Notice: Equatable, Sendable {
-        /// A vote or dismissal was refused because the message changed; the latest is shown.
+        /// The message changed before it could be marked seen; the latest is read.
         case changed
         case saveFailed
         case busy
@@ -113,6 +113,17 @@ public final class JarvisHomeBriefingStore {
         case latest
         /// The message the Lock Screen showed has expired, been dismissed or replaced.
         case gone
+    }
+
+    /// What the eye says about one revision of a message.
+    public enum SeenState: Equatable, Sendable {
+        case unseen
+        /// The receipt is on its way.
+        case saving
+        /// The server has confirmed it.
+        case seen
+        /// Not saved. The eye sends it again, and so does the next successful read.
+        case failed
     }
 
     /// What the card draws.
@@ -130,21 +141,17 @@ public final class JarvisHomeBriefingStore {
     public static let freshWithItems: TimeInterval = 300
     public static let freshWithoutItems: TimeInterval = 60
     public static let freshAfterFailure: TimeInterval = 30
-    static let rememberedGone = 200
-    /// A press this soon after an automatic turn was meant for the message that was there before.
-    public static let settleWindow: TimeInterval = 1
+    static let rememberedSeen = 50
+    /// A read that answers this soon after Home appears is part of arriving.
+    static let arrivalWindow: TimeInterval = 1
 
     /// Live messages in the order the server sent them.
     public private(set) var items: [JarvisHomeBriefingItem] = []
     public private(set) var server: JarvisHomeBriefing.State?
     public private(set) var failure: Failure?
     public private(set) var isLoading = false
-    public private(set) var pending: Set<String> = []
     public private(set) var notice: Notice?
     public private(set) var selectedID: String?
-    /// What Dan last chose with pause or play; nil is the default, where messages turn unless motion is off.
-    public private(set) var turnChoice: Bool?
-    @ObservationIgnored private var lastTurn: (from: String, at: Date)?
     public private(set) var isConnected = false
     /// The server's own time of the briefing held, so an older answer never replaces a newer one.
     public private(set) var generatedAt: Date?
@@ -163,14 +170,13 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private var checkedAt: Date?
     /// The host refused a follow-up from this copy; the next usable answer of the server clears it.
     @ObservationIgnored private var isOutdated = false
-    @ObservationIgnored private var gone: [String] = []
     @ObservationIgnored private var epoch = 0
     @ObservationIgnored private var inflight: Task<Void, Never>?
     @ObservationIgnored private var expiry: Task<Void, Never>?
     /// The one read after the last message expired. It waits for the freshness window and for any wait the server named.
     @ObservationIgnored private var recovery: Task<Void, Never>?
-    /// No read is sent before this instant: the server named a wait (Retry-After) on a read or a vote. Observed so the
-    /// card can say it and enable Retry again when the wait is over (`holdRelease` clears it).
+    /// No read is sent before this instant: the server named a wait (Retry-After) on a read or a receipt. Observed so
+    /// the card can say it and enable Retry again when the wait is over (`holdRelease` clears it).
     public private(set) var holdUntil: Date?
     @ObservationIgnored private var holdRelease: Task<Void, Never>?
     /// True while the automatic read after an expiry or a wait is in flight. A wait the server names on that read is
@@ -186,7 +192,6 @@ public final class JarvisHomeBriefingStore {
     @ObservationIgnored private var expiredUnderWait = false
     /// Counts the answers of the server that reached the store, so a tap can tell that one arrived after it began.
     @ObservationIgnored private var confirmations = 0
-    @ObservationIgnored private var voteWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var deferredFocus: DeferredFocus?
 
     /// A widget tap that arrived before an account was connected. It is applied to the account that connects within
@@ -203,10 +208,16 @@ public final class JarvisHomeBriefingStore {
     /// Names this sign-in in the copies the widgets and the Watch keep, so a receipt that arrives later is recorded only
     /// while it still holds.
     public private(set) var account: String?
-    /// Messages Dan saw whose receipt the server has not answered, oldest first. Kept across a restart of the app.
-    @ObservationIgnored private var unsentSeen: [JarvisHomeBriefingRef] = []
-    /// Receipts already answered in this run: the same revision is never sent twice.
-    @ObservationIgnored private var sentSeen: [JarvisHomeBriefingRef] = []
+    /// Messages Dan marked seen whose receipt the server has not answered, oldest first. Kept across a restart.
+    private var unsentSeen: [JarvisHomeBriefingRef] = []
+    /// Revisions the server says are seen, from this app's receipt or a read. Kept with the receipts, so an answer
+    /// without the field takes nothing back.
+    private var confirmedSeen: [JarvisHomeBriefingRef] = []
+    /// Receipts the server refused for good. The eye sends one again.
+    private var refusedSeen: Set<JarvisHomeBriefingRef> = []
+    private var isSendingSeen = false
+    /// False once the server answers that it cannot record what was seen.
+    public private(set) var canMarkSeen = true
     @ObservationIgnored private var seenSend: Task<Void, Never>?
     /// Accepted receipts, and how many of them the briefing held was read after.
     @ObservationIgnored private var recordedSeen = 0
@@ -215,14 +226,13 @@ public final class JarvisHomeBriefingStore {
 
     static let maxUnsentSeen = 20
     static let seenKey = "home.briefing.seen.v1"
-    /// Receipts a lapsed sign-in interrupted, waiting for the owner to sign in again.
+    /// Receipts waiting after a lapsed sign-in, out of sight until the owner signs in again.
     static let lapsedSeenKey = "home.briefing.seen.lapsed.v1"
     private struct SavedSeen: Codable {
         var account: String
         var unsent: [[String]]
+        var confirmed: [[String]]?
     }
-    /// What the last disconnect forgot, in case a request it cut off turns out to have found a lapsed sign-in.
-    @ObservationIgnored private var dropped: (session: UUID, seen: SavedSeen)?
 
     // MARK: Visit
 
@@ -290,11 +300,9 @@ public final class JarvisHomeBriefingStore {
         // Only the owner's session reaches this, so what a lapse left is theirs.
         let saved = savedSeen(Self.lapsedSeenKey) ?? savedSeen(Self.seenKey)
         defaults?.removeObject(forKey: Self.lapsedSeenKey)
-        dropped = nil
         account = saved?.account ?? UUID().uuidString
-        unsentSeen = (saved?.unsent ?? []).compactMap { pair in
-            pair.count == 2 ? JarvisHomeBriefingRef(id: pair[0], revision: pair[1]) : nil
-        }
+        unsentSeen = Self.refs(saved?.unsent)
+        confirmedSeen = Self.refs(saved?.confirmed)
         saveSeen()
         if let deferred = deferredFocus {
             deferredFocus = nil
@@ -304,10 +312,19 @@ public final class JarvisHomeBriefingStore {
         }
     }
 
-    /// Forgets everything: another account, a sign-out. The widget copy is cleared through `onChange`.
+    /// Dan signed out on this iPhone, or its session was revoked: nothing owed survives, also after a lapse. This is
+    /// the only thing that discards it.
+    public func signOut() {
+        disconnect()
+        defaults?.removeObject(forKey: Self.lapsedSeenKey)
+    }
+
+    /// The sign-in lapsed or is not there: everything shown goes, and the widget copy is cleared through `onChange`.
+    /// What the owner marked seen waits out of sight for him to sign in again.
     public func disconnect() {
-        if let account {
-            dropped = (session, SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] }))
+        if let owed = defaults?.data(forKey: Self.seenKey) {
+            defaults?.set(owed, forKey: Self.lapsedSeenKey)
+            defaults?.removeObject(forKey: Self.seenKey)
         }
         session = UUID()
         inflight?.cancel()
@@ -332,27 +349,24 @@ public final class JarvisHomeBriefingStore {
         server = nil
         failure = nil
         isLoading = false
-        pending = []
         notice = nil
         selectedID = nil
-        turnChoice = nil
-        lastTurn = nil
         generatedAt = nil
         readAt = nil
         checkedAt = nil
         isOutdated = false
-        gone = []
         seenSend?.cancel()
         seenSend = nil
         account = nil
         unsentSeen = []
-        sentSeen = []
+        confirmedSeen = []
+        refusedSeen = []
+        isSendingSeen = false
+        canMarkSeen = true
         recordedSeen = 0
         reflectedSeen = 0
-        defaults?.removeObject(forKey: Self.seenKey)
         visitedOrder = []
         epoch += 1
-        releaseVoteWaiters()
         onChange?()
     }
 
@@ -433,22 +447,23 @@ public final class JarvisHomeBriefingStore {
     }
 
     /// Takes the briefing the server returned with a request to look again, under the rules of a read: an older answer
-    /// never replaces a newer one, and while a vote or dismissal is on its way that answer decides.
+    /// never replaces a newer one.
     public func accept(_ briefing: JarvisHomeBriefing) {
-        guard isConnected, pending.isEmpty else { return }
+        guard isConnected else { return }
         adopt(briefing)
+        // This answer does not say what he has seen, so the next negotiated read does.
+        if items.contains(where: { $0.seen == nil && !confirmedSeen.contains($0.ref) }) { checkedAt = nil }
     }
 
     private func finishRead(
         _ result: Result<JarvisHomeBriefingClient.Reading, Error>, session read: UUID, epoch started: Int, seenBefore: Int
     ) {
-        if case .failure(let error) = result { keepIfLapsed(error, session: read) }
         guard read == session else { return }
         inflight = nil
         isLoading = false
         if case .failure(let error) = result, error is CancellationError { return }
         guard started == epoch else {
-            // A vote or dismissal finished meanwhile: this answer may predate it, so read again next time.
+            // Chat refused a message meanwhile: this answer may predate it, so read again next time.
             checkedAt = nil
             return
         }
@@ -510,92 +525,77 @@ public final class JarvisHomeBriefingStore {
     public func select(id: String) {
         guard items.contains(where: { $0.id == id }) else { return }
         holds += 1
-        lastTurn = nil
+        if id != selected?.id { notice = nil }
         selectedID = id
     }
 
     /// Steps to the previous (-1) or next (+1) message, wrapping.
     public func step(_ offset: Int) {
         guard items.count > 1 else { return }
-        holds += 1
-        lastTurn = nil
-        selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: items.count)].id
+        select(id: items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: items.count)].id)
+    }
+
+    /// The pager reports the page in view. Only Dan's own swipe moves the selection; a refresh, a reorder or the pager
+    /// settling never does.
+    public func pageShown(_ id: String?, byReader: Bool) {
+        if byReader, let id, id != selected?.id { select(id: id) }
     }
 
     // MARK: Visit
 
-    /// Home comes into view again. When the server's order changed since he last saw the card, it starts from the
-    /// first, so an unseen or more important message gets its turn; otherwise he keeps his place. A read that answers
-    /// at once is part of arriving. A later one, a tap that asked for a message and Dan holding the card all keep what
-    /// is shown, so a refresh never changes the subject while he reads.
+    /// Home comes into view again. It opens on what Dan has not marked seen when the server's order changed or the
+    /// message he left on is seen; otherwise he keeps his place. A read that answers at once is part of arriving. A
+    /// later one, a tap that asked for a message and Dan holding the card all keep what is shown, so a refresh never
+    /// changes the subject while he reads.
     public func beginVisit() async {
         guard isConnected else { return }
         let current = session
         let started = now()
         let held = holds
-        startFromFirstIfReordered()
+        openOnUnread()
         let age = checkedAt.map { now().timeIntervalSince($0) }
         if recordedSeen > reflectedSeen || age.map({ $0 >= Self.freshOnVisit }) ?? true { await reload() }
         guard session == current else { return }
-        if holds == held, now().timeIntervalSince(started) < Self.settleWindow {
-            let before = selected?.id
-            startFromFirstIfReordered()
-            // A press right after still lands on the message that was there.
-            if let before, selected?.id != before { lastTurn = (before, now()) }
-        }
+        if holds == held, now().timeIntervalSince(started) < Self.arrivalWindow { openOnUnread() }
         if visitedOrder.isEmpty { visitedOrder = items.map(\.id) }
     }
 
     /// Dan is touching the card.
     public func readerHolds() { holds += 1 }
 
-    private func startFromFirstIfReordered() {
+    private func openOnUnread() {
         let order = items.map(\.id)
-        guard focusing == 0, !order.isEmpty, order != visitedOrder else { return }
-        visitedOrder = order
-        lastTurn = nil
-        selectedID = order.first
-    }
-
-    // MARK: Turning
-
-    public func wantsTurns(motionOff: Bool) -> Bool { turnChoice ?? !motionOff }
-
-    public func setTurns(_ turns: Bool) { turnChoice = turns }
-
-    /// Keeps the selected message for its reading time, then shows the next. The card cancels this while anything
-    /// holds the message; a change of selection or revision meanwhile keeps what is shown. It reads nothing.
-    public func turnAfterDwell() async {
-        guard items.count > 1, let shown = selected else { return }
-        let current = session
-        try? await sleep(JarvisHomeBriefingSelection.dwell(for: shown))
-        guard !Task.isCancelled, session == current, pending.isEmpty, items.count > 1,
-              selected?.ref == shown.ref else { return }
-        markSeen(shown.ref)
-        selectedID = items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: 1, count: items.count)].id
-        lastTurn = (shown.id, now())
-    }
-
-    /// The selected message stayed in view for its whole reading time, so Dan has seen it. The card cancels this as
-    /// soon as it leaves view; it turns nothing.
-    public func readSelected() async {
-        guard let shown = selected else { return }
-        let current = session
-        try? await sleep(JarvisHomeBriefingSelection.dwell(for: shown))
-        guard !Task.isCancelled, session == current, selected?.ref == shown.ref else { return }
-        markSeen(shown.ref)
+        guard focusing == 0, !order.isEmpty else { return }
+        func isMarked(_ ref: JarvisHomeBriefingRef) -> Bool { confirmedSeen.contains(ref) || unsentSeen.contains(ref) }
+        let unread = items.first { !isMarked($0.ref) }
+        if order != visitedOrder {
+            visitedOrder = order
+            selectedID = unread?.id ?? order.first
+        } else if let selected, isMarked(selected.ref), let unread {
+            selectedID = unread.id
+        }
     }
 
     // MARK: Seen
 
-    /// Records that Dan saw exactly this revision: after its reading time in view or when he used it, never for a read,
-    /// a widget drawing it or a quick turn past it. Once per revision and sign-in. It never votes, dismisses, changes
-    /// the message or moves what the card shows.
+    public func seenState(of ref: JarvisHomeBriefingRef) -> SeenState {
+        if confirmedSeen.contains(ref) { return .seen }
+        if unsentSeen.contains(ref) { return isSendingSeen ? .saving : .failed }
+        return refusedSeen.contains(ref) ? .failed : .unseen
+    }
+
+    /// Dan pressed the eye on exactly this revision, here or on the Watch. Nothing else calls this: not swiping, time in
+    /// view, leaving, opening or Continue. It never votes, dismisses, changes the message or moves what the card shows.
     public func markSeen(_ ref: JarvisHomeBriefingRef) {
-        guard isConnected, !unsentSeen.contains(ref), !sentSeen.contains(ref) else { return }
-        unsentSeen.append(ref)
-        if unsentSeen.count > Self.maxUnsentSeen { unsentSeen.removeFirst() }
-        saveSeen()
+        guard isConnected, canMarkSeen, !confirmedSeen.contains(ref) else { return }
+        if notice == .saveFailed || notice == .busy { notice = nil }
+        refusedSeen.remove(ref)
+        if !unsentSeen.contains(ref) {
+            unsentSeen.append(ref)
+            if unsentSeen.count > Self.maxUnsentSeen { unsentSeen.removeFirst() }
+            saveSeen()
+        }
+        if isHeld { say(.busy, about: ref) }
         sendSeen()
     }
 
@@ -631,37 +631,65 @@ public final class JarvisHomeBriefingStore {
     public var signedInAccount: String? { account ?? savedSeen(Self.seenKey)?.account }
 
     private func sendSeen() {
-        guard seenSend == nil, isConnected, let reader, !unsentSeen.isEmpty else { return }
+        guard seenSend == nil, isConnected, !isHeld, let reader, !unsentSeen.isEmpty else { return }
         let current = session
+        isSendingSeen = true
         seenSend = Task { [weak self] in await self?.sendSeenReceipts(reader, session: current) }
     }
 
     private func sendSeenReceipts(_ reader: any JarvisHomeBriefingReading, session current: UUID) async {
-        defer { if session == current { seenSend = nil } }
-        while session == current, !isHeld, let ref = unsentSeen.first {
+        var wasChanged = false
+        sending: while session == current, !isHeld, let ref = unsentSeen.first {
             let result: Result<JarvisHomeBriefingClient.Seeing, Error>
             do { result = .success(try await reader.markSeen(id: ref.id, expectedRevision: ref.revision)) } catch {
                 result = .failure(error)
             }
-            if case .failure(let error) = result { keepIfLapsed(error, session: current) }
+            // A sign-out or a lapse in the meantime owns what was waiting; this answer changes nothing.
             guard session == current else { return }
             switch result {
             case .success(.recorded):
                 recordedSeen += 1
+                if notice == .saveFailed || notice == .busy { notice = nil }
+                confirm(ref)
             case .success(.stale):
-                // The message changed: the next usual refresh reads it, without moving what he reads now.
-                checkedAt = nil
+                wasChanged = true
+                say(.changed, about: ref)
             case .success(.olderServer):
-                break
+                canMarkSeen = false
+                unsentSeen = []
             case .failure(let error):
                 hold(after: error)
-                if Self.isTransient(error) { return } // Kept for after the next successful read.
+                var isLimited = false
+                if case JarvisClientError.rateLimited = error { isLimited = true }
+                say(isLimited ? .busy : .saveFailed, about: ref)
+                if Self.isTransient(error) { break sending } // Kept for after the next successful read.
+                refusedSeen.insert(ref)
             }
             unsentSeen.removeAll { $0 == ref }
-            sentSeen.append(ref)
-            if sentSeen.count > Self.rememberedGone { sentSeen.removeFirst() }
             saveSeen()
         }
+        guard session == current else { return }
+        seenSend = nil
+        isSendingSeen = false
+        // The message he marked is another now: read it.
+        if wasChanged {
+            checkedAt = nil
+            await reload()
+        }
+    }
+
+    /// The server has this revision as seen.
+    private func confirm(_ ref: JarvisHomeBriefingRef) {
+        guard !confirmedSeen.contains(ref) else { return }
+        confirmedSeen.append(ref)
+        if confirmedSeen.count > Self.rememberedSeen { confirmedSeen.removeFirst() }
+        unsentSeen.removeAll { $0 == ref }
+        refusedSeen.remove(ref)
+        saveSeen()
+    }
+
+    private func say(_ value: Notice, about ref: JarvisHomeBriefingRef) {
+        if selected?.ref == ref { notice = value }
     }
 
     private static func isTransient(_ error: Error) -> Bool {
@@ -675,6 +703,15 @@ public final class JarvisHomeBriefingStore {
         }
     }
 
+    private static func refs(_ pairs: [[String]]?) -> [JarvisHomeBriefingRef] {
+        (pairs ?? []).compactMap { $0.count == 2 ? JarvisHomeBriefingRef(id: $0[0], revision: $0[1]) : nil }
+    }
+
+    private func savedState(_ account: String) -> SavedSeen {
+        SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] },
+                  confirmed: confirmedSeen.map { [$0.id, $0.revision] })
+    }
+
     private func savedSeen(_ key: String) -> SavedSeen? {
         defaults?.data(forKey: key).flatMap { try? JSONDecoder().decode(SavedSeen.self, from: $0) }
     }
@@ -685,35 +722,16 @@ public final class JarvisHomeBriefingStore {
 
     private func saveSeen() {
         guard let account else { return }
-        write(SavedSeen(account: account, unsent: unsentSeen.map { [$0.id, $0.revision] }), to: Self.seenKey)
-    }
-
-    /// A lapsed sign-in disconnects the store before the request that found it throws. Those receipts are still owed,
-    /// unlike after a sign-out.
-    private func keepIfLapsed(_ error: Error, session ended: UUID) {
-        guard case JarvisClientError.signInRequired = error, let dropped, dropped.session == ended else { return }
-        write(dropped.seen, to: Self.lapsedSeenKey)
-        self.dropped = nil
-    }
-
-    /// Called before a press acts on the selected message. Right after an automatic turn the previous message is
-    /// shown again first, so the press lands on what Dan was reading. True when it did that.
-    @discardableResult
-    public func settleRecentTurn() -> Bool {
-        defer { lastTurn = nil }
-        guard let turn = lastTurn, now().timeIntervalSince(turn.at) < Self.settleWindow,
-              items.contains(where: { $0.id == turn.from }) else { return false }
-        selectedID = turn.from
-        return true
+        write(savedState(account), to: Self.seenKey)
     }
 
     public func clearNotice() { notice = nil }
 
-    /// Opens the message a Lock Screen tap named. The tap waits for a vote or dismissal in flight, then reads the
-    /// briefing, and only an answer that arrived after the tap decides: the exact revision opens quietly, another
-    /// revision says only that the latest version is shown, a message that is gone says so. A tap that has no answer
-    /// (the read failed or the server asked the app to wait) claims nothing, and one that finds the account changed
-    /// meanwhile does nothing. A tap before an account is connected waits for the account's first read.
+    /// Opens the message a Lock Screen tap named. The tap reads the briefing, and only an answer that arrived after the
+    /// tap decides: the exact revision opens quietly, another revision says only that the latest version is shown, a
+    /// message that is gone says so. A tap that has no answer (the read failed or the server asked the app to wait)
+    /// claims nothing, and one that finds the account changed meanwhile does nothing. A tap before an account is
+    /// connected waits for the account's first read. Opening a message does not mark it seen.
     public func focus(_ ref: JarvisHomeBriefingRef?) async {
         guard isConnected else {
             deferredFocus = DeferredFocus(ref: ref, at: now())
@@ -727,24 +745,15 @@ public final class JarvisHomeBriefingStore {
             visitedOrder = items.map(\.id)
             holds += 1
         }
-        await untilNoVote()
-        guard isConnected, session == current else { return }
         await reload()
         guard isConnected, session == current else { return }
-        // A turn during the read is not what he asked for, so no press goes back past the tapped message.
-        lastTurn = nil
         guard failure == nil, confirmations > before else {
-            if let ref, let held = items.first(where: { $0.id == ref.id }) {
-                selectedID = held.id
-                if held.ref == ref { markSeen(ref) }
-            }
+            if let ref, let held = items.first(where: { $0.id == ref.id }) { selectedID = held.id }
             return
         }
         switch JarvisHomeBriefingOpening.resolve(ref, live: items, state: server ?? .empty) {
         case .current(let item):
             selectedID = item.id
-            // Opening the exact message is using it.
-            if ref != nil { markSeen(item.ref) }
         case .revised(let item):
             selectedID = item.id
             notice = .latest
@@ -754,59 +763,6 @@ public final class JarvisHomeBriefingStore {
         case .nothing:
             break
         }
-    }
-
-    // MARK: Feedback
-
-    /// A vote or a dismissal. Repeating the vote the message already has, and a second tap while one is running, do
-    /// nothing. `revision` is the one on screen when it was pressed: a message replaced since is said to have changed
-    /// and nothing is sent. The server's answer replaces the whole briefing, so the new revision and a dismissed
-    /// message are never guessed here.
-    public func act(_ action: JarvisHomeBriefingAction, on id: String, revision: String? = nil) async {
-        guard isConnected, let reader, !pending.contains(id), let item = items.first(where: { $0.id == id }) else { return }
-        if let revision, item.revision != revision {
-            notice = .changed
-            return
-        }
-        if (action == .up && item.feedback == .up) || (action == .down && item.feedback == .down) { return }
-        let current = session
-        pending.insert(id)
-        notice = nil
-        epoch += 1
-        do {
-            let result = try await reader.send(action, id: id, expectedRevision: item.revision)
-            guard current == session else { return }
-            switch result {
-            case .briefing(let briefing):
-                if action == .dismiss { forget(id) }
-                adopt(briefing)
-                // A vote is deliberate use, and it gives the same words a new revision.
-                if action != .dismiss, let voted = briefing.items.first(where: { $0.id == id }),
-                   voted.headline == item.headline, voted.body == item.body {
-                    markSeen(voted.ref)
-                }
-            case .stale(let latest):
-                notice = .changed
-                if let latest {
-                    adopt(latest)
-                } else {
-                    checkedAt = nil
-                }
-            case .olderServer:
-                notice = .saveFailed
-            }
-        } catch is CancellationError {
-            guard current == session else { return }
-        } catch {
-            guard current == session else { return }
-            hold(after: error)
-            if case JarvisClientError.rateLimited = error { notice = .busy } else { notice = .saveFailed }
-        }
-        pending.remove(id)
-        epoch += 1
-        releaseVoteWaiters()
-        changed()
-        if checkedAt == nil { await reload() }
     }
 
     // MARK: Expiry
@@ -869,31 +825,13 @@ public final class JarvisHomeBriefingStore {
 
     // MARK: Private
 
-    /// Suspends while a vote or dismissal is being sent; its answer replaces the briefing the tap would resolve against.
-    private func untilNoVote() async {
-        while !pending.isEmpty, isConnected {
-            await withCheckedContinuation { voteWaiters.append($0) }
-        }
-    }
-
-    private func releaseVoteWaiters() {
-        guard pending.isEmpty || !isConnected else { return }
-        let waiters = voteWaiters
-        voteWaiters = []
-        for waiter in waiters { waiter.resume() }
-    }
-
-    private func forget(_ id: String) {
-        gone.removeAll { $0 == id }
-        gone.append(id)
-        if gone.count > Self.rememberedGone { gone.removeFirst(gone.count - Self.rememberedGone) }
-    }
-
     private func adopt(_ briefing: JarvisHomeBriefing) {
         confirmations += 1
         if let incoming = briefing.generatedAt, let held = generatedAt, incoming < held { return }
         let index = selectedIndex
-        let live = briefing.live(at: now()).filter { !gone.contains($0.id) }
+        let live = briefing.live(at: now())
+        for item in live where item.seen == true { confirm(item.ref) }
+        if live.contains(where: { $0.seen != nil }) { canMarkSeen = true }
         server = briefing.state
         readAt = now()
         checkedAt = readAt
