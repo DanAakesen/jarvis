@@ -684,15 +684,65 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertFalse(socket.sentTypes.contains("jarvis.live.end"), "the host already closed the call: no End is sent after it")
     }
 
-    func testAHostShutdownIsResumableAndOffersNothingYet() async {
+    func testAHostShutdownIsFinalOffersTheWordsOnceAndOneStartMakesANewCall() async throws {
         let rig = await EntryRig.live()
-        rig.session.setDraft("words")
+        let id = try await rig.press("no flights before 9", on: rig.sockets[0])
+        rig.session.setDraft("and an aisle seat")
         rig.sockets[0].push(HostFrames.ended("shutdown"))
         await rig.until("ended") { rig.session.phase == .ended }
-        XCTAssertEqual(rig.ends.last?.end.reason, "shutdown")
-        XCTAssertEqual(rig.ends.last?.end.reconnectable, true)
-        XCTAssertNil(rig.ends.last?.offer, "a resumable end keeps Dan's words in his composer")
-        XCTAssertEqual(rig.session.draft, "words")
+
+        let end = try XCTUnwrap(rig.ends.last)
+        XCTAssertEqual(end.end.reason, "shutdown")
+        XCTAssertFalse(end.end.reconnectable, "the host has ended that conversation")
+        XCTAssertEqual(end.offer?.conversationID, "js-1")
+        XCTAssertEqual(end.offer?.holds.map(\.clientMessageID), [id])
+        XCTAssertEqual(end.offer?.handoff.text, "and an aisle seat")
+        XCTAssertEqual(rig.session.draft, "and an aisle seat", "kept until Chat has it")
+        XCTAssertNil(rig.session.resumableConversationID)
+        await drain()
+        XCTAssertEqual(rig.sockets.count, 1, "nothing starts by itself")
+        XCTAssertEqual(rig.medias.count, 1)
+
+        _ = rig.start()
+        let second = await rig.untilSocket(2)
+        await rig.untilSent(1, on: second)
+        XCTAssertNil(second.sentObject(0)["jarvisSessionId"], "one start is a new call, not a return to be refused")
+        XCTAssertEqual(second.sentTypes, ["jarvis.live.offer"], "the press is not sent again")
+        XCTAssertFalse(rig.events.contains { if case .typedHandoff = $0 { true } else { false } }, "offered once")
+        rig.call.hangUp()
+    }
+
+    func testAHostShutdownAfterAMediaDropEndsTheWaitToReturnButALostSessionDoesNot() async {
+        for reason in ["session_lost", "shutdown"] {
+            let rig = await EntryRig.live()
+            rig.session.setDraft("keep these words")
+            rig.session.transportLost()
+            rig.sockets[0].push(HostFrames.ended(reason))
+            await drain()
+            let final = reason == "shutdown"
+            XCTAssertEqual(rig.session.resumableConversationID, final ? nil : "js-1", reason)
+            XCTAssertEqual(rig.events.filter { if case .typedHandoff = $0 { true } else { false } }.count, final ? 1 : 0, reason)
+            XCTAssertEqual(rig.session.draft, "keep these words", reason)
+            XCTAssertEqual(rig.sockets.count, 1, reason)
+        }
+    }
+
+    func testAHostShutdownAnsweringAReturnEndsItForGood() async {
+        let rig = await EntryRig.live()
+        rig.session.setDraft("keep these words")
+        rig.sockets[0].drop()
+        await rig.until("ended") { rig.session.phase == .ended }
+
+        let back = rig.start()
+        let second = await rig.untilSocket(2)
+        await rig.untilSent(1, on: second)
+        second.push(HostFrames.ended("shutdown"))
+        await back.value
+
+        XCTAssertEqual(rig.ends.last?.end.reconnectable, false)
+        XCTAssertEqual(rig.ends.last?.offer?.conversationID, "js-1")
+        XCTAssertEqual(rig.ends.last?.offer?.handoff.text, "keep these words")
+        XCTAssertNil(rig.session.resumableConversationID)
     }
 
     func testAnotherDevicesReplacementEndsThisCallForGoodAndNothingReopens() async {

@@ -683,7 +683,7 @@ final class LiveVoiceCall {
         case .briefingUnavailable: .briefingUnavailable
         case .conversationUnavailable: .notRejoined
         case "replaced": .replaced
-        case .transportLost, .desynchronised: .dropped
+        case .transportLost, .desynchronised, "shutdown": .dropped
         default: end.reconnectable ? .dropped : .ended
         }
     }
