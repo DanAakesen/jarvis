@@ -37,7 +37,7 @@
 import {
   BEGINS_SENTENCE, ENDS_SENTENCE, createLiveViewReports, liveSentenceStart, readLiveFragment, type LiveFragment,
 } from './live-spoken-words.js';
-import type { LiveClock, LiveLifecycleEvent } from './live-webrtc.js';
+import { PROPOSED_RETAIN_ON, type LiveClock, type LiveLifecycleEvent } from './live-webrtc.js';
 import { liveSpeechSource, type LiveBookingState } from './live-booking-speech.js';
 import type { VerifiedPcAction } from './tool-contract.js';
 import { isSameApp } from '../core/app-launch.js';
@@ -110,6 +110,8 @@ export interface LiveSpeech {
   readonly source: string;
   /** Present when this repeats a PI answer: resolves true when that answer is itself in History. */
   readonly voices?: Promise<boolean>;
+  /** The connection was lost while this was being said, so Dan may not have heard the end of it. */
+  readonly interrupted?: true;
 }
 
 type BookingHandoff = { delegationId: string } | { eventId: string };
@@ -126,6 +128,8 @@ export interface LiveSpokenReplies {
   answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, action?: VerifiedPcAction, delegationId?: string): void;
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
+  /** The connection is being lost: what Jarvis is still saying is marked as cut off. Resolves once that message is handed over. */
+  cut(): Promise<void>;
   /**
    * A delegated request is Dan's words that start in [from, at): his message ends at `at`, still holding what he said before them
    * since the handoff before. Nothing inside them parts them.
@@ -145,7 +149,8 @@ export function createLiveSpokenReplies(options: {
   /** Stores a message of Dan's and resolves with its id. */
   readonly heard: (text: string) => Promise<string | undefined>;
 }): LiveSpokenReplies {
-  let open: { start: number; end: number; readonly since: number; readonly parts: SpeechPart[] } | undefined;
+  // `cut` is set when a lost connection ended the message, and is told once it is handed over.
+  let open: { start: number; end: number; readonly since: number; readonly parts: SpeechPart[]; cut?: () => void } | undefined;
   // Where on the timeline Jarvis has spoken, whichever of its messages that speech is in.
   const jarvisSaid: LiveFragment[] = [];
   let cancelQuiet: (() => void) | undefined;
@@ -273,9 +278,9 @@ export function createLiveSpokenReplies(options: {
   };
 
   // Hands over one of Jarvis's messages, with what Dan said before speech of Jarvis's alone, which is cut off first.
-  const finish = (parts: readonly SpeechPart[], since: number): void => {
+  const finish = (parts: readonly SpeechPart[], since: number, cut?: () => void): void => {
     const text = parts.map(part => part.text).join('').trim();
-    if (!text) return;
+    if (!text) { cut?.(); return; }
     const start = parts[0]!.start;
     const alone = spokeAlone().filter(at => at <= parts.at(-1)!.start).at(-1);
     if (alone !== undefined) {
@@ -308,7 +313,10 @@ export function createLiveSpokenReplies(options: {
       }
     }
     const matched = voices ?? restated;
-    held.push({ start, write: () => { options.emit({ text: said || text, source, ...(matched ? { voices: matched } : {}) }); } });
+    held.push({ start, write: () => {
+      options.emit({ text: said || text, source, ...(matched ? { voices: matched } : {}), ...(cut ? { interrupted: true } : {}) });
+      cut?.();
+    } });
   };
 
   // Dan began these words after a request was handed off and before a confirmation of it: that may have answered them instead.
@@ -326,9 +334,14 @@ export function createLiveSpokenReplies(options: {
     cancelQuiet = undefined;
     const segment = open;
     open = undefined;
-    if (segment) finish(segment.parts, segment.since);
+    if (segment) finish(segment.parts, segment.since, segment.cut);
     release();
   };
+
+  const cut = (): Promise<void> => new Promise<void>(written => {
+    if (open) open.cut = written;
+    else written();
+  });
 
   // Dan's words that began in a pause of Jarvis's end its message there, also when they are transcribed after what it said next.
   const divide = (at: number, inclusive = false): void => {
@@ -468,6 +481,7 @@ export function createLiveSpokenReplies(options: {
       }
     },
     flush,
+    cut,
     claim: (from, at) => {
       // Speech Dan has spoken after is over, also when its transcript came only after those words.
       const speaking = open;
@@ -491,6 +505,7 @@ export function createLiveSpokenReplies(options: {
         close();
         booking = undefined;
       } else if (event.kind === 'ended') {
+        if (PROPOSED_RETAIN_ON.has(event.reason)) void cut();
         flush();
         // The next provider session starts its own timeline. `seen` stays: a replaced session can send a fragment again.
         danStart = -1;
@@ -555,6 +570,7 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
     },
     claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
     flush: (): void => { each(replies => { replies.flush(); }); },
+    cut: (): Promise<unknown> => Promise.all([...sessions.values()].map(replies => replies.cut())),
     lifecycle: (event: LiveLifecycleEvent): void => {
       if (event.kind === 'ready') current = event.epoch;
       each(replies => { replies.lifecycle(event); });
