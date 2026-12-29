@@ -53,11 +53,16 @@ private actor FakeGmail: JarvisMailAdapter {
     private(set) var listReads: [String] = []
     private(set) var statusReads = 0
     private var heldLists: Set<String> = []
+    private var holdsNextList = false
+    private var isHoldingList = false
     private var failsLists = false
 
     /// The named list answers with what was true when asked, once released.
     func holdList(_ name: String) { heldLists.insert(name) }
     func releaseList(_ name: String) { heldLists.remove(name) }
+    /// Only the next list read waits; later ones for the same list answer at once.
+    func holdNextList() { holdsNextList = true }
+    func releaseNextList() { isHoldingList = false }
     func failLists(_ value: Bool) { failsLists = value }
     func clearListReads() { listReads = [] }
 
@@ -65,6 +70,11 @@ private actor FakeGmail: JarvisMailAdapter {
         listReads.append(name)
         let page = try answer()
         if failsLists { throw JarvisMailError(.server, message: "Mail could not be read.") }
+        if holdsNextList {
+            holdsNextList = false
+            isHoldingList = true
+            while isHoldingList { try await Task.sleep(for: .milliseconds(5)) }
+        }
         let key = name.replacingOccurrences(of: " gmail", with: "")
         while heldLists.contains(key) { try await Task.sleep(for: .milliseconds(5)) }
         return page
@@ -623,7 +633,7 @@ final class JarvisMailStoreTests: XCTestCase {
         _ = try await tapped(.all)
 
         // A read of Unread asked before Dan archives answers afterwards.
-        store.invalidateLists()
+        store.markListsStale()
         await gmail.clearListReads()
         await gmail.holdList("inbox:unread")
         let slow = Task { await store.setFilter(.unread) }
@@ -703,6 +713,110 @@ final class JarvisMailStoreTests: XCTestCase {
         await store.setFilter(.all)
         XCTAssertEqual(store.phase, .ready)
         XCTAssertEqual(shown(store), ["t1"])
+    }
+
+    /// Chat writes to Gmail itself, so the service's saved copy still holds what was there before.
+    func testAChangeMadeInChatIsReadFromGmailOnReturnWithoutALoaderOrTheOldCount() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX", "UNREAD"])])
+        let clock = Clock()
+        let store = unconnected(gmail, clock: clock)
+        await store.prepareForDisplay()
+        await store.activate()
+        await gmail.freezeSavedCopy()
+        await gmail.change("t1", remove: ["UNREAD"])
+        await gmail.clearListReads()
+        let counted = await gmail.labelReads
+
+        store.invalidateLists()
+        XCTAssertEqual(shown(store), ["t1", "t2"])
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.headerInfo, "the count from before the change is not shown")
+        var lists = await gmail.listReads
+        XCTAssertEqual(lists, [], "invalidating asks nothing")
+
+        await gmail.holdList("inbox:all")
+        let returning = Task { await store.activate() }
+        try await listsAsked(gmail, 1)
+        XCTAssertEqual(shown(store), ["t1", "t2"])
+        XCTAssertFalse(store.isLoading)
+        await gmail.releaseList("inbox:all")
+        await returning.value
+        lists = await gmail.listReads
+        XCTAssertEqual(lists, ["inbox:all gmail", "inbox:unread gmail"])
+        let recounted = await gmail.labelReads
+        XCTAssertEqual(recounted, counted + 1)
+        XCTAssertEqual(store.headerInfo, "1 unread")
+        XCTAssertFalse(try row(store, "t1").isUnread)
+        await store.setFilter(.unread)
+        XCTAssertEqual(shown(store), ["t2"])
+
+        // Once the saved copy has had time to catch up, it is read first again.
+        clock.advance(JarvisMailStore.freshSeconds + 1)
+        await gmail.clearListReads()
+        await store.activate()
+        lists = await gmail.listReads
+        XCTAssertEqual(lists, ["inbox:unread"])
+
+        store.reset()
+        await gmail.clearListReads()
+        store.invalidateLists()
+        lists = await gmail.listReads
+        XCTAssertEqual(lists, [])
+        XCTAssertEqual(store.rows, [])
+    }
+
+    func testAnAnswerAskedBeforeAChangeElsewhereNeverReplacesOrPrecedesTheNewOne() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        let store = await connected(gmail)
+
+        // The old list and counts answer after the return has read anew.
+        await gmail.clearListReads()
+        let asked = await gmail.labelReads
+        await gmail.holdNextList()
+        await gmail.holdNextLabels()
+        let list = Task { await store.reload() }
+        let counts = Task { await store.loadLabels() }
+        try await listsAsked(gmail, 1)
+        try await labelsAsked(gmail, asked + 1)
+        await gmail.change("t1", remove: ["UNREAD"])
+        store.invalidateLists()
+        await store.activate()
+        await gmail.releaseNextList()
+        await gmail.releaseLabels()
+        _ = await list.value
+        await counts.value
+        XCTAssertFalse(try row(store, "t1").isUnread)
+        XCTAssertEqual(store.unreadCounts["INBOX"], 0)
+
+        // The old answer comes first: it is asked again, never shown.
+        await gmail.clearListReads()
+        await gmail.holdNextList()
+        let early = Task { await store.reload() }
+        try await listsAsked(gmail, 1)
+        await gmail.change("t1", remove: ["INBOX"])
+        store.invalidateLists()
+        await gmail.releaseNextList()
+        _ = await early.value
+        XCTAssertEqual(shown(store), ["t2"])
+        let lists = await gmail.listReads
+        XCTAssertEqual(lists.count, 2)
+
+        // An unconfirmed change whose check was overtaken is not put back.
+        await gmail.clearListReads()
+        await gmail.makeNextUncertain()
+        await gmail.holdNextList()
+        let change = store.perform(.archive, on: ["t2"])
+        try await listsAsked(gmail, 1)
+        store.invalidateLists()
+        await store.activate()
+        await gmail.releaseNextList()
+        await change?.value
+        XCTAssertEqual(store.rows, [])
+        XCTAssertEqual(store.unreadCounts["INBOX"], 0)
     }
 
     func testEachListKeepsItsOwnPlace() async throws {

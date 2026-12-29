@@ -129,6 +129,13 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var effects: [String: Effect] = [:]
     /// Moves with every change that may leave a held list behind; a list read before it is read again when shown.
     @ObservationIgnored private var epoch = 0
+    /// `epoch` at the last change made elsewhere; an answer asked before it is never shown.
+    @ObservationIgnored private var outsideEpoch = 0
+    /// Until then lists are read from Gmail itself: the saved copy learns of a change made elsewhere only at its next
+    /// sync.
+    @ObservationIgnored private var directUntil = Date.distantPast
+    /// A change was made elsewhere, so the next return reads Inbox All and Unread, not only the shown list.
+    @ObservationIgnored private var inboxOutdated = false
     /// The newest revision the service has given for a conversation.
     @ObservationIgnored private var known: [String: String] = [:]
     /// Changed without a new revision: read it again before the next change.
@@ -221,6 +228,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         case .failed(let message): showFailure(of: key, message)
         case .superseded: break
         }
+        if inboxOutdated {
+            inboxOutdated = false
+            await freshenInbox()
+        }
         await recoverSends()
         await flushDrafts()
     }
@@ -231,13 +242,19 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public func prepareForDisplay() async {
         await restoreSnapshot()
         if adapter == nil, await !establish() { return }
+        if await freshenInbox() { await loadLabelsIfStale() }
+    }
+
+    /// Inbox All and Unread, each only if what is held may be old. False when one failed or the account changed.
+    @discardableResult
+    private func freshenInbox() async -> Bool {
         let run = generation
         for filter in [Filter.all, .unread] {
             let read = await freshen(ListKey(place: .folder(.inbox), filter: filter))
-            if case .failed = read { return }
-            guard run == generation else { return }
+            if case .failed = read { return false }
+            guard run == generation else { return false }
         }
-        await loadLabelsIfStale()
+        return true
     }
 
     /// The open page's sync: the list, then Gmail's own unread counts, so a change made elsewhere shows.
@@ -328,7 +345,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             isOffline = false
             presentationFailures = []
             // Anything may have changed meanwhile.
-            invalidateLists()
+            markListsStale()
             await activate()
         }
     }
@@ -340,18 +357,33 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             if phase != .loading { await connect() }
             return false
         }
+        if case .landed = await readShown(direct: direct) { return true }
+        return false
+    }
+
+    private func readShown(direct: Bool) async -> ReadResult {
         let key = currentKey
-        switch await startRead(key, direct: direct).value {
-        case .landed: return true
-        case .failed(let message):
-            showFailure(of: key, message)
-            return false
-        case .superseded: return false
-        }
+        let result = await startRead(key, direct: direct).value
+        if case .failed(let message) = result { showFailure(of: key, message) }
+        return result
+    }
+
+    /// For a confirmed change to mail made elsewhere, in Chat or Voice. It asks nothing itself: the next return reads
+    /// Inbox All, Unread and the counts from Gmail. Rows stay up until then; counts from before are not shown.
+    public func invalidateLists() {
+        markListsStale()
+        outsideEpoch = epoch
+        directUntil = now().addingTimeInterval(Self.freshSeconds)
+        inboxOutdated = true
+        // Drops a count on its way and keeps the next one from joining it.
+        countsVersion += 1
+        countsOutdated = true
+        unreadCounts = [:]
+        needsReplyCount = nil
     }
 
     /// Lists and counts held so far are read again, behind what is shown, the next time they are shown.
-    func invalidateLists() {
+    func markListsStale() {
         epoch += 1
         countsReadAt = nil
     }
@@ -381,6 +413,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             do {
                 let (page, request) = try await self.firstPage(adapter, key, limit: limit, direct: direct)
                 guard run == self.generation, self.reads[key]?.id == id else { return .superseded }
+                // Asked before a change made elsewhere: ask again rather than show it.
+                if requested < self.outsideEpoch { return await self.startRead(key, direct: direct).value }
                 self.reads[key] = nil
                 self.land(page, request, in: key, requested: requested, read: id)
                 if key == .inbox, let accountId = self.accountId {
@@ -419,7 +453,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 return
             }
         }
-        invalidateLists()
+        markListsStale()
         await reload()
         await loadLabels()
         await recoverSends()
@@ -591,8 +625,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public func loadNeedsReplyCount() async {
         guard let adapter else { return }
         let run = generation
+        let requested = epoch
         guard let page = try? await adapter.mirror.home(.needsReply, cursor: nil, limit: 100),
-              run == generation else { return }
+              run == generation, requested >= outsideEpoch else { return }
         needsReplyCount = page.nextCursor == nil && page.isExhaustive ? page.items.count : nil
     }
 
@@ -790,7 +825,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         for target in outcome.unconfirmed { effects[target.row.threadId] = nil }
         report(action, labelId: labelId, outcome: outcome, total: targets.count)
         if !outcome.unconfirmed.isEmpty {
-            if !(await reload(direct: true)) && run == generation { restore(outcome.unconfirmed) }
+            // Put back only when Gmail could not be read; a read that a newer one replaced says nothing.
+            if case .failed = await readShown(direct: true), run == generation { restore(outcome.unconfirmed) }
         } else if !outcome.refused.isEmpty || !outcome.arrived.isEmpty {
             await reload()
         } else if rows.isEmpty && !list.isAnswered {
@@ -1185,7 +1221,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             }
             let isPartial = message.bodyState != .ready || message.contentGap.map { $0.status != .alternative } == true
             // Chat may change this mail, so lists are read again when shown.
-            invalidateLists()
+            markListsStale()
             return JarvisMailChatRequest(
                 words: JarvisMailFormat.summarizeRequest(isPartial: isPartial),
                 selection: JarvisMailSelection(accountId: accountId, threadId: message.threadId,
@@ -1313,6 +1349,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         unreadCounts = [:]
         countsVersion += 1
         countsReadAt = nil
+        outsideEpoch = 0
+        directUntil = .distantPast
+        inboxOutdated = false
         labelsRead = nil
         countingChanges = []
         countsOutdated = false
@@ -1426,7 +1465,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     private func firstPage(_ adapter: any JarvisMailAdapter, _ key: ListKey, limit: Int,
                            direct: Bool) async throws -> (JarvisMailPage, ListRequest) {
         var next = request(key, limit: limit)
-        if direct { next.mirror = false }
+        if direct || now() < directUntil { next.mirror = false }
         if next.mirror {
             do {
                 let page = try await fetch(adapter, next, cursor: nil)

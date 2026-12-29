@@ -111,7 +111,7 @@ extension JarvisMailStore {
         Task {
             let saved = await current.save()
             // A saved draft changes Drafts and its conversation.
-            if current.draftId != nil { invalidateLists() }
+            if current.draftId != nil { markListsStale() }
             if wrote { show(saved ? "Draft saved" : "Draft kept on this iPhone") }
         }
     }
@@ -119,7 +119,7 @@ extension JarvisMailStore {
     /// Saves what is only on this iPhone, after launch and reconnect.
     func flushDrafts() async {
         for held in heldComposers.values where held !== composer && held.isDirty {
-            if await held.save() { invalidateLists() }
+            if await held.save() { markListsStale() }
         }
     }
 
@@ -256,7 +256,7 @@ extension JarvisMailStore {
             heldComposers = heldComposers.filter { $0.value !== sent }
         }
         sendNotice = JarvisMailNotice("Message sent")
-        invalidateLists()
+        markListsStale()
         Task { await reload() }
     }
 
