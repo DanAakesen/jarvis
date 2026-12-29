@@ -21,7 +21,8 @@ export async function readOwnerMessageById(
   if (!messageIdPattern.test(id) || BigInt(id) > maxSqlMessageId) return undefined;
   const numeric = BigInt(id);
   const before = numeric < maxSqlMessageId ? String(numeric + 1n) : undefined;
-  const page = await store.getHistory({ limit: 20, omitBlocks: true, ...(before ? { before } : {}) });
+  // SQL also selects one older row for paging. maxBytes 0 drops it unread: the newest row, which is the target, always stays.
+  const page = await store.getHistory({ limit: 1, maxBytes: 0, omitBlocks: true, ...(before ? { before } : {}) });
   signal.throwIfAborted();
   return page.messages.find(message => message.id === id && message.role === 'dan');
 }
