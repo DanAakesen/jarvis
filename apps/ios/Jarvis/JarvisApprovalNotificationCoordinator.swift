@@ -23,6 +23,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
 
     private let center = UNUserNotificationCenter.current()
     private var approvalsClient: JarvisApprovalsClient?
+    /// The kind of each waiting change seen, so an approved one says what it changed.
+    private var confirmationKinds: [String: ConfirmationActionKind] = [:]
     private var deviceToken: String?
     /// Set by the root view: whether the Chat screen is the one the owner is looking at.
     var isChatOpen = false
@@ -125,6 +127,9 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
 
     func synchronize(_ confirmations: [PendingConfirmation], language: JarvisAppLanguage) async {
         registerCategory(language: language)
+        for confirmation in confirmations {
+            confirmationKinds[confirmation.id] = confirmation.actionKind
+        }
         let currentIDs = Set(confirmations.map(\.id))
         await removeLegacyPendingNotifications()
         let delivered = await center.deliveredNotifications().filter {
@@ -287,6 +292,11 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
 
             do {
                 try await approvalsClient.resolveConfirmation(id: id, decision: decision)
+                if decision == .approve {
+                    var userInfo: [String: Any] = ["id": id]
+                    userInfo["kind"] = confirmationKinds[id]
+                    NotificationCenter.default.post(name: .jarvisChangeApproved, object: nil, userInfo: userInfo)
+                }
                 await JarvisAppCache.invalidate(.notifications)
                 UserDefaults.standard.set(decision.rawValue, forKey: Self.actionResultKey)
                 await dismissNotification(confirmationID: id)

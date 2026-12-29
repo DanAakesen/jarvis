@@ -25,6 +25,7 @@ struct ContentView: View {
     @State private var dictateCapture = JarvisDictateCapture()
     @StateObject private var captureDictation = ChatDictation()
     @State private var dictateRequested = false
+    @State private var mailRefresh: Task<Void, Never>?
     @State private var openSwipeRow: JarvisOpenSwipeRow?
     @State private var openingProactiveItemID: String?
     @State private var alertRequest: UUID?
@@ -299,6 +300,7 @@ struct ContentView: View {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
             }
         }
+        .modifier(JarvisWriteReceiptRefresh(receipts: sessionDependencies.receipts, refresh: refreshShownPage))
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
@@ -807,6 +809,24 @@ struct ContentView: View {
         }
     }
 
+    /// A page already on screen shows a confirmed change at once; any other page reads when Dan opens it.
+    private func refreshShownPage(after area: ConfirmedWriteLedger.Area) {
+        switch area {
+        case .calendar:
+            // The page on screen reloads for this; a page elsewhere loads anyway when it opens.
+            sessionDependencies.keptCalendarModel?.refreshStamp += 1
+        case .mail:
+            guard navigation.currentDestination == .mail, scenePhase == .active, !backgroundPaused,
+                  !JarvisComposition.accountAccessSuspended, let mail = sessionDependencies.mailStore else { return }
+            mailRefresh?.cancel()
+            // Changes that arrive together are read once. A later one cancels only the wait, never a read under way.
+            mailRefresh = Task {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                Task { await mail.activate() }
+            }
+        }
+    }
+
     /// Signed in, unlocked, in front and with this session's state reset.
     private var warmsUp: Bool {
         !fixtureMode && scenePhase == .active && !backgroundPaused && appliedSessionEpoch == sessionEpoch
@@ -1298,6 +1318,8 @@ struct ContentView: View {
         let mailStore: JarvisMailStore?
         /// Chat's conversation and reading place, kept while Dan is elsewhere.
         let chatPage = JarvisChatPageState()
+        /// Confirmed Calendar and Mail writes from Chat and Voice.
+        let receipts: JarvisWriteReceipts
         /// Calendar's model, kept so a return shows the same view and events at once.
         private var calendar: (epoch: Int, language: JarvisAppLanguage, model: JarvisCalendarModel)?
         /// The session whose next pages have been read ahead.
@@ -1325,8 +1347,11 @@ struct ContentView: View {
                                 snapshots: JarvisMailCacheSnapshots(cache: JarvisAppCache.shared),
                                 drafts: JarvisMailDraftFiles())
             }
+            receipts = JarvisWriteReceipts(mailStore: mailStore)
+            chatPage.receipts = receipts
             let publisher = objectWillChange
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
+            workspaceRuntime.onToolActivity = { [weak receipts] tool in receipts?.observe(tool) }
         }
 
         func calendarModel(epoch: Int, language: JarvisAppLanguage) -> JarvisCalendarModel {
@@ -1339,8 +1364,12 @@ struct ContentView: View {
             return model
         }
 
+        /// Calendar's model if one was made this session.
+        var keptCalendarModel: JarvisCalendarModel? { calendar?.model }
+
         /// Drops what an earlier session kept.
         func releaseContent(otherThan epoch: Int) {
+            receipts.reset()
             if chatPage.existingModel(epoch: epoch) == nil { chatPage.reset() }
             if calendar?.epoch != epoch { calendar = nil }
         }

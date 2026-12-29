@@ -8,6 +8,8 @@ final class JarvisChatPageState {
     var readingPlace: ChatReadingPlace?
     /// Whether the transcript was taller than its room, so the header returns in the same shape.
     var transcriptOverflows = false
+    /// Where Chat reports the writes it sees.
+    var receipts: JarvisWriteReceipts?
     private var retained: (epoch: Int, model: JarvisChatModel)?
 
     /// The session's conversation, made on first use. A new epoch or an invalidated session never reuses the old one.
@@ -15,6 +17,7 @@ final class JarvisChatPageState {
         if let model = existingModel(epoch: epoch) { return model }
         reset()
         let model = make()
+        model.receipts = receipts
         retained = (epoch, model)
         return model
     }

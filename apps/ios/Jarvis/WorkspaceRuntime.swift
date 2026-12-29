@@ -43,6 +43,8 @@ enum WorkspaceNavigation: Equatable {
 @MainActor
 final class WorkspaceRuntime: ObservableObject {
     let workspacesClient: JarvisWorkspacesClient?
+    /// Every tool call the session stream reports.
+    var onToolActivity: ((ChatToolActivity) -> Void)?
 
     @Published private(set) var connectionStatus: WorkspaceConnectionStatus
     @Published private(set) var presentedView: PresentedWorkspaceView? {
@@ -547,7 +549,10 @@ final class WorkspaceRuntime: ObservableObject {
                 case .settingsChanged:
                     await JarvisAppCache.invalidateModelSettings()
                     NotificationCenter.default.post(name: .jarvisSettingsChanged, object: nil)
-                case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged, .chatToolActivity, .unknown:
+                case .chatToolActivity(let tool):
+                    // Voice and other-device writes arrive here on every page, not only in Chat.
+                    onToolActivity?(tool)
+                case .pendingConfirmationsChanged, .activityChanged, .factoryBoardChanged, .unknown:
                     break
                 }
             }

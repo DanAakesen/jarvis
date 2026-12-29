@@ -491,6 +491,8 @@ final class JarvisChatModel: ObservableObject {
     private var initialActivityRead: Task<Void, Never>?
     let fixtureMode: Bool
     let startupError: String?
+    /// The session's Calendar and Mail write receipts.
+    var receipts: JarvisWriteReceipts?
 
     private static let preDispatchCancellationMessage =
         "Message was not sent before Jarvis went to the background. Send again when ready."
@@ -3395,6 +3397,7 @@ final class JarvisChatModel: ObservableObject {
                 switch event {
                 case .chatToolActivity(let tool):
                     observePersonalMemoryWrite(tool)
+                    receipts?.observe(tool)
                     if tool.source == "chat", !isSending, tool.outcome == nil,
                        let sessionID, !hasPendingDispatchedSubmission, !hasActiveSharedPreAckSubmission {
                         // A Windows question may start after Chat opened. Reattach through the existing
@@ -3509,6 +3512,12 @@ final class JarvisChatModel: ObservableObject {
         defer { resolvingConfirmationDecisions.removeValue(forKey: confirmation.id) }
         do {
             try await nowClient.resolveConfirmation(id: confirmation.id, decision: decision)
+            if decision == .approve {
+                NotificationCenter.default.post(
+                    name: .jarvisChangeApproved, object: nil,
+                    userInfo: ["id": confirmation.id, "kind": confirmation.actionKind]
+                )
+            }
             await JarvisAppCache.invalidate(.notifications)
             locallyResolvedConfirmationIDs.insert(confirmation.id)
             let result: JarvisApprovalLocalizationKey = decision == .approve ? .recorded : .declinedInApp
@@ -4807,6 +4816,7 @@ final class JarvisChatModel: ObservableObject {
                 return
             case .toolActivity(let tool):
                 observePersonalMemoryWrite(tool)
+                receipts?.observe(tool)
                 recordToolActivity(tool)
             case .progress(let progress):
                 statusLine = JarvisChatLocalization.string(
@@ -4942,6 +4952,7 @@ final class JarvisChatModel: ObservableObject {
 
     private func apply(_ page: ChatHistoryPage, replacing: Bool, older: Bool = false, voiceOnly: Bool = false) {
         defer { hasReadHistory = true }
+        receipts?.observe(page.messages)
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)

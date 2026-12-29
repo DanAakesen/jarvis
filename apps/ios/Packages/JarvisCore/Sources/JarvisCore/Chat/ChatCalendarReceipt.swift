@@ -76,7 +76,7 @@ public struct ChatCalendarReceipt: Equatable, Sendable {
         return formatter.string(from: Date(timeIntervalSince1970: day / 1000))
     }
 
-    private static let writeTools: Set<String> = [
+    static let writeTools: Set<String> = [
         "calendar_create_event", "calendar_create_events", "calendar_update_event", "calendar_move_event",
         "calendar_add_travel_buffer", "calendar_confirm_change",
     ]
