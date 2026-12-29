@@ -132,6 +132,14 @@ final class JarvisMailDocumentTests: XCTestCase {
         XCTAssertFalse(own.contains("color:"), "it would outrank the sender's text colour")
     }
 
+    /// A mail may force every element visible; no style text, its own or Jarvis's, may become part of the page.
+    func testStylesNeverShowAsText() {
+        XCTAssertTrue(JarvisMailDocument.page("<style>*{display:block}</style>")
+            .contains(":root head, :root style { display: none !important; }"))
+        XCTAssertTrue(JarvisMailDocument.fit.contains("document.head.appendChild(document.createElement('style'))"))
+        XCTAssertFalse(JarvisMailDocument.fit.contains("body.appendChild"), "the fit style stays out of the body")
+    }
+
     func testThePageControlsItsOwnViewport() {
         let page = JarvisMailDocument.page(jarvisMailReceiptFixture)
         XCTAssertEqual(page.components(separatedBy: #"name="viewport""#).count, 2, "the sender's is removed")
