@@ -588,6 +588,25 @@ describe('grocery_list tool for Chat and Voice', () => {
     expect(await f.tool({ operation: 'read' })).toMatchObject({ status: 'ok', list: 'Groceries', unconfirmed: [] });
   });
 
+  it('keeps an edit queued while the iPhone sleeps visible until the phone confirms it', async () => {
+    const f = fixture();
+    await f.link();
+    await f.tool({ operation: 'add', titles: ['Eggs'] }, '60');
+    await f.change({ requestId: id(70), kind: 'complete', itemId: milk.id, expectedRevision: 'r0' });
+    const waiting = [expect.objectContaining({ title: 'Eggs', status: 'pending' }), expect.objectContaining({ title: 'Milk', status: 'pending' })];
+    // Refreshes, reads and a repeated turn settle nothing while the phone is asleep.
+    await f.call('POST', '/groceries/refresh', { linkId: linkA });
+    await f.tool({ operation: 'add', titles: ['Eggs'] }, '60');
+    expect((await f.tool({ operation: 'read' })).unconfirmed).toEqual(waiting);
+    expect(statuses(await f.get())).toEqual(['pending', 'pending']);
+
+    await fakePhone(f, [milk]).drain();
+    expect(await f.tool({ operation: 'read' })).toMatchObject({
+      unconfirmed: [], items: [{ title: 'Eggs', completed: false }, { title: 'Milk', completed: true }],
+    });
+    expect(statuses(await f.get())).toEqual(['confirmed', 'confirmed']);
+  });
+
   it('runs through the shared tool route with an honest receipt and no list names in the audit', async () => {
     const f = fixture({ dispatch: true });
     await f.link({ apnsToken: token });
