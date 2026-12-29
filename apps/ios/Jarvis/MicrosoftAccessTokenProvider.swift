@@ -91,6 +91,11 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
         }
     }
 
+    /// The signed-in Microsoft account, so phone-only data stays with its owner.
+    var ownerAccountID: String? {
+        (try? application.allAccounts())?.first?.identifier
+    }
+
     private static func configuredValue(_ key: String, bundle: Bundle) -> String? {
         guard
             let value = bundle.object(forInfoDictionaryKey: key) as? String,

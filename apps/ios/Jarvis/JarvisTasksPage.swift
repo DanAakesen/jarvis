@@ -34,6 +34,7 @@ struct JarvisTasksPage: View {
     @State private var isCreating = false
     @State private var openSwipe: JarvisOpenSwipeRow?
     @State private var leftAt: Date?
+    @State private var editingGroceries = false
     @FocusState private var composing: Bool
     #if DEBUG && targetEnvironment(simulator)
     @State private var fixtureApplied = false
@@ -98,6 +99,10 @@ struct JarvisTasksPage: View {
                     LazyVStack(alignment: .leading, spacing: JarvisTaskMetrics.inset) {
                         filterRow
                         notices
+                        // The shared Apple list is personal and stays apart from the Vault tasks.
+                        if scope != .work {
+                            JarvisGrocerySection(groceries: .shared) { editingGroceries = $0 }.jarvisTypeBoundary()
+                        }
                         if draft != nil { newTaskGroup.id(Self.newTaskAnchor) }
                         content(sections)
                     }
@@ -109,7 +114,10 @@ struct JarvisTasksPage: View {
                     if showsFloating { floating }
                 }
                 .scrollDismissesKeyboard(.interactively)
-                .refreshable { await onRefresh() }
+                .refreshable {
+                    await onRefresh()
+                    await JarvisGroceryCoordinator.shared.resume()
+                }
                 // The keyboard takes room from the list, so the new card is brought to the top of what is left.
                 .onChange(of: composing) { _, isComposing in
                     if isComposing, draft != nil { proxy.scrollTo(Self.newTaskAnchor, anchor: .top) }
@@ -145,6 +153,10 @@ struct JarvisTasksPage: View {
             }
         }
         .onDisappear { controller.flushPending() }
+        .task {
+            await JarvisGroceryCoordinator.shared.reload()
+            await JarvisGroceryCoordinator.shared.resume()
+        }
         .accessibilityIdentifier("notes.tasks.list")
         #if DEBUG && targetEnvironment(simulator)
         .task(id: list?.items.isEmpty == false) { await applyFixture() }
@@ -435,7 +447,9 @@ struct JarvisTasksPage: View {
 
     // MARK: Floating layer
 
-    private var showsFloating: Bool { controller.toast != nil || (draft == nil && openID == nil) }
+    private var showsFloating: Bool {
+        controller.toast != nil || (draft == nil && openID == nil && !editingGroceries)
+    }
 
     @ViewBuilder private var floating: some View {
         HStack(alignment: .bottom, spacing: JarvisTaskMetrics.gap) {
@@ -444,7 +458,7 @@ struct JarvisTasksPage: View {
             } else {
                 Spacer(minLength: 0)
             }
-            if draft == nil, openID == nil {
+            if draft == nil, openID == nil, !editingGroceries {
                 addButton
             }
         }
