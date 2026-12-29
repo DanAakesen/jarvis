@@ -145,9 +145,14 @@ export function useChatAttachments(getAccessToken: () => Promise<string>, config
     ].slice(0, MAX_ATTACHMENTS + current.filter((item) => item.status === 'failed').length));
   }, [commit]);
 
+  /** Drops chips whose uploads a stored message now holds; nothing is deleted. */
+  const release = useCallback((ids: readonly string[]) => {
+    commit((current) => current.filter((item) => !item.id || !ids.includes(item.id)));
+  }, [commit]);
+
   const uploading = items.some((item) => item.status === 'uploading');
   const ready = items.filter((item) => item.status === 'ready').length;
   const counted = items.filter((item) => item.status !== 'failed').length;
 
-  return { items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS, add, remove, discard, take, restore, isEmpty };
+  return { items, problems, uploading, ready, full: counted >= MAX_ATTACHMENTS, add, remove, discard, take, restore, release, isEmpty };
 }

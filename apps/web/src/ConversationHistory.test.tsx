@@ -7,7 +7,7 @@ import { ConversationHistory } from './ConversationHistory';
 import type { PublicConfig } from '../config/public-config';
 
 const turns = vi.hoisted(() => [] as Array<{
-  text: string; files: string[] | undefined; finish: (reply: unknown) => void; fail: (reason: Error) => void;
+  text: string; files: string[] | undefined; press: string | undefined; finish: (reply: unknown) => void; fail: (reason: Error) => void;
 }>);
 
 vi.mock('./VoiceControls', () => ({ VoiceControls: () => null }));
@@ -17,7 +17,7 @@ vi.mock('./conversation-history', async (original) => ({
   loadActiveChatTurns: async () => [],
   loadConversationHistory: async () => ({ messages: [], nextCursor: null }),
   sendChatTurn: (...args: unknown[]) => new Promise((finish, fail) => {
-    turns.push({ text: args[3] as string, files: args[11] as string[] | undefined, finish, fail });
+    turns.push({ text: args[3] as string, files: args[11] as string[] | undefined, press: args[18] as string | undefined, finish, fail });
   }),
 }));
 vi.mock('./chat-attachments', async (original) => ({
@@ -68,6 +68,8 @@ it('keeps a failed turn and its files apart from the draft being typed', async (
   await act(async () => { fireEvent.keyDown(composer(), { key: 'Enter' }); });
   await vi.waitFor(() => expect(turns).toHaveLength(3));
   expect(turns[2]).toMatchObject({ text: 'About A', files: ['id-a.txt'] });
+  expect(turns[2]!.press, 'the same words and files are the same press').toBe(turns[0]!.press);
+  expect(turns[1]!.press).not.toBe(turns[0]!.press);
   expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
 
   // Auto-restored into an empty composer, then one file is removed: that deleted upload is never offered again.
@@ -78,4 +80,7 @@ it('keeps a failed turn and its files apart from the draft being typed', async (
   fireEvent.click(restore());
   expect(composer().value).toBe('About A');
   expect(chips()).not.toContain('a.txt');
+  await act(async () => { fireEvent.keyDown(composer(), { key: 'Enter' }); });
+  await vi.waitFor(() => expect(turns).toHaveLength(4));
+  expect(turns[3]!.press, 'without the file it is a new press').not.toBe(turns[2]!.press);
 });

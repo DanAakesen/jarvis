@@ -57,6 +57,9 @@ let stored: ReturnType<typeof row>[];
 let hold: ((url: URL) => boolean) | undefined;
 let release: Array<() => void>;
 let sends: string[];
+let pressIds: Array<string | undefined>;
+let refusal: object | undefined;
+let running: Array<{ sessionId: string; messageId: string }>;
 let turn: ReadableStreamDefaultController<Uint8Array> | undefined;
 let replay: () => Response;
 const frame = (event: string, data: unknown) => new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -71,6 +74,9 @@ beforeEach(() => {
   hold = undefined;
   release = [];
   sends = [];
+  pressIds = [];
+  refusal = undefined;
+  running = [];
   turn = undefined;
   replay = runningReplay;
   vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 404 })));
@@ -86,11 +92,14 @@ beforeEach(() => {
       if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(reply())); });
       return reply();
     }
-    if (url.pathname === '/conversation/turns/active') return Response.json({ turns: [] });
+    if (url.pathname === '/conversation/turns/active') return Response.json({ turns: running });
     if (url.pathname === '/conversation/sessions') return Response.json({ id: '7', channel: 'chat' });
-    if (url.pathname.endsWith('/turns')) {
-      sends.push(JSON.parse(String(init?.body)).text as string);
+    if (url.pathname.endsWith('/turns') || url.pathname.endsWith('/steer')) {
+      const body = JSON.parse(String(init?.body)) as { text: string; submissionId?: string };
+      sends.push(body.text);
+      pressIds.push(body.submissionId);
       if (hold?.(url)) return new Promise<Response>((resolve) => { release.push(() => resolve(Response.json({}, { status: 409 }))); });
+      if (refusal) return Response.json(refusal, { status: 409 });
       return new Response(new ReadableStream({ start(controller) { turn = controller; } }));
     }
     if (url.pathname.endsWith('/events')) return replay();
@@ -263,6 +272,124 @@ it('shows the unsent draft only to the account that typed it, never an ownerless
   await answerRestore();
   await screen.findByText('Row 2');
   expect(composer().value).toBe('Half written');
+});
+
+const unconfirmed = () => screen.queryAllByText(/I lost track of that reply/).length;
+const restore = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Restore message' })); });
+/** Dan's message as history returns it to him, carrying the ID of the press that sent it. */
+const saved = (id: number, text: string, submissionId: string, submissionKind = 'turn') =>
+  row(id, text, { role: 'dan', submissionId, submissionKind });
+
+/** Sends words the server never answers, then loses the page. */
+async function sendAndReload(view: { unmount(): void }, text = 'First question') {
+  hold = (url) => url.pathname.endsWith('/turns');
+  await type(text);
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  view.unmount();
+  hold = undefined;
+  return openChat();
+}
+
+it('keeps an unconfirmed send across a reload and resends it only on request, as the same press', async () => {
+  await sendAndReload(await openChat());
+  expect(shows('First question')).toBe(1);
+  expect(unconfirmed()).toBe(1);
+  expect(composer().value).toBe('');
+  expect(sends, 'nothing is resent on its own').toHaveLength(1);
+
+  // The server had it all along and is still answering it.
+  refusal = { error: 'Already received', code: 'submission_received', sourceTurnId: '20', turnId: '20', sessionId: '7' };
+  running = [{ sessionId: '7', messageId: '20' }];
+  stored = [...rows(1, 2), saved(20, 'First question', pressIds[0]!)];
+  await restore();
+  await type(composer().value);
+
+  await vi.waitFor(() => expect(turn).toBeDefined());
+  await act(async () => { turn!.enqueue(frame('done', { id: '21', sessionId: '7', role: 'jarvis', text: 'The answer', model: null, at })); turn!.close(); });
+  await screen.findByText('The answer');
+  expect(pressIds[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  expect(pressIds[1]).toBe(pressIds[0]);
+  expect(sends).toHaveLength(2);
+  expect(shows('First question')).toBe(1);
+  expect(unconfirmed()).toBe(0);
+  expect(composer().value).toBe('');
+  expect(recovery('dan')).toBe('');
+});
+
+it('clears restored words once history shows that press was received, and its warning once the reply is there', async () => {
+  await sendAndReload(await openChat());
+  await restore();
+  expect(composer().value).toBe('First question');
+
+  stored = [...rows(1, 2), saved(20, 'First question', pressIds[0]!)];
+  await comeBack();
+  await settle();
+
+  expect(composer().value).toBe('');
+  expect(shows('First question')).toBe(1);
+  expect(unconfirmed(), 'the reply is still unconfirmed').toBe(1);
+  expect(screen.queryByRole('button', { name: 'Restore message' })).toBeNull();
+
+  stored.push(row(21, 'The answer', { replyToTurnId: '20' }));
+  await comeBack();
+  await screen.findByText('The answer');
+  expect(unconfirmed()).toBe(0);
+  expect(sends).toHaveLength(1);
+  expect(recovery('dan')).toBe('');
+});
+
+it('gives different words their own press ID and leaves the unconfirmed send kept', async () => {
+  await sendAndReload(await openChat());
+  await type('Another question');
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+
+  expect(pressIds[1]).not.toBe(pressIds[0]);
+  expect(unconfirmed()).toBe(1);
+});
+
+it('keeps an unconfirmed send with Dan across an account switch', async () => {
+  await openChat();
+  hold = (url) => url.pathname.endsWith('/turns');
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+
+  await changeAccount('other');
+  await answerRestore();
+  await screen.findByLabelText('Message Jarvis');
+  await settle();
+  expect(shows('First question') + unconfirmed()).toBe(0);
+  expect(recovery('other')).not.toContain('First question');
+
+  await changeAccount('dan');
+  await answerRestore();
+  await screen.findByText('Row 2');
+  expect(shows('First question')).toBe(1);
+  expect(unconfirmed()).toBe(1);
+  expect(sends).toHaveLength(1);
+});
+
+it('keeps an unconfirmed correction to a running reply across a reload', async () => {
+  const view = await openChat();
+  await type('First question');
+  await vi.waitFor(() => expect(sends).toHaveLength(1));
+  await act(async () => { turn!.enqueue(accepted); });
+  hold = (url) => url.pathname.endsWith('/steer');
+  await type('Correction');
+  await vi.waitFor(() => expect(sends).toHaveLength(2));
+  view.unmount();
+  hold = undefined;
+  await openChat();
+
+  expect(shows('Correction')).toBe(1);
+  expect(unconfirmed()).toBe(1);
+  expect(pressIds[1]).toBeDefined();
+  expect(sends).toHaveLength(2);
+
+  stored = [...rows(1, 2), saved(22, 'Correction', pressIds[1]!, 'steer')];
+  await comeBack();
+  await settle();
+  expect(shows('Correction')).toBe(1);
+  expect(unconfirmed(), 'a stored correction needs no warning').toBe(0);
 });
 
 it('ignores a late older page after the account changes', async () => {

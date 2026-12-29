@@ -43,6 +43,7 @@ import {
   loadConversationHistory,
   sendChatTurn,
   steerChatTurn,
+  AlreadyReceived,
   waitForChatSetup,
   type ChatMessage,
   type ChatFoodInvitation,
@@ -78,7 +79,7 @@ type DictationWindow = Window & {
   webkitSpeechRecognition?: new () => DictationRecognition;
 };
 
-type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[] };
+type QueuedMessage = { recovery?: RecoverableTurn; id: number; text: string; attachments?: ChatAttachment[]; submissionId?: string };
 const followThreshold = 32;
 
 /** The unsent message survives moving between pages in this tab, for its own account; it is never sent anywhere. */
@@ -242,6 +243,7 @@ export function ConversationHistory({
   const [historyErrorId, setHistoryErrorId] = useState(0);
   const [historyErrorSource, setHistoryErrorSource] = useState<'latest' | 'older'>('latest');
   const [reload, setReload] = useState(0);
+  const [reattach, setReattach] = useState(0);
   const [session, setSession] = useState<ChatSession | null>(null);
   const [runtimeSelectorOpen, setRuntimeSelectorOpen] = useState(false);
   const [runtimeAvailability, setRuntimeAvailability] = useState<RuntimeTestAvailability>({});
@@ -313,18 +315,26 @@ export function ConversationHistory({
   const recoveryKey = conversationRecoveryKey(config.backendUrl, owner);
   const draftKey = conversationDraftKey(config.backendUrl, owner);
   const [draft, setDraft] = useState(() => readDraft(draftKey));
+  const draftValue = useRef(draft);
   const [recovered] = useState(() => readConversationRecovery(recoveryKey));
   const [queue, setQueue] = useState<QueuedMessage[]>(recovered.queue);
   const [queuePaused, setQueuePaused] = useState(recovered.queue.length > 0);
   const [recoveryUnavailable, setRecoveryUnavailable] = useState(false);
   const [activeMessage, setActiveMessage] = useState<QueuedMessage | null>(null);
+  /** Corrections sent to the running reply that the server has not confirmed yet. */
+  const [steers, setSteers] = useState<QueuedMessage[]>([]);
   const [failedTurns, setFailedTurns] = useState<FailedTurn[]>(recovered.failedTurns);
+  const failedRef = useRef(failedTurns);
+  /** The message the running reply answers. */
+  const turnRoot = useRef<string | null>(null);
   useLayoutEffect(() => {
-    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns });
+    failedRef.current = failedTurns;
+    const pending = activeMessage ? [activeMessage, ...steers] : steers;
+    const unavailable = !saveConversationRecovery(recoveryKey, { queue, failedTurns, pending });
     let active = true;
     queueMicrotask(() => { if (active) setRecoveryUnavailable(unavailable); });
     return () => { active = false; };
-  }, [failedTurns, queue, recoveryKey]);
+  }, [activeMessage, failedTurns, queue, recoveryKey, steers]);
   const [streamedText, setStreamedText] = useState('');
   const [streamedAcknowledgment, setStreamedAcknowledgment] = useState('');
   const [foodInvitation, setFoodInvitation] = useState<ChatFoodInvitation | null>(null);
@@ -398,13 +408,35 @@ export function ConversationHistory({
   }, []);
   /** Each turn's final reply, as history has shown it. */
   const answered = useRef(new Map<string, ConversationHistoryMessage>());
+  const releaseFiles = attachments.release;
+  /** A press the server holds is no longer unsent, nor are its words if they were put back in the composer. */
+  const settle = useCallback((rows: readonly Pick<ConversationHistoryMessage, 'id' | 'submissionId' | 'submissionKind'>[]) => {
+    const stored = new Map(rows.flatMap((row) => row.submissionId ? [[row.submissionId, row] as const] : []));
+    const held = (turn: FailedTurn) => !turn.messageId && turn.submissionId ? stored.get(turn.submissionId) : undefined;
+    const sent = failedRef.current.filter(held);
+    if (!sent.length) return;
+    const restored = sent.find((turn) => turn.text === draftValue.current);
+    if (restored) {
+      draftValue.current = '';
+      setDraft('');
+      releaseFiles((restored.attachments ?? []).map((file) => file.id));
+    }
+    setFailedTurns((current) => current.flatMap((turn) => {
+      const row = held(turn);
+      if (!row) return [turn];
+      // Until the reply is read the warning stays under the stored message. A correction has no reply of its own,
+      // and a turn being followed now needs no warning.
+      return row.submissionKind === 'turn' && row.id !== turnRoot.current ? [{ ...turn, messageId: row.id }] : [];
+    }));
+  }, [releaseFiles]);
   const showPage = useCallback((page: ConversationHistoryPage) => {
     for (const row of page.messages) if (row.replyToTurnId) answered.current.set(row.replyToTurnId, row);
     setMessages((current) => mergeMessages(current, page.messages));
+    settle(page.messages);
     // A turn whose outcome this tab lost is settled once history holds its final reply.
     setFailedTurns((current) => current.some((turn) => turn.messageId && answered.current.has(turn.messageId))
       ? current.filter((turn) => !turn.messageId || !answered.current.has(turn.messageId)) : current);
-  }, []);
+  }, [settle]);
   // A history page is cut at 8 MiB, so the latest one promises no particular row.
   const readHistory = useCallback(async () => {
     const read = async (before?: string) => {
@@ -473,12 +505,10 @@ export function ConversationHistory({
   }, [ownerToken, config, showPage, syncHistory]);
   const nextQueueId = useRef(Math.max(0, ...recovered.queue.map(item => item.id), ...recovered.failedTurns.map(item => item.id)));
   const turnInFlight = useRef(false);
-  const draftValue = useRef(draft);
   useEffect(() => { writeDraft(draftKey, draft); }, [draftKey, draft]);
   const dismissHistoryError = useCallback(() => setHistoryError(''), []);
   const turnController = useRef<AbortController | null>(null);
   const steeringWrite = useRef(Promise.resolve());
-  const turnRoot = useRef<string | null>(null);
   const turnSession = useRef<ChatSession | null>(null);
 
   useEffect(() => () => { turnController.current?.abort(); }, []);
@@ -897,48 +927,56 @@ export function ConversationHistory({
     draftValue.current = '';
     setDraft('');
     setTurnError('');
-    // Sending the same words and files again replaces the unsaved attempt, so it cannot be restored twice.
     const sent = files.map((file) => file.id).join();
-    setFailedTurns((current) => current.filter((turn) => turn.messageId !== undefined || turn.text !== text ||
-      (turn.attachments ?? []).map((file) => file.id).join() !== sent));
+    const samePress = (turn: FailedTurn) => turn.messageId === undefined && turn.text === text &&
+      (turn.attachments ?? []).map((file) => file.id).join() === sent;
+    // The same words and files again are the same press: the server stores it once, and its warning is replaced.
+    const submissionId = failedTurns.find(samePress)?.submissionId ?? crypto.randomUUID();
+    setFailedTurns((current) => current.filter((turn) => !samePress(turn)));
     setHasSent(true);
     setSentCount((count) => count + 1);
     // A new message needs its reply visible: bring history back and follow the latest content.
     followLatest.current = true;
     setAtLatest(true);
     revealHistory();
-    const queued: QueuedMessage = { id: ++nextQueueId.current, text, ...(files.length ? { attachments: files } : {}) };
+    const queued: QueuedMessage = { id: ++nextQueueId.current, text, submissionId, ...(files.length ? { attachments: files } : {}) };
     const activeSession = turnSession.current;
     const rootId = turnRoot.current;
     // Steering carries text only, so a message with files waits in the queue instead.
     const visualRequest = cameraRequest || screenRequest || (screenShare?.sharing && isSharedBrowserRequest(text));
     if (sending && !queueOnly && activeSession && rootId && files.length === 0 && !visualRequest) {
       setSteering(true);
+      setSteers((current) => [...current, queued]);
       const target = turnController.current;
       steeringWrite.current = steeringWrite.current.then(async () => {
         if (target !== turnController.current) {
           setQueue((current) => [...current, queued]);
           return;
         }
-        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId);
+        const message = await steerChatTurn(tokenProvider, config, activeSession, text, rootId, undefined, submissionId);
         setMessages((current) => mergeMessages(current, [asHistoryMessage(message)]));
       }).catch((reason: unknown) => {
         setSteering(false);
+        if (reason instanceof AlreadyReceived) {
+          unreadTurn.current ??= reason.sourceTurnId;
+          setReload((value) => value + 1);
+          return;
+        }
         const error = reason instanceof Error ? reason.message : 'Jarvis could not steer the active reply.';
         if (error.includes('No active chat turn to steer')) {
           setQueue((current) => [...current, queued]);
         } else {
-          setTurnError(error);
+          setFailedTurns((current) => [...current, { ...queued, error, partialReply: '', acknowledgment: '' }]);
           if (!draftValue.current) {
             draftValue.current = text;
             setDraft(text);
           }
         }
-      });
+      }).finally(() => setSteers((current) => current.filter((item) => item !== queued)));
       return;
     }
     setQueue((current) => [...current, queued]);
-  }, [camera, config, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, tokenProvider, uploadingFiles, voiceActive]);
+  }, [camera, config, failedTurns, readyFiles, revealHistory, screenShare?.sharing, sending, takeFiles, tokenProvider, uploadingFiles, voiceActive]);
 
   useEffect(() => {
     const intent = conversationIntents.pending[0];
@@ -969,8 +1007,13 @@ export function ConversationHistory({
     const id = attachments.items.find((item) => item.key === key)?.id;
     attachments.remove(key);
     if (id) {
-      setFailedTurns((current) => current.map((turn) => turn.attachments
-        ? { ...turn, attachments: turn.attachments.filter((file) => file.id !== id) } : turn));
+      setFailedTurns((current) => current.map((turn) => {
+        if (!turn.attachments?.some((file) => file.id === id)) return turn;
+        // With a file gone it is no longer the same press.
+        const changed = { ...turn, attachments: turn.attachments.filter((file) => file.id !== id) };
+        delete changed.submissionId;
+        return changed;
+      }));
     }
   };
 
@@ -1039,6 +1082,7 @@ export function ConversationHistory({
           messageId = message.id;
           turnRoot.current = message.id;
           setActiveMessage(null);
+          settle([message]);
           setMessages((current) => current.some(saved => saved.id === message.id) ? current
             : mergeMessages(current, [asHistoryMessage(message, queuedFiles)]));
         },
@@ -1081,6 +1125,7 @@ export function ConversationHistory({
           soughtReply = true;
           return findReply(activeSession.id, turnId);
         },
+        queued.submissionId,
       );
       setMessages((current) => addStreamed(current.map(message => message.id === messageId && assistant.visualResult
         ? { ...message, visualResult: assistant.visualResult } : message), asHistoryMessage(assistant)));
@@ -1090,6 +1135,13 @@ export function ConversationHistory({
       if (!soughtReply) unreadTurn.current ??= messageId ?? null;
       setReload((value) => value + 1);
     } catch (reason) {
+      if (reason instanceof AlreadyReceived) {
+        // An earlier try of this press got through: show what was stored. Nothing was sent again.
+        unreadTurn.current ??= reason.sourceTurnId;
+        setReload((value) => value + 1);
+        if (reason.running) setReattach((value) => value + 1);
+        return;
+      }
       const message = controller.signal.aborted
         ? failureCopy.stopped.chat
         : reason instanceof Error ? reason.message : failureCopy.cut_off.chat;
@@ -1119,7 +1171,7 @@ export function ConversationHistory({
       turnInFlight.current = false;
       setSending(false);
     }
-  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply]);
+  }, [session, config, camera, screenShare, restoreTurn, isOwner, ownerToken, ensureChatSession, findReply, settle]);
 
   useEffect(() => {
     if (queuePaused || sending || voiceActive || turnInFlight.current || queue.length === 0 || !isOwner()) return;
@@ -1152,7 +1204,7 @@ export function ConversationHistory({
       window.removeEventListener('online', onReturn);
       document.removeEventListener('visibilitychange', onReturn);
     };
-  }, [tokenProvider, config, runTurn, isOwner]);
+  }, [tokenProvider, config, runTurn, isOwner, reattach]);
 
   function failedTurnFeedback(turn: FailedTurn) {
     // Dan's own Stop ends a turn; it is not a failure, so it is a status and not an alert.

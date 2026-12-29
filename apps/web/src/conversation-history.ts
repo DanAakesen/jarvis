@@ -29,6 +29,9 @@ export interface ConversationHistoryMessage {
   visualResult?: VisualResult;
   /** On a turn's final reply: the message that turn answered. */
   replyToTurnId?: string;
+  /** To the owner, on Dan's message: the press of Send that stored it. */
+  submissionId?: string;
+  submissionKind?: string;
 }
 
 export interface ConversationHistoryPage {
@@ -51,6 +54,7 @@ export interface ChatMessage {
   model: string | null;
   at: string;
   visualResult?: VisualResult;
+  submissionId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -207,6 +211,13 @@ export class ChatTurnError extends Error {
       ? managedProviderCause(providerCause) : undefined;
   }
 }
+/** The server had already stored this press, so nothing was stored or sent again. */
+export class AlreadyReceived extends Error {
+  constructor(readonly sourceTurnId: string, readonly running: boolean) {
+    super('Jarvis already has that message.');
+  }
+}
+
 function chatFailureCode(value: unknown): ChatTurnFailureCode | undefined {
   return typeof value === 'string' && (Object.hasOwn(chatTurnFailureMessages, value) || managedFailures.has(value)) ? value as ChatTurnFailureCode : undefined;
 }
@@ -275,16 +286,21 @@ async function chatResponse(
     let message: string = clientFailureCopy.not_sent.chat;
     let code: ChatTurnFailureCode | undefined;
     let delivery: ChatTurnError['delivery'] = 'unknown';
+    let received: AlreadyReceived | undefined;
     try {
       const error: unknown = await response.json();
       if (isRecord(error)) {
+        if (response.status === 409 && error.code === 'submission_received' &&
+            typeof error.sourceTurnId === 'string' && /^[1-9]\d{0,18}$/.test(error.sourceTurnId)) {
+          received = new AlreadyReceived(error.sourceTurnId, typeof error.turnId === 'string');
+        }
         code = chatFailureCode(error.code);
         message = code ? chatFailureMessage(code) : stableChatMessage(error.error, message);
         if (typeof error.error === 'string' && preacceptChatMessages.has(error.error) &&
             (response.status < 500 || response.status === 503)) delivery = 'not_accepted';
       }
     } catch { /* Keep the stable response error. */ }
-    throw new ChatTurnError(message, code, delivery);
+    throw received ?? new ChatTurnError(message, code, delivery);
   }
   return response;
 }
@@ -334,6 +350,7 @@ function chatMessageResult(message: ChatMessage): ChatMessage {
     id: message.id, sessionId: message.sessionId, role: message.role,
     text: message.text, model: message.model, at: message.at,
     ...(visualResult ? { visualResult } : {}),
+    ...(typeof message.submissionId === 'string' ? { submissionId: message.submissionId } : {}),
   };
 }
 
@@ -415,6 +432,8 @@ export async function sendChatTurn(
   onReplay?: () => void,
   /** Finds an evicted turn's saved reply. A caller that already reads history does it, so no page is read twice. */
   findReply?: (turnId: string) => Promise<ChatMessage | undefined>,
+  /** Names this press, so the server never stores it twice. */
+  submissionId?: string,
 ): Promise<ChatMessage> {
   if (visualContext !== undefined && screenContext !== undefined) {
     throw new Error('Send visual context or legacy screen context, not both.');
@@ -443,6 +462,7 @@ export async function sendChatTurn(
           ...(screenContext === undefined ? {} : { screenContext }),
           ...(visual === undefined ? {} : { visualContext: visual }),
           ...(sharedScreenContext === undefined ? {} : { sharedScreenContext }),
+          ...(submissionId ? { submissionId } : {}),
         },
         'text/event-stream',
         onDeliveryUncertain,
@@ -600,12 +620,13 @@ export async function steerChatTurn(
   text: string,
   turnId: string,
   signal?: AbortSignal,
+  submissionId?: string,
 ): Promise<SteeringMessage> {
   const response = await chatResponse(
     getAccessToken,
     config,
     `/conversation/sessions/${session.id}/steer`,
-    { text },
+    { text, ...(submissionId ? { submissionId } : {}) },
     'application/json',
     undefined,
     signal,
@@ -669,6 +690,8 @@ export async function loadConversationHistory(
         ...(message.attachments === undefined ? {} : { attachments: message.attachments }),
         ...(visualResult ? { visualResult } : {}),
         ...('replyToTurnId' in message && typeof message.replyToTurnId === 'string' ? { replyToTurnId: message.replyToTurnId } : {}),
+        ...('submissionId' in message && typeof message.submissionId === 'string' ? { submissionId: message.submissionId } : {}),
+        ...('submissionKind' in message && typeof message.submissionKind === 'string' ? { submissionKind: message.submissionKind } : {}),
       };
     }),
   };
