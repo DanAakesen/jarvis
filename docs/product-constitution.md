@@ -26,6 +26,10 @@ The team owns build quality, safety and delivery. Keep one owner responsible for
 
 ## Stay responsive while work continues
 
+**Hands-free control is the primary way to use Windows through Live 1.2.** Dan can watch the laptop or walk away. Once he starts Live, he can complete a task across apps without looking at the screen, touching the keyboard or mouse, or switching to Chat. Jarvis uses the view Dan shares, carries out the authorized steps, verifies their effects and says what changed or what got in the way.
+
+**Keep the conversation full duplex.** Dan can speak while Jarvis is talking or operating the PC. He can answer a question, change direction or say “Stop” without waiting for a turn. Stop halts running work and leaves the call connected. If Dan takes over the PC, Jarvis yields immediately.
+
 **A live camera or screen adds to what Jarvis understands.** Dan can still ask about yesterday’s calendar, draft an email or steer an action by voice or text. Across Chat and Voice on Windows and iPhone, the backend keeps the same conversation, memory, personal priorities, connected sources, tools, relevant Proactive Intelligence (PI) updates and work in progress available to Jarvis.
 
 Jarvis should recognize what matters as soon as the evidence is clear, whether it comes from speech, text, a sound or a change in view. Aim for decisions in milliseconds when the moment matters. Dan should be able to point, correct, slow or stop an action while deeper reasoning or a lookup continues. Measure from the cue to the correct result Dan can see or hear. For a stop, that means when movement actually stops.
@@ -55,6 +59,7 @@ The Orchestrator owns the end-to-end outcome through delegation, integration and
 Judge completion by what Dan can do next. For example:
 
 - **Speak → type → speak.** Start a plan aloud, mute the microphone, type a new constraint and ask a follow-up aloud after unmuting. The answer uses the typed constraint. History shows each turn once. A successful Send alone proves too little.
+- **Walk away → steer → stop.** On a real Live 1.2 call, ask Jarvis to open a shared document and read it aloud. Interrupt with “Skip to the next heading.” Check that Jarvis moves to the right section and reads it. Say “Stop”, then ask which section it reached. The work stops and Dan hears the answer on the same call without touching the PC.
 - **Show → act → revisit.** Ask to see a week, open an event directly from the schedule and return to the conversation. The same schedule remains available without a second text list or a duplicate live panel.
 - **Look up → steer → draft.** While Jarvis scrolls a shared document on Windows, ask who organized yesterday’s meeting about it. Stop on a particular line while the calendar lookup continues. In iPhone Chat, ask Jarvis to draft a note to the organizer about that line. Check both the stopping point and the unsent draft.
 - **Read → draft → review.** Start a reply from a selected email. The editable draft belongs to that message, survives review and stays unsent until requested.
