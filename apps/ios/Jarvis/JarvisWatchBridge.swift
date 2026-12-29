@@ -614,15 +614,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
                 }
                 await JarvisAppCache.invalidateAll(.tasks)
                 return try encode(write)
-            } catch JarvisNotesClientError.taskConflict {
-                await JarvisAppCache.invalidateAll(.tasks)
-                throw WatchTaskMutationFailure(code: "task_conflict",
-                                               message: "This task changed. Refresh it before trying again.",
-                                               retryable: false, outcomeUnknown: false)
             } catch JarvisClientError.signInRequired { throw WatchFailure.signInRequired }
             catch {
                 await JarvisAppCache.invalidateAll(.tasks)
-                throw WatchTaskMutationFailure.unknown
+                throw WatchTaskMutationFailure.completion(error)
             }
         case .workouts:
             let since = WatchTraining.listStart(now: Date())

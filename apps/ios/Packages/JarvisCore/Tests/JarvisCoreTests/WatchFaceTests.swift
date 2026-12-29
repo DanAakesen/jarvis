@@ -141,88 +141,165 @@ final class WatchFaceTests: XCTestCase {
 
     private func task(_ digit: String, done: Bool = false) -> VaultTask {
         VaultTask(id: String(repeating: digit, count: 64), text: digit, done: done, dueDate: "2026-03-09", dueTime: nil,
-                  dueAt: nil, priority: .normal, path: "Personal/Personal tasks.md", line: 1, heading: nil, version: "1")
+                  dueAt: nil, priority: .normal, path: "Personal/Personal tasks.md", line: 1, heading: nil,
+                  version: String(repeating: "f", count: 64))
     }
 
-    /// The reply the iPhone sends on for a tick the server answered with 200.
-    private func written(id: String, line: Int, done: Bool = true, path: String = "Personal/Personal tasks.md") -> WatchReply {
-        let json = #"{"id":"\#(id)","path":"\#(path)","line":\#(line),"done":\#(done),"version":"2"}"#
-        return WatchReply(id: UUID(), data: Data(json.utf8))
+    /// The server's 200 body. A repeating task's completed line also carries its text and the next occurrence.
+    private func saved(id: String, line: Int, done: Bool = true, path: String = "Personal/Personal tasks.md",
+                       text: String = "a", next: (id: String, line: Int)? = nil) -> String {
+        let nextTask = next.map {
+            #","nextTask":{"id":"\#($0.id)","path":"\#(path)","line":\#($0.line),"text":"\#(text)","done":false}"#
+        } ?? ""
+        return #"{"id":"\#(id)","path":"\#(path)","line":\#(line),"done":\#(done),"text":"\#(text)","commit":null,"#
+            + #""version":"\#(String(repeating: "e", count: 64))"\#(nextTask)}"#
     }
 
-    /// The reply the iPhone sends on when the server answers 409: the tapped line is not what Dan saw.
-    private var conflict: WatchReply {
-        WatchReply(id: UUID(), taskError: .init(code: "task_conflict", message: "This task changed.",
-                                                retryable: false, outcomeUnknown: false))
+    /// The iPhone's side of one completion: the real notes client against a server answer, then the bridge's reply,
+    /// which the Watch's connection throws when it names a task failure.
+    @MainActor
+    private func phone(_ request: WatchRequest, status: Int, body: String) async throws -> WatchReply {
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: URL(string: "https://api.example.invalid/api")!),
+            transport: TaskDoneTransport(response: HTTPResponse(statusCode: status, body: Data(body.utf8))),
+            tokenStore: TaskDoneTokenStore(), accessTokenProvider: TaskDoneTokenProvider())
+        do {
+            let write = try await JarvisNotesClient(client: client)
+                .setTaskDone(try XCTUnwrap(request.completionWatchTask), done: true)
+            return WatchReply(id: request.id, data: try WatchCodec.encode(write))
+        } catch {
+            throw WatchTaskMutationFailure.completion(error)
+        }
     }
 
-    func testSmartStackDoneKeepsOneRequestAndIsNeverShownDoneUnconfirmed() throws {
+    /// The Watch app's pass over the queue.
+    @MainActor
+    private func flush(
+        _ queue: WatchTaskDoneQueue,
+        send: @MainActor (WatchRequest, _ leaving: @escaping @MainActor () throws -> Void) async throws -> WatchReply
+    ) async throws {
+        for entry in queue.entries() where entry.isPending {
+            if let next = await queue.deliver(entry, send: send) { try queue.save(next) } else { queue.remove(entry.id) }
+        }
+    }
+
+    private func temporaryQueue() -> WatchTaskDoneQueue {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let queue = WatchTaskDoneQueue(directory: directory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return WatchTaskDoneQueue(directory: directory)
+    }
+
+    @MainActor
+    func testATapWaitsWhileTheWatchIsOfflineAndThenLeavesOnce() async throws {
+        let queue = temporaryQueue()
         let first = try queue.enqueue(task("a"))
         XCTAssertEqual(try queue.enqueue(task("a")).requestID, first.requestID)
-        XCTAssertEqual(try first.request().id, first.requestID)
+        XCTAssertTrue(try first.request().isValid)
 
-        let uncertain = try XCTUnwrap(first.after(WatchTaskDoneResult.classify(.failure(WatchFailure.unavailable), task: task("a"))))
-        XCTAssertEqual(uncertain.state, .uncertain)
-        XCTAssertTrue(uncertain.isPending)
-        XCTAssertNil(first.after(.confirmed))
-
-        let card = WatchNextTaskCard(tasks: [task("a"), task("b")], queue: [uncertain])
+        try await flush(queue) { _, _ in throw WatchFailure.unavailable }
+        XCTAssertEqual(queue.entry(first.id), first)
+        let card = WatchNextTaskCard(tasks: [task("a"), task("b")], queue: queue.entries())
         XCTAssertEqual(card.task?.id, task("b").id)
         XCTAssertEqual(card.pending, 1)
-        XCTAssertEqual(WatchNextTaskCard(tasks: [task("a")], queue: [uncertain]).status, .waiting(.uncertain))
+        XCTAssertEqual(WatchNextTaskCard(tasks: [task("a")], queue: queue.entries()).status, .waiting(.queued))
         XCTAssertEqual(WatchNextTaskCard(tasks: nil, queue: []).status, .unknown)
         XCTAssertEqual(WatchNextTaskCard(tasks: [], queue: []).status, .nothing)
+
+        var sent: [UUID] = []
+        try await flush(queue) { request, leaving in
+            try leaving()
+            XCTAssertEqual(queue.entry(first.id)?.state, .uncertain, "Recorded as sent before it leaves")
+            sent.append(request.id)
+            return try await self.phone(request, status: 200, body: self.saved(id: first.id, line: 1))
+        }
+        XCTAssertEqual(sent, [first.requestID])
+        XCTAssertEqual(queue.entries(), [])
     }
 
-    /// A lost reply, then the line has moved: the server answers 409 and the tapped id is gone from the open list,
-    /// whether or not the first send completed the task. Nothing may read as done, and nothing more is sent.
-    func testAConflictAfterALostReplyIsNeitherDoneNorSentAgain() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let queue = WatchTaskDoneQueue(directory: directory)
-        var sent = try queue.enqueue(task("a"))
-        sent.state = .uncertain
-        let outcome = WatchTaskDoneResult.classify(.success(conflict), task: sent.task)
-        let stopped = try XCTUnwrap(sent.after(outcome))
-        XCTAssertEqual(stopped.state, .unconfirmed)
-        XCTAssertFalse(stopped.isPending)
-        try queue.save(stopped)
+    /// The server applies the tick, the reply is lost, and an identical line moves into its place: the same request
+    /// would tick that one too, so it never leaves again.
+    @MainActor
+    func testALostReplyIsUnconfirmedAndNeverSentAgain() async throws {
+        let queue = temporaryQueue()
+        let tapped = try queue.enqueue(task("a"))
+        var sends = 0
+        let lost: @MainActor (WatchRequest, @escaping @MainActor () throws -> Void) async throws -> WatchReply = { _, leaving in
+            try leaving()
+            sends += 1
+            throw WatchFailure.unavailable
+        }
+        try await flush(queue, send: lost)
+        try await flush(queue, send: lost)
+        XCTAssertEqual(queue.entry(tapped.id)?.state, .unconfirmed)
+        // A card drawn before the answer cannot start it again.
+        XCTAssertEqual(try queue.enqueue(task("a")).requestID, tapped.requestID)
+        try await flush(queue, send: lost)
+        XCTAssertEqual(sends, 1)
 
-        // The same task, moved down a line, has another id and is still open in the list.
         let card = WatchNextTaskCard(tasks: [task("b")], queue: queue.entries())
         XCTAssertEqual(card.status, .unconfirmed)
-        XCTAssertEqual(card.task?.id, sent.id)
+        XCTAssertEqual(card.task?.id, tapped.id)
         XCTAssertEqual(card.pending, 0)
-        // Only a new tap, on what Dan then sees, sends again.
-        XCTAssertNotEqual(try queue.enqueue(task("a")).requestID, sent.requestID)
+        queue.remove(tapped.id)
+        XCTAssertNotEqual(try queue.enqueue(task("a")).requestID, tapped.requestID)
+
+        // The app was closed between the send and its answer.
+        var cut = tapped
+        cut.state = .uncertain
+        try queue.save(cut)
+        try await flush(queue, send: lost)
+        XCTAssertEqual(queue.entry(tapped.id)?.state, .unconfirmed)
+        XCTAssertEqual(sends, 1)
     }
 
-    func testOnlyARequestThatNeverLeftTheIPhoneIsNotDone() throws {
-        let queued = WatchTaskDoneEntry(task: task("a"), tappedAt: Date())
-        let refused = WatchTaskDoneResult.classify(.failure(WatchFailure.invalidRequest), task: queued.task)
-        XCTAssertEqual(queued.after(refused)?.state, .failed)
-        var sent = queued
-        sent.state = .uncertain
-        XCTAssertEqual(sent.after(refused)?.state, .unconfirmed)
-        // A first conflict may be a task already done elsewhere, so it is not called undone either.
-        XCTAssertEqual(queued.after(.changed)?.state, .unconfirmed)
-    }
-
-    /// The server writes a repeating task's completed line one below the tapped one, under its next occurrence.
-    func testARepeatingTasksCompletedLineConfirmsTheTick() {
-        let tapped = task("a")
-        func result(_ reply: WatchReply) -> WatchTaskDoneResult {
-            WatchTaskDoneResult.classify(.success(reply), task: tapped)
+    @MainActor
+    func testAServerRefusalIsFinalAndAnyOtherFailureIsUnconfirmed() async throws {
+        let cases: [(Int, String, WatchTaskDoneEntry.State)] = [
+            (400, #"{"error":"Unsupported repeat pattern. Nothing was changed."}"#, .failed),
+            (403, #"{"error":"Owner only."}"#, .failed),
+            // Refused, but the task may have been ticked elsewhere, so it is not called undone.
+            (409, #"{"error":"This task changed in the vault. Refresh the list."}"#, .unconfirmed),
+            (500, "{}", .unconfirmed),
+            (503, #"{"error":"The task save outcome is unknown."}"#, .unconfirmed),
+        ]
+        for (status, body, expected) in cases {
+            let queue = temporaryQueue()
+            let tapped = try queue.enqueue(task("a"))
+            var sends = 0
+            for _ in 0..<2 {
+                try await flush(queue) { request, leaving in
+                    try leaving()
+                    sends += 1
+                    return try await self.phone(request, status: status, body: body)
+                }
+            }
+            XCTAssertEqual(queue.entry(tapped.id)?.state, expected, "HTTP \(status)")
+            XCTAssertEqual(sends, 1, "HTTP \(status)")
         }
-        XCTAssertEqual(result(written(id: tapped.id, line: 1)), .confirmed)
-        XCTAssertEqual(result(written(id: task("b").id, line: 2)), .confirmed)
-        for wrong in [written(id: task("b").id, line: 1), written(id: task("b").id, line: 3),
-                      written(id: task("b").id, line: 2, done: false),
-                      written(id: task("b").id, line: 2, path: "Work/Work tasks.md")] {
-            XCTAssertEqual(result(wrong), .uncertain)
+        // A request the Watch cannot build or send at all is not retried either.
+        let queued = WatchTaskDoneEntry(task: task("a"), tappedAt: Date())
+        let outcome = WatchTaskDoneResult.classify(.failure(WatchFailure.invalidRequest), task: queued.task)
+        XCTAssertEqual(queued.after(outcome)?.state, .failed)
+    }
+
+    /// The server writes a repeating task's completed line one below the tapped one, under its next occurrence, which
+    /// takes the tapped id. Nothing else one line below confirms the tick.
+    @MainActor
+    func testOnlyTheRepeatingTasksOwnCompletedLineConfirmsTheTick() async throws {
+        let tapped = task("a"), other = task("b").id
+        let request = try WatchTaskDoneEntry(task: tapped, tappedAt: Date()).request()
+        func result(_ body: String) async throws -> WatchTaskDoneResult {
+            WatchTaskDoneResult.classify(.success(try await phone(request, status: 200, body: body)), task: tapped)
+        }
+        let repeated = try await result(saved(id: other, line: 2, next: (tapped.id, 1)))
+        XCTAssertEqual(repeated, .confirmed)
+        for wrong in [saved(id: other, line: 2), saved(id: other, line: 2, text: "b", next: (tapped.id, 1)),
+                      saved(id: other, line: 2, next: (task("c").id, 1)), saved(id: other, line: 1),
+                      saved(id: other, line: 3, next: (tapped.id, 1)),
+                      saved(id: other, line: 2, done: false, next: (tapped.id, 1)),
+                      saved(id: other, line: 2, path: "Work/Work tasks.md", next: (tapped.id, 1))] {
+            let outcome = try await result(wrong)
+            XCTAssertEqual(outcome, .uncertain, wrong)
         }
     }
 
@@ -283,4 +360,21 @@ final class WatchFaceTests: XCTestCase {
         let ref = JarvisHomeBriefingRef(id: "a", revision: "2")
         XCTAssertEqual(WatchAppLink.messageRef(WatchAppLink.messageURL(ref)), ref)
     }
+}
+
+private struct TaskDoneTransport: HTTPTransport {
+    let response: HTTPResponse
+
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse { response }
+}
+
+private struct TaskDoneTokenStore: TokenStore {
+    func read() async throws -> String? { "session.fixture.token" }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+}
+
+private struct TaskDoneTokenProvider: AccessTokenProvider {
+    func currentToken(for request: HTTPRequest) async throws -> String { "entra.fixture.token" }
+    func requestSignIn() async {}
 }

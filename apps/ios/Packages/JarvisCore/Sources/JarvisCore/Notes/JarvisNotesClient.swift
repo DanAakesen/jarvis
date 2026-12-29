@@ -393,12 +393,21 @@ public struct VaultTaskList: Codable, Equatable, Sendable {
 }
 
 public struct VaultTaskWrite: Codable, Equatable, Sendable {
+    /// The open occurrence a repeating task's completion wrote on the tapped line.
+    public struct Occurrence: Codable, Equatable, Sendable {
+        public let id: String
+        public let line: Int
+        public let done: Bool
+    }
+
     public let scope: VaultTaskScope?
     public let id: String
     public let path: String
     public let line: Int
     public let done: Bool
     public let version: String
+    public var text: String?
+    public var nextTask: Occurrence?
 }
 
 public struct KnowledgeGraphNode: Codable, Equatable, Sendable, Identifiable {

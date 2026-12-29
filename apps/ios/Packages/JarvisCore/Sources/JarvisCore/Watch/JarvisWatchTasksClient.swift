@@ -34,6 +34,28 @@ public struct WatchTaskMutationFailure: Error, Codable, Equatable, Sendable {
         message: "The save could not be confirmed. Refresh tasks before retrying. Your original submission is kept.",
         retryable: true, outcomeUnknown: true
     )
+
+    /// What the Watch is told when the iPhone could not complete a task. A conflict or another 4xx answer wrote nothing;
+    /// anything else may have.
+    public static func completion(_ error: any Error) -> Self {
+        let refused = Self(code: "invalid_task", message: "Jarvis refused this task. Open it on your iPhone.",
+                           retryable: false, outcomeUnknown: false)
+        switch error as? JarvisNotesClientError {
+        case .taskConflict:
+            return .init(code: "task_conflict", message: "This task changed. Refresh it before trying again.",
+                         retryable: false, outcomeUnknown: false)
+        case .invalidRequest: return refused
+        default: break
+        }
+        switch error as? JarvisClientError {
+        case .httpStatus(let status) where (400..<500).contains(status) && status != 408: return refused
+        case .notOwner: return refused
+        case .rateLimited:
+            return .init(code: "rate_limited", message: "Too many task requests. Wait a moment, then retry.",
+                         retryable: true, outcomeUnknown: false)
+        default: return .unknown
+        }
+    }
 }
 
 public enum JarvisWatchTasksClientError: Error, Equatable, Sendable {
