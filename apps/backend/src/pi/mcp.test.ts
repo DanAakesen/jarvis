@@ -12,6 +12,10 @@ import type { PiActionReceiptStore } from '../database/pi-action-receipts.js';
 import { coreModule } from '../core/index.js';
 import { listReadout } from '../core/list-readout.js';
 import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
+import { paidLookupWorstCaseDkk, webSearchCreditDkk } from '../core/paid-lookup.js';
+import { createMemoryGroceryStore } from '../groceries/groceries.testkit.js';
+import { groceryKeyHash, linkGroceryList } from '../groceries/state.js';
+import { createGroceryTool } from '../groceries/tool.js';
 import { createApprovalInterpreter } from '../core/approval-interpreter.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from '../core/tool-registry.js';
 import { about, type ToolReceipt } from '../core/tool-receipt.js';
@@ -289,6 +293,62 @@ describe('PI MCP server', () => {
     expect(result.body?.outcome).toBe('ok');
     expect(search).toHaveBeenCalledTimes(5);
     expect(search).toHaveBeenLastCalledWith(expect.objectContaining(args), expect.any(AbortSignal));
+  });
+
+  it('meters a hosted Home check’s web lookup over the HTTP door and leaves other turns unmetered', async () => {
+    const search = vi.fn(async () => ({ hits: [{ title: 'Guide', url: 'https://example.org/guide', snippet: 'Open now.' }], credits: 1 }));
+    const web = createWebSearchModule({ provider: { search }, store: createMemoryWebSearchStore(), monthlyCreditCap: 10 });
+    const { registry, tool } = setup([], { tools: [...web.tools] });
+    const seen: unknown[] = [];
+    let allow = true;
+    const found = vi.fn();
+    const hold = vi.fn(async (worst: number) => allow ? {
+      sent: () => seen.push('sent'), charged: (dkk: number) => seen.push(dkk), finished: () => seen.push('finished'),
+    } : (seen.push(['refused', worst]), undefined));
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(),
+      brain: { runId: randomUUID(), sent: [], wrote: [], looked: [], home: { hold, found } } });
+    const call = (query: string) => tool('call_tool', { turn: grant.turn, name: 'search_web', arguments: { query } });
+    expect((await call('library hours')).body?.outcome).toBe('ok');
+    expect(hold).toHaveBeenCalledWith(paidLookupWorstCaseDkk.search_web);
+    expect(seen).toEqual(['sent', webSearchCreditDkk, 'finished']);
+    expect(found).toHaveBeenCalledWith('search_web', expect.objectContaining({ results: [expect.objectContaining({
+      evidence: expect.objectContaining({ ref: expect.stringMatching(/^web-source:/u) }) })] }));
+    // Private terms are refused before anything is sent, so the hold is only released.
+    seen.length = 0;
+    expect((await call('mail from a@example.org')).body?.outcome).toBe('refused');
+    expect(seen).toEqual(['finished']);
+    allow = false;
+    seen.length = 0;
+    expect((await call('library hours')).body?.result.refused).toContain('cannot cover another web or X lookup');
+    expect(seen).toEqual([['refused', paidLookupWorstCaseDkk.search_web]]);
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets a grocery turn edit the shared list while a Home check only reads it, without reaching the iPhone', async () => {
+    const { store } = createMemoryGroceryStore(config.auth.ownerObjectId);
+    // Synced long ago, so an ordinary read wakes the phone for a fresh copy.
+    await store.apply(record => linkGroceryList(record, { linkId: randomUUID(), previousLinkId: null, name: 'Groceries',
+      items: [{ id: randomUUID(), title: 'Milk', completed: false, revision: 'r0' }] }, groceryKeyHash('fixture'), '2026-01-01T00:00:00.000Z'));
+    const wake = vi.fn();
+    const { registry, tool } = setup([], { tools: [createGroceryTool(store, wake)] });
+    const open = (extra: object) => registry.open({
+      ownerObjectId: config.auth.ownerObjectId, sessionId: '', messageId: '', signal: live(), ...extra });
+    const home = open({ brain: { runId: randomUUID(), sent: [], wrote: [], looked: [], home: { hold: vi.fn(), found: vi.fn() } } });
+    const chat = open({ sessionId: '7', messageId: '41' });
+    const grocery = async (turn: string, args: object) =>
+      (await tool('call_tool', { turn, name: 'grocery_list', arguments: args })).body;
+    for (const grant of [home, chat]) await tool('find_tools', { turn: grant.turn, query: 'grocery_list' });
+
+    expect((await grocery(home.turn, { operation: 'add', titles: ['Eggs'] }))?.result.refused).toContain('A Home check only reads');
+    expect(await grocery(home.turn, { operation: 'read' })).toMatchObject({ outcome: 'ok', result: { items: [{ title: 'Milk' }] } });
+    expect((await store.read()).changes).toEqual([]);
+    expect(wake).not.toHaveBeenCalled();
+
+    expect((await grocery(chat.turn, { operation: 'read' }))?.outcome).toBe('ok');
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(await grocery(chat.turn, { operation: 'add', titles: ['Eggs'] })).toMatchObject({ outcome: 'ok', result: { queued: true } });
+    expect((await store.read()).changes).toMatchObject([{ kind: 'add', title: 'Eggs', status: 'pending' }]);
+    expect(wake).toHaveBeenCalledTimes(2);
   });
 
   it('calls calendar through the existing door with a discovered tool and a live turn', async () => {

@@ -59,7 +59,7 @@ import { deliveredActionKey, type PiActionCertainty, type PiActionReceipt, type 
 import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { legacyRouteGate, type BrainRoute, type BrainRouteBlock, type BrainRouteGate, type BrainRoutePin } from './route.js';
-import { MAX_WAKE_EVENTS, activationEvidence, formatWake, parseMorningCheckIn, wakeDecisions } from './wake.js';
+import { MAX_WAKE_EVENTS, activationEvidence, alreadyToldSection, formatWake, parseMorningCheckIn, wakeDecisions } from './wake.js';
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -324,7 +324,7 @@ export interface BrainOptions {
   readonly decisionLog: DecisionLog;
   readonly readWakeSources?: (context: import('../../proactive/types.js').SourceContext,
     recordPriority?: (evidence: PiProactiveEvidence) => void, briefingEvidence?: BriefingEvidence) => Promise<string[]>;
-  readonly readLooseEnds?: (signal: AbortSignal) => Promise<string[]>;
+  readonly readLooseEnds?: (signal: AbortSignal, readOnly?: boolean) => Promise<string[]>;
   readonly takeLiveSourceContext?: (events: readonly QueuedEvent[]) => string[];
   readonly isLiveSourceTextUnavailable?: (event: QueuedEvent) => boolean;
   /** True when this wake was given the event's live source text: the positive record that a review could read it (#2226). */
@@ -741,13 +741,10 @@ export function createBrain(options: BrainOptions) {
     const read = options.piStore.recentOutreach;
     if (!read) return [];
     try {
-      const sent = await bounded(read(options.owner, current, AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs);
-      const rows = sent.filter(({ text }) => !hasCredentialMarker(text)).map(({ at, text }) => ({ at: at.toISOString(), text }));
-      return [rows.length
-        ? `Already told (what PI sent Dan in the last 3 days, newest first, for deduplication only): ${JSON.stringify(rows)}`
-        : 'Already told: nothing was sent to Dan in the last 3 days.'];
+      return [alreadyToldSection(await bounded(read(options.owner, current,
+        AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)])), diagnosticReadMs))];
     } catch {
-      return ['Already told is unavailable: what Dan was told in the last 3 days could not be read.'];
+      return [alreadyToldSection(undefined)];
     }
   }
   async function relatedContext(

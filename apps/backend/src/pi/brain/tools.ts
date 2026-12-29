@@ -765,7 +765,7 @@ export function createBrainTools(options: {
   tools.push({
     name: 'stage_home_briefing',
     sensitive: true,
-    description: 'Stage a complete Windows Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
+    description: 'Stage a complete Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
     execution: { defaultEffect: 'action' },
     inputSchema: { type: 'object', properties: schema.properties, required: ['items'], additionalProperties: false },
     execute: async (input, request) => {

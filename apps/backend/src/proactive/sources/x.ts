@@ -1,4 +1,5 @@
 import { hasCredentialMarker } from '../../core/memory-policy.js';
+import { paidLookup, xPostReadDkk } from '../../core/paid-lookup.js';
 import type { ProactiveSource, SourceContext, SourceFact, SourceResult, SourceStatus } from '../types.js';
 import { readBoundedJson } from './bounded-json.js';
 import { cleanSourceText } from './shared.js';
@@ -14,9 +15,12 @@ export async function searchRecentX(query: string, token: string, { now, signal 
   url.searchParams.set('max_results', '10');
   url.searchParams.set('tweet.fields', 'created_at');
   try {
+    paidLookup.getStore()?.sent();
     const response = await fetcher(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
       headers: { authorization: `Bearer ${token}` }, redirect: 'error' });
     if (!response.ok) {
+      // X bills the posts it returns, and a refused or failed request returns none.
+      paidLookup.getStore()?.charged(0);
       await response.body?.cancel();
       const reason = response.status === 402 ? 'credits_exhausted' : response.status === 429 ? 'rate_limited' : [401, 403].includes(response.status) ? 'not_authorised' : 'read_failed';
       return unavailable(now, reason);
@@ -26,6 +30,7 @@ export async function searchRecentX(query: string, token: string, { now, signal 
         !('result_count' in body.meta) || typeof body.meta.result_count !== 'number' || 'errors' in body) return unavailable(now, 'read_failed');
     const rows = 'data' in body ? body.data : body.meta.result_count === 0 ? [] : null;
     if (!Array.isArray(rows)) return unavailable(now, 'read_failed');
+    paidLookup.getStore()?.charged(rows.length * xPostReadDkk);
     if (recordReads) {
       const ids = rows.slice(0, 10).map(row => row?.id).filter((id): id is string => typeof id === 'string' && /^\d{1,20}$/u.test(id));
       if (ids.length) await recordReads([...new Set(ids)], now);

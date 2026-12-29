@@ -10,6 +10,7 @@ import { ChatTravel, chatTravel } from '../core/chat-travel.js';
 import { googleWriteTurn } from '../google/write-ledger.js';
 import { pcTurn } from '../pc/pc-tools.js';
 import { additiveTools, readOnlyTools } from '../core/tool-effects.js';
+import { paidLookup, paidLookupWorstCaseDkk, type PaidLookup } from '../core/paid-lookup.js';
 import { toolCancel } from '../core/windows-origin.js';
 import {
   declaredEffectOf, effectOf, isCurrentAssistantTool, isSituationActivationTool, isWakeTool,
@@ -254,6 +255,8 @@ export function observedWriteOutcome(
   };
 }
 
+const homeLookRefusal = 'A Home check only reads, looks up and stages Home cards. Nothing was done.';
+const homeLookupRefusal = 'The Home budget cannot cover another web or X lookup now. Nothing was searched.';
 const searchedFor = (where: string) => (args: Record<string, unknown>) =>
   `would have searched ${where} for ${JSON.stringify(typeof args.query === 'string' ? args.query : '')} (paid per call)`;
 const would = (what: string) => () => `would have tried to ${what}`;
@@ -764,6 +767,10 @@ export function createPiMcpRoutes(options: {
     const remoteEffect = remoteExecution ? effectOf({ execution: remoteExecution }, args) : 'unclassified';
     // A rehearsal runs a remote tool only when its server marks it read-only.
     if (grant.brain?.rehearsal && remoteEffect !== 'read') return rehearsalStub(grant, name, args, undefined);
+    if (grant.brain?.home && remoteEffect !== 'read') {
+      grant.results.push({ tool: name, outcome: 'refused' });
+      return say({ tool: name, outcome: 'refused', result: { refused: homeLookRefusal } });
+    }
     // Only the catalogue operation, never arguments, service descriptions, payloads or error text.
     const words = name.slice(bridge.prefix.length).replace(/([a-z])([A-Z])/gu, '$1 $2').replace(/[_-]+/gu, ' ').toLowerCase();
     const operation = /^[a-z]{2,16}(?: [a-z]{2,16}){0,5}$/u.test(words) ? `the "${words}" request` : 'the request';
@@ -1088,10 +1095,19 @@ export function createPiMcpRoutes(options: {
         rehearsal?.calls.push({ tool: tool.name, arguments: input.arguments, handling: 'ran', outcome: 'refused', note });
         return say({ tool: tool.name, outcome: 'refused', result: { refused: note } }, true);
       }
-      // In a rehearsal only a tool known to be read-only runs, and not even then when it is paid or reaches the owner's screen or
-      // devices; message_dan runs its checks and delivers nothing itself.
-      if (rehearsal && tool.name !== 'message_dan' && (Object.hasOwn(rehearsalHeldReads, tool.name) ||
-        (effect !== 'read' && !(tool.execution === undefined && readOnlyTools.has(tool.name))))) {
+      // A read that costs nothing extra and reaches neither Dan's screen nor his devices. A rehearsal and a Home look run these.
+      const quietRead = !Object.hasOwn(rehearsalHeldReads, tool.name) &&
+        (effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name)));
+      // A Home look also runs web and X lookups, each held under Home's caps before it is sent.
+      const home = grant.brain?.home;
+      const lookupDkk = home && Object.hasOwn(paidLookupWorstCaseDkk, tool.name) ? paidLookupWorstCaseDkk[tool.name] : undefined;
+      if (home && tool.name !== 'stage_home_briefing' && !quietRead && lookupDkk === undefined) {
+        grant.results.push({ tool: tool.name, outcome: 'refused' });
+        return say({ tool: tool.name, outcome: 'refused', result: { refused: homeLookRefusal } }, true);
+      }
+      let lookup: PaidLookup | undefined;
+      // In a rehearsal message_dan runs its checks and delivers nothing itself.
+      if (rehearsal && tool.name !== 'message_dan' && !quietRead) {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
@@ -1160,7 +1176,7 @@ export function createPiMcpRoutes(options: {
         try {
           const travel = ['chat', 'voice'].includes(channelOf(grant)) ? (grant.chatTravel ??= new ChatTravel()) : undefined;
           // Aborting inject while Fastify parses the body can send two replies. Let the route check before dispatch.
-          const response = await toolCancel.run(abort,
+          const post = () => toolCancel.run(abort,
             () => calendarDiscovery.run(grant.calendarDiscovery, () => pcTurn.run(grant.pcTurn ??= {}, () => chatTravel.run(travel, async () => app.inject({
             method: 'POST',
             url: `/tools/${tool.name}`,
@@ -1174,10 +1190,13 @@ export function createPiMcpRoutes(options: {
                 : grant.brain ? { 'x-jarvis-pi': 'wake', 'x-jarvis-brain': grant.brain.runId }
                   : { 'x-jarvis-pi': 'turn', 'x-jarvis-message-id': grant.messageId, ...(grant.activation?.type === 'voice' ? { 'x-jarvis-pi-channel': 'voice',
                     ...(grant.activation.source === 'carplay' ? { 'x-jarvis-voice-surface': 'carplay' } : {}) } : {}) }),
+              // A Home check reads without reaching Dan's devices, such as the grocery list's silent wake of his iPhone.
+              ...(grant.brain?.home ? { 'x-jarvis-no-device': '1' } : {}),
               ...(grant.activation ? { 'x-jarvis-activation': grant.activation.id } : {}),
             },
             payload: JSON.stringify(input.arguments),
           })))));
+          const response = await (lookup ? paidLookup.run(lookup, post) : post());
           // A 4xx or the 503 for a missing store answers before the tool starts; any other status can come after it ran.
           if (response.statusCode !== 200) {
             const mayHaveRun = response.statusCode >= 500 && response.statusCode !== 503;
@@ -1268,6 +1287,8 @@ export function createPiMcpRoutes(options: {
           // visible: a shortened row could not be edited without cutting its title.
           const result = grant.brain && outcome === 'ok' && readOnly
             ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
+          if (lookup && outcome === 'ok') home!.found(tool.name, result);
+          if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
           const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
             ? shortenResult(result) : undefined;
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
@@ -1285,12 +1306,20 @@ export function createPiMcpRoutes(options: {
         const lost = declaredEffectOf(tool, input.arguments) !== 'read' ? await claimLost(grant, tool.name) : undefined;
         return lost ?? alone(grant, declared ? grant.brain : undefined, tool.name, door.asked, dispatch);
       };
+      // A Home look's paid lookup is held under Home's caps before anything can be sent.
+      if (lookupDkk !== undefined) {
+        lookup = await home!.hold(lookupDkk);
+        if (!lookup) {
+          grant.results.push({ tool: tool.name, outcome: 'refused' });
+          return say({ tool: tool.name, outcome: 'refused', result: { refused: homeLookupRefusal } }, true);
+        }
+      }
       // An action is run through the replay check; anything that reads, or whose effect is not classified, simply runs.
       const interactiveGoogle = !grant.brain && !grant.smoke &&
         (tool.name === 'mail_send' || tool.name === 'calendar_create_event' || tool.name === 'calendar_create_events');
-      const { answer, duplicate, repeat } = effect === 'action'
-        ? await runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run)
-        : { answer: await run(), duplicate: false, repeat: false };
+      const { answer, duplicate, repeat } = await (effect === 'action'
+        ? runAction(grant, door, interactiveGoogle ? () => googleWriteTurn.run(grant, run) : run)
+        : run().then(answer => ({ answer, duplicate: false, repeat: false }))).finally(() => lookup?.finished());
       if (rehearsal) {
         const note = answer.outcome === 'ok' ? undefined : rehearsalNote(answer.text);
         rehearsal.calls.push({

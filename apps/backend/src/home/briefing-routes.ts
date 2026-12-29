@@ -1,7 +1,7 @@
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import {
-  homeBriefingFeedbackSchema, homeBriefingRefSchema, homeBriefingSettingsPatchSchema, type HomeBriefingStatus,
+  homeBriefingFeedbackSchema, homeBriefingRefSchema, homeBriefingSeenSchema, homeBriefingSettingsPatchSchema, type HomeBriefingStatus,
 } from '@jarvis/contracts';
 import { z } from 'zod';
 import { nilRevision, type HomeGenerator } from './generation.js';
@@ -37,7 +37,9 @@ export function registerBriefingRoutes<Logger extends FastifyBaseLogger>(
       }
       return reply.code(503).send({ error: 'briefing_unavailable' });
     });
-    routes.get('/home/briefing', async () => service?.read(AbortSignal.timeout(5000)) ?? unavailableBriefing);
+    // Installed readers check exact keys, so only one that asks with this header gets `seen`.
+    routes.get('/home/briefing', async request =>
+      service?.read(AbortSignal.timeout(5000), request.headers['x-jarvis-home-seen'] === '1') ?? unavailableBriefing);
     // Read-only: derives state from stored rows and never calls a model.
     routes.get('/home/briefing/status', async () => generation?.status(AbortSignal.timeout(5000)) ?? unavailableStatus);
     routes.patch('/home/briefing/settings', async (request, reply) => {
@@ -62,6 +64,16 @@ export function registerBriefingRoutes<Logger extends FastifyBaseLogger>(
       if (!service) return reply.code(503).send({ error: 'briefing_unavailable' });
       const result = await service.feedback(id, input.data, AbortSignal.timeout(5000));
       return 'error' in result ? reply.code(409).send(result) : result;
+    });
+    routes.post<{ Params: { id: string } }>('/home/briefing/:id/seen', async (request, reply) => {
+      const input = homeBriefingSeenSchema.safeParse(request.body);
+      const { id } = request.params;
+      if (!input.success || !homeBriefingRefSchema.safeParse({ id, revision: input.data.expectedRevision }).success) {
+        return reply.code(400).send({ error: 'invalid_briefing_request' });
+      }
+      if (!service) return reply.code(503).send({ error: 'briefing_unavailable' });
+      const result = await service.seen(id, input.data.expectedRevision, AbortSignal.timeout(5000));
+      return result === 'seen' ? reply.code(204).send() : reply.code(409).send(result);
     });
   });
 }

@@ -1015,14 +1015,15 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     return fields;
   }
   if (input.msg === 'home.generation') {
-    // Fixed words and one amount: what the independent Home generator decided and why, never a prompt, item or evidence.
+    // Fixed words and one amount: what the Home scheduler decided and why, never a prompt, item or evidence.
     const fields: Record<string, unknown> = {};
     const word = (value: unknown, allowed: readonly string[]) => typeof value === 'string' && allowed.includes(value);
     if (word(input.result, ['skipped', 'empty', 'published', 'superseded', 'failed', 'refused', 'lost_lease', 'error'])) fields.result = input.result;
     if (word(input.reason, [
       'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
-      'daily_cap', 'paced', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'invalid_output', 'error', 'timeout',
-      'internal', 'published', 'superseded', 'skipped', 'prompt_too_large', 'stale_before_dispatch',
+      'daily_cap', 'paced', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'rejected', 'error', 'timeout',
+      'internal', 'published', 'superseded', 'skipped', 'stale_before_dispatch', 'wake_running', 'not_staged', 'failed', 'cancelled',
+      'owner_stopped',
     ])) fields.reason = input.reason;
     if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
     if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {

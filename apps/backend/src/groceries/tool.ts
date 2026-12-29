@@ -351,7 +351,11 @@ export function createGroceryTool(store: GroceryStore, wake: () => unknown, now:
         if (input.operation === 'read') {
           const record = await store.read();
           if (!record.link) return { status: 'not_configured', message: notLinked };
-          if (now() - Date.parse(record.link.syncedAt) > staleAfterMs || record.changes.some(entry => entry.status === 'pending')) wake();
+          // A Home check's read carries `x-jarvis-no-device`: it takes the list as last synced and leaves the iPhone alone.
+          if (request.headers['x-jarvis-no-device'] !== '1' &&
+              (now() - Date.parse(record.link.syncedAt) > staleAfterMs || record.changes.some(entry => entry.status === 'pending'))) {
+            wake();
+          }
           return readResult(record);
         }
         const result = input.operation === 'add' ? await add(store, input, request) : await change(store, input, request);
