@@ -151,6 +151,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             defer { if opening == serial { opening = nil } }
             let opened: Link
             do { opened = try await open() } catch {
+                // A stopping service closes a new socket at once, with the reason that says so.
+                if error is LiveHostStopping { return .fallback("shutdown") }
                 return .fallback(error as? LiveEntryError == .localFailure ? .localFailure : .transportLost)
             }
             guard serial == connectSerial else {
@@ -267,7 +269,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
                     item.done?(nil)
                 } catch {
                     item.done?(error)
-                    self?.lost(opened)
+                    self?.failed(opened, with: error)
                     continue
                 }
                 if item.closesAfter {
@@ -284,13 +286,14 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         }
         opened.reader = Task { @MainActor [weak self, weak opened] in
             let frames = await transport.receive()
+            var failure: (any Error)?
             do {
                 for try await raw in frames {
                     guard let self, let opened else { return }
                     if !self.handle(raw, on: opened) { return }
                 }
-            } catch {}
-            if let self, let opened { self.lost(opened) }
+            } catch { failure = error }
+            if let self, let opened { self.failed(opened, with: failure) }
         }
         return opened
     }
@@ -425,13 +428,7 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             }
         case let .ended(reason, _, grantId):
             if let stamp = link.stamp, grantId != stamp.grantId { return true }
-            link.phase = .closed
-            finish(link)
-            if awaiter != nil {
-                resolve(Self.outcome(forEnd: reason))
-            } else if let stamp = link.stamp {
-                onEvent?(.ended(reason, stamp))
-            }
+            ended(reason, on: link)
             return false
         case let .broker(frame):
             if let stamp = link.stamp, frame.grantId != stamp.grantId {
@@ -458,6 +455,25 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
         switch reason {
         case .revoked, "replaced": .denied(reason)
         default: .fallback(reason)
+        }
+    }
+
+    /// The socket failed. The host's close says the service stopped, also when the `ended` frame before it never arrived.
+    private func failed(_ link: Link, with error: (any Error)?) {
+        if error is LiveHostStopping { ended("shutdown", on: link) } else { lost(link) }
+    }
+
+    /// The host stopped the call and said why. Idempotent, and silent on a socket this phone had already ended.
+    private func ended(_ reason: LiveCode, on link: Link) {
+        guard link.phase != .closed else { return }
+        let wasEnding = link.phase == .ending
+        link.phase = .closed
+        finish(link)
+        guard !wasEnding else { return }
+        if awaiter != nil {
+            resolve(Self.outcome(forEnd: reason))
+        } else if let stamp = link.stamp {
+            onEvent?(.ended(reason, stamp))
         }
     }
 

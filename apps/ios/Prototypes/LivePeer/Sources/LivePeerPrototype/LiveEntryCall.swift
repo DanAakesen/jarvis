@@ -84,12 +84,14 @@ public final class LiveEntryCall {
             deliver(message, stamp: stamp)
         case let .ended(reason, stamp):
             buffered = []
-            // The host says the call is stopped. Only a service restart is worth resuming; the others are final, and the
-            // session offers Dan's unsent words and uncertain presses to their own Chat at once.
+            // The host says the call is over for good, also for a service restart, which drops the call session it could have
+            // returned to. Dan's conversation goes on in Chat: the session offers his unsent words and uncertain presses to it.
             let end = LiveServerFrame(
                 jarvisSessionId: stamp.jarvisSessionId, grantId: stamp.grantId, epoch: stamp.epoch,
-                event: .sessionEnded(reason: reason, reconnectable: reason == "shutdown", retainedCallIds: []))
+                event: .sessionEnded(reason: reason, reconnectable: false, retainedCallIds: []))
             session.receive(end)
+            // A call whose media had already dropped ignores that frame, and has nothing left to return to.
+            if reason == "shutdown" { abandonResumption() }
         case let .closed(stamp):
             if session.phase == .connecting {
                 lostWhileConnecting = stamp

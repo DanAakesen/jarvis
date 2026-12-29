@@ -670,7 +670,7 @@ final class LiveVoiceCall {
         switch code {
         case .hangup: nil
         case .localFailure: .couldNotStart
-        case .transportLost: .couldNotReach
+        case .transportLost, "shutdown": .couldNotReach
         default: .notAvailable
         }
     }
@@ -683,7 +683,7 @@ final class LiveVoiceCall {
         case .briefingUnavailable: .briefingUnavailable
         case .conversationUnavailable: .notRejoined
         case "replaced": .replaced
-        case .transportLost, .desynchronised: .dropped
+        case .transportLost, .desynchronised, "shutdown": .dropped
         default: end.reconnectable ? .dropped : .ended
         }
     }

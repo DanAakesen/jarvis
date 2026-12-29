@@ -547,7 +547,9 @@ public final class LivePeerSession {
             guard resume != nil else { return fallBack(reason) }
             homeBriefing = carriedBriefing
             homeBriefingStatus = carriedBriefingStatus
-            finish(LiveEnd(reason: reason, reconnectable: true), keeping: .all)
+            // A stopping service drops the call session, so there is nothing left to return to. Dan's conversation goes on.
+            let gone = reason == "shutdown"
+            finish(LiveEnd(reason: reason, reconnectable: !gone), keeping: gone ? .none : .all)
         }
         while true {
             let attempt = makeMedia()

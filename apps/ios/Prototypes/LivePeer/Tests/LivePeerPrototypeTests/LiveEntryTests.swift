@@ -684,15 +684,114 @@ final class LiveEntryTests: XCTestCase {
         XCTAssertFalse(socket.sentTypes.contains("jarvis.live.end"), "the host already closed the call: no End is sent after it")
     }
 
-    func testAHostShutdownIsResumableAndOffersNothingYet() async {
+    /// The service's stop as the phone can meet it: the host's frame, or only its close when that frame was lost.
+    private func stopService(_ socket: FakeLiveSocket, framed: Bool) {
+        if framed { socket.push(HostFrames.ended("shutdown")) } else { socket.hostStops() }
+    }
+
+    func testAHostShutdownIsFinalOffersTheWordsOnceAndOneStartMakesANewCall() async throws {
+        for framed in [true, false] {
+            let rig = await EntryRig.live()
+            let id = try await rig.press("no flights before 9", on: rig.sockets[0])
+            rig.session.setDraft("and an aisle seat")
+            stopService(rig.sockets[0], framed: framed)
+            await rig.until("ended") { rig.session.phase == .ended }
+
+            let end = try XCTUnwrap(rig.ends.last)
+            XCTAssertEqual(end.end.reason, "shutdown", "framed \(framed)")
+            XCTAssertFalse(end.end.reconnectable, "the host has dropped that call session")
+            XCTAssertEqual(end.offer?.conversationID, "js-1")
+            XCTAssertEqual(end.offer?.holds.map(\.clientMessageID), [id])
+            XCTAssertEqual(end.offer?.handoff.text, "and an aisle seat")
+            XCTAssertEqual(rig.session.draft, "and an aisle seat", "kept until Chat has it")
+            XCTAssertNil(rig.session.resumableConversationID)
+            await drain()
+            XCTAssertEqual(rig.sockets.count, 1, "nothing starts by itself")
+            XCTAssertEqual(rig.medias.count, 1)
+
+            _ = rig.start()
+            let second = await rig.untilSocket(2)
+            await rig.untilSent(1, on: second)
+            XCTAssertNil(second.sentObject(0)["jarvisSessionId"], "one start is a new call, not a return to be refused")
+            XCTAssertEqual(second.sentTypes, ["jarvis.live.offer"], "the press is not sent again")
+            XCTAssertFalse(rig.events.contains { if case .typedHandoff = $0 { true } else { false } }, "offered once")
+            rig.call.hangUp()
+        }
+    }
+
+    func testAHostShutdownAfterAMediaDropEndsTheWaitToReturnButALostSessionDoesNot() async {
+        for (reason, framed) in [("session_lost", true), ("shutdown", true), ("shutdown", false), ("socket", false)] {
+            let rig = await EntryRig.live()
+            rig.session.setDraft("keep these words")
+            rig.session.transportLost()
+            switch reason {
+            case "shutdown": stopService(rig.sockets[0], framed: framed)
+            case "socket": rig.sockets[0].drop()
+            default: rig.sockets[0].push(HostFrames.ended("session_lost"))
+            }
+            await drain()
+            let final = reason == "shutdown"
+            XCTAssertEqual(rig.session.resumableConversationID, final ? nil : "js-1", reason)
+            XCTAssertEqual(rig.events.filter { if case .typedHandoff = $0 { true } else { false } }.count, final ? 1 : 0, reason)
+            XCTAssertEqual(rig.session.draft, "keep these words", reason)
+            XCTAssertEqual(rig.sockets.count, 1, reason)
+        }
+    }
+
+    func testAHostShutdownAnsweringAReturnEndsItForGood() async {
+        for framed in [true, false] {
+            let rig = await EntryRig.live()
+            rig.session.setDraft("keep these words")
+            rig.sockets[0].drop()
+            await rig.until("ended") { rig.session.phase == .ended }
+
+            let back = rig.start()
+            let second = await rig.untilSocket(2)
+            await rig.untilSent(1, on: second)
+            stopService(second, framed: framed)
+            await back.value
+
+            XCTAssertEqual(rig.ends.last?.end.reconnectable, false, "framed \(framed)")
+            XCTAssertEqual(rig.ends.last?.offer?.conversationID, "js-1")
+            XCTAssertEqual(rig.ends.last?.offer?.handoff.text, "keep these words")
+            XCTAssertNil(rig.session.resumableConversationID)
+        }
+    }
+
+    func testAReturnThatOpensIntoAStoppingServiceEndsItForGood() async {
         let rig = await EntryRig.live()
-        rig.session.setDraft("words")
-        rig.sockets[0].push(HostFrames.ended("shutdown"))
+        rig.session.setDraft("keep these words")
+        rig.sockets[0].drop()
         await rig.until("ended") { rig.session.phase == .ended }
+        rig.nextSockets = [{ FakeLiveSocket(greeting: nil, connectError: LiveHostStopping()) }]
+
+        await rig.start().value
+
         XCTAssertEqual(rig.ends.last?.end.reason, "shutdown")
-        XCTAssertEqual(rig.ends.last?.end.reconnectable, true)
-        XCTAssertNil(rig.ends.last?.offer, "a resumable end keeps Dan's words in his composer")
-        XCTAssertEqual(rig.session.draft, "words")
+        XCTAssertEqual(rig.ends.last?.offer?.handoff.text, "keep these words")
+        XCTAssertNil(rig.session.resumableConversationID)
+    }
+
+    func testAStoppingServiceHeardOnAnOldSocketLeavesALaterCallAlone() async {
+        let rig = await EntryRig.live()
+        // The first call's socket is still read while its hang-up is unanswered.
+        rig.holdsHangupWait = true
+        rig.call.hangUp()
+        let task = rig.start()
+        let second = await rig.untilSocket(2)
+        await rig.untilSent(1, on: second)
+        second.push(HostFrames.ready(session: "js-2", grant: "grant-2"))
+        await task.value
+        second.drop()
+        await rig.until("dropped") { rig.session.phase == .ended }
+
+        rig.sockets[0].push(HostFrames.ended("shutdown"))
+        rig.sockets[0].hostStops()
+        await drain()
+
+        XCTAssertEqual(rig.session.resumableConversationID, "js-2", "the later call can still be returned to")
+        XCTAssertFalse(rig.events.contains { if case .typedHandoff = $0 { true } else { false } })
+        rig.releaseHangupWait()
     }
 
     func testAnotherDevicesReplacementEndsThisCallForGoodAndNothingReopens() async {
