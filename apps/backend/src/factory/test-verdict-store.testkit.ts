@@ -57,7 +57,7 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
     },
     async current(projectId) {
       return new Map([...latest(projectId)].map(([issue, { row, rounds }]) =>
-        [issue, { verdict: row.superseded ? null : row.verdict, rounds, completedAt: row.completedAt }]));
+        [issue, { verdict: row.superseded ? null : row.verdict, rounds, completedAt: row.completedAt, revision: row.revision }]));
     },
     async supersede(projectId, issue) {
       for (const [id, row] of rows) {

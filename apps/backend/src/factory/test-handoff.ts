@@ -48,17 +48,29 @@ export function parseTestNote(comments: readonly { author: string; body: string 
   return laterBuild ? { build: laterBuild } : {};
 }
 
+const shortHash = (value: unknown, length: number): string =>
+  createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, length);
+const noteTagLength = 12;
+const buildTagLength = 24;
+
+/** What the owner asked to be tried, as the first part of a revision: a revision with another one is for another request. */
+export function noteTag(note: TestNote): string {
+  return shortHash([note.try ?? null, note.expect ?? null, note.build ?? null], noteTagLength);
+}
+
+/** The part of a revision that names the build: the note and the delivering merge. */
+export const testBuildOf = (revision: string): string => revision.slice(0, buildTagLength);
+
 /**
- * The version of one test: which round it is, what was delivered or proposed for it and what Dan was told to try. A verdict
- * applies to exactly this; other activity on the issue does not change it.
+ * The version of one test: what Dan was told to try, what was delivered for it, which round it is and the pull request that
+ * carries it. A verdict applies to exactly this; other activity on the issue does not change it.
  */
 export function testRevision(test: {
   repository: string; issue: number; round: number; merge: string | null; pr: number | null; note: TestNote;
 }): string {
-  return createHash('sha256').update(JSON.stringify([
-    1, test.repository.toLowerCase(), test.issue, test.round, test.merge?.toLowerCase() ?? null, test.pr,
-    test.note.try ?? null, test.note.expect ?? null, test.note.build ?? null,
-  ])).digest('base64url').slice(0, 32);
+  const merge = test.merge?.toLowerCase() ?? null;
+  return noteTag(test.note) + shortHash(merge, buildTagLength - noteTagLength) +
+    shortHash([test.repository.toLowerCase(), test.issue, test.round, merge, test.pr, noteTag(test.note)], 32);
 }
 
 export function deviceOf(area: string | undefined): keyof FactoryTestDeviceCounts {
@@ -80,7 +92,8 @@ export function approvedHeadline(mergePending: boolean, rollout: FactoryOverview
   }
 }
 
-export const verdictMarker = (requestId: string): string => `<!-- jarvis-test-verdict:${requestId.toLowerCase()} -->`;
+export const verdictMarkerPrefix = '<!-- jarvis-test-verdict:';
+export const verdictMarker = (requestId: string): string => `${verdictMarkerPrefix}${requestId.toLowerCase()} -->`;
 
 /** The public record of a verdict. The private note itself never leaves Jarvis. */
 export function verdictComment(verdict: {

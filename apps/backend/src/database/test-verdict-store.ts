@@ -105,13 +105,15 @@ export function createTestVerdictStore(pool: sql.ConnectionPool): TestVerdictSto
     async current(projectId) {
       const { recordset } = await byProject(projectId).query<{
         issue_number: number; verdict: FactoryTestVerdict; superseded_at: Date | null; completed_at: Date; rounds: number;
-      }>(`SELECT issue_number, verdict, superseded_at, completed_at, rounds FROM (
-          SELECT issue_number, verdict, superseded_at, completed_at, COUNT(*) OVER (PARTITION BY issue_number) AS rounds,
+        revision: string;
+      }>(`SELECT issue_number, verdict, superseded_at, completed_at, rounds, revision FROM (
+          SELECT issue_number, verdict, superseded_at, completed_at, revision, COUNT(*) OVER (PARTITION BY issue_number) AS rounds,
             ROW_NUMBER() OVER (PARTITION BY issue_number ORDER BY completed_at DESC, created_at DESC) AS position
           FROM dbo.factory_test_verdicts WHERE project_id=@project AND status='done') AS latest
         WHERE position=1;`);
       return new Map(recordset.map((row): [number, CurrentVerdict] => [row.issue_number, {
         verdict: row.superseded_at ? null : row.verdict, rounds: row.rounds, completedAt: row.completed_at.getTime(),
+        revision: row.revision,
       }]));
     },
     async supersede(projectId, issue) {

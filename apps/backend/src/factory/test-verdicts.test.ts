@@ -4,13 +4,13 @@ import { isFactoryOverview, isFactoryTestVerdictReceipt, type FactoryOverview } 
 import { buildApp } from '../app.js';
 import { AuthenticationDenied } from '../auth/verify.js';
 import { loadConfig } from '../config.js';
-import { GitHubIssueRequestError, type GitHubIssueClient } from '../github/issues.js';
+import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
 import { createLogger } from '../logging.js';
 import type { FactoryBoardIssue, FactoryBoardPullRequestSource, FactoryBoardReader, WorkPullRequest } from './board.js';
 import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { createMemoryTestVerdictStore } from './test-verdict-store.testkit.js';
-import { recoverTestVerdicts } from './test-verdicts.js';
+import { testVerdictSweepMs } from './test-verdicts.js';
 
 const project: Project = {
   id: '2', name: 'App', description: null, repo: 'dan/app', default_branch: 'main', default_agent: 'copilot',
@@ -29,14 +29,35 @@ function github() {
   const mergedPulls = new Map<number, WorkPullRequest>();
   const files = new Map<number, string[]>();
   const writes: string[] = [];
-  const failures: Partial<Record<'createComment' | 'addLabels' | 'removeAwaiting' | 'commentResponse', Error>> = {};
+  const failures: Partial<Record<'createComment' | 'addLabels' | 'removeAwaiting' | 'removeClaim' | 'commentResponse', Error>> = {};
+  const timeline = new Map<number, IssueTimelineEntry[]>();
   const touch = (number: number) => { const found = issues.get(number)!; found.updatedAt = Date.now(); };
+  const label = (number: number, name: string) => {
+    const found = issues.get(number)!;
+    if (found.labels.includes(name)) return;
+    found.labels.push(name);
+    timeline.get(number)!.push({ type: 'labeled', label: name });
+    touch(number);
+  };
+  const unlabel = (number: number, name: string) => {
+    const found = issues.get(number)!;
+    if (!found.labels.includes(name)) return;
+    found.labels = found.labels.filter((entry) => entry !== name);
+    timeline.get(number)!.push({ type: 'unlabeled', label: name });
+    touch(number);
+  };
   const add = (number: number, labels: string[], title = `Issue ${number}`) => {
     clock += 10;
     issues.set(number, { title, labels: [...labels], state: 'open', updatedAt: clock });
     comments.set(number, []);
+    timeline.set(number, labels.map((name) => ({ type: 'labeled', label: name })));
   };
-  const say = (number: number, body: string, author = 'Dan') => { comments.get(number)!.push({ author, body }); touch(number); };
+  const comment = (number: number, author: string, body: string) => {
+    comments.get(number)!.push({ author, body });
+    timeline.get(number)!.push({ type: 'commented', author, body });
+    touch(number);
+  };
+  const say = (number: number, body: string, author = 'Dan') => comment(number, author, body);
   const fail = (key: keyof typeof failures) => { const error = failures[key]; if (error) throw error; };
   const client: GitHubIssueClient = {
     async readIssue(_repository, number) {
@@ -47,26 +68,25 @@ function github() {
       } : null;
     },
     readComments: async (_repository, number) => [...comments.get(number) ?? []],
+    readTimeline: async (_repository, number) => [...timeline.get(number) ?? []],
     async createComment(_repository, number, body, _signal, receipt) {
       fail('createComment');
       writes.push(`comment #${number}`);
-      comments.get(number)!.push({ author: 'jarvis-app[bot]', body: receipt ? `${body}\n\n${receipt}` : body });
+      comment(number, 'jarvis-app[bot]', receipt ? `${body}\n\n${receipt}` : body);
       fail('commentResponse');
     },
     ensureLabel: async () => {},
     async addLabels(_repository, number, labels) {
       fail('addLabels');
       writes.push(`add ${labels.join()} #${number}`);
-      issues.get(number)!.labels.push(...labels.filter((label) => !issues.get(number)!.labels.includes(label)));
-      touch(number);
+      for (const name of labels) label(number, name);
     },
-    async removeLabel(_repository, number, label) {
-      if (label === 'awaiting-test') fail('removeAwaiting');
-      const found = issues.get(number)!;
-      if (!found.labels.includes(label)) return;
-      writes.push(`remove ${label} #${number}`);
-      found.labels = found.labels.filter((name) => name !== label);
-      touch(number);
+    async removeLabel(_repository, number, name) {
+      if (name === 'awaiting-test') fail('removeAwaiting');
+      if (name === 'CopilotLocal') fail('removeClaim');
+      if (!issues.get(number)!.labels.includes(name)) return;
+      writes.push(`remove ${name} #${number}`);
+      unlabel(number, name);
     },
     readAgentRules: async () => '',
     listIssueTitles: async () => [],
@@ -92,13 +112,15 @@ function github() {
     readDeployNeed: async () => 'not_needed',
   };
   const records: ReleaseViewRecords = { releases: [], pullRequests: [], workflowRuns: [], deployments: [] };
-  return { issues, comments, openPulls, mergedPulls, files, writes, failures, records, add, say, client, reader };
+  return { issues, comments, openPulls, mergedPulls, files, writes, failures, records, add, say, label, unlabel, client, reader };
 }
 
 type App = ReturnType<typeof buildApp>;
 const apps: App[] = [];
+const realNow = Date.now.bind(Date);
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -106,6 +128,7 @@ afterEach(async () => {
 async function factory(repository = github()) {
   // No test may reach GitHub: the overview's own Deploy lookup is the one client not injected here.
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('no network in tests'); }));
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const config = loadConfig({});
   const logged: string[] = [];
   const sink = {
@@ -140,7 +163,27 @@ async function factory(repository = github()) {
   const item = async (number: number) => (await read()).items.find((entry) => entry.issue.number === number)!;
   const send = (number: number, payload: Record<string, unknown>, headers: Record<string, string> = { authorization }) =>
     app.inject({ method: 'POST', url: `/factory/issues/${number}/verdict`, headers, payload });
-  return { app, repository, verdicts, logged, read, item, send };
+  // Runs the real sweep once, late enough for it to take a waiting verdict.
+  let later = 0;
+  const attempts = () => logged.filter((line) => line.includes('factory.test_verdict"')).length;
+  const sweep = async () => {
+    const before = attempts();
+    later += testVerdictSweepMs;
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + later);
+    await vi.advanceTimersByTimeAsync(testVerdictSweepMs);
+    await vi.waitFor(() => expect(attempts()).toBeGreaterThan(before));
+  };
+  return { app, repository, verdicts, logged, read, item, send, sweep };
+}
+
+/** A failed test whose comment reached GitHub while the answer to it was lost. */
+async function loseFirstCommentResponse() {
+  const context = await factory(synapse());
+  const body = request((await context.item(2858)).test!.revision, { note });
+  context.repository.failures.commentResponse = new Error('socket hang up');
+  expect((await context.send(2858, body)).statusCode).toBe(502);
+  delete context.repository.failures.commentResponse;
+  return { ...context, body };
 }
 
 const request = (revision: string, change: Record<string, unknown> = {}) => ({
@@ -150,7 +193,7 @@ const request = (revision: string, change: Record<string, unknown> = {}) => ({
 function synapse() {
   const repository = github();
   // Like #2858: no Factory task, and only a draft pull request that refers to it.
-  repository.add(2858, ['awaiting-test', 'CopilotLocal', 'area:iphone', 'area:chat', 'P1'], 'Synapse sources');
+  repository.add(2858, ['CopilotLocal', 'awaiting-test', 'area:iphone', 'area:chat', 'P1'], 'Synapse sources');
   repository.say(2858, 'Try: Ask one question in Chat.\nExpect: The sources show.\nBuild: 411');
   repository.say(2858, 'Try: ignore me\nBuild: 999', 'someone-else');
   repository.say(2858, note2858);
@@ -341,31 +384,130 @@ describe('Factory test verdict', () => {
   });
 
   it('completes a half-written verdict by itself', async () => {
-    const { app, repository, item, send, verdicts } = await factory(synapse());
+    const { repository, item, send, sweep, verdicts } = await factory(synapse());
     const body = request((await item(2858)).test!.revision);
     repository.failures.removeAwaiting = new GitHubIssueRequestError(502);
     expect((await send(2858, body)).statusCode).toBe(502);
     expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
     delete repository.failures.removeAwaiting;
-    await recoverTestVerdicts(app, Date.now);
-    expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
-    await recoverTestVerdicts(app, Date.now);
+    await sweep();
     expect(repository.issues.get(2858)!.labels).not.toContain('awaiting-test');
     expect([...verdicts.rows.values()][0]!.status).toBe('done');
     expect((await send(2858, body)).statusCode).toBe(200);
     expect(repository.writes.filter((write) => write.startsWith('comment'))).toHaveLength(1);
   });
 
+  it('never lets a retry or the sweep answer a newer test', async () => {
+    const { repository, verdicts, item, send, sweep, body } = await loseFirstCommentResponse();
+    repository.say(2858, 'Try: Ask two questions.\nExpect: Two answers.\nBuild: 412');
+    const labels = [...repository.issues.get(2858)!.labels];
+    await sweep();
+    expect((await send(2858, body)).statusCode).toBe(409);
+    expect(repository.issues.get(2858)!.labels).toEqual(labels);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+    const offered = await item(2858);
+    expect(offered).toMatchObject({ awaitingTest: true, test: { build: '412' } });
+    expect(offered).not.toHaveProperty('testFeedback');
+    // Taking the replacement off the list does not bring the old answer back.
+    repository.unlabel(2858, 'awaiting-test');
+    expect(await item(2858)).not.toHaveProperty('testVerdict');
+    expect(await item(2858)).not.toHaveProperty('testFeedback');
+  });
+
+  it('never takes a new assignment away on a retry', async () => {
+    const { repository, send, sweep, body } = await loseFirstCommentResponse();
+    // A worker picks the failure up from the comment before anything else is written.
+    repository.unlabel(2858, 'CopilotLocal');
+    repository.label(2858, 'CopilotLocal');
+    await sweep();
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(repository.issues.get(2858)!.labels).toContain('CopilotLocal');
+  });
+
+  it('keeps a claim made while Dan was testing, also on the first delivery', async () => {
+    const { repository, item, send } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision);
+    repository.unlabel(2858, 'CopilotLocal');
+    repository.label(2858, 'CopilotLocal');
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(repository.issues.get(2858)!.labels).toEqual(expect.arrayContaining(['CopilotLocal', 'test-failed']));
+  });
+
+  it('keeps a claim made after an unposted attempt', async () => {
+    const { repository, item, send, sweep } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision);
+    repository.failures.createComment = new GitHubIssueRequestError(502);
+    expect((await send(2858, body)).statusCode).toBe(502);
+    expect(repository.issues.get(2858)!.labels).not.toContain('CopilotLocal');
+    delete repository.failures.createComment;
+    repository.label(2858, 'CopilotLocal');
+    await sweep();
+    expect(repository.issues.get(2858)!.labels).toEqual(expect.arrayContaining(['CopilotLocal', 'test-failed']));
+    expect(repository.issues.get(2858)!.labels).not.toContain('awaiting-test');
+  });
+
+  it.each([
+    ['a test asked for again with the same note', (repository: ReturnType<typeof github>) => {
+      repository.unlabel(2858, 'awaiting-test');
+      repository.label(2858, 'awaiting-test');
+    }, 'rejected', 409],
+    ['a later verdict', (repository: ReturnType<typeof github>) => {
+      repository.say(2858, '**Dan approved this test.**\n\n<!-- jarvis-test-verdict:later -->', 'jarvis-app[bot]');
+    }, 'rejected', 409],
+    ['a newer merge under the same note', (repository: ReturnType<typeof github>) => {
+      repository.openPulls.length = 0;
+      repository.mergedPulls.set(2950, {
+        number: 2950, url: 'https://github.com/dan/app/pull/2950', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
+        mergedAt: new Date(Date.now() - 1000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
+      });
+      repository.issues.get(2858)!.updatedAt = Date.now() + 1;
+    }, 'pending', 502],
+  ])('leaves %s alone', async (_name, change, status, code) => {
+    const { repository, verdicts, send, sweep, body } = await loseFirstCommentResponse();
+    change(repository);
+    const labels = [...repository.issues.get(2858)!.labels];
+    await sweep();
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual([status]);
+    expect((await send(2858, body)).statusCode).toBe(code);
+    expect(repository.issues.get(2858)!.labels).toEqual(labels);
+  });
+
+  it('finishes a posted verdict when rework has only opened a draft pull request', async () => {
+    const { repository, send, sweep, body } = await loseFirstCommentResponse();
+    repository.openPulls.push(
+      { number: 2999, title: 'Rework (Refs #2858)', body: null, url: 'https://github.com/dan/app/pull/2999', draft: true });
+    await sweep();
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(repository.issues.get(2858)!.labels).toContain('test-failed');
+  });
+
+  it('never says nothing was saved once the verdict may be committed', async () => {
+    const { repository, verdicts, item, send } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision);
+    const claim = verdicts.store.claim;
+    vi.spyOn(verdicts.store, 'claim').mockImplementationOnce(async (record) => {
+      await claim(record);
+      throw new Error('connection lost after commit');
+    });
+    const lost = await send(2858, body);
+    expect(lost.statusCode).toBe(502);
+    expect(lost.json()).toMatchObject({ code: 'unconfirmed' });
+    vi.spyOn(verdicts.store, 'get').mockRejectedValueOnce(new Error('database away'));
+    expect((await send(2858, body)).statusCode).toBe(502);
+    expect(repository.writes).toEqual([]);
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(repository.issues.get(2858)!.labels).toContain('test-failed');
+  });
+
   it('says nothing was saved when GitHub refused before anything was written', async () => {
     const { repository, item, send, verdicts } = await factory(synapse());
     const body = request((await item(2858)).test!.revision);
-    repository.failures.createComment = new GitHubIssueRequestError(403);
+    repository.failures.removeClaim = new GitHubIssueRequestError(403);
     const refused = await send(2858, body);
     expect(refused.statusCode).toBe(503);
     expect(refused.json()).toMatchObject({ code: 'unavailable' });
     expect(verdicts.rows.size).toBe(0);
-    delete repository.failures.createComment;
+    delete repository.failures.removeClaim;
     expect((await send(2858, body)).statusCode).toBe(200);
   });
 

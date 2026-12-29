@@ -87,6 +87,8 @@ export interface CurrentVerdict {
   /** How many verdicts the issue has had, which tells one test round from the next. */
   readonly rounds: number;
   readonly completedAt: number;
+  /** The test that verdict answered. */
+  readonly revision: string;
 }
 
 export interface DisplayEvidence {

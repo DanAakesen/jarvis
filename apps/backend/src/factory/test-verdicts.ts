@@ -6,14 +6,15 @@
 import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
-  factoryTestReasons, isFactoryTestVerdictRequest, type FactoryOverviewItem, type FactoryTestVerdictReceipt,
-  type FactoryTestVerdictRequest,
+  factoryTestReasons, isFactoryTestVerdictRequest, type FactoryTestVerdictReceipt, type FactoryTestVerdictRequest,
 } from '@jarvis/contracts';
 import { GitHubIssueRequestError, type GitHubIssueClient } from '../github/issues.js';
 import { awaitsDanTest } from './board.js';
 import type { FactoryOverviewService } from './overview-service.js';
 import type { Project } from './projects.js';
-import { parseTestNote, testVerdictLabels, verdictComment, verdictMarker } from './test-handoff.js';
+import {
+  noteTag, parseTestNote, testBuildOf, testVerdictLabels, verdictComment, verdictMarker, verdictMarkerPrefix,
+} from './test-handoff.js';
 import type { StoredTestVerdict, TestVerdictRecord, TestVerdictStore } from './test-verdict-store.js';
 
 const leaseSeconds = 120;
@@ -22,18 +23,56 @@ const maxAttempts = 30;
 const maxPendingAgeMs = 6 * 60 * 60 * 1000;
 export const testVerdictSweepMs = 60_000;
 
-export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed';
+/** `replaced`: the test is no longer the one Dan answered, so nothing more is written and the verdict is given up. */
+export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 
-/** Writes one saved verdict to its issue. `unchanged` means GitHub certainly holds nothing of it. */
+const testLabel = 'awaiting-test';
+const claimLabel = 'copilotlocal';
+
+/**
+ * Writes one saved verdict to its issue, as far as that cannot reach a newer test or another developer's claim. The issue's
+ * timeline orders comments and label changes, so no clock or updated time is needed:
+ * - another test note, a later test request or a later verdict means the test was replaced;
+ * - a claim is released only before anything is posted, and only when it is older than the test request;
+ * - a test still labelled is answered only while `offered` finds it to be the same one.
+ * `unchanged` means this call left nothing on GitHub.
+ */
 export async function applyVerdict(
   github: GitHubIssueClient, repository: string, record: TestVerdictRecord,
+  offered: (posted: boolean) => Promise<boolean>,
 ): Promise<ApplyOutcome> {
   const { issue, verdict } = record;
+  const own = testVerdictLabels[verdict];
+  const opposite = testVerdictLabels[verdict === 'failed' ? 'approved' : 'failed'].name;
   let writing = false;
+  let changed = false;
   let posted = false;
   try {
+    const timeline = await github.readTimeline!(repository, issue);
+    const found = await github.readIssue(repository, issue);
+    if (!found) return 'replaced';
     const marker = verdictMarker(record.requestId);
-    posted = (await github.readComments(repository, issue)).some(({ body }) => body.includes(marker));
+    const at = timeline.findIndex((entry) => entry.type === 'commented' && entry.body.includes(marker));
+    posted = at >= 0;
+    const lastLabeled = (name: string) => timeline.reduce(
+      (last, entry, index) => entry.type === 'labeled' && entry.label.toLowerCase() === name ? index : last, -1);
+    const comments = timeline.flatMap((entry) => entry.type === 'commented' ? [entry] : []);
+    if (!record.revision.startsWith(noteTag(parseTestNote(comments, repository.split('/')[0]!)))) return 'replaced';
+    if (posted && (lastLabeled(testLabel) > at || timeline.slice(at + 1).some((entry) =>
+      entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix)))) {
+      return 'replaced';
+    }
+    const labels = new Set(found.labels.map((name) => name.toLowerCase()));
+    const testing = labels.has(testLabel);
+    if (!posted && (!testing || found.state !== 'open')) return 'replaced';
+    // A test that cannot be shown to be the same one is left alone and tried again.
+    if (testing && found.state === 'open' && !await offered(posted)) return posted ? 'unconfirmed' : 'unchanged';
+
+    if (verdict === 'failed' && !posted && labels.has(claimLabel) && lastLabeled(claimLabel) <= lastLabeled(testLabel)) {
+      writing = true;
+      await github.removeLabel(repository, issue, 'CopilotLocal');
+      changed = true;
+    }
     if (!posted) {
       writing = true;
       await github.createComment(repository, issue, verdictComment({
@@ -41,37 +80,51 @@ export async function applyVerdict(
       }), undefined, marker);
       posted = true;
     }
-    const label = testVerdictLabels[verdict];
-    await github.ensureLabel?.(repository, label.name, label.color, label.description);
-    await github.addLabels(repository, issue, [label.name]);
-    await github.removeLabel(repository, issue, testVerdictLabels[verdict === 'failed' ? 'approved' : 'failed'].name);
-    if (verdict === 'failed') await github.removeLabel(repository, issue, 'CopilotLocal');
+    // Once the test label is gone, a verdict label taken off again on pickup is not put back.
+    const applied = at >= 0 && lastLabeled(own.name) > at;
+    writing = true;
+    if (testing || !applied) {
+      await github.ensureLabel?.(repository, own.name, own.color, own.description);
+      await github.addLabels(repository, issue, [own.name]);
+    }
+    if (labels.has(opposite) && (testing || lastLabeled(opposite) < at)) await github.removeLabel(repository, issue, opposite);
     // Last, so the test stays visible until the verdict is on the issue.
-    await github.removeLabel(repository, issue, 'awaiting-test');
-    const labels = (await github.readIssue(repository, issue))?.labels.map((name) => name.toLowerCase());
-    return labels?.includes(label.name) && !labels.includes('awaiting-test') &&
-      !(verdict === 'failed' && labels.includes('copilotlocal')) ? 'saved' : 'unconfirmed';
+    if (testing) await github.removeLabel(repository, issue, testLabel);
+    const after = new Set((await github.readIssue(repository, issue))?.labels.map((name) => name.toLowerCase()));
+    return !after.has(testLabel) && (after.has(own.name) || applied) ? 'saved' : 'unconfirmed';
   } catch (error) {
     const refused = error instanceof GitHubIssueRequestError && error.status >= 400 && error.status < 500 && error.status !== 408;
-    return !posted && (!writing || refused) ? 'unchanged' : 'unconfirmed';
+    return !posted && !changed && (!writing || refused) ? 'unchanged' : 'unconfirmed';
   }
 }
 
 interface Dependencies {
   readonly store: TestVerdictStore;
   readonly github: GitHubIssueClient;
+  readonly service: FactoryOverviewService;
 }
 
-/** Applies a saved verdict while holding it, and records how that went. */
+/** Applies a saved verdict while holding it, and records how that went. `first` is the request that saved it. */
 async function finish(
-  app: FastifyInstance, { store, github }: Dependencies, project: Project, record: StoredTestVerdict, reqId?: string,
+  app: FastifyInstance, { store, github, service }: Dependencies, project: Project, record: StoredTestVerdict,
+  first: boolean, reqId?: string,
 ): Promise<ApplyOutcome> {
   if (!await store.lease(record.requestId, leaseSeconds)) return 'unconfirmed';
-  let outcome = await applyVerdict(github, project.repo, record);
-  if (outcome === 'saved') {
-    await store.complete(record.requestId);
+  const offered = async (posted: boolean) => {
+    // The first request has just checked. Anything later reads GitHub again, so a build delivered since is seen.
+    if (first) return true;
+    service.invalidate(project.id);
+    const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === record.issue);
+    const revision = item && !item.stale ? item.test?.revision : undefined;
+    // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
+    return revision !== undefined &&
+      (posted ? testBuildOf(revision) === testBuildOf(record.revision) : revision === record.revision);
+  };
+  let outcome = await applyVerdict(github, project.repo, record, offered);
+  if (outcome === 'saved' || outcome === 'replaced') {
+    await (outcome === 'saved' ? store.complete(record.requestId) : store.reject(record.requestId));
     app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
-  } else if (outcome === 'unchanged' && record.attempts === 0) {
+  } else if (outcome === 'unchanged' && first) {
     await store.discard(record.requestId);
   } else {
     // An earlier attempt may have written something, so this one cannot say nothing changed.
@@ -83,9 +136,12 @@ async function finish(
 }
 
 /** Finishes verdicts that were saved but not confirmed on GitHub. */
-export async function recoverTestVerdicts(app: FastifyInstance, now = Date.now): Promise<void> {
+export async function recoverTestVerdicts(
+  app: FastifyInstance, overview: () => FactoryOverviewService | null, now = Date.now,
+): Promise<void> {
   const { testVerdictStore: store, githubIssueClient: github, projectStore } = app;
-  if (!store || !github || !projectStore) return;
+  const service = overview();
+  if (!store || !github?.readTimeline || !projectStore || !service) return;
   const pending = await store.pending(10);
   if (pending.length === 0) return;
   const projects = await projectStore.list();
@@ -97,8 +153,7 @@ export async function recoverTestVerdicts(app: FastifyInstance, now = Date.now):
         'factory.test_verdict');
       continue;
     }
-    // A retry can never report "unchanged" as final: an attempt before it may have reached GitHub.
-    await finish(app, { store, github }, project, { ...record, attempts: record.attempts || 1 });
+    await finish(app, { store, github, service }, project, record, false);
   }
 }
 
@@ -108,7 +163,9 @@ export function registerTestVerdicts(
   let timer: NodeJS.Timeout | null = null;
   app.addHook('onReady', async () => {
     timer = setInterval(() => {
-      if (!app.isStopping) void recoverTestVerdicts(app).catch(() => app.log.warn({}, 'factory.test_verdict_recovery_failed'));
+      if (!app.isStopping) {
+        void recoverTestVerdicts(app, overview).catch(() => app.log.warn({}, 'factory.test_verdict_recovery_failed'));
+      }
     }, sweepMs);
     timer.unref();
   });
@@ -126,7 +183,7 @@ export function registerTestVerdicts(
       const { testVerdictStore: store, githubIssueClient: github, projectStore } = app;
       const service = overview();
       const unavailable = () => reply.code(503).send({ error: 'Nothing was saved. Try again.', code: 'unavailable' });
-      if (!store || !github || !projectStore || !service) return unavailable();
+      if (!store || !github?.readTimeline || !projectStore || !service) return unavailable();
 
       const submission = submissionOf(number, body);
       const receipt: FactoryTestVerdictReceipt = {
@@ -137,33 +194,30 @@ export function registerTestVerdicts(
       const unconfirmed = () => reply.code(502)
         .send({ error: 'Not confirmed yet. Send it again to check.', code: 'unconfirmed' });
       const answer = (outcome: ApplyOutcome) => outcome === 'saved' ? reply.send(receipt)
-        : outcome === 'unchanged' ? unavailable() : unconfirmed();
-      // Once a verdict is saved, a failure no longer means nothing changed.
-      let saved = false;
+        : outcome === 'replaced' ? stale() : outcome === 'unchanged' ? unavailable() : unconfirmed();
+      // Until the store says this request holds nothing, and again once it may, a failure cannot say nothing was saved.
+      let mayBeSaved = true;
       try {
-        const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
         const existing = await store.get(submission.requestId);
+        mayBeSaved = existing !== null && existing.status !== 'rejected';
+        const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
         if (existing && existing.status !== 'rejected') {
           if (existing.fingerprint !== submission.fingerprint) return conflict();
           if (existing.status === 'done') return reply.send(receipt);
-          saved = true;
           if (!project) return unconfirmed();
-          return answer(await finish(app, { store, github }, project, existing, request.id));
+          return answer(await finish(app, { store, github, service }, project, existing, false, request.id));
         }
         if (!project) return reply.code(404).send({ error: 'Project not found' });
 
-        // The issue and its test note are read fresh; the delivery they belong to comes from the overview Dan was shown.
         const issue = await github.readIssue(project.repo, number);
         if (!issue || issue.isPullRequest) return reply.code(404).send({ error: 'Issue not found' });
         if (!awaitsDanTest(issue)) return stale();
-        const shown = async () => (await service.detailed(project)).items.find((item) => item.issue.number === number);
-        let item = await shown();
-        if (item?.test?.revision !== body.revision) {
-          service.invalidate(project.id);
-          item = await shown();
-        }
+        // Rebuilt for this request, so a verdict sent late meets what is delivered now.
+        service.invalidate(project.id);
+        const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === number);
+        if (item?.stale) return unavailable();
         const note = parseTestNote(await github.readComments(project.repo, number), project.repo.split('/')[0]!);
-        if (!item?.test || item.test.revision !== body.revision || !sameNote(item.test, note)) {
+        if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
           service.invalidate(project.id);
           return stale();
         }
@@ -173,16 +227,17 @@ export function registerTestVerdicts(
           ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
           build: note.build ?? null,
         };
+        // A claim whose answer is lost may still have been committed.
+        mayBeSaved = true;
         const claimed = await store.claim(record);
         if (claimed === 'conflict') return conflict();
-        saved = true;
         const stored = await store.get(record.requestId);
         if (!stored || stored.fingerprint !== record.fingerprint) return conflict();
         if (stored.status === 'done') return reply.send(receipt);
-        return answer(await finish(app, { store, github }, project, stored, request.id));
+        return answer(await finish(app, { store, github, service }, project, stored, claimed === 'claimed', request.id));
       } catch {
         request.log.warn({ reqId: request.id, route: request.routeOptions.url }, 'factory.test_verdict_failed');
-        return saved ? unconfirmed() : unavailable();
+        return mayBeSaved ? unconfirmed() : unavailable();
       }
     });
 }
@@ -196,8 +251,4 @@ function submissionOf(issue: number, body: FactoryTestVerdictRequest) {
     fingerprint: createHash('sha256')
       .update(JSON.stringify([issue, body.project, body.revision, body.verdict, reasons, note])).digest('hex'),
   };
-}
-
-function sameNote(shown: NonNullable<FactoryOverviewItem['test']>, read: ReturnType<typeof parseTestNote>): boolean {
-  return shown.try === read.try && shown.expect === read.expect && shown.build === read.build;
 }

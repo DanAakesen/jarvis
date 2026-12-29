@@ -69,7 +69,7 @@ it('tells the standing verdict and keeps the note out of everything but the feed
   const failed = record(3);
   await store.claim(failed);
   await store.complete(failed.requestId);
-  expect((await store.current(projectId)).get(3)).toMatchObject({ verdict: 'failed', rounds: 1 });
+  expect((await store.current(projectId)).get(3)).toMatchObject({ verdict: 'failed', rounds: 1, revision: failed.revision });
   expect(await store.feedback(projectId, [3, 4])).toEqual(new Map([[3, { reasons: ['crashes'], note: failed.note }]]));
 
   await store.supersede(projectId, 3);
@@ -85,5 +85,6 @@ it('tells the standing verdict and keeps the note out of everything but the feed
   const refused = record(4);
   await store.claim(refused);
   await store.reject(refused.requestId);
+  expect((await store.current(projectId)).has(4)).toBe(false);
   expect(await store.claim(record(4))).toBe('claimed');
 });

@@ -18,7 +18,7 @@ import {
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
 import type { TaskRecord, TaskStore } from './task-store.js';
-import { documentationOnly, parseTestNote, type TestNote } from './test-handoff.js';
+import { documentationOnly, noteTag, parseTestNote, type TestNote } from './test-handoff.js';
 import type { TestVerdictStore } from './test-verdict-store.js';
 
 /** A snapshot younger than this is served as is; events and the reconcile pass refresh it sooner. */
@@ -409,23 +409,37 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return unread;
   }
 
-  /** The saved verdicts of a project, with those a later test request replaced set aside; null when they cannot be read. */
-  async function readVerdicts(project: Project, testing: readonly BoardCard[]): Promise<ReadonlyMap<number, CurrentVerdict> | null> {
-    const { verdicts } = deps;
-    if (!verdicts) return new Map();
+  /** The saved verdicts of a project, or null when they cannot be read. */
+  async function readVerdicts(project: Project): Promise<Map<number, CurrentVerdict> | null> {
+    if (!deps.verdicts) return new Map();
     try {
-      const current = new Map(await verdicts.current(project.id));
-      for (const { issue } of testing) {
-        const saved = current.get(issue.number);
-        // The test label on an issue touched well after the verdict is a new round; the margin covers GitHub catching up and clocks.
-        if (!saved?.verdict || Date.parse(issue.updatedAt) <= saved.completedAt + newRoundMarginMs) continue;
-        await verdicts.supersede(project.id, issue.number);
-        current.set(issue.number, { ...saved, verdict: null });
-      }
-      return current;
+      return new Map(await deps.verdicts.current(project.id));
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Sets aside the verdicts a later test request replaced: another note, or the test label on an issue touched well after the
+   * verdict (the margin covers GitHub catching up and clocks). Returns false when that could not be saved.
+   */
+  async function setAsideReplaced(
+    state: ProjectState, project: Project, testing: readonly BoardCard[], current: Map<number, CurrentVerdict>,
+  ): Promise<boolean> {
+    for (const { issue } of testing) {
+      const saved = current.get(issue.number);
+      if (!saved?.verdict) continue;
+      const note = state.notes.get(issue.number)?.note;
+      const another = note !== undefined && !saved.revision.startsWith(noteTag(note));
+      if (!another && Date.parse(issue.updatedAt) <= saved.completedAt + newRoundMarginMs) continue;
+      try {
+        await deps.verdicts!.supersede(project.id, issue.number);
+      } catch {
+        return false;
+      }
+      current.set(issue.number, { ...saved, verdict: null });
+    }
+    return true;
   }
 
   /** Whether a pull request only changes documentation; undefined when that has not been read. */
@@ -515,11 +529,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
-      const verdicts = await readVerdicts(project, testing);
+      const verdicts = await readVerdicts(project);
       const { evidence, weighed, incomplete: evidenceIncomplete } = await refreshEvidence(
         state, project, token, issuesNeedingEvidence(board, taskMap, now, verdicts), taskMap, records, reason === 'reconcile', now,
       );
       const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile');
+      const setAside = verdicts === null || await setAsideReplaced(state, project, testing, verdicts);
       const referring = new Map(cards.flatMap((card) => {
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
         return found?.length ? [[card.issue.number, found] as const] : [];
@@ -537,7 +552,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         const input: OverviewInput = {
           board, milestones, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
           deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
-          reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift), verdicts, display,
+          reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift), verdicts: setAside ? verdicts : null, display,
         };
         return { input, ...buildFactoryOverview(input) };
       };
@@ -564,7 +579,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
         overview, detailed, input, weighed, builtAt: now, generation,
-        incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null,
+        incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null || !setAside,
         boardSignature: signature, changeSignature: changeSignature(detailed),
       };
       deps.log?.info({
