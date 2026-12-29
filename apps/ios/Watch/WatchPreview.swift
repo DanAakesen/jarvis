@@ -61,11 +61,22 @@ import SwiftUI
         value.upcomingTasks = .init(tasks: taskGroups.upcoming)
         value.notes = [.init(path: "Personal/design-review.md", title: "Design review", folder: "Personal",
                              directory: "Personal", updatedAt: ISO8601DateFormatter().string(from: now))]
-        value.composition = .init(
-            generatedAt: now,
-            weight: (0..<8).map { .init(day: $0 * 4, value: 80.4 - Double($0) * 0.1) },
-            leanMass: (0..<8).map { .init(day: $0 * 4, value: 64.2 + Double($0 % 3) * 0.2) },
-            bodyFat: (0..<8).map { .init(day: $0 * 4, value: 19.2 - Double($0) * 0.08) })
+        // One typed statement per series: as one expression the Swift type checker gives up.
+        let samples: Range<Int> = 0..<8
+        let weight: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let kilograms: Double = 80.4 - Double(index) * 0.1
+            return JarvisWidgetComposition.Point(day: index * 4, value: kilograms)
+        }
+        let leanMass: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let kilograms: Double = 64.2 + Double(index % 3) * 0.2
+            return JarvisWidgetComposition.Point(day: index * 4, value: kilograms)
+        }
+        let bodyFat: [JarvisWidgetComposition.Point] = samples.map { (index: Int) -> JarvisWidgetComposition.Point in
+            let percent: Double = 19.2 - Double(index) * 0.08
+            return JarvisWidgetComposition.Point(day: index * 4, value: percent)
+        }
+        value.composition = JarvisWidgetComposition(
+            generatedAt: now, weight: weight, leanMass: leanMass, bodyFat: bodyFat)
         let morning = calendar.startOfDay(for: now).addingTimeInterval(9 * 3600)
         value.dayEvents = [.init(start: morning, end: morning.addingTimeInterval(3_600)),
                            .init(start: now.addingTimeInterval(1800), end: now.addingTimeInterval(3600))]
