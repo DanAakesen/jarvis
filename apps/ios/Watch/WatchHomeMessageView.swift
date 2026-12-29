@@ -1,25 +1,30 @@
 import JarvisCore
 import SwiftUI
 
-/// The page behind a tap on the glance's briefing: the full text of the same Home briefing message the glance showed,
-/// read from the copy of the briefing the iPhone last handed over (`WatchDashboardSnapshot.homeBriefing`). It asks
-/// the iPhone for nothing and calls no model. The page is worked out again every minute and whenever the copy changes
-/// (`WatchHomeBriefing.page`), so a message that is replaced, dismissed or expired while it is open is never shown as
-/// current, and sign-out or another account removes it with the dashboard. This is not the Daily brief
-/// (`WatchHomeBriefView`), which the Home complication still opens. Back returns to the glance.
+/// The full text of one Home briefing message, read from the copy of the briefing the iPhone last handed over
+/// (`WatchDashboardSnapshot.homeBriefing`), opened from Home or from the Smart Stack's briefing card for exactly the
+/// message shown there. It asks the iPhone for nothing and calls no model. The page is worked out again every minute
+/// and whenever the copy changes (`WatchHomeBriefing.page`), so a message that is replaced, dismissed or expired while
+/// it is open is never shown as current, and sign-out or another account removes it with the dashboard. Reading it
+/// records it as seen (#2690) only for that exact id and revision, after its reading time with the Watch awake.
 struct WatchHomeMessageView: View {
     @EnvironmentObject private var connection: WatchConnection
     @Environment(\.isLuminanceReduced) private var isDimmed
-    /// The message that was current when the page opened. Until then the page follows the first current message.
+    @Environment(\.scenePhase) private var scenePhase
+    /// The message the page was opened for, or the first current one once shown.
     @State private var opened: JarvisHomeBriefingRef?
+
+    init(opened: JarvisHomeBriefingRef? = nil) {
+        _opened = State(initialValue: opened)
+    }
 
     var body: some View {
         TimelineView(.everyMinute) { context in
             let shown = resolvedPage(now: context.date)
             ScrollView {
                 VStack(alignment: .leading, spacing: WatchDesignMetrics.gap) {
-                    // The same rule as the glance: personal text stays hidden while the Watch is dimmed.
-                    if WatchGlancePrivacy.visibility(isLuminanceReduced: isDimmed).showsBriefing {
+                    // Personal text stays hidden while the Watch is dimmed.
+                    if !isDimmed {
                         content(shown)
                     }
                 }
@@ -32,6 +37,7 @@ struct WatchHomeMessageView: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("watch.homeMessage")
         .onAppear { pin() }
+        .task(id: reading) { await recordReading() }
     }
 
     private func resolvedPage(now: Date) -> WatchHomeMessagePage {
@@ -42,6 +48,22 @@ struct WatchHomeMessageView: View {
     private func pin() {
         guard opened == nil, case .current(let message) = resolvedPage(now: Date()) else { return }
         opened = message.ref
+    }
+
+    /// The exact message being read now: awake, in front, unchanged and with its full text on the page.
+    private var reading: JarvisHomeBriefingRef? {
+        guard scenePhase == .active, !isDimmed, case .current(let message) = resolvedPage(now: Date()),
+              message.ref == opened, message.body != nil else { return nil }
+        return message.ref
+    }
+
+    /// Any change of what is read, or leaving the page, cancels the wait. Sending nothing is always safe.
+    private func recordReading() async {
+        guard let ref = reading, case .current(let message) = resolvedPage(now: Date()) else { return }
+        do { try await Task.sleep(for: .seconds(message.readingTime)) } catch { return }
+        guard case .current(let still) = resolvedPage(now: Date()), still.ref == ref,
+              let receipt = connection.dashboard?.homeBriefing?.receipt(for: ref) else { return }
+        connection.sendSeen(receipt)
     }
 
     @ViewBuilder

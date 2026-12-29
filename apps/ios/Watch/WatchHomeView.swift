@@ -1,19 +1,18 @@
 import JarvisCore
 import SwiftUI
 
-/// Home: the glance, then one scroll with the rest of today, tasks, this week's training, recent notes and the pages.
-/// The glance (`WatchGlanceView`) is the first screen and the rest scrolls beneath it; its orb starts a chat, so Home
-/// has no toolbar button of its own, and the system draws the time top right. Everything shown comes from the
-/// dashboard and health snapshots the iPhone already sends; a part the snapshot does not carry is left out, never
-/// filled in.
+/// Home: today's events, tasks, this week's training, recent notes and the pages. At the top, until the approved
+/// design replaces this screen, the two things the old glance face led to: Chat and the current Home briefing message.
+/// Everything shown comes from the dashboard and health snapshots the iPhone already sends; a part the snapshot does
+/// not carry is left out, never filled in.
 struct WatchHomeView: View {
     let voiceActive: Bool
-    /// Counts the returns to the glance (the Jarvis orb complication, the idle return); each one scrolls Home back to
-    /// its top. See `WatchRoot`.
-    var returnToGlance = 0
+    /// Counts the returns to Home (the idle return); each one scrolls Home back to its top. See `WatchRoot`.
+    var returnToTop = 0
     @EnvironmentObject private var connection: WatchConnection
+    @Environment(\.isLuminanceReduced) private var isDimmed
     @State private var loading = false
-    @State private var scrollsToGlance = false
+    @State private var scrollsToTop = false
     @State private var workoutRows: [[String: JSONValue]]?
     @State private var workoutFailed = false
     @State private var workoutsIncomplete = false
@@ -25,14 +24,12 @@ struct WatchHomeView: View {
         var id: String { title }
     }
 
+    /// Only the pages nothing else on Home is sure to reach.
     private static let pages = [
         Page(title: "Agenda", icon: .calendar, route: .agenda),
         Page(title: "Tasks", icon: .checklist, route: .tasks),
         Page(title: "Notes", icon: .bookClosed, route: .notes),
         Page(title: "Health", icon: .dumbbell, route: .health),
-        Page(title: "Factory", icon: .chevronLeftForwardslashChevronRight, route: .factory),
-        Page(title: "Chat", icon: .ellipsisBubble, route: .startChat),
-        Page(title: "More", icon: .squareGrid2x2, route: .menu),
     ]
 
     var body: some View {
@@ -40,9 +37,8 @@ struct WatchHomeView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
-                        WatchGlanceView(health: connection.snapshot, dashboard: displayedDashboard,
-                                        isSignedOut: glanceSignedOut, voiceActive: voiceActive)
-                            .id("glance")
+                        session(now: context.date)
+                            .id("top")
                         if let state = blockingState {
                             state
                         } else {
@@ -53,15 +49,15 @@ struct WatchHomeView: View {
                     .padding(.bottom, CGFloat(WatchDesignMetrics.pagePadding))
                 }
                 .task { await captureReady(proxy) }
-                .onChange(of: returnToGlance) { _, _ in
+                .onChange(of: returnToTop) { _, _ in
                     // The page may be covered while it returns, so it scrolls now and again when it is shown.
-                    scrollsToGlance = true
-                    Task { await Task.yield(); proxy.scrollTo("glance", anchor: .top) }
+                    scrollsToTop = true
+                    Task { await Task.yield(); proxy.scrollTo("top", anchor: .top) }
                 }
                 .onAppear {
-                    guard scrollsToGlance else { return }
-                    scrollsToGlance = false
-                    proxy.scrollTo("glance", anchor: .top)
+                    guard scrollsToTop else { return }
+                    scrollsToTop = false
+                    proxy.scrollTo("top", anchor: .top)
                 }
             }
         }
@@ -78,6 +74,27 @@ struct WatchHomeView: View {
     }
 
     // MARK: Sections
+
+    private func session(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: CGFloat(WatchDesignMetrics.gap)) {
+            NavigationLink(value: voiceActive ? WatchRoute.chat : .startChat) {
+                WatchNavRowLabel(title: "Chat", icon: .ellipsisBubble)
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("watch.home.chat")
+            // Hidden while dimmed, as the glance hid it.
+            if !signedOut, !isDimmed, case .current(let message)? = displayedDashboard?.homeBriefing?.message(at: now) {
+                NavigationLink {
+                    WatchHomeMessageView(opened: message.ref)
+                } label: {
+                    WatchRow { Text(message.headline).watchType(.body).foregroundStyle(WatchColor.ink).lineLimit(2) }
+                }
+                .buttonStyle(.plain)
+                .privacySensitive()
+                .accessibilityIdentifier("watch.home.message")
+            }
+        }
+    }
 
     @ViewBuilder
     private func sections(now: Date) -> some View {
@@ -118,7 +135,7 @@ struct WatchHomeView: View {
                     WatchRow {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                                Text(event.start.formatted(.dateTime.hour().minute()))
+                                Text(event.allDay == true ? "All day" : event.start.formatted(.dateTime.hour().minute()))
                                     .watchType(.time).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
                                     .frame(minWidth: CGFloat(WatchDesignMetrics.timeColumn), alignment: .leading)
                                 Capsule().fill(colors[index % colors.count])
@@ -126,8 +143,9 @@ struct WatchHomeView: View {
                                            height: CGFloat(WatchDesignMetrics.dataBarHeight))
                                 Text(event.title).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(1)
                                 Spacer(minLength: 0)
-                                Text(WatchHomeSummary.durationText(from: event.start, to: event.end))
-                                    .watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                                if let duration = WatchHomeSummary.durationText(for: event) {
+                                    Text(duration).watchType(.small).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
+                                }
                             }
                             if index == 0, let location = event.location, !location.isEmpty {
                                 Text(location).watchType(.caption).foregroundStyle(WatchColor.inkMuted).lineLimit(1)
@@ -284,8 +302,8 @@ struct WatchHomeView: View {
         return WatchStateView.loading("Loading today")
     }
 
-    /// The glance leaves its personal parts out while signed out, including in the `signedout` fixture state.
-    private var glanceSignedOut: Bool {
+    /// The message row is left out while signed out, including in the `signedout` fixture state.
+    private var signedOut: Bool {
         #if DEBUG
         if Self.forcedStateName == "signedout" { return true }
         #endif

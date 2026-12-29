@@ -46,6 +46,11 @@ public struct WatchHomeSummary: Equatable, Sendable {
         return minutes < 60 ? "\(minutes) min" : hoursText(minutes)
     }
 
+    /// Nil for an all-day entry, which is never counted in hours ("240 h" for a ten-day trip).
+    public static func durationText(for entry: JarvisTodayCalendarEntry) -> String? {
+        entry.allDay == true ? nil : durationText(from: entry.start, to: entry.end)
+    }
+
     /// "1 task late", "2 tasks late", "2+ tasks late" when the preview may not list them all. Nil when none is late.
     public static func lateText(count: Int, isLowerBound: Bool) -> String? {
         guard count > 0 else { return nil }

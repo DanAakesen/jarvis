@@ -16,13 +16,6 @@ public extension WatchLiftInput {
     }
 }
 
-public extension WatchFactoryDraft {
-    /// Something was written, or the agent is not the one the project starts with.
-    func hasEntry(defaultAgent: FactoryAgent) -> Bool {
-        !title.isEmpty || !request.isEmpty || agent != defaultAgent
-    }
-}
-
 public extension WatchTaskDraft {
     /// The form an existing task opens with: Manual, with the task's own fields.
     init(editing task: VaultTask) {

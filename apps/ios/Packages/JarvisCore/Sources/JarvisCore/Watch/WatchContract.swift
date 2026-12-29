@@ -51,9 +51,9 @@ public enum WatchAction: String, Codable, Sendable {
     /// A Chat turn about one Home message. Its own action, so an iPhone without it refuses the whole request instead
     /// of sending the words as ordinary Chat.
     case sendHomeTurn
-    case dashboard, brief, agenda, bodyFat, notes, note, nutrition
+    case dashboard, brief, agenda, bodyFat, notes, note
     case createWatchTask, updateWatchTask, completeWatchTask
-    case projects, factoryTasks, createFactoryTask, startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
+    case startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
     case startDictation, dictationAudio, finishDictation, cancelDictation
 }
 
@@ -74,7 +74,6 @@ public struct WatchRequest: Codable, Equatable, Sendable {
         (data?.count ?? 0) <= WatchLimits.payloadBytes &&
             ((action != .sendTurn && action != .sendHomeTurn) || !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
             (action != .sendHomeTurn || homeMessage != nil) &&
-            (action != .createFactoryTask || factorySubmission != nil) &&
             (action != .createWatchTask || createWatchTaskRequest != nil) &&
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
             (action != .completeWatchTask || completionWatchTask != nil) &&
@@ -317,6 +316,17 @@ public struct WatchHealthSnapshot: Codable, Equatable, Sendable {
     public var tasksToday: Int?
     /// True when the iPhone could not read Apple Health, so `gym` and `runs` were not updated.
     public var trainingIncomplete: Bool?
+    /// The server's task counts for the ring. Nil when they could not be read; never zero in that case.
+    public var taskSummary: JarvisTaskTodaySummary?
+    /// This week's steps from Monday, by `yyyy-MM-dd`, for the step catch-up.
+    public var weekSteps: [String: Int]?
+    /// The newest iPhone read folded in. Retained values keep their own age in `generatedAt`, so this is what keeps a
+    /// late, older read from replacing newer counts.
+    public var newestReadAt: Date?
+
+    public func accepts(_ incoming: WatchHealthSnapshot) -> Bool {
+        incoming.generatedAt >= (newestReadAt ?? generatedAt)
+    }
     public init(now: Date = Date(), calendar: Calendar = .current) {
         generatedAt = now; dayStart = calendar.startOfDay(for: now)
         weekStart = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? dayStart
@@ -415,20 +425,5 @@ public struct WatchHistoryMessage: Codable, Sendable {
         self.id = id
         self.role = role
         self.text = WatchLimits.displayText(text, maximumBytes: WatchLimits.payloadBytes / 2)
-    }
-}
-
-public struct WatchFactoryTask: Codable, Sendable, Identifiable {
-    public var id: String
-    public var title: String
-    public var state: String
-    public var request: String
-    public var activity: String?
-    public init(_ task: FactoryTaskRecord) {
-        id = task.id
-        title = WatchLimits.displayText(task.title, maximumBytes: 200, notice: "…")
-        state = task.state.rawValue
-        request = WatchLimits.displayText(task.request, maximumBytes: 1_000, notice: "… Full task on iPhone.")
-        activity = task.activity.map { WatchLimits.displayText($0, maximumBytes: 200, notice: "…") }
     }
 }
