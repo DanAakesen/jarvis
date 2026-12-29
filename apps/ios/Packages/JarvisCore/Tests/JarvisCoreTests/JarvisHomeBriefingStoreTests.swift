@@ -1149,6 +1149,75 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(seen, [ref("b")])
     }
 
+    /// What the Watch is handed at every change the store publishes, as the bridge does. `pressed` are the eyes pressed
+    /// on that Watch.
+    private func watchCopies(
+        of store: JarvisHomeBriefingStore, pressed: Set<JarvisHomeBriefingRef> = []
+    ) -> () -> [[WatchSeenState]] {
+        var copies: [[WatchSeenState]] = []
+        store.onChange = { [unowned store, start] in
+            copies.append(store.watchBriefing(sentAt: start).messages(at: start).map { $0.seenState(sent: pressed) })
+        }
+        return { copies }
+    }
+
+    func testTheWatchEyeIsConfirmedByTheServersAnswerAloneAndNotBefore() async throws {
+        // The read after the receipt fails, so only the 204 itself can publish the confirmation.
+        let reader = FakeBriefingReader(reads: [pair()])
+        let phone = store(reader, defaults: nil)
+        await phone.reload()
+        let receipt = try XCTUnwrap(phone.watchBriefing(sentAt: start).receipt(for: ref("b")))
+        let copies = watchCopies(of: phone, pressed: [ref("b")])
+        var whileSending: [Bool] = []
+        await reader.beforeNextAnswer { [start] in
+            whileSending = phone.watchBriefing(sentAt: start).messages(at: start).map(\.isSeen)
+        }
+        await phone.receive(receipt)
+        XCTAssertEqual(whileSending, [false, false], "not confirmed before the 204")
+        XCTAssertEqual(copies().first, [.unmarked, .seen], "the 204 alone publishes it")
+    }
+
+    func testAConflictNeverConfirmsAndTheReplacementReachesTheWatchUnmarked() async {
+        let replaced = briefing([item("a", expires: 3_000), item("b", revision: "r2", expires: 3_000)], generated: -30)
+        let reader = FakeBriefingReader(reads: [pair(), .success(.briefing(replaced))], seeing: [.success(.stale)])
+        let phone = store(reader, defaults: nil)
+        await phone.reload()
+        let copies = watchCopies(of: phone, pressed: [ref("b")])
+        phone.markSeen(ref("b"))
+        await phone.settleSeen()
+        XCTAssertFalse(copies().joined().contains(.seen))
+        XCTAssertEqual(copies().last, [.unmarked, .unmarked])
+    }
+
+    func testARemoteAcknowledgementReachesTheWatchAndAnEarlierReadNeverTakesOneBack() async {
+        let elsewhere = briefing(
+            [item("a", expires: 3_000, seen: true), item("b", expires: 3_000, seen: false)], generated: -60)
+        let behind = briefing(
+            [item("a", expires: 3_000, seen: false), item("b", expires: 3_000, seen: false)], generated: -60)
+        let reader = FakeBriefingReader(reads: [.success(.briefing(elsewhere)), .success(.briefing(behind))])
+        let phone = store(reader, defaults: nil)
+        let copies = watchCopies(of: phone)
+        await phone.reload()
+        XCTAssertEqual(copies().last, [.seen, .unmarked], "marked on another device")
+
+        // A read sent before the 204 answers after it.
+        await reader.holdReads()
+        let earlier = Task { await phone.reload() }
+        await settle { phone.isLoading }
+        phone.markSeen(ref("b"))
+        await phone.settleSeen()
+        XCTAssertEqual(copies().last, [.seen, .seen])
+        await reader.openReads()
+        await earlier.value
+        XCTAssertEqual(copies().last, [.seen, .seen])
+
+        // Another owner starts with nothing.
+        phone.signOut()
+        phone.connect(FakeBriefingReader(reads: [pair()]))
+        await phone.reload()
+        XCTAssertEqual(copies().last, [.unmarked, .unmarked])
+    }
+
     func testAStaleReceiptReadsTheReplacementAndIsNeverMovedToIt() async {
         let replaced = Result<JarvisHomeBriefingClient.Reading, Error>.success(.briefing(briefing(
             [item("a", revision: "r2", expires: 3_000), item("b", expires: 3_000)], generated: -30)))

@@ -10,11 +10,6 @@ public enum JarvisHomeBriefingSelection {
         return ((index + offset) % count + count) % count
     }
 
-    /// How long a message stays before the next: 18 to 25 seconds, longer for a longer text (Windows `dwellMs`).
-    public static func dwell(for item: JarvisHomeBriefingItem) -> TimeInterval {
-        min(25, max(18, 14 + 0.06 * Double(item.headline.utf16.count + item.body.utf16.count)))
-    }
-
     /// Keeps the same message when it is still there, else the same position, clamped to the list.
     public static func reselect(_ items: [JarvisHomeBriefingItem], id: String?, index: Int) -> String? {
         guard !items.isEmpty else { return nil }
@@ -651,6 +646,8 @@ public final class JarvisHomeBriefingStore {
                 recordedSeen += 1
                 if notice == .saveFailed || notice == .busy { notice = nil }
                 confirm(ref)
+                // Nothing else may have changed: the Watch and the widgets hear of it now.
+                onChange?()
             case .success(.stale):
                 wasChanged = true
                 say(.changed, about: ref)
@@ -954,12 +951,14 @@ public extension JarvisHomeBriefingStore {
     /// What the Watch keeps of the briefing: the widget's copy, so the glance follows the Lock Screen rule, plus the
     /// full text of each message that copy carries, so a tap on the glance can open the very same message. The text
     /// is what this store already holds from its one read; nothing is read again and no model runs. Cleared with the
-    /// widget copy on a disconnect.
+    /// widget copy on a disconnect. A message is seen here only once the server has said so.
     func watchBriefing(sentAt: Date) -> WatchHomeBriefing {
         let section = widgetSection()
         let carried = Set(section.value?.entries.map(\.ref) ?? [])
-        let bodies = items.filter { carried.contains($0.ref) }
-            .map { WatchHomeBriefing.Body(id: $0.id, revision: $0.revision, text: $0.body) }
+        let bodies = items.filter { carried.contains($0.ref) }.map {
+            WatchHomeBriefing.Body(id: $0.id, revision: $0.revision, text: $0.body,
+                                   seen: confirmedSeen.contains($0.ref) ? true : $0.seen)
+        }
         return WatchHomeBriefing(section: section, bodies: bodies, sentAt: sentAt)
     }
 }
