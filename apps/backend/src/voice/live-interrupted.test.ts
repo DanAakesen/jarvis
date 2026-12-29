@@ -111,6 +111,41 @@ describe('a service restart keeps the one conversation', () => {
     return held;
   };
 
+  it.each(['iPhone Live', 'Chat'] as const)('an action still running at the stop runs once, and %s is told it ran', async from => {
+    const gate = Promise.withResolvers<void>();
+    let runs = 0;
+    const slow = {
+      name: 'slow_action', description: 'Cancel the gym booking.',
+      inputSchema: { type: 'object' as const, properties: {}, additionalProperties: false },
+      execution: { defaultEffect: 'action' as const },
+      execute: async () => { runs += 1; await gate.promise; return { status: 'done' }; },
+    };
+    const world = await createParityWorld({ live: true, continuity: true,
+      modules: () => [{ id: 'slow', tools: [slow], registerRoutes: async () => {} }] });
+    world.foundry.enqueue({ steps: [
+      { mcp: { tool: 'find_tools', args: { query: 'gym' } } },
+      { mcp: { tool: 'call_tool', args: { name: 'slow_action', arguments: {} } } },
+      { say: 'Cancelled.' }] });
+    const live = await world.openLive();
+    live.say('Cancel the gym booking.');
+    await until(() => runs === 1, 'the action');
+    await world.app.close();
+    gate.resolve();
+    await until(() => world.store.toolCalls.length === 1, 'the receipt');
+
+    const next = await createParityWorld({ live: true, continuity: true, restartOf: world });
+    next.foundry.enqueue({ steps: [{ say: 'It did.' }] });
+    if (from === 'Chat') await next.chat.turn('Did that go through?');
+    else (await next.openLive()).say('Did that go through?');
+    await until(() => turns(next) === 1, 'the follow-up');
+    await arrive();
+
+    const sent = next.foundry.requests.find(request => request.kind === 'turn')!;
+    expect(sent.text).toContain('tools already run: slow_action:ok');
+    expect(sent.text).toContain(LIVE_INTERRUPTED_STARTED);
+    expect(runs).toBe(1);
+  }, 90_000);
+
   it.each(['iPhone Live', 'Windows Live', 'Chat'] as const)('keeps what was just said and marks what it cut off, for a follow-up from %s', async from => {
     const world = await createParityWorld({ live: true, continuity: true });
     const add = world.store.addMessage.bind(world.store);

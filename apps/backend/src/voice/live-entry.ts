@@ -459,9 +459,9 @@ export interface LiveEntry {
   /** Dan's owner session was revoked. */
   revoke(): void;
   /**
-   * The service is stopping. Resolves after the call is closed and every orphan close the transport has started has ended, or
-   * `closerWaitMs` has passed since that wait began. A Foundry create still pending past its deadline, and a close timer that has not
-   * fired yet, start their closer later and are not waited for.
+   * The service is stopping. Resolves after the call is closed, its History and Usage writes made so far have settled and every orphan
+   * close the transport has started has ended, or `closerWaitMs` has passed since the stop began, whatever is still running. A closer
+   * the transport starts later, for a create still pending or a close timer not yet fired, is not waited for.
    */
   shutdown(closerWaitMs?: number): Promise<void>;
 }
@@ -1852,17 +1852,19 @@ export function createLiveEntryHost(options: LiveEntryHostOptions): LiveEntryHos
         finish('shutdown');
         // Only the service's own stop bounds the wait. It also hands over what is still being said, before the database closes.
         const written = historyWritten?.(closerWaitMs !== undefined);
-        await Promise.allSettled([...inFlight]);
-        // A create or an attach that ended after the first `settle` has started its closer by now.
-        settle(transport);
-        // The call's History, the end of its conversation and the closers share one wait, so none holds the service past it.
-        const done = Promise.allSettled([teardown, written, idle()]);
-        await (closerWaitMs === undefined ? done : new Promise<void>(resolve => {
+        const drained = (async () => {
+          await Promise.allSettled([...inFlight]);
+          // A create or an attach that ended after the first `settle` has started its closer by now.
+          settle(transport);
+          await Promise.allSettled([teardown, written, idle()]);
+          // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
+          await usageRecorder?.idle();
+        })();
+        // One wait for all of it, so a create or a write that never ends cannot hold the service past it.
+        await (closerWaitMs === undefined ? drained : new Promise<void>((resolve, reject) => {
           const cancel = clock.after(closerWaitMs, resolve);
-          void done.then(() => { cancel(); resolve(); });
+          drained.then(() => { cancel(); resolve(); }, error => { cancel(); reject(error); });
         }));
-        // The Usage writes made so far (a closer's outcome, a late `session.closed`) finish before the process may stop.
-        await usageRecorder?.idle();
       },
       async replace(handover = false) {
         answerDrain = undefined;

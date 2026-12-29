@@ -352,8 +352,11 @@ interface FakeStopLink {
 
 interface HarnessOptions {
   readonly enabled?: boolean;
-  /** Give the host an in-memory usage store that folds each observation with the same `applyLiveObservation` the SQL store runs. */
-  readonly usage?: boolean;
+  /**
+   * Give the host an in-memory usage store that folds each observation with the same `applyLiveObservation` the SQL store runs.
+   * `'hung'`: its writes never settle, as with a database that stops answering.
+   */
+  readonly usage?: boolean | 'hung';
   readonly typed?: 'answered' | 'unsupported';
   /** Accepts a Windows typed frame's origin, tab grant and Mail selection; the default refuses any of them. */
   readonly bindContext?: () => string | undefined;
@@ -676,6 +679,7 @@ async function startHarness(options: HarnessOptions = {}): Promise<Harness> {
             recordLiveCall: async (observation: LiveCallObservation) => {
               observations.push(observation);
               ledger.set(observation.providerSessionId, applyLiveObservation(ledger.get(observation.providerSessionId), observation));
+              if (options.usage === 'hung') await new Promise<never>(() => {});
             },
           },
         }
@@ -1606,6 +1610,38 @@ describe('Live entry: the broker\'s grant on every envelope and one closer per o
     expect(harness.logged('voice.live_entry.orphan_closed')).toBe(0);
     expect(harness.usageRows()).toMatchObject([{ closure: 'unconfirmed' }]);
   });
+
+  // A create may take 8 s and a database write may never end; the process stops the service at 5 s.
+  it.each(['a Foundry create still pending', 'a Usage write that never settles'] as const)(
+    'a stopping service waits no longer than its one shutdown wait for %s', async hung => {
+      const creating = hung === 'a Foundry create still pending';
+      const harness = await startHarness({ usage: creating ? true : 'hung' });
+      const device = harness.device();
+      const held = creating ? harness.service.holdNextCreate() : undefined;
+      if (held) {
+        harness.gates.push(held);
+        await device.waitFor(() => device.state() === 'entry', 'the entry frame');
+        device.offer(offerSdp(1));
+        await until(() => harness.binds.length === 1, 'the grant to be minted');
+      } else {
+        await enter(harness, device);
+      }
+
+      let down = false;
+      const shutdown = harness.app.close().then(() => { down = true; });
+      await quiet(75);
+      expect(down).toBe(false);
+      harness.clock.advance(3_000);
+      await shutdown;
+
+      if (held) {
+        // The session Foundry creates afterwards is still closed, once.
+        held.release();
+        await until(() => harness.service.sessionIds().length === 1, 'the late Foundry session');
+        await until(() => harness.closes(harness.sid()) === 1, 'the orphan close request');
+      }
+      expect(harness.started).toHaveLength(0);
+    });
 
   describe('Usage: the host records each provider session once', () => {
     const sessionsOf = (...calls: ReadonlyArray<{ readonly sessionId: string }>) => calls.map(call => call.sessionId);
