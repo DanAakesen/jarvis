@@ -21,6 +21,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-29 · Skip unused Windows control scans before input ([#2935](https://github.com/DanAakesen/jarvis/pull/2935))
+
+When `pc_act` only needs to check the application in a known non-Chrome window, it can request `windowOnly` before the first input. Older hosts still return the full list of controls. Preserve the picture used to locate the target. Resume full checks as soon as any tool dispatches input for that request, even if its reply is lost or the bridge is rebuilt. Skipping scans after input made a simulated delayed result arrive too late for verification.
+
 ### 2026-12-29 · Recover the original Factory task link ([#2930](https://github.com/DanAakesen/jarvis/pull/2930))
 
 When a Chat reply disconnects, History should link a confirmed `create_task` call to the Factory task it created. The tool result and the stored task must agree on the task ID and originating message. Preserve existing explicit links. Keep failed, uncertain, unrelated and redacted results without a derived link. This lookup only inspects `create_task` results. It cannot derive links for code requests sent through `create_issue` or for selected Mail turns whose results are redacted. This is a read-only projection with no data migration or new action.
