@@ -82,6 +82,8 @@ export interface TermFilter { kind: TokenKind; token: string; exact: boolean; no
 export interface ThreadQuery {
   labels: string[];
   notLabels: string[];
+  /** At least one message of the thread carries none of these labels. */
+  anyMessageWithout?: string[];
   needsReply?: boolean;
   waiting?: boolean;
   hasAttachment?: boolean;

@@ -90,13 +90,16 @@ export async function changes(box: Mailbox, since: string): Promise<MailChanges>
 }
 const folderLabels: Partial<Record<MailThreadsQuery['folder'], string>> =
   { inbox:'INBOX', needs_reply:'INBOX', starred:'STARRED', sent:'SENT', drafts:'DRAFT', spam:'SPAM', trash:'TRASH' };
+/** A message carrying any of these is not in Archive, nor is one in Trash or Spam. The Gmail Archive search says the same. */
+export const notArchived = ['INBOX','SENT','DRAFT'];
 /**
  * A list row is unread only when a message that is in the listed folder is unread, the same messages the folder's count
- * covers. `unread` holds the labels of each unread message of the conversation. The open conversation is not folder-bound.
+ * covers. `unread` holds the labels of each unread message of the conversation. Waiting is a view of whole conversations,
+ * so any message outside Trash and Spam counts, and the open conversation is not folder-bound.
  */
 export function unreadIn(unread: readonly (readonly string[])[], folder: MailThreadsQuery['folder'], labelId?: string) {
   const own = folder === 'label' ? labelId : folderLabels[folder];
-  return unread.some(labels => (!own || labels.includes(own)) && (folder !== 'archive' || !labels.includes('INBOX')) &&
+  return unread.some(labels => (!own || labels.includes(own)) && (folder !== 'archive' || !notArchived.some(l => labels.includes(l))) &&
     (own === 'TRASH' || (!labels.includes('TRASH') && (own === 'SPAM' || !labels.includes('SPAM')))));
 }
 // A count that is missing or malformed is unavailable; it never fails the answer around it.

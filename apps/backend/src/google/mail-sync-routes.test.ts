@@ -684,6 +684,76 @@ describe('unread message counts', () => {
     expect(rows(await get('/mail/threads?folder=label&labelId=Label_1')).mixed).toBe(true);
   });
 
+  /** Conversations whose Archive or Waiting membership differs between a message and the whole conversation. */
+  function mixedFolders(gmail: ReturnType<typeof fakeGmail>) {
+    const mine = { from: `Dan <${email}>`, to: 'friend@example.org' };
+    const archived = ['CATEGORY_PERSONAL'];
+    // Replied to and archived; the friend's later answer is archived and unread.
+    gmail.send('replied', { labels: archived });
+    gmail.send('replied', { ...mine, labels: ['SENT'] });
+    gmail.send('replied', { labels: ['UNREAD'] });
+    // The only unread message is in the Inbox, or is Dan's own sent copy: neither is in Archive.
+    gmail.send('split', { labels: archived });
+    gmail.send('split');
+    gmail.send('owncopy', { labels: archived });
+    gmail.send('owncopy', { ...mine, labels: ['SENT', 'UNREAD'] });
+    // Waiting on the friend: an earlier message is unread, or only a binned one is.
+    gmail.send('waiting', { labels: ['UNREAD'] });
+    gmail.send('waiting', { ...mine, labels: ['SENT'] });
+    gmail.send('waitbin', { labels: ['UNREAD', 'TRASH'] });
+    gmail.send('waitbin', { ...mine, labels: ['SENT'] });
+  }
+
+  it('scopes a Gmail Archive row to archived messages and a Waiting row to the conversation', async () => {
+    const { gmail, get } = await direct();
+    mixedFolders(gmail);
+    // The fake lists every conversation outside Trash and Spam for Archive; real membership is Gmail's own search.
+    expect(rows(await get('/mail/threads?folder=archive'))).toMatchObject({ replied: true, split: false, owncopy: false });
+    expect(Object.keys(rows(await get('/mail/threads?folder=archive&q=is%3Aunread')))).not.toEqual(expect.arrayContaining(['owncopy']));
+    expect(rows(await get('/mail/threads?folder=waiting'))).toEqual({ waiting: true, waitbin: false, owncopy: true });
+    expect(rows(await get('/mail/threads?folder=waiting&q=is%3Aunread'))).toEqual({ waiting: true, owncopy: true });
+  });
+
+  it('lists the same Archive and Waiting conversations from the mirror, filtered and unfiltered', async () => {
+    const { app, gmail, settle } = await setup();
+    mixedFolders(gmail);
+    gmail.send('sentonly', { from: `Dan <${email}>`, to: 'friend@example.org', labels: ['SENT'] });
+    await settle();
+    const get = async (url: string) => (await app.inject({ url, headers })).json();
+    // A conversation is in Archive when one of its messages is, whatever its other messages are.
+    expect(rows(await get('/mail/sync/threads?folder=archive'))).toEqual({ replied: true, split: false, owncopy: false, waiting: true });
+    expect(rows(await get('/mail/sync/threads?folder=archive&q=is%3Aunread'))).toEqual({ replied: true, waiting: true });
+    expect(rows(await get('/mail/sync/threads?folder=waiting'))).toEqual({ waiting: true, waitbin: false, owncopy: true, sentonly: false });
+    expect(rows(await get('/mail/sync/threads?folder=waiting&q=is%3Aunread'))).toEqual({ waiting: true, owncopy: true });
+  });
+
+  it('re-reads the mirror\'s folder totals when they are due, even when history missed the change', async () => {
+    const { app, gmail, store, settle } = await setup();
+    gmail.send('t1');
+    gmail.send('t1', { labels: ['INBOX', 'UNREAD', 'Label_1'] });
+    await settle();
+    const inbox = async () => (await app.inject({ url: '/mail/sync/labels', headers })).json().labels.find((l: { id: string }) => l.id === 'INBOX').unread;
+    const due = async () => {
+      await store.patch(account, { labelsAt: new Date(Date.now() - 11 * 60_000).toISOString() });
+      gmail.reset();
+      await app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'changes' } });
+      return inbox();
+    };
+    expect(await inbox()).toBe(2);
+    // Gmail changes with no history record, as when a sync misses an update.
+    for (const message of [...gmail.threads.values()].flat()) message.labels = message.labels.filter(l => l !== 'UNREAD');
+    expect(await due()).toBe(0);
+    expect(gmail.count('labels/INBOX') + gmail.count('labels/SENT')).toBe(2);
+    expect(gmail.count('labels/Label_1')).toBe(0);
+    // A total that cannot be read is unknown, never the old number or zero.
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (path.startsWith('/labels/INBOX')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    expect(await due()).toBeNull();
+  });
+
   it('keeps the mirror\'s rows and counts in step through read, archive and Undo, counting before it applies the change', async () => {
     const { app, gmail, settle } = await setup();
     mailbox(gmail);
@@ -706,7 +776,7 @@ describe('unread message counts', () => {
     gmail.relabel('t1', [], ['UNREAD']);
     expect(await change()).toBe(10);
     expect(gmail.calls.indexOf('labels/INBOX')).toBeLessThan(gmail.calls.indexOf('threads/t1'));
-    expect(gmail.count('labels/Label_1') + gmail.count('labels/SENT')).toBe(0);
+    expect(gmail.count('labels/Label_1')).toBe(0);
     gmail.relabel('t2', [], ['INBOX']);
     expect(await change()).toBe(7);
     gmail.relabel('t2', ['INBOX']);

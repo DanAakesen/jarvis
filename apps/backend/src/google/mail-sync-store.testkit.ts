@@ -148,6 +148,18 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect((await store.recoverable(b, 10)).map(r => r.id)).toEqual(['t6']);
     });
 
+    it('lists a thread when any of its messages carries none of the excluded labels', async () => {
+      const { store, a } = await ready();
+      const mixed = mirrorThread('mixed', 3000, { labels: ['INBOX', 'SENT'] });
+      mixed.messages.push({ ...mixed.messages[0]!, messageId: 'mixed-m2', labelIds: ['CATEGORY_PERSONAL'],
+        message: { ...mixed.messages[0]!.message, messageId: 'mixed-m2', labelIds: ['CATEGORY_PERSONAL'] } });
+      mixed.summary.labelIds = ['INBOX', 'SENT', 'CATEGORY_PERSONAL'];
+      await store.put(a, mixed, 1);
+      await store.put(a, mirrorThread('inbox', 2000), 1);
+      await store.put(a, mirrorThread('unlabelled', 1000, { labels: [] }), 1);
+      expect((await store.threads(a, query({ anyMessageWithout: ['INBOX', 'SENT'] }))).items.map(t => t.threadId)).toEqual(['mixed', 'unlabelled']);
+    });
+
     it('returns the labels of each unread message per thread, within one account', async () => {
       const { store, a, account } = await ready();
       const b = account();

@@ -17,6 +17,8 @@ const clone = <T>(value: T): T => structuredClone(value);
 export function matchesThread(thread: MirrorThread, query: ThreadQuery): boolean {
   const labels = new Set(thread.summary.labelIds);
   if (!query.labels.every(l => labels.has(l)) || query.notLabels.some(l => labels.has(l))) return false;
+  const without = query.anyMessageWithout;
+  if (without && !thread.messages.some(m => !m.labelIds.some(l => without.includes(l)))) return false;
   if (query.needsReply !== undefined && thread.needsReply !== query.needsReply) return false;
   if (query.waiting !== undefined && thread.waiting !== query.waiting) return false;
   if (query.hasAttachment !== undefined && thread.summary.hasAttachments !== query.hasAttachment) return false;

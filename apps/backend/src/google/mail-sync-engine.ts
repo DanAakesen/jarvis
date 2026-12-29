@@ -245,9 +245,10 @@ export function createMailSync(options: MailSyncOptions) {
     if (stored.length) await store.replaceLabels(account, stored.map(l => !touched || touched.has(l.id) ? { ...l, unread: null } : l));
   }
 
-  /** Reads the label list and only the counts not already stored. Returns nothing when a limit left the read to be repeated. */
+  /** Reads the label list, every folder total and the owner's label counts not already stored. Returns nothing when a limit left the read to be repeated. */
   async function refreshLabels(box: Mailbox, account: string): Promise<SyncState | undefined> {
-    const known = new Map((await store.labels(account)).flatMap(l => l.unread === null ? [] : [[l.id, l.unread] as const]));
+    // Only the owner's labels keep a stored count, so a due refresh corrects a total even when history missed the change.
+    const known = new Map((await store.labels(account)).flatMap(l => l.type !== 'user' || l.unread === null ? [] : [[l.id, l.unread] as const]));
     let limited = false;
     const { labels } = await readLabels(box, { known, waitMs: labelCountWaitMs, limited: error => { limited = true; cooldown.trip(account, error); } });
     await store.replaceLabels(account, labels);

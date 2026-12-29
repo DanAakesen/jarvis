@@ -51,7 +51,8 @@ async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'
   return {item:wanted ? summarize(box,entries) : undefined, unread:unreadLabels(entries), historyId:history};
 }
 
-type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';export interface MailListMetrics {
+type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
+export interface MailListMetrics {
   stage:Stage; reason:string; durationMs:number; profileMs:number; listMs:number; rows:number;
   hydrated:number; reused:number; vanished:number; shared:boolean;
   /** Needs reply candidates whose text could not be read; they are left out, never guessed. Absent when none. */

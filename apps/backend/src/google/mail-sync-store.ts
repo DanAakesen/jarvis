@@ -237,6 +237,11 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
       };
       query.labels.forEach((l, i) => label(l, false, i));
       query.notLabels.forEach((l, i) => label(l, true, 100 + i));
+      if (query.anyMessageWithout) {
+        request.input('without', json, JSON.stringify(query.anyMessageWithout));
+        where.push(`EXISTS(SELECT 1 FROM dbo.mail_messages m WHERE m.account_id=t.account_id AND m.thread_id=t.thread_id AND NOT EXISTS(
+          SELECT 1 FROM OPENJSON(m.message_json,'$.labelIds') l WHERE l.value IN (SELECT value FROM OPENJSON(@without))))`);
+      }
       if (query.needsReply !== undefined) where.push(`t.needs_reply=${query.needsReply ? 1 : 0}`);
       if (query.waiting !== undefined) where.push(`t.waiting=${query.waiting ? 1 : 0}`);
       if (query.hasAttachment !== undefined) where.push(`JSON_VALUE(t.summary_json,'$.hasAttachments')='${query.hasAttachment ? 'true' : 'false'}'`);
