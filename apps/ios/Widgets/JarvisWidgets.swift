@@ -11,6 +11,7 @@ struct JarvisWidgets: WidgetBundle {
         JarvisHomeSmallWidget()
         JarvisHomeMediumWidget()
         JarvisHomeLargeWidget()
+        JarvisBriefingMediumWidget()
         JarvisNotesSmallWidget()
         JarvisNotesMediumWidget()
         JarvisNotesLargeWidget()

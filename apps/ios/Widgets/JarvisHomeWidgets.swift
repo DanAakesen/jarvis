@@ -24,7 +24,7 @@ private func homeWidget<Content: View>(
     .contentMarginsDisabled()
 }
 
-private struct JarvisWidgetContentInset: ViewModifier {
+struct JarvisWidgetContentInset: ViewModifier {
     @Environment(\.jarvisTheme) private var theme
     let family: WidgetFamily
 
