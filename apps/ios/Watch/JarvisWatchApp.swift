@@ -20,9 +20,9 @@ struct JarvisWatchApp: App {
 }
 
 enum WatchRoute: String, Hashable {
-    case chat, startChat, menu, tasks, health, workouts, lifts, factory, agenda, bodyFat, notes, home, homeMessage, nutrition, logLift, logSession
+    case chat, startChat, tasks, health, workouts, lifts, agenda, bodyFat, notes, home, homeMessage, logLift, logSession
     #if DEBUG
-    case complications, logLiftComplication, taskDetail, taskEdit, personalNewTask, project, factoryNewTask, newLift
+    case complications, taskDetail, taskEdit, personalNewTask, newLift
     #endif
 }
 struct WatchRoot: View {
@@ -33,11 +33,13 @@ struct WatchRoot: View {
     @State private var path: [WatchRoute] = []
     @State private var pendingDictation = false
     @State private var heldLink = JarvisHeldLink<WatchAppLink>()
+    /// The message the last `home-message` link named; the page it opens keeps that identity.
+    @State private var linkedMessage: JarvisHomeBriefingRef?
     // The idle return: see `WatchGlanceReturn`. The marker is the last chat message when the person looked away, so
     // a reply that came in meanwhile is not hidden by the return.
     @State private var glanceReturn = WatchGlanceReturn()
     @State private var messageAtLeave: String?
-    @State private var glanceToTop = 0
+    @State private var returnsToTop = 0
     init() {
         #if DEBUG
         let arguments = ProcessInfo.processInfo.arguments
@@ -45,7 +47,6 @@ struct WatchRoot: View {
         var path: [WatchRoute] = []
         if arguments.contains("--watch-screen=chat") { path = [.chat] }
         if arguments.contains("--watch-screen=start-chat") { path = [.startChat] }
-        if arguments.contains("--watch-screen=actions") { path = [.menu] }
         if arguments.contains("--watch-screen=health") { path = [.health] }
         if arguments.contains("--watch-screen=tasks") { path = [.tasks] }
         if arguments.contains("--watch-screen=personal-new-task") ||
@@ -58,23 +59,19 @@ struct WatchRoot: View {
         if arguments.contains("--watch-screen=notes") { path = [.notes] }
         if arguments.contains("--watch-screen=home") { path = [.home] }
         if arguments.contains("--watch-screen=home-message") { path = [.homeMessage] }
-        if arguments.contains("--watch-screen=nutrition") { path = [.nutrition] }
         if arguments.contains("--watch-screen=complications") { path = [.complications] }
         if arguments.contains("--watch-screen=lifts") { path = [.lifts] }
         if arguments.contains("--watch-screen=workouts") { path = [.workouts] }
         if arguments.contains("--watch-screen=new-lift") { path = [.newLift] }
-        if arguments.contains("--watch-screen=new-task") { path = [.factoryNewTask] }
-        if arguments.contains("--watch-screen=project") { path = [.project] }
         if arguments.contains("--watch-screen=log-lift") { path = [.logLift] }
         if arguments.contains("--watch-screen=log-session") { path = [.logSession] }
-        if arguments.contains("--watch-screen=log-lift-complication") { path = [.logLiftComplication] }
         _path = State(initialValue: path)
         #endif
     }
 
     var body: some View {
         NavigationStack(path: $path) {
-            WatchHomeView(voiceActive: model.voiceID != nil, returnToGlance: glanceToTop)
+            WatchHomeView(voiceActive: model.voiceID != nil, returnToTop: returnsToTop)
             .navigationDestination(for: WatchRoute.self) { route in
                 switch route {
                 case .chat: WatchChatView(dictate: dictate, pendingDictation: $pendingDictation).watchCaptureReady("chat")
@@ -85,20 +82,17 @@ struct WatchRoot: View {
                         openChat: { path = [.chat] }
                     )
                     .watchCaptureReady("start-chat")
-                case .menu:
-                    WatchMenuView().watchCaptureReady("actions")
                 case .health:
                     WatchHealthPage()
                 case .tasks: WatchTasksView()
                 case .workouts: WatchHealthList(lifts: false)
                 case .lifts: WatchHealthList(lifts: true)
-                case .factory: WatchFactoryView()
                 case .agenda: WatchAgendaView().watchCaptureReady("agenda")
                 case .bodyFat: WatchBodyFatView().watchCaptureReady("body-fat")
                 case .notes: WatchNotesView().watchCaptureReady("notes")
                 case .home: WatchHomeBriefView().watchCaptureReady("home")
-                case .homeMessage: WatchHomeMessageView().watchCaptureReady("home-message")
-                case .nutrition: WatchNutritionView().watchCaptureReady("nutrition")
+                case .homeMessage:
+                    WatchHomeMessageView(opened: linkedMessage).id(linkedMessage).watchCaptureReady("home-message")
                 case .logLift:
                     WatchLiftCaptureView {
                         path.append(.chat); Task { await model.startVoice() }
@@ -106,19 +100,10 @@ struct WatchRoot: View {
                 case .logSession: WatchSessionLogView().watchCaptureReady("log-session")
                 #if DEBUG
                 case .complications: WatchComplicationPreviewView().watchCaptureReady("complications")
-                case .logLiftComplication:
-                    WatchLogLiftComplicationView().frame(width: 52, height: 52)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .navigationTitle("Log lift")
-                        .watchCaptureReady("log-lift-complication")
                 case .taskDetail: WatchTaskDetailView(task: WatchPreview.captureTask()) { _ in }
                 case .taskEdit: WatchPersonalTaskEditor(task: WatchPreview.captureTask()) { _ in }
                 case .personalNewTask: WatchPersonalTaskEditor { _ in }
                 case .newLift: WatchLiftEditor { }
-                case .project:
-                    if let project = try? WatchPreview.project() { WatchFactoryTasks(project: project) }
-                case .factoryNewTask:
-                    if let project = try? WatchPreview.project() { WatchFactoryTaskEditor(project: project) { } }
                 #endif
                 }
             }
@@ -131,23 +116,16 @@ struct WatchRoot: View {
         } message: { Text(model.error ?? "") }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "jarvis-watch" else { return }
-            // An unknown address opens the Menu, and goes through the same gate as every other link.
-            let link = WatchAppLink(url: url) ?? .menu
+            // An unknown address goes to Home, and goes through the same gate as every other link.
+            let link = WatchAppLink(url: url) ?? .dashboard
             #if DEBUG
             WatchPreview.openedURL(url)
             #endif
-            // A link that shows something chose the destination, so this wake does not also return to the glance,
-            // whichever of the two came first.
-            guard WatchLinkGate.needsGate(link) else { open(link); return }
-            glanceReturn.receivedDestination()
-            applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
-            if heldLink.link != nil {
-                Task {
-                    try? await Task.sleep(for: .seconds(JarvisHeldLink<WatchAppLink>.lifetime + 1))
-                    applyHeld(heldLink.expire(now: Date()))
-                }
-            }
+            if link == .homeMessage { linkedMessage = WatchAppLink.messageRef(url) }
+            receive(link)
         }
+        // The Talk control (Action button) runs in this process and hands its link here; a cold start keeps it.
+        .onAppear { WatchLinkInbox.shared.handler = { receive($0) } }
         .onChange(of: linkAccess) { _, access in applyHeld(heldLink.accessChanged(access, now: Date())) }
         .onChange(of: scenePhase) { _, phase in
             guard phase == .background else { return }
@@ -161,6 +139,7 @@ struct WatchRoot: View {
         .onAppear { openPendingReplyNotification() }
         .onChange(of: connection.signOutGeneration) { _, _ in
             path = []
+            linkedMessage = nil
             pendingDictation = false
             WatchLiftCaptureModel.shared.reset()
             WatchSessionLogModel.shared.reset()
@@ -220,6 +199,19 @@ struct WatchRoot: View {
     private var linkAccess: JarvisLinkAccess {
         WatchLinkGate.access(isSignedOut: connection.isSignedOut, isSessionConfirmed: connection.sessionConfirmed)
     }
+    /// A link that shows something chose the destination, so this wake does not also return to Home, whichever of the
+    /// two came first.
+    private func receive(_ link: WatchAppLink) {
+        guard WatchLinkGate.needsGate(link) else { open(link); return }
+        glanceReturn.receivedDestination()
+        applyHeld(heldLink.receive(link, access: linkAccess, now: Date()))
+        if heldLink.link != nil {
+            Task {
+                try? await Task.sleep(for: .seconds(JarvisHeldLink<WatchAppLink>.lifetime + 1))
+                applyHeld(heldLink.expire(now: Date()))
+            }
+        }
+    }
     private func applyHeld(_ outcome: JarvisHeldLinkOutcome<WatchAppLink>) {
         if case .open(let link) = outcome { open(link) }
     }
@@ -233,16 +225,15 @@ struct WatchRoot: View {
         case .bodyFat: path = [.bodyFat]
         case .notes: path = [.notes]
         case .home: path = [.home]
-        case .nutrition: path = [.nutrition]
-        // The Jarvis orb complication: the glance at its top. Nothing starts. It is held to the same rule as the
-        // return after an idle pause: a page with work in progress (an open form, a draft, Voice, a reply on its way)
-        // stays exactly as it is, so a tap on the way past costs nothing.
+        case .homeMessage: path = [.homeMessage]
+        // Home at its top. Nothing starts. It is held to the same rule as the return after an idle pause: a page with
+        // work in progress (an open form, a draft, Voice, a reply on its way) stays exactly as it is, so a tap on the
+        // way past costs nothing.
         case .dashboard:
             guard WatchGlanceReturn.glanceLink(blockers: glanceBlockers(), isOnHome: path.isEmpty) == .returnToGlance else { return }
-            path = []; glanceToTop += 1
+            path = []; returnsToTop += 1
         case .logLift: path = [.logLift]
         case .chat: path = [.chat]
-        case .menu: path = [.menu]
         case .endVoice: Task { await model.endVoice() }
         }
     }
@@ -267,7 +258,7 @@ struct WatchRoot: View {
         let moved = path.last == .chat && model.messages.last?.id != messageAtLeave
         guard glanceReturn.attentionRegained(at: Date(), blockers: glanceBlockers(conversationMoved: moved)) == .returnToGlance else { return }
         path = []
-        glanceToTop += 1
+        returnsToTop += 1
     }
     private var audioRouteChanges: some Publisher<Notification, Never> {
         NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)

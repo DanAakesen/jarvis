@@ -1,12 +1,12 @@
 import SwiftUI
 
 /// What the person is in the middle of on a page that is not the chat: a form with something typed in it, or the
-/// system's dictation sheet. The Home glance's idle return (`WatchGlanceReturn`) asks before it brings the glance
-/// back, so a form someone walked away from mid-sentence is still there when they look again. The chat's own state
-/// (Voice, the draft, a reply on its way) is read from `WatchModel`, not from here.
+/// system's dictation sheet. The idle return to Home (`WatchGlanceReturn`) asks before it replaces the page, so a
+/// form someone walked away from mid-sentence is still there when they look again. The chat's own state (Voice, the
+/// draft, a reply on its way) is read from `WatchModel`, not from here.
 ///
 /// A page reports itself with `.watchKeepsOpen(_:when:)`; the registry holds one entry per page and drops it when
-/// the page goes away, so a screen that is closed can never keep the glance from returning.
+/// the page goes away, so a screen that is closed can never keep the return from happening.
 @MainActor
 final class WatchActiveWork {
     static let shared = WatchActiveWork()
@@ -35,7 +35,7 @@ final class WatchActiveWork {
 }
 
 extension View {
-    /// While `active`, the Home glance does not return over this page after an idle pause.
+    /// While `active`, the idle return does not replace this page.
     func watchKeepsOpen(_ kind: WatchActiveWork.Kind, when active: Bool) -> some View {
         modifier(WatchKeepsOpen(kind: kind, active: active))
     }

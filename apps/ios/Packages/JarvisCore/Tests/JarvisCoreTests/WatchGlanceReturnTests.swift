@@ -102,10 +102,6 @@ final class WatchGlanceReturnTests: XCTestCase {
         XCTAssertFalse(WatchLiftInput(exercise: "Squat", kilograms: 80, reps: 5, sets: 5).hasChanges(since: squat))
         XCTAssertTrue(WatchLiftInput(exercise: "Squat", kilograms: 82.5, reps: 5, sets: 5).hasChanges(since: squat))
 
-        XCTAssertFalse(WatchFactoryDraft(projectID: "p", title: "", request: "", agent: .codex).hasEntry(defaultAgent: .codex))
-        XCTAssertTrue(WatchFactoryDraft(projectID: "p", title: "", request: "", agent: .copilot).hasEntry(defaultAgent: .codex))
-        XCTAssertTrue(WatchFactoryDraft(projectID: "p", title: "Fix", request: "", agent: .codex).hasEntry(defaultAgent: .codex))
-
         XCTAssertFalse(WatchTaskDraft().hasChanges(since: nil, remindAtDue: false))
         var manual = WatchTaskDraft(); manual.mode = .manual
         XCTAssertTrue(manual.hasChanges(since: nil, remindAtDue: false))

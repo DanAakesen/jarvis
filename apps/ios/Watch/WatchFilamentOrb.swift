@@ -3,7 +3,7 @@ import SwiftUI
 
 /// The filament orb on the Watch, from the same JarvisCore view the iPhone uses, in the theme's colours and capped
 /// at 30 frames a second. The Watch only knows the iPhone's status words, so the state comes from
-/// `JarvisOrbActivity(watchVoiceStatus:isMuted:)`. The lattice `WatchOrb` stays for the widgets.
+/// `JarvisOrbActivity(watchVoiceStatus:isMuted:)`.
 struct WatchFilamentOrb: View {
     let activity: JarvisOrbActivity
     /// The microphone is muted. The design does not make that an orb state: the orb keeps its state and stops
@@ -11,7 +11,7 @@ struct WatchFilamentOrb: View {
     var isMicMuted = false
     let size: CGFloat
     var isPaused = false
-    /// Draws one still picture of the state, whatever Appearance > Motion says (the dimmed or power-saving glance).
+    /// Draws one still picture of the state, whatever Appearance > Motion says.
     /// Otherwise the speed follows Appearance > Motion and Reduce Motion, as everywhere else.
     var isStill = false
 

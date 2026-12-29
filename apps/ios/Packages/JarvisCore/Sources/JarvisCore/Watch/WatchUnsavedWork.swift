@@ -1,9 +1,9 @@
 import Foundation
 
-// What each Watch form counts as something the person entered and has not saved. The Home glance asks before it
+// What each Watch form counts as something the person entered and has not saved. The idle return asks before it
 // replaces a page (`WatchGlanceReturn`), and a form that answers "yes" here stays open. Text fields report
 // themselves; these cover what a text field cannot: a stepper, a picker, a toggle or a choice changed on its own.
-// Each compares the form with what it opened with, so a form left as it was found never keeps the glance away.
+// Each compares the form with what it opened with, so a form left as it was found never keeps the return away.
 
 public extension WatchLiftInput {
     /// The values a new lift opens with.
@@ -13,13 +13,6 @@ public extension WatchLiftInput {
     func hasChanges(since baseline: WatchLiftInput) -> Bool {
         exercise != baseline.exercise || kilograms != baseline.kilograms
             || reps != baseline.reps || sets != baseline.sets
-    }
-}
-
-public extension WatchFactoryDraft {
-    /// Something was written, or the agent is not the one the project starts with.
-    func hasEntry(defaultAgent: FactoryAgent) -> Bool {
-        !title.isEmpty || !request.isEmpty || agent != defaultAgent
     }
 }
 

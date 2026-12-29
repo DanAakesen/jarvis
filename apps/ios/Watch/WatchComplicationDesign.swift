@@ -2,14 +2,14 @@ import JarvisCore
 import SwiftUI
 import WidgetKit
 
-// The Watch's glanceable surfaces in the approved design: the complications and the Smart Stack's Up next card. The
-// widget extension and the Watch app compile this file; the app only draws it in the DEBUG fixture previews.
+// The Modular Ultra complications and the Smart Stack cards of the approved design. The widget extension and the Watch
+// app compile this file; the app draws it only in DEBUG previews.
 //
-// A complication shows on the watch face and in the always-on display, so counts stay visible, and everything that
-// reads as personal text (event titles, places, task titles, the brief, nutrition and health numbers) is marked
-// `.privacySensitive()`. Placeholder and snapshot entries carry no data and draw the "unavailable" form.
+// Counts stay visible in Always-On; event titles, health numbers, task and briefing text are `.privacySensitive()`.
+// Tinted faces recolour everything, so done and late segments keep different strengths. Missing data is a dash,
+// never zero.
 
-/// The design's colours for a glance. Read in a view body so a change of theme redraws it.
+/// The design's colours, read in a view body so a change of theme redraws it.
 enum WatchGlanceTone {
     static var palette: JarvisDesignPalette { .current }
 }
@@ -27,31 +27,34 @@ enum WatchGlanceType {
     }
 }
 
-extension WatchEntry {
-    /// The dashboard's time zone decides what "today" is; the Watch's own only when no dashboard is held.
-    var timeZoneID: String? { dashboard?.timeZoneID }
-
-    var calendar: Calendar { WatchDay.calendar(timeZoneID: timeZoneID) }
-
-    /// Yesterday's numbers are not today's: before the first reading of the day a health value is unavailable.
-    var todayHealth: WatchHealthSnapshot? {
-        health.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: timeZoneID) ? $0 : nil }
-    }
-
-    var todayDashboard: WatchDashboardSnapshot? {
-        dashboard.flatMap { WatchDay.isSameDay(date, $0.dayStart, timeZoneID: timeZoneID) ? $0 : nil }
-    }
-
-    /// Tasks due today or earlier, as the iPhone counted them.
-    var tasksToday: Int? { todayHealth?.tasksToday ?? todayDashboard?.todayTasks?.totalCount }
+private enum FaceMetrics {
+    static let ring: CGFloat = 4
+    static let segmentGap = 14.0
+    static let nowDot: CGFloat = 5
+    static let waveRing: CGFloat = 2.5
+    static let waveStroke: CGFloat = 2.6
+    static let waveWidth: CGFloat = 24
+    static let waveHeight: CGFloat = 22
+    static let sparkWidth: CGFloat = 25
+    static let sparkHeight: CGFloat = 8
+    static let sparkStroke: CGFloat = 1.5
+    static let markSide: CGFloat = 30
+    static let iconSide: CGFloat = 24
+    static let dot: CGFloat = 8
+    static let dotGap: CGFloat = 3
+    static let bar: CGFloat = 6
+    static let tickWidth: CGFloat = 2
+    static let tickHeight: CGFloat = 10
+    static let lineGap: CGFloat = 4
+    static let itemGap: CGFloat = 5
+    static let button: CGFloat = 22
+    static let dim = 0.55
 }
 
-/// What a glance says aloud. Personal values are spoken only when the system shows them: while the Watch is locked or
-/// off the wrist (privacy redaction) the glance says only its name, the same as it shows.
+/// What a glance says aloud. Personal values are spoken only when the system shows them.
 private struct WatchGlanceAccessibility: ViewModifier {
     @Environment(\.redactionReasons) private var redactionReasons
     let name: String
-    /// Nil joins the glance's own text, which is what a group without personal values says.
     let value: String?
 
     func body(content: Content) -> some View {
@@ -66,232 +69,276 @@ private struct WatchGlanceAccessibility: ViewModifier {
 }
 
 private extension View {
-    /// One accessibility element carrying personal values: its name always, its value only unredacted.
     func watchGlanceAccessibility(_ name: String, value: String? = nil) -> some View {
         modifier(WatchGlanceAccessibility(name: name, value: value))
     }
 }
 
-/// The Up next entry: the event to show from `date` on. `event` is nil when nothing is left today.
-struct WatchUpNextEntry: TimelineEntry {
-    var date: Date
-    var event: JarvisTodayCalendarEntry?
-    /// False until the Watch holds an agenda; the card then asks to open Jarvis instead of claiming a free day.
-    var agendaKnown = false
-    var relevance: TimelineEntryRelevance?
-}
-
-/// The 270-degree ring of the round complications, open at the bottom.
-struct WatchGlanceRing: View {
-    let fraction: Double?
-    var lineWidth: CGFloat = 3.5
+/// An arc of a round complication: degrees clockwise from 3 o'clock.
+private struct WatchArc: View {
+    let from: Double
+    let to: Double
+    let color: Color
+    var dashed = false
 
     var body: some View {
-        let palette = WatchGlanceTone.palette
-        let style = StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-        ZStack {
-            Circle().trim(from: 0, to: 0.75)
-                .stroke(palette.lineStrong, style: style)
-                .rotationEffect(.degrees(135))
-            if let fraction, fraction > 0 {
-                Circle().trim(from: 0, to: 0.75 * min(1, fraction))
-                    .stroke(palette.accent, style: style)
-                    .rotationEffect(.degrees(135))
-                    .widgetAccentable()
-            }
-        }
-        .padding(lineWidth / 2)
-        .accessibilityHidden(true)
-    }
-}
-
-/// The meter of the rectangular complications.
-struct WatchGlanceMeter: View {
-    let fraction: Double?
-    var tint: Color?
-    var height = CGFloat(WatchDesignMetrics.meterHeight)
-
-    var body: some View {
-        let palette = WatchGlanceTone.palette
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(palette.lineStrong)
-                if let fraction, fraction > 0 {
-                    Capsule().fill(tint ?? palette.accent)
-                        .frame(width: max(height, proxy.size.width * CGFloat(min(1, fraction))))
-                        .widgetAccentable()
-                }
-            }
-        }
-        .frame(height: height)
-        .accessibilityHidden(true)
-    }
-}
-
-/// A line of a rectangular complication when the Watch holds nothing to show.
-struct WatchGlanceMessage: View {
-    let title: String
-    let message: String
-
-    var body: some View {
-        let palette = WatchGlanceTone.palette
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(WatchGlanceType.text(13, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-            Text(message).font(WatchGlanceType.text(11.5)).foregroundStyle(palette.inkMuted).lineLimit(2)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-private enum WatchGlanceCopy {
-    static let language = JarvisAppLanguage.default
-    static let openJarvis = "Open Jarvis on iPhone"
-    static let orbName = "Jarvis"
-    static let orbHint = "Opens your glance"
-    static let steps = JarvisWidgetCopy.steps.text(language: language)
-    static let tasksCaption = JarvisWidgetCopy.tasksCaption.text(language: language)
-
-    static func number(_ value: Int?) -> String { value.map { $0.formatted() } ?? "\u{2013}" }
-
-    static func tasksLeft(_ count: Int) -> String {
-        switch count {
-        case 0: JarvisWidgetPhrase.noTasksToday(language: language)
-        case 1: "1 task left"
-        default: "\(count) tasks left"
-        }
+        Circle()
+            .trim(from: 0, to: max(0, min(360, to - from)) / 360)
+            .stroke(color, style: StrokeStyle(lineWidth: FaceMetrics.ring, lineCap: .butt, dash: dashed ? [2, 3] : []))
+            .rotationEffect(.degrees(from))
+            .padding(FaceMetrics.ring / 2)
     }
 }
 
 // MARK: Round complications
 
-/// Tasks today: the count and one word under it.
-struct WatchTasksTodayGlance: View {
+/// Top left: the date inside a ring of today's timed events from 07 to 23, the next one lit, with a dot for now.
+/// The track is dashed while the Watch holds no events for today.
+struct WatchDateGlance: View {
     let entry: WatchEntry
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        let count = entry.tasksToday
-        VStack(spacing: 0) {
-            Text(WatchGlanceCopy.number(count))
-                .font(WatchGlanceType.text(22, .semibold)).monospacedDigit()
-                .foregroundStyle(palette.ink)
-            Text(WatchGlanceCopy.tasksCaption)
-                .font(WatchGlanceType.text(10)).foregroundStyle(palette.inkMuted)
+        let ring = entry.todayDashboard?.dayEvents.map {
+            WatchDayRing(events: $0, now: entry.date, calendar: entry.calendar)
         }
-        .minimumScaleFactor(0.6).lineLimit(1)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(count.map { "\($0) tasks due today" } ?? "Today's tasks unavailable")
-    }
-}
-
-/// Active energy: the day's kilocalories burned on the move, with no ring.
-struct WatchActiveEnergyGlance: View {
-    let entry: WatchEntry
-
-    var body: some View {
-        let palette = WatchGlanceTone.palette
-        let kcal = entry.todayHealth?.dailyKcal
-        VStack(spacing: 0) {
-            Text(WatchGlanceCopy.number(kcal))
-                .font(WatchGlanceType.text(18, .semibold)).monospacedDigit()
-                .foregroundStyle(palette.ink)
-            Text("active")
-                .font(WatchGlanceType.text(10)).foregroundStyle(palette.inkMuted)
-        }
-        .minimumScaleFactor(0.6).lineLimit(1)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .privacySensitive()
-        .watchGlanceAccessibility("Active energy", value: kcal.map { "\($0) kilocalories today" } ?? "Unavailable")
-    }
-}
-
-/// Protein left: the ring is today's protein against the goal, the number is what is left.
-struct WatchProteinLeftGlance: View {
-    let entry: WatchEntry
-
-    var body: some View {
-        let palette = WatchGlanceTone.palette
-        let remaining = entry.dashboard?.nutrition?.proteinRemaining(at: entry.date, calendar: entry.calendar)
-        let grams = remaining.map { $0.grams.formatted(.number.precision(.fractionLength(0))) }
         ZStack {
-            WatchGlanceRing(fraction: remaining?.fraction)
-            VStack(spacing: 0) {
-                Text(grams.map { (remaining?.isUpperBound == true ? "\u{2264}" : "") + $0 } ?? "\u{2013}")
-                    .font(WatchGlanceType.text(15, .semibold)).monospacedDigit()
-                    .foregroundStyle(palette.ink)
-                Text("g left")
-                    .font(WatchGlanceType.text(9)).foregroundStyle(palette.inkMuted)
+            WatchArc(from: 135, to: 405, color: palette.lineStrong, dashed: ring == nil)
+            if let ring {
+                ForEach(Array(ring.arcs.enumerated()), id: \.offset) { _, arc in
+                    WatchArc(from: 135 + arc.start * 270, to: 135 + arc.end * 270,
+                             color: arc.isNext ? palette.accent : palette.inkFaint)
+                        .widgetAccentable(arc.isNext)
+                }
+                if let now = ring.now { nowDot(degrees: 135 + now * 270) }
             }
-            .minimumScaleFactor(0.6).lineLimit(1).padding(.horizontal, 7)
+            VStack(spacing: 0) {
+                Text(entry.date.formatted(.dateTime.weekday(.abbreviated))).textCase(.uppercase)
+                    .font(WatchGlanceType.text(8, .semibold)).foregroundStyle(palette.critical)
+                Text(entry.date.formatted(.dateTime.day()))
+                    .font(WatchGlanceType.text(16, .semibold)).foregroundStyle(palette.ink)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .privacySensitive()
-        .watchGlanceAccessibility("Protein left", value: Self.spoken(remaining, grams: grams))
+        .watchGlanceAccessibility(entry.date.formatted(.dateTime.weekday(.wide).day().month(.wide)),
+                                  value: ring.map { $0.arcs.isEmpty ? "No timed events" : "\($0.arcs.count) timed events" }
+                                    ?? "Agenda unavailable")
     }
 
-    private static func spoken(_ remaining: WatchProteinRemaining?, grams: String?) -> String {
-        guard let remaining else { return "Unavailable for today" }
-        if remaining.grams == 0 { return "Daily goal reached" }
-        return (remaining.isUpperBound ? "Up to " : "") + (grams ?? "") + " grams remaining today"
+    private func nowDot(degrees: Double) -> some View {
+        GeometryReader { proxy in
+            let radius = min(proxy.size.width, proxy.size.height) / 2 - FaceMetrics.ring / 2
+            let angle = degrees * .pi / 180
+            Circle().fill(WatchGlanceTone.palette.ink)
+                .frame(width: FaceMetrics.nowDot, height: FaceMetrics.nowDot)
+                .position(x: proxy.size.width / 2 + radius * cos(angle), y: proxy.size.height / 2 + radius * sin(angle))
+        }
     }
 }
 
-/// Talk: the Jarvis mark. A tap starts a voice session.
+/// Top middle: one segment per task done, late or due today, with the number left; a check when all are done.
+struct WatchTaskRingGlance: View {
+    let entry: WatchEntry
+    @Environment(\.widgetRenderingMode) private var rendering
+
+    var body: some View {
+        let palette = WatchGlanceTone.palette
+        let ring = entry.taskRing
+        ZStack {
+            if let ring, ring.total > 0 {
+                segments(ring)
+            } else {
+                WatchArc(from: -90, to: 270, color: palette.lineStrong, dashed: ring == nil)
+            }
+            center(ring)
+        }
+        .opacity(entry.countsAreOld ? FaceMetrics.dim : 1)
+        .watchGlanceAccessibility("Tasks", value: spoken(ring))
+    }
+
+    @ViewBuilder private func segments(_ ring: WatchTaskRing) -> some View {
+        let each = 360.0 / Double(ring.total)
+        if ring.isSegmented {
+            let gap = ring.total > 1 ? FaceMetrics.segmentGap : 0
+            ForEach(0..<ring.total, id: \.self) { index in
+                let start = -90 + Double(index) * each + gap / 2
+                let kind = index < ring.done ? Kind.done : index < ring.done + ring.late ? .late : .open
+                WatchArc(from: start, to: start + each - gap, color: color(kind)).widgetAccentable(kind == .done)
+            }
+        } else {
+            let done = -90 + Double(ring.done) * each
+            let late = done + Double(ring.late) * each
+            WatchArc(from: -90, to: done, color: color(.done)).widgetAccentable()
+            WatchArc(from: done, to: late, color: color(.late))
+            WatchArc(from: late, to: 270, color: color(.open))
+        }
+    }
+
+    private enum Kind { case done, late, open }
+
+    private func color(_ kind: Kind) -> Color {
+        let palette = WatchGlanceTone.palette
+        if rendering != .fullColor { return kind == .open ? palette.ink.opacity(0.25) : palette.ink }
+        switch kind {
+        case .done: return palette.accent
+        case .late: return palette.critical
+        case .open: return palette.lineStrong
+        }
+    }
+
+    @ViewBuilder private func center(_ ring: WatchTaskRing?) -> some View {
+        let palette = WatchGlanceTone.palette
+        if let ring, ring.isAllDone {
+            JarvisIconName.checkmark.image.resizable().scaledToFit()
+                .frame(width: FaceMetrics.iconSide, height: FaceMetrics.iconSide)
+                .padding(FaceMetrics.ring)
+                .foregroundStyle(palette.accent).widgetAccentable()
+        } else {
+            VStack(spacing: 0) {
+                Text(ring.map { $0.left.formatted() } ?? "\u{2013}")
+                    .font(WatchGlanceType.text(17, .semibold)).monospacedDigit()
+                    .foregroundStyle(ring?.total == 0 ? palette.inkFaint : palette.ink)
+                Text("left").textCase(.uppercase)
+                    .font(WatchGlanceType.text(8, .semibold)).foregroundStyle(palette.inkMuted)
+            }
+            .lineLimit(1).minimumScaleFactor(0.6)
+        }
+    }
+
+    private func spoken(_ ring: WatchTaskRing?) -> String {
+        guard let ring else { return "Unavailable" }
+        if ring.total == 0 { return "Nothing due today" }
+        if ring.isAllDone { return "All \(ring.total) done" }
+        return "\(ring.left) left, \(ring.late) late, \(ring.done) done"
+    }
+}
+
+/// Top right: the sound wave. A tap starts Dictate; Talk is on the orange button.
+struct WatchDictateGlance: View {
+    var body: some View {
+        let palette = WatchGlanceTone.palette
+        ZStack {
+            Circle().strokeBorder(palette.accent, lineWidth: FaceMetrics.waveRing)
+            WatchWaveShape()
+                .stroke(palette.accent, style: StrokeStyle(lineWidth: FaceMetrics.waveStroke, lineCap: .round))
+                .frame(width: FaceMetrics.waveWidth, height: FaceMetrics.waveHeight)
+        }
+        .widgetAccentable()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Dictate to Jarvis")
+    }
+}
+
+private struct WatchWaveShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let bars: [(x: CGFloat, top: CGFloat, bottom: CGFloat)] =
+            [(3, 9, 13), (7.5, 6, 16), (12, 2, 20), (16.5, 6, 16), (21, 9, 13)]
+        var path = Path()
+        for bar in bars {
+            let x = rect.minX + bar.x / 24 * rect.width
+            path.move(to: CGPoint(x: x, y: rect.minY + bar.top / 22 * rect.height))
+            path.addLine(to: CGPoint(x: x, y: rect.minY + bar.bottom / 22 * rect.height))
+        }
+        return path
+    }
+}
+
+enum WatchBodyMetric {
+    case weight, fat, lean
+
+    var label: String {
+        switch self {
+        case .weight: "weight"
+        case .fat: "fat %"
+        case .lean: "lean"
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .weight: "Weight"
+        case .fat: "Body fat"
+        case .lean: "Lean body mass"
+        }
+    }
+
+    var unit: String {
+        self == .fat ? "percent" : "kilograms"
+    }
+
+    func points(_ composition: JarvisWidgetComposition?) -> [JarvisWidgetComposition.Point]? {
+        switch self {
+        case .weight: composition?.weight
+        case .fat: composition?.bodyFat
+        case .lean: composition?.leanMass
+        }
+    }
+
+    func sparkline(_ entry: WatchEntry) -> WatchBodySparkline? {
+        WatchBodySparkline(points(entry.dashboard?.composition),
+                           generatedAt: entry.dashboard?.composition?.generatedAt, now: entry.date)
+    }
+}
+
+/// Bottom row: the latest value with its 30-day line, dimmed when the iPhone's read is old.
+struct WatchBodyGlance: View {
+    let entry: WatchEntry
+    let metric: WatchBodyMetric
+
+    var body: some View {
+        let palette = WatchGlanceTone.palette
+        let spark = metric.sparkline(entry)
+        VStack(spacing: FaceMetrics.dotGap / 2) {
+            Text(metric.label).textCase(.uppercase)
+                .font(WatchGlanceType.text(8, .semibold)).foregroundStyle(palette.inkMuted)
+            Text(spark.map { $0.latest.formatted(.number.precision(.fractionLength(1))) } ?? "\u{2013}")
+                .font(WatchGlanceType.text(14, .semibold)).monospacedDigit().foregroundStyle(palette.ink)
+            WatchSparkline(points: spark?.points ?? [])
+                .frame(width: FaceMetrics.sparkWidth, height: FaceMetrics.sparkHeight)
+        }
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .opacity(spark?.isStale == true ? FaceMetrics.dim : 1)
+        .privacySensitive()
+        .watchGlanceAccessibility(metric.name, value: spark.map {
+            "\($0.latest.formatted(.number.precision(.fractionLength(1)))) \(metric.unit)\($0.isStale ? ", not current" : "")"
+        } ?? "Unavailable")
+    }
+}
+
+private struct WatchSparkline: View {
+    let points: [WatchBodySparkline.Point]
+
+    var body: some View {
+        GeometryReader { proxy in
+            Path { path in
+                for (index, point) in points.enumerated() {
+                    let position = CGPoint(x: proxy.size.width * point.x, y: proxy.size.height * (1 - point.y))
+                    if index == 0 { path.move(to: position) } else { path.addLine(to: position) }
+                }
+            }
+            .stroke(WatchGlanceTone.palette.accent,
+                    style: StrokeStyle(lineWidth: FaceMetrics.sparkStroke, lineCap: .round, lineJoin: .round))
+            .widgetAccentable()
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Talk: the Jarvis mark, for a face without the Action button. A tap starts a voice session.
 struct WatchTalkGlance: View {
     var body: some View {
         Image("JarvisMark")
             .resizable()
             .widgetAccentedRenderingMode(.accentedDesaturated)
             .scaledToFit()
-            .frame(width: 30, height: 30)
+            .frame(width: FaceMetrics.markSide, height: FaceMetrics.markSide)
             .widgetAccentable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(JarvisWidgetCopy.talk.text(language: WatchGlanceCopy.language))
+            .accessibilityLabel(JarvisWidgetCopy.talk.text(language: .default))
     }
 }
 
-/// The orb: the still Jarvis orb on the face. A tap opens the glance at the top and starts nothing, so it can sit
-/// where a wrist brushes it. A complication cannot animate, so the orb is the same still picture the CarPlay mark
-/// uses; it carries no personal value and is dimmed in the always-on display.
-struct WatchOrbGlance: View {
-    @Environment(\.isLuminanceReduced) private var isDimmed
-    @Environment(\.displayScale) private var displayScale
-
-    private static let side: CGFloat = 38
-
-    var body: some View {
-        orb
-            .frame(width: Self.side, height: Self.side)
-            .opacity(isDimmed ? WatchDesignMetrics.glanceOrbDimmedOpacity : WatchDesignMetrics.glanceOrbOpacity)
-            .widgetAccentable()
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(WatchGlanceCopy.orbName)
-            .accessibilityHint(WatchGlanceCopy.orbHint)
-    }
-
-    @ViewBuilder private var orb: some View {
-        let frame = JarvisFilamentOrbAnimator.still(JarvisFilamentOrbInput(state: .idle, motionScale: 0, reduceMotion: true))
-        let colors = JarvisFilamentOrbColors(tokens: WatchGlanceTone.palette.dark)
-        let size = CGSize(width: Self.side, height: Self.side)
-        if let image = JarvisFilamentOrbImageRenderer.renderCGImage(primary: frame, colors: colors, size: size, scale: displayScale) {
-            Image(decorative: image, scale: displayScale)
-                .resizable()
-                .widgetAccentedRenderingMode(.accentedDesaturated)
-                .scaledToFit()
-        } else {
-            Image("JarvisMark")
-                .resizable()
-                .widgetAccentedRenderingMode(.accentedDesaturated)
-                .scaledToFit()
-        }
-    }
-}
-
-/// Dictate and Log lift: one icon that starts the action at once.
+/// Log lift: one icon that opens the capture at once.
 struct WatchActionGlance: View {
     let icon: JarvisIconName
     let label: String
@@ -299,7 +346,7 @@ struct WatchActionGlance: View {
     var body: some View {
         icon.image
             .resizable().scaledToFit()
-            .frame(width: 24, height: 24)
+            .frame(width: FaceMetrics.iconSide, height: FaceMetrics.iconSide)
             .foregroundStyle(WatchGlanceTone.palette.accent)
             .widgetAccentable()
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -308,303 +355,327 @@ struct WatchActionGlance: View {
     }
 }
 
-// MARK: Rectangular complications
+// MARK: Middle rectangle
 
-/// Steps: today's steps, the meter to the daily goal and how many are left.
-struct WatchStepsGlance: View {
+/// Next event, today's steps to their goal, this week's gym and runs, and the battery.
+struct WatchTodayGlance: View {
+    let entry: WatchEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FaceMetrics.lineGap) {
+            eventLine
+            WatchStepsRow(entry: entry)
+            HStack(spacing: FaceMetrics.itemGap) {
+                WatchTrainingRow(health: entry.health)
+                Spacer(minLength: 0)
+                if let battery = entry.freshBattery { WatchBatteryLabel(battery: battery) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var eventLine: some View {
+        let palette = WatchGlanceTone.palette
+        if let agenda = entry.todayDashboard?.agenda {
+            if let next = WatchNextEvent(agenda: agenda, now: entry.date, calendar: entry.calendar) {
+                HStack(alignment: .firstTextBaseline, spacing: FaceMetrics.itemGap) {
+                    Text(lead(next)).font(WatchGlanceType.text(12, .semibold)).foregroundStyle(palette.accent)
+                        .widgetAccentable()
+                    Text(next.entry.title).font(WatchGlanceType.text(12, .semibold)).foregroundStyle(palette.ink)
+                    Spacer(minLength: 0)
+                    trailing(next).font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
+                        .layoutPriority(1)
+                }
+                .lineLimit(1)
+                .privacySensitive()
+            } else {
+                Text("Nothing more today").font(WatchGlanceType.text(12)).foregroundStyle(palette.inkMuted)
+            }
+        } else {
+            Text("Agenda \u{2013}").font(WatchGlanceType.text(12)).foregroundStyle(palette.inkMuted)
+        }
+    }
+
+    private func lead(_ next: WatchNextEvent) -> String {
+        switch next.timing {
+        case .upcoming: next.entry.start.formatted(.dateTime.hour().minute())
+        case .now: "Now"
+        case .allDayToday: "Today"
+        case .laterDay, .laterAllDay: next.entry.start.formatted(.dateTime.weekday(.abbreviated))
+        }
+    }
+
+    /// A countdown only for a timed event still to come today; an all-day event says "all day".
+    private func trailing(_ next: WatchNextEvent) -> Text {
+        switch next.timing {
+        case .upcoming: Text("in \(Text(next.entry.start, style: .relative))")
+        case .now: Text("until \(next.entry.end.formatted(.dateTime.hour().minute()))")
+        case .allDayToday, .laterAllDay: Text("all day")
+        case .laterDay: Text(next.entry.start.formatted(.dateTime.hour().minute()))
+        }
+    }
+}
+
+/// Steps against today's goal, raised when the week is behind, with a tick at the plain target.
+struct WatchStepsRow: View {
     let entry: WatchEntry
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        let language = WatchGlanceCopy.language
         let health = entry.todayHealth
         let steps = health?.steps
-        let goal = health?.stepGoal.flatMap { $0 > 0 ? $0 : nil }
-        let left = steps.flatMap { steps in goal.map { max(0, $0 - steps) } }
-        if steps == nil {
-            WatchGlanceMessage(title: WatchGlanceCopy.steps, message: WatchGlanceCopy.openJarvis)
-        } else {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(WatchGlanceCopy.number(steps))
-                        .font(WatchGlanceType.text(20, .semibold)).monospacedDigit()
-                        .foregroundStyle(palette.ink)
-                    Text(WatchGlanceCopy.steps.lowercased())
-                        .font(WatchGlanceType.text(12)).foregroundStyle(palette.inkMuted)
-                }
-                .lineLimit(1).minimumScaleFactor(0.7)
-                WatchGlanceMeter(fraction: steps.flatMap { steps in goal.map { Double(steps) / Double($0) } })
-                if let goal, let left {
-                    HStack(spacing: 4) {
-                        Text(JarvisWidgetCopy.ofGoal.formatted(goal.formatted(), language: language))
-                        Spacer(minLength: 2)
-                        Text(left == 0
-                             ? JarvisWidgetCopy.goalReached.text(language: language)
-                             : JarvisWidgetCopy.toGo.formatted(left.formatted(), language: language))
-                    }
-                    .font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
-                    .lineLimit(1).minimumScaleFactor(0.8)
+        let goal = WatchStepGoal(target: health?.stepGoal, weekSteps: health?.weekSteps, now: entry.date,
+                                 calendar: entry.calendar)
+        VStack(alignment: .leading, spacing: FaceMetrics.lineGap) {
+            HStack(alignment: .firstTextBaseline, spacing: FaceMetrics.lineGap) {
+                Text(steps.map { $0.formatted() } ?? "\u{2013}")
+                    .font(WatchGlanceType.text(17, .semibold)).monospacedDigit().foregroundStyle(palette.ink)
+                Text("steps").font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
+                Spacer(minLength: 0)
+                if let steps, let goal {
+                    Text(goal.toGo(steps) == 0 ? "goal reached" : "\(goal.toGo(steps).formatted()) to go")
+                        .font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .privacySensitive()
-            .watchGlanceAccessibility("Daily steps", value: accessibilityValue(steps: steps, goal: goal))
+            .lineLimit(1).minimumScaleFactor(0.8)
+            bar(fraction: steps.flatMap { goal?.fraction($0) }, tick: goal?.tick)
         }
+        .privacySensitive()
+        .watchGlanceAccessibility("Steps", value: steps.map { steps in
+            guard let goal else { return steps.formatted() }
+            return "\(steps.formatted()) of \(goal.today.formatted())"
+        } ?? "Unavailable")
     }
 
-    private func accessibilityValue(steps: Int?, goal: Int?) -> String {
-        guard let steps else { return "Unavailable" }
-        guard let goal else { return steps.formatted() }
-        return "\(steps.formatted()) of \(goal.formatted())"
+    private func bar(fraction: Double?, tick: Double?) -> some View {
+        let palette = WatchGlanceTone.palette
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(palette.lineStrong)
+                if let fraction, fraction > 0 {
+                    Capsule().fill(palette.accent).frame(width: max(FaceMetrics.bar, proxy.size.width * fraction))
+                        .widgetAccentable()
+                }
+                if let tick {
+                    Capsule().fill(palette.ink)
+                        .frame(width: FaceMetrics.tickWidth, height: FaceMetrics.tickHeight)
+                        .offset(x: max(0, proxy.size.width * tick - FaceMetrics.tickWidth))
+                }
+            }
+        }
+        .frame(height: FaceMetrics.bar)
+        .accessibilityHidden(true)
     }
 }
 
-/// Tasks: how many are left, the first one and the next event.
-struct WatchTasksGlance: View {
-    let entry: WatchEntry
-
-    private var firstTask: VaultTask? {
-        entry.todayDashboard?.todayTasks?.tasks.first { !$0.done }
-    }
-
-    private var nextEvent: JarvisTodayCalendarEntry? {
-        JarvisTodayAgenda.nextEntry(entry.todayDashboard?.agenda ?? [], now: entry.date, calendar: entry.calendar)
-    }
+/// Gym and run this week, a dot per planned session.
+struct WatchTrainingRow: View {
+    let health: WatchHealthSnapshot?
 
     var body: some View {
+        HStack(spacing: FaceMetrics.itemGap) {
+            count("Gym", done: health?.gym, goal: health?.gymGoal)
+            count("Run", done: health?.runs, goal: health?.runGoal)
+        }
+        .font(WatchGlanceType.text(12))
+        .foregroundStyle(WatchGlanceTone.palette.inkMuted)
+        .lineLimit(1)
+    }
+
+    private func count(_ title: String, done: Int?, goal: Int?) -> some View {
         let palette = WatchGlanceTone.palette
-        let language = WatchGlanceCopy.language
-        if let count = entry.tasksToday {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(WatchGlanceCopy.tasksLeft(count))
-                    .font(WatchGlanceType.text(14, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-                Group {
-                    if let task = firstTask {
-                        Text(title(of: task, language: language))
-                            .foregroundStyle(palette.ink).lineLimit(1)
-                    }
-                    if let event = nextEvent {
-                        Text("Agenda \u{00b7} \(JarvisWidgetPhrase.time(event.start, language: language))")
-                            .foregroundStyle(palette.inkMuted).lineLimit(1)
-                    }
+        return HStack(spacing: FaceMetrics.dotGap) {
+            Text(title)
+            if let done, let goal, goal > 0, goal <= 7 {
+                ForEach(0..<goal, id: \.self) { index in
+                    Circle().fill(index < done ? palette.accent : palette.lineStrong)
+                        .frame(width: FaceMetrics.dot, height: FaceMetrics.dot)
+                        .widgetAccentable(index < done)
                 }
-                .font(WatchGlanceType.text(12))
-                .privacySensitive()
+            } else {
+                Text(done.map { done in goal.map { "\(done)/\($0)" } ?? "\(done)" } ?? "\u{2013}")
+                    .foregroundStyle(palette.ink)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .watchGlanceAccessibility("Tasks")
-        } else {
-            WatchGlanceMessage(title: JarvisWidgetCopy.tasks.text(language: language), message: WatchGlanceCopy.openJarvis)
         }
-    }
-
-    private func title(of task: VaultTask, language: JarvisAppLanguage) -> String {
-        let today = JarvisTodayTaskLists.dayKey(entry.date)
-        guard let due = task.dueDate, due < today else { return task.text }
-        return "\(task.text) \u{00b7} \(JarvisWidgetCopy.late.text(language: language))"
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(title) this week")
+        .accessibilityValue(done.map { done in goal.map { "\(done) of \($0)" } ?? "\(done)" } ?? "Unavailable")
     }
 }
 
-/// Nutrition: carbohydrates, fat and protein against the goals, with the amounts in grams.
-struct WatchNutritionGlance: View {
-    let entry: WatchEntry
-
-    var body: some View {
-        if let nutrition = entry.todayDashboard?.nutrition {
-            let palette = WatchGlanceTone.palette
-            VStack(alignment: .leading, spacing: 4) {
-                row("Carbs", key: "CARB", consumed: nutrition.carbsGrams, goal: nutrition.carbsGoalGrams,
-                    tint: palette.data1, partial: nutrition.partialNutrients)
-                row("Fat", key: "FAT", consumed: nutrition.fatGrams, goal: nutrition.fatGoalGrams,
-                    tint: palette.data2, partial: nutrition.partialNutrients)
-                row("Protein", key: "PROT", consumed: nutrition.proteinGrams, goal: nutrition.proteinGoalGrams,
-                    tint: palette.data3, partial: nutrition.partialNutrients)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .privacySensitive()
-            .watchGlanceAccessibility("Nutrition")
-        } else {
-            WatchGlanceMessage(title: "Nutrition", message: WatchGlanceCopy.openJarvis)
-        }
-    }
-
-    private func row(_ label: String, key: String, consumed: Double?, goal: Double?, tint: Color, partial: [String]) -> some View {
-        let palette = WatchGlanceTone.palette
-        let lowerBound = WatchDashboardFormatting.isPartialNutrient(key, in: partial)
-        let fraction = consumed.flatMap { consumed in goal.flatMap { $0 > 0 ? consumed / $0 : nil } }
-        var amount = "\u{2013}"
-        if let consumed {
-            let grams = lowerBound ? consumed.rounded(.down) : consumed.rounded()
-            amount = (lowerBound ? "\u{2265}" : "") + Int(grams).formatted() + " g"
-        }
-        return HStack(spacing: 6) {
-            Text(label).font(WatchGlanceType.text(11, .medium)).foregroundStyle(palette.inkMuted)
-                .frame(width: 42, alignment: .leading)
-            WatchGlanceMeter(fraction: fraction, tint: tint)
-            Text(amount).font(WatchGlanceType.text(11, .medium)).monospacedDigit()
-                .foregroundStyle(palette.ink).lineLimit(1).minimumScaleFactor(0.7)
-                .frame(width: 38, alignment: .trailing)
-        }
-    }
-}
-
-/// Home: the one-line brief from the iPhone, with its highlighted words in the accent.
-struct WatchHomeGlance: View {
-    let entry: WatchEntry
+private struct WatchBatteryLabel: View {
+    let battery: WatchBatteryReading
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        if let brief = entry.todayDashboard?.brief, !brief.text.isEmpty {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Home").font(WatchGlanceType.text(11, .semibold)).foregroundStyle(palette.inkMuted)
-                Text(phrase(brief, palette: palette))
-                    .font(WatchGlanceType.text(13, .medium)).lineLimit(3)
-                    .privacySensitive()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .watchGlanceAccessibility("Home")
-        } else {
-            WatchGlanceMessage(title: "Home", message: "Open Jarvis on iPhone for your brief")
+        HStack(spacing: FaceMetrics.dotGap) {
+            JarvisIcon(systemName: symbol)
+            Text("\(battery.percent)%").monospacedDigit()
         }
+        .font(WatchGlanceType.text(11))
+        .foregroundStyle(battery.isLow ? palette.critical : palette.inkMuted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Battery \(battery.percent) percent" + (battery.isCharging ? ", charging" : ""))
     }
 
-    private func phrase(_ brief: WatchBriefSummary, palette: JarvisDesignPalette) -> AttributedString {
-        var result = AttributedString(brief.text)
-        result.foregroundColor = palette.ink
-        for term in brief.highlights where !term.isEmpty {
-            if let range = result.range(of: term, options: [.caseInsensitive]) {
-                result[range].foregroundColor = palette.accent
-            }
-        }
-        return result
-    }
-}
-
-/// Body fat: the latest percentage and the trend.
-struct WatchBodyFatGlance: View {
-    let entry: WatchEntry
-
-    var body: some View {
-        let palette = WatchGlanceTone.palette
-        let points = entry.dashboard?.bodyFat ?? []
-        if let latest = points.last {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Body fat").font(WatchGlanceType.text(11, .semibold)).foregroundStyle(palette.inkMuted)
-                    Spacer(minLength: 4)
-                    Text(WatchDashboardFormatting.percentage(latest.percent))
-                        .font(WatchGlanceType.text(18, .semibold)).monospacedDigit()
-                        .foregroundStyle(palette.ink).lineLimit(1).minimumScaleFactor(0.7)
-                }
-                WatchBodyFatChart(dates: points.compactMap { WatchDashboardFormatting.day($0.date) },
-                                  percentages: points.map(\.percent), showDates: false, compact: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .privacySensitive()
-            .watchGlanceAccessibility("Body fat",
-                                      value: "\(WatchDashboardFormatting.percentage(latest.percent)), measured \(latest.date). \(points.count) measurements.")
-        } else {
-            WatchGlanceMessage(title: "Body fat", message: entry.dashboard?.bodyFat == nil ? WatchGlanceCopy.openJarvis : "No measurements")
+    private var symbol: String {
+        if battery.isCharging { return "battery.100.bolt" }
+        return switch battery.percent {
+        case 88...: "battery.100"
+        case 63..<88: "battery.75"
+        case 38..<63: "battery.50"
+        case 13..<38: "battery.25"
+        default: "battery.0"
         }
     }
 }
 
 // MARK: Smart Stack
 
-/// Up next: the next event with a countdown, its time and place, and a bar from now to its end.
-struct WatchUpNextGlance: View {
-    let entry: WatchUpNextEntry
+private struct WatchCardHeader: View {
+    let title: String
+    let detail: String?
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        let language = WatchGlanceCopy.language
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 4) {
-                JarvisIconName.calendar.image
-                    .resizable().scaledToFit().frame(width: 12, height: 12)
-                    .foregroundStyle(palette.accent).widgetAccentable()
-                Text(JarvisWidgetCopy.upNext.text(language: language))
-                    .font(WatchGlanceType.text(11.5, .semibold)).foregroundStyle(palette.inkMuted)
-                Spacer(minLength: 4)
-                if let event = entry.event {
-                    countdown(event, language: language)
-                        .font(WatchGlanceType.text(11.5)).foregroundStyle(palette.inkFaint)
-                        .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                        .privacySensitive()
-                }
-            }
-            if let event = entry.event {
-                Group {
-                    Text(event.title)
-                        .font(WatchGlanceType.text(15, .semibold)).foregroundStyle(palette.ink).lineLimit(1)
-                    Text(detail(event, language: language))
-                        .font(WatchGlanceType.text(12)).foregroundStyle(palette.inkMuted).lineLimit(1)
-                }
-                .privacySensitive()
-                Spacer(minLength: 2)
-                WatchUpNextBar(event: event, now: entry.date)
-            } else {
-                Text(entry.agendaKnown
-                     ? JarvisWidgetCopy.nothingMoreToday.text(language: language)
-                     : JarvisWidgetCopy.openApp.text(language: language))
-                    .font(WatchGlanceType.text(14, .semibold)).foregroundStyle(palette.ink).lineLimit(2)
-            }
+        HStack(spacing: FaceMetrics.itemGap) {
+            Text(title).font(WatchGlanceType.text(11, .semibold)).foregroundStyle(palette.accent).widgetAccentable()
+            Spacer(minLength: 0)
+            if let detail { Text(detail).font(WatchGlanceType.text(10.5)).foregroundStyle(palette.inkMuted) }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .watchGlanceAccessibility(JarvisWidgetCopy.upNext.text(language: language))
-    }
-
-    /// The system keeps a relative date current between entries, so the countdown never reads stale.
-    private func countdown(_ event: JarvisTodayCalendarEntry, language: JarvisAppLanguage) -> Text {
-        event.start > entry.date
-            ? Text(event.start, style: .relative)
-            : Text(JarvisWidgetCopy.now.text(language: language))
-    }
-
-    private func detail(_ event: JarvisTodayCalendarEntry, language: JarvisAppLanguage) -> String {
-        let time = JarvisWidgetPhrase.time(event.start, language: language)
-        guard let place = event.location, !place.isEmpty else { return time }
-        return "\(time) \u{00b7} \(place)"
+        .lineLimit(1)
     }
 }
 
-/// The bar under Up next: a dot for now, then the event. While the event runs the system draws the fill from the
-/// clock, so it keeps moving between timeline entries. Its timing is personal: redacted, only the empty track shows.
-private struct WatchUpNextBar: View {
-    @Environment(\.redactionReasons) private var redactionReasons
-    let event: JarvisTodayCalendarEntry
-    let now: Date
+private struct WatchCardButtonLabel: View {
+    let title: String
+    var isPrimary = false
 
     var body: some View {
         let palette = WatchGlanceTone.palette
-        Group {
-            if redactionReasons.contains(.privacy) {
-                Capsule().fill(palette.lineStrong).frame(height: 4)
-            } else if event.start <= now, event.end > now {
-                ProgressView(timerInterval: event.start...event.end, countsDown: false) { EmptyView() } currentValueLabel: { EmptyView() } // design-guard: allow rawLoadingIndicator — a time-driven progress bar, not a loading indicator
-                    .tint(palette.accent)
-                    .widgetAccentable()
-            } else {
-                scheduled(palette: palette)
+        Text(title).font(WatchGlanceType.text(12.5, .semibold))
+            .foregroundStyle(isPrimary ? palette.onAccent : palette.ink)
+            .frame(maxWidth: .infinity, minHeight: FaceMetrics.button)
+            .background(isPrimary ? palette.accent : palette.fillControl, in: Capsule())
+            .widgetAccentable(isPrimary)
+    }
+}
+
+/// The briefing, one message at a time in the iPhone's order. Next moves on without marking anything seen.
+struct WatchBriefingCard: View {
+    let slide: JarvisBriefingSlide
+
+    var body: some View {
+        let palette = WatchGlanceTone.palette
+        VStack(alignment: .leading, spacing: FaceMetrics.dotGap) {
+            WatchCardHeader(title: "Briefing", detail: detail)
+            switch slide.content {
+            case .message(let message, _, let count):
+                Text(message.headline).font(WatchGlanceType.text(13, .semibold)).foregroundStyle(palette.ink)
+                    .lineLimit(count > 1 ? 2 : 3).privacySensitive()
+                if count > 1 {
+                    Button(intent: WatchBriefingNextIntent(displayedID: message.id)) { WatchCardButtonLabel(title: "Next") }
+                        .buttonStyle(.plain)
+                }
+            case .empty:
+                Text("Nothing for Home").font(WatchGlanceType.text(13)).foregroundStyle(palette.inkMuted)
+            case .unavailable:
+                Text("Open Jarvis on your iPhone").font(WatchGlanceType.text(13)).foregroundStyle(palette.inkMuted)
             }
         }
-        .frame(height: 6)
-        .privacySensitive()
-        .accessibilityHidden(true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func scheduled(palette: JarvisDesignPalette) -> some View {
-        let lead = WatchUpNext.leadFraction(now: now, event: event)
-        return GeometryReader { proxy in
-            let width = proxy.size.width
-            ZStack(alignment: .leading) {
-                Capsule().fill(palette.lineStrong).frame(height: 4)
-                Capsule().fill(palette.accent)
-                    .frame(width: max(4, width * CGFloat(1 - lead)), height: 4)
-                    .offset(x: width * CGFloat(lead))
-                    .widgetAccentable()
-                Circle().fill(palette.ink).frame(width: 6, height: 6)
+    private var detail: String? {
+        guard case .message(_, let position, let count) = slide.content else { return nil }
+        let place = "\(position) of \(count)"
+        return slide.asOf.map { "\(place) \u{00b7} \($0.formatted(.dateTime.hour().minute()))" } ?? place
+    }
+}
+
+/// The next task with Done. A tap is recorded and sent by the Watch app; it never reads as done before the iPhone
+/// confirms.
+struct WatchNextTaskCardView: View {
+    let card: WatchNextTaskCard
+    let openCount: Int?
+
+    var body: some View {
+        let palette = WatchGlanceTone.palette
+        VStack(alignment: .leading, spacing: FaceMetrics.dotGap) {
+            WatchCardHeader(title: "Next task", detail: detail)
+            if let task = card.task {
+                Text(task.text).font(WatchGlanceType.text(14, .semibold)).foregroundStyle(palette.ink)
+                    .lineLimit(1).privacySensitive()
+            }
+            switch card.status {
+            case .ready:
+                if let task = card.task {
+                    Button(intent: WatchTaskDoneIntent(task: task)) {
+                        WatchCardButtonLabel(title: "\u{2713} Done", isPrimary: true)
+                    }
+                    .buttonStyle(.plain)
+                }
+            case .waiting(let state):
+                status(state == .uncertain ? "Not confirmed yet. Jarvis retries." : "Not sent yet. Sends when Jarvis runs.",
+                       color: palette.inkMuted)
+            case .failed:
+                HStack(spacing: FaceMetrics.itemGap) {
+                    status("Not done. Check Tasks.", color: palette.critical)
+                    if let task = card.task {
+                        Button(intent: WatchTaskFailureDismissIntent(taskID: task.id)) { WatchCardButtonLabel(title: "OK") }
+                            .buttonStyle(.plain)
+                    }
+                }
+            case .nothing:
+                status("No tasks due", color: palette.inkMuted)
+            case .unknown:
+                status("Open Jarvis on your iPhone", color: palette.inkMuted)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var detail: String? {
+        let open = openCount.map { "\($0) open" }
+        let sending = card.pending > 0 ? "\(card.pending) to confirm" : nil
+        let parts = [open, sending].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " \u{00b7} ")
+    }
+
+    private func status(_ text: String, color: Color) -> some View {
+        Text(text).font(WatchGlanceType.text(11)).foregroundStyle(color).lineLimit(2)
+    }
+}
+
+/// Health for the Smart Stack: steps, training and the three body values. Its size allows no 30-day lines.
+struct WatchHealthCard: View {
+    let entry: WatchEntry
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: FaceMetrics.dotGap) {
+            WatchStepsRow(entry: entry)
+            WatchTrainingRow(health: entry.health)
+            HStack(spacing: FaceMetrics.itemGap) {
+                value(.weight, unit: "kg")
+                value(.fat, unit: "%")
+                value(.lean, unit: "kg lean")
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    }
+
+    private func value(_ metric: WatchBodyMetric, unit: String) -> some View {
+        let palette = WatchGlanceTone.palette
+        let spark = metric.sparkline(entry)
+        let number = spark.map { $0.latest.formatted(.number.precision(.fractionLength(1))) } ?? "\u{2013}"
+        return HStack(alignment: .firstTextBaseline, spacing: 1) {
+            Text(number).font(WatchGlanceType.text(12.5, .semibold)).monospacedDigit().foregroundStyle(palette.ink)
+            Text(unit).font(WatchGlanceType.text(9)).foregroundStyle(palette.inkMuted)
+        }
+        .lineLimit(1).minimumScaleFactor(0.7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(spark?.isStale == true ? FaceMetrics.dim : 1)
+        .privacySensitive()
+        .watchGlanceAccessibility(metric.name, value: spark == nil ? "Unavailable" : "\(number) \(metric.unit)")
     }
 }

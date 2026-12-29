@@ -38,8 +38,7 @@ enum WatchFonts {
 
     private static func textStyle(_ role: WatchDesignMetrics.TextRole) -> Font.TextStyle {
         switch role {
-        case .number, .glanceTime: .largeTitle
-        case .glanceCount: .title
+        case .number: .largeTitle
         case .headline, .rowTitle, .pill, .state, .body, .reply, .bubble: .body
         case .label, .time, .caption, .small: .caption
         }
