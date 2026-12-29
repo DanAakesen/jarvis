@@ -55,7 +55,7 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     public mutating func accept(_ value: FactoryOverview) {
         if Self.isOlder(value.generatedAt, than: overview?.generatedAt) { return }
-        overview = value
+        overview = value.keepingFeedback(of: overview)
     }
 
     public mutating func accept(_ value: FactoryBoard) {
@@ -91,6 +91,24 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     }
 }
 
+public extension FactoryOverview {
+    /// The copy kept on disk has no feedback; the same report already read keeps it.
+    func keepingFeedback(of current: FactoryOverview?) -> FactoryOverview {
+        guard let current, current.generatedAt == generatedAt else { return self }
+        var result = self
+        for index in result.items.indices where result.items[index].feedbackWithheld == true {
+            let number = result.items[index].issue.number
+            if let known = current.items.first(where: { $0.issue.number == number })?.testFeedback {
+                result.items[index].testFeedback = known
+            }
+        }
+        return result
+    }
+
+    /// A kept copy that left feedback out; asking the server gives it back.
+    var withholdsFeedback: Bool { items.contains { $0.feedbackWithheld == true && $0.testFeedback == nil } }
+}
+
 /// Where Dan is in the Factory, kept while he is elsewhere so a return finds the same project, tab and open rows.
 public struct FactoryViewContext: Equatable, Sendable {
     /// Nil shows every project.
@@ -100,6 +118,8 @@ public struct FactoryViewContext: Equatable, Sendable {
     public var expandedSections: Set<FactoryBoardSectionID> = Self.attentionSections
     public var expandedIssue: Int?
     public var expandedTaskID: String?
+    /// The device chip picked under To test.
+    public var testDevice: FactoryDevice?
     /// What Home or a widget asked for, until another project is opened.
     public private(set) var focus: FactoryWorkFocus?
 
@@ -127,6 +147,16 @@ public struct FactoryViewContext: Equatable, Sendable {
         self.focus = focus
         expandedGroups = [focus.tone]
         expandedIssue = focus.issue
+        testDevice = nil
+    }
+
+    /// A card's device line or newest test: that project's Overview with To test open, filtered and on the item.
+    public mutating func openTests(_ projectID: String, device: FactoryDevice? = nil, issue: Int? = nil) {
+        open(projectID)
+        segment = .floor
+        testDevice = device
+        expandedGroups.insert(.test)
+        expandedIssue = issue
     }
 
     public mutating func showTask(_ taskID: String, projectID: String?) {
@@ -142,12 +172,12 @@ public struct FactoryViewContext: Equatable, Sendable {
 }
 
 public extension FactoryOverviewItem {
-    /// The same search as the board: "#12" names an issue, anything else is part of the title.
+    /// The same search as the board: "#12" names an issue, anything else is part of the title or the device.
     func matches(_ search: String) -> Bool {
         let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return true }
         if text.hasPrefix("#") { return Int(text.dropFirst()) == issue.number }
-        return issue.title.localizedCaseInsensitiveContains(text)
+        return issue.title.localizedCaseInsensitiveContains(text) || device.label.localizedCaseInsensitiveContains(text)
     }
 }
 

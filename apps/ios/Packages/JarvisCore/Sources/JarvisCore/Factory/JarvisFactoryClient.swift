@@ -14,7 +14,7 @@ public struct FactoryBoardUpdate: Codable, Equatable, Sendable {
 }
 
 public final class JarvisFactoryClient: Sendable {
-    private let client: JarvisClient
+    let client: JarvisClient
 
     public init(client: JarvisClient) {
         self.client = client
@@ -49,12 +49,21 @@ public final class JarvisFactoryClient: Sendable {
     /// still spares the body when nothing changed.
     public func fetchOverview(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryOverview> {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
-        return try await client.conditionalGet(
+        let result = try await client.conditionalGet(
             path: ["factory", "overview"],
-            // `include=tests` adds which of Needs Dan waits for a test; older servers ignore it.
-            queryItems: [URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests")],
+            // `include=tests` adds which of Needs Dan waits for a test and `verdicts=1` the test revision, verdict
+            // and breakdowns (#2946); older servers ignore both.
+            queryItems: [
+                URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests"),
+                URLQueryItem(name: "verdicts", value: "1"),
+            ],
             validator: validator
         ) { try Self.parseOverview($0, projectId: projectId) }
+        // Dan's feedback is not kept on disk, so a "not modified" answer could not give it back.
+        if case .modified(let overview, _) = result, overview.items.contains(where: { $0.testFeedback != nil }) {
+            return .modified(overview, validator: nil)
+        }
+        return result
     }
 
     static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
@@ -567,7 +576,7 @@ public final class JarvisFactoryClient: Sendable {
     }
 
     private static let maximumReplayBatchSize = 100
-    private static let maximumResponseBytes = 1024 * 1024
+    static let maximumResponseBytes = 1024 * 1024
     private static let maximumEventBytes = 64 * 1024
 
     private static func decode<Value: Decodable>(_ type: Value.Type, from value: String) throws -> Value {

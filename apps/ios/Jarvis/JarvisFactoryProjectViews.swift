@@ -1,111 +1,218 @@
 import JarvisCore
 import SwiftUI
 
-/// One project as a card: its name, how its open work splits and each kind counted on its own. Decisions are the only
-/// red figure and tests the only blue one; a figure that is not known yet reads as a dash.
+/// One project as a card (ScreenPhoneFactory `.pc`): tests per device with the newest two, then its queue by stage.
+/// Each part opens the project at what it shows. Decisions are the only red figure.
 struct FactoryProjectCard: View {
     let project: FactoryProject
-    let feed: FactoryProjectFeed?
+    /// The report with Dan's pending verdicts taken out.
+    let report: FactoryOverview?
+    let state: FactoryReadState
+    let checkedAt: Date?
     let language: JarvisAppLanguage
     let onOpen: () -> Void
+    let onOpenTests: (FactoryDevice?, Int?) -> Void
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private static let tones: [FactoryOverviewTone] = [.needsDan, .test, .working, .queued]
+    private var checked: String? { checkedAt.map { JarvisFactoryTime.checked($0, language: language) } }
+    private var testColour: Color { JarvisPalette.shared.factoryColors.color(.test) }
 
     var body: some View {
-        let report = feed?.report
-        let state = feed?.state ?? .loading
-        let checked = feed?.checkedAt.map { JarvisFactoryTime.checked($0, language: language) }
-        JarvisRowButton(identifier: "factory.project.\(project.id)", action: onOpen) {
-            JarvisPanel {
-                HStack(spacing: theme.spacing.small) {
-                    Text(project.name)
-                        .jarvisType(.section)
-                        .foregroundStyle(design.palette.ink)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: theme.spacing.small)
-                    Image(systemName: JarvisFactoryGlyph.chevronRight)
-                        .font(JarvisFont.font(size: 12, weight: .semibold))
-                        .foregroundStyle(design.palette.inkFaint)
-                        .accessibilityHidden(true)
+        JarvisPanel(isFlush: true) {
+            header
+            if let report {
+                if report.count(of: .test) > 0 {
+                    JarvisDivider()
+                    hero(report)
+                    let newest = Array(report.newestTests.prefix(2))
+                    if !newest.isEmpty {
+                        JarvisDivider()
+                        ForEach(newest) { testRow($0) }
+                    }
                 }
-                if let report { JarvisSplitBar(parts: parts(report)) }
-                figures(report)
-                if state != .current, let status = FactoryOverviewCopy.status(state, checked: checked) {
-                    Text(status)
-                        .jarvisType(.micro)
-                        .foregroundStyle(design.palette.inkFaint)
+                JarvisDivider()
+                JarvisRowButton(identifier: "factory.project.\(project.id).flow", action: onOpen) {
+                    FactoryFlow(report: report)
                 }
+            } else if state == .loading || state == .updating {
+                JarvisLoadingPlaceholder(shape: .rows(2), label: "Loading \(project.name)", isInset: true)
             }
         }
-        .accessibilityLabel(
-            FactoryOverviewCopy.spokenProject(project.name, report: report, state: state, checked: checked))
     }
 
-    private func parts(_ report: FactoryOverview) -> [(value: Double, color: Color)] {
-        let parts = Self.tones.compactMap { tone -> (value: Double, color: Color)? in
-            let count = report.count(of: tone)
-            return count > 0 ? (Double(count), barColour(tone)) : nil
+    private var header: some View {
+        TimelineView(.everyMinute) { timeline in
+            JarvisRowButton(identifier: "factory.project.\(project.id)", action: onOpen) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: theme.spacing.small) {
+                        name
+                        tags
+                        Spacer(minLength: theme.spacing.small)
+                        age(now: timeline.date)
+                        chevron
+                    }
+                    VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                        HStack(spacing: theme.spacing.small) {
+                            name
+                            Spacer(minLength: theme.spacing.small)
+                            chevron
+                        }
+                        tags
+                        age(now: timeline.date)
+                    }
+                }
+                .padding(.horizontal, theme.spacing.medium)
+                .padding(.vertical, theme.spacing.xxSmall)
+            }
+            .accessibilityLabel(
+                FactoryOverviewCopy.spokenProject(project.name, report: report, state: state, checked: checked))
         }
-        return parts.isEmpty ? [(1, design.palette.track)] : parts
     }
 
-    private func barColour(_ tone: FactoryOverviewTone) -> Color {
-        let factory = JarvisPalette.shared.factoryColors
-        return switch tone {
-        case .needsDan: factory.color(.decision)
-        case .test: factory.color(.test)
-        case .working: design.palette.inkMuted
-        case .queued, .done: design.palette.lineStrong
+    private var name: some View {
+        Text(project.name)
+            .jarvisType(.section)
+            .foregroundStyle(design.palette.ink)
+            .multilineTextAlignment(.leading)
+    }
+
+    private var chevron: some View {
+        Image(systemName: JarvisFactoryGlyph.chevronRight)
+            .font(JarvisFont.font(size: 12, weight: .semibold))
+            .foregroundStyle(design.palette.inkFaint)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var tags: some View {
+        if let report {
+            let decisions = report.count(of: .needsDan)
+            if decisions > 0 {
+                JarvisStatusTag(tone: .factory(.decision), title: "\(decisions) need\(decisions == 1 ? "s" : "") you")
+            }
+            if let failing = report.failingItemsLabel { JarvisStatusTag(tone: .bad, title: failing) }
         }
     }
 
     @ViewBuilder
-    private func figures(_ report: FactoryOverview?) -> some View {
-        if typeSize.isAccessibilitySize {
-            VStack(alignment: .leading, spacing: theme.spacing.small) {
-                ForEach(Self.tones, id: \.self) { figure($0, report: report) }
-            }
-        } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: theme.spacing.large) {
-                    ForEach(Self.tones, id: \.self) { figure($0, report: report).fixedSize() }
-                    Spacer(minLength: 0)
-                }
-                Grid(alignment: .leading, horizontalSpacing: theme.spacing.xLarge, verticalSpacing: theme.spacing.small) {
-                    GridRow {
-                        figure(.needsDan, report: report)
-                        figure(.test, report: report)
-                    }
-                    GridRow {
-                        figure(.working, report: report)
-                        figure(.queued, report: report)
-                    }
-                }
-            }
+    private func age(now: Date) -> some View {
+        if let words = ageWords(now: now) {
+            Text(words)
+                .jarvisType(.micro)
+                .foregroundStyle(design.palette.inkFaint)
         }
     }
 
-    private func figure(_ tone: FactoryOverviewTone, report: FactoryOverview?) -> some View {
-        let count = report?.count(of: tone)
-        let factory = JarvisPalette.shared.factoryColors
-        let colour: Color = switch (tone, count ?? 0) {
-        case (_, 0): design.palette.inkFaint
-        case (.needsDan, _): factory.color(.decision)
-        case (.test, _): factory.color(.test)
-        default: design.palette.inkMuted
+    private func ageWords(now: Date) -> String? {
+        guard state == .current else { return FactoryOverviewCopy.status(state, checked: checked) }
+        guard let checkedAt else { return nil }
+        let age = FactoryAge.short(since: checkedAt, now: now)
+        return age == "now" ? age : "\(age) ago"
+    }
+
+    private func hero(_ report: FactoryOverview) -> some View {
+        let tests = report.count(of: .test)
+        let counts = report.deviceCounts
+        let devices = FactoryDevice.allCases.filter { (counts?[$0] ?? 0) > 0 }
+        let largest = max(counts?.values.max() ?? 1, 1)
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.small))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: theme.spacing.medium))
+        return layout {
+            Button { onOpenTests(nil, nil) } label: {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(String(tests))
+                        .font(JarvisFont.font(size: JarvisFactoryLayout.cardFigure, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(testColour)
+                    Text("to test")
+                        .jarvisType(.micro)
+                        .foregroundStyle(design.palette.inkMuted)
+                }
+                .frame(minWidth: JarvisFactoryLayout.cardTotalWidth, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(tests) to test in \(project.name)")
+            .accessibilityIdentifier("factory.project.\(project.id).tests")
+            if !devices.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(devices) { device in
+                        let count = counts?[device] ?? 0
+                        JarvisBreakdownRow(
+                            systemImage: JarvisFactoryGlyph.device(device), title: device.label, count: count,
+                            share: Double(count) / Double(largest), color: testColour,
+                            identifier: "factory.project.\(project.id).device.\(device.rawValue)",
+                            accessibilityTitle: "\(count) \(device.label) to test"
+                        ) { onOpenTests(device, nil) }
+                    }
+                }
+            }
         }
-        return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-            Text(count.map(String.init) ?? "–")
-                .jarvisType(.numMD)
-                .monospacedDigit()
-                .foregroundStyle(colour)
-            Text(FactoryOverviewCopy.group(tone))
-                .jarvisType(.micro)
-                .foregroundStyle(design.palette.inkMuted)
+        .padding(.horizontal, theme.spacing.medium)
+        .padding(.vertical, theme.spacing.small)
+    }
+
+    private func testRow(_ item: FactoryOverviewItem) -> some View {
+        TimelineView(.everyMinute) { timeline in
+            JarvisRowButton(identifier: "factory.project.\(project.id).test.\(item.issue.number)") {
+                onOpenTests(nil, item.issue.number)
+            } content: {
+                HStack(spacing: theme.spacing.small) {
+                    Image(systemName: JarvisFactoryGlyph.device(item.device))
+                        .font(JarvisFont.font(size: 12))
+                        .foregroundStyle(testColour)
+                        .accessibilityLabel(item.device.label)
+                    Text(JarvisHomeDelivery.headline(item.issue.title))
+                        .font(JarvisFont.font(size: 13, weight: .medium))
+                        .foregroundStyle(design.palette.ink)
+                        .lineLimit(1)
+                    Spacer(minLength: theme.spacing.small)
+                    if let age = FactoryAge.short(item.updatedAt, now: timeline.date) {
+                        Text(age)
+                            .jarvisType(.micro)
+                            .foregroundStyle(design.palette.inkFaint)
+                    }
+                }
+                .padding(.horizontal, theme.spacing.medium)
+            }
         }
+    }
+}
+
+/// Queued, the work in progress by stage, and done in the report's window. Red is failing checks.
+struct FactoryFlow: View {
+    let report: FactoryOverview
+
+    var body: some View {
+        let counts = report.stageCounts
+        let failing = report.failingStageCounts
+        let stages = FactoryStage.allCases
+            .filter { $0 != .other || (counts?[.other] ?? 0) > 0 }
+            .map { stage in
+                JarvisQueueFlow.Stage(
+                    id: stage.rawValue, title: stage.label, count: counts.map { $0[stage] ?? 0 },
+                    failing: failing?[stage] ?? 0)
+            }
+        JarvisQueueFlow(
+            queued: report.count(of: .queued), stages: stages, done: report.count(of: .done),
+            doneTitle: "Done \(report.doneWindowHours) h", accessibilityText: spoken(stages))
+    }
+
+    private func spoken(_ stages: [JarvisQueueFlow.Stage]) -> String {
+        var parts = ["\(report.count(of: .queued)) queued"]
+        if stages.allSatisfy({ $0.count == nil }) {
+            parts.append("\(report.count(of: .working)) working")
+        } else {
+            parts += stages.map { stage in
+                let words = "\(stage.count ?? 0) \(stage.title.lowercased())"
+                return stage.failing > 0 ? "\(words), \(stage.failing) with failing checks" : words
+            }
+        }
+        parts.append("\(report.count(of: .done)) done in \(report.doneWindowHours) hours")
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -151,15 +258,29 @@ struct FactoryGroupHeader: View {
     }
 }
 
-/// One project's work in named groups: what needs a decision, what waits for a test, then the rest, folded. Every
-/// count and row comes from the delivery report.
+/// What a row or the opened item can do with a test (#2946).
+struct FactoryVerdictActions {
+    let isOnline: Bool
+    let entry: (Int) -> FactoryVerdictEntry?
+    /// The item whose approval is shown before it leaves the list.
+    let settling: Int?
+    let approve: (FactoryOverviewItem) -> Void
+    let fail: (FactoryOverviewItem) -> Void
+}
+
+/// One project's work: the queue by stage, then decisions, tests by device and the rest, folded. Every count and row
+/// comes from the delivery report.
 struct FactoryOverviewView: View {
     let feed: FactoryProjectFeed?
+    /// The report with Dan's pending verdicts taken out.
+    let report: FactoryOverview?
     @Binding var expandedGroups: Set<FactoryOverviewTone>
     @Binding var expandedIssue: Int?
+    @Binding var testDevice: FactoryDevice?
     let focus: FactoryWorkFocus?
     let searchText: String
     let copy: JarvisFactoryCopy
+    let verdicts: FactoryVerdictActions
     let onOpenTask: (String) -> Void
     let onNewTask: () -> Void
     let onClearSearch: () -> Void
@@ -173,7 +294,7 @@ struct FactoryOverviewView: View {
     private var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     var body: some View {
-        if let report = feed?.report {
+        if let report {
             content(report)
         } else if let feed, !feed.isReading, feed.state == .unavailable || feed.state == .lastAvailable {
             JarvisFailureNotice(
@@ -193,6 +314,7 @@ struct FactoryOverviewView: View {
         let shown = FactoryOverviewCopy.groups.filter { report.count(of: $0) > 0 }
         let hidden = hiddenNeeds(report)
         return VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            if !shown.isEmpty && !isSearching { summary(report) }
             if let focus, report.count(of: focus.tone) == 0, focus.tone == .needsDan || focus.tone == .test {
                 FactoryQuietLine(text: copy.text(focus.tone == .test ? .focusNoTests : .focusNoDecisions))
             }
@@ -215,8 +337,24 @@ struct FactoryOverviewView: View {
         .accessibilityIdentifier("factory.overview")
     }
 
+    private func summary(_ report: FactoryOverview) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            JarvisPanel(isFlush: true) { FactoryFlow(report: report) }
+            if let failing = report.failingItemsLabel { JarvisStatusTag(tone: .bad, title: failing) }
+        }
+    }
+
+    /// The device chip in force; one whose tests are all answered shows all again.
+    private func activeDevice(_ report: FactoryOverview) -> FactoryDevice? {
+        testDevice.flatMap { device in (report.deviceCounts?[device] ?? 0) > 0 ? device : nil }
+    }
+
     private func rows(_ tone: FactoryOverviewTone, report: FactoryOverview) -> [FactoryOverviewItem] {
-        let listed = focus.flatMap { $0.tone == tone ? report.items(focusedOn: $0) : nil } ?? report.items(in: tone)
+        var listed = focus.flatMap { $0.tone == tone ? report.items(focusedOn: $0) : nil }
+            ?? (tone == .test ? report.newestTests : report.items(in: tone))
+        if tone == .test, !isSearching, let device = activeDevice(report) {
+            listed = listed.filter { $0.device == device }
+        }
         return listed.filter { $0.matches(searchText) }
     }
 
@@ -234,21 +372,57 @@ struct FactoryOverviewView: View {
         if !isSearching || !listed.isEmpty {
             let isExpanded = isSearching || expandedGroups.contains(tone)
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                FactoryGroupHeader(
-                    title: FactoryOverviewCopy.group(tone),
+                JarvisListGroupHeader(
+                    title: title(tone, report: report),
                     count: isSearching ? listed.count : report.count(of: tone),
-                    dot: dot(tone), countColour: countColour(tone), isExpanded: isExpanded,
-                    identifier: "factory.group.\(tone.rawValue)", isDisabled: isSearching
+                    tone: dot(tone), isExpanded: isExpanded, isDisabled: isSearching,
+                    identifier: "factory.group.\(tone.rawValue)"
                 ) {
                     if expandedGroups.contains(tone) { expandedGroups.remove(tone) } else { expandedGroups.insert(tone) }
                 }
                 if isExpanded {
+                    if tone == .test && !isSearching { deviceChips(report) }
                     if !listed.isEmpty { panel(listed) }
                     if !isSearching { notes(tone, report: report) }
                 }
             }
             .id(Self.anchor(tone))
             .jarvisMotion(.fast, value: expandedGroups)
+        }
+    }
+
+    private func title(_ tone: FactoryOverviewTone, report: FactoryOverview) -> String {
+        switch tone {
+        case .needsDan: "Needs you"
+        case .test: "To test"
+        case .working: "Working"
+        case .queued: "Queued"
+        case .done: "Done \(report.doneWindowHours) h"
+        }
+    }
+
+    @ViewBuilder
+    private func deviceChips(_ report: FactoryOverview) -> some View {
+        if let counts = report.deviceCounts {
+            let devices = FactoryDevice.allCases.filter { (counts[$0] ?? 0) > 0 }
+            if devices.count > 1 {
+                ScrollView(.horizontal) {
+                    HStack(spacing: theme.spacing.xSmall) {
+                        JarvisChip(
+                            title: "All \(report.count(of: .test))", isOn: activeDevice(report) == nil,
+                            identifier: "factory.tests.all"
+                        ) { testDevice = nil }
+                        ForEach(devices) { device in
+                            JarvisChip(
+                                title: "\(device.label) \(counts[device] ?? 0)",
+                                systemImage: JarvisFactoryGlyph.device(device), isOn: activeDevice(report) == device,
+                                identifier: "factory.tests.\(device.rawValue)"
+                            ) { testDevice = testDevice == device ? nil : device }
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
         }
     }
 
@@ -260,6 +434,7 @@ struct FactoryOverviewView: View {
                     item: item,
                     isOpen: expandedIssue == item.id,
                     copy: copy,
+                    verdicts: verdicts,
                     onToggle: { expandedIssue = expandedIssue == item.id ? nil : item.id },
                     onOpenTask: onOpenTask
                 )
@@ -301,16 +476,9 @@ struct FactoryOverviewView: View {
         switch tone {
         case .needsDan: .factory(.decision)
         case .test: .factory(.test)
-        case .working: .neutral
-        case .queued, .done: .off
-        }
-    }
-
-    private func countColour(_ tone: FactoryOverviewTone) -> Color? {
-        switch tone {
-        case .needsDan: JarvisPalette.shared.factoryColors.color(.decision)
-        case .test: JarvisPalette.shared.factoryColors.color(.test)
-        default: nil
+        case .working: .factory(.working)
+        case .queued: .off
+        case .done: .factory(.done)
         }
     }
 }

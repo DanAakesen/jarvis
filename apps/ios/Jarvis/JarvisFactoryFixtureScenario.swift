@@ -189,6 +189,13 @@ enum JarvisFactoryFixtureScenario {
           }],
           "needs_dan":[{
             "issue":{
+              "number":16,"url":"https://github.com/example/example/issues/16","title":"Synthetic iPhone test",
+              "taskCode":null,"labels":["awaiting-test"],"worker":"CopilotLocal","state":"open",
+              "updatedAt":"2026-10-30T09:50:00Z","closedAt":null,"blockedBy":[]
+            },
+            "pr":null,"task":null
+          },{
+            "issue":{
               "number":10,"url":"https://github.com/example/example/issues/10","title":"Synthetic decision",
               "taskCode":null,"labels":["needs-decision"],"worker":"Codex","state":"open",
               "updatedAt":"2026-10-30T08:30:00Z","closedAt":null,"blockedBy":[]
@@ -234,7 +241,7 @@ enum JarvisFactoryFixtureScenario {
         func item(
             _ number: Int, _ title: String, taskID: String?, worker: String?, priority: String?, area: String?,
             tone: String, headline: String, action: String? = nil, steps: String, pr: String = "null",
-            rollout: String = "null"
+            rollout: String = "null", extra: String = ""
         ) -> String {
             let quote: (String?) -> String = { $0.map { #""\#($0)""# } ?? "null" }
             let areaJSON = area.map { #"{"name":"\#($0)","source":"label"}"# } ?? "null"
@@ -245,12 +252,16 @@ enum JarvisFactoryFixtureScenario {
               "area":\#(areaJSON),"milestone":null,"phase":null,"tone":"\#(tone)",
               "headline":"\#(headline)","action":\#(quote(action)),"steps":[\#(steps)],
               "pr":\#(pr),"rollout":\#(rollout),
-              "updatedAt":"2026-10-30T09:50:00Z","evidenceAt":"2026-10-30T10:00:00Z","stale":false
+              "updatedAt":"2026-10-30T09:50:00Z","evidenceAt":"2026-10-30T10:00:00Z","stale":false\#(extra)
             }
             """#
         }
         let pending = "pending"
         let items: [String] = empty ? [] : [
+            item(16, "Synthetic iPhone test", taskID: nil, worker: "CopilotLocal", priority: "normal", area: "iPhone",
+                 tone: "needs_dan", headline: "Ready for your test.", action: "Try it on your iPhone.",
+                 steps: stepList(Array(repeating: "complete", count: 5) + [pending, pending]),
+                 extra: #","awaitingTest":true,"test":{"revision":"synthetic-1","try":"Open the synthetic page.","expect":"It shows the synthetic result.","build":null}"#),
             item(10, "Synthetic decision", taskID: "22", worker: "Codex", priority: "high", area: "Backend",
                  tone: "needs_dan", headline: "The agent stopped without a pull request.",
                  action: "Decide whether to retry or close it.",
@@ -282,16 +293,20 @@ enum JarvisFactoryFixtureScenario {
                  pr: #"{"number":17,"url":"https://github.com/example/example/pull/17","draft":false,"checks":"passing"}"#,
                  rollout: #"{"status":"verified","basis":"exact","sha":"abcdef0000000000000000000000000000000000","detail":"Live in production."}"#),
         ]
-        let counts = empty ? (0, 0, 0, 0) : (1, 4, 2, 1)
+        let counts = empty ? (0, 0, 0, 0) : (2, 4, 2, 1)
+        let tests = empty ? 0 : 1
         return #"""
         {
-          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests"},
+          "method":"GET","path":"/api/factory/overview","query":{"project":"7","include":"tests","verdicts":"1"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","repo":"example/example"},
             "generatedAt":"2026-10-30T10:00:00Z","reconciledAt":"2026-10-30T10:00:00Z","reason":"reconcile",
             "stale":false,"doneWindowHours":48,
             "counts":{"needsDan":\#(counts.0),"working":\#(counts.1),"queued":\#(counts.2),"done":\#(counts.3),
-                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3),"awaitingTest":0},
+                      "total":\#(counts.0 + counts.1 + counts.2 + counts.3),"awaitingTest":\#(tests)},
+            "testDevices":{"iphone":\#(tests),"windows":0,"watch":0,"backend":0,"other":0},
+            "workingStages":{"coding":\#(tests),"checks":\#(tests),"review":\#(tests),"release":\#(tests),"other":0},
+            "workingFailing":{"coding":0,"checks":0,"review":0,"release":0,"other":0},
             "items":[\#(items.joined(separator: ","))],
             "truncated":false,"drift":[]
           }}
@@ -533,6 +548,24 @@ private struct TaskHistoryFixtureTransport: HTTPTransport {
             let interaction: [String: Any] = [
                 "method": "POST", "path": request.url.path,
                 "response": ["statusCode": 200, "body": ["status": "accepted"]],
+            ]
+            let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
+            return try await FixtureTransport(scenario: scenario).send(request)
+        }
+        if request.method == .post, request.url.path.hasPrefix("/api/factory/issues/"),
+           request.url.path.hasSuffix("/verdict") {
+            // The receipt echoes the request, as the service does for a saved verdict.
+            guard let body = request.body,
+                  let sent = try JSONSerialization.jsonObject(with: body) as? [String: Any],
+                  let issue = Int(request.url.deletingLastPathComponent().lastPathComponent) else {
+                throw FixtureTransportError.requestMismatch
+            }
+            let interaction: [String: Any] = [
+                "method": "POST", "path": request.url.path,
+                "response": ["statusCode": 200, "body": [
+                    "requestId": sent["requestId"] ?? "", "verdict": sent["verdict"] ?? "",
+                    "issue": issue, "project": sent["project"] ?? "",
+                ]],
             ]
             let scenario = try JSONSerialization.data(withJSONObject: ["version": 1, "interactions": [interaction]])
             return try await FixtureTransport(scenario: scenario).send(request)

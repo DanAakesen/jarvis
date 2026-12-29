@@ -1,31 +1,31 @@
 # iPhone: Software Factory
 
-The Factory on iPhone, reached from More. The phone shows Foundry tasks only: nothing about agents running on the PC. Every task has an issue and, once the agent has pushed, a pull request, so numbers and links to both are always there. The tabs are in the floating bar over the navigation, where the thumb reaches; the list scrolls behind it. The header keeps the title and how fresh the data is. The four tabs fit without scrolling; the folder button at the end of the bar picks the project.
+The Factory on iPhone, reached from More (#2946). Dan approved this design in December 2026. It replaces the earlier Floor and task list. Board, Tasks and Releases keep their own card (`ScreenPhoneFactoryBoard`).
 
-- **Floor:** four figures (on the line, needs you, merged today, cost today), then the agent chips (All, codex, copilot). Needs you is on top, then the running tasks, furthest along first. A row has the issue number, the title, the agent, the pull request and what is happening now. The line of stages and the status are not on the rows: they show when a task is opened (Dan, 2026-12-09: "Show it only when a task is opened"), so the Floor needs nothing more than the task list gives today. The round button makes a new task.
-- **A running task, opened in place:** the line with step names, agent, running time, tokens and cost, the branch, what it is doing now, the last events with "All", a field to steer it, Pause, Stop and the issue on GitHub. More holds the rest of today's task page: the request, Resume, Recover, Continue, details (model, reasoning, created, started, attempts), usage rows, disk, files it made, and the Live Activity switch.
-- **A task that needs you, opened in place:** the pull request and its base branch, checks, open review threads, the changed files with "All changes", then Merge, Reviews and Open PR. A failed check shows "Log" and "Run again" on its row, as today.
+## All projects
 
-## What the phone gets today (checked in the code, 2026-12-09)
+- One card per project: name, decisions ("2 need you", red), failing items ("2 items with failing checks") and how old the figures are.
+- The test count, large and blue, beside one line per device (iPhone, Windows, Backend, Watch, Other) with a bar against the largest. The count and each line open the project's tests, a line filtered to its device.
+- The two newest tests. Each opens that item.
+- The queue: Queued, then Coding, Checks, Review and Release as columns (red is the part with failing checks), then Done 48 h.
+- Projects with nothing open are one quiet list, "Nothing open". A project whose figures are not confirmed keeps its card and says so.
 
-- **Task list** `GET /factory/tasks` (`FactoryTaskRecord`, FactoryModels.swift): issueNumber, title, request, agent (codex or copilot), state, activity (the "doing now" line), attemptCount, branch, pullRequest (number, url, state), checks (pending, passed, failed), usageSummary (inputTokens, outputTokens, costDkk), startedAt, finishedAt, modelOverride, reasoningOverride.
-- **Task detail** `GET /factory/tasks/:id`: the same plus events (type, summary, source runner, backend, github or dan, time) and usage rows (source, metric, quantity, cost). The timeline is these events; a steer is an event from "dan". `GET /factory/tasks/:id/events` streams them live.
-- **Delivery status** `GET /factory/tasks/:id/status` (`FactoryDeliverySummary`): flowStages (the line: Queued, Coding, PR open, then Checks, Review and Merge queue only when the repository uses them, Merged), headline, explanation, baseBranch, rulesVerified, pullRequest with headSha and checkRuns (name, state, conclusion, run id), deployment status, canMerge, canRerun.
-- **Pull request** `GET /factory/tasks/:id/pull-request?view=diff|reviews|log`: changed files with path, status, additions and deletions; review threads with resolved state; the log of a failed run. Today's app shows these as plain text; the fields are there to draw them.
-- **Actions:** steer, pause, resume, cancel, recover (`/controls`), retry, merge and rerun with the head it was shown (`/pull-request-actions`), new task (project, title, request, agent, model, reasoning).
-- **Board** `GET /factory/board`: six columns; a card has the issue (number, title, labels, blockedBy, worker), the pull request (number, draft, checks) and the task (state, agent, activity, startedAt).
-- **Releases** `GET /factory/projects/:id/releases`: releases (version, sha, status, times), pull requests, workflow runs, deployments and commits.
+## One project
 
-Drawn from it: everything on these phones. The four figures are counted from the task list; "Running 14 min" is from startedAt; "8 s ago" is the time of the last event; tokens are input plus output.
+- The queue by stage, then groups: Needs you, To test, Working, Queued, Done 48 h. Needs you and To test are open.
+- To test has device chips ("All 33", "iPhone 16").
+- A row: device tile, title (two lines), then device, number, where it stands and age. A working row has four stage dots.
+- Swipe a test right to Approve, left to Failed. Nothing rests open.
+- An opened test: number and title, device, "Ready for your test", the path to the test when there is a pull request, **Try** and **Expect**, what Dan wrote after a failed test, facts, then **Approve**, **Failed**, **Open** and one line saying what Approve does.
+- **Failed** opens a sheet: reason chips, an optional private note, **Send back**. A note over the service limit is shown, never cut.
+- Approve shows a green "Approved" for a moment. Every verdict waits five seconds with **Undo**, and is sent at once when Dan leaves.
+- A verdict that was not saved puts the test back: "Not saved, try again". A changed revision says "Changed, check again".
+- Offline disables Approve and Failed. An item without a test revision says it cannot be answered yet.
 
-## Needs backend work
+## Words
 
-- **The line, the headline and "Ready to merge" on every row of the Floor.** flowStages, headline and canMerge come from the status call, which is one request per task and asks GitHub each time. The list has only state, checks and the pull request. Either the list carries these three fields, or the Floor draws a shorter line (Queued, Coding, PR open, Merged) from what the list has.
-- **The name of the failed check on a row** ("unit-backend failed") is in checkRuns of the same status call.
-- **"Cost today".** The list has cost per task, not per day; the figure here is the sum for tasks that ran today.
+Approve records an OK on the tested revision only. It never says closed or done; "Approved, waiting to merge" is used only when a merge is pending.
 
-Removed: the "This PC" chip, rows for Claude, Codex, the Copilot app and T3 on the PC, the Agents figure, queue position, "waiting 18 min" and when the checks finished (none of them are in the data).
-
-Guesses, not from Dan: Needs you above the running tasks; the short step names "Queue" and "PR open"; calling Cancel "Stop"; the project as the bar's button and the agent as chips; what sits behind More; a step the repository does not use is left out of the line but keeps its place, so lines compare down the list.
+Guesses, not from Dan: the "need you" tag on a card (the drawing had no decisions); the facts beyond Pull request, Checks and Updated; "Open task" and "PR" under the three buttons.
 
 All content is made up.

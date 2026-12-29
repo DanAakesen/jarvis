@@ -1,5 +1,6 @@
 import JarvisCore
 import SwiftUI
+import UIKit
 
 enum JarvisFactoryMetrics {
     static let multilineMinimumLines = 4
@@ -123,10 +124,15 @@ struct JarvisFactoryArea: View {
     @State private var expandedReleaseID: String?
     @State private var releaseTab = FactoryReleaseTab.releases
     @State private var newTaskOpen = false
+    @State private var settlingIssue: Int?
+    @State private var failing: FactoryFailingItem?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var draft = FactoryNewTaskModel()
     @EnvironmentObject private var navigation: JarvisNavigationModel
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
+    private var verdicts: FactoryVerdictStore { store.verdicts }
+    private var isOnline: Bool { connection != .offline && !store.isOffline }
     private var projectID: String? { store.context.projectID }
     private var segment: FactorySegment { store.context.segment }
     private var isReleases: Bool { projectID != nil && segment == .releases }
@@ -218,6 +224,7 @@ struct JarvisFactoryArea: View {
                 newTaskOpen: newTaskOpen,
                 canWrite: canWrite,
                 freshness: freshness,
+                verdicts: verdicts,
                 draft: draft,
                 showProjects: showProjects,
                 openNewTask: openNewTask,
@@ -231,8 +238,11 @@ struct JarvisFactoryArea: View {
             if scenePhase != .background { await store.open(client: client) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
+            failing = nil
+            settlingIssue = nil
             Task { await store.open(client: client) }
         }
+        .sheet(item: $failing) { item in failedSheet(item) }
         .task(id: navigation.requestedFactoryTaskID) {
             guard let taskID = navigation.requestedFactoryTaskID else { return }
             searching = false
@@ -256,6 +266,7 @@ struct JarvisFactoryArea: View {
             if scenePhase != .background { await watchBoardUpdates() }
         }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .background { sendPendingVerdicts() }
             guard phase == .background, liveUpdatesEnabled else { return }
             streamConnected = false
             connection = .reconnecting
@@ -263,8 +274,14 @@ struct JarvisFactoryArea: View {
             for project in store.projects { changedReleases.insert(project.id) }
         }
         .task(id: previewKey) { applyPreviewState() }
-        .onDisappear { contentRequest = UUID() }
-        .onChange(of: store.context.projectID) { _, _ in expandedReleaseID = nil }
+        .onDisappear {
+            contentRequest = UUID()
+            sendPendingVerdicts()
+        }
+        .onChange(of: store.context.projectID) { _, _ in
+            expandedReleaseID = nil
+            settlingIssue = nil
+        }
     }
 
     // MARK: - Content
@@ -349,15 +366,66 @@ struct JarvisFactoryArea: View {
     }
 
     private var projectList: some View {
-        scrollingPage { _ in
-            ForEach(store.projects) { item in
-                FactoryProjectCard(project: item, feed: store.feeds[item.id], language: language) {
-                    searching = false
-                    searchText = ""
-                    store.openProject(item.id)
+        let quiet = store.projects.filter { isQuiet($0.id) }
+        return scrollingPage { _ in
+            ForEach(store.projects.filter { !isQuiet($0.id) }) { item in
+                FactoryProjectCard(
+                    project: item, report: shownReport(item.id), state: store.feeds[item.id]?.state ?? .loading,
+                    checkedAt: store.feeds[item.id]?.checkedAt, language: language,
+                    onOpen: { openProject(item.id) },
+                    onOpenTests: { device, issue in openTests(item.id, device: device, issue: issue) }
+                )
+            }
+            if !quiet.isEmpty { quietProjects(quiet) }
+        }
+    }
+
+    /// Only a confirmed report with nothing open counts as quiet; anything else keeps its card and its age.
+    private func isQuiet(_ id: String) -> Bool {
+        store.feeds[id]?.state == .current && shownReport(id)?.openCount == 0
+    }
+
+    private func quietProjects(_ projects: [FactoryProject]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            JarvisGroupHeading(title: "Nothing open", count: projects.count)
+            JarvisPanel(isFlush: true) {
+                ForEach(Array(projects.enumerated()), id: \.element.id) { index, project in
+                    if index > 0 { JarvisDivider() }
+                    JarvisRowButton(identifier: "factory.project.\(project.id)") {
+                        openProject(project.id)
+                    } content: {
+                        HStack(spacing: theme.spacing.small) {
+                            Text(project.name)
+                                .jarvisType(.subheading)
+                                .multilineTextAlignment(.leading)
+                            Spacer(minLength: theme.spacing.small)
+                            Image(systemName: JarvisFactoryGlyph.chevronRight)
+                                .font(JarvisFont.font(size: 12, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, theme.spacing.medium)
+                    }
                 }
             }
         }
+    }
+
+    /// The report with verdicts that wait, send or are saved taken out; an approval being shown stays for a moment.
+    private func shownReport(_ id: String) -> FactoryOverview? {
+        store.feeds[id]?.report?.answering(
+            verdicts.entries.filter { !($0.projectID == projectID && $0.issue == settlingIssue) })
+    }
+
+    private func openProject(_ id: String) {
+        searching = false
+        searchText = ""
+        store.openProject(id)
+    }
+
+    private func openTests(_ id: String, device: FactoryDevice?, issue: Int?) {
+        openProject(id)
+        store.context.openTests(id, device: device, issue: issue)
+        scrollTarget = issue.map(FactoryOverviewView.anchor(issue:)) ?? FactoryOverviewView.anchor(.test)
     }
 
     private func projectContent(_ project: FactoryProject) -> some View {
@@ -433,11 +501,20 @@ struct JarvisFactoryArea: View {
         if segment == .floor {
             FactoryOverviewView(
                 feed: feed,
+                report: shownReport(project.id),
                 expandedGroups: $store.context.expandedGroups,
                 expandedIssue: $store.context.expandedIssue,
+                testDevice: $store.context.testDevice,
                 focus: store.context.focus,
                 searchText: searchText,
                 copy: copy,
+                verdicts: FactoryVerdictActions(
+                    isOnline: isOnline,
+                    entry: { verdicts.entry(project: project.id, issue: $0) },
+                    settling: settlingIssue,
+                    approve: { approve($0) },
+                    fail: { fail($0) }
+                ),
                 onOpenTask: showTask,
                 onNewTask: openNewTask,
                 onClearSearch: clearFilters,
@@ -560,6 +637,77 @@ struct JarvisFactoryArea: View {
     }
 
     // MARK: - Actions
+
+    private func approve(_ item: FactoryOverviewItem) {
+        guard let projectID,
+              verdicts.record(.approved, on: item, project: projectID, isOnline: isOnline) else { return }
+        // The opened card shows "Approved" for a moment before the row leaves the list.
+        guard !reduceMotion, store.context.expandedIssue == item.issue.number else { return }
+        let issue = item.issue.number
+        settlingIssue = issue
+        Task {
+            try? await Task.sleep(for: .milliseconds(600))
+            guard settlingIssue == issue else { return }
+            settlingIssue = nil
+            if store.context.expandedIssue == issue { store.context.expandedIssue = nil }
+        }
+    }
+
+    private func fail(_ item: FactoryOverviewItem) {
+        guard let projectID, item.canAnswer, let revision = item.test?.revision else { return }
+        guard isOnline else {
+            verdicts.record(.failed, on: item, project: projectID, isOnline: false)
+            return
+        }
+        failing = FactoryFailingItem(
+            project: projectID, issue: item.issue.number, revision: revision,
+            title: JarvisHomeDelivery.headline(item.issue.title))
+    }
+
+    private func failedSheet(_ target: FactoryFailingItem) -> some View {
+        FactoryFailedSheet(
+            title: target.title,
+            initial: verdicts.draft(project: target.project, issue: target.issue),
+            isOnline: isOnline,
+            onChange: { verdicts.keep($0, project: target.project, issue: target.issue) },
+            onSend: { sendBack(target, draft: $0) },
+            onClose: { failing = nil }
+        )
+    }
+
+    /// The verdict belongs to the revision the sheet was opened on; a newer one is checked again first.
+    private func sendBack(_ target: FactoryFailingItem, draft: FactoryFailureDraft) {
+        let current = store.feeds[target.project]?.report?.items.first { $0.issue.number == target.issue }
+        guard let current, current.canAnswer, current.test?.revision == target.revision else {
+            verdicts.keep(draft, project: target.project, issue: target.issue)
+            verdicts.changedUnderfoot()
+            failing = nil
+            return
+        }
+        guard verdicts.record(.failed, on: current, project: target.project, draft: draft, isOnline: isOnline)
+        else { return }
+        failing = nil
+        if store.context.expandedIssue == target.issue { store.context.expandedIssue = nil }
+    }
+
+    /// Leaving the Factory or the app sends what still waits, with a little background time to finish.
+    private func sendPendingVerdicts() {
+        let pending = verdicts
+        guard pending.entries.contains(where: { $0.phase == .holding || $0.phase == .sending }) else { return }
+        var background = UIBackgroundTaskIdentifier.invalid
+        background = UIApplication.shared.beginBackgroundTask(withName: "factory.verdict") {
+            UIApplication.shared.endBackgroundTask(background)
+            background = .invalid
+        }
+        pending.flush()
+        Task {
+            await pending.waitForSends()
+            if background != .invalid {
+                UIApplication.shared.endBackgroundTask(background)
+                background = .invalid
+            }
+        }
+    }
 
     private func showProjects() {
         searching = false
@@ -747,6 +895,7 @@ private struct FactoryHeader: View {
     let newTaskOpen: Bool
     let canWrite: Bool
     let freshness: (state: JarvisFreshnessState, text: String)?
+    let verdicts: FactoryVerdictStore
     @ObservedObject var draft: FactoryNewTaskModel
     let showProjects: () -> Void
     let openNewTask: () -> Void
@@ -788,9 +937,11 @@ private struct FactoryHeader: View {
     private var bottom: some View {
         VStack(alignment: .trailing, spacing: theme.spacing.small) {
             if newTaskOpen {
+                toast
                 FactoryNewTaskBar(
                     draft: draft, copy: copy, projects: projects, onCancel: cancelNewTask, onCreate: createTask)
             } else if searching {
+                toast
                 JarvisSearchBar(
                     text: $searchText,
                     placeholder: copy.text(segment == .releases ? .searchReleases : .search),
@@ -801,16 +952,20 @@ private struct FactoryHeader: View {
                 )
                 .padding(.horizontal, theme.spacing.xSmall)
             } else {
-                JarvisIconButton(
-                    title: copy.text(.newTask),
-                    systemImage: JarvisFactoryGlyph.plus,
-                    identifier: "factory.plus",
-                    isDisabled: !canWrite,
-                    isPrimary: true,
-                    isFloating: true,
-                    action: openNewTask
-                )
-                .padding(.trailing, theme.spacing.large)
+                HStack(alignment: .bottom, spacing: theme.spacing.small) {
+                    toast
+                    Spacer(minLength: 0)
+                    JarvisIconButton(
+                        title: copy.text(.newTask),
+                        systemImage: JarvisFactoryGlyph.plus,
+                        identifier: "factory.plus",
+                        isDisabled: !canWrite,
+                        isPrimary: true,
+                        isFloating: true,
+                        action: openNewTask
+                    )
+                }
+                .padding(.horizontal, theme.spacing.large)
                 if project == nil {
                     JarvisFloatingBar(isHug: true, hasContent: false) { EmptyView() }
                 } else {
@@ -819,6 +974,22 @@ private struct FactoryHeader: View {
             }
         }
         .padding(.bottom, theme.spacing.small)
+    }
+
+    /// What just happened to a verdict, with Undo while it still waits.
+    @ViewBuilder
+    private var toast: some View {
+        if let notice = verdicts.notice {
+            let undo: (() -> Void)? = notice.undoID.map { id in { verdicts.undo(id) } }
+            JarvisToast(
+                text: notice.text,
+                actionTitle: undo == nil ? nil : "Undo",
+                action: undo,
+                countdown: undo == nil ? nil : 5
+            )
+            .id(notice.id)
+            .accessibilityIdentifier("factory.verdict.toast")
+        }
     }
 
     private var projectBar: some View {
