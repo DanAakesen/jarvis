@@ -670,9 +670,10 @@ final class JarvisMailStoreTests: XCTestCase {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"]), Message(id: "m2", labels: ["INBOX"])])
         await gmail.add("t2", [Message(id: "m3", labels: ["INBOX"])])
-        for id in ["m1", "m2", "m3"] {
+        for id in ["m1", "m3"] {
             await gmail.setLayout(#"<img data-jarvis-src="https://images.example.test/\#(id).png">"#, of: id)
         }
+        await gmail.setLayout(jarvisMailReceiptFixture, of: "m2")
         let store = await connected(gmail)
         await store.reload()
         await store.search("Subject")
@@ -686,6 +687,9 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNil(store.requestPresentation(of: older), "a collapsed message never asks")
         await store.requestPresentation(of: latest)?.value
         XCTAssertNil(store.requestPresentation(of: latest), "asked once")
+        let page = JarvisMailDocument.page(try XCTUnwrap(store.presentations["m2"]?.html))
+        XCTAssertEqual(page.components(separatedBy: #" src="https://images.example.test/"#).count, 4,
+                       "opening is enough: the three pictures are live")
         XCTAssertNil(store.presentations["m1"])
         XCTAssertNil(store.presentations["m3"])
 
