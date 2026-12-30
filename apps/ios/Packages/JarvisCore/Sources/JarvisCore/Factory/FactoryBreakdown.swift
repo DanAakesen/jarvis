@@ -45,7 +45,19 @@ public enum FactoryStage: String, CaseIterable, Identifiable, Sendable {
 }
 
 public extension FactoryOverviewItem {
-    var device: FactoryDevice { FactoryDevice(area: area?.name) }
+    /// Every device the test has to be tried on, each once (#2970). Without the server's keys it is the area's one.
+    var devices: [FactoryDevice] {
+        let keys = Set((testDeviceKeys ?? []).compactMap(FactoryDevice.init(rawValue:)))
+        return keys.isEmpty ? [FactoryDevice(area: area?.name)] : FactoryDevice.allCases.filter(keys.contains)
+    }
+
+    /// The one glyph a row draws: the area's device when it is among them.
+    var device: FactoryDevice {
+        let own = FactoryDevice(area: area?.name)
+        return devices.contains(own) ? own : devices[0]
+    }
+
+    var deviceLabel: String { devices.map(\.label).joined(separator: " + ") }
 
     var stage: FactoryStage {
         switch activeStep?.id {
@@ -152,13 +164,23 @@ public extension FactoryOverviewItem {
 
 public extension FactoryOverview {
     /// Tests per device: the server's count before the list was cut, else the listed ones when none are left out.
+    /// A test for several devices counts under each, so these can add up to more than the tests.
     var deviceCounts: [FactoryDevice: Int]? {
         if let counts = testDevices {
             return [.iphone: counts.iphone, .windows: counts.windows, .watch: counts.watch,
                     .backend: counts.backend, .other: counts.other]
         }
         guard unlisted(of: .test) == 0 else { return nil }
-        return Dictionary(grouping: items(in: .test), by: \.device).mapValues(\.count)
+        return items(in: .test).reduce(into: [:]) { counts, item in
+            for device in item.devices { counts[device, default: 0] += 1 }
+        }
+    }
+
+    /// Tests the cut list leaves out of what the device filter shows.
+    func unlistedTests(on device: FactoryDevice?) -> Int {
+        guard let device else { return unlisted(of: .test) }
+        let listed = items(in: .test).filter { $0.devices.contains(device) }.count
+        return max((deviceCounts?[device] ?? 0) - listed, 0)
     }
 
     var stageCounts: [FactoryStage: Int]? {

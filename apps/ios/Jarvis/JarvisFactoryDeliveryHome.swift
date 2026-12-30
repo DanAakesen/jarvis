@@ -26,7 +26,7 @@ enum FactoryDeliveryLoader {
             },
             overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-                    .factory, scope: "overview:\(projectID)"
+                    .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID)
                 ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
                 return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
             },

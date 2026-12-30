@@ -570,16 +570,19 @@ extension JarvisClient {
     func conditionalGet<Value: Sendable>(
         path: [String],
         queryItems: [URLQueryItem] = [],
+        headers: [String: String] = [:],
         validator: String?,
         accept: String = "application/json",
         timeout: Duration? = nil,
         parse: (HTTPResponse) throws -> Value
     ) async throws -> JarvisFetchResult<Value> {
+        var headers = headers
+        if let validator { headers["If-None-Match"] = validator }
         let response = try await performAuthenticatedRequest(
             method: .get,
             path: path,
             queryItems: queryItems,
-            headers: validator.map { ["If-None-Match": $0] } ?? [:],
+            headers: headers,
             idempotent: true,
             additionalSuccessStatuses: [304],
             accept: accept,

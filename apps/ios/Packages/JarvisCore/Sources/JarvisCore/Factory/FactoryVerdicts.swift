@@ -593,12 +593,14 @@ public extension FactoryOverview {
             }) else { continue }
             let item = result.items.remove(at: index)
             result.counts.tests = max((result.counts.tests ?? 0) - 1, 0)
-            switch item.device {
-            case .iphone: result.testDevices?.iphone -= 1
-            case .windows: result.testDevices?.windows -= 1
-            case .watch: result.testDevices?.watch -= 1
-            case .backend: result.testDevices?.backend -= 1
-            case .other: result.testDevices?.other -= 1
+            for device in item.devices {
+                switch device {
+                case .iphone: result.testDevices?.iphone -= 1
+                case .windows: result.testDevices?.windows -= 1
+                case .watch: result.testDevices?.watch -= 1
+                case .backend: result.testDevices?.backend -= 1
+                case .other: result.testDevices?.other -= 1
+                }
             }
         }
         return result

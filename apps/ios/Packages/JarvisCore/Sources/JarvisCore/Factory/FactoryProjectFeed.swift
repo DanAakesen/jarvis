@@ -177,7 +177,8 @@ public extension FactoryOverviewItem {
         let text = search.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return true }
         if text.hasPrefix("#") { return Int(text.dropFirst()) == issue.number }
-        return issue.title.localizedCaseInsensitiveContains(text) || device.label.localizedCaseInsensitiveContains(text)
+        return issue.title.localizedCaseInsensitiveContains(text)
+            || devices.contains { $0.label.localizedCaseInsensitiveContains(text) }
     }
 }
 

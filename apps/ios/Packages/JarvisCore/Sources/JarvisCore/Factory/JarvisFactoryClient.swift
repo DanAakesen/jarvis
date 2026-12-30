@@ -57,6 +57,8 @@ public final class JarvisFactoryClient: Sendable {
                 URLQueryItem(name: "project", value: projectId), URLQueryItem(name: "include", value: "tests"),
                 URLQueryItem(name: "verdicts", value: "1"),
             ],
+            // Asks for every device a test must be tried on (#2970); older servers ignore it.
+            headers: ["X-Jarvis-Test-Devices": "1"],
             validator: validator
         ) { try Self.parseOverview($0, projectId: projectId) }
         // Dan's feedback is not kept on disk, so a "not modified" answer could not give it back.
@@ -65,6 +67,9 @@ public final class JarvisFactoryClient: Sendable {
         }
         return result
     }
+
+    /// One cache entry per representation, so a copy read without the device keys is never revalidated as current.
+    public static func overviewCacheScope(_ projectId: String) -> String { "overview-devices:\(projectId)" }
 
     static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
         guard response.statusCode == 200,

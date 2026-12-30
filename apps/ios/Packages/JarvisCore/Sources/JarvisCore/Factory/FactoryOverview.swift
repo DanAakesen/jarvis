@@ -222,13 +222,16 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
     public let test: Test?
     /// "approved" or "failed" once Dan answered; a value this app does not know is ignored.
     public let testVerdict: String?
+    /// Sent with `X-Jarvis-Test-Devices: 1`: every device this test has to be tried on (#2970).
+    public let testDeviceKeys: [String]?
     public internal(set) var testFeedback: Feedback?
     /// Set on the copy kept on disk when the server sent feedback that was not stored.
     public internal(set) var feedbackWithheld: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case issue, taskId, worker, priority, area, milestone, phase, tone, headline, action, steps, pr, rollout
-        case updatedAt, evidenceAt, stale, awaitingTest, test, testVerdict, testFeedback, feedbackWithheld
+        case updatedAt, evidenceAt, stale, awaitingTest, test, testVerdict, testDeviceKeys, testFeedback
+        case feedbackWithheld
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -252,6 +255,7 @@ public struct FactoryOverviewItem: Codable, Equatable, Identifiable, Sendable {
         try values.encodeIfPresent(awaitingTest, forKey: .awaitingTest)
         try values.encodeIfPresent(test, forKey: .test)
         try values.encodeIfPresent(testVerdict, forKey: .testVerdict)
+        try values.encodeIfPresent(testDeviceKeys, forKey: .testDeviceKeys)
         try values.encodeIfPresent(testFeedback == nil ? feedbackWithheld : true, forKey: .feedbackWithheld)
     }
 

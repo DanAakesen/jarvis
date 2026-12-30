@@ -85,7 +85,7 @@ struct FactoryDeliveryRow: View {
     }
 
     private func meta(now: Date) -> AttributedString {
-        var line = AttributedString("\(item.device.label) \u{B7} #\(String(item.issue.number))")
+        var line = AttributedString("\(item.deviceLabel) \u{B7} #\(String(item.issue.number))")
         func add(_ text: String, colour: Color? = nil) {
             var part = AttributedString(" \u{B7} \(text)")
             if let colour { part.foregroundColor = colour }
@@ -178,7 +178,7 @@ struct FactoryOpenedItem: View {
     private var standing: some View {
         let word = standingWord
         return HStack(spacing: theme.spacing.small) {
-            JarvisInlineTag(title: item.device.label)
+            JarvisInlineTag(title: item.deviceLabel)
             Spacer(minLength: theme.spacing.small)
             Text(word.text)
                 .font(JarvisFont.font(size: 12.5, weight: .semibold))

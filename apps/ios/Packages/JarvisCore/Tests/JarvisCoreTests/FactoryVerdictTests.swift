@@ -146,6 +146,8 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertNil(validator, "A 304 could not give the note back")
         let url = try await transport.requests.first.map { $0.url.query() ?? "" }
         XCTAssertEqual(url, "project=1&include=tests&verdicts=1")
+        let asked = await transport.requests.first?.headers
+        XCTAssertEqual(asked?["X-Jarvis-Test-Devices"], "1")
         XCTAssertEqual(overview.items[0].currentFeedback?.reasons, [.crashes])
         XCTAssertEqual(overview.items[0].currentFeedback?.note, note)
 
@@ -160,6 +162,85 @@ final class FactoryVerdictTests: XCTestCase {
             "testVerdict": "failed", "testFeedback": ["reasons": ["crashes"]],
         ])])
         XCTAssertNil(retest.items[0].currentFeedback)
+    }
+
+    // MARK: Shared tests (#2970)
+
+    /// Shared iPhone and Watch (1), Watch only (2), Windows only (3) and no device (4).
+    private func sharedTests(serverCounts: Bool = true) throws -> FactoryOverview {
+        let devices = ["iphone": 1, "windows": 1, "watch": 2, "backend": 0, "other": 1]
+        return try report([
+            item(1, extra: ["testDeviceKeys": ["watch", "iphone", "watch"]]),
+            item(2, area: "watch", extra: ["testDeviceKeys": ["watch"]]),
+            item(3, area: "windows", extra: ["testDeviceKeys": ["windows"]]),
+            item(4, area: nil),
+        ], extra: serverCounts ? ["testDevices": devices] : [:])
+    }
+
+    private func listed(_ value: FactoryOverview, on device: FactoryDevice) -> [Int] {
+        value.items(in: .test).filter { $0.devices.contains(device) }.map(\.id).sorted()
+    }
+
+    func testASharedTestIsUnderEachOfItsDevicesAndOnceInAll() throws {
+        for value in [try sharedTests(), try sharedTests(serverCounts: false)] {
+            XCTAssertEqual(value.count(of: .test), 4)
+            XCTAssertEqual(value.items(in: .test).map(\.id).sorted(), [1, 2, 3, 4])
+            XCTAssertEqual(value.deviceCounts?.filter { $0.value > 0 }, [.iphone: 1, .watch: 2, .windows: 1, .other: 1])
+            XCTAssertEqual(listed(value, on: .iphone), [1])
+            XCTAssertEqual(listed(value, on: .watch), [1, 2])
+            XCTAssertEqual(listed(value, on: .windows), [3])
+            XCTAssertEqual(listed(value, on: .other), [4])
+        }
+        let shared = try XCTUnwrap(sharedTests().items.first { $0.id == 1 })
+        XCTAssertEqual(shared.deviceLabel, "iPhone + Watch")
+        XCTAssertTrue(shared.matches("iphone") && shared.matches("watch"))
+
+        // Without keys, or with only ones this app does not know, the area decides as before.
+        let old = try report([item(1), item(2, area: "watch", extra: ["testDeviceKeys": ["ipad"]])])
+        XCTAssertEqual(old.deviceCounts, [.iphone: 1, .watch: 1])
+
+        // A cut list says what each filter leaves out.
+        let cut = try report(
+            [item(1, extra: ["testDeviceKeys": ["iphone", "watch"]])], truncated: true,
+            counts: ["needsDan": 5, "working": 0, "queued": 0, "done": 0, "total": 5, "awaitingTest": 5],
+            extra: ["testDevices": ["iphone": 3, "windows": 1, "watch": 4, "backend": 0, "other": 0]])
+        XCTAssertEqual([cut.unlistedTests(on: .iphone), cut.unlistedTests(on: .watch), cut.unlistedTests(on: nil)],
+                       [2, 3, 4])
+    }
+
+    func testOneVerdictOnASharedTestLeavesEachOfItsDevicesOnce() async throws {
+        for verdict in [FactoryVerdict.approved, .failed] {
+            let sender = FakeVerdictSender()
+            let storage = FactoryMemoryVerdictStorage()
+            let outbox = store(sender, storage: storage)
+            let value = try sharedTests()
+            // The copy kept on disk has the devices too, so an offline restart counts the same.
+            let kept = try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(value))
+            XCTAssertEqual(kept.items.map(\.devices), value.items.map(\.devices))
+            let shared = try XCTUnwrap(kept.items.first { $0.id == 1 })
+            let draft = verdict == .failed ? FactoryFailureDraft(reasons: [.crashes]) : nil
+            XCTAssertTrue(outbox.record(verdict, on: shared, project: "1", draft: draft, isOnline: true))
+            XCTAssertFalse(outbox.record(verdict, on: shared, project: "1", draft: draft, isOnline: true))
+
+            let restarted = store(nil, storage: storage)
+            for entries in [outbox.entries, restarted.entries] {
+                let hidden = kept.answering(entries)
+                XCTAssertEqual(hidden.count(of: .test), 3)
+                XCTAssertEqual(hidden.deviceCounts, [.iphone: 0, .watch: 1, .windows: 1, .backend: 0, .other: 1])
+                XCTAssertEqual(hidden.answering(entries), hidden, "Applied again, nothing more comes off")
+            }
+
+            outbox.flush()
+            await outbox.waitForSends()
+            await eventually { outbox.entries.first?.phase == .saved }
+            let sent = await sender.sent
+            XCTAssertEqual(sent.map(\.issue), [1], "One verdict for the issue, whatever the device")
+            // Once the server's report has it as answered, its counts stand as sent.
+            let fresh = try report(
+                [item(1, tone: "queued", extra: ["testVerdict": verdict.rawValue]), item(2, area: "watch")],
+                extra: ["testDevices": ["iphone": 0, "windows": 0, "watch": 1, "backend": 0, "other": 0]])
+            XCTAssertEqual(fresh.answering(outbox.entries), fresh)
+        }
     }
 
     // MARK: Request
