@@ -95,11 +95,18 @@ extension JarvisMailStore {
         }
         // The same Gmail draft edited from Drafts holds newer text than this reply.
         if let draftId = next.draftId, !next.hasUnsavedText, let other = composing(draftId) { next = other }
+        next = readAfresh(next)
         heldComposers[heldKey(next)] = next
         let read = present(next)
         // Reply all and Forward need the server's recipients and copied content before Dan can check them.
         if mode != .reply && next.draftId == nil { Task { [next] in await next.save(force: true) } }
-        if suggest { Task { [next] in await next.suggest() } }
+        // After the draft has been read, so a suggestion never stands in for Gmail's text.
+        if suggest {
+            Task { [next] in
+                _ = await read?.value
+                await next.suggest()
+            }
+        }
         if let read {
             let run = generation
             let composed = next
@@ -131,10 +138,21 @@ extension JarvisMailStore {
     public func openDraft(_ draftId: String) {
         guard let adapter, allowCompose() else { return }
         let key = "draft:\(draftId)"
-        let next = composing(draftId) ?? held(key) ?? watched(JarvisMailComposer(
+        let next = composing(draftId) ?? held(key).map(readAfresh) ?? watched(JarvisMailComposer(
             key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts, draftId: draftId))
         heldComposers[heldKey(next)] = next
         present(next)
+    }
+
+    /// A compose holding nothing Gmail lacks is read again from scratch, so a copy from before a change in Gmail is
+    /// never shown. One still attaching or sending is kept.
+    private func readAfresh(_ kept: JarvisMailComposer) -> JarvisMailComposer {
+        guard let adapter, let draftId = kept.draftId, !kept.hasUnsavedText, kept.uploading == 0,
+              !watchedSends.values.contains(where: { $0 === kept }) else { return kept }
+        kept.retire()
+        return watched(JarvisMailComposer(
+            key: kept.key, mode: kept.mode, adapter: adapter, drafts: drafts, threadId: kept.threadId,
+            messageId: kept.messageId, sourceRevision: kept.sourceRevision, quote: kept.quote, draftId: draftId))
     }
 
     /// The compose that already has this Gmail draft's text Gmail does not, however it was opened.

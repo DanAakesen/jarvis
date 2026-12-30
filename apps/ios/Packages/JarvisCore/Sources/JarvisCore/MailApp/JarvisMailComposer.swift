@@ -78,6 +78,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     /// What Review last told Dan writing would do, and the Gmail revision it was about.
     @ObservationIgnored private var acknowledged: (note: String, revision: String?)?
     @ObservationIgnored private var isReviewing = false
+    /// Gmail's copy could not be read, so what is held may be old: nothing is written or reviewed until it is read.
+    @ObservationIgnored private var needsReread = false
     /// Counts removals found, so a press never acts on one that arrived while it waited.
     @ObservationIgnored private var removals = 0
 
@@ -182,6 +184,10 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         // Nothing is typed into a draft that has not been read, so there is nothing to save.
         guard !isDiscarded, !isAwaitingDraft else { return false }
         persist()
+        if needsReread && draftId != nil && (force || press != nil || isDirty) {
+            guard await load() else { return false }
+            return await save(force: force, press: press)
+        }
         guard (force && draftId == nil) || isDirty || pendingCreate != nil else {
             isConflicted = false
             return draftId != nil
@@ -230,6 +236,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             let draft = try await adapter.getDraft(draftId)
             merge(draft, unsaved: unsaved, before: before)
             isUnreadable = false
+            needsReread = false
             error = holdNote
             saveState = holdNote.map { .failed($0) } ?? (isDirty ? .idle : .saved)
             persist()
@@ -238,12 +245,19 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             if Self.isGone(error) {
                 loseDraft()
             } else {
-                isUnreadable = (error as? JarvisMailError)?.code == .content
+                distrust(error)
                 saveState = .failed(failureText(error))
                 self.error = failureText(error)
             }
             return false
         }
+    }
+
+    /// After a read, or a write that had to read, fails, an earlier copy is not Gmail's draft any more.
+    private func distrust(_ error: any Error) {
+        needsReread = true
+        step = .edit
+        isUnreadable = (error as? JarvisMailError)?.code == .content
     }
 
     /// The service's words for mail it cannot read whole ("incomplete content") say nothing to Dan. The same request is
@@ -287,10 +301,15 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         return failure.code == .notFound && failure.reason == "missing"
     }
 
+    /// Replaced by a fresh compose of the same draft: whatever it still reads changes nothing.
+    func retire() {
+        isDiscarded = true
+    }
+
     /// Gmail no longer has the draft. Text typed but not saved there stays on this iPhone as its own unsent compose;
     /// with none, nothing is kept.
     func loseDraft() {
-        guard let gone = draftId else { return }
+        guard !isDiscarded, let gone = draftId else { return }
         removals += 1
         let hasEdits = !unsavedFields.isEmpty && hasContent
         restored = nil
@@ -356,6 +375,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             saveState = .failed(isConflicted ? Self.changedNote : "Changed elsewhere")
         } catch {
             if (error as? JarvisMailError)?.outcomeUnknown != true { pendingCreate = nil }
+            if draftId != nil && (error as? JarvisMailError)?.code == .content { distrust(error) }
             saveState = .failed(failureText(error))
         }
         persist()
@@ -421,6 +441,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     private func replaceAttachments(
         _ make: @escaping @MainActor ([JarvisMailAttachment]) -> [JarvisMailAttachmentRef]
     ) async -> Bool {
+        if needsReread {
+            guard await load() else { return false }
+        }
         while let running = saving { _ = await running.value }
         return await exclusively {
             guard let draftId = self.draftId, let revision = self.revision else { return false }
@@ -434,7 +457,12 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
                 self.persist()
                 return true
             } catch {
-                if Self.isGone(error) { self.loseDraft() } else { self.error = self.failureText(error) }
+                if Self.isGone(error) {
+                    self.loseDraft()
+                } else {
+                    if (error as? JarvisMailError)?.code == .content { self.distrust(error) }
+                    self.error = self.failureText(error)
+                }
                 return false
             }
         }
@@ -463,7 +491,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         defer { isReviewing = false }
         guard await save(force: false, press: removals), !isDirty, canReview, let draftId, let revision else {
             // A removal or conflict this press found is said now; only another press acts on it.
-            if saved != nil || isRemoved { _ = isAcknowledged() }
+            if !needsReread && (saved != nil || isRemoved) { _ = isAcknowledged() }
             return false
         }
         guard !needsRecipients else {
@@ -494,7 +522,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     /// Asks Jarvis for a reply to the exact source message. Typed text is never replaced; a suggestion is offered.
     public func suggest() async {
-        guard canSuggest, !isSuggesting, let threadId, let messageId else { return }
+        guard canSuggest, !isSuggesting, !isAwaitingDraft, let threadId, let messageId else { return }
         isSuggesting = true
         defer { isSuggesting = false }
         let start = body

@@ -1451,6 +1451,142 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNil(composer.error)
     }
 
+    /// Read, closed, then changed in Gmail: the next tap must not show or review the copy from before (#2966).
+    func testReopeningAfterGmailMadeItUnreadableShowsNoStaleEditor() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        await gmail.editDraft(firstDraft, subject: "", text: "")
+        var composer = try await loaded(store, firstDraft)
+        store.closeComposer()
+
+        for unreadable in [true, false] {
+            if unreadable {
+                await gmail.setUnreadable(firstDraft, true)
+            } else {
+                await gmail.failDrafts(true)
+            }
+            store.openDraft(firstDraft)
+            composer = try XCTUnwrap(store.composer)
+            try await waits("told") { composer.error != nil }
+            XCTAssertTrue(composer.isAwaitingDraft, "no editor from the earlier copy")
+            XCTAssertEqual(composer.isUnreadable, unreadable)
+            XCTAssertFalse(composer.canReview)
+            let reviewed = await composer.review()
+            XCTAssertFalse(reviewed)
+            store.closeComposer()
+            await gmail.setUnreadable(firstDraft, false)
+            await gmail.failDrafts(false)
+        }
+
+        await gmail.editDraft(firstDraft, text: "Changed in Gmail")
+        composer = try await loaded(store, firstDraft)
+        XCTAssertEqual(composer.body, "Changed in Gmail")
+        let patches = await gmail.patches
+        XCTAssertEqual(patches, 0)
+    }
+
+    func testAFailedReadBlocksReviewAndWritesUntilGmailIsReadAgain() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        let composer = try await loaded(store, firstDraft)
+        // Gmail's copy turns unreadable while writing; reverting the text must not let the old copy be reviewed.
+        await gmail.setUnreadable(firstDraft, true)
+        composer.body = "Changed here"
+        var written = await composer.save()
+        XCTAssertFalse(written)
+        composer.body = "Written elsewhere d1"
+        var reviewed = await composer.review()
+        XCTAssertFalse(reviewed)
+        XCTAssertEqual(composer.step, .edit)
+        XCTAssertEqual(composer.error, keptNotWholeNote)
+
+        await gmail.setUnreadable(firstDraft, false)
+        composer.body = "Changed here"
+        reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        let text = await gmail.draftText(firstDraft)
+        XCTAssertEqual(text, "Changed here")
+        written = await composer.save()
+        XCTAssertTrue(written)
+    }
+
+    func testReopeningWithUnsavedTextKeepsItAndRecoversWhenGmailCanBeReadAgain() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        try await editOffline(gmail, store, firstDraft, body: "Typed offline")
+        await gmail.setUnreadable(firstDraft, true)
+        store.openDraft(firstDraft)
+        let composer = try XCTUnwrap(store.composer)
+        try await waits("told") { composer.error != nil }
+        XCTAssertEqual(composer.body, "Typed offline")
+        var reviewed = await composer.review()
+        XCTAssertFalse(reviewed)
+        var patches = await gmail.patches
+        XCTAssertEqual(patches, 0)
+
+        await gmail.setUnreadable(firstDraft, false)
+        reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        patches = await gmail.patches
+        XCTAssertEqual(patches, 1)
+        let text = await gmail.draftText(firstDraft)
+        XCTAssertEqual(text, "Typed offline")
+    }
+
+    func testReplyingAgainShowsGmailsDraftOrNothing() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        let store = await draftStore(gmail, MemoryDrafts())
+        await store.open(try row(store, "t1")).value
+        let message = try XCTUnwrap(store.conversation?.latest)
+        store.reply(.reply, to: message)
+        var composer = try XCTUnwrap(store.composer)
+        composer.body = "Sent from here"
+        let created = await composer.save()
+        XCTAssertTrue(created)
+        let id = try XCTUnwrap(composer.draftId)
+        store.closeComposer()
+
+        await gmail.setUnreadable(id, true)
+        store.reply(.reply, to: message)
+        composer = try XCTUnwrap(store.composer)
+        try await waits("told") { composer.error != nil }
+        XCTAssertTrue(composer.isAwaitingDraft)
+        XCTAssertFalse(composer.canReview)
+        store.closeComposer()
+
+        await gmail.setUnreadable(id, false)
+        await gmail.editDraft(id, text: "Changed in Gmail")
+        store.reply(.reply, to: message, suggest: true)
+        composer = try XCTUnwrap(store.composer)
+        try await waits("read and suggested") { composer.suggestion != nil }
+        XCTAssertEqual(composer.body, "Changed in Gmail")
+        XCTAssertEqual(composer.title, "Reply")
+    }
+
+    /// The replaced compose is still reading; what it finds must not touch the new one's kept text.
+    func testAReplacedComposeChangesNothingWhenItsReadReturns() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        let replaced = try await loaded(store, firstDraft)
+        await gmail.holdDrafts()
+        let reading = Task { await replaced.load() }
+        try await untilDraftCallWaits(gmail)
+        store.closeComposer()
+        store.openDraft(firstDraft)
+        let composer = try XCTUnwrap(store.composer)
+        XCTAssertFalse(composer === replaced)
+        composer.body = "Typed while loading"
+        composer.persist()
+        await gmail.discardDraft(firstDraft)
+        await gmail.releaseDrafts()
+        _ = await reading.value
+        await composer.load()
+        XCTAssertNil(store.notice, "only the compose on screen speaks for the draft")
+        XCTAssertEqual(composer.body, "Typed while loading")
+        XCTAssertTrue(composer.isRemoved)
+        store.closeComposer()
+        store.composeNew()
+        XCTAssertEqual(store.composer?.body, "Typed while loading")
+    }
+
     func testAnOpenDraftThatFailedIsReadAgainOnReturn() async throws {
         let (gmail, store) = await withTwoDrafts()
         await gmail.failDrafts(true)
