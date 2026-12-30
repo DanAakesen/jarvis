@@ -327,10 +327,11 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
 // X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
-// retire the copy. `kept` holds a published card's stamps while the Health service cannot be read.
+// retire the copy. `kept` holds a published card's stamps for today's figures that no Health read could give: all of them, or
+// only the weekly changes.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
-  health: ReadonlyMap<string, HomeHealthFact>, kept?: readonly string[],
+  health: ReadonlyMap<string, HomeHealthFact>, kept?: { readonly stamps: readonly string[]; readonly changesOnly: boolean },
 ) {
   const { item, category, scope, refIds } = entry;
   const found = new Map(entry.found?.map(f => [f.refId, f]));
@@ -367,9 +368,9 @@ function stampsFor(
       continue;
     }
     // A failed Health read is not changed evidence: today's published figure stays while Health may still be used.
-    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`)) {
+    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:${kept.changesOnly ? 'change-' : ''}`)) {
       if (!homeHealthPermitted(settings)) return;
-      stamps.push(kept[index]!);
+      stamps.push(kept.stamps[index]!);
       continue;
     }
     const finding = found.get(id);
@@ -443,14 +444,20 @@ export function createHomeBriefing(options: Options) {
       entries.some(entry => entry.refIds.some(id => id.startsWith(`${todayFigures}change-`)));
     const health = new Map<string, HomeHealthFact>();
     let healthRead: 'day' | 'all' | undefined;
-    let healthFailed = false;
+    // Today's figures no successful read covered: all of them, or only the weekly changes.
+    let healthUnread: 'all' | 'changes' | undefined;
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const figures = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
-        healthFailed = figures === null;
-        // A reread replaces the earlier figures, so one it no longer gives supports nothing.
-        health.clear();
-        for (const figure of figures ?? []) health.set(figure.refId, figure);
+        if (figures) {
+          // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
+          health.clear();
+          for (const figure of figures) health.set(figure.refId, figure);
+          healthUnread = undefined;
+        } else {
+          // A failed reread keeps what the day read confirmed, including the figures it no longer gave.
+          healthUnread = healthRead && !healthUnread ? 'changes' : 'all';
+        }
         healthRead = changes ? 'all' : 'day';
       }
       return [...health.values()];
@@ -459,7 +466,8 @@ export function createHomeBriefing(options: Options) {
     if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
       // Judged at the time of use: a Health read or a wait can outlast a card.
-      const stamps = stampsFor(view, settings, entry, now().getTime(), health, healthFailed ? entry.stamps : undefined);
+      const stamps = stampsFor(view, settings, entry, now().getTime(), health,
+        healthUnread && { stamps: entry.stamps, changesOnly: healthUnread === 'changes' });
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };

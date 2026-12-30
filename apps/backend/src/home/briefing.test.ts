@@ -1075,6 +1075,43 @@ describe('observed source text', () => {
     expect((await service.read(signal)).items.map(i => i.headline)).toEqual(['A walk would help']);
   });
 
+  it('keeps what the day read confirmed when the weekly reread then fails', async () => {
+    const f = await quietDay('');
+    const week: HomeHealth = { ...today,
+      changes: [{ key: 'sleep', source: 'health', text: 'Sleep averaged more this week.' }] };
+    let figures = week;
+    let weeklyFails = false;
+    const service = f.create(f.situation, async (_signal, { changes }) => {
+      if (weeklyFails && changes) throw new Error('fixture');
+      return figures;
+    });
+    const stage = async (card: ReturnType<typeof figureCard>) => {
+      weeklyFails = false;
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items: [card] })).toBe(true);
+      weeklyFails = true;
+      return plan.assessment;
+    };
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    expect(await (await stage(figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps'))).publish(signal))
+      .toBe('published');
+    await service.refresh(signal);
+    const calories = await stage(figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories'));
+    figures = { ...week, mealsLogged: 0 };
+    // The day read no longer gives calories, and the failed weekly reread must not bring them back.
+    expect(await calories.publish(signal)).toBe('superseded');
+    expect(await headlines()).toEqual(['A walk would help']);
+    weeklyFails = false;
+    figures = week;
+    expect(await headlines()).toEqual(['A walk would help']);
+    // A weekly change the failed reread could not check is not thereby removed.
+    const change = await stage(figureCard('Sleep is improving', 'You slept more this week.', 'slept', 'change-sleep'));
+    expect(await change.publish(signal)).toBe('published');
+    weeklyFails = false;
+    expect(await headlines()).toEqual(['Sleep is improving']);
+  });
+
   it('does not show a card that expires while Health is being read', async () => {
     const f = await quietDay('');
     let delayed = false;
