@@ -23,6 +23,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-30 · Read the Home feed and current evidence together ([#2980](https://github.com/DanAakesen/jarvis/pull/2980))
+
+Keep receipt history. Look up only the active receipt, named generation and one matching unused lookup per relevant reference. An unhealthy source can also require evidence of an earlier activation. Recheck under lock before committing. Read the stored feed and situation concurrently for Home, Seen and Chat. Include the settings and evidence fingerprints with the stored feed read. If a cited record or settings disagree with the situation, reread up to three attempts under the same deadline. Cancel unused reads, and allow an empty feed to return without waiting on the parallel situation request. No migration or response cache.
+
+The previous service timed out during situation reads. Parallel reads met the deadline in offline tests. The production cause and the effect on real requests remain unconfirmed.
+
 ### 2026-12-30 · Share overlapping Home reads and recheck permissions ([#2975](https://github.com/DanAakesen/jarvis/pull/2975))
 
 Home and Now group overlapping requests behind a fresh read that starts after each caller arrives. They retain no completed results. Limit PI receipt reads to relevant rows and apply the existing briefing deadline across settings and sources. Cancel outstanding reads when a dependency fails.
