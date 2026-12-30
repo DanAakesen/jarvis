@@ -9,7 +9,10 @@ import { readComingUp, readMailSinceLook } from '../pi/brain/coming-up.js';
 import { createMailSource } from '../proactive/sources/mail.js';
 import type { GoogleApiClient } from '../google/api-client.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
-import { createMemoryPiSituationStore, createPiSituationService, type PiSituationService } from '../pi/situation.js';
+import {
+  createMemoryPiSituationStore, createPiSituationService, situationMark, type PiSituationService,
+} from '../pi/situation.js';
+import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { registerBriefingRoutes } from './briefing-routes.js';
 import { createHomeBriefing, homePromptMaxBytes, type BriefingStore } from './briefing.js';
 import {
@@ -37,7 +40,8 @@ async function fixture() {
   const now = () => at;
   const proactive = createMemoryProactiveStore(owner, now);
   const provider = vi.fn(() => { throw new Error('unexpected provider read'); });
-  const situation = createPiSituationService({ owner, proactive, now, store: createMemoryPiSituationStore(),
+  const situationStore = createMemoryPiSituationStore();
+  const situation = createPiSituationService({ owner, proactive, now, store: situationStore,
     sources: [{ id: 'mail', label: 'Mail', read: provider }] });
   const observe = async (text: string) => {
     const observedAt = at.toISOString();
@@ -49,9 +53,22 @@ async function fixture() {
   const item = { headline: 'A new trail opens tomorrow', body: 'It connects the two routes you liked. Compare them?',
     highlights: ['new trail'], expiresAt: '2026-07-14T19:00:00Z',
     category: 'suggestion', scope: 'personal', refIds: [ref.id] };
-  let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+  let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
+  // As the SQL store does, marks what the cards are judged against from the stored settings, statuses and state. Settings
+  // that are unavailable (null) stand for the brain switch, which the mark does not cover.
+  const storedSettings = proactive.settings.read;
+  let override: (() => Promise<ProactiveSettings | null>) | undefined;
+  const mark = async () => {
+    // A spy on the store's settings counts the service's own reads, so the mark does not read through it.
+    const read = override ?? (vi.isMockFunction(proactive.settings.read) ? storedSettings : proactive.settings.read);
+    return situationMark(proactiveSettingsRevision(await read() ?? await storedSettings()), await proactive.sources.list(),
+      await situationStore.read(owner, signal));
+  };
   const store: BriefingStore = {
-    read: async () => structuredClone(row),
+    read: async () => {
+      const held = structuredClone(row);
+      return held && { ...held, mark: await mark() };
+    },
     async save(expected, state) {
       if ((row?.revision ?? null) !== expected) return false;
       row = { revision: randomUUID(), state: structuredClone(state) };
@@ -62,9 +79,12 @@ async function fixture() {
   let saved = 'Use short sentences.';
   const create = (source: Pick<PiSituationService, 'read'> = situation,
     health?: (signal: AbortSignal, needs: { readonly changes: boolean }) => Promise<HomeHealth | null>,
-    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read(),
-    log?: (fields: Record<string, unknown>) => void) => createHomeBriefing({ store, situation: source,
-    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}), ...(log ? { log } : {}) });
+    settings?: () => Promise<ProactiveSettings>,
+    log?: (fields: Record<string, unknown>) => void) => {
+    override = settings;
+    return createHomeBriefing({ store, situation: source, settings: settings ?? (() => proactive.settings.read()),
+      instruction: async () => saved, budget, now, ...(health ? { health } : {}), ...(log ? { log } : {}) });
+  };
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -74,7 +94,8 @@ async function fixture() {
     return (await service.read(signal)).items[0]!;
   };
   return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive, store,
-    stored: () => row, set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
+    stored: () => row, records: situationStore.records, set: (iso: string) => { at = new Date(iso); },
+    setInstruction: (text: string) => { saved = text; } };
 }
 
 it('shares one read between requests that arrive together, and never one that started before the request', async () => {
@@ -106,6 +127,212 @@ it('answers by the deadline even when a dependency ignores it, and logs which pa
   const stalled = create(situation, undefined, () => new Promise<never>(() => {}), log);
   await expect(stalled.read(AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'TimeoutError' });
   await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'timeout', stage: 'settings' })));
+});
+
+const never = () => new Promise<never>(() => {});
+const later = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+it('needs the situation for the feed only while a stored card could still be shown', async () => {
+  const f = await fixture();
+  const card = await f.publish();
+  let situationSignal: AbortSignal | undefined;
+  let answer: () => Promise<never> = never;
+  const log = vi.fn();
+  const service = f.create({ read: s => { situationSignal = s; return answer(); } }, undefined, undefined, log);
+  const down = () => Promise.reject(new Error('situation down'));
+  // A live card is never shown without the situation that vouches for it.
+  answer = down;
+  await expect(service.read(signal)).rejects.toThrow('situation down');
+  log.mockClear();
+  // Expired or removed, the card needs none: a stalled or failing one neither holds up nor fails the empty feed.
+  const expired = async () => f.set('2026-07-14T19:00:00Z');
+  const removed = async () => {
+    f.set('2026-07-14T05:30:00Z');
+    await f.create().feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
+  };
+  for (const empty of [expired, removed]) {
+    await empty();
+    for (const situation of [never, down]) {
+      answer = situation;
+      expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
+      expect(situationSignal!.aborted).toBe(true);
+    }
+  }
+  expect(log).not.toHaveBeenCalled();
+});
+
+it.each(['Home', 'Seen', 'Chat'] as const)('answers %s inside five seconds when the stored feed and the situation each take 2.75', async operation => {
+  const f = await fixture();
+  const card = await f.publish();
+  vi.useFakeTimers();
+  try {
+    const stored = f.store.read;
+    vi.spyOn(f.store, 'read').mockImplementation(async s => { await later(2_750); return stored(s); });
+    const service = f.create({ read: async (s, settings) => { await later(2_750); return f.situation.read(s, settings); } });
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(new DOMException('deadline', 'TimeoutError')), 5_000);
+    const result = operation === 'Home' ? service.read(deadline.signal)
+      : operation === 'Seen' ? service.seen(card.id, card.revision, deadline.signal)
+      : service.resolve({ id: card.id, revision: card.revision }, deadline.signal);
+    result.catch(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(result).resolves.toEqual({
+      Home: expect.objectContaining({ items: [expect.objectContaining({ id: card.id })] }),
+      Seen: 'seen',
+      Chat: expect.objectContaining({ headline: card.headline }),
+    }[operation]);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['Home', 'Chat', 'Seen'] as const)('ends %s at once when the stored feed fails or the caller leaves, cancelling what is left', async operation => {
+  const f = await fixture();
+  const card = await f.publish();
+  let situationSignal: AbortSignal | undefined;
+  let storedSignal: AbortSignal | undefined;
+  const service = f.create({ read: s => { situationSignal = s; return never(); } });
+  const call = (s: AbortSignal) => operation === 'Home' ? service.read(s)
+    : operation === 'Seen' ? service.seen(card.id, card.revision, s)
+    : service.resolve({ id: card.id, revision: card.revision }, s);
+  const stored = vi.spyOn(f.store, 'read').mockRejectedValueOnce(new Error('store down'));
+  await expect(call(signal)).rejects.toThrow('store down');
+  expect(situationSignal!.aborted).toBe(true);
+  situationSignal = undefined;
+  stored.mockImplementationOnce(s => { storedSignal = s; return never(); });
+  const caller = new AbortController();
+  const waiting = call(caller.signal);
+  await vi.waitFor(() => expect(situationSignal).toBeDefined());
+  caller.abort(new Error('caller left'));
+  await expect(waiting).rejects.toThrow('caller left');
+  expect([situationSignal!.aborted, storedSignal!.aborted]).toEqual([true, true]);
+});
+
+it.each(['Chat', 'Seen'] as const)('cancels the stored read when the situation fails for %s', async operation => {
+  const f = await fixture();
+  const card = await f.publish();
+  let storedSignal: AbortSignal | undefined;
+  vi.spyOn(f.store, 'read').mockImplementationOnce(s => { storedSignal = s; return never(); });
+  const service = f.create({ read: () => Promise.reject(new Error('situation down')) });
+  const call = operation === 'Seen' ? service.seen(card.id, card.revision, signal)
+    : service.resolve({ id: card.id, revision: card.revision }, signal);
+  await expect(call).rejects.toThrow('situation down');
+  expect(storedSignal!.aborted).toBe(true);
+});
+
+/**
+ * One read is held before it starts until the other has finished and something has changed, so the two see different
+ * moments. The held one is the stored feed or the situation.
+ */
+async function raced(operation: 'Home' | 'Chat' | 'Seen', late: 'feed' | 'situation', change: 'disabled' | 'replaced' | 'reworded') {
+  const f = await fixture();
+  const card = await f.publish();
+  const held = Promise.withResolvers<void>();
+  const other = Promise.withResolvers<void>();
+  let holdSituation = late === 'situation';
+  const stored = f.store.read;
+  vi.spyOn(f.store, 'read').mockImplementationOnce(async s => {
+    if (late === 'feed') await held.promise;
+    const row = await stored(s);
+    other.resolve();
+    return row;
+  });
+  const service = f.create({ read: async (s, settings) => {
+    if (holdSituation) { holdSituation = false; await held.promise; }
+    const view = await f.situation.read(s, settings);
+    if (late === 'feed') other.resolve();
+    return view;
+  } });
+  const call = operation === 'Home' ? service.read(signal)
+    : operation === 'Seen' ? service.seen(card.id, card.revision, signal)
+    : service.resolve({ id: card.id, revision: card.revision }, signal);
+  await other.promise;
+  if (change === 'disabled') {
+    const at = '2026-07-14T05:31:00.000Z';
+    f.set(at);
+    await f.proactive.settings.patch({ sources: { mail: false } });
+    await f.proactive.sources.upsert({ id: 'mail', label: 'Mail', enabled: false, state: 'stale', reason: 'source_disabled',
+      observedAt: at, verifiedAt: at, invalidatedAt: at });
+  } else {
+    f.set('2026-07-14T05:46:00Z');
+    if (change === 'replaced') await f.observe('The trail opening moved to Friday.');
+    const assessment = (await f.prepare(true))!;
+    expect(assessment.stage({ items: [{ ...f.item, headline: 'A second trail opens Friday',
+      body: 'It is longer than the first. Compare them?', highlights: ['second trail'] }] })).toBe(true);
+    expect(await assessment.publish(signal)).toBe('published');
+  }
+  held.resolve();
+  return { card, result: await call };
+}
+
+const replacement = expect.objectContaining({ headline: 'A second trail opens Friday' });
+it.each(([['feed', 'disabled'], ['situation', 'disabled'], ['feed', 'replaced'], ['situation', 'replaced'], ['feed', 'reworded']] as const)
+  .flatMap(([late, change]) => (['Home', 'Chat', 'Seen'] as const).map(operation => [operation, late, change] as const)))(
+  '%s with the %s read late answers from what holds once the card is %s meanwhile', async (operation, late, change) => {
+    const { card, result } = await raced(operation, late, change);
+    const items = change === 'disabled' ? [] : [replacement];
+    // Reworded from the same evidence, the version Dan chose is still true.
+    const expected = {
+      Home: expect.objectContaining({ state: change === 'disabled' ? 'empty' : 'ready', items }),
+      Chat: change === 'reworded' ? expect.objectContaining({ headline: card.headline }) : 'stale',
+      Seen: change === 'reworded' ? 'seen'
+        : expect.objectContaining({ error: 'stale_briefing', current: expect.objectContaining({ items }) }),
+    }[operation];
+    expect(result).toEqual(expected);
+  });
+
+it('reads the situation once when a poll only verifies the same material again or brings records no card cites', async () => {
+  const f = await fixture();
+  const card = await f.publish();
+  const held = Promise.withResolvers<void>();
+  const stored = f.store.read;
+  vi.spyOn(f.store, 'read').mockImplementationOnce(async s => { await held.promise; return stored(s); });
+  const read = vi.fn(f.situation.read);
+  const feed = f.create({ read }).read(signal);
+  await vi.waitFor(() => expect(read.mock.settledResults).toHaveLength(1));
+  f.set('2026-07-14T05:31:00Z');
+  await f.observe('A new walking trail opens tomorrow.');
+  await f.situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt: '2026-07-14T05:31:00Z',
+    facts: [{ ref: 'event:1', kind: 'event', label: 'Dentist', text: 'Dentist at 9', observedAt: '2026-07-14T05:31:00Z' }] }, signal);
+  held.resolve();
+  expect((await feed).items.map(item => item.id)).toEqual([card.id]);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it('notices evidence whose receipt was retired while the compact state still lists it', async () => {
+  const f = await fixture();
+  const card = await f.publish();
+  const held = Promise.withResolvers<void>();
+  const stored = f.store.read;
+  vi.spyOn(f.store, 'read').mockImplementationOnce(async s => { await held.promise; return stored(s); });
+  const read = vi.fn(f.situation.read);
+  const chat = f.create({ read }).resolve({ id: card.id, revision: card.revision }, signal);
+  await vi.waitFor(() => expect(read.mock.settledResults).toHaveLength(1));
+  const record = f.records.get(owner)!;
+  f.records.set(owner, { ...record, authoritativeRefs: record.authoritativeRefs!.map(ref =>
+    ({ ...ref, invalidatedAt: '2026-07-14T05:31:00Z', staleReason: 'superseded' })) });
+  held.resolve();
+  expect(await chat).toBe('stale');
+});
+
+it('gives up after three reads when the two never agree', async () => {
+  const f = await fixture();
+  await f.publish();
+  const read = vi.fn(async (s: AbortSignal) => ({ ...await f.situation.read(s), mark: { settings: 'elsewhere', refs: {} } }));
+  await expect(f.create({ read }).read(signal)).rejects.toThrow('briefing_contention');
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
+it('names only the reads still outstanding when the feed deadline passes', async () => {
+  const f = await fixture();
+  await f.publish();
+  const log = vi.fn();
+  const timedOut = async (service: ReturnType<typeof f.create>, stage: string) => {
+    await expect(service.read(AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'TimeoutError' });
+    await vi.waitFor(() => expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'timeout', stage })));
+  };
+  await timedOut(f.create({ read: never }, undefined, undefined, log), 'situation');
+  vi.spyOn(f.store, 'read').mockImplementation(never);
+  await timedOut(f.create(f.situation, undefined, undefined, log), 'briefing');
+  await timedOut(f.create({ read: never }, undefined, undefined, log), 'briefing+situation');
 });
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
@@ -594,7 +821,8 @@ it('trims old dismissals so a full feed still fits its column', async () => {
   const dismissed = Array.from({ length: 600 }, (_, n) => ({ copy: String(n).padStart(64, '0'), evidence: 'e'.repeat(64) }));
   const service = createHomeBriefing({
     store: {
-      read: async () => ({ revision: 'r', state: { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed } }),
+      read: async () => ({ revision: 'r', state: { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed },
+        mark: (await f.situation.read(signal)).mark }),
       save: async (_revision, state) => { saved = state; return true; },
     },
     situation: f.situation, settings: () => f.proactive.settings.read(), instruction: async () => '', budget: async () => 'ok',

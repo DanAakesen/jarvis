@@ -656,11 +656,11 @@ describe('the direct background route', () => {
 
 /** A Home service over the wake's own situation, keeping the headlines of every saved feed. */
 function homeFor(t: Awaited<ReturnType<typeof setup>>, now: () => Date) {
-  let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+  let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
   const saves: string[][] = [];
   const briefing = createHomeBriefing({
     store: {
-      read: async () => structuredClone(row),
+      read: async () => row && { ...structuredClone(row), mark: (await t.situation.read(AbortSignal.timeout(5_000))).mark },
       async save(expected, state) {
         if ((row?.revision ?? null) !== expected) return false;
         row = { revision: randomUUID(), state: structuredClone(state) };

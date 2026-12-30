@@ -136,10 +136,10 @@ describe('Home selection isolation', () => {
           { ref: 'event:' + n, kind: 'event' as const, text, label: 'Plan', observedAt })) }, signal);
     };
     await observe();
-    let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+    let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
     const service = createHomeBriefing({
       store: {
-        read: async () => structuredClone(row),
+        read: async () => row && { ...structuredClone(row), mark: (await situation.read(AbortSignal.timeout(5_000))).mark },
         async save(expected, state) {
           if ((row?.revision ?? null) !== expected) return false;
           row = { revision: randomUUID(), state: structuredClone(state) };

@@ -14,7 +14,7 @@ import {
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { sharedRead } from '../core/shared-read.js';
-import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
+import { retainsObservedText, type PiSituationService, type PiSituationView, type SituationMark } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
@@ -76,7 +76,8 @@ type Document = {
   closed?: 'dismissed';
 };
 export interface BriefingStore {
-  read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
+  /** `mark` is the `situationMark` of what the cards are judged against, read after the row. */
+  read(signal?: AbortSignal): Promise<{ revision: string; state: Document; mark: SituationMark } | null>;
   save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
 }
 export type HomePublication = 'published' | 'superseded' | 'skipped' | 'unavailable';
@@ -131,6 +132,11 @@ type ReadTrace = { readonly pending: Set<ReadStage>; readonly ms: Partial<Record
 const minute = 60_000;
 const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
+// Stands in when the feed has no card left to judge. Without a state, nothing checked against it passes.
+const unreadView: PiSituationView = {
+  state: null, revision: 0, hash: null, policyRevision: '', staleSources: [], missingSources: [], disabledSources: [],
+  freshSources: [], asOf: null, updatedAt: null, lastActivation: null, mark: { settings: '', refs: {} },
+};
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 // A stored item keeps its figures while they move a little, so it says when they were right. The mark is display only.
 const asOfMark = / As of \d{2}:\d{2}\.$/u;
@@ -455,6 +461,10 @@ async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: A
   return result;
 }
 
+// Whether a view judges the stored cards, current and replaced, as the authority read with their row would.
+const sameAuthority = ({ entries, replaced = [] }: Document, row: SituationMark, view: SituationMark) =>
+  row.settings === view.settings && [...entries, ...replaced].every(entry => entry.refIds.every(id => row.refs[id] === view.refs[id]));
+
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
   // Orders Health reads, strictly forward even within one millisecond.
@@ -487,14 +497,47 @@ export function createHomeBriefing(options: Options) {
       return null;
     }
   }
-  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, trace?: ReadTrace) {
-    const settings = await step(trace, 'settings', signal, () => options.settings(signal));
-    if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    const [row, view] = await Promise.all([
-      step(trace, 'briefing', signal, () => store.read(signal)),
-      activation ?? step(trace, 'situation', signal, () => options.situation.read(signal, settings)),
-    ]);
-    signal.throwIfAborted();
+  /**
+   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one. When
+   * the row's authority differs for a record a card cites, they were read across a change and both are read again.
+   */
+  async function feedAndSituation(signal: AbortSignal, activation?: PiSituationView, feed?: ReadTrace) {
+    for (let attempt = 1; ; attempt++) {
+      const settings = await step(feed, 'settings', signal, () => options.settings(signal));
+      if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
+      // Whatever is still running when this attempt settles is cancelled, whichever side failed.
+      const settled = new AbortController();
+      const reading = AbortSignal.any([signal, settled.signal]);
+      const dropped = new AbortController();
+      const judging = AbortSignal.any([reading, dropped.signal]);
+      const stored = step(feed, 'briefing', reading, () => store.read(reading));
+      const situation = activation ? Promise.resolve(activation)
+        : step(feed, 'situation', judging, () => options.situation.read(judging, settings));
+      // The feed may turn out not to need the situation, so an early failure waits until that is known.
+      situation.catch(() => {});
+      // With no stored card left to show, the feed neither waits for the situation nor fails with it.
+      const needed = !feed ? situation : stored.then(row => {
+        if (row?.state.entries.some(entry => Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(row.state, entry))) {
+          return situation;
+        }
+        dropped.abort();
+        feed.pending.delete('situation');
+        return unreadView;
+      });
+      const [row, view] = await Promise.all([stored, needed]).finally(() => settled.abort());
+      signal.throwIfAborted();
+      // A view the caller read for its own wake stays as it is, and an unread one judges nothing.
+      if (activation || !row || view === unreadView || sameAuthority(row.state, row.mark, view.mark)) {
+        return { settings, row, view };
+      }
+      if (attempt === 3) throw new Error('briefing_contention');
+    }
+  }
+  /** Only the GET feed read passes `feed`, to time its stages: it judges stored cards and nothing else. */
+  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, feed?: ReadTrace) {
+    const read = await feedAndSituation(signal, activation, feed);
+    if (!read) return;
+    const { settings, row, view } = read;
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
     // Read only when something needs it: a live item that cites today's figures, or an assessment about to be made.
@@ -511,7 +554,7 @@ export function createHomeBriefing(options: Options) {
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const at = readOrder();
-        const read = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
+        const read = await step(feed, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
         if (read) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
