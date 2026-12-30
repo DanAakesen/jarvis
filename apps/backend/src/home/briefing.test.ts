@@ -1221,8 +1221,43 @@ describe('observed source text', () => {
     };
     const publish = async (...items: ReturnType<typeof figureCard>[]) => (await stage(...items)).publish(signal);
     const items = async () => (await service.read(signal)).items;
-    return { health, service, stage, publish, items };
+    return { health, service, stage, publish, items, store: f.store, stored: f.stored, proactive: f.proactive };
   };
+
+  it('keeps an empty comparison it read when a concurrent read forces the publication to retry during an outage', async () => {
+    const f = await overlapping();
+    const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+    expect(await f.publish(card)).toBe('published');
+    const [shown] = await f.items();
+    const older = await f.stage(card);
+    // The quiet assessment planned while the change still held; only its first publication attempt reads it gone.
+    const quiet = await f.stage();
+    f.health.weekly = [];
+    const save = f.store.save;
+    vi.spyOn(f.store, 'save').mockImplementationOnce(async (expected, state) => {
+      f.health.weekly = 'down';
+      expect(await f.service.seen(shown!.id, shown!.revision, signal)).toBe('seen');
+      return save(expected, state);
+    });
+    expect(await quiet.publish(signal)).toBe('published');
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+  });
+
+  it.each([
+    ['nutrition switched off', { sources: { nutrition: false } }, ['burn', 'sleep', 'steps', 'week:health', 'workouts']],
+    ['a work-only scope', { suggestionScope: 'work' as const }, []],
+    ['status findings switched off', { categories: { status: false } }, []],
+  ])('remembers only what the settings permit, with %s', async (_case, change, parts) => {
+    const f = await overlapping();
+    const allowed = await f.proactive.settings.read();
+    f.proactive.settings.read = async () => ({ ...allowed, ...change,
+      sources: { ...allowed.sources, ...('sources' in change ? change.sources : {}) },
+      categories: { ...allowed.categories, ...('categories' in change ? change.categories : {}) } });
+    expect(await f.publish()).toBe('published');
+    expect(Object.keys(f.stored()!.state.answers ?? {}).sort()).toEqual(parts);
+  });
 
   it.each([
     ['finds no notable change', [], false],
@@ -1542,15 +1577,61 @@ describe('observed source text', () => {
     const all = await day([]);
     expect(all).toMatchObject({ steps: { count: 4_730, target: 0 }, sleep: { minutes: 450, targetMinutes: 0 } });
 
-    expect(await day(['sleep'])).toEqual({ ...all, sleep: { ...all.sleep, targetMinutes: null } });
-    expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null } });
-    expect(await day(['nutrition'])).toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null });
+    expect(await day(['sleep'])).toEqual({ ...all, sleep: { ...all.sleep, targetMinutes: null }, unavailable: ['sleep'] });
+    expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null }, unavailable: ['steps'] });
+    expect(await day(['nutrition']))
+      .toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null, unavailable: ['calories', 'protein'] });
 
     expect(await offeredBy(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toEqual({
       burn: '1,509 calories burned so far today (as of 07:00), workouts included.',
       sleep: 'Slept 7 h 30 min last night.', steps: '4,730 steps recorded so far today.',
     });
     await expect(sqlDay({ fail: true }).port(true)!(signal)).rejects.toThrow('Health progress is unavailable.');
+  });
+
+  it('keeps goal-dependent cards while their goals cannot be read, and retires them only for data that is gone', async () => {
+    const rows = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, zeroGoals: true, fail: false,
+      unreadable: [] as GoalStore[] };
+    const f = await quietDay('');
+    const service = f.create(f.situation, sqlDay(rows).port(true));
+    let minute = 0;
+    const assess = async (...items: unknown[]) => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items })).toBe(true);
+      return plan.assessment;
+    };
+    const card = (headline: string, highlight: string, key: string) => ({ headline, body: 'Worth a look today.',
+      highlights: [highlight], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+      refIds: [`home-health:2026-07-14:${key}`] });
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    const both_ = ['Room for a solid dinner', 'A walk would help'];
+    expect(await (await assess(card(both_[0]!, 'dinner', 'calories'), card(both_[1]!, 'walk', 'steps'))).publish(signal))
+      .toBe('published');
+    const [dinner] = (await service.read(signal)).items;
+
+    // Goals fail while PI plans, then Health fails at publication.
+    rows.unreadable = ['nutrition', 'training'];
+    const quiet = await assess();
+    expect(await headlines()).toEqual(both_);
+    rows.fail = true;
+    expect(await quiet.publish(signal)).toBe('published');
+    rows.fail = false;
+    // Goals fail at publication itself.
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.unreadable = [];
+    expect(await headlines()).toEqual(both_);
+    expect(await service.resolve(dinner!, signal)).toMatchObject({ headline: both_[0] });
+
+    // No logged meal is confirmed without any goal, so the calorie card goes and stays gone.
+    rows.unreadable = ['nutrition'];
+    rows.meal = false;
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.fail = true;
+    expect(await headlines()).toEqual([both_[1]]);
+    expect(await service.resolve(dinner!, signal)).toBe('stale');
   });
 
   it('gives up on a goal that never answers and cancels it, leaving normal progress to wait', async () => {

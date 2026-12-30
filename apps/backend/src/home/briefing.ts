@@ -8,7 +8,8 @@ import {
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { homeFindings, type HomeFinding } from './findings.js';
 import {
-  homeHealthAnswered, homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact,
+  homeHealthComponent, homeHealthComponents, homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth,
+  type HomeHealthComponent, type HomeHealthFact,
 } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
@@ -33,11 +34,12 @@ const stagedBatch = z.strictObject({ items: z.array(z.unknown()).max(20) });
 type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
   item: HomeBriefingItem; stamps: string[]; urgent?: true; found?: HomeFinding[];
+  /** When the Health figures it rests on were read. */
+  readAt?: number;
 };
-/** The figures an answered Health read gave, as the stamps a card holds, and when that read started. */
+/** What a read settled about one part of a Health answer, as the stamps a card holds, and when that read started. */
 type Answer = { at: number; stamps: string[] };
-/** The day figures and the weekly comparison answer apart, so one failing leaves the other. */
-type Answers = { day?: Answer; week?: Answer };
+type Answers = Partial<Record<HomeHealthComponent, Answer>>;
 /** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
   id: string; ref: string; headline: string; vote: 'down' | 'dismissed' | 'seen';
@@ -58,7 +60,7 @@ type Document = {
   entries: Entry[];
   /** Versions a publication or a vote replaced. A follow-up or read of the card Dan chose still lands while it is still true. */
   replaced?: Entry[];
-  /** The newest Health answers any publication has known. A card whose figure a newer one no longer gave stays retired. */
+  /** The newest answer any publication has known for each part. A card a newer one no longer supports stays retired. */
   answers?: Answers;
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
@@ -134,25 +136,23 @@ const dated = (body: string, at: Date) => {
   return /\d/u.test(body) && next.length <= 400 ? next : body;
 };
 const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
-const citesHealth = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
-const isWeekly = (refId: string) => refId.includes(':change-');
+const citesHealth = (entry: Pick<Entry, 'refIds'>) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
 const figureStamps = (figures: readonly HomeHealthFact[]) =>
   [...new Set(figures.flatMap(f => [digest([f.refId, f.text]), digest([f.refId, f.material])]))];
 function newestAnswers(...known: (Answers | undefined)[]): Answers {
-  const newest = (part: keyof Answers) => known.reduce<Answer | undefined>((best, answers) => {
-    const next = answers?.[part];
-    return next && (!best || next.at > best.at) ? next : best;
-  }, undefined);
-  const day = newest('day');
-  const week = newest('week');
-  return { ...(day ? { day } : {}), ...(week ? { week } : {}) };
+  const newest: Answers = {};
+  for (const answers of known) {
+    for (const [part, answer] of Object.entries(answers ?? {}) as [HomeHealthComponent, Answer][]) {
+      if (!newest[part] || answer.at > newest[part].at) newest[part] = answer;
+    }
+  }
+  return newest;
 }
-// An answer newer than a card's own evidence that no longer gives one of its figures confirms that evidence is gone.
-const retired = (entry: Entry, known: Answers, evidence: Answers | undefined) => entry.refIds.some((id, i) => {
+// An answer newer than a card's evidence that no longer gives one of its figures confirms that figure is gone.
+const retired = (entry: Entry, known: Answers) => entry.refIds.some((id, i) => {
   if (!id.startsWith(homeHealthRefPrefix)) return false;
-  const part = isWeekly(id) ? 'week' : 'day';
-  const answer = known[part];
-  return !!answer && answer.at > (evidence?.[part]?.at ?? 0) && !answer.stamps.includes(entry.stamps[i]!);
+  const answer = known[homeHealthComponent(id)];
+  return !!answer && answer.at > (entry.readAt ?? 0) && !answer.stamps.includes(entry.stamps[i]!);
 });
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
@@ -352,11 +352,11 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
 // X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
-// retire the copy. `kept` holds a published card's stamps for today's figures that no Health read could give: all of them, or
-// only the weekly changes.
+// retire the copy. `kept` holds a published card's stamps and the parts of today's Health answer no read could settle.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
-  health: ReadonlyMap<string, HomeHealthFact>, kept?: { readonly stamps: readonly string[]; readonly changesOnly: boolean },
+  health: ReadonlyMap<string, HomeHealthFact>,
+  kept?: { readonly stamps: readonly string[]; readonly unread: ReadonlySet<HomeHealthComponent> },
 ) {
   const { item, category, scope, refIds } = entry;
   const found = new Map(entry.found?.map(f => [f.refId, f]));
@@ -384,18 +384,18 @@ function stampsFor(
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
   for (const [index, id] of refIds.entries()) {
+    // A part no read settled is not changed evidence: the published figure stays while its sources may be used.
+    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`) && kept.unread.has(homeHealthComponent(id))) {
+      if (!homeHealthPermitted(settings, homeHealthComponent(id))) return;
+      stamps.push(kept.stamps[index]!);
+      continue;
+    }
     const figure = health.get(id);
     if (figure) {
       if (glance.some(value => /\d/u.test(value))) return;
       // Numbers without room for their "as of" mark must not outlive the exact figure.
       const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
       stamps.push(digest([id, undated ? figure.text : figure.material]));
-      continue;
-    }
-    // A failed Health read is not changed evidence: today's published figure stays while Health may still be used.
-    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:${kept.changesOnly ? 'change-' : ''}`)) {
-      if (!homeHealthPermitted(settings, id)) return;
-      stamps.push(kept.stamps[index]!);
       continue;
     }
     const finding = found.get(id);
@@ -444,20 +444,25 @@ export function createHomeBriefing(options: Options) {
   let lastRead = 0;
   const readOrder = () => lastRead = Math.max(now().getTime(), lastRead + 1);
   /**
-   * Null when the Health service could not be read, which is not the same as having no figures. `weekly` says whether the
-   * weekly comparison answered, which an empty one does and a failed or late one does not.
+   * Null when the Health service could not be read, which is not the same as having no figures. `unread` names the parts an
+   * answer could not settle, an unreadable goal or a weekly comparison asked for and not given; `answered` names the
+   * permitted parts it did settle, figure or none.
    */
   async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
     if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) {
-      return { facts: [], weekly: true, answered: undefined };
+      return { facts: [], unread: [], answered: [] };
     }
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
       const figures = await boundedRead(bounded, () => options.health!(bounded, { changes }));
       const today = dayKey(now());
+      const compared = changes && Array.isArray(figures?.changes);
+      const unread = [...figures?.unavailable ?? [],
+        ...homeHealthComponents.filter(part => changes && !compared && part.startsWith('week:'))];
       return {
-        facts: homeHealthFacts(figures, today, settings), weekly: Array.isArray(figures?.changes),
-        answered: figures?.date === today ? homeHealthAnswered(figures, today, settings) : undefined,
+        facts: homeHealthFacts(figures, today, settings), unread,
+        answered: figures?.date !== today ? [] : homeHealthComponents.filter(part => homeHealthPermitted(settings, part) &&
+          !unread.includes(part) && (compared || !part.startsWith('week:'))),
       };
     } catch {
       signal.throwIfAborted();
@@ -482,9 +487,9 @@ export function createHomeBriefing(options: Options) {
       entries.some(entry => entry.refIds.some(id => id.startsWith(`${todayFigures}change-`)));
     const health = new Map<string, HomeHealthFact>();
     let healthRead: 'day' | 'all' | undefined;
-    // Today's figures no successful read covered: all of them, or only the weekly changes.
-    let healthUnread: 'all' | 'changes' | undefined;
-    const answered: Answers = {};
+    // Parts of today's Health answer no successful read settled.
+    let unread = new Set<HomeHealthComponent>();
+    const known = { at: 0, answers: {} as Answers };
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const at = readOrder();
@@ -493,16 +498,16 @@ export function createHomeBriefing(options: Options) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
           for (const figure of read.facts) health.set(figure.refId, figure);
-          healthUnread = changes && !read.weekly ? 'changes' : undefined;
-          if (read.answered) {
-            answered.day = { at, stamps: figureStamps(read.answered.filter(f => !isWeekly(f.refId))) };
-            if (changes && read.weekly) {
-              answered.week = { at, stamps: figureStamps(read.answered.filter(f => isWeekly(f.refId))) };
-            }
+          unread = new Set(read.unread);
+          known.at = at;
+          for (const part of read.answered) {
+            const figures = read.facts.filter(figure => homeHealthComponent(figure.refId) === part);
+            known.answers[part] = { at, stamps: figureStamps(figures) };
           }
         } else {
-          // A failed reread keeps what the day read confirmed, including the figures it no longer gave.
-          healthUnread = healthRead && !healthUnread ? 'changes' : 'all';
+          // A failed reread keeps what the day read settled, including the figures it no longer gave.
+          const lost = known.at ? homeHealthComponents.filter(part => part.startsWith('week:')) : homeHealthComponents;
+          lost.forEach(part => unread.add(part));
         }
         healthRead = changes ? 'all' : 'day';
       }
@@ -513,7 +518,7 @@ export function createHomeBriefing(options: Options) {
     const valid = (entry: Entry) => {
       // Judged at the time of use: a Health read or a wait can outlast a card.
       const stamps = stampsFor(view, settings, entry, now().getTime(), health,
-        healthUnread && { stamps: entry.stamps, changesOnly: healthUnread === 'changes' });
+        unread.size ? { stamps: entry.stamps, unread } : undefined);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -530,7 +535,7 @@ export function createHomeBriefing(options: Options) {
       if (earlier && citesToday(earlier)) await loadHealth(citesChange([earlier]));
       return shown ?? (earlier && valid(earlier) ? earlier : undefined);
     };
-    return { current, state, entries, settings, valid, find, view, health, answered, loadHealth, save: (next: Document) => {
+    return { current, state, entries, settings, valid, find, view, health, known, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, fitted(next), signal);
     } };
@@ -702,7 +707,7 @@ export function createHomeBriefing(options: Options) {
       };
       const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
       if (!stamps) return;
-      const entry = { ...data, stamps };
+      const entry = { ...data, stamps, ...(citesHealth(data) ? { readAt: snap.known.at } : {}) };
       return suppressed(state, entry) || accepted.some(e => sameCard(e, entry)) ? undefined : entry;
     }
     return {
@@ -734,6 +739,8 @@ export function createHomeBriefing(options: Options) {
         const cards = slots.flatMap(slot => slot.entry ?? []);
         // Nothing usable in a non-empty reply keeps the feed as it is, as at staging.
         if (slots.length && !cards.length) return 'skipped';
+        // Answers from every attempt, so a retry whose read fails does not forget what an earlier one read.
+        let heard: Answers = {};
         for (let attempt = 0; attempt < 4; attempt++) {
           if (publicationSignal.aborted) return 'skipped';
           const latest = await boundedRead(publicationSignal, async () => {
@@ -746,14 +753,14 @@ export function createHomeBriefing(options: Options) {
           });
           if (publicationSignal.aborted) return 'skipped';
           if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
-          // The newest Health answers this publication knows: the stored ones, its plan's and the ones just read.
-          const answers = newestAnswers(latest.state.answers, snap.answered, latest.answered);
-          const usable = (entry: Entry) => latest.valid(entry) && !retired(entry, answers, snap.answered);
+          // The newest answers this publication knows: the stored ones, its plan's and those of its attempts.
+          heard = newestAnswers(heard, latest.known.answers);
+          const answers = newestAnswers(latest.state.answers, snap.known.answers, heard);
+          // Judged again after every read, so a card that expired or lost its figure meanwhile is not carried over.
+          const usable = (entry: Entry) => latest.valid(entry) && !retired(entry, answers);
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
           if (cards.length && !cards.some(usable)) return 'superseded';
-          // Judged again after every read, so a card that expired or lost its figure meanwhile is not carried over.
-          const live = (entry: Entry) => !retired(entry, answers, latest.state.answers);
-          const shown = latest.entries.filter(e => latest.valid(e) && live(e));
+          const shown = latest.entries.filter(usable);
           const replacements = slots.map(({ entry }) => {
             if (!entry || !usable(entry)) return undefined;
             const prior = shown.find(e => identity(e) === identity(entry));
@@ -781,7 +788,7 @@ export function createHomeBriefing(options: Options) {
             const passed = latest.state.assessmentId !== state.assessmentId;
             const versions = new Set(entries.map(e => e.item.revision));
             const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
-              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && live(e))
+              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && !retired(e, answers))
               .slice(-replacedHistory);
             if (await latest.save({ ...kept, entries, replaced, answers, assessmentId, generatedAt,
               basis: passed ? latest.state.basis! : basis, ...(staged.length ? { contentId: assessmentId } : {}),

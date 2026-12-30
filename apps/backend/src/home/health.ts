@@ -30,6 +30,8 @@ export type HomeHealth = {
    * comparison found none; null when it was not read or could not be.
    */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
+  /** Figures an unreadable goal left unknown or incomplete; they are neither gone nor changed. */
+  unavailable?: readonly HomeHealthComponent[] | null;
 };
 
 type BurnedKcal = { restingKcal: number | null; activeKcal: number | null; totalKcal: number | null };
@@ -51,15 +53,23 @@ export const homeHealthRefPrefix = 'home-health:';
 // The weekly protein comparison rests on logged meals; every other one on Apple Health.
 const changeSource = (key: string) => key === 'protein' ? 'nutrition' : 'health';
 
-/**
- * Whether a published figure may be kept while it cannot be read. A weekly change needs the source it needs when read; any
- * other figure needs both Health sources.
- */
-export const homeHealthPermitted = (settings: ProactiveSettings, refId: string) => {
-  const change = refId.split(':change-')[1];
-  return settings.suggestionScope !== 'work' && findingAllowed(settings, 'status', 'personal', []) &&
-    proactiveEvidenceSourcesAllowed(settings, change ? [changeSource(change)] : ['health', 'nutrition']);
+// The parts a Health read settles one by one, and the sources each rests on.
+const componentSources = {
+  calories: ['nutrition', 'health'], protein: ['nutrition'], burn: ['health'], steps: ['health'], sleep: ['health'],
+  workouts: ['health'], 'week:health': ['health'], 'week:nutrition': ['nutrition'],
+} as const;
+export type HomeHealthComponent = keyof typeof componentSources;
+export const homeHealthComponents = Object.keys(componentSources) as HomeHealthComponent[];
+
+export const homeHealthComponent = (refId: string) => {
+  const key = refId.slice(refId.lastIndexOf(':') + 1);
+  return (key.startsWith('change-') ? `week:${changeSource(key.slice(7))}` : key) as HomeHealthComponent;
 };
+
+/** Whether the settings let a part of a Health answer be used, so it may be kept or remembered. */
+export const homeHealthPermitted = (settings: ProactiveSettings, component: HomeHealthComponent) =>
+  settings.suggestionScope !== 'work' && findingAllowed(settings, 'status', 'personal', []) &&
+  proactiveEvidenceSourcesAllowed(settings, componentSources[component] ?? ['health', 'nutrition']);
 
 /** The part of the Health service's `HealthProgress` day read that Home uses. */
 export type HomeHealthProgress = {
@@ -148,7 +158,8 @@ function changesFromWeek({ facts }: HomeHealthWeek): NonNullable<HomeHealth['cha
 }
 
 export type HomeHealthReader = {
-  read(query: { period: 'day' }, signal: AbortSignal): Promise<HomeHealthProgress>;
+  read(query: { period: 'day' }, signal: AbortSignal,
+    onUnavailableGoal?: (unavailable: { readonly goal: 'nutrition' | 'training' | 'sleep' }) => void): Promise<HomeHealthProgress>;
   weeklyAssessment(signal: AbortSignal): Promise<HomeHealthWeek>;
 };
 
@@ -160,11 +171,19 @@ export function homeHealthSource(reader: HomeHealthReader) {
   return async (signal: AbortSignal, needs?: { readonly changes: boolean }): Promise<HomeHealth> => {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
     const late = new Promise<null>(resolve => bounded.addEventListener('abort', () => resolve(null), { once: true }));
+    const failed: ('nutrition' | 'training' | 'sleep')[] = [];
     const [day, week] = await Promise.all([
-      reader.read({ period: 'day' }, signal),
+      reader.read({ period: 'day' }, signal, ({ goal }) => failed.push(goal)),
       needs?.changes === false ? null : Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
     ]);
-    return { ...homeHealthFromProgress(day), changes: week ? changesFromWeek(week) : null };
+    const figures = homeHealthFromProgress(day);
+    // A figure whose goal could not be read is unknown or incomplete, unless its own data already says there is none.
+    const incomplete: Record<typeof failed[number], HomeHealthComponent[]> = {
+      nutrition: figures.mealsLogged ? ['calories', 'protein'] : [], training: figures.steps ? ['steps'] : [],
+      sleep: figures.sleep ? ['sleep'] : [],
+    };
+    const unavailable = failed.flatMap(goal => incomplete[goal]);
+    return { ...figures, changes: week ? changesFromWeek(week) : null, ...(unavailable.length ? { unavailable } : {}) };
   };
 }
 
@@ -200,15 +219,6 @@ const input = z.object({
 // Display is exact. Only the `material` of a figure is rounded, so a slow drift does not retire the item about it.
 const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
 const count = (value: number) => value.toLocaleString('en-GB');
-
-/**
- * Every figure a read answered, whatever the switches allow, so a figure held back by a switch never looks like evidence
- * that is gone. Only identities are kept of it.
- */
-export const homeHealthAnswered = (raw: unknown, today: string, settings: ProactiveSettings) => homeHealthFacts(raw, today, {
-  ...settings, paused: false, suggestionScope: 'all', categories: { ...settings.categories, status: true },
-  sources: { ...settings.sources, health: true, nutrition: true },
-});
 
 /** The facts Home may offer and cite today, limited to what the source settings allow. */
 export function homeHealthFacts(raw: unknown, today: string, settings: ProactiveSettings): HomeHealthFact[] {
