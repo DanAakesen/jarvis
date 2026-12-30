@@ -585,6 +585,7 @@ describe('owner Mail', () => {
     ['a plain part without some words','<p>Hi</p><p>Important</p>','Hi'],
     ['a hidden link','Hi<div style="display:none">' + anchor + '</div>',''],
     ['a background on the body','<body style="background-image:url(https://example.org/p.png)"><p>Hi</p></body>','Hi'],
+    ['a list numbered with letters','<ol type="a"><li>Hi</li></ol>','Hi'],
   ])('refuses a body edit over %s and keeps the stored body through a subject edit',async (_name,html,plain) => {
     const mime = htmlDraft(html,plain);
     const {box,store,call,open,puts} = await storedDraft(mime);
@@ -618,6 +619,7 @@ describe('owner Mail', () => {
     ['Hello *bold* words','<div>Hello <b>bold</b> words</div>'],
     ['- one\n- two\n\nBest\nDan','<ul><li>one</li><li>two</li></ul><div><br></div><div>Best<br>Dan</div>'],
     ['Hi\r\n> quoted words\r\n','Hi<blockquote type="cite">quoted words</blockquote>'],
+    ['Hi\n> said\n>> earlier\n* item','Hi<blockquote>said<blockquote>earlier</blockquote></blockquote><ul><li>item</li></ul>'],
     ['Plan\n1. one\n' + link,'<style>p { color: black }</style><p>Plan</p><ol><li>one</li></ol><p>' + anchor + '</p>'],
   ])('keeps a phone draft editable when its text says all its HTML says: %s',async (plain,html) => {
     const {box,store,open,puts} = await storedDraft(htmlDraft(html,plain));
@@ -687,17 +689,74 @@ describe('owner Mail', () => {
     expect(refused.json()).toMatchObject({error:'plain_text_differs_from_formatted_text'});
     expect(gmail.puts()).toBe(2);
   });
+  const plainDraft = ['To: friend@example.org','Content-Type: text/plain; charset=UTF-8','','Hi'].join('\r\n');
+  const bodyOf = (mime: string) => mime.slice(mime.indexOf('\r\n\r\n'));
+  it.each([
+    ['a lost minus sign','Balance -500 DKK','Balance 500 DKK'],
+    ['another path','See https://example.org/a-b','See https://example.org/a/b'],
+    ['another currency','Pay €500','Pay $500'],
+    ['another decimal mark','Pay 1,500','Pay 1.500'],
+    ['another letter case','Code AbC','Code abc'],
+    ['a space inside a number','Pay 1 500','Pay 1500'],
+    ['a list mark where there is no list','- 500','500'],
+  ])('writes nothing when the two readings differ by %s',async (_name,plain,shown) => {
+    const sent = await gmailKeeping(plainDraft);
+    const refused = await sent.save({text:plain,html:'<div>' + shown + '</div>'});
+    expect([refused.statusCode,refused.json().error]).toEqual([400,'plain_text_differs_from_formatted_text']);
+    // The same difference between the alternatives already stored, edited from either client.
+    const mime = htmlDraft('<div>' + shown + '</div>',plain);
+    const kept = await gmailKeeping(mime);
+    for (const patch of [{text:plain + '\nThanks'},windowsPatch('<div>' + shown + '</div><div>Thanks</div>')]) {
+      expect((await kept.save(patch)).json().error).toBe('edit_in_gmail_to_keep_links_and_images');
+    }
+    expect(sent.puts() + kept.puts()).toBe(0);
+    expect((await kept.save({subject:'Kept'})).statusCode).toBe(200);
+    expect(bodyOf(kept.stored())).toBe(bodyOf(mime));
+  });
+  it('tells a list mark in a list from the same sign elsewhere',async () => {
+    const list = await gmailKeeping(htmlDraft('<ul><li>one</li></ul><div>500</div>','- one\n- 500'));
+    expect((await list.save({text:'- one\n- 500\nThanks'})).statusCode).toBe(400);
+    expect(list.puts()).toBe(0);
+  });
+  it.each([
+    ['<div>Balance -500 DKK, 1,5 % &amp; €20 (a/b)</div>','Balance -500 DKK, 1,5 % & €20 (a/b)'],
+    ['<div dir="auto" style="color:black">See https://example.org/a-b?x=1&amp;y=2</div>','See https://example.org/a-b?x=1&y=2'],
+    ['<div><a href="https://example.org/q" rel="noopener" title="https://example.org/q">https://example.org/q</a></div>','https://example.org/q'],
+    ['<div>Mail <a href="mailto:dan@example.org">dan@example.org</a> or <a href="https://example.org/">https://example.org</a></div>',
+      'Mail dan@example.org or https://example.org'],
+    ['<div><br></div>',''],
+  ])('saves exactly what the Windows editor shows and reads it back: %s',async (html,shown) => {
+    const gmail = await gmailKeeping(plainDraft);
+    expect((await gmail.save(windowsPatch(html))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe(shown);
+    const again = await gmail.read();
+    expect(again.text).toBe(shown);
+    expect((await gmail.save(windowsPatch(again.html + '<div>More</div>'))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe(shown ? shown + '\nMore' : 'More');
+  });
+  it.each([
+    ['a link behind words','<div>Our <a href="https://example.org/q" title="https://example.org/q">quote</a></div>','write_the_link_address_in_the_text'],
+    ['a link behind another address','<div><a href="https://example.org/a">https://example.org/b</a></div>','write_the_link_address_in_the_text'],
+    ['a link joined to words','<div><a href="https://example.org/q">https://example.org/q</a>now</div>','write_the_link_address_in_the_text'],
+    ['a hidden link','<div>Hi</div><div hidden><a href="https://example.org/q">q</a></div>','write_the_link_address_in_the_text'],
+    ['a pasted picture','<div>Hi<img src="data:image/png;base64,iVBORw0KGgo=" alt="Chart"></div>','remove_pictures_or_custom_list_numbers'],
+    ['a list that starts at another number','<ol start="3"><li>Pay</li></ol>','remove_pictures_or_custom_list_numbers'],
+  ])('writes nothing when a rich save would drop %s',async (_name,html,error) => {
+    for (const mime of [plainDraft,htmlDraft('<div>Hi</div>','Hi')]) {
+      const gmail = await gmailKeeping(mime);
+      const refused = await gmail.save(windowsPatch(html));
+      expect([refused.statusCode,refused.json().error]).toEqual([400,error]);
+      expect(gmail.puts()).toBe(0);
+      expect((await gmail.read()).text).toBe('Hi');
+    }
+  });
   it('keeps words that only one alternative has, whichever the editor writes from',async () => {
-    const mime = htmlDraft('<p>Hi 👍</p>','Hi 👍\nDeadline Friday');
-    const formatted = await storedDraft(mime);
-    // A rich editor writes from the HTML, so it would drop what only the plain part says.
-    await expect(saveDraft(formatted.box,formatted.store,{text:'Hi 👍 all',html:'<p>Hi 👍 all</p>'},'correct',(await formatted.open()).revision))
-      .rejects.toMatchObject({code:400});
-    expect(formatted.puts()).toBe(0);
-    await saveDraft(formatted.box,formatted.store,{text:'Hi 👍\nDeadline Friday\nThanks'},'correct',(await formatted.open()).revision);
-    expect(formatted.puts()).toBe(1);
-    const symbol = await storedDraft(htmlDraft('<p>Hi</p><p>👍</p>','Hi'));
-    await expect(saveDraft(symbol.box,symbol.store,{text:'Hi all'},'correct',(await symbol.open()).revision)).rejects.toMatchObject({code:400});
+    for (const [html,plain] of [['<p>Hi 👍</p>','Hi 👍\nDeadline Friday'],['<p>Hi</p><p>👍</p>','Hi']] as const) {
+      const gmail = await gmailKeeping(htmlDraft(html,plain));
+      expect((await gmail.save(windowsPatch('<p>Hi 👍 all</p>'))).statusCode).toBe(400);
+      expect((await gmail.save({text:plain + '\nThanks'})).statusCode).toBe(400);
+      expect(gmail.puts()).toBe(0);
+    }
   });
   it('separates what the HTML shows as blocks by its styles',async () => {
     const {open} = await storedDraft(htmlDraft('<span style="display:block">Hello</span><span style="display: block">World</span>',''));

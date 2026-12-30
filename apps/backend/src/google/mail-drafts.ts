@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef, type MailContentGap } from '@jarvis/contracts';
 import { check, DamagedContent, digest, draftPath, fault, MailFault, MiB, opaque, opaqueDraft, openMailbox, type Mailbox } from './mail-session.js';
-import { addresses, buildMime, bytes, covers, envelope, gmailMessage, header, holdsUnlistedContent, inertHtml, parts, readMessage, rebuildLoses,
-  verified, withHeaders, type DraftFile, type RawMessage } from './mail-mime.js';
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, holdsUnlistedContent, holdsUnwritable, inertHtml, losesLink, parts,
+  readMessage, rebuildLoses, sameReading, verified, withHeaders, type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
 import type { DraftSource, MailStore } from './mail-store.js';
 import type { GoogleApiClient } from './api-client.js';
@@ -166,7 +166,7 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       isDeepStrictEqual(patch.attachments ?? base.attachments,base.attachments)) {
       headersOnly = { ...(patch.subject !== undefined && patch.subject !== fields.subject ? {subject:patch.subject} : {}),
         ...(patch.to ? {to:patch.to} : {}), ...(patch.cc ? {cc:patch.cc} : {}), ...(patch.bcc ? {bcc:patch.bcc} : {}) };
-    } else check(!rebuildLoses(raw,current.html,fields.text,!!patch.html),400,'edit_in_gmail_to_keep_links_and_images');
+    } else check(!rebuildLoses(raw,current.html,fields.text),400,'edit_in_gmail_to_keep_links_and_images');
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);
@@ -177,10 +177,14 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
     // New text without new HTML would leave the old HTML alternative, which recipients' clients show first.
     const html = patch.text !== undefined && patch.html === undefined && patch.text !== base.text ? undefined : edit.html;
     const rich = html ? inertHtml(html) : undefined;
-    // A formatted save sends one reading in both alternatives: the plain one is read from the HTML, not taken from the
-    // client, whose own reading may join blocks. Words the client has that the HTML lacks would be lost, so refuse them.
+    // What a rich editor sends must survive as plain formatting and words, in both alternatives, or nothing is saved.
+    if (patch.html) {
+      check(!holdsUnwritable(patch.html),400,'remove_pictures_or_custom_list_numbers');
+      check(!losesLink([patch.html],rich!),400,'write_the_link_address_in_the_text');
+      check(patch.text === undefined || sameReading(rich!,patch.text,true),400,'plain_text_differs_from_formatted_text');
+    }
+    // Both alternatives then come from the HTML: the client's own reading may join blocks.
     const words = patch.html ? rich!.text.replaceAll('\u00a0',' ') : patch.text ?? base.text ?? '';
-    if (patch.html && patch.text !== undefined) check(covers(words,patch.text),400,'plain_text_differs_from_formatted_text');
     const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
       to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
       text:words, html:rich?.html, attachments:files.map(f => f.attachment) });

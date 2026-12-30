@@ -27,6 +27,9 @@ export function inertHtml(input: string) {
   const html: string[] = [];
   let text = '';
   const anchors: { href: string; start: number; end: number }[] = [];
+  // Where a mail app writes marks into plain text for structure the HTML shows itself: -1 and 2 for bold, 0 quotes, 1 lists.
+  const marks: { at: number; order: number; mark: string }[] = [];
+  const numbers = new Map<object, number>();
   const newLine = () => { if (text && !text.endsWith('\n')) text += '\n'; };
   function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
     check(depth < 128, 413, 'too_large');
@@ -46,8 +49,22 @@ export function inertHtml(input: string) {
     else if (block) newLine();
     if (kept) html.push('<' + kept + '>');
     const start = text.length;
+    if (tag === 'li') {
+      const list = element!.parentNode as DefaultTreeAdapterMap['element'];
+      let mark = '- ';
+      if (list.tagName === 'ol') {
+        const number = numbers.get(list) ?? Number(list.attrs.find(a => a.name === 'start')?.value ?? 1);
+        numbers.set(list, number + 1);
+        mark = number + '. ';
+      }
+      marks.push({ at: start, order: 1, mark });
+    }
     if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
     if (kept && kept !== 'br' && kept !== 'hr') html.push('</' + kept + '>');
+    if (tag === 'blockquote') {
+      for (let line = start; line < text.length; line = text.indexOf('\n', line) + 1 || text.length) marks.push({ at: line, order: 0, mark: '> ' });
+    }
+    if ((tag === 'b' || tag === 'strong') && text.length > start) marks.push({ at: start, order: 2, mark: '*' }, { at: text.length, order: -1, mark: '*' });
     const href = tag === 'a' ? element!.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
     if (href && !href.startsWith('#')) anchors.push({ href, start, end: text.length });
     if (block && tag !== 'br') newLine();
@@ -58,7 +75,16 @@ export function inertHtml(input: string) {
     const shown = inner.trim();
     return { href, shown, alone: !!shown && standsAlone(text, start + inner.length - inner.trimStart().length, shown.length) };
   });
-  return { html: html.join(''), text: text.trim(), links };
+  // The words as plain text may hold them: bare, with quote and list marks, with bold marks and with both.
+  const readings = () => [[], [0, 1], [-1, 2], [-1, 0, 1, 2]].map(orders => {
+    let out = '', from = 0;
+    for (const { at, mark } of marks.filter(m => orders.includes(m.order)).sort((a, b) => a.at - b.at || a.order - b.order)) {
+      out += text.slice(from, at) + mark;
+      from = at;
+    }
+    return out + text.slice(from);
+  });
+  return { html: html.join(''), text: text.trim(), links, readings };
 }
 
 export interface Part {
@@ -321,31 +347,33 @@ function documentElements(source: string) {
   return document && elementsIn(document);
 }
 
-// Everything that says something: letters, digits, currency and emoji, in order. Punctuation, list and quote marks and
-// the invisible marks that steer line breaking do not.
-const wordsIn = (text: string) => text.replace(/[\u00ad\u200b-\u200d\u2060\ufeff\ufffc]/gu,'').normalize('NFC')
-  .match(/[^\s\p{P}\p{Sm}\p{Sk}\p{Cc}\p{Cf}]+/gu) ?? [];
-/** Whether `text` holds all these words in this order; it may hold more, such as list marks and quote marks. */
-function says(text: string, words: string[]) {
-  const have = wordsIn(text);
+// Characters that show nothing, so two readings of one draft may differ in them.
+const unseen = /[\u00ad\u200b-\u200d\u2060\ufeff\ufffc]/gu;
+/**
+ * Whether `plain` has exactly the words, signs and punctuation of `exact`, in order; only white space may differ. With
+ * `joined`, one word of `plain` may also be words `exact` has on separate lines, run together.
+ */
+function sameWords(exact: string, plain: string, joined: boolean) {
+  const words = [...exact.replace(unseen,'').matchAll(/(\s*)(\S+)/gu)];
   let at = 0;
-  return words.every(word => {
-    while (at < have.length && have[at] !== word) at++;
-    return at++ < have.length;
-  });
+  for (const [written] of plain.replace(unseen,'').matchAll(/\S+/gu)) {
+    let length = 0;
+    do {
+      const next = words[at++];
+      if (!next || (length && !(joined && next[1]!.includes('\n'))) || !written.startsWith(next[2]!,length)) return false;
+      length += next[2]!.length;
+    } while (length < written.length);
+  }
+  return at === words.length;
 }
-/** Whether every word of `claimed` is in `text`, in order, where `claimed` may have run neighbouring words together. */
-export function covers(text: string, claimed: string) {
-  const have = wordsIn(text);
-  let at = 0;
-  return wordsIn(claimed).every(word => {
-    for (; at < have.length; at++) {
-      let joined = '', end = at;
-      while (end < have.length && word.startsWith(joined + have[end]!)) joined += have[end++]!;
-      if (joined === word) { at = end; return true; }
-    }
-    return false;
-  });
+/**
+ * Whether `plain` says what this HTML says, with or without the marks mail apps write for quotes, lists and bold. Such a
+ * list mark may be `*` or `•`, and a quote in a quote `>>`.
+ */
+export function sameReading(rich: ReturnType<typeof inertHtml>, plain: string, joined = false) {
+  const [bare, ...marked] = rich.readings();
+  const listed = plain.replace(/^>{2,}/gmu,quote => [...quote].join(' ')).replace(/^([> \t]*)[*•](?=[ \t])/gmu,'$1-');
+  return sameWords(bare!,plain,joined) || marked.some(reading => sameWords(reading,listed,joined));
 }
 /** How often each address can be read on its own in a text. */
 function addressesIn(text: string) {
@@ -378,30 +406,36 @@ function sameDestination(href: string, shown: string) {
   try { return new URL(written).href === new URL(href).href; } catch { return false; }
 }
 
+const isLink = (element: Element) => element.tagName === 'a' && element.attrs.some(a => a.name === 'href' && /^\s*[^#\s]/u.test(a.value));
+// Numbering a rebuilt list cannot keep: another start, another kind of number or a chosen value.
+const renumbers = (element: Element) => element.tagName === 'li' ? element.attrs.some(a => a.name === 'value')
+  : element.tagName === 'ol' && element.attrs.some(a => a.name === 'reversed' || ((a.name === 'start' || a.name === 'type') && a.value.trim() !== '1'));
+/** Whether the HTML draws, loads or numbers something that a rebuilt draft cannot carry. */
+export const holdsUnwritable = (html: string) => documentElements(html)?.some(e => draws(e) || renumbers(e)) ?? true;
+/** Whether writing this HTML as words would lose where a link leads: only an address written out on its own survives. */
+export function losesLink(html: string[], rich: ReturnType<typeof inertHtml>) {
+  const anchors = html.reduce((sum,source) => sum + (documentElements(source)?.filter(isLink).length ?? Infinity),0);
+  // A link the reading leaves out, such as a hidden one, cannot be shown to survive.
+  return anchors > rich.links.length || rich.links.some(({ href, shown, alone }) => !alone || !sameDestination(href,shown));
+}
+
 /**
- * Whether writing this draft again as the words being edited, with its files, would lose something: an element that draws
- * or loads, words or a link destination `editable` does not carry, or where an inline picture sits. An editor that writes
- * `formatted` text works from the HTML, so then the HTML must also say all of `editable`. Fonts and colours are not
- * counted. `html` is the source `readMessage` proved whole.
+ * Whether writing this draft again as words, with its files, would lose something: an element that draws or loads, where
+ * an inline picture sits, a link destination, or anything that only one of its two readings says. `editable` is the text
+ * being edited and `html` the source `readMessage` proved whole. Fonts and colours are not counted.
  */
-export function rebuildLoses(raw: RawMessage, html: string[], editable: string, formatted: boolean) {
+export function rebuildLoses(raw: RawMessage, html: string[], editable: string) {
   if (parts(raw).files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')))) return true;
   if (!html.length) return false;
-  let anchors = 0;
-  for (const source of html) {
-    const found = documentElements(source);
-    if (!found || found.some(draws)) return true;
-    anchors += found.filter(e => e.tagName === 'a' && e.attrs.some(a => a.name === 'href' && /^\s*[^#\s]/u.test(a.value))).length;
-  }
-  const { text, links } = inertHtml(html.join('\n'));
-  // A link that reading leaves out, such as a hidden one, cannot be shown to survive.
-  if (anchors > links.length || !says(editable,wordsIn(text)) || (formatted && !says(text,wordsIn(editable)))) return true;
+  if (html.some(holdsUnwritable)) return true;
+  const rich = inertHtml(html.join('\n'));
+  if (!sameReading(rich,editable) || losesLink(html,rich)) return true;
   const written = addressesIn(editable);
   const needed = new Map<string, number>();
-  return links.some(({ href, shown, alone }) => {
+  return rich.links.some(({ shown }) => {
     const copies = (needed.get(shown) ?? 0) + 1;
     needed.set(shown,copies);
-    return !alone || !sameDestination(href,shown) || (written.get(shown) ?? 0) < copies;
+    return (written.get(shown) ?? 0) < copies;
   });
 }
 /** Whether the HTML holds something that neither its words nor the file list show, such as a remote picture. */
