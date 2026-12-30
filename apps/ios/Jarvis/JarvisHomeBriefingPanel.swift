@@ -203,7 +203,11 @@ struct JarvisHomeBriefingPanel: View {
         VStack(alignment: .leading, spacing: theme.spacing.small) {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 pages(item)
-                footer(item)
+                // At accessibility text sizes the eye stands under the message, its glyph on the text's edge.
+                if typeSize.isAccessibilitySize, store.canMarkSeen {
+                    eye(item)
+                        .padding(.leading, -(JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
+                }
             }
             .jarvisStale(store.isShowingOldItems)
             issue
@@ -211,16 +215,12 @@ struct JarvisHomeBriefingPanel: View {
     }
 
     /// Dan swipes between the messages. All pages are laid out, so the card keeps the height of the longest and never
-    /// jumps. Only the shown page is offered to assistive technology, which pages with the buttons, the position or a
-    /// scroll.
+    /// jumps. Nothing else is drawn for paging.
     private func pages(_ item: JarvisHomeBriefingItem) -> some View {
         ScrollView(.horizontal) {
             HStack(alignment: .top, spacing: 0) {
                 ForEach(store.items, id: \.id) { message in
-                    let isShown = message.id == item.id
-                    text(message, identifier: isShown ? "today.briefing.item" : "")
-                        .containerRelativeFrame(.horizontal)
-                        .accessibilityHidden(!isShown)
+                    text(message).containerRelativeFrame(.horizontal)
                 }
             }
             .scrollTargetLayout()
@@ -246,64 +246,47 @@ struct JarvisHomeBriefingPanel: View {
             }
         }
         .onChange(of: store.selectedID, initial: true) { _, id in page = id }
-        .accessibilityScrollAction { edge in
-            if edge == .leading { store.step(-1) } else if edge == .trailing { store.step(1) }
+        .accessibilityRepresentation { spoken(item) }
+    }
+
+    /// VoiceOver and Switch Control get one element that stays while the pages move under it: the shown message and,
+    /// with several, its position, paged by adjusting it or by scrolling.
+    @ViewBuilder private func spoken(_ item: JarvisHomeBriefingItem) -> some View {
+        let runs = JarvisHomeBriefingSelection.accents(for: item)
+        let message = Color.clear
+            .accessibilityElement()
+            .accessibilityLabel([runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
+                .joined(separator: ", "))
+            .accessibilityAddTraits([.isStaticText, .isHeader])
+            .accessibilityIdentifier("today.briefing.item")
+        if store.items.count > 1 {
+            message
+                .accessibilityValue(JarvisTodayLocalization.string(
+                    .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
+                ))
+                .accessibilityAdjustableAction { direction in store.step(direction == .increment ? 1 : -1) }
+                .accessibilityScrollAction { edge in
+                    if edge == .leading { store.step(-1) } else if edge == .trailing { store.step(1) }
+                }
+        } else {
+            message
         }
     }
 
-    private func text(_ item: JarvisHomeBriefingItem, identifier: String) -> some View {
+    private func text(_ item: JarvisHomeBriefingItem) -> some View {
         let runs = JarvisHomeBriefingSelection.accents(for: item)
         return JarvisCornerText(
             paragraphs: [
                 .init(role: .heading, color: design.palette.ink, runs: runs.headline.map(cornerRun)),
                 .init(role: .body, color: design.palette.inkMuted, runs: runs.body.map(cornerRun)),
             ],
-            accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall,
-            label: [runs.headline, runs.body].map { $0.map(\.text).joined() }.filter { !$0.isEmpty }
-                .joined(separator: ", "),
-            identifier: identifier
+            accent: design.palette.accentInk, corner: corner, paragraphSpacing: theme.spacing.xSmall
         )
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func cornerRun(_ run: JarvisHomeBriefingSelection.Run) -> JarvisCornerText.Run {
         .init(text: run.text, isAccent: run.isAccent)
-    }
-
-    /// Paging is shown only for more than one message, in its own compact row under the text. At accessibility text
-    /// sizes the eye joins it there. The row starts where the icon button's glyph, not its 44 pt hit area, meets the
-    /// text edge, so its first button lines up with the message above it.
-    @ViewBuilder
-    private func footer(_ item: JarvisHomeBriefingItem) -> some View {
-        let stacked = typeSize.isAccessibilitySize && store.canMarkSeen
-        if store.items.count > 1 || stacked {
-            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                if store.items.count > 1 { stepping }
-                if stacked { eye(item) }
-            }
-            .padding(.leading, -(JarvisControlMetrics.iconButtonDiameter - JarvisControlMetrics.iconButtonGlyph) / 2)
-        }
-    }
-
-    private var stepping: some View {
-        HStack(spacing: theme.spacing.xSmall) {
-            JarvisIconButton(
-                title: copy(.briefingPrevious), systemImage: "chevron.left", identifier: "today.briefing.previous",
-                showsBackground: false
-            ) { store.step(-1) }
-            Text(JarvisTodayLocalization.string(
-                .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
-            ))
-            .jarvisType(.bodySmall)
-            .foregroundStyle(design.palette.inkMuted)
-            .monospacedDigit()
-            .accessibilityAdjustableAction { direction in store.step(direction == .increment ? 1 : -1) }
-            .accessibilityIdentifier("today.briefing.position")
-            JarvisIconButton(
-                title: copy(.briefingNext), systemImage: "chevron.right", identifier: "today.briefing.next",
-                showsBackground: false
-            ) { store.step(1) }
-        }
     }
 
     private func continueInChat(_ item: JarvisHomeBriefingItem) {

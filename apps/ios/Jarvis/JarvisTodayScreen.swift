@@ -137,6 +137,7 @@ struct JarvisTodayScreen: View {
     }
 
     @State private var healthSyncState: JarvisHealthSyncState?
+    @State private var taskScope = VaultTaskScope.personal
     @State private var listExpanded = false
     /// The task added from this card, kept in view until the next visit.
     @State private var addedTask: VaultTaskWrite?
@@ -394,7 +395,7 @@ struct JarvisTodayScreen: View {
 
     private var tasksPanel: some View {
         JarvisHomeTasksCard(
-            model: model, language: language, listExpanded: $listExpanded, addedTask: addedTask,
+            model: model, language: language, scope: $taskScope, listExpanded: $listExpanded, addedTask: addedTask,
             pendingTaskIDs: pendingTaskIDs, onNewTask: { sheet = .newTask },
             onOpenTask: { present(.taskDetail($0)) }, onToggle: { await completeTask($0) },
             onPin: { await setPinned($0, $1) }, onOpenTasks: onOpenTasks
@@ -572,8 +573,11 @@ struct JarvisTodayScreen: View {
             arrangeItems: visibleSections.map { JarvisReorderItem(path: $0.rawValue, title: title(of: $0), location: "") },
             onArrangeChanged: { draftOrder = $0 }, onArrangeFinished: { finishArrange(keep: $0) },
             onClose: { sheet = nil },
+            taskScope: taskScope,
             onTaskAdded: { added in
                 addedTask = added
+                // The scope can be changed in the editor: Home follows it, so the new task is in view.
+                if let scope = added.scope { taskScope = scope }
                 successConfirmation = JarvisSuccessConfirmation(message: JarvisNotesCopy(language: language).saved)
             }
         )
@@ -585,13 +589,15 @@ struct JarvisTodayScreen: View {
 // Separate view types keep Home's own body type short enough for the runtime (`JarvisViewTypeProbe`). Home keeps their
 // state, so folding, pins, pending rows and the draft survive a card moving or a sheet opening.
 
-/// Home's open tasks card.
+/// Home's open tasks card, one scope at a time.
 struct JarvisHomeTasksCard: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.dynamicTypeSize) private var typeSize
     @ObservedObject var model: JarvisTodayModel
     let language: JarvisAppLanguage
+    /// The scope on show. Switching it filters the tasks already read; nothing is read again.
+    @Binding var scope: VaultTaskScope
     @Binding var listExpanded: Bool
     let addedTask: VaultTaskWrite?
     let pendingTaskIDs: Set<String>
@@ -605,9 +611,10 @@ struct JarvisHomeTasksCard: View {
         JarvisTodayLocalization.string(key, language: language)
     }
 
-    /// Overdue, today, the other pins, then upcoming and undated work: every loaded open task, each once.
+    /// The scope's overdue, today and pinned tasks, then its upcoming and undated work: every loaded one, each once.
     private var homeTasks: JarvisHomeTaskList {
-        JarvisNotesLogic.homeTasks(model.taskData.value?.tasks ?? [], today: model.taskData.value?.today ?? "",
+        JarvisNotesLogic.homeTasks(model.taskData.value?.tasks ?? [], scope: scope,
+                                   total: model.taskData.value?.total ?? 0, today: model.taskData.value?.today ?? "",
                                    pinned: JarvisSharedNotes.shared.current.pinnedTaskIds, added: addedTask)
     }
 
@@ -616,23 +623,29 @@ struct JarvisHomeTasksCard: View {
         let section = model.taskData
         let visible = listExpanded ? list.tasks : Array(list.tasks.prefix(list.folded))
         return JarvisPanel(title: copy(.panelTasks), isFlush: true) {
-            if let data = section.value { JarvisCount(data.total) }
+            JarvisHomeTasksAccessory(scope: $scope, count: section.value == nil ? nil : list.tasks.count,
+                                     isMinimum: list.unlisted > 0, language: language)
         } content: {
             VStack(spacing: 0) {
-                if let data = section.value {
+                // With accessibility text sizes the header cannot hold the toggle, so it takes a row of its own.
+                if typeSize.isAccessibilitySize {
+                    JarvisHomeTaskScopeToggle(scope: $scope, language: language)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, theme.spacing.medium)
+                        .padding(.vertical, theme.spacing.small)
+                    JarvisDivider()
+                }
+                if section.value != nil {
                     if list.tasks.isEmpty {
-                        JarvisEmptyState(
-                            title: copy(.noOpenTasks), message: copy(.noOpenTasksMessage),
-                            actionTitle: model.notesClient == nil ? nil : JarvisNotesCopy(language: language).newTask,
-                            actionImage: JarvisTaskMetrics.plus, action: onNewTask
-                        )
+                        emptyScope(unlisted: list.unlisted)
+                        taskFooter(hidden: 0, unlisted: 0)
                     } else {
                         ForEach(visible) { task in
                             if task.id != visible.first?.id { JarvisDivider() }
                             taskRow(task)
                         }
-                        // The server cuts very long lists, so the count can name more than any list shows.
-                        taskFooter(hidden: list.tasks.count - list.folded, unlisted: max(data.total - list.tasks.count, 0))
+                        // The server cuts very long lists, so the scope can hold more than any list shows.
+                        taskFooter(hidden: list.tasks.count - list.folded, unlisted: list.unlisted)
                     }
                 } else if section.isLoading {
                     JarvisSkeletonLine(width: nil).padding(theme.spacing.large).accessibilityLabel(copy(.loading))
@@ -648,7 +661,21 @@ struct JarvisHomeTasksCard: View {
             .jarvisMotion(.base, value: visible.map(\.id))
         }
         .jarvisStale(section.value != nil && section.failure != nil)
+        .onChange(of: scope) { _, _ in listExpanded = false }
         .accessibilityIdentifier("today.due")
+    }
+
+    /// A cut list cannot prove that the scope has nothing open, so it only says that none is listed.
+    private func emptyScope(unlisted: Int) -> some View {
+        let notes = JarvisNotesCopy(language: language)
+        return JarvisEmptyState(
+            title: JarvisTodayLocalization.string(unlisted > 0 ? .tasksNoneListed : .tasksNoneOpen,
+                                                  text: scope == .work ? notes.work : notes.personal,
+                                                  language: language),
+            message: unlisted > 0
+                ? JarvisTodayLocalization.string(.tasksUnlisted, count: unlisted, language: language)
+                : copy(.noOpenTasksMessage)
+        )
     }
 
     @ViewBuilder private func taskFooter(hidden: Int, unlisted: Int) -> some View {
@@ -704,7 +731,6 @@ struct JarvisHomeTasksCard: View {
         let isPending = pendingTaskIDs.contains(task.id)
         return JarvisTaskRow(
             title: JarvisTaskTitle.plain(task.text),
-            detail: task.scope == .work ? strings.work : strings.personal,
             meta: JarvisTaskMeta.text(for: task, today: today, language: language),
             priority: priority,
             isLate: task.dueDate.map { $0 < today } ?? false,
@@ -715,10 +741,53 @@ struct JarvisHomeTasksCard: View {
             pin: JarvisTaskPinControl(
                 isPinned: isPinned, title: isPinned ? strings.unpinTask : strings.pinTask,
                 identifier: "today.task.pin." + task.id, isDisabled: isPending
-            ) { Task { await onPin(task, !isPinned) } }
+            ) { Task { await onPin(task, !isPinned) } },
+            isRoomy: true
         )
         .opacity(isPending ? 0.55 : 1)
         .accessibilityAction(named: copy(.markDone)) { Task { await onToggle(task) } }
+    }
+}
+
+/// The Tasks card's header: how many open tasks the shown scope has, and the scope toggle.
+struct JarvisHomeTasksAccessory: View {
+    @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Binding var scope: VaultTaskScope
+    /// Nil while no tasks are loaded.
+    let count: Int?
+    /// The server cut the list, so the scope can hold more than `count`.
+    let isMinimum: Bool
+    let language: JarvisAppLanguage
+
+    var body: some View {
+        HStack(spacing: theme.spacing.small) {
+            if let count {
+                JarvisCount(count, isMinimum: isMinimum)
+                    .accessibilityLabel(isMinimum
+                        ? JarvisTodayLocalization.string(.tasksAtLeast, count: count, language: language)
+                        : count.formatted())
+                    .accessibilityIdentifier("today.tasks.count")
+            }
+            if !typeSize.isAccessibilitySize {
+                // At its own width: offered a share of the header, the selector would take its scrolling form.
+                JarvisHomeTaskScopeToggle(scope: $scope, language: language).fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+}
+
+/// Personal or Work, for Home's Tasks card only.
+struct JarvisHomeTaskScopeToggle: View {
+    @Binding var scope: VaultTaskScope
+    let language: JarvisAppLanguage
+
+    var body: some View {
+        let strings = JarvisNotesCopy(language: language)
+        JarvisPeriodSelector(title: strings.scope, identifierPrefix: "today.tasks.scope", items: [
+            JarvisTabItem(tag: VaultTaskScope.personal, title: strings.personal, identifier: "today.tasks.scope.personal"),
+            JarvisTabItem(tag: VaultTaskScope.work, title: strings.work, identifier: "today.tasks.scope.work"),
+        ], selection: $scope)
     }
 }
 
@@ -951,6 +1020,8 @@ struct JarvisHomeSheetContent: View {
     let onArrangeChanged: ([String]) -> Void
     let onArrangeFinished: (_ keep: Bool) -> Void
     let onClose: () -> Void
+    /// The Tasks card's scope, preselected for a new task; the editor can still change it.
+    let taskScope: VaultTaskScope
     let onTaskAdded: (VaultTaskWrite) -> Void
 
     var body: some View {
@@ -977,7 +1048,7 @@ struct JarvisHomeSheetContent: View {
             )
         case .newTask:
             if let client = model.notesClient {
-                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), scope: .work,
+                JarvisTaskEditorSheet(client: client, copy: JarvisNotesCopy(language: language), scope: taskScope,
                                       onSaved: onTaskAdded)
                     // Also after Cancel: an unconfirmed save may have added the task.
                     .onDisappear { Task { await model.refreshTasks() } }

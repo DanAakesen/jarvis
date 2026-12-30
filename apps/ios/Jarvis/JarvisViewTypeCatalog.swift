@@ -161,6 +161,8 @@ enum JarvisViewTypeCatalog {
         ("JarvisHomeHeader", { JarvisHomeHeader.Body.self }),
         ("JarvisHomePinnedNotes", { JarvisHomePinnedNotes.Body.self }),
         ("JarvisHomeSheetContent", { JarvisHomeSheetContent.Body.self }),
+        ("JarvisHomeTaskScopeToggle", { JarvisHomeTaskScopeToggle.Body.self }),
+        ("JarvisHomeTasksAccessory", { JarvisHomeTasksAccessory.Body.self }),
         ("JarvisHomeTasksCard", { JarvisHomeTasksCard.Body.self }),
         ("JarvisHypnogram", { JarvisHypnogram.Body.self }),
         ("JarvisIconButton", { JarvisIconButton.Body.self }),

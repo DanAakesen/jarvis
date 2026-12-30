@@ -159,28 +159,28 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
-    /// The Home briefing card (the Today card's replacement) swipes and steps between the fixture's messages and takes
-    /// the eye on the one shown, with no vote, dismissal, Health button or way to ask for a new briefing.
+    /// The Home briefing card (the Today card's replacement) swipes between the fixture's messages and takes the eye on
+    /// the one shown, with no paging row, vote, dismissal, Health button or way to ask for a new briefing.
     func testHomeBriefingCardPagesAndMarksOnlyTheShownMessage() {
         launch(["--ui-test-navigation", "--ui-test-today"])
         let item = element("today.briefing.item")
         XCTAssertTrue(item.waitForExistence(timeout: 10), "The Home briefing card shows a message")
         let first = item.label
-        let position = element("today.briefing.position")
-        XCTAssertTrue(position.waitForExistence(timeout: 5), "More than one message shows its position")
+        XCTAssertEqual(item.value as? String, "1 of 3", "VoiceOver hears where it is")
         let eye = element("today.briefing.seen")
         XCTAssertLessThan(eye.frame.minY, item.frame.minY, "The eye lies over the card's top, above the message's first line")
         XCTAssertGreaterThanOrEqual(eye.frame.maxX, item.frame.maxX, "The eye sits at the card's top right")
-        XCTAssertGreaterThan(position.frame.minY, item.frame.maxY - 1, "Paging sits under the message")
         item.swipeLeft()
         XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label != first }, "A swipe shows another message")
+        XCTAssertEqual(element("today.briefing.item").value as? String, "2 of 3")
         XCTAssertFalse(element("today.briefing.seen").isSelected, "Swiping marks nothing")
         element("today.briefing.seen").tap()
         XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.seen").isSelected }, "The eye confirms")
-        element("today.briefing.previous").tap()
-        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label == first }, "Previous goes back")
+        element("today.briefing.item").swipeRight()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").label == first }, "Swiping back returns")
         XCTAssertFalse(element("today.briefing.seen").isSelected, "Only the pressed message is marked")
-        for gone in ["today.briefing.up", "today.briefing.down", "today.briefing.dismiss", "today.briefing.openHealth"] {
+        for gone in ["today.briefing.previous", "today.briefing.next", "today.briefing.position", "today.briefing.up",
+                     "today.briefing.down", "today.briefing.dismiss", "today.briefing.openHealth"] {
             XCTAssertFalse(element(gone).exists, gone)
         }
         XCTAssertFalse(app.buttons["Look again"].exists, "The card cannot ask for a new briefing")

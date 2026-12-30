@@ -4,10 +4,10 @@ import UIKit
 
 /// Text that flows around a free rectangle at its top right corner, the way text wraps a floated image: lines that start
 /// beside the corner stop short of it, lines below it use the full width, and a word that is too wide for the room beside
-/// the corner starts below it whole. The Home briefing card lays its answer buttons over that corner so the message uses
-/// the whole card (#2690). SwiftUI `Text` cannot wrap around a view, so the lines are laid out by TextKit; the rule for
-/// each line is `JarvisCornerFlow`. Text and sizes follow the type scale and Dynamic Type exactly like `.jarvisType`.
-/// Left-to-right text only: the app's languages are Danish and English.
+/// the corner starts below it whole. The Home briefing card lays its eye over that corner so the message uses the whole
+/// card (#2690). SwiftUI `Text` cannot wrap around a view, so the lines are laid out by TextKit; the rule for each line
+/// is `JarvisCornerFlow`. Text and sizes follow the type scale and Dynamic Type exactly like `.jarvisType`. The card
+/// gives it its spoken form. Left-to-right text only: the app's languages are Danish and English.
 struct JarvisCornerText: UIViewRepresentable {
     struct Run: Equatable {
         let text: String
@@ -28,14 +28,10 @@ struct JarvisCornerText: UIViewRepresentable {
     let corner: JarvisCornerFlow.Corner
     /// The space between two paragraphs.
     let paragraphSpacing: CGFloat
-    let label: String
-    let identifier: String
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     func makeUIView(context: Context) -> JarvisCornerTextView {
         let view = JarvisCornerTextView()
-        view.isAccessibilityElement = true
-        view.accessibilityTraits = [.staticText, .header]
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return view
     }
@@ -52,8 +48,6 @@ struct JarvisCornerText: UIViewRepresentable {
 
     private func apply(to view: JarvisCornerTextView) {
         view.update(text: attributedText(), corner: corner)
-        view.accessibilityLabel = label
-        view.accessibilityIdentifier = identifier
     }
 
     private func attributedText() -> NSAttributedString {

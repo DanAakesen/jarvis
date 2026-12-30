@@ -167,24 +167,29 @@ public struct JarvisTaskPinChanges: Equatable, Sendable {
     }
 }
 
-/// The rows of Home's Tasks card.
+/// The rows of Home's Tasks card for the one scope it shows.
 public struct JarvisHomeTaskList: Equatable, Sendable {
     /// Overdue, today, the other pins, then upcoming and undated work, each task once.
     public let tasks: [VaultTask]
     /// How many rows show before the card is expanded: every overdue, today and pinned task, and at least the preview.
     public let folded: Int
+    /// Open tasks the server counted but cut from its list. Their scope is unknown, so while there are any, `tasks` is
+    /// only a minimum for the scope and an empty scope is not proven empty.
+    public let unlisted: Int
 }
 
 extension JarvisNotesLogic {
-    /// Home's Tasks card: overdue and today, then the other pins in their stored order, then upcoming and undated work.
-    /// Upcoming and undated work only fills what is left of the preview. When two or more rows are left and upcoming
-    /// work would fill them all, the last one goes to an undated task, so a task without a date is not hidden. A task
-    /// just added on Home (`added`) is shown too: as the last folded row when it would otherwise be hidden.
+    /// Home's Tasks card, over one scope of the one open-task read: overdue and today, then the other pins in their
+    /// stored order, then upcoming and undated work. Upcoming and undated work only fills what is left of the preview.
+    /// When two or more rows are left and upcoming work would fill them all, the last one goes to an undated task, so a
+    /// task without a date is not hidden. A task just added on Home (`added`) is shown too: as the last folded row when
+    /// it would otherwise be hidden. `total` is the server's count of open tasks in both scopes.
     public static func homeTasks(
-        _ tasks: [VaultTask], today: String, pinned: [String], added: VaultTaskWrite? = nil,
-        preview: Int = JarvisTodayExpansion.cap
+        _ tasks: [VaultTask], scope: VaultTaskScope, total: Int, today: String, pinned: [String],
+        added: VaultTaskWrite? = nil, preview: Int = JarvisTodayExpansion.cap
     ) -> JarvisHomeTaskList {
-        let groups = taskGroups(tasks, today: today)
+        let unlisted = max(total - tasks.filter { !$0.done }.count, 0)
+        let groups = taskGroups(tasks.filter { $0.scope == scope }, today: today)
         let due = groups.overdue + groups.today
         var seen = Set(due.map(\.id))
         let byKey = Dictionary(grouping: groups.upcoming + groups.noDate, by: \.pinKey)
@@ -209,7 +214,7 @@ extension JarvisNotesLogic {
                 folded = position + 1
             }
         }
-        return JarvisHomeTaskList(tasks: rows, folded: folded)
+        return JarvisHomeTaskList(tasks: rows, folded: folded, unlisted: unlisted)
     }
 
     /// Sections for the Tasks page. Pinned tasks lead, in their pinned order, and are not repeated below.

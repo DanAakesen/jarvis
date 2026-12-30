@@ -21,7 +21,6 @@
 "today.showMore" = "Show %ld more";
 "today.nothingPlanned" = "Nothing planned";
 "today.nothingToday" = "Nothing today";
-"today.noOpenTasks" = "No open tasks";
 "today.calendarUnavailable" = "Calendar is not connected to the app yet, so no events are shown. Ask Jarvis in chat for your calendar.";
 "today.tasksUnavailable" = "Tasks unavailable";
 "today.markDone" = "Mark done";
@@ -121,7 +120,10 @@
 "today.couldNotLoadNamed" = "Could not load %@";
 "today.noOpenTasks.message" = "Tasks you add show up here, with or without a date.";
 "today.tasks.all" = "All tasks";
-"today.tasks.unlisted" = "%ld not listed. Search in Tasks for the rest.";
+"today.tasks.unlisted" = "%ld not listed, Personal or Work. Search in Tasks for the rest.";
+"today.tasks.scope.noneOpen" = "No open %@ tasks";
+"today.tasks.scope.noneListed" = "No %@ tasks in this list";
+"today.tasks.atLeast" = "At least %ld";
 "today.calendarFailed" = "Calendar events could not be loaded.";
 "today.tasksFailed" = "Tasks could not be loaded.";
 "today.openCalendar" = "Open Calendar";
@@ -160,8 +162,6 @@
 "today.briefing.staleOffline" = "Offline. Showing the last message.";
 "today.briefing.staleError" = "Could not refresh Home.";
 "today.briefing.position" = "%@ of %@";
-"today.briefing.previous" = "Previous message";
-"today.briefing.next" = "Next message";
 "today.briefing.continueChat" = "Continue in Chat";
 "today.briefing.seen.mark" = "Mark as seen";
 "today.briefing.seen.saving" = "Marking as seen";

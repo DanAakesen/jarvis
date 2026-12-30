@@ -266,20 +266,79 @@ final class JarvisNotesRedesignTests: XCTestCase {
     }
 
     private func openTask(
-        _ id: String, line: Int, due: String? = nil, version: String? = nil, done: Bool = false
+        _ id: String, line: Int, due: String? = nil, version: String? = nil, done: Bool = false,
+        scope: VaultTaskScope = .personal
     ) -> VaultTask {
         VaultTask(id: id, text: id, done: done, dueDate: due, dueTime: nil, dueAt: nil, priority: .normal,
-                  path: "Personal/Tasks.md", line: line, heading: nil, version: version ?? "v-" + id)
+                  path: "Personal/Tasks.md", line: line, heading: nil, version: version ?? "v-" + id, scope: scope)
+    }
+
+    /// Home's list for a complete read: the server's total is every open task it sent.
+    private func homeList(
+        _ tasks: [VaultTask], scope: VaultTaskScope = .personal, pinned: [String] = [], added: VaultTaskWrite? = nil,
+        total: Int? = nil
+    ) -> JarvisHomeTaskList {
+        JarvisNotesLogic.homeTasks(tasks, scope: scope, total: total ?? tasks.filter { !$0.done }.count,
+                                   today: "2026-12-28", pinned: pinned, added: added)
     }
 
     private func homeIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
-        JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned).tasks.map(\.id)
+        homeList(tasks, pinned: pinned).tasks.map(\.id)
     }
 
     /// The rows on the folded card.
     private func foldedIDs(_ tasks: [VaultTask], pinned: [String] = []) -> [String] {
-        let list = JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned)
+        let list = homeList(tasks, pinned: pinned)
         return list.tasks.prefix(list.folded).map(\.id)
+    }
+
+    func testHomeShowsOneScopeAtATimeWithItsOwnDueWorkPinsAndPreview() {
+        let tasks = [
+            openTask("p-late", line: 1, due: "2026-12-27"), openTask("w-late", line: 2, due: "2026-12-27", scope: .work),
+            openTask("p-pin", line: 3), openTask("w-pin", line: 4, scope: .work),
+            openTask("p-soon", line: 5, due: "2026-12-30"), openTask("w-soon", line: 6, due: "2026-12-30", scope: .work),
+            openTask("p-none", line: 7), openTask("w-done", line: 8, done: true, scope: .work),
+        ]
+        let pins = [tasks[3].pinKey, tasks[2].pinKey]
+
+        let personal = homeList(tasks, pinned: pins)
+        XCTAssertEqual(personal.tasks.map(\.id), ["p-late", "p-pin", "p-soon", "p-none"])
+        XCTAssertEqual(personal.folded, 3)
+        XCTAssertEqual(personal.unlisted, 0)
+
+        let work = homeList(tasks, scope: .work, pinned: pins)
+        XCTAssertEqual(work.tasks.map(\.id), ["w-late", "w-pin", "w-soon"])
+        XCTAssertEqual(work.folded, 3)
+
+        // Every open task is in exactly one of the two, so both are reachable through the toggle.
+        XCTAssertEqual(Set(personal.tasks.map(\.id) + work.tasks.map(\.id)),
+                       Set(tasks.filter { !$0.done }.map(\.id)))
+    }
+
+    func testHomeCountsWhatTheServerCutAsUnknownScope() {
+        let listed = [openTask("p", line: 1), openTask("w1", line: 2, scope: .work), openTask("w2", line: 3, scope: .work)]
+        // Seven open, three listed: four are of either scope, whichever is on show.
+        for scope in [VaultTaskScope.personal, .work] {
+            XCTAssertEqual(homeList(listed, scope: scope, total: 7).unlisted, 4, "\(scope)")
+        }
+        let onlyWork = Array(listed.dropFirst())
+        let empty = homeList(onlyWork, total: 500)
+        XCTAssertTrue(empty.tasks.isEmpty)
+        XCTAssertEqual(empty.unlisted, 498, "an empty scope of a cut list is not proven empty")
+        XCTAssertEqual(homeList(onlyWork).unlisted, 0, "a complete read can say the scope is empty")
+    }
+
+    func testATaskAddedUnderEitherScopeStaysInViewThere() {
+        for scope in [VaultTaskScope.personal, .work] {
+            let due = (1...3).map { openTask("due\($0)", line: $0, due: "2026-12-28", scope: scope) }
+            let added = openTask("new", line: 4, version: "n1", scope: scope)
+            let write = VaultTaskWrite(
+                scope: scope, id: added.id, path: added.path, line: added.line, done: false, version: added.version)
+            let list = homeList(due + [added], scope: scope, added: write)
+            XCTAssertEqual(list.tasks.prefix(list.folded).map(\.id), ["due1", "due2", "due3", "new"], "\(scope)")
+            let other: VaultTaskScope = scope == .work ? .personal : .work
+            XCTAssertTrue(homeList(due + [added], scope: other, added: write).tasks.isEmpty, "\(scope)")
+        }
     }
 
     func testFoldedHomeKeepsEveryDueAndPinnedTaskAndFillsOnlySpareRows() {
@@ -419,7 +478,7 @@ final class JarvisNotesRedesignTests: XCTestCase {
         let write = VaultTaskWrite(
             scope: nil, id: added.id, path: added.path, line: added.line, done: false, version: added.version)
         func folded(_ tasks: [VaultTask], _ write: VaultTaskWrite?, pinned: [String] = []) -> [String] {
-            let list = JarvisNotesLogic.homeTasks(tasks, today: "2026-12-28", pinned: pinned, added: write)
+            let list = homeList(tasks, pinned: pinned, added: write)
             return list.tasks.prefix(list.folded).map(\.id)
         }
 
@@ -440,7 +499,7 @@ final class JarvisNotesRedesignTests: XCTestCase {
         // Gone before the read, it promotes nothing, whatever now has its id.
         XCTAssertEqual(folded(due + soon + [older, intruder], write), ["overdue", "today1", "today2"])
         XCTAssertEqual(folded(soon + [older, intruder], write), folded(soon + [older, intruder], nil))
-        let list = JarvisNotesLogic.homeTasks(all, today: "2026-12-28", pinned: [], added: write)
+        let list = homeList(all, added: write)
         XCTAssertEqual(list.tasks.count, all.count)
         XCTAssertEqual(list.tasks.map(\.id).filter { $0 == "new" }, ["new"])
     }

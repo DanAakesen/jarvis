@@ -23,15 +23,18 @@ struct JarvisDivider: View {
 /// A small count beside a heading or tab (`.jv-count`): the tag type in semibold on fill-selected, tabular figures.
 struct JarvisCount: View {
     let value: Int
+    /// The real number can be higher, as when the server cut the list behind it: reads "12+".
+    var isMinimum = false
     @Environment(\.jarvisDesign) private var design
     @ScaledMetric(relativeTo: .caption) private var side: CGFloat = 20
 
-    init(_ value: Int) {
+    init(_ value: Int, isMinimum: Bool = false) {
         self.value = value
+        self.isMinimum = isMinimum
     }
 
     var body: some View {
-        Text(value, format: .number)
+        Text(isMinimum ? "\(value.formatted())+" : value.formatted())
             .font(JarvisFont.font(.tag, weight: .semibold))
             .monospacedDigit()
             .foregroundStyle(design.palette.inkMuted)
@@ -1045,7 +1048,11 @@ struct JarvisTaskRow: View {
     var onOpen: (() -> Void)?
     var openIdentifier = ""
     var pin: JarvisTaskPinControl?
+    /// A title that wraps over as many lines as it needs, its date on its own line and more air around both
+    /// (Home's Tasks card).
+    var isRoomy = false
     @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
@@ -1075,20 +1082,21 @@ struct JarvisTaskRow: View {
         }
         .padding(.leading, 12)
         .padding(.trailing, pin == nil ? 12 : 4)
-        .frame(minHeight: 46)
+        .frame(minHeight: isRoomy ? 56 : 46)
     }
 
     private var summary: some View {
         let palette = design.palette
-        let wraps = typeSize.isAccessibilitySize
+        let wraps = isRoomy || typeSize.isAccessibilitySize
         return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: isRoomy ? theme.spacing.xSmall : 1) {
                 Text(title)
                     .font(JarvisFont.font(size: 14, weight: .medium))
                     .foregroundStyle(isDone ? palette.inkFaint : palette.ink)
                     .strikethrough(isDone, color: palette.inkFaint)
                     .lineLimit(wraps ? nil : 1)
                     .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: wraps)
                 if let detail {
                     Text(detail).font(JarvisFont.font(size: 11.5)).foregroundStyle(palette.inkFaint).lineLimit(1)
                 }
@@ -1098,6 +1106,7 @@ struct JarvisTaskRow: View {
             if isNotSent { JarvisNotSentMark() }
             if !wraps { metaText }
         }
+        .padding(.vertical, isRoomy ? theme.spacing.medium : 0)
     }
 
     @ViewBuilder private var metaText: some View {

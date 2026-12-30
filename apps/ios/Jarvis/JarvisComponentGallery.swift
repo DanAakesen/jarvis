@@ -735,6 +735,9 @@ struct JarvisDesignGallery: View {
                           pin: JarvisTaskPinControl(isPinned: false, title: "Pin task", identifier: "gallery.task.unpinned") {})
             JarvisDivider()
             JarvisTaskRow(title: "Book flights", meta: "Mon", isDone: true) {}
+            JarvisDivider()
+            JarvisTaskRow(title: "Forny sygesikringsbevis og send dokumentationen til pensionsselskabet", meta: "Fri",
+                          onToggle: {}, isRoomy: true)
         }
         JarvisCountLink(title: "2 decisions", role: .decision, isEmphasised: true) {}
         JarvisCountLink(title: "26 awaiting test", role: .test) {}
