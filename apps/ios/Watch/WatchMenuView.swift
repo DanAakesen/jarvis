@@ -11,7 +11,7 @@ struct WatchMenuView: View {
                 VStack(spacing: WatchDesignMetrics.gap) {
                     row("Today", icon: .calendar, detail: todayLine(context.date), route: .today)
                     row("Health", icon: .heart, detail: healthLine(context.date), route: .health)
-                    row("Notes", icon: .noteText, detail: "Read your notes", route: .notes)
+                    row("Notes", icon: .bookClosed, detail: "Read your notes", route: .notes)
                 }
                 .padding(.horizontal, WatchDesignMetrics.pagePadding)
             }
