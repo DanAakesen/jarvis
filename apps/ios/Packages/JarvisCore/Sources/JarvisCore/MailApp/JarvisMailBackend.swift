@@ -120,6 +120,8 @@ public struct JarvisMailDraftRecord: Codable, Equatable, Sendable {
     public var isConflicted: Bool?
     /// Files that went with a removed Gmail draft.
     public var lostFiles: [String]?
+    /// Names of the files in the Gmail draft, so a removal found later can still name them.
+    public var files: [String]?
 }
 
 public protocol JarvisMailDraftKeeping: Sendable {
