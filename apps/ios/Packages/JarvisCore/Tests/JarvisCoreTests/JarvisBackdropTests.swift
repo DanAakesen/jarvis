@@ -33,13 +33,21 @@ final class JarvisBackdropTests: XCTestCase {
     }
 
     func testOpeningDrawsHomesBackdropButThePictureOnlyForTheUnlockedOwnerInView() {
-        for (isUnlocked, isCovered) in [(false, true), (false, false), (true, true), (true, false)] {
-            XCTAssertEqual(JarvisBackdropChoice.dots.underOpening(isUnlocked: isUnlocked, isCovered: isCovered), .dots)
-            XCTAssertEqual(JarvisBackdropChoice.color("#000000").underOpening(isUnlocked: isUnlocked, isCovered: isCovered),
-                           .color("#000000"))
-            // Locked, signed out or in the app switcher: the plain page, neither the picture nor the dots.
-            XCTAssertEqual(JarvisBackdropChoice.image(revision).underOpening(isUnlocked: isUnlocked, isCovered: isCovered),
-                           isUnlocked && !isCovered ? .image(revision) : nil)
+        let states = [false, true]
+        for isUnlocked in states {
+            for isCovered in states {
+                for hasPicture in states {
+                    let shown = { (choice: JarvisBackdropChoice) in
+                        choice.underOpening(isUnlocked: isUnlocked, isCovered: isCovered, hasPicture: hasPicture)
+                    }
+                    XCTAssertEqual(shown(.dots), .dots)
+                    XCTAssertEqual(shown(.color("#000000")), .color("#000000"))
+                    // Locked, signed out, in the app switcher or not on this phone yet: the plain page, neither the
+                    // picture nor the dots.
+                    XCTAssertEqual(shown(.image(revision)),
+                                   isUnlocked && !isCovered && hasPicture ? .image(revision) : nil)
+                }
+            }
         }
         XCTAssertEqual(JarvisBackdropChoice.color("#000000").look(mode: .dark), .color("#000000"), "black stays black")
     }

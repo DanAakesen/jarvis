@@ -318,9 +318,12 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     /// Read from the shared Appearance, so a sync during the opening shows at once.
-    var openingBackdrop: JarvisBackdropChoice? {
-        JarvisNativeAppearance.shared.backdrop.underOpening(
-            isUnlocked: presentation == .unlocked, isCovered: isPrivacyCoverVisible)
+    var openingBackdrop: JarvisBackdropState? {
+        let backdrop = JarvisNativeAppearance.shared.backdrop
+        let picture = backdrop.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
+        return backdrop.underOpening(isUnlocked: presentation == .unlocked, isCovered: isPrivacyCoverVisible,
+                                     hasPicture: picture != nil)
+            .map { JarvisBackdropState(choice: $0, picture: picture) }
     }
 
     /// Decorative motion holds still under the cover, but not while the opening runs beside Face ID.
@@ -871,7 +874,7 @@ struct JarvisGateRootView: View {
     @ViewBuilder
     private var openingColourCover: some View {
         if model.openingState == .visible && !model.openingRevealsHome {
-            JarvisOpeningBackground(choice: model.openingBackdrop)
+            JarvisOpeningBackground(backdrop: model.openingBackdrop)
         }
     }
 
@@ -965,21 +968,21 @@ private struct JarvisGatePageColour: View {
 }
 
 /// Behind Gravity: Home's Appearance backdrop, from the same source and layer, over the plain page. Nil is the plain
-/// page alone (`JarvisBackdropChoice.underOpening`).
+/// page alone (`JarvisBackdropChoice.underOpening`). It never transitions: it is there at once, and a private picture
+/// is gone in the frame the owner leaves.
 private struct JarvisOpeningBackground: View {
-    let choice: JarvisBackdropChoice?
+    let backdrop: JarvisBackdropState?
 
     var body: some View {
         ZStack {
             JarvisGatePageColour()
-            if let choice {
+            if let backdrop {
                 JarvisScreenBackground()
-                    .environment(\.jarvisBackdrop, JarvisBackdropState(
-                        choice: choice,
-                        picture: choice.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }))
+                    .environment(\.jarvisBackdrop, backdrop)
+                    .transition(.identity)
             }
         }
-        .jarvisMotion(.base, value: choice)
+        .transaction { $0.animation = nil }
     }
 }
 
@@ -1002,6 +1005,10 @@ private struct JarvisGateOverlayView: View {
                 // A gate that needs Dan takes taps while the particles still leave.
                 .allowsHitTesting(model.openingRun.plan(model.openingTiming).ending != .attention)
             }
+            // A reveal still fading out keeps what it last drew, so cover it at once when the owner leaves.
+            if model.hidesOpening && !model.isFirstRunVisible {
+                JarvisGatePageColour().transition(.identity)
+            }
         }
         .accessibilityAddTraits(.isModal)
         // This window is hosted outside the app's scene, so SwiftUI never reports the scene's phase to it and the
@@ -1014,7 +1021,7 @@ private struct JarvisGateOverlayView: View {
     @ViewBuilder
     private var base: some View {
         if model.openingState == .visible && !model.openingRevealsHome {
-            JarvisOpeningBackground(choice: model.openingBackdrop)
+            JarvisOpeningBackground(backdrop: model.openingBackdrop)
         } else if model.presentation != .unlocked {
             JarvisGateSurface(
                 presentation: model.presentation,
