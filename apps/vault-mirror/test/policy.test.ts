@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { isApprovedPath, planReconcile, validatePolicy } from '../src/engine/index.js';
-import { fixture, policyData, record } from './fixtures.js';
+import { fixture, policyData, record, sensitiveText } from './fixtures.js';
 
 const validated = validatePolicy({ ...policyData, allowedRoots: ['Notes', 'General', '_agent-activity'] });
 if (!validated.success) throw new Error('policy-invalid');
@@ -67,6 +67,15 @@ describe('isApprovedPath', () => {
     expect(plan.counters.deferredOnO).toBe(0);
     expect(plan.counters.resolvedInObsidianFavor).toBe(1);
     expect(plan.actions.filter(action => action.kind === 'updateOnO')).toHaveLength(11);
+  });
+
+  it('screens outgoing text behind a byte order mark', () => {
+    const anchored = validatePolicy({ ...policyData, secretPatterns: ['^synthetic-sensitive'] });
+    if (!anchored.success) throw new Error('policy-invalid');
+    const { input } = fixture(`\uFEFF${sensitiveText}`);
+    const plan = planReconcile({ ...input, policy: anchored.policy });
+    expect(plan.counters.credentialMatches).toBe(1);
+    expect(plan.actions).toEqual([]);
   });
 
   it('retains hard side-loss guards while batching ordinary work', () => {

@@ -131,18 +131,21 @@ class VaultMirrorProbeTests(unittest.TestCase):
                 "template": {"containers": [{"image": JOB["properties"]["template"]["containers"][0]["image"]}]},
             },
         }
-        attention = (
-            '{"outcome":"needs-attention","reason":"conflict","durationMs":1,'
-            '"conflicts":1}'
-        )
-        with (
-            patch(
-                "vault_mirror_probe.az",
-                side_effect=[JOB, {"clientId": "client-fixture"}, [execution], execution],
-            ),
-            patch("vault_mirror_probe.read_logs", return_value=attention),
-        ):
-            self.assertEqual(probe("sub", "group", "on", 25, 3, 600, 0, clock=lambda: NOW)["verdict"], "attention")
+        # Waiting on a name Dan can change is a warning, not a failed release.
+        for reason in ("conflict", "upload-paused"):
+            attention = (
+                '{"outcome":"needs-attention","reason":"%s","durationMs":1,'
+                '"conflicts":1}' % reason
+            )
+            with (
+                patch(
+                    "vault_mirror_probe.az",
+                    side_effect=[JOB, {"clientId": "client-fixture"}, [execution], execution],
+                ),
+                patch("vault_mirror_probe.read_logs", return_value=attention),
+            ):
+                result = probe("sub", "group", "on", 25, 3, 600, 0, clock=lambda: NOW)
+                self.assertEqual((result["verdict"], result["runner"]["reason"]), ("attention", reason))
         healthy = (
             '{"outcome":"ok","durationMs":1,"changedOnGitHub":26,'
             '"deferredOnGitHub":1}'

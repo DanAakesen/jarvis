@@ -2,7 +2,7 @@ import { createPrivateKey } from 'node:crypto';
 import { SignJWT } from 'jose';
 import { createHash } from 'node:crypto';
 import { contentHash, isApprovedPath } from '../engine/index.js';
-import { contentSize } from '../engine/normalize.js';
+import { contentSize, foldersOf, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { ValidatedPolicy } from '../engine/policy.js';
 import type { GitHubClient, GitHubSnapshot, RemoteFile } from './types.js';
 import { VAULT_BRANCH, VAULT_REPOSITORY } from './types.js';
@@ -66,7 +66,8 @@ function decodeBlob(value: unknown): string {
   }
   const bytes = Buffer.from(blob.content.replace(/\s/gu, ''), 'base64');
   if (bytes.includes(0)) throw new GitHubContentError();
-  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  // ignoreBOM keeps a leading byte order mark as part of the note's text.
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new GitHubContentError(); }
 }
 
@@ -241,6 +242,11 @@ export function createGitHubMirrorClient(options: {
           path: item.path, sha: item.sha.toLowerCase(), size: item.size as number, mode: item.mode,
         }];
       });
+      // Submodules have no size, so occupancy is read from the raw rows.
+      const paths = treeRows.flatMap(value => {
+        const item = object(value);
+        return typeof item?.path === 'string' && item.type !== 'tree' ? [item.path] : [];
+      });
       const approved = entries.filter(file => isApprovedPath(options.policy, file.path));
       if (approved.length > maxApprovedFiles) throw new GitHubMirrorError('unexpected');
       const files = new Map<string, RemoteFile>();
@@ -268,7 +274,7 @@ export function createGitHubMirrorClient(options: {
           files.set(file.path, record);
         }
       });
-      return { head, tree: treeSha.toLowerCase(), files };
+      return { head, tree: treeSha.toLowerCase(), files, paths };
     },
 
     async readFile(file, signal) {
@@ -278,6 +284,16 @@ export function createGitHubMirrorClient(options: {
 
     async commit(snapshot, actions, signal, beforeWrite) {
       const changes: { path: string; mode: '100644'; type: 'blob'; sha: string | null }[] = [];
+      // Actions carry NFC paths; a change must name the existing entry in its own spelling.
+      const spellings = spellingsByIdentity(snapshot.files.keys());
+      const folders = spellingsByIdentity(foldersOf(snapshot.paths));
+      const target = (path: string): string => {
+        const existing = spellings.get(path) ?? [];
+        const spelled = existing.length === 0 ? placeInFolders(path, folders) :
+          existing.length === 1 ? existing[0] : undefined;
+        if (spelled === undefined) throw new GitHubMirrorError('unexpected');
+        return spelled;
+      };
       for (const action of actions) {
         if (action.kind === 'createOnG' || action.kind === 'updateOnG') {
           await beforeWrite();
@@ -287,9 +303,9 @@ export function createGitHubMirrorClient(options: {
           if (typeof blob?.sha !== 'string' || !/^[a-f0-9]{40}$/iu.test(blob.sha)) {
             throw new GitHubMirrorError('unexpected');
           }
-          changes.push({ path: action.path, mode: '100644', type: 'blob', sha: blob.sha.toLowerCase() });
+          changes.push({ path: target(action.path), mode: '100644', type: 'blob', sha: blob.sha.toLowerCase() });
         } else if (action.kind === 'deleteOnG') {
-          changes.push({ path: action.path, mode: '100644', type: 'blob', sha: null });
+          changes.push({ path: target(action.path), mode: '100644', type: 'blob', sha: null });
         }
       }
       if (changes.length === 0) return;
