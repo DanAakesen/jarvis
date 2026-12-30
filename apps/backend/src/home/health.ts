@@ -41,11 +41,13 @@ export type HomeHealthFact = {
   material: string;
   /** Identities of source refs that report exactly the same thing for the same day. */
   covers: readonly string[];
-  /** Offered to the model, but not worth a line of its own without one. */
-  modelOnly?: boolean;
 };
 
 export const homeHealthRefPrefix = 'home-health:';
+
+/** Whether every figure Home can cite is still permitted, so a published card may be kept while Health cannot be read. */
+export const homeHealthPermitted = (settings: ProactiveSettings) => settings.suggestionScope !== 'work' &&
+  findingAllowed(settings, 'status', 'personal', []) && proactiveEvidenceSourcesAllowed(settings, ['health', 'nutrition']);
 
 /** The part of the Health service's `HealthProgress` day read that Home uses. */
 export type HomeHealthProgress = {
@@ -151,36 +153,6 @@ export function homeHealthSource(reader: HomeHealthReader) {
   };
 }
 
-// The first one present leads. Headlines and highlights carry no numbers, because a Lock Screen shows them.
-const leads = [
-  ['calories', "Today's calorie budget", 'calorie budget'],
-  ['protein', 'Protein today', 'Protein'],
-  ['burn', 'Calories burned today', 'calories burned'],
-  ['workouts', "Today's training", 'training'],
-  ['sleep', "Last night's sleep", 'sleep'],
-  ['steps', 'Steps so far today', 'Steps'],
-  ['change', 'A health change to note', 'health change'],
-] as const;
-
-/** The wording of the card Home builds itself, without a model, from today's facts. */
-export function homeHealthSummary(facts: readonly HomeHealthFact[]) {
-  let lead: (typeof leads)[number] | undefined;
-  let body = '';
-  for (const candidate of leads) {
-    for (const fact of facts) {
-      if (fact.modelOnly || fact.key.split('-')[0] !== candidate[0]) continue;
-      // Say once how many meals the food figures rest on.
-      const text = fact.key === 'protein' && lead?.[0] === 'calories'
-        ? fact.text.replace(/, from [\d,]+ logged meals?\./u, '.') : fact.text;
-      const next = body ? `${body} ${text}` : text;
-      if (next.length > 400) continue;
-      body = next;
-      lead ??= candidate;
-    }
-  }
-  return lead ? { headline: lead[1], body, highlights: [lead[2]] } : undefined;
-}
-
 // Each field is read on its own, so one bad value drops that fact and leaves the others.
 const amount = z.number().finite().min(-20_000).max(200_000).nullish().catch(null);
 const workout = z.object({
@@ -223,10 +195,10 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
   const data = parsed.data;
   const facts: HomeHealthFact[] = [];
   const add = (key: string, source: HomeHealthFact['source'], needs: HomeHealthFact['source'][], covers: string[], text: string,
-    material = text, modelOnly = false) => {
+    material = text) => {
     if (hasCredentialMarker(text) || !proactiveEvidenceSourcesAllowed(settings, needs)) return;
     facts.push({ key, refId: `${homeHealthRefPrefix}${today}:${key}`, source, label: `today · ${key.replace('-', ' ')}`, text,
-      material, covers, ...(modelOnly ? { modelOnly } : {}) });
+      material, covers });
   };
   const meals = data.mealsLogged ?? 0;
   const logged = `${count(meals)} logged ${meals === 1 ? 'meal' : 'meals'}`;
@@ -257,18 +229,18 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
     add('burn', 'health', ['health'], [], `${count(total)} calories burned so far today${asOf}, workouts included.`,
       String(floor(total, 100)));
   } else if (data.burn?.totalKcal == null && (active > 0 || resting > 0)) {
-    // One part is unknown, so no total is named. Resting energy alone is not worth a line of its own.
+    // One part is unknown, so no total is named.
     add('burn', 'health', ['health'], [], `${[
       active > 0 ? `${count(active)} active calories` : '', resting > 0 ? `${count(resting)} resting calories` : '',
     ].filter(Boolean).join(' and ')} burned so far today${asOf}; the total is not known.`,
-    `${floor(active, 100)}|${floor(resting, 100)}`, active === 0);
+    `${floor(active, 100)}|${floor(resting, 100)}`);
   }
   const steps = whole(data.steps?.count);
   if (steps >= 2_000) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
       `${count(steps)} steps recorded so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
-      `${floor(steps, 2_000)}|${target}`, !(target != null && target > 0));
+      `${floor(steps, 2_000)}|${target}`);
   }
   if (data.sleep && data.sleep.date === today) {
     const hours = (minutes: number) => `${Math.floor(minutes / 60)} h ${minutes % 60} min`;

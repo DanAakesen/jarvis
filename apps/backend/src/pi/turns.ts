@@ -7,6 +7,7 @@ import type { PiProactiveEvidence } from './store.js';
 import type { OutreachHoldReason, OutreachRefusalCode } from '../proactive/events/event-queue.js';
 import type { ToolExecutionMetadata } from '../core/tool-registry.js';
 import type { PiActionCertainty } from '../database/pi-action-receipts.js';
+import type { PaidLookup } from '../core/paid-lookup.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -21,9 +22,20 @@ import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 export const messageNeeds = ['decision', 'action', 'unsure'] as const;
 export type MessageNeed = (typeof messageNeeds)[number];
 
+/** A look made only for Home: web and X lookups are held against Home's caps before they are sent. */
+export interface PiHomeLookups {
+  hold(worstCaseDkk: number): Promise<PaidLookup | undefined>;
+  /** Makes a lookup's results citable on a card. */
+  found(tool: string, result: unknown): void;
+}
+
 /** What the brain did in one wake, recorded by the tools themselves (never taken from model text). */
 export interface PiBrainRun {
   stageBriefing?: (input: unknown) => boolean;
+  /** Screens this wake's own mail and calendar reads, so no Home card can quote them. */
+  screenRead?: (tool: string, result: unknown) => void;
+  /** A look made only for Home: it reads and stages Home cards, and changes or sends nothing else. */
+  readonly home?: PiHomeLookups;
   readonly startJob?: ReturnType<typeof import('./brain/job.js').jobQueue> | undefined;
   /** False once the wake no longer holds its claimed work: it then starts no effect and publishes nothing. */
   readonly holdsLease?: (() => Promise<boolean>) | undefined;

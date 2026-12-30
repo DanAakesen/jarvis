@@ -1,33 +1,31 @@
 import { settlementCeiling } from '../core/usage-pricing.js';
 import { randomUUID } from 'node:crypto';
 import type { HomeBriefingStatus } from '@jarvis/contracts';
-import { homePromptMaxBytes, homeWindow, homeWindowStarts, type BriefingTrigger, type HomeBriefingService } from './briefing.js';
-import { homeFixedRules } from './instructions.js';
+import {
+  homeWindow, homeWindowStarts, type BriefingAssessment, type BriefingPlan, type BriefingTrigger, type HomeBriefingService,
+  type HomePublication,
+} from './briefing.js';
 import { canRunWithinBudget, effectiveProactiveBudget } from '../proactive/budget.js';
 import { nextReleaseAt, releasedBy } from '../proactive/pacing.js';
 import type { ProactiveStore } from '../proactive/store.js';
 import { dayKey, monthKey, nextCopenhagenDayStart, resolveCopenhagenLocalInstant } from '../proactive/time.js';
-import { findingCategories } from '../proactive/types.js';
+import type { StopReport } from '../core/owner-work.js';
 
 /*
- * Independent Home assessment generation.
+ * When PI looks at Home.
  *
- * Home no longer waits for a PI outreach wake. A single model call writes the same assessment document the PI wake writes,
- * through the same validation (briefing.plan builds it, stampsFor checks it). Home spend is recorded as kind 'home': it counts
- * toward the shared monthly cap and never toward the daily wake allowance. The worst case of an in-flight call is held in the
- * run row, which wake admission reads under the same applock, so a sublimit and the shared cap cannot be overspent by a race.
+ * PI writes every Home assessment. A wake that reviews something else can publish one on the way; this schedules a look made
+ * only for Home for the planned windows, material changes, expiry and Dan's refresh when no wake has covered them.
+ * briefing.plan builds the assessment and stampsFor checks every card, the same on both. A look's spend is recorded as kind
+ * 'home': it counts toward the shared monthly cap and never toward the daily wake allowance. The worst case of an in-flight
+ * look is held in the run row, which wake admission reads under the same applock, so a sublimit and the shared cap cannot be
+ * overspent by a race.
  */
 
 export const nilRevision = '00000000-0000-0000-0000-000000000000';
 export const homeLeaseMs = 5 * 60_000;
 export const homeRunsPerDay = 8;
 export const homeFailureBlock = 3;
-/**
- * Pessimistic bounds of one call. The Home prompt is at most 16 KB once JSON-encoded and the whole request body at most
- * 20 KB; a token is never shorter than one byte, so the request body's byte length bounds the input tokens whatever the
- * script (a single large non-ASCII candidate included). The completion is capped at the output tokens.
- */
-export const homeLimits = { promptBytes: homePromptMaxBytes, requestBytes: 20_000, outputTokens: 3_072 } as const;
 /** The smallest amount the ledger can hold (four decimals). Any real call costs at least this much. */
 const minimumChargeDkk = 0.0001;
 const warmMs = 10 * 60_000;
@@ -109,6 +107,11 @@ const automaticRuns = homeRunsPerDay - 1;
 /** Automatic runs beyond one per planned window; these are spread over the day. */
 const spreadRuns = automaticRuns - homeWindowStarts.length;
 
+/** When the next planned window opens after `at`. */
+const nextWindowAt = (at: Date): number =>
+  homeWindowStarts.map(start => resolveCopenhagenLocalInstant(dayKey(at), start).getTime()).find(open => open > at.getTime()) ??
+  resolveCopenhagenLocalInstant(dayKey(nextCopenhagenDayStart(at)), homeWindowStarts[0]).getTime();
+
 /**
  * Keeps a changing night from spending the day. Each planned window gets its first refresh at once and adds one run when it
  * opens; the rest follow the day's pace. A failed window refresh keeps its place for the backoff retry.
@@ -121,9 +124,7 @@ function pace(run: HomeRun, at: Date, planned: boolean): { reason: 'paced'; retr
   const opens = homeWindowStarts.map(start => resolveCopenhagenLocalInstant(dayKey(at), start).getTime());
   const opened = opens.filter(open => open <= at.getTime()).length;
   if (used < (planned && !tried ? automaticRuns : opened + releasedBy(spreadRuns, at, morning))) return undefined;
-  const nextWindow = opens.find(open => open > at.getTime()) ??
-    resolveCopenhagenLocalInstant(dayKey(nextCopenhagenDayStart(at)), morning).getTime();
-  return { reason: 'paced', retryAt: Math.min(nextWindow, nextReleaseAt(spreadRuns, used - opened, at, morning).getTime()) };
+  return { reason: 'paced', retryAt: Math.min(nextWindowAt(at), nextReleaseAt(spreadRuns, used - opened, at, morning).getTime()) };
 }
 
 /** The one admission rule, used to claim a run and to describe one read-only. */
@@ -162,6 +163,8 @@ export interface HomeGenerationStore {
   peek: HomeBackend['peek'];
   patchSettings: HomeBackend['patchSettings'];
   claim(input: ClaimInput, signal: AbortSignal): Promise<ClaimResult>;
+  /** Raises a run's reservation to `totalDkk` under the same caps as its claim. False when they cannot cover it. */
+  authorize(input: { runId: string; totalDkk: number; now: Date }, signal: AbortSignal): Promise<boolean>;
   settle(input: SettleInput, signal: AbortSignal): Promise<'settled' | 'lost'>;
 }
 
@@ -169,6 +172,19 @@ export function createHomeGenerationStore(backend: HomeBackend): HomeGenerationS
   return {
     peek: backend.peek,
     patchSettings: backend.patchSettings,
+    authorize: (input, signal) => backend.transact(async tx => {
+      const run = await tx.run();
+      if (run.runId !== input.runId) return false;
+      const total = settlementCeiling(input.totalDkk);
+      if (total <= run.reservedDkk) return true;
+      const settings = await tx.settings();
+      const ledger = await tx.ledger(run.monthKey ?? monthKey(input.now));
+      if (ledger.paused || settings.monthlyCeilingDkk === 0 ||
+          !canRunWithinBudget(ledger.budgetLimitDkk, ledger.sharedSpentDkk + ledger.otherReservedDkk, total) ||
+          (settings.monthlyCeilingDkk !== null && round4(ledger.homeSpentDkk + total) > settings.monthlyCeilingDkk)) return false;
+      await tx.saveRun({ ...run, reservedDkk: total });
+      return true;
+    }, signal),
     claim: (input, signal) => backend.transact(async tx => {
       const at = input.now.getTime();
       const month = monthKey(input.now);
@@ -274,8 +290,7 @@ export function createMemoryHomeBackend(proactive: ProactiveStore): HomeBackend 
 }
 
 export type HomeDispatch = 'none' | 'sent' | 'unknown' | 'rejected';
-export type HomeModelResult = {
-  text?: string;
+export type HomeLookResult = {
   /**
    * none: nothing left the process, so nothing was billed. rejected: the service refused the request outright (401, 403 or
    * 429) and runs nothing for such a response, so nothing was billed either. sent: a response came back, which may have
@@ -284,14 +299,29 @@ export type HomeModelResult = {
    */
   dispatch: HomeDispatch;
   usage?: { inputTokens: number; outputTokens: number; costDkk: number };
+  /** What became of the cards PI staged; absent when it staged none. */
+  publication?: HomePublication;
+  /** A fixed word for the log when nothing was published. */
+  reason?: string;
 };
-/** The price ceiling of one concrete request: the prompt, the output limit and the model it will be sent to. */
+/** The price ceiling of one look before its first request. The look asks for more before a larger request. */
 export type HomeQuote = { readonly worstCaseDkk: number };
+export type HomeLook = {
+  runId: string;
+  trigger: BriefingTrigger;
+  assessment: BriefingAssessment;
+  quote: HomeQuote;
+  /** Raises the reservation to this total under the caps; false when they cannot cover it. */
+  authorize(totalDkk: number): Promise<boolean>;
+  holdsLease(): Promise<boolean>;
+};
+/** PI, asked for one look made only for Home. */
 export interface HomeModel {
-  /** unavailable: no usable model. too_large: the encoded request exceeds the bound, so it must not be sent. */
-  quote(prompt: string, signal: AbortSignal): Promise<HomeQuote | 'unavailable' | 'too_large'>;
-  /** Sends exactly what was quoted, to the quoted model. Reports what was dispatched even when it fails. */
-  complete(prompt: string, quote: HomeQuote, signal: AbortSignal): Promise<HomeModelResult>;
+  /** True while a brain wake runs; it may write Home itself, so a second paid look would duplicate it. */
+  busy(): boolean;
+  /** unavailable: no priced model or PI's route is blocked. */
+  quote(signal: AbortSignal): Promise<HomeQuote | 'unavailable'>;
+  look(input: HomeLook, signal: AbortSignal): Promise<HomeLookResult>;
 }
 
 type Logger = { info(fields: Record<string, unknown>, message: string): void; warn(fields: Record<string, unknown>, message: string): void };
@@ -310,32 +340,8 @@ export type HomeTickResult =
   | { result: 'empty' | 'published' | 'superseded' | 'skipped_stale' | 'failed'; trigger: BriefingTrigger; reason?: string }
   | { result: 'busy' };
 
-/** The generator's own rules in `home/instructions.ts`, which Settings lists read-only. The person's saved instruction arrives as data in the user message. */
-export const homeSystemPrompt = homeFixedRules('generator').join(' ');
-
-export const homeResponseSchema = {
-  name: 'home_assessment',
-  schema: {
-    type: 'object', additionalProperties: false, required: ['items'],
-    properties: {
-      items: {
-        type: 'array',
-        items: {
-          type: 'object', additionalProperties: false,
-          required: ['headline', 'body', 'highlights', 'expiresAt', 'category', 'scope', 'refIds'],
-          properties: {
-            headline: { type: 'string' }, body: { type: 'string' },
-            highlights: { type: 'array', items: { type: 'string' } },
-            expiresAt: { type: 'string' },
-            category: { type: 'string', enum: [...findingCategories] },
-            scope: { type: 'string', enum: ['personal', 'work', 'unknown'] },
-            refIds: { type: 'array', items: { type: 'string' } },
-          },
-        },
-      },
-    },
-  },
-} as const;
+/** Longer than PI's wake deadline, shorter than the run lease. */
+const lookTimeoutMs = 240_000;
 
 export function createHomeGenerator(options: HomeGeneratorOptions) {
   const { briefing, store, model, now } = options;
@@ -344,8 +350,9 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
   const newRunId = options.runId ?? randomUUID;
   let running = false;
   let nudged = false;
+  let looking = false;
   let timer: ReturnType<typeof setInterval> | undefined;
-  // Price ceiling of the largest admissible request; unknown until a model has been asked, never assumed to be zero.
+  // Price ceiling of one look; unknown until PI has been asked, never assumed to be zero.
   let probe: { dkk: number; at: number } | undefined;
   let modelMissing = false;
   // Per replica and in memory only: avoids a locked claim every tick while something known blocks a run.
@@ -354,6 +361,9 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
   let lastLogged = '';
   let last: HomeTickResult | undefined;
   let lastStatus: HomeBriefingStatus | undefined;
+  // The pass under way, which Dan's "Stop" can reach (#2762).
+  let current: Pass | undefined;
+  interface Pass { readonly stop: AbortController; working: boolean; published: boolean; readonly ended: Promise<void> }
 
   const note = (fields: Record<string, unknown>, level: 'info' | 'warn' = 'info') => {
     const key = JSON.stringify(fields);
@@ -362,12 +372,11 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     log?.[level](fields, 'home.generation');
   };
 
-  /** Learns what the largest admissible request would cost, so a status or precheck never assumes it is free. */
+  /** Learns what a look would cost, so a status or precheck never assumes it is free. */
   async function warm(signal: AbortSignal): Promise<void> {
     if (probe && now().getTime() - probe.at < warmMs) return;
-    // A string of one-byte characters has the byte length of the largest encoded prompt.
-    const quote = await model.quote('x'.repeat(homeLimits.promptBytes - 2), signal);
-    if (typeof quote === 'string') {
+    const quote = await model.quote(signal);
+    if (quote === 'unavailable') {
       modelMissing = true;
       probe = undefined;
       return;
@@ -376,7 +385,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     probe = { dkk: settlementCeiling(quote.worstCaseDkk), at: now().getTime() };
   }
 
-  async function run(signal: AbortSignal): Promise<HomeTickResult> {
+  async function run(signal: AbortSignal, pass: Pass): Promise<HomeTickResult> {
+    const stopped = () => pass.stop.signal.aborted;
     const plan = await briefing.plan(signal);
     if (plan.kind === 'skip') {
       note({ result: 'skipped', reason: plan.reason });
@@ -387,31 +397,54 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (!manual && hold && hold.basis === plan.basis && hold.until > at.getTime()) {
       return { result: 'skipped', reason: 'held' };
     }
+    // What Dan stopped is not run again: his request is closed, and unchanged material waits for the next planned window.
+    const drop = async (costDkk = 0): Promise<HomeTickResult> => {
+      if (manual) await briefing.clearRequest(plan.requestedAt, AbortSignal.timeout(10_000)).catch(() => false);
+      hold = { basis: plan.basis, until: nextWindowAt(at) };
+      note({ result: 'skipped', reason: 'owner_stopped', trigger: plan.trigger, costDkk: round4(costDkk) });
+      return { result: 'skipped', reason: 'owner_stopped' };
+    };
+    if (stopped()) return drop();
     if (plan.kind === 'empty') {
       // Nothing to say is a fact, not a failure, and costs nothing: no model call and no reservation.
+      pass.working = true;
       const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
+      pass.published ||= published === 'published';
       note({ result: published === 'published' ? 'empty' : published, trigger: plan.trigger });
       return published === 'published'
         ? { result: 'empty', trigger: plan.trigger }
         : { result: published === 'superseded' ? 'superseded' : 'skipped_stale', trigger: plan.trigger };
     }
-    const quote = await model.quote(plan.assessment.prompt, signal);
+    if (model.busy()) {
+      note({ result: 'skipped', reason: 'wake_running' });
+      return { result: 'skipped', reason: 'wake_running' };
+    }
+    // Set before the next await, so a wake that starts now is not invited to write Home a second time.
+    looking = true;
+    try { return await look(plan, at, manual, signal, pass, drop); }
+    finally { looking = false; }
+  }
+
+  async function look(
+    plan: Extract<BriefingPlan, { assessment: BriefingAssessment }>, at: Date, manual: boolean, signal: AbortSignal,
+    pass: Pass, drop: (costDkk?: number) => Promise<HomeTickResult>,
+  ): Promise<HomeTickResult> {
+    const stopped = () => pass.stop.signal.aborted;
+    const owned = AbortSignal.any([signal, pass.stop.signal]);
+    const quote = await model.quote(owned).catch((error: unknown) => {
+      if (stopped()) return undefined;
+      throw error;
+    });
+    if (quote === undefined || stopped()) return drop();
     modelMissing = quote === 'unavailable';
     if (quote === 'unavailable') {
       note({ result: 'skipped', reason: 'model_unavailable' }, 'warn');
       return { result: 'skipped', reason: 'model_unavailable' };
     }
-    if (quote === 'too_large') {
-      // Never send what the bound does not cover. Nothing is reserved and nothing is spent.
-      hold = { basis: plan.basis, until: at.getTime() + 10 * 60_000 };
-      if (manual) await briefing.clearRequest(plan.requestedAt, signal);
-      note({ result: 'skipped', reason: 'prompt_too_large', trigger: plan.trigger }, 'warn');
-      return { result: 'skipped', reason: 'prompt_too_large' };
-    }
-    const worstCaseDkk = settlementCeiling(quote.worstCaseDkk);
+    let reservedDkk = settlementCeiling(quote.worstCaseDkk);
     const runId = newRunId();
     const claim = await store.claim(
-      { runId, trigger: plan.trigger, planned: plan.planned, basis: plan.basis, now: at, worstCaseDkk }, signal);
+      { runId, trigger: plan.trigger, planned: plan.planned, basis: plan.basis, now: at, worstCaseDkk: reservedDkk }, signal);
     if (!claim.ok) {
       if (claim.reason !== 'running') {
         hold = { basis: plan.basis, until: claim.retryAt ?? at.getTime() + 10 * 60_000 };
@@ -421,6 +454,7 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       note({ result: 'refused', reason: claim.reason, trigger: plan.trigger });
       return { result: 'refused', reason: claim.reason };
     }
+    pass.working = true;
     hold = undefined;
     let outcome: SettleInput['outcome'] = 'failed';
     let reason: string;
@@ -431,37 +465,50 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       if (!await plan.assessment.current(AbortSignal.timeout(20_000))) {
         outcome = 'skipped';
         reason = 'stale_before_dispatch';
+      } else if (stopped()) {
+        reason = 'owner_stopped';
       } else {
-        const callSignal = AbortSignal.any([signal, AbortSignal.timeout(90_000)]);
-        let result: HomeModelResult;
+        const callSignal = AbortSignal.any([owned, AbortSignal.timeout(lookTimeoutMs)]);
+        let result: HomeLookResult;
         try {
-          result = await model.complete(plan.assessment.prompt, quote, callSignal);
+          result = await model.look({
+            runId, trigger: plan.trigger, assessment: plan.assessment, quote,
+            async authorize(totalDkk) {
+              const allowed = await store.authorize({ runId, totalDkk, now: now() }, callSignal);
+              if (allowed) reservedDkk = Math.max(reservedDkk, settlementCeiling(totalDkk));
+              return allowed;
+            },
+            // Its own signal: a look that runs out of time still settles cleanly instead of failing this check.
+            holdsLease: async () => (await store.peek(monthKey(now()), AbortSignal.timeout(10_000))).run.runId === runId,
+          }, callSignal);
         } catch {
           // A port that throws cannot say what it sent; treat it as possibly sent.
           result = { dispatch: 'unknown' };
         }
         if (result.usage) spend = result.usage;
         // No usage observed but a request may have been billed: keep the reservation as a hold, without token counts.
-        else if (result.dispatch === 'sent' || result.dispatch === 'unknown') spend = { inputTokens: 0, outputTokens: 0, costDkk: worstCaseDkk };
-        let parsed: unknown;
-        try { parsed = result.text === undefined ? undefined : JSON.parse(result.text); } catch { parsed = undefined; }
-        if (parsed === undefined) {
-          reason = result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'rejected' ? 'rejected'
-            : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result';
-        } else if (!plan.assessment.stage(parsed)) reason = 'invalid_output';
-        else {
-          const published = await plan.assessment.publish(AbortSignal.timeout(20_000));
-          outcome = published === 'published' ? 'published' : published;
-          reason = published;
+        else if (result.dispatch === 'sent' || result.dispatch === 'unknown') spend = { inputTokens: 0, outputTokens: 0, costDkk: reservedDkk };
+        if (result.publication === 'published' || result.publication === 'superseded') {
+          outcome = result.publication;
+          pass.published ||= result.publication === 'published';
+          reason = result.publication;
+        } else if (stopped()) {
+          reason = 'owner_stopped';
+        } else {
+          reason = result.reason ?? (result.dispatch === 'none' ? 'not_dispatched' : result.dispatch === 'rejected' ? 'rejected'
+            : result.dispatch === 'unknown' ? 'dispatch_unknown' : 'no_result');
         }
       }
     } catch {
       reason = 'error';
     } finally {
+      // A run Dan stopped is neither a success nor a failure to back off from; its spend is still recorded.
+      if (stopped() && outcome !== 'published') outcome = 'skipped';
       const settleSignal = AbortSignal.timeout(10_000);
       const settled = await store.settle({ runId, now: now(), outcome, basis: plan.basis, ...(spend ? { spend } : {}) }, settleSignal);
       if (settled === 'lost') note({ result: 'lost_lease', trigger: plan.trigger }, 'warn');
     }
+    if (stopped() && outcome !== 'published') return drop(spend?.costDkk);
     if (outcome === 'failed' && manual) await briefing.clearRequest(plan.requestedAt, AbortSignal.timeout(10_000)).catch(() => false);
     note({ result: outcome, reason, trigger: plan.trigger, costDkk: round4(spend?.costDkk ?? 0) }, outcome === 'failed' ? 'warn' : 'info');
     if (outcome === 'published') return { result: 'published', trigger: plan.trigger };
@@ -475,11 +522,16 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
     if (running) { nudged = true; return { result: 'busy' }; }
     if (faultUntil > now().getTime()) return { result: 'skipped', reason: 'fault_backoff' };
     running = true;
+    let end!: () => void;
+    const pass: Pass = {
+      stop: new AbortController(), working: false, published: false, ended: new Promise<void>(done => { end = done; }),
+    };
+    current = pass;
     try {
       do {
         nudged = false;
         try {
-          last = await run(AbortSignal.timeout(150_000));
+          last = await run(AbortSignal.timeout(homeLeaseMs - 20_000), pass);
         } catch (error) {
           faultUntil = now().getTime() + 5 * 60_000;
           last = { result: 'skipped', reason: 'error' };
@@ -487,10 +539,14 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
           break;
         }
         // A request that arrived mid-pass is answered at once, but only when this pass did real work.
-      } while (nudged && last.result !== 'skipped' && last.result !== 'refused');
+      } while (nudged && !pass.stop.signal.aborted && last.result !== 'skipped' && last.result !== 'refused');
       return last!;
     } finally {
       running = false;
+      current = undefined;
+      end();
+      // A request made while a stopped pass was ending is new work.
+      if (pass.stop.signal.aborted && nudged) { nudged = false; void tick(); }
     }
   }
 
@@ -527,6 +583,8 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
 
   return {
     tick,
+    /** True while a look made only for Home runs. */
+    looking: () => looking,
     /** Ask for a pass now, e.g. after a manual request. Returns at once. */
     wake() { void tick(); },
     start() {
@@ -536,6 +594,15 @@ export function createHomeGenerator(options: HomeGeneratorOptions) {
       void tick();
     },
     stop() { if (timer) clearInterval(timer); timer = undefined; },
+    /** Dan's "Stop" (#2762): ends the run under way before it publishes. A publish already under way completes. */
+    async stopRunning(): Promise<StopReport> {
+      const pass = current;
+      if (!pass || pass.stop.signal.aborted) return 0;
+      pass.stop.abort();
+      await pass.ended;
+      if (!pass.working) return 0;
+      return pass.published ? { stopped: 0, partial: 1 } : 1;
+    },
     /** Read-only precheck for a manual request. Never calls a model. */
     async admission(at: Date): Promise<'ok' | 'budget' | 'unavailable'> {
       const signal = AbortSignal.timeout(5000);

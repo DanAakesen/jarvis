@@ -59,6 +59,8 @@ function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
     if (links) return [words.blockedBy(links)];
     if (warning === 'Blocked: the issue carries the blocked label.') return [words.blockedLabel];
     if (warning === 'Deferred: the issue carries the deferred label.') return [words.deferredLabel];
+    if (warning === "Dan's test of this change failed.") return [words.testFailed];
+    if (warning === 'Dan approved this test.') return [words.testApproved];
     const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
     return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
   });
@@ -107,6 +109,8 @@ const wording = {
     blockedBy: (issues: string) => `It is blocked by ${issues}.`,
     blockedLabel: 'It is labelled blocked.',
     deferredLabel: 'It is deferred.',
+    testFailed: 'Your test of it failed.',
+    testApproved: 'You approved the test.',
     otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
   },
@@ -124,6 +128,8 @@ const wording = {
     blockedBy: (issues: string) => `Arbejdet er blokeret af ${issues}.`,
     blockedLabel: 'Sagen har mærkatet blocked.',
     deferredLabel: 'Sagen er udskudt.',
+    testFailed: 'Din test af den fejlede.',
+    testApproved: 'Du har godkendt testen.',
     otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
   },

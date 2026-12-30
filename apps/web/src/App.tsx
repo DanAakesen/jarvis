@@ -29,6 +29,7 @@ import { AccountSettings } from './AccountSettings';
 import { ProjectsPage } from './factory/ProjectsPage';
 import { ThemePreferenceProvider } from './theme-preference';
 import { useSignIn, type SignInSession } from './useSignIn';
+import { forgetUnsettledCreates } from './tasks/unsettled-creates';
 import { backendFetch } from './backend-request';
 import { Workspace, PHONE_LAYOUT_MEDIA_QUERY, type WorkspaceController, type WorkspaceView } from './Workspace';
 import { ConversationWindowContext, conversationViewId } from './conversation-window-state';
@@ -948,6 +949,9 @@ const defaultConfig: PublicConfig = __JARVIS_CONFIG__;
 // The deployed camera protocol accepts upload-only image handles in chat and voice.
 const cameraConversationDeployed = true;
 
+const accountKeyOf = (client: SignInSession['client']) =>
+  (client.getActiveAccount() ?? client.getAllAccounts()[0])?.homeAccountId ?? 'owner';
+
 export function App({ config = defaultConfig, healthEnabled = false, pushEnabled = __JARVIS_PUSH_ENABLED__,
   proactiveEnabled = __JARVIS_PROACTIVE_ENABLED__ }: {
   config?: PublicConfig;
@@ -961,9 +965,20 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
   const location = useLocation();
   const navigate = useNavigate();
   const signedIn = session.state === 'signed-in' && session.profile !== null;
-  const healthAccountKey = healthEnabled && signedIn
-    ? (session.client.getActiveAccount() ?? session.client.getAllAccounts()[0])?.homeAccountId ?? 'owner'
-    : 'disabled';
+  const signedInKey = signedIn ? accountKeyOf(session.client) : 'disabled';
+  const healthAccountKey = healthEnabled ? signedInKey : 'disabled';
+  // Health and the task panel stay up until App renders again. Their requests are tied to the account they were
+  // mounted for, so none leaves under the next one.
+  const { client: authClient, getAccessToken: sessionToken } = session;
+  const accountToken = useCallback(async () => {
+    const assertAccount = () => {
+      if (accountKeyOf(authClient) !== signedInKey) throw new Error('The signed-in account changed.');
+    };
+    assertAccount();
+    const token = await sessionToken();
+    assertAccount();
+    return token;
+  }, [authClient, signedInKey, sessionToken]);
   const camera = useCamera(config, session.getAccessToken, cameraConversationDeployed);
   const stopCamera = camera.stop;
   const screenShare = useScreenShare(config, session.getAccessToken);
@@ -981,6 +996,10 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
       stopScreenShare();
     }
   }, [signedIn, stopCamera, stopScreenShare]);
+
+  // Signing out ends what this app remembers of unsettled tasks; an account change does not.
+  const signingOut = session.state === 'signed-out' || session.state === 'signing-out';
+  useEffect(() => { if (signingOut) forgetUnsettledCreates(); }, [signingOut]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -1012,8 +1031,9 @@ export function App({ config = defaultConfig, healthEnabled = false, pushEnabled
               <Route path="daily/*" element={<HealthRedirect />} />
               {areas.map(({ id, path, Component }) => (
                 <Route key={id} path={`${path}/*`} element={
-                  <Component key={id === 'health' ? healthAccountKey : id} backendUrl={config.backendUrl}
-                    getAccessToken={session.getAccessToken} signIn={session.signIn} />
+                  <Component key={id === 'health' ? healthAccountKey : id} backendUrl={config.backendUrl} signIn={session.signIn}
+                    accountKey={signedInKey} accountToken={accountToken}
+                    getAccessToken={id === 'health' ? accountToken : session.getAccessToken} />
                 } />
               ))}
               <Route path="settings" element={<SettingsRoute config={config} session={session}

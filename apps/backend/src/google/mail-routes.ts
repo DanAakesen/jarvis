@@ -6,13 +6,14 @@ import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHom
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
 import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, bindMailbox, type Mailbox } from './mail-session.js';
-import { actions, changes, detailRead, label, labels, message, userLabel } from './mail-read.js';
+import { actions, changes, createLabelCounts, detailRead, label, message, userLabel } from './mail-read.js';
 import { createMailList, type MailListMetrics } from './mail-list.js';
 import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
 import { createDetailCache, type DetailSource } from './mail-detail.js';
 import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-suggestion.js';
 import { createMailReads } from './mail-readable.js';
 import { bytes, parts } from './mail-mime.js';
+import { presentationHtml } from './mail-presentation.js';
 import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
 import { replay, type MailStore, type Operation } from './mail-store.js';
 
@@ -29,7 +30,6 @@ const lookup = (req: FastifyRequest) => input(z.object({id:mailIdSchema}),req.pa
 const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
 async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
   switch (path) {
-    case '/labels': return labels(box);
     case '/changes': return changes(box,input(z.strictObject({cursor:mailIdSchema}),req.query).cursor);
     case '/messages/:messageId/attachments/:id': {
       const {messageId,id} = input(z.object({messageId:mailIdSchema,id:mailIdSchema}),req.params);
@@ -182,9 +182,12 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       return mutate(undefined,account,'/sends/:id/cancel',req,queue);
     });
     const cooldown = tuning.cooldown ?? createCooldown(owner);
-    // One Gmail quota budget and one detail cache per registration, shared by every route below.
+    // One Gmail quota budget and one detail cache per registration, shared by every route below. Presentations can carry
+    // inline pictures, so only a few are kept.
     const quota = tuning.quota ?? createQuota();
     const details = createDetailCache<unknown>();
+    const presentations = createDetailCache<unknown>(15_000,4);
+    const labelCounts = createLabelCounts();
     // The mailbox with every Gmail call charged to `lane`. Status and writes use the `write` lane, which is never refused.
     const open = async (signal: AbortSignal, account: string | undefined, lane: Lane, tally?: Tally) => {
       check(google?.openGmailSession,503,'not_connected');
@@ -196,6 +199,31 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       try { return await work(); } catch (error) { throw cooldown.trip(account,error); }
     };
     const listThreads = createMailList(google,owner,cooldown,tuning.readGapMs,{quota,reads,observe:(account,thread,history) => details.observe(account,thread,history)});
+    // One opened conversation or message: cooldown, a shared short-lived cached read and a content-free log line.
+    const sharedRead = async (req: FastifyRequest, event: 'mail.detail' | 'mail.presentation', cache: typeof details,
+      account: string, thread: string, key: string[], work: (box: Mailbox) => Promise<{ value: unknown; history: string | undefined }>) => {
+      const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
+      cooldown.check(account);
+      const begin = Date.now();
+      const tally = newTally();
+      let source: DetailSource = 'miss';
+      let outcome = 'ok';
+      try {
+        check(google?.openGmailSession,503,'not_connected');
+        const probe = await google.openGmailSession(signal);
+        const run = async (stop: AbortSignal) => work(await open(AbortSignal.any([stop,AbortSignal.timeout(90_000)]),account,'read',tally));
+        if (!probe.cacheKey) return (await run(signal)).value;
+        const result = await cache.load(digest(event,probe.cacheKey,account,...key),account,thread,signal,run);
+        source = result.source;
+        return result.value;
+      } catch (error) {
+        outcome = fault(error).reason;
+        throw cooldown.trip(account,error);
+      } finally {
+        // Counts and timings only. Never the thread, message, account, subject or address.
+        req.log.info({reason:outcome,source,durationMs:Date.now() - begin,...tally},event);
+      }
+    };
     for (const path of ['/threads','/home']) app.get('/mail' + path,async req => {
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
@@ -209,35 +237,29 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
       const id = lookup(req);
       const focus = input(z.strictObject({messageId:mailIdSchema.optional()}),req.query).messageId;
-      const signal = AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]);
-      cooldown.check(account);
-      const begin = Date.now();
-      const tally = newTally();
-      let source: DetailSource = 'miss';
-      let outcome = 'ok';
-      try {
-        check(google?.openGmailSession,503,'not_connected');
-        const probe = await google.openGmailSession(signal);
-        const run = async (stop: AbortSignal) => {
-          const {history,body} = await detailRead(await open(AbortSignal.any([stop,AbortSignal.timeout(90_000)]),account,'read',tally),id,focus);
-          return {value:body as unknown,history};
-        };
-        if (!probe.cacheKey) return (await run(signal)).value;
-        const result = await details.load(digest('mail-detail',probe.cacheKey,account,id,focus ?? ''),account,id,signal,run);
-        source = result.source;
-        return result.value;
-      } catch (error) {
-        outcome = fault(error).reason;
-        throw cooldown.trip(account,error);
-      } finally {
-        // Counts and timings only. Never the thread, message, account, subject or address.
-        req.log.info({reason:outcome,source,durationMs:Date.now() - begin,...tally},'mail.detail');
-      }
+      return sharedRead(req,'mail.detail',details,account,id,[id,focus ?? ''],async box => {
+        const {history,body} = await detailRead(box,id,focus);
+        return {value:body,history};
+      });
+    });
+    // The display-only HTML of one opened message. Only that message is read, and no remote picture is ever fetched.
+    app.get('/mail/messages/:messageId/presentation',async req => {
+      const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
+      const {messageId} = input(z.object({messageId:mailIdSchema}),req.params);
+      const {threadId} = input(z.strictObject({threadId:mailIdSchema}),req.query);
+      return sharedRead(req,'mail.presentation',presentations,account,threadId,[messageId,threadId],async box => {
+        const raw = await message(box,messageId);
+        check(raw.threadId === threadId,404,'missing');
+        return {value:{messageId,threadId,html:await presentationHtml(box,raw)},history:raw.historyId};
+      });
     });
     for (const path of ['/labels','/changes','/messages/:messageId/attachments/:id','/drafts/:id']) {
       app.get('/mail' + path,async (req,reply) => {
         const account = input(mailIdSchema,req.headers['x-jarvis-mail-account']);
-        return guarded(account,async () => read(await open(AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account,'read'),path,req,reply,store));
+        return guarded(account,async () => {
+          const box = await open(AbortSignal.any([req.signal,AbortSignal.timeout(90_000)]),account,'read');
+          return path === '/labels' ? labelCounts(box,error => cooldown.trip(account,error)) : read(box,path,req,reply,store);
+        });
       });
     }
     app.post('/mail/reply-suggestion',async req => {
@@ -306,6 +328,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
         try { return await mutate(box,box.accountId,path,req,store,confirm); }
         finally {
           details.clear();
+          presentations.clear();
           await tuning.afterWrite?.(box.accountId).catch(() => undefined);
         }
       }});

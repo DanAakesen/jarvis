@@ -426,6 +426,39 @@ export function createDispatcherStore(pool: sql.ConnectionPool, eventHub: TaskEv
       }
     },
 
+    async holdStart(owner, task, reason) {
+      const transaction = new sql.Transaction(pool);
+      await transaction.begin();
+      try {
+        // This claim only: still leased to it, or just requeued by it. A later claim has a higher generation.
+        const { recordset } = await new sql.Request(transaction)
+          .input('taskId', sql.BigInt, BigInt(task.taskId))
+          .input('owner', sql.NVarChar(100), owner)
+          .input('executionGeneration', sql.BigInt, BigInt(task.executionGeneration))
+          .input('attemptCount', sql.Int, task.attemptCount)
+          .query<{ from: string }>(`UPDATE dbo.tasks SET state = N'NeedsAttention', attempt_count = @attemptCount,
+              next_attempt_at = NULL, lease_owner = NULL, lease_until = NULL
+            OUTPUT deleted.state AS [from]
+            WHERE id = @taskId AND execution_generation = @executionGeneration
+              AND ((lease_owner = @owner AND state IN (N'Ready', N'Running'))
+                OR (lease_owner IS NULL AND state = N'Ready'));`);
+        const from = recordset[0]?.from;
+        if (!from) {
+          await transaction.commit();
+          return;
+        }
+        const event = await insertEvent(
+          transaction, task.taskId, 'state_changed', 'Not started again after your Stop; Retry starts it',
+          { from, to: 'NeedsAttention', reason, attemptCount: task.attemptCount, nextAttemptAt: null },
+        );
+        await transaction.commit();
+        eventHub.publish(event);
+      } catch {
+        await rollback(transaction);
+        throw new Error('Dispatcher could not hold a stopped start');
+      }
+    },
+
     async recordStarted(owner, task, runnerName, accepted) {
       const transaction = new sql.Transaction(pool);
       await transaction.begin();

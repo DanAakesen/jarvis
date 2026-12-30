@@ -1,16 +1,22 @@
-import { defaultTreeAdapter as tree, parseFragment, type DefaultTreeAdapterMap } from 'parse5';
+import { defaultTreeAdapter as tree, type DefaultTreeAdapterMap } from 'parse5';
 import { z } from 'zod';
 import { mailAddressSchema, mailAttachmentSchema, mailIdSchema, type MailAddress, type MailAttachment,
   type MailDraft, type MailMessage, type MailSender, type MailUnknownSender } from '@jarvis/contracts';
+import { linearText, parseMailFragment } from './mail-html.js';
 import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from './mail-session.js';
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
 const skip = new Set('head title script style template noscript svg math object embed iframe audio video canvas input textarea select button'.split(' '));
+/** An element whose content the sender does not show as text. */
+const unshown = (element: { tagName: string; attrs: { name: string; value: string }[] }) => skip.has(element.tagName) ||
+  element.attrs.some(a => a.name === 'hidden' || (a.name === 'style' && /display\s*:\s*none|visibility\s*:\s*hidden/iu.test(a.value)));
 const escapeText = (s: string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 
 /** Rebuild from text and fixed tag names only. Never serialize attributes, CSS, references or foreign content. */
 export function inertHtml(input: string) {
   check(input.length <= 2 * MiB, 413, 'too_large');
+  const root = parseMailFragment(input);
+  check(root, 413, 'too_large');
   const html: string[] = [];
   const text: string[] = [];
   function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
@@ -22,18 +28,17 @@ export function inertHtml(input: string) {
     }
     const element = tree.isElementNode(node) ? node : undefined;
     const tag = element?.tagName ?? '';
-    if (skip.has(tag) || element?.attrs.some(a => a.name === 'hidden' ||
-        (a.name === 'style' && /display\s*:\s*none|visibility\s*:\s*hidden/iu.test(a.value)))) return;
+    if (element && unshown(element)) return;
     if (tags.has(tag)) html.push('<' + tag + '>');
     if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
     if (tags.has(tag) && tag !== 'br' && tag !== 'hr') html.push('</' + tag + '>');
     if (['br','p','li','tr','div','hr','blockquote'].includes(tag)) text.push('\n');
   }
-  walk(parseFragment(input), 0);
+  walk(root, 0);
   return { html: html.join(''), text: text.join('').trim() };
 }
 
-interface Part {
+export interface Part {
   mimeType?: string; filename?: string; headers?: {name: string; value: string}[];
   body?: {size?: number; attachmentId?: string; data?: string}; parts?: Part[];
 }
@@ -150,31 +155,13 @@ type GapReason = 'incomplete' | 'invalid' | 'unsupported_encoding' | 'too_large'
 const gapReasons: Record<string, GapReason> = { incomplete_content: 'incomplete', invalid_content: 'invalid',
   unsupported_encoding: 'unsupported_encoding', too_large: 'too_large' };
 /** The gap reason for damage that a retry cannot change. Anything else (a throttle, Gmail down) is not damage and must propagate. */
-function damage(error: unknown) {
+export function damage(error: unknown) {
   const failure = fault(error);
   return failure.code === 422 || (failure.code === 413 && failure.reason === 'too_large') ? gapReasons[failure.reason] : undefined;
 }
-/**
- * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
- * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
- * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
- * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
- */
-export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
-  const head = envelope(raw, box);
-  const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
-    contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
-  let layout: ReturnType<typeof parts>;
-  try {
-    layout = parts(raw);
-    check(layout.bodies.length <= 64, 413, 'too_large');
-  } catch (error) {
-    const reason = damage(error);
-    if (!reason) throw error;
-    return unreadable(reason);
-  }
-  const { files, bodies, alternatives } = layout;
-  const kindOf = (part: Part) => part.mimeType?.toLowerCase() === 'text/html' ? 'html' : 'text';
+export const kindOf = (part: Part) => part.mimeType?.toLowerCase() === 'text/html' ? 'html' : 'text';
+/** Decodes each body part on its own within 2 MiB. Damaged parts are returned; a throttle or an unavailable Gmail rejects. */
+export async function decodeBodies(box: Mailbox, raw: RawMessage, bodies: Part[]) {
   const decoded = new Map<Part, string>();
   const failed: { part: Part; kind: 'text' | 'html'; reason: GapReason }[] = [];
   let remaining = 2 * MiB;
@@ -199,21 +186,50 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
       failed.push({ part, kind: kindOf(part), reason });
     }
   }
+  return { decoded, failed };
+}
+/**
+ * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
+ * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
+ * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
+ * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
+ */
+export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
+  const head = envelope(raw, box);
+  const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
+    contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
+  let layout: ReturnType<typeof parts>;
+  try {
+    layout = parts(raw);
+    check(layout.bodies.length <= 64, 413, 'too_large');
+  } catch (error) {
+    const reason = damage(error);
+    if (!reason) throw error;
+    return unreadable(reason);
+  }
+  const { files, bodies, alternatives } = layout;
+  const { decoded, failed } = await decodeBodies(box, raw, bodies);
   const whole = (kind: 'text' | 'html') => !failed.some(f => f.kind === kind);
   const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
   const html = content('html');
   let rich: ReturnType<typeof inertHtml> | undefined;
+  // HTML too complex to rebuild still has its words, read in one pass without its layout.
+  let unformatted = '';
   try { rich = html.length ? inertHtml(html.join('\n')) : undefined; }
   catch (error) {
     const reason = damage(error);
     if (!reason) throw error;
+    unformatted = linearText(html.join('\n'), unshown);
     for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
   }
-  const text = content('text').join('\n') || rich?.text || '';
+  const plain = content('text').join('\n');
+  const text = plain || rich?.text || unformatted;
   // A failed part is covered when the same alternative holds a verified part of the other format, that format is shown whole
-  // and it actually carries content: an empty alternative proves nothing about what the damaged part said.
-  const substance = (kind: 'text' | 'html') => (kind === 'text' ? content('text').join('\n') : rich?.text ?? '').trim() !== '';
+  // and it actually carries content: an empty alternative proves nothing about what the damaged part said. HTML that is
+  // only too complex to format is also covered when its own words are the text shown.
+  const substance = (kind: 'text' | 'html') => (kind === 'text' ? plain : rich?.text ?? '').trim() !== '';
   const covered = (f: (typeof failed)[number]) => {
+    if (f.kind === 'html' && !plain && unformatted) return true;
     const group = alternatives.get(f.part);
     const other = f.kind === 'html' ? 'text' : 'html';
     return !!group && whole(other) && substance(other) && bodies.some(p => kindOf(p) === other && alternatives.get(p) === group);

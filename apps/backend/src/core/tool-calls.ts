@@ -440,6 +440,11 @@ export function confirmToolCall(
     if (tool === 'show_in_chat' || tool === 'folio_open' || tool === 'workspaces_open' || tool === 'pin_restore') {
       return safeDetail(confirmation) ?? shown;
     }
+    if (tool === 'grocery_list') {
+      // The list tool states itself whether Apple confirmed, only queued or did not take the edit, item by item when mixed.
+      const sentence = safeDetail(confirmation, 4_000);
+      if (sentence) return sentence;
+    }
     const effect = context?.effect ?? (readOnlyTools.has(tool) ? 'read' : undefined);
     if (effect === 'read') {
       const record = result !== null && typeof result === 'object' ? result as Record<string, unknown> : undefined;

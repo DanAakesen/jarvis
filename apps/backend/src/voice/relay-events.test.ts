@@ -5919,11 +5919,11 @@ describe('Windows Voice typed input in the live Realtime conversation', () => {
       // What he said while the reply was playing is a real turn and is answered once.
       relay.sendUpstream({ type: 'input_audio_buffer.speech_stopped' });
       await relay.commitTurn('item_stop');
-      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Okay, now stop' });
+      relay.sendMai({ type: 'conversation.item.input_audio_transcription.completed', transcript: 'Okay, now count to 20' });
       relay.sendUpstream({ type: 'response.created', response: { id: 'resp_stop' } });
       relay.sendUpstream(completedToolResponse('call_stop', VOICE_TOOL_ASK_JARVIS, { request: 'x' }, 'resp_stop'));
       await until(() => functionOutputs(relay.upstreamEvents).some(o => o.callId === 'call_stop'), 'second tool output');
-      expect(piInputs.map(input => input.text)).toEqual(['Count to 10', 'Okay, now stop']);
+      expect(piInputs.map(input => input.text)).toEqual(['Count to 10', 'Okay, now count to 20']);
       expect(cancelledIds(relay)).toEqual(interruptResponse ? [replyId] : []);
     });
 
@@ -8617,6 +8617,133 @@ describe('work that keeps running when Dan interrupts the audio', () => {
     expect(outputOf(relay, 'late')).toMatchObject({ ok: false, status: 'already_executed', doNotRetry: true });
     await settle(liveSockets);
     expect(pi.ran).toEqual([calendarText, eggs]);
+  });
+
+  it('a spoken Stop ends every running lookup, unrelated ones included, and what Dan asks next still runs', async () => {
+    const work = workHost();
+    const pi = lookups({ q1: 'a1', q2: 'a2', 'Check my calendar.': 'Free.' });
+    const relay = await startRelay(storeFor('stop1'), pi.agent, undefined, { headers: windowsHeaders, workControl: work.host });
+    micOn(relay);
+    await ask(relay, 'j1', 'q1');
+    await until(() => pi.ran.length === 1, 'first lookup started');
+    await ask(relay, 'j2', 'q2');
+    await until(() => pi.ran.length === 2, 'second lookup started');
+
+    await speaks(relay, 'item_stop', 'Stop.');
+    await until(() => outputOf(relay, 'j1') !== undefined && outputOf(relay, 'j2') !== undefined, 'every lookup stopped');
+    expect([pi.aborted('q1'), pi.aborted('q2')]).toEqual([true, true]);
+    expect([outputOf(relay, 'j1'), outputOf(relay, 'j2')]).toMatchObject([
+      { status: 'interrupted_after_dispatch', uncertainEffect: true }, { status: 'interrupted_after_dispatch', uncertainEffect: true },
+    ]);
+    expect(work.controls.get('stop1')!.activeWork()).toEqual([]);
+    // A tool the model calls for the Stop itself runs nothing.
+    relay.sendUpstream(completedToolResponse('call_stop', VOICE_TOOL_ASK_JARVIS, { request: 'Stop' }));
+    await until(() => outputOf(relay, 'stop') !== undefined, 'stop call answered');
+    expect(outputOf(relay, 'stop')).toMatchObject({ status: 'cancelled_before_dispatch' });
+    expect(pi.ran).toEqual(['q1', 'q2']);
+    expect(relay.browser.readyState).toBe(WebSocket.OPEN);
+
+    await ask(relay, 'fresh', 'Check my calendar.');
+    await until(() => pi.ran.length === 3, 'the work asked after Stop');
+    expect(pi.aborted('Check my calendar.')).toBe(false);
+  });
+
+  it('keeps a running lookup when Dan types Stop rather than saying it', async () => {
+    const pi = lookups({ q1: 'a1' });
+    const relay = await startRelay(storeFor('stop_typed'), pi.agent, undefined, { headers: windowsHeaders });
+    micOn(relay);
+    await ask(relay, 'j1', 'q1');
+    await until(() => pi.ran.length === 1, 'lookup started');
+    expect(await types(relay, 'Stop')).toMatchObject({ status: 'accepted' });
+    await settle(liveSockets);
+    expect(pi.aborted('q1')).toBe(false);
+  });
+
+  it.each(['Don’t stop.', 'Stop the timer.', 'Stop ikke.', 'Stop det.'])('keeps a running lookup when Dan says %j', async said => {
+    const pi = lookups({ q1: 'a1' });
+    const relay = await startRelay(storeFor(`stop2_${said.replaceAll(/\W/gu, '')}`), pi.agent, undefined, { headers: windowsHeaders });
+    micOn(relay);
+    await ask(relay, 'j1', 'q1');
+    await until(() => pi.ran.length === 1, 'lookup started');
+    await speaks(relay, 'item_said', said);
+    await settle(liveSockets);
+    expect(pi.aborted('q1')).toBe(false);
+    expect(outputOf(relay, 'j1')).toBeUndefined();
+  });
+
+  it('runs what follows Stop in the same turn, and does not take Jarvis saying stop for Dan\'s Stop', async () => {
+    const request = 'Stop. Check my calendar.';
+    const pi = lookups({ q1: 'a1', q2: 'a2', [request]: 'Free.' });
+    const relay = await startRelay(storeFor('stop3'), pi.agent, undefined, { headers: windowsHeaders });
+    micOn(relay);
+    await ask(relay, 'j1', 'q1');
+    await until(() => pi.ran.length === 1, 'lookup started');
+    await ask(relay, 'j2', request);
+    await until(() => pi.ran.length === 2, 'the request after Stop started');
+    expect(pi.aborted('q1')).toBe(true);
+    expect(pi.aborted(request)).toBe(false);
+
+    // Jarvis says "stop" while the microphone hears it: that is not Dan.
+    await speaks(relay, 'item_q', 'What can you do?');
+    relay.sendUpstream({ type: 'response.created', response: { id: 'resp_said' } });
+    speakAudio(relay, 'resp_said');
+    relay.sendUpstream({ type: 'response.output_audio_transcript.delta', response_id: 'resp_said', item_id: 'out_said', delta: 'Just say stop.' });
+    await settle(liveSockets);
+    await speaks(relay, 'item_echo', 'Stop.');
+    await settle(liveSockets);
+    expect(pi.aborted(request)).toBe(false);
+  });
+
+  const unclear = 'I heard “Stop” while I was saying it myself, so no work was stopped. Say “Stop” again if you meant it.';
+  /** One running lookup, and Jarvis's replies sent to the device with their audio length and words. */
+  const stopOverReplies = async (session: string) => {
+    const writes: Array<{ id: string; role: string; text: string; model: string | null }> = [];
+    const pi = lookups({ q1: 'a1' });
+    const relay = await startRelay(storeFor(session, writes), pi.agent, undefined, { headers: windowsHeaders });
+    micOn(relay);
+    await ask(relay, 'j1', 'q1');
+    await until(() => pi.ran.length === 1, 'lookup started');
+    const say = async (id: string, ms: number, transcript: string) => {
+      relay.sendUpstream({ type: 'response.created', response: { id } });
+      relay.sendUpstream({ type: 'response.output_audio.delta', response_id: id, delta: Buffer.alloc(48 * ms, 3).toString('base64') });
+      finishReply(relay, id, transcript);
+      await settle(liveSockets);
+    };
+    const told = () => writes.filter(message => message.text === unclear);
+    return { relay, say, told, stopped: () => pi.aborted('q1') };
+  };
+
+  it.each(['queued, not yet playing', 'playing and saying "bus stop" mid-sentence'])(
+    'stops the work at once when the reply saying "stop" is %s', async state => {
+      const call = await stopOverReplies(state.startsWith('queued') ? 'stopQueued' : 'stopMention');
+      if (state.startsWith('queued')) await call.say('resp_day', 5_000, 'Here is your day.');
+      await call.say('resp_bus', 2_000, state.startsWith('queued') ? 'Just say stop.' : 'The bus stop is closed.');
+      await speaks(call.relay, 'item_stop', 'Stop.');
+      await until(() => call.stopped() === true, 'the lookup to stop');
+      expect(call.told()).toEqual([]);
+    });
+
+  it('says so instead of silently ignoring a Stop its own playing words may explain, and the next Stop works', async () => {
+    const call = await stopOverReplies('stopPlaying');
+    await call.say('resp_say', 5_000, 'Just say stop.');
+    await speaks(call.relay, 'item_stop', 'Stop.');
+    await until(() => call.told().length === 1, 'the honest answer');
+    expect(call.stopped()).toBe(false);
+    await speaks(call.relay, 'item_again', 'Stop.');
+    await until(() => call.stopped() === true, 'the lookup to stop');
+    expect(call.told()).toHaveLength(1);
+  });
+
+  it('still takes a queued "stop" for Jarvis\'s own once the device finished the reply before it early', async () => {
+    const call = await stopOverReplies('stopEarly');
+    await call.say('resp_day', 5_000, 'Here is your day.');
+    await call.say('resp_bus', 2_000, 'Just say stop.');
+    const completed = call.relay.received.filter(event => event.type === 'jarvis.voice.response.completed');
+    call.relay.browser.send(JSON.stringify({ type: 'jarvis.voice.playback.completed', responseId: completed.at(-2)!.responseId, audible: true }));
+    await settle(liveSockets);
+    await speaks(call.relay, 'item_stop', 'Stop.');
+    await until(() => call.told().length === 1, 'the honest answer');
+    expect(call.stopped()).toBe(false);
   });
 
   it('never aborts a running lookup because more are running, and one stop-all ends every one of them', async () => {

@@ -650,7 +650,8 @@ function projectWork(real: typeof fetch = nativeFetch): Domain {
 function settingsAndStatus(): Domain {
   const group = coreGroup({ config, owner: parityOwner, down: new Set<string>(), ownerMessage: { id: '0', text: '', sessionId: '0' } });
   // The world registers core and conversation itself, and the iPhone below replaces the group's browser tab and iPhone.
-  const [core, , ...extra] = group.modules;
+  const core = group.modules.find(module => module.id === 'core')!;
+  const extra = group.modules.filter(module => module.id !== 'core' && module.id !== 'conversation');
   const appOptions: Record<string, unknown> = { ...group.appOptions };
   delete appOptions.workspaceCommands;
   delete appOptions.uiNavigation;
@@ -685,7 +686,7 @@ function settingsAndStatus(): Domain {
   });
   return {
     options: {
-      modules: () => [{ id: 'parity-core-ready', tools: [], registerRoutes: async () => {}, registerServices: core!.registerServices }, ...extra],
+      modules: () => [{ id: 'parity-core-ready', tools: [], registerRoutes: async () => {}, registerServices: core.registerServices }, ...extra],
       // Sleeping is refused while tasks are active; this task store has none.
       appOptions: { ...appOptions, taskStore: { withNoActiveTasks: async (write: () => Promise<unknown>) => ({ kind: 'idle', value: await write() }) } } as Domain['options']['appOptions'],
     },

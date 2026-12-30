@@ -25,9 +25,32 @@ type Pending = {
   kind: WindowsBrowserRequest['kind'];
   grant?: string;
   continuousScrollStart?: boolean;
+  continuousScrollStop?: boolean;
+  /**
+   * Resolves when the command ends, however it ends and within its own deadline, after what it changed is recorded: true
+   * when the app confirmed that it stopped a scroll.
+   */
+  finished: Promise<boolean>;
   overtaken?: () => boolean;
   settle: (success: boolean, value?: unknown, ended?: Ended) => void;
   cancel: () => void;
+};
+/** A continuous scroll start sent to the app and not answered yet. The app answers every command, also one given up on here. */
+type UnansweredStart = {
+  readonly owner: string;
+  readonly session: string;
+  readonly tabId: string;
+  readonly grant: string;
+  readonly snapshotId: string;
+  readonly sentAtMs: number;
+  /** Whether it moves, by the app's receipt or what has ended it since; `undefined` once nothing can tell. */
+  readonly answer: Promise<boolean | undefined>;
+  readonly answered: (moving: boolean | undefined) => void;
+};
+/** True when a receipt says a scroll command left the page in this state. */
+const receiptSays = (value: unknown, scrollState: 'running' | 'stopped'): boolean => {
+  const record = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  return record?.acted === true && record.action === 'scroll' && record.scrollState === scrollState;
 };
 /** One shared read of a stopped passage: how many callers wait for it, the signal that ends the app's work, and its one answer. */
 type PassageReadInFlight = { waiters: number; controller: AbortController; answer: Promise<StoppedPassageText> };
@@ -212,6 +235,9 @@ export class WindowsBrowserChannel {
   private readonly passageReads = new Map<string, PassageReadInFlight>();
   private readonly motionListeners = new Set<(receipt: WindowsMotionReceipt) => void>();
   private readonly endedScrollOps = new Set<string>();
+  /** By start command id. */
+  private readonly unansweredStarts = new Map<string, UnansweredStart>();
+  private readonly startReceiptWaitMs: number;
   private readonly now: () => number;
   private readonly continuousScrollMaxMs: number;
   private readonly lastScrollDirectionMaxMs: number;
@@ -232,8 +258,11 @@ export class WindowsBrowserChannel {
     readonly now?: () => number;
     readonly continuousScrollMaxMs?: number;
     readonly lastScrollDirectionMaxMs?: number;
+    /** How long Dan's "Stop" waits for the receipt of a start the PC has not answered. */
+    readonly startReceiptWaitMs?: number;
   }) {
     this.now = options?.now ?? (() => Date.now());
+    this.startReceiptWaitMs = options?.startReceiptWaitMs ?? 3_000;
     const maxMs = options?.continuousScrollMaxMs ?? DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
     this.continuousScrollMaxMs = Number.isFinite(maxMs) && maxMs > 0 ? maxMs : DEFAULT_CONTINUOUS_SCROLL_MAX_MS;
     const directionMaxMs = options?.lastScrollDirectionMaxMs ?? DEFAULT_LAST_SCROLL_DIRECTION_MAX_MS;
@@ -273,6 +302,9 @@ export class WindowsBrowserChannel {
     const inFlight = new Set<string>();
     for (const call of this.pending.values()) {
       if (call.grant) inFlight.add(this.scrollStateKey(call.owner, call.session, call.tabId, call.grant));
+    }
+    for (const start of this.unansweredStarts.values()) {
+      inFlight.add(this.scrollStateKey(start.owner, start.session, start.tabId, start.grant));
     }
     const held = (key: string, entry: StoredScrollState) =>
       inFlight.has(key) || (entry.continuousScrollActive && !this.motionExpired(entry));
@@ -349,8 +381,22 @@ export class WindowsBrowserChannel {
     return { stopId: record.stopId, ...(record.evidence ? { evidence: record.evidence } : {}) };
   }
 
+  private answerStart(id: string, moving: boolean | undefined): void {
+    const start = this.unansweredStarts.get(id);
+    if (!start) return;
+    this.unansweredStarts.delete(id);
+    start.answered(moving);
+  }
+
+  private answerStarts(matches: (start: UnansweredStart) => boolean, moving: boolean | undefined): void {
+    for (const [id, start] of [...this.unansweredStarts]) if (matches(start)) this.answerStart(id, moving);
+  }
+
   private clearScrollState(owner: string, session: string, tabId: string, grant?: string): void {
     this.forgetConfirmedStop(owner, session, tabId);
+    // A reopened or changed page ended whatever an earlier start moved.
+    this.answerStarts(start => start.owner === owner && start.session === session && start.tabId === tabId &&
+      (!grant || start.grant === grant), false);
     if (grant) {
       this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
       return;
@@ -369,6 +415,7 @@ export class WindowsBrowserChannel {
    */
   private forgetShare(owner: string, session: string, tabId: string, grant: string): void {
     this.scrollStates.delete(this.scrollStateKey(owner, session, tabId, grant));
+    this.answerStarts(start => start.session === session && start.tabId === tabId && start.grant === grant, false);
     if (this.confirmedStops.get(this.confirmedStopKey(owner, session, tabId))?.grant === grant) {
       this.forgetConfirmedStop(owner, session, tabId);
     }
@@ -566,6 +613,68 @@ export class WindowsBrowserChannel {
     }, signal, grant);
   }
 
+  /**
+   * Stops every continuous scroll of this owner that moves or may move now (Dan's "Stop", #2762), whoever started it,
+   * including a start the app has not answered yet. A tab with a stop already on its way gets no second one: that stop is
+   * waited for. A scroll counts as stopped only when the app confirms it or it no longer runs on the connection it ran on;
+   * any other may still be scrolling and is named by its motion.
+   */
+  async stopRunningMotions(
+    owner: string, signal: AbortSignal = AbortSignal.timeout(10_000),
+  ): Promise<{ readonly stopped: number; readonly unconfirmed: readonly string[] }> {
+    const who = owner.toLowerCase();
+    const moving = [...this.scrollStates.values()]
+      .filter(entry => entry.owner.toLowerCase() === who &&
+        this.scrollState(entry.owner, entry.session, entry.tabId, entry.grant)?.continuousScrollActive === true)
+      .map(entry => ({ ...entry, connection: this.connections.get(entry.session) }));
+    const starting = [...this.unansweredStarts]
+      .filter(([, start]) => start.owner.toLowerCase() === who && this.now() - start.sentAtMs < this.continuousScrollMaxMs)
+      .map(([motionId, start]) => ({ ...start, motionId, connection: this.connections.get(start.session) }));
+    // Turns stopped beside this one cancel their pending commands first, which frees the tab.
+    await Promise.resolve();
+    const onItsWay = (session: string, tabId: string) => [...this.pending.values()]
+      .find(call => call.continuousScrollStop && call.session === session && call.tabId === tabId);
+    /** Sends the stop for a tab, or waits for the one on its way; true when the app confirms a stop. */
+    const halt = (entry: { owner: string; session: string; tabId: string; grant: string }, snapshotId: string) =>
+      onItsWay(entry.session, entry.tabId)?.finished ?? this.request(entry.owner, entry.session, {
+        kind: 'act', tabId: entry.tabId, input: { tabId: entry.tabId, snapshotId, action: 'scroll', mode: 'stop' },
+      }, signal, entry.grant).then(value => receiptSays(value, 'stopped'), () => false);
+    const unconfirmed: string[] = [];
+    let stopped = 0;
+    await Promise.all([...moving.map(async entry => {
+      const { session, tabId, grant, lastContinuousStartOpId: motionId } = entry;
+      // Only the motion that ran when Dan said Stop: a newer one on the tab is new work.
+      const running = () => this.scrollState(entry.owner, session, tabId, grant)?.continuousScrollActive === true &&
+        this.scrollStates.get(this.scrollStateKey(entry.owner, session, tabId, grant))?.lastContinuousStartOpId === motionId;
+      if (running() || onItsWay(session, tabId)) await halt(entry, entry.snapshotId);
+      // A closed connection forgets its motions without saying that the PC stopped.
+      if (running() || this.connections.get(session) !== entry.connection) unconfirmed.push(motionId ?? tabId);
+      else stopped += 1;
+    }), ...starting.map(async start => {
+      const { session, tabId, grant, motionId } = start;
+      const wait = AbortSignal.any([signal, AbortSignal.timeout(this.startReceiptWaitMs)]);
+      const moves = await Promise.race([start.answer, new Promise<undefined>(resolve => {
+        if (wait.aborted) resolve(undefined);
+        else wait.addEventListener('abort', () => resolve(undefined), { once: true });
+      })]);
+      if (moves === false) return;
+      // The app moves one motion a tab: a newer one there has ended this one, and is not this Stop's to end.
+      if ([...this.scrollStates.values()].some(entry => entry.session === session && entry.tabId === tabId &&
+        entry.lastContinuousStartOpId !== motionId &&
+        this.scrollState(entry.owner, session, tabId, entry.grant)?.continuousScrollActive === true)) return;
+      if (this.connections.get(session) !== start.connection) { unconfirmed.push(motionId); return; }
+      // It moves, or nothing can tell: either way it is stopped, and only the app's answer counts.
+      const key = this.scrollStateKey(start.owner, session, tabId, grant);
+      const confirmed = await halt(start, this.scrollStates.get(key)?.snapshotId ?? start.snapshotId);
+      // A start answered in time was recorded here, and may since have ended on its own.
+      const ended = this.scrollStates.get(key)?.lastContinuousStartOpId === motionId &&
+        !this.isMotionRunning(start.owner, session, tabId, grant, motionId);
+      if (confirmed || ended) stopped += 1;
+      else unconfirmed.push(motionId);
+    })]);
+    return { stopped, unconfirmed };
+  }
+
   recordScrollAct(
     owner: string,
     session: string,
@@ -706,6 +815,8 @@ export class WindowsBrowserChannel {
       if (key.includes(`\u0000${grant}\u0000`)) this.endedScrollOps.delete(key);
     }
     for (const call of [...this.pending.values()]) if (call.grant === grant) call.cancel();
+    // A revoked share ends its motion in the app.
+    this.answerStarts(start => start.grant === grant, false);
   }
 
   isRevoked(grant: string): boolean {
@@ -751,6 +862,7 @@ export class WindowsBrowserChannel {
       if (key.includes(`\u0000${session}\u0000`)) this.endedScrollOps.delete(key);
     }
     for (const call of [...this.pending.values()]) if (call.session === session) call.settle(false, undefined, 'disconnected');
+    this.answerStarts(start => start.session === session, undefined);
   }
 
   /**
@@ -805,6 +917,8 @@ export class WindowsBrowserChannel {
       throw new ToolRefusal('That passage cannot be read again.');
     }
     const startedAt = performance.now();
+    let finish!: (stoppedScroll: boolean) => void;
+    const finished = new Promise<boolean>(done => { finish = done; });
     return new Promise((resolve, reject) => {
       let sent = false;
       const stopAs = (ended: Ended) => () => {
@@ -816,6 +930,8 @@ export class WindowsBrowserChannel {
       const timer = setTimeout(stopAs('timeout'), expiresAt - Date.now());
       const settle = (success: boolean, value?: unknown, ended: Ended = 'receipt') => {
         if (!this.pending.delete(id)) return;
+        // Whoever waits for this runs only once the receipt below is recorded.
+        finish(success && receiptSays(value, 'stopped'));
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
         const valueRecord = value && typeof value === 'object' && !Array.isArray(value)
@@ -826,16 +942,16 @@ export class WindowsBrowserChannel {
         } else if (reason === 'page_changed' || reason === 'sharing_ended' || reason === 'tab_unavailable') {
           this.clearScrollState(owner, session, request.tabId, grant);
         }
+        let moves = false;
         if (
           success &&
           grant &&
           continuousScrollStart &&
           continuousScrollDirection &&
-          valueRecord?.acted === true &&
-          valueRecord.action === 'scroll' &&
-          valueRecord.scrollState === 'running'
+          receiptSays(value, 'running')
         ) {
-          if (this.recordContinuousStartReceipt(owner, session, request.tabId, grant, id, continuousScrollDirection)) {
+          moves = this.recordContinuousStartReceipt(owner, session, request.tabId, grant, id, continuousScrollDirection);
+          if (moves) {
             this.announceMotion({
               kind: 'started', owner, session, tabId: request.tabId, grant, motionId: id, ...(work ? { work } : {}),
             });
@@ -849,6 +965,8 @@ export class WindowsBrowserChannel {
           valueRecord.scrollState === 'stopped'
         ) {
           const running = this.scrollState(owner, session, request.tabId, grant);
+          // The app's stop also cancels every start of this share it has not confirmed.
+          this.answerStarts(start => start.session === session && start.tabId === request.tabId && start.grant === grant, false);
           // The stop clears the motion it ends, so the passage is read against it first.
           this.recordStoppedPassage(owner, session, request.tabId, grant, id, valueRecord.stoppedPassage);
           this.recordScrollAct(owner, session, request.tabId, grant, { mode: 'stop', scrollState: 'stopped' });
@@ -870,6 +988,7 @@ export class WindowsBrowserChannel {
             }
           }
         }
+        if (continuousScrollStart && (ended === 'receipt' || !sent)) this.answerStart(id, moves);
         this.log?.info({
           kind: request.kind,
           outcome: !sent ? 'unsent' : ended !== 'receipt' ? ended : success ? 'ok'
@@ -913,9 +1032,19 @@ export class WindowsBrowserChannel {
         ...(grant ? { grant } : {}),
         ...(overtaken ? { overtaken } : {}),
         ...(continuousScrollStart ? { continuousScrollStart: true } : {}),
+        ...(continuousScrollStop ? { continuousScrollStop: true } : {}),
+        finished,
         settle,
         cancel: revoke,
       });
+      if (request.kind === 'act' && continuousScrollDirection && grant) {
+        let answered!: UnansweredStart['answered'];
+        const answer = new Promise<boolean | undefined>(done => { answered = done; });
+        this.unansweredStarts.set(id, {
+          owner, session, tabId: request.tabId, grant, snapshotId: request.input.snapshotId, sentAtMs: this.now(), answer, answered,
+        });
+        if (this.unansweredStarts.size > maxScrollStates) this.answerStart(this.unansweredStarts.keys().next().value!, undefined);
+      }
       signal.addEventListener('abort', stop, { once: true });
       try {
         sent = connection.send({ ...request, id, expiresAt, ...(grant ? { grant } : {}) });
@@ -926,9 +1055,22 @@ export class WindowsBrowserChannel {
 
   receipt(owner: string, session: string, id: string, tabId: string, success: boolean, value: unknown): boolean {
     const call = this.pending.get(id);
-    if (!call || call.owner !== owner || call.session !== session || call.tabId !== tabId) return false;
+    if (!call) return this.lateStartReceipt(owner, session, id, tabId, success, value);
+    if (call.owner !== owner || call.session !== session || call.tabId !== tabId) return false;
     call.settle(success, value);
     return true;
+  }
+
+  /**
+   * A start given up on here may have moved the page before the cancel reached the app, and only its receipt says so. The
+   * receipt is still refused and reported to no one; a start that moves is kept for Dan's "Stop" to end.
+   */
+  private lateStartReceipt(owner: string, session: string, id: string, tabId: string, success: boolean, value: unknown): boolean {
+    const start = this.unansweredStarts.get(id);
+    if (!start || start.owner !== owner || start.session !== session || start.tabId !== tabId) return false;
+    if (success && receiptSays(value, 'running')) start.answered(true);
+    else this.answerStart(id, false);
+    return false;
   }
 
   /**

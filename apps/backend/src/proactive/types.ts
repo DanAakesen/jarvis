@@ -136,6 +136,8 @@ export interface ProactiveSettings {
 
 export interface SourceContext {
   admittedWake?: boolean;
+  /** A look that may not act (Home): the sections keep their data and leave out the instructions to change anything. */
+  readOnly?: boolean;
   /** A scheduled look: where its list of the mail that arrived since the previous look starts (#2412). */
   mailSince?: Date;
   /** Bounded untrusted summaries/snippets from the current wake's incoming events for matching relevant open tasks. */
@@ -160,6 +162,8 @@ export interface FindingsStoredContext {
   trigger: RunSummary['trigger'];
   now: Date;
   signal: AbortSignal;
+  /** Aborted only by Dan's "Stop"; `signal` aborts with it and for a shutdown too. */
+  ownerStop?: AbortSignal;
   findings: {
     modelGenerated?: boolean;
     itemId: string;

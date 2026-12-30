@@ -21,6 +21,56 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-30 · Keep email pictures proportional and visible text available ([#2960](https://github.com/DanAakesen/jarvis/pull/2960))
+
+Keep pictures at the sender’s dimensions when they fit. Scale wide pictures to the available space. If the layout exceeds the reader’s processing limits, show the readable text and leave the original in Gmail untouched. Exclude hidden previews from the text used in Chat, Mail and forwards.
+
+### 2026-12-29 · Let PI prepare Home messages ([#2956](https://github.com/DanAakesen/jarvis/pull/2956))
+
+PI draws on recent context, relevant sources, interests and prior feedback. Scheduled Home checks can use paid web and X lookups within the existing budget. They can read sources and prepare Home cards only. They cannot take actions, contact people, write to the Inbox or access devices. They read the last grocery sync without waking the phone. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
+
+### 2026-12-29 · Link one shared grocery list ([#2955](https://github.com/DanAakesen/jarvis/pull/2955))
+
+Chat and Voice use one selected Apple Reminders list for groceries. Other tasks and reminders stay separate. Windows and PI can show the last sync and queue edits. The iPhone confirms each change by reading it back from Apple. A silent notification may wake the phone, but delivery can be delayed. Relinking retires the previous link. Remember answered request IDs for the life of each link so a retry cannot add the same item twice.
+
+### 2026-12-29 · Stop running work by voice ([#2923](https://github.com/DanAakesen/jarvis/pull/2923))
+
+One standalone spoken Stop cancels the owner’s running Jarvis work. Keep calls connected and accept the next request. Leave future schedules, queued sends and completed actions alone. Distinguish standalone English and Danish commands from dictation, questions, negation, quotes and requests to stop a specific thing.
+
+### 2026-12-29 · Count the full day of Watch tasks ([#2952](https://github.com/DanAakesen/jarvis/pull/2952))
+
+Compute progress from the owner’s complete Vault task set in the owner’s local day. A filtered page cannot establish the total. Use trailing task metadata for completion and reopening so dates inside links and code stay intact.
+
+### 2026-12-29 · Keep each Factory verdict with its test request ([#2953](https://github.com/DanAakesen/jarvis/pull/2953))
+
+Each verdict belongs to one test request on one project and issue. Persist the request before GitHub writes and reconcile lost responses by request ID. Preserve later tests, feedback and new worker claims. Expose a saved result for Orchestrator pickup only when delivery is confirmed. Keep the issue open until the approved work meets its merge conditions.
+
+### 2026-12-29 · Resume a lost Live call in the same conversation ([#2947](https://github.com/DanAakesen/jarvis/pull/2947))
+
+One deliberate Start may resume the same conversation only when the service can verify no other call is active. A dropped iPhone connection can still appear active. Check that it is the only call before replacing it and check again before declaring the new call ready. If another device has a call or the check fails, keep the conversation for the next Start. Share the partial reply with Voice without replaying the interrupted turn.
+
+### 2026-12-29 · Windows Vision follows the continuous Live screen feed ([#2948](https://github.com/DanAakesen/jarvis/pull/2948))
+
+Dan directs Windows by voice while watching the screen or walking away. All contributors, including the Orchestrator, must base screen decisions on the continuously updated screen feed sent to Live 1.2. The resulting view verifies the effect and supplies the spoken result. Only Dan can authorize a different approach. The [Windows Vision architecture](vision-architecture.md) excludes screenshots, including for verification.
+
+### 2026-12-29 · Preserve the layout of an opened email ([#2940](https://github.com/DanAakesen/jarvis/pull/2940))
+
+Opening or expanding an email should show its layout and load its pictures automatically. A sender can learn that a message was opened. Lists, search previews, background sync and collapsed messages must make no remote image requests. Links and downloads require a tap.
+
+### 2026-12-29 · Make hands-free Windows control through Live 1.2 a P0 priority ([#2942](https://github.com/DanAakesen/jarvis/pull/2942))
+
+Dan can walk away from the laptop and direct Jarvis by voice while it works across apps. Jarvis verifies the result and reports back aloud. The first goal is for every requested action to work in under four seconds from the end of a spoken command to its correct visible effect. Keep full duplex voice control and defer dedicated Stop testing until ordinary actions work reliably.
+
+### 2026-12-29 · Keep web retries and delayed replies with the original request ([#2932](https://github.com/DanAakesen/jarvis/pull/2932))
+
+Keep a browser draft and its attachments with the account and request that created them. When a reply is lost, read the saved answer before retrying. Keep the same request identity for an exact retry. If History confirms an earlier send owned a queued file, hold the changed question for its author and explain how to attach the file again. Preserve the saved upload. Allow unrelated queued messages to proceed.
+
+Keep pending task, workout and memory updates with the item acted on. Report uncertain task saves accurately. Stop cancels a pending Voice connection even during sign-in.
+
+### 2026-12-29 · Skip unused Windows control scans before input ([#2935](https://github.com/DanAakesen/jarvis/pull/2935))
+
+When `pc_act` only needs to check the application in a known non-Chrome window, it can request `windowOnly` before the first input. Older hosts still return the full list of controls. Preserve the picture used to locate the target. Resume full checks as soon as any tool dispatches input for that request, even if its reply is lost or the bridge is rebuilt. Skipping scans after input made a simulated delayed result arrive too late for verification.
+
 ### 2026-12-29 · Recover the original Factory task link ([#2930](https://github.com/DanAakesen/jarvis/pull/2930))
 
 When a Chat reply disconnects, History should link a confirmed `create_task` call to the Factory task it created. The tool result and the stored task must agree on the task ID and originating message. Preserve existing explicit links. Keep failed, uncertain, unrelated and redacted results without a derived link. This lookup only inspects `create_task` results. It cannot derive links for code requests sent through `create_issue` or for selected Mail turns whose results are redacted. This is a read-only projection with no data migration or new action.

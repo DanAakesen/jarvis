@@ -248,6 +248,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     },
   });
   const answerTo = (turnId: string) => `jarvis:${turnId}`;
+  // The one reply a spoken request is saved under, its answer or the line that says a lost connection cut it off.
+  const answerKey = (turnId: string) => `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${turnId}`).digest('hex')}`;
   // Dan's verified words (spoken or typed) enter the history as his turn starts, and PI's own successful answer as the reply to it.
   // Whether Dan HEARD that answer is not known on Live, so a Jarvis line is what Jarvis answered.
   // A SPOKEN answer is also stored once in the conversation, below, as PI's own result.
@@ -333,9 +335,17 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const transcripts = new Map<number, LiveSpokenWords>();
   const wordsIn = (epoch: number): LiveSpokenWords => {
     let words = transcripts.get(epoch);
-    if (!words) transcripts.set(epoch, words = createLiveSpokenWords());
+    if (!words) {
+      transcripts.set(epoch, words = createLiveSpokenWords({
+        stop: {
+          clock: speech.clock, onStop: () => context.spokenStop(epoch), saidElsewhere: context.saidElsewhere,
+          onUnclear: () => context.unclearStop(epoch),
+        },
+      }));
+    }
     return words;
   };
+  context.signal.addEventListener('abort', () => { for (const words of transcripts.values()) words.end(); }, { once: true });
   const makeCues = (epoch: number) => createLiveSpeechCues(wordsIn(epoch), () => {
     const origin = context.windowsOrigin?.();
     return { origin, mail: context.mail?.(), motion: origin ? scrollMotionAtCue(request, origin) : undefined };
@@ -370,7 +380,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         text,
         model: LIVE_ANSWER_MODEL,
         replyToTurnId: asked.messageId,
-        sourceItemId: `live-answer:${createHash('sha256').update(`${context.grant.grantId}:${asked.turnId}`).digest('hex')}`,
+        sourceItemId: answerKey(asked.turnId),
       };
       try {
         const message = await context.store.addMessage(input).catch(error => {
@@ -421,6 +431,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
           model: speech.deployment,
           sourceItemId: said.source + createHash('sha256').update(`${context.grant.grantId}:${sequence}`).digest('hex'),
           allowEndedSession: true,
+          ...(said.interrupted ? { interrupted: true } : {}),
         });
         if (!message) throw new Error('live_trial_speech_not_stored');
         app.log.info({ outcome: 'stored' }, 'voice.live_entry.speech_stored');
@@ -522,6 +533,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       piTurns.cancel(identity.delegationId === undefined ? identity.callId : liveTurnId(epoch, identity.delegationId));
     },
     observeProvider: (event, epoch) => { wordsIn(epoch).observe(event); cuesIn(epoch).observe(event); replies.observe(event, epoch); diagnostics.provider(event, epoch); },
+    stopPending: () => { sharedView.conditions.stopAll(); },
+    flushSpokenStop: () => { for (const words of transcripts.values()) words.flushStop(); },
+    cutHeard: () => { for (const words of transcripts.values()) words.cutHeard(); },
+    saysStop: () => [...transcripts.values()].some(words => words.saysStop()),
     captureBookingAnswers() {
       for (const run of activeAsks) {
         if (!run.isCurrent() || run.signal.aborted || run.replyStopped?.()) continue;
@@ -533,6 +548,17 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       }
     },
     pendingAnswers: () => [...answered.values()],
+    cutOffSpeech: () => replies.cut().then(() => writes),
+    historyWritten: everything => {
+      if (everything) replies.flush();
+      return writes;
+    },
+    spokenRequest: (epoch, delegationId) => {
+      const turnId = liveTurnId(epoch, delegationId);
+      return spoken.get(turnId)?.then(
+        words => ({ messageId: words.messageId, answerKey: answerKey(turnId), answered: answered.get(turnId) }),
+        () => undefined);
+    },
     // A typed message follows what was said before it.
     beforeTypedSave: () => { replies.flush(); return writes; },
     typedAnswerStored: (turnId, messageId) => { history.stored('jarvis', answerTo(turnId), messageId); },
@@ -558,10 +584,14 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       let words: SpokenRequest;
       if (stored) words = await stored;
       else {
+        // A "Stop" still being waited out is decided first, so nothing it covers is dispatched.
+        const waiting = wordsIn(call.epoch).pendingStop();
+        if (waiting) await waiting;
         // A delegation can precede the end of the sentence. Include its already received continuation
         // before storing the request and choosing a control, just as for PI. Live emits no turn-final event.
         const finish = call.tool === VOICE_TOOL_ASK_JARVIS || call.tool === VOICE_TOOL_CONTROL_WINDOWS;
         const heard = wordsIn(call.epoch).read(delegationId, finish);
+        if (heard.status === 'stopped') return { kind: 'stopped' };
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };

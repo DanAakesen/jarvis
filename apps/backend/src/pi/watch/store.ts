@@ -446,28 +446,32 @@ export function createWatches(options: {
     /**
      * After a wake: each look gets its share of the cost, split evenly over what woke it. A watch that was due and got no look
      * (the wake failed, or the model skipped it) is moved an hour ahead with a trail line, so one stuck watch cannot wake the
-     * brain again and again.
+     * brain again and again. When Dan stopped the wake (`stoppedUntil`), it waits for the next regular look instead.
      */
-    async afterRun(input: { runId: string; costDkk: number; events: number; run: PiBrainRun; due: readonly string[] }, signal: AbortSignal): Promise<void> {
+    async afterRun(input: {
+      runId: string; costDkk: number; events: number; run: PiBrainRun; due: readonly string[]; stoppedUntil?: Date;
+    }, signal: AbortSignal): Promise<void> {
       await refresh(signal, true);
       await options.picture?.told(input.run, signal);
+      const retryAt = input.stoppedUntil ?? new Date(now().getTime() + 60 * 60_000);
       if (options.picture && input.due.length) {
         for (const f of await options.picture.active(signal)) {
           if (input.due.includes(f.id) && f.next && Date.parse(f.next) <= now().getTime() && !input.run.looked.includes(f.id))
-            await options.picture.revise(f.id, 'Review incomplete. Check the original evidence again.', new Date(now().getTime() + 3_600_000), signal);
+            await options.picture.revise(f.id, input.stoppedUntil ? 'Dan stopped this review. Check again at the next regular look.'
+              : 'Review incomplete. Check the original evidence again.', retryAt, signal);
         }
       }
       const looks = input.run.looked.length;
       if (looks > 0) await store.allocateRunCost(input.runId, Number((input.costDkk / (input.events + looks)).toFixed(6)), signal);
       // Only a watch that is still due: one that was looked at has already moved its next look.
       const skipped = input.due.filter((name) => !input.run.looked.includes(name) && (open.get(name)?.nextLook ?? null) !== null && open.get(name)!.nextLook! <= now());
-      const retryAt = new Date(now().getTime() + 60 * 60_000);
       for (const name of skipped) {
         await transform(name, signal, (current) => {
           const latest = parseWatch(watchPath(name), current);
           if (latest.nextLook === null || latest.nextLook > now()) return null;
           return withNextLook(
-            appendTrailLine(current, 'no look was recorded when it came due; trying again in an hour', now()),
+            appendTrailLine(current, input.stoppedUntil ? 'Dan stopped this look; next at the regular look'
+              : 'no look was recorded when it came due; trying again in an hour', now()),
             retryAt,
           );
         });

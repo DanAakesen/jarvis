@@ -6,6 +6,7 @@ import type {
 import type { NowFeedSnapshot, NowFeedStore } from '../core/now.js';
 import type { SourceId } from '../proactive/types.js';
 import { GPT_REALTIME_DEPLOYMENT } from '../voice/realtime-protocol.js';
+import { LIVE_TRIAL_IDENTITY } from '../voice/live-trial-config.js';
 import type { PiSituationService, PiSituationView } from './situation.js';
 import { INSTRUCTION_LIKE_PATTERN, parseVaultPriorities } from './vault-context.js';
 
@@ -1043,9 +1044,15 @@ function preferBookingReceipts(
   return history.filter(m => selected.has(m));
 }
 
-function channelLabel(channel: ConversationChannel, model: string | null): string {
-  if (channel === 'voice' && model === GPT_REALTIME_DEPLOYMENT) return `voice direct / ${GPT_REALTIME_DEPLOYMENT}`;
-  return channel;
+// Replies the voice model gave itself, as stored: Realtime's and Live's (#2910).
+const DIRECT_VOICE_MODELS: ReadonlySet<string> = new Set([GPT_REALTIME_DEPLOYMENT, LIVE_TRIAL_IDENTITY.model]);
+
+function channelLabel(channel: ConversationChannel, model: string | null, interrupted = false): string {
+  // A voice reply stored as interrupted was cut off: Live's own speech, or the line for a reply a lost connection took.
+  const cut = interrupted && channel === 'voice' && (model === null || model === 'pi' || model === LIVE_TRIAL_IDENTITY.model)
+    ? ', cut off' : '';
+  if (channel === 'voice' && model !== null && DIRECT_VOICE_MODELS.has(model)) return `voice direct / ${model}${cut}`;
+  return `${channel}${cut}`;
 }
 
 export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOptions): OwnerGreetingContinuity {
@@ -1186,11 +1193,14 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         : null;
 
     const hasDirectVoiceJarvis = includeLiveVoice || recentTurns.some(
-      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model === GPT_REALTIME_DEPLOYMENT,
+      (message) => message.role === 'jarvis' && message.channel === 'voice' && message.model !== null &&
+        DIRECT_VOICE_MODELS.has(message.model),
     );
     const hasCrossSurface = recentTurns.some((message) => message.channel !== input.channel) ||
       (includeLiveVoice && input.channel !== 'voice');
     const hasRecentTools = recentTurns.some((message) => (message.toolCalls?.length ?? 0) > 0);
+    // A reply that was cut off is what a follow-up is about, even with no tool run.
+    const lastReplyCutOff = lastStoredJarvis?.channel === 'voice' && lastStoredJarvis.interrupted === true;
     const precedingJarvisAskedQuestion = Boolean(
       (includeLiveVoice && recentDirectVoice && sanitizePlainText(recentDirectVoice.text).includes('?')) ||
       recentTurns.some((message) => message.role === 'jarvis' && sanitizePlainText(message.text).includes('?')),
@@ -1209,7 +1219,8 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
     if (
       hasPrecedingJarvisTurn &&
       !alreadyCoveredByProactiveContext &&
-      (input.includeRecentDialogue || hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion)
+      (input.includeRecentDialogue || hasDirectVoiceJarvis || hasCrossSurface || hasRecentTools || precedingJarvisAskedQuestion ||
+        lastReplyCutOff)
     ) {
       const voiceGuidance = input.channel === 'voice'
         ? (input.carPlay
@@ -1228,7 +1239,7 @@ export function createOwnerGreetingContinuity(options: OwnerGreetingContinuityOp
         const clean = sanitizePlainText(message.text);
         if (!clean || hasCredentialMarker(clean) || CREDENTIAL_ALOUD_PATTERN.test(clean)) continue;
         const speaker = message.role === 'jarvis'
-          ? `Jarvis (${channelLabel(message.channel, message.model)})`
+          ? `Jarvis (${channelLabel(message.channel, message.model, message.interrupted)})`
           : `Dan (${message.channel})`;
         if (quotedIds.has(message.id)) {
           leftOut = true;

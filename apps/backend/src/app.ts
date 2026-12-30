@@ -36,6 +36,7 @@ import { DeliveryEvidence } from './factory/delivery-evidence.js';
 import type { GitHubAppTokenIssuer, GitHubRepositoryCatalog } from './github-app.js';
 import type { ProjectStore } from './factory/projects.js';
 import type { ReleaseGraphReader, ReleaseViewStore } from './factory/release-view.js';
+import type { TestVerdictStore } from './factory/test-verdict-store.js';
 import type { RepositoryCreator } from './factory/new-project.js';
 import { registerModules, type BackendModule } from './modules.js';
 import { registerHealthUploadRoutes,type HealthUploadOptions } from './health/health-upload/server.js';
@@ -101,6 +102,8 @@ import type { PiAuth } from './auth/pi-credential.js';
 import { ChatBlockBuffer } from './core/chat-blocks.js';
 import { WorkContext } from './core/work-context.js';
 import { DraftHandoffs } from './core/draft-handoff.js';
+import { addBackgroundOwnerWork, createOwnerWork, type OwnerWorkRegistry } from './core/owner-work.js';
+import type { CallPresence } from './core/call-presence.js';
 import { NativeResultBuffer } from './core/native-results.js';
 
 export interface BuildAppOptions {
@@ -134,6 +137,7 @@ export interface BuildAppOptions {
   readonly projectStore?: ProjectStore;
   readonly projectPolicyChanged?: (projectId: string) => Promise<void>;
   readonly releaseViewStore?: ReleaseViewStore;
+  readonly testVerdictStore?: TestVerdictStore;
   readonly releaseGraphReader?: ReleaseGraphReader;
   readonly projectRepositoryCreator?: RepositoryCreator;
   readonly toolCallStore?: ToolCallStore;
@@ -156,6 +160,8 @@ export interface BuildAppOptions {
   readonly credentialStatusStore?: CredentialStatusStore;
   readonly renewCodexCredential?: () => ReturnType<typeof runCodexRenewalOnce>;
   readonly usageStore?: UsageStore;
+  /** Which of Dan's calls are running, across processes; absent without a database. */
+  readonly callPresence?: CallPresence;
   /** Azure bill and GitHub limits for Usage (#2300); absent answers "not connected". */
   readonly usageBilling?: UsageBilling;
   readonly backgroundJobStore?: BackgroundJobStore;
@@ -225,6 +231,7 @@ declare module 'fastify' {
     projectStore: ProjectStore | null;
     projectPolicyChanged: (projectId: string) => Promise<void>;
     releaseViewStore: ReleaseViewStore | null;
+    testVerdictStore: TestVerdictStore | null;
     releaseGraphReader: ReleaseGraphReader | null;
     projectRepositoryCreator: RepositoryCreator | null;
     toolCallStore: ToolCallStore | null;
@@ -250,6 +257,7 @@ declare module 'fastify' {
     credentialStatusStore: CredentialStatusStore | null;
     renewCodexCredential: (() => ReturnType<typeof runCodexRenewalOnce>) | null;
     usageStore: UsageStore | null;
+    callPresence: CallPresence | null;
     nowFeedStore: NowFeedStore | null;
     nowEventHub: NowFeedEventHub;
     jarvisActivityHub: JarvisActivityHub;
@@ -284,6 +292,7 @@ declare module 'fastify' {
     appleMapsServer: AppleMapsServer | null;
     workspaceHtmlArtifacts: NonNullable<BuildAppOptions['workspaceHtmlArtifacts']> | null;
     backgroundJobs: BackgroundJobRegistry;
+    ownerWork: OwnerWorkRegistry;
     onEmbeddingModelChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     onCalendarWorkMirrorChanged: ((jobs: BackgroundJobRegistry) => Promise<void>) | null;
     onFactoryColoursChanged: (() => void) | null;
@@ -412,6 +421,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('projectStore', options.projectStore ?? null);
   app.decorate('projectPolicyChanged', options.projectPolicyChanged ?? (async () => {}));
   app.decorate('releaseViewStore', options.releaseViewStore ?? null);
+  app.decorate('testVerdictStore', options.testVerdictStore ?? null);
   app.decorate('releaseGraphReader', options.releaseGraphReader ?? null);
   app.decorate('projectRepositoryCreator', options.projectRepositoryCreator ?? null);
   app.decorate('toolCallStore', options.toolCallStore ?? null);
@@ -503,12 +513,15 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('credentialStatusStore', options.credentialStatusStore ?? null);
   app.decorate('renewCodexCredential', options.renewCodexCredential ?? null);
   app.decorate('usageStore', options.usageStore ?? null);
+  app.decorate('callPresence', options.callPresence ?? null);
   app.decorate('usageBilling', options.usageBilling ?? null);
   if (options.usageBilling) app.addHook('onClose', () => options.usageBilling!.close());
   app.decorate('conversationStore', options.conversationStore ?? null);
   app.decorate('chatBlocks', new ChatBlockBuffer());
   app.decorate('workContext', new WorkContext());
   app.decorate('draftHandoffs', new DraftHandoffs());
+  app.decorate('ownerWork', createOwnerWork());
+  addBackgroundOwnerWork(app);
   // Every confirmed Windows scroll stop reaches the owner's work context, including one a Voice command made that no Chat turn saw.
   workspaceCommands.windowsBrowser.onScrollStopped = ({ owner, motion, stopId, evidence }) => {
     app.workContext.recordScrollStop(owner, { motion, stopId, ...(evidence ? { evidence } : {}) });
