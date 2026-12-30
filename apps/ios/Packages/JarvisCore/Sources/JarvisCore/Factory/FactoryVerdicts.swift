@@ -331,6 +331,10 @@ public final class FactoryVerdictStore {
     private var checking: Set<String> = []
     /// Sends a returning connection overtook.
     @ObservationIgnored private var overtaken: Set<String> = []
+    /// Requests the service refused for good (`409`).
+    @ObservationIgnored private var refused: Set<String> = []
+    /// The entry each waiting answer took the place of, for Undo.
+    @ObservationIgnored private var replaced: [String: FactoryVerdictEntry] = [:]
     /// What happened while a newer verdict's Undo was up.
     @ObservationIgnored private var covered: (text: String, isProblem: Bool)?
     @ObservationIgnored private let storage: any FactoryVerdictStorage
@@ -351,6 +355,8 @@ public final class FactoryVerdictStore {
         entries = storage.load().map { entry in
             var entry = entry
             if entry.phase == .holding { entry.phase = .sending }
+            // An earlier build could keep a refused request as possibly saved, and then send it again.
+            if entry.phase == .stale, entry.unanswered?.requestId == entry.id { entry.unanswered = nil }
             return entry
         }
     }
@@ -399,6 +405,8 @@ public final class FactoryVerdictStore {
         entries = []
         drafts = [:]
         settled = []
+        refused = []
+        replaced = [:]
         covered = nil
         notice = nil
         persist()
@@ -486,6 +494,7 @@ public final class FactoryVerdictStore {
         if let previous, previous.id != request.requestId { checking.remove(previous.id) }
         entries.append(.init(
             issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered, seenAt: reportedAt))
+        replaced[request.requestId] = previous
         // An approval keeps what he wrote for a failed one of this test, in case it does not go through.
         let key = Self.key(project, item.issue.number)
         let written = previous.flatMap { $0.request.revision == revision ? $0.draft : nil } ?? unanswered?.draft
@@ -496,11 +505,15 @@ public final class FactoryVerdictStore {
         let number = item.issue.number
         notice = FactoryVerdictNotice(
             verdict == .approved ? "Approving #\(number)" : "Sending back #\(number)", undoID: id)
+        startHold(id)
+        return true
+    }
+
+    private func startHold(_ id: String) {
         holds[id] = Task { [weak self, sleep] in
             guard (try? await sleep(Self.hold)) != nil else { return }
             self?.commit(id)
         }
-        return true
     }
 
     /// The sheet's test changed under it, so nothing was recorded; what he wrote is kept.
@@ -512,9 +525,16 @@ public final class FactoryVerdictStore {
         holds.removeValue(forKey: id)?.cancel()
         let entry = entries.remove(at: index)
         if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
-        // Undo takes back the waiting answer, never one that may already be saved.
-        if let unanswered = entry.unanswered {
-            // The restored answer holds its own words again.
+        if var before = replaced.removeValue(forKey: id), ![.holding, .sending, .saved].contains(before.phase) {
+            // As it stood: a refused answer stays refused, so Undo never makes one send by itself.
+            entries.removeAll {
+                $0.phase == .kept && ($0.id == before.id || $0.id == before.unanswered?.requestId)
+            }
+            if refused.contains(before.id) { before.phase = .stale }
+            if let asked = before.unanswered, refused.contains(asked.requestId) { before.unanswered = nil }
+            entries.append(before)
+        } else if let unanswered = entry.unanswered {
+            // Undo takes back the waiting answer, never one that may already be saved. It holds its own words again.
             entries.removeAll { $0.phase == .kept && $0.id == unanswered.requestId }
             entries.append(.init(
                 issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered,
@@ -528,6 +548,7 @@ public final class FactoryVerdictStore {
     public func commit(_ id: String) {
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .holding }) else { return }
         holds.removeValue(forKey: id)?.cancel()
+        replaced[id] = nil
         entries[index].phase = .sending
         clearUndo(id)
         persist()
@@ -685,6 +706,8 @@ public final class FactoryVerdictStore {
         sends[id] = nil
         let askAgain = overtaken.remove(id) != nil
         let wasCheck = checking.remove(id) != nil
+        if phase == .stale { retire(id) }
+        let earlier = earlier.flatMap { refused.contains($0.requestId) ? nil : $0 }
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else { return }
         switch entries[index].phase {
         case .sending: break
@@ -692,6 +715,10 @@ public final class FactoryVerdictStore {
         case .holding where wasCheck && phase == .saved:
             holds.removeValue(forKey: id)?.cancel()
             clearUndo(id)
+        // The request this waiting answer would repeat is refused for good, so it goes out as a new one.
+        case .holding where wasCheck && phase == .stale:
+            renew(index)
+            return
         case .unconfirmed, .unavailable:
             guard wasCheck else { return }
         default: return
@@ -735,6 +762,34 @@ public final class FactoryVerdictStore {
         } else {
             show("#\(entry.issue) not saved. It\u{2019}s back in your list.", isProblem: true)
         }
+    }
+
+    /// A `409` is final for its request: it is not remembered as possibly saved, so it is never sent or reused again.
+    private func retire(_ id: String) {
+        refused.insert(id)
+        for index in entries.indices where entries[index].unanswered?.requestId == id {
+            // A later answer stays in doubt only if it was sent itself and has no certain reply.
+            let inDoubt = entries[index].id != id && [.sending, .unconfirmed].contains(entries[index].phase)
+            entries[index].unanswered = inDoubt ? entries[index].request : nil
+        }
+        persist()
+    }
+
+    /// The waiting answer under a new request, with its own five seconds of Undo.
+    private func renew(_ index: Int) {
+        let old = entries[index]
+        let request = FactoryVerdictRequest(
+            project: old.projectID, revision: old.request.revision, requestID: UUID(), verdict: old.request.verdict,
+            draft: old.draft)
+        holds.removeValue(forKey: old.id)?.cancel()
+        entries[index] = .init(
+            issue: old.issue, request: request, phase: .holding, unanswered: old.unanswered, seenAt: old.seenAt)
+        replaced[request.requestId] = replaced.removeValue(forKey: old.id)
+        if let current = notice, current.undoID == old.id {
+            notice = FactoryVerdictNotice(current.text, undoID: request.requestId)
+        }
+        persist()
+        startHold(request.requestId)
     }
 
     /// A newer verdict's Undo is never covered: what happened is said once it is gone, a problem before a success.

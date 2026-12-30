@@ -579,6 +579,183 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertTrue(outbox.entries.isEmpty)
     }
 
+    // MARK: A 409 is final (#2946)
+
+    func testAFinal409OnARepeatRetiresTheRequestAlsoAfterARestartAndKeepsTheNote() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let sender = FakeVerdictSender([.unconfirmed, .stale])
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, value.items[0], draft)
+        let refused = try XCTUnwrap(outbox.entries.first?.id)
+        outbox.reconnected()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .stale }
+        XCTAssertNil(outbox.entries.first?.unanswered, "Nothing is left to ask about")
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+        XCTAssertEqual(outbox.entries.first?.mayStillSave, false)
+
+        // Nothing is sent by itself: not on reconnect, not after a restart.
+        outbox.reconnected()
+        let quiet = FakeVerdictSender()
+        let restarted = store(quiet, storage: storage)
+        restarted.reconnected()
+        await restarted.waitForSends()
+        var sent = await quiet.sent
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertEqual(restarted.draft(project: "1", issue: 1), draft)
+
+        // His fresh answer, the same words, is a new request.
+        await send(restarted, .failed, value.items[0], draft)
+        await eventually { restarted.entries.first?.phase == .saved }
+        sent = await quiet.sent
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertNotEqual(sent.first?.request.requestId, refused)
+        XCTAssertEqual(sent.first?.request.note, "Synthetic")
+    }
+
+    func testARefusedRequestKeptAsPossiblySavedByAnEarlierBuildIsNotReused() async throws {
+        let old = request(.approved)
+        let storage = FactoryMemoryVerdictStorage(
+            [FactoryVerdictEntry(issue: 1, request: old, phase: .stale, unanswered: old)])
+        let sender = FakeVerdictSender()
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        await send(outbox, .approved, value.items[0])
+        let sent = await sender.sent
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertNotEqual(sent.first?.request.requestId, old.requestId)
+    }
+
+    func testA409ForAChangedAnswerKeepsTheEarlierUncertainOneWithoutSendingIt() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let sender = FakeVerdictSender([.unconfirmed, .stale])
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, value.items[0], draft)
+        let first = try XCTUnwrap(outbox.entries.first?.id)
+        await send(outbox, .approved, value.items[0])
+        await eventually { outbox.entries.contains { $0.phase == .stale } }
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.unanswered?.requestId, first)
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 1), [draft])
+        outbox.reconnected()
+        await outbox.waitForSends()
+        var sent = await sender.sent
+        XCTAssertEqual(sent.count, 2, "The answer he replaced is never cast for him")
+
+        // Undoing a later tap brings back the refusal, not an automatic send.
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.entry(project: "1", issue: 1)?.id)))
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.phase, .stale)
+        outbox.reconnected()
+        await outbox.waitForSends()
+        sent = await sender.sent
+        XCTAssertEqual(sent.count, 2)
+
+        // Choosing the first answer again asks with its own request, so it cannot count twice.
+        await send(outbox, .failed, value.items[0], draft)
+        sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.requestId).last, first)
+    }
+
+    func testA409ForAnOldCheckReplacesTheSameAnswerStillWaitingWithANewRequest() async throws {
+        let gate = ManualSleeper()
+        let holds = ManualSleeper()
+        let sender = FakeVerdictSender([.unconfirmed, .stale], gate: gate)
+        let outbox = store(sender, sleeper: holds)
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .unconfirmed }
+        let refused = try XCTUnwrap(outbox.entries.first?.id)
+        outbox.reconnected()
+        await gate.wait(for: 2)
+        // He taps Approve again while that check is still out, and the check is refused for good.
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.entries.first?.id, refused, "Not yet known to be refused")
+        gate.fire()
+        await eventually { outbox.entries.first?.id != refused }
+        let fresh = try XCTUnwrap(outbox.entries.first)
+        XCTAssertEqual(fresh.phase, .holding)
+        XCTAssertNil(fresh.unanswered)
+        XCTAssertEqual(outbox.toast?.undoID, fresh.id, "Undo still belongs to what waits")
+        outbox.flush()
+        await gate.wait(for: 3)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .saved }
+        let sent = await sender.sent
+        XCTAssertEqual(sent.map { $0.request.requestId == refused }, [true, true, false])
+    }
+
+    func testA409LeavesTheReplacedTestActionableWithANewRequestOnly() async throws {
+        let sender = FakeVerdictSender([.unconfirmed, .stale])
+        let outbox = store(sender)
+        let value = try report([item(1)])
+        await send(outbox, .approved, value.items[0])
+        outbox.reconnected()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .stale }
+        let newer = try report([item(1, revision: "r2")], extra: ["generatedAt": "2026-03-10T12:10:00Z"])
+        outbox.reconcile(newer)
+        outbox.reconnected()
+        await outbox.waitForSends()
+        var sent = await sender.sent
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(outbox.answering(newer).count(of: .test), 1)
+        await send(outbox, .approved, newer.items[0])
+        sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.revision), ["r1", "r1", "r2"])
+        XCTAssertNotEqual(sent[2].request.requestId, sent[1].request.requestId)
+    }
+
+    func testA409ForACheckHeNoLongerWaitsForLeavesNoDoubtOnHisNewerAnswer() async throws {
+        let gate = ManualSleeper()
+        let sender = FakeVerdictSender([.unconfirmed, .stale, .unavailable], gate: gate)
+        let outbox = store(sender)
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .unconfirmed }
+        outbox.reconnected()
+        await gate.wait(for: 2)
+        let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: true)
+        gate.fire()
+        await eventually { outbox.entries.first?.unanswered == nil }
+        outbox.flush()
+        await gate.wait(for: 3)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .unavailable }
+        XCTAssertEqual(outbox.entries.first?.problem, "Not saved, try again")
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
+    }
+
+    func testUnavailableAndUnconfirmedRepeatsKeepTheirRequestUntilAReceipt() async throws {
+        let sender = FakeVerdictSender([.unconfirmed, .unavailable, .unconfirmed])
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        await send(outbox, .approved, value.items[0])
+        for expected in [FactoryVerdictEntry.Phase.unavailable, .unconfirmed, .saved] {
+            outbox.reconnected()
+            await outbox.waitForSends()
+            await eventually { outbox.entries.first?.phase == expected }
+        }
+        let sent = await sender.sent
+        XCTAssertEqual(sent.count, 4)
+        XCTAssertEqual(Set(sent.map(\.request.requestId)).count, 1)
+    }
+
     // MARK: Outbox
 
     func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
