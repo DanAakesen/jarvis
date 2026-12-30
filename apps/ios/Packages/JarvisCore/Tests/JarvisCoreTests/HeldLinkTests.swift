@@ -239,3 +239,67 @@ final class HeldLinkTests: XCTestCase {
         XCTAssertEqual(held.accessChanged(.open, now: now), .nothing)
     }
 }
+
+final class JarvisPrivacyCoverTests: XCTestCase {
+    private let policy = JarvisGatePolicy()
+    private let now = Date(timeIntervalSince1970: 1_000)
+    private var later: Date { now.addingTimeInterval(policy.lockInterval + 1) }
+
+    /// Launched in front, Face ID asked and the unlock now suspended on its last read.
+    private func unlocking() -> JarvisPrivacyCover {
+        var cover = JarvisPrivacyCover()
+        cover.observe(isSceneActive: true)
+        cover.authenticationStarted()
+        return cover
+    }
+
+    func testUnlockInFrontUncoversAtOnce() {
+        var cover = unlocking()
+        XCTAssertFalse(cover.unlockFinished(now: now, policy: policy))
+        XCTAssertFalse(cover.isVisible)
+    }
+
+    func testUnlockFinishingAfterTheOwnerLeftStaysCoveredUntilHeReturns() {
+        for backgroundedAt in [nil, now] {
+            var cover = unlocking()
+            cover.left()
+            if let backgroundedAt { cover.left(backgroundedAt: backgroundedAt) }
+            XCTAssertFalse(cover.unlockFinished(now: now, policy: policy))
+            XCTAssertTrue(cover.isVisible, "no uncover behind his back")
+
+            XCTAssertFalse(cover.returned(isUnlocked: true, now: now.addingTimeInterval(5), policy: policy))
+            XCTAssertFalse(cover.isVisible)
+        }
+    }
+
+    func testLongAbsenceDuringTheSuspendedUnlockAsksAgainWhicheverEventComesFirst() {
+        // The unlock resumes while still away, then he returns.
+        var cover = unlocking()
+        cover.left(backgroundedAt: now)
+        XCTAssertFalse(cover.unlockFinished(now: now, policy: policy))
+        XCTAssertTrue(cover.returned(isUnlocked: true, now: later, policy: policy))
+        XCTAssertTrue(cover.isVisible)
+
+        // He returns first, then the unlock resumes.
+        cover = unlocking()
+        cover.left(backgroundedAt: now)
+        cover.left()
+        XCTAssertFalse(cover.returned(isUnlocked: false, now: later, policy: policy))
+        XCTAssertTrue(cover.unlockFinished(now: later, policy: policy))
+
+        // The new attempt does not count the old absence again.
+        cover.authenticationStarted()
+        cover.left()
+        XCTAssertFalse(cover.unlockFinished(now: later, policy: policy))
+        XCTAssertTrue(cover.isVisible, "Face ID's own inactive phase")
+        XCTAssertFalse(cover.returned(isUnlocked: true, now: later, policy: policy))
+        XCTAssertFalse(cover.isVisible)
+    }
+
+    func testAGateThatNeverSawTheSceneInFrontStaysCovered() {
+        var cover = JarvisPrivacyCover()
+        cover.observe(isSceneActive: false)
+        XCTAssertFalse(cover.unlockFinished(now: now, policy: policy))
+        XCTAssertTrue(cover.isVisible)
+    }
+}
