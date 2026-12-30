@@ -2568,8 +2568,16 @@ test("the quoted original starts at its own attribution, wrapped or not, in plai
   }
 });
 
-test("a user-added link's address is written out, so the service never refuses it or loses it", () => {
-  const url = "https://example.test/A2", link = '<a href="' + url + '">' + url + "</a>";
+test("spelling out links stays quick enough to run on every keystroke of a long reply", () => {
+  const url = "https://example.test/A2";
+  const html = Array.from({ length: 800 }, (_, i) => "<div>Reply " + i + " " + "content ".repeat(22) + '<a href="' + url + '">' + url + "</a>.</div>").join("");
+  const start = performance.now();
+  spellOutLinks(html);
+  // Milliseconds when the draft is read once; several seconds when every link reads it all again.
+  assert.ok(performance.now() - start < 1000);
+});
+
+test("a user-added link's address is written out, so the service never refuses it or loses it", () => {  const url = "https://example.test/A2", link = '<a href="' + url + '">' + url + "</a>";
   for (const [html, text] of [
     ['<div><a href="https://example.test/?code=a2">https://example.test/?code=A2</a></div>', "https://example.test/?code=A2 (https://example.test/?code=a2)"],
     ['<div><a href="https://example.test/a2">example.test/A2</a></div>', "example.test/A2 (https://example.test/a2)"],

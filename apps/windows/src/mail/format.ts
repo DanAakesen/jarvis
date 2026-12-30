@@ -133,26 +133,37 @@ const markup = /<!--[\s\S]*?(?:-->|$)|<(head|title|script|style|template|noscrip
 /** A line of words, and whether a paragraph starts with it. */
 type Line = { words: string; gap: boolean };
 
-/** The words of a draft's HTML, and each line of them with where its markup begins. */
-function reading(html: string) {
-  let text = "", line = "", at = -1, open = -1, last = 0, gap = false;
+/** Marks a link's edge in a reading. Parsed HTML never holds this character. */
+const EDGE = "\0";
+
+/** The words of a draft's HTML, and each line of them with where its markup begins. `edges` are offsets to mark in the words. */
+function reading(html: string, edges: number[] = []) {
+  let text = "", line = "", at = -1, open = -1, last = 0, gap = false, edge = 0;
+  // The last character of `text`, kept apart: reading it off the growing text would copy all of it at every block.
+  let tail = "";
   const lines: (Line & { at: number })[] = [];
+  const add = (words: string) => { text += words; line += words; if (words) tail = words[words.length - 1]!; };
   const end = () => {
     if (!line.trim()) return;
     lines.push({ words: line.replace(/\s+/g, " ").trim(), at, gap });
     line = ""; at = open = -1; gap = false;
   };
   // A newline in the words starts a new line, as the service stores it and preformatted text shows it; an empty one starts a paragraph.
-  const write = (to: number) => {
+  const take = (to: number) => {
     let broken = false;
     for (const part of html.slice(last, to).split(/(?<=\n)/)) {
       const words = decodeEntities(part).replace(/\u00a0/g, " ");
       if (at < 0 && words.trim()) at = open < 0 ? last : open;
-      text += words; line += words; last += part.length;
+      add(words); last += part.length;
       if (!part.endsWith("\n")) continue;
       if (broken && !line.trim()) gap = true;
       end(); broken = true;
     }
+  };
+  // An edge is written as a character, so a block beside a link still breaks the line.
+  const write = (to: number) => {
+    for (; edge < edges.length && edges[edge]! <= to; edge++) { take(edges[edge]!); add(EDGE); }
+    take(to);
   };
   for (const match of html.matchAll(markup)) {
     write(match.index);
@@ -164,7 +175,7 @@ function reading(html: string) {
       end();
       // A single break or a new div may wrap a line; an empty line or another block starts a paragraph.
       if (tag === "br" ? blank : tag !== "div") gap = true;
-      if (tag === "br" || (text && !text.endsWith("\n"))) text += "\n";
+      if (tag === "br" || (text && tail !== "\n")) { text += "\n"; tail = "\n"; }
     }
     if (closing) { if (!line.trim()) open = -1; }
     else if (open < 0 && tag !== "br") open = match.index;
@@ -190,37 +201,50 @@ function abbreviates(href: string, words: string) {
   try { return !!scheme && new URL(scheme + "//" + words).href === new URL(href).href; } catch { return false; }
 }
 
-// As the service reads it: an address stands alone only after a space or opening bracket, and before closing punctuation and a space.
-const openBefore = /(?:^|\s)[(<[{"']*$/, closedAfter = /^[)>\]}"'.,;:!?]*(?:\s|$)/;
+// As the service reads it, an address stands alone only after a space or opening bracket, and before closing punctuation and a space.
+/** Whether it may start after these words. `before` says so for what precedes them, which still counts if they only open brackets. */
+const opensAfter = (words: string, before: boolean) => /\s[(<[{"']*$/.test(words) || (before && /^[(<[{"']*$/.test(words));
+// What follows a link, matched where it ends and stepping over the edges of later links.
+const CLOSED = /[)>\]}"'.,;:!?\0]*(?=\s|$)/y, SPACED = /\0*\s/y, BRACKETED = /\0*(?:[\s)\]}>"'.,;:!?]|$)/y, WORD = /[\s\0]*(\S*)/y;
+const matchAt = (pattern: RegExp, text: string, from: number) => { pattern.lastIndex = from; return pattern.exec(text); };
 
-/** One link as plain words, its destination readable in or beside them, with nothing run into the address. */
-function spelled(link: string, attributes: string, inner: string, before: string, rest: string) {
+/**
+ * One link as plain words, its destination readable in or beside them, with nothing run into the address. `stands` says an
+ * address may start where the link does; `text` from `from` on is what follows it.
+ */
+function spelled(link: string, attributes: string, inner: string, stands: boolean, text: string, from: number) {
   const found = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attributes);
   const href = found ? decodeEntities(found[1] ?? found[2]!).trim() : "";
   if (!href || href.startsWith("#")) return link;
   const address = /^(?:mailto:[^?#]*|tel:.*)$/i.test(href) ? href.slice(href.indexOf(":") + 1) : href;
-  // The words around, as they read. The "x" stands for the link, so a block's edge beside it still breaks the line.
-  const left = reading(before + "x").raw.slice(0, -1), right = reading("x" + rest).raw.slice(1);
-  const open = openBefore.test(left) ? "" : " ", close = closedAfter.test(right) ? "" : " ";
+  const open = stands ? "" : " ", close = matchAt(CLOSED, text, from) ? "" : " ";
   const words = htmlToText(inner), parts = words.split(/\s+/);
   if (parts.length === 1 && leadsTo(href, words)) return open + inner + close;
   if (abbreviates(href, words)) return open + escape(address) + close;
   if (parts.some(part => leadsTo(href, part))) return (leadsTo(href, parts[0]!) ? open : "") + inner + (leadsTo(href, parts.at(-1)!) ? close : "");
-  if (leadsTo(href, right.trim().split(/\s+/)[0]!)) return inner + (/^\s/.test(right) ? "" : " ");
+  if (leadsTo(href, matchAt(WORD, text, from)![1]!.replaceAll(EDGE, ""))) return inner + (matchAt(SPACED, text, from) ? "" : " ");
   if (!words) return inner + open + escape(address) + close;
   // The brackets hold the address; only something run on after them needs a space.
-  return inner + " (" + escape(address) + ")" + (/^(?:[\s)\]}>"'.,;:!?]|$)/.test(right) ? "" : " ");
+  return inner + " (" + escape(address) + ")" + (matchAt(BRACKETED, text, from) ? "" : " ");
 }
 
 /**
  * The service saves a draft's words and tags, never a link's address, and refuses a link whose words are not its address. So each link
- * is written as plain words that still say exactly where it led.
+ * is written as plain words that still say exactly where it led. It runs on every keystroke, so the draft is read only once.
  */
 export function spellOutLinks(html: string) {
-  let out = "", last = 0;
-  for (const match of html.matchAll(/<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi)) {
-    out += html.slice(last, match.index);
-    out += spelled(match[0], match[1]!, match[2]!, out, html.slice(last = match.index + match[0].length));
+  const links = [...html.matchAll(/<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi)];
+  if (!links.length) return html;
+  const text = reading(html, links.flatMap(link => [link.index, link.index + link[0].length])).raw;
+  let out = "", last = 0, from = 0, stands = true;
+  for (const link of links) {
+    const start = text.indexOf(EDGE, from);
+    stands = opensAfter(text.slice(from, start), stands);
+    from = text.indexOf(EDGE, start + 1) + 1;
+    const written = spelled(link[0], link[1]!, link[2]!, stands, text, from);
+    stands = opensAfter(reading("x" + written).raw.slice(1), stands);
+    out += html.slice(last, link.index) + written;
+    last = link.index + link[0].length;
   }
   return out + html.slice(last);
 }
