@@ -300,6 +300,35 @@ final class JarvisMailTests: XCTestCase {
         XCTAssertEqual(try json(requests[1]), ["text": "Yes", "html": NSNull()] as NSDictionary)
     }
 
+    /// Gmail also names drafts `s:` and a signed number (#2966); both shapes are read, saved and sent as they are.
+    func testDraftsNamedWithAColonAreReadSavedAndSent() async throws {
+        for id in ["s:1234567890123456789", "s:-1234567890123456789"] {
+            let server = MailServer([
+                .ok(Self.draft(revision: Self.rev1, id: id)), .ok(Self.draft(revision: Self.rev2, id: id)),
+                .ok(#"{"receipt":null}"#), .receipt("queued"),
+            ])
+            let mail = try mailClient(server)
+            let draft = try await mail.getDraft(id)
+            XCTAssertEqual(draft.draftId, id)
+            _ = try await mail.patchDraft(id, revision: Self.rev1, JarvisMailDraftPatch(text: "Yes"),
+                                          key: JarvisMailKey.new())
+            _ = try await mail.sendLookup(draftId: id, revision: Self.rev2)
+            _ = try await mail.send(draftId: id, revision: Self.rev2, key: JarvisMailKey.new())
+            let requests = await server.requests
+            XCTAssertEqual(requests.map(\.url.path), [
+                "/api/mail/drafts/\(id)", "/api/mail/drafts/\(id)", "/api/mail/sends", "/api/mail/drafts/\(id)/send",
+            ])
+            XCTAssertTrue(requests[2].url.query?.contains("draftId=\(id)") == true, requests[2].url.absoluteString)
+        }
+        let mail = try mailClient(MailServer([]))
+        for id in ["s:", "s:12/34", "s:..", "../d1", "a:b"] {
+            do {
+                _ = try await mail.getDraft(id)
+                XCTFail(id)
+            } catch {}
+        }
+    }
+
     func testALostSendAnswerIsSettledByTheSameKeyWithoutASecondSend() async throws {
         let server = MailServer([.failure(.timedOut), .receipt("queued")])
         let store = MemorySends()
@@ -427,9 +456,9 @@ final class JarvisMailTests: XCTestCase {
         """
     }
 
-    private static func draft(revision: String) -> String {
+    private static func draft(revision: String, id: String = "d1") -> String {
         """
-        {"mode":"reply","threadId":"t1","messageId":"m1","draftId":"d1","revision":"\(revision)",
+        {"mode":"reply","threadId":"t1","messageId":"m1","draftId":"\(id)","revision":"\(revision)",
          "to":[{"email":"ann@example.com"}],"cc":[],"bcc":[],"subject":"Re: Lunch","text":"","attachments":[],
          "mailSelection":{"accountId":"\(account)","threadId":"t1","messageId":"d-message","revision":"\(messageRev)"}}
         """

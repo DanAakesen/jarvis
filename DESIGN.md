@@ -81,6 +81,8 @@ A conversation opens over the list and follows a swipe from the left edge back. 
 
 Compose, reply and forward open a full sheet that saves to Gmail drafts. **Review and send** shows exactly what will be sent; Send shows a countdown with Undo. An unconfirmed send is named as unconfirmed, with Retry (same request, never a duplicate) or Check. Offline, saved mail stays readable and changes are refused with a short explanation.
 
+A draft discarded or sent in another mail app leaves Drafts and its conversation on return or sync; an open one says it was removed, and a failed read is an error, never an empty folder. Nothing puts it back by itself. Text typed on the iPhone but not yet in Gmail is kept and opens under Compose (after any unsent new message); it becomes a draft again only when Dan reviews it or attaches a file.
+
 ## Gate, first run and notifications (iPhone)
 
 - **Gate screens** use the flat page with the still logo, never the orb. The cold-start opening that runs before them is Gravity (below). Sign-in: logo, name, one sentence, a note above the button for failed, offline or "This account is not allowed", and one 48 pt button low on the page (the Microsoft sign-in, or Try again, or Use another account). Lock: a dimmed logo, the Face ID tile, "Jarvis is locked", and a Try again or Use passcode button only where today's behaviour has one; the small print says when it locks again. The gate window follows the chosen appearance. Nothing pressable is at the top.

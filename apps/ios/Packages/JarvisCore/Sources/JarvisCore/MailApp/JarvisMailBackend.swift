@@ -104,6 +104,8 @@ public struct JarvisMailDraftRecord: Codable, Equatable, Sendable {
     public var touched: Set<String>
     /// Something here is not yet saved in the Gmail draft.
     public var isUnsaved: Bool
+    /// Its Gmail draft was removed elsewhere: kept here only, until Dan reviews it to send.
+    public var isRemoved: Bool?
 }
 
 public protocol JarvisMailDraftKeeping: Sendable {
