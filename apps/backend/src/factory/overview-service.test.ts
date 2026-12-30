@@ -95,6 +95,8 @@ function harness() {
     action: null as Awaited<ReturnType<FactoryOverviewDeps['deployments']['latestDeployment']>>,
     deployNeed: 'not_needed' as DeployNeed,
     deployNeedFails: false,
+    /** Called as each build begins. */
+    onBuild: null as (() => void) | null,
   };
   const read = vi.fn(async (): Promise<FactoryBoardSource> => {
     const issues = world.issues;
@@ -123,7 +125,7 @@ function harness() {
     tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
     reader: { read, issuePullRequests, readPullRequest, readDeployNeed },
-    tokens: { issueForRepositoryRead: async () => 'token' },
+    tokens: { issueForRepositoryRead: async () => { world.onBuild?.(); return 'token'; } },
     deployments: { latestDeployment },
     announce,
   });
@@ -169,6 +171,63 @@ describe('Factory overview service', () => {
     expect(h.item(await slow, 1)).toMatchObject({ tone: 'needs_dan' });
     expect(h.item(await afterEvent, 1)).toMatchObject({ tone: 'queued' });
     expect(h.read).toHaveBeenCalledTimes(4);
+  });
+
+  it.each([
+    ['reads succeed', false],
+    ['GitHub now fails', true],
+  ])('never answers from before the request while every build is overtaken and %s', async (_case, readFails) => {
+    const h = harness();
+    await h.service.get(project);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    h.world.readFails = readFails;
+    h.world.onBuild = () => h.service.invalidate(project.id);
+    h.service.invalidate(project.id);
+    const answers = await Promise.all(Array.from({ length: 4 }, () => h.service.get(project)));
+    expect(answers.map((answer) => answer.stale)).toEqual([true, true, true, true]);
+    // One older build and one new one, however many events arrive.
+    expect(h.read).toHaveBeenCalledTimes(3);
+    if (!readFails) expect(answers.map((answer) => h.item(answer, 1).tone)).toEqual(Array(4).fill('needs_dan'));
+  });
+
+  it('marks both readers report behind, not its items, when an event overtakes it, and an expired one that cannot be read', async () => {
+    const h = harness();
+    await h.service.get(project);
+    for (const read of [() => h.service.get(project), () => h.service.detailed(project), () => h.service.detailed(project, true)]) {
+      const kept = read();
+      h.service.invalidate(project.id);
+      const answer = await kept;
+      expect(answer.stale).toBe(true);
+      expect(answer.items.map((entry) => entry.stale)).toEqual([false]);
+      expect((await read()).stale).toBe(false);
+    }
+    h.advance(seconds(61));
+    h.world.readFails = true;
+    expect((await h.service.get(project)).stale).toBe(true);
+  });
+
+  it('lets the second look at a test share a read that already includes the event', async () => {
+    const h = harness();
+    await h.service.get(project);
+    let release!: () => void;
+    const hold = () => { h.world.readGate = new Promise<void>((resolve) => { release = resolve; }); };
+    hold();
+    const checked = h.service.checked(project);
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    h.service.invalidate(project.id);
+    // The phone reads again on the event, before the check comes back for its second look.
+    const phone = h.service.get(project);
+    const first = release;
+    hold();
+    first();
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
+    release();
+    for (const answer of await Promise.all([checked, phone])) {
+      expect(answer.stale).toBe(false);
+      expect(h.item(answer, 1).tone).toBe('needs_dan');
+    }
+    expect(h.read).toHaveBeenCalledTimes(3);
   });
 
   it('reconciles without an LLM or GitHub event, announces only a real change and names what the events missed', async () => {

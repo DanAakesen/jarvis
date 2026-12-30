@@ -54,8 +54,10 @@ export async function applyVerdict(
   let changed = false;
   let posted = false;
   try {
-    const timeline = await github.readTimeline!(repository, issue);
-    const found = await github.readIssue(repository, issue);
+    // Neither read depends on the other, and reading them together mints one token.
+    const [timeline, found] = await Promise.all([
+      github.readTimeline!(repository, issue), github.readIssue(repository, issue),
+    ]);
     if (!found) return 'replaced';
     const marker = verdictMarker(record.requestId);
     const at = timeline.findIndex((entry) => entry.type === 'commented' && entry.body.includes(marker));
@@ -119,8 +121,7 @@ async function finish(
   const offered = async (posted: boolean) => {
     // The first request has just checked. Anything later reads GitHub again, so a build delivered since is seen.
     if (first) return true;
-    service.invalidate(project.id);
-    const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === record.issue);
+    const item = (await service.checked(project)).items.find((entry) => entry.issue.number === record.issue);
     const revision = item && !item.stale ? item.test?.revision : undefined;
     // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
     return revision !== undefined &&
@@ -218,14 +219,16 @@ export function registerTestVerdicts(
           }
           if (!project) return [404, { error: 'Project not found' }];
 
+          // Read together. The issue's answer still comes first, as a missing one has no comments to read.
+          const reading = Promise.all([service.checked(project), github.readComments(project.repo, number)]);
+          reading.catch(() => undefined);
           const issue = await github.readIssue(project.repo, number);
           if (!issue || issue.isPullRequest) return [404, { error: 'Issue not found' }];
           if (!awaitsDanTest(issue)) return stale;
-          // Rebuilt for this request, so a verdict sent late meets what is delivered now.
-          service.invalidate(project.id);
-          const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === number);
+          const [overview, comments] = await reading;
+          const item = overview.items.find((entry) => entry.issue.number === number);
           if (item?.stale) return unavailable;
-          const note = parseTestNote(await github.readComments(project.repo, number), project.repo.split('/')[0]!);
+          const note = parseTestNote(comments, project.repo.split('/')[0]!);
           if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
             service.invalidate(project.id);
             return stale;

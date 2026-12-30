@@ -178,8 +178,7 @@ async function factory(repository = github()) {
   return { app, repository, verdicts, logged, read, item, send, sweep };
 }
 
-/** A failed test whose comment reached GitHub while the answer to it was lost. */
-async function loseFirstCommentResponse() {
+/** A failed test whose comment reached GitHub while the answer to it was lost. */async function loseFirstCommentResponse() {
   const context = await factory(synapse());
   const body = request((await context.item(2858)).test!.revision, { note });
   context.repository.failures.commentResponse = new Error('socket hang up');
@@ -205,6 +204,16 @@ function synapse() {
   );
   repository.files.set(2901, ['docs/decisions.md']);
   return repository;
+}
+
+/** A rework of #2858 merges under the same test note. */
+function deliverAgain(repository: ReturnType<typeof github>) {
+  repository.openPulls.length = 0;
+  repository.mergedPulls.set(2950, {
+    number: 2950, url: 'https://github.com/dan/app/pull/2950', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
+    mergedAt: new Date(Date.now() - 1000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
+  });
+  repository.issues.get(2858)!.updatedAt = Date.now() + 1;
 }
 
 describe('Factory test verdict', () => {
@@ -456,14 +465,7 @@ describe('Factory test verdict', () => {
     ['a later verdict', (repository: ReturnType<typeof github>) => {
       repository.say(2858, '**Dan approved this test.**\n\n<!-- jarvis-test-verdict:later -->', 'jarvis-app[bot]');
     }, 'rejected', 409],
-    ['a newer merge under the same note', (repository: ReturnType<typeof github>) => {
-      repository.openPulls.length = 0;
-      repository.mergedPulls.set(2950, {
-        number: 2950, url: 'https://github.com/dan/app/pull/2950', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
-        mergedAt: new Date(Date.now() - 1000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
-      });
-      repository.issues.get(2858)!.updatedAt = Date.now() + 1;
-    }, 'pending', 502],
+    ['a newer merge under the same note', deliverAgain, 'pending', 502],
   ])('leaves %s alone', async (_name, change, status, code) => {
     const { repository, verdicts, send, sweep, body } = await loseFirstCommentResponse();
     change(repository);
@@ -549,7 +551,7 @@ describe('Factory test verdict', () => {
     expect((await read()).items.filter((entry) => entry.awaitingTest)).toEqual([]);
   });
 
-  it('confirms two approvals sent at the same moment on their own issues, and shows a new test at once', async () => {
+  it('confirms two approvals once each while events keep arriving, and Windows and iPhone then agree', async () => {
     const repository = synapse();
     repository.add(1, ['awaiting-test']);
     repository.say(1, 'Try: Open it.');
@@ -557,22 +559,96 @@ describe('Factory test verdict', () => {
     const approval = async (number: number) =>
       request((await item(number)).test!.revision, { verdict: 'approved', reasons: [] });
     const [first, second] = [await approval(2858), await approval(1)];
+    // A GitHub event arrives during every board read from here on.
+    const boardRead = repository.reader.read.bind(repository.reader);
+    let busy = true;
+    const reads = vi.fn(async (...args: Parameters<FactoryBoardReader['read']>) => {
+      const found = await boardRead(...args);
+      if (busy) apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+      return found;
+    });
+    repository.reader.read = reads;
 
+    // The answer to one is lost, so it is sent again while the other is sent.
+    repository.failures.commentResponse = new Error('socket hang up');
+    expect((await send(2858, first)).statusCode).toBe(502);
+    delete repository.failures.commentResponse;
+    reads.mockClear();
     const answers = await Promise.all([send(2858, first), send(1, second)]);
     expect(answers.map((answer) => [answer.statusCode, answer.json().issue, answer.json().requestId])).toEqual(
       [[200, 2858, first.requestId], [200, 1, second.requestId]]);
+    // At most two reads for each approval, however many events arrive.
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(4);
     for (const number of [1, 2858]) {
       expect(repository.issues.get(number)!.labels).toContain('test-approved');
       expect(repository.issues.get(number)!.labels).not.toContain('awaiting-test');
       expect(repository.writes.filter((write) => write === `comment #${number}`)).toHaveLength(1);
     }
-    expect((await read()).items.map((entry) => [entry.awaitingTest, entry.testVerdict])).toEqual(
-      [[undefined, 'approved'], [undefined, 'approved']]);
+    const windows = await read('&include=tests');
+    const phone = await read();
+    for (const view of [windows, phone]) {
+      expect(view.stale).toBe(true);
+      expect(view.counts.awaitingTest).toBe(0);
+      expect(view.items.map((entry) => [entry.stale, entry.headline.startsWith('Approved')])).toEqual(
+        [[false, true], [false, true]]);
+    }
+    expect(phone.items.map((entry) => entry.testVerdict)).toEqual(['approved', 'approved']);
 
+    busy = false;
     repository.say(1, 'Try: Open it again.');
     repository.label(1, 'awaiting-test');
     apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
-    expect(await item(1)).toMatchObject({ awaitingTest: true, test: { try: 'Open it again.' } });
+    for (const view of [await read('&include=tests'), await read()]) {
+      expect(view.stale).toBe(false);
+      expect(view.items.find((entry) => entry.issue.number === 1)).toMatchObject({ awaitingTest: true });
+    }
+    expect(await item(1)).toMatchObject({ test: { try: 'Open it again.' } });
+  });
+
+  it('refuses a test that was delivered again while it was being read', async () => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    const boardRead = repository.reader.read.bind(repository.reader);
+    let release: (() => void) | undefined;
+    repository.reader.read = async (...args) => {
+      const found = await boardRead(...args);
+      // What the first read found, kept back until the newer delivery has been announced.
+      const source = { issues: found.issues, pullRequests: [...found.pullRequests] };
+      if (!release) await new Promise<void>((resolve) => { release = resolve; });
+      return source;
+    };
+    const answer = send(2858, body).then((response) => response);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    deliverAgain(repository);
+    apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+    release!();
+    expect((await answer).json()).toMatchObject({ code: 'stale' });
+    expect(repository.writes).toEqual([]);
+    expect(verdicts.rows.size).toBe(0);
+    expect((await item(2858)).test!.revision).not.toBe(body.revision);
+  });
+
+  it.each([
+    ['the first read', 1],
+    ['the second read, after an event,', 2],
+  ])('saves nothing when %s of the test fails, and the retry succeeds', async (_case, failing) => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision);
+    const boardRead = repository.reader.read.bind(repository.reader);
+    let reads = 0;
+    repository.reader.read = async (...args) => {
+      if (++reads === failing) throw new Error('GitHub is down');
+      const found = await boardRead(...args);
+      if (reads === 1) apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+      return found;
+    };
+    const refused = await send(2858, body);
+    expect(refused.statusCode).toBe(503);
+    expect(refused.json()).toMatchObject({ code: 'unavailable' });
+    expect(repository.writes).toEqual([]);
+    expect(verdicts.rows.size).toBe(0);
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(repository.writes.filter((write) => write.startsWith('comment'))).toHaveLength(1);
   });
 
   it('counts a test on every device it needs, only for a reader that asks', async () => {

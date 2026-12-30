@@ -38,7 +38,6 @@ const maxActionsLookups = 5;
 const maxDeployNeedReads = 5;
 const evidenceConcurrency = 4;
 const maxMissedEvents = 10;
-const maxCatchUpPasses = 3;
 
 type Reason = FactoryOverview['reason'];
 
@@ -82,18 +81,22 @@ interface Snapshot extends Built {
   readonly weighed: ReadonlyMap<number, ReadonlySet<number>>;
   readonly builtAt: number;
   readonly generation: number;
+  readonly changes: number;
   readonly incomplete: boolean;
   readonly boardSignature: ReadonlyMap<number, string>;
 }
 
 interface Pending {
   readonly generation: number;
+  readonly changes: number;
   readonly promise: Promise<Built>;
 }
 
 interface ProjectState {
-  /** Bumped by every event that may change the overview; a snapshot from an older generation is rebuilt. */
+  /** Bumped when newer reads are needed; a snapshot from an older generation is rebuilt. */
   generation: number;
+  /** Bumped by the events among those: what a build had already started to read may be out of date. */
+  changes: number;
   /** Events received since the last build started. A change with no event is a missed event. */
   events: number;
   snapshot: Snapshot | null;
@@ -121,6 +124,11 @@ export interface FactoryOverviewService {
   get(project: Project): Promise<FactoryOverview>;
   /** The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note. */
   detailed(project: Project, perDevice?: boolean): Promise<FactoryOverview>;
+  /**
+   * `detailed` from reads that begin after this call, to check an answer against. When an event arrives during them, the answer
+   * comes from reads that include it; a further event is not waited out, or nothing could be checked while webhooks keep coming.
+   */
+  checked(project: Project): Promise<FactoryOverview>;
   invalidate(projectId: string): void;
   reconcile(): Promise<void>;
 }
@@ -169,7 +177,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     let state = states.get(projectId);
     if (!state) {
       state = {
-        generation: 0, events: 0, snapshot: null, announced: null, pending: null,
+        generation: 0, changes: 0, events: 0, snapshot: null, announced: null, pending: null,
         evidence: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
@@ -523,6 +531,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   async function build(project: Project, reason: Reason): Promise<Built> {
     const state = stateOf(project.id);
     const generation = state.generation;
+    const changes = state.changes;
     const events = state.events;
     state.events = 0;
     const startedAt = deps.now();
@@ -589,7 +598,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       if (![overview, detailed, byDevice].every((view) => isFactoryOverview(view))) throw new Error('Factory overview is invalid');
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
-        overview, detailed, byDevice, input, weighed, builtAt: now, generation,
+        overview, detailed, byDevice, input, weighed, builtAt: now, generation, changes,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null || !setAside,
         boardSignature: signature,
       };
@@ -620,6 +629,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const state = stateOf(project.id);
     const pending: Pending = {
       generation: state.generation,
+      changes: state.changes,
       promise: build(project, reason).finally(() => {
         if (state.pending === pending) state.pending = null;
       }),
@@ -628,38 +638,61 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return pending;
   }
 
-  const fresh = (state: ProjectState, now: number) => {
-    const { snapshot } = state;
-    return snapshot !== null && snapshot.generation === state.generation &&
-      now - snapshot.builtAt < (snapshot.incomplete ? incompleteTtlMs : snapshotTtlMs);
-  };
+  /** The report itself says it is behind; an item's `stale` is about its own evidence, so its test can still be answered. */
+  const behind = ({ overview, detailed, byDevice }: Built): Built => ({
+    overview: { ...overview, stale: true }, detailed: { ...detailed, stale: true }, byDevice: { ...byDevice, stale: true },
+  });
 
-  async function current(project: Project): Promise<Built> {
+  /**
+   * Answers from reads that began no earlier than the last change known when asked, waiting for at most one older build and one
+   * new one. `overtaken`: an event arrived after those reads began, so the report is marked stale.
+   */
+  async function current(project: Project): Promise<{ built: Built; overtaken: boolean }> {
     const state = stateOf(project.id);
-    for (let pass = 0; pass < maxCatchUpPasses; pass += 1) {
-      if (fresh(state, deps.now())) return retold(project, state.snapshot!);
-      const { pending } = state;
-      if (!pending) {
-        const dirty = state.snapshot !== null && state.snapshot.generation !== state.generation;
-        return start(project, dirty ? 'event' : 'request').promise;
-      }
-      if (pending.generation === state.generation) return pending.promise;
-      // A build that started before the latest event cannot be trusted; let it finish, then build again.
-      await pending.promise.catch(() => undefined);
+    const asked = state.generation;
+    const older = state.pending;
+    if (older && older.generation < asked) await older.promise.catch(() => undefined);
+    const { snapshot } = state;
+    let changes: number;
+    let built: Built;
+    if (snapshot && snapshot.generation >= asked &&
+        deps.now() - snapshot.builtAt < (snapshot.incomplete ? incompleteTtlMs : snapshotTtlMs)) {
+      changes = snapshot.changes;
+      built = await retold(project, snapshot);
+    } else {
+      // A build under way now is one of those.
+      const reading = state.pending ??
+        start(project, snapshot && snapshot.generation !== state.generation ? 'event' : 'request');
+      changes = reading.changes;
+      built = await reading.promise;
     }
-    return state.snapshot ? retold(project, state.snapshot) : start(project, 'event').promise;
+    const overtaken = state.changes !== changes;
+    return { built: overtaken ? behind(built) : built, overtaken };
   }
 
+  /** Makes the next read start over, and counts as an event so that what it finds is not called missed. */
+  const expire = (projectId: string): ProjectState => {
+    const state = stateOf(projectId);
+    state.generation += 1;
+    state.events += 1;
+    return state;
+  };
+
   return {
-    get: async (project) => (await current(project)).overview,
+    get: async (project) => (await current(project)).built.overview,
     detailed: async (project, perDevice = false) => {
-      const built = await current(project);
+      const { built } = await current(project);
       return perDevice ? built.byDevice : built.detailed;
     },
+    async checked(project) {
+      expire(project.id);
+      const first = await current(project);
+      // A second look shares any read that already includes the event.
+      const { built } = first.overtaken ? await current(project) : first;
+      return built.detailed;
+    },
     invalidate(projectId) {
-      const state = stateOf(projectId);
-      state.generation += 1;
-      state.events += 1;
+      expire(projectId).changes += 1;
     },
     async reconcile() {
       const projects = (await deps.projects.list()).filter((project) => project.active);
