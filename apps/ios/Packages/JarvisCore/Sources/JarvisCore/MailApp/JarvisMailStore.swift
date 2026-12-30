@@ -1436,6 +1436,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         sendNotice = nil
         conversation = nil
         composer = nil
+        for kept in heldComposers.values where kept.isAwaitingDraft { kept.retire() }
         heldComposers = [:]
         watchedSends = [:]
         trackedSends = []

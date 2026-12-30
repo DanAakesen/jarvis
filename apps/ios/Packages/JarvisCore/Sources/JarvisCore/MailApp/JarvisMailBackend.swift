@@ -122,6 +122,8 @@ public struct JarvisMailDraftRecord: Codable, Equatable, Sendable {
     public var lostFiles: [String]?
     /// Names of the files in the Gmail draft, so a removal found later can still name them.
     public var files: [String]?
+    /// Text being written to Gmail with no answer yet, so it may or may not be in the draft.
+    public var maybeWritten: JarvisMailDraftText?
 }
 
 public protocol JarvisMailDraftKeeping: Sendable {

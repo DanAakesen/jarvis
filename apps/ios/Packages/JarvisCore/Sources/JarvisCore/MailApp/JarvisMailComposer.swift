@@ -63,6 +63,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     @ObservationIgnored private var saved: Fields?
     /// What it held when this iPhone last read or wrote it, before a restart.
     @ObservationIgnored private var restored: Fields?
+    /// Text sent to Gmail that may or may not be there: a write under way, or one whose answer was lost.
+    @ObservationIgnored private var maybeWritten: Fields?
     @ObservationIgnored private var touched: Set<String> = []
     @ObservationIgnored private var isApplying = false
     /// The one read or write of the Gmail draft under way.
@@ -113,6 +115,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         // A record from before Gmail's text was kept says what it held only when nothing was unsaved.
         restored = record.base ?? (record.isUnsaved || record.draftId == nil ? nil : JarvisMailDraftText(
             to: record.to, cc: record.cc, subject: record.subject, body: record.body))
+        maybeWritten = record.maybeWritten
         isConflicted = record.isConflicted == true
         lostFiles = record.lostFiles ?? []
         draftFiles = record.files ?? []
@@ -148,17 +151,22 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     public var isDirty: Bool {
         guard let saved else { return hasContent || draftId != nil }
-        return !saved.matches(fields)
+        return !saved.matches(fields) || maybeWritten?.matches(fields) == false
     }
 
-    /// Fields holding text the Gmail draft does not.
+    /// Fields holding text the Gmail draft does not, or may not.
     private var unsavedFields: Set<String> {
         guard let base = saved ?? restored else { return touched }
-        return Set(Fields.names.filter { !fields.same($0, as: base) })
+        return Set(Fields.names.filter { name in
+            !fields.same(name, as: base) || maybeWritten.map { !fields.same(name, as: $0) } == true
+        })
     }
 
     /// Something typed here is not in Gmail yet.
     var hasUnsavedText: Bool { draftId == nil ? isDirty : !unsavedFields.isEmpty }
+
+    /// Holds text or work that a fresh compose of the same draft would not have.
+    var isInUse: Bool { hasUnsavedText || uploading > 0 || isSending }
 
     var accountId: String { adapter.accountId }
 
@@ -180,6 +188,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     /// `press` is set for Review or Attach: the removals found when Dan pressed it.
     private func save(force: Bool, press: Int?) async -> Bool {
+        // Kept before waiting, as the wait can outlast the app.
+        persist()
         while let running = saving { _ = await running.value }
         // Nothing is typed into a draft that has not been read, so there is nothing to save.
         guard !isDiscarded, !isAwaitingDraft else { return false }
@@ -214,6 +224,21 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         }
         saving = task
         return await task.value
+    }
+
+    /// Returns once no read or write of the Gmail draft is under way.
+    func settle() async {
+        while let running = saving { _ = await running.value }
+    }
+
+    /// Waits for a read or write under way, then reads Gmail again if what is held may be old.
+    private func readyToWrite() async -> Bool {
+        await settle()
+        while needsReread && draftId != nil {
+            guard await load() else { return false }
+            await settle()
+        }
+        return true
     }
 
     /// Reads the Gmail draft, keeping what only this iPhone has.
@@ -253,7 +278,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         }
     }
 
-    /// After a read, or a write that had to read, fails, an earlier copy is not Gmail's draft any more.
+    /// After a failed read, or a write without an answer, the held copy may not be Gmail's draft any more.
     private func distrust(_ error: any Error) {
         needsReread = true
         step = .edit
@@ -282,13 +307,16 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             // A draft never read on this iPhone has nothing to lose where Gmail's field is empty.
             let moved = base.map { !server.sameText(name, as: $0) }
                 ?? (revision == nil ? !server[name].isEmpty : draft.revision != revision)
-            if moved && !local.sameText(name, as: server) { isBoth = true }
+            // Gmail holding what this iPhone last sent is that write arriving, not another app's change.
+            let isOwn = maybeWritten.map { server.sameText(name, as: $0) } == true
+            if moved && !isOwn && !local.sameText(name, as: server) { isBoth = true }
         }
         if draft.revision != revision { step = .edit }
         revision = draft.revision
         apply(next)
         saved = server
         restored = nil
+        maybeWritten = nil
         attachments = draft.attachments
         needsRecipients = draft.recipientReviewRequired == true
         draftFiles = draft.attachments.map(\.name)
@@ -313,6 +341,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         removals += 1
         let hasEdits = !unsavedFields.isEmpty && hasContent
         restored = nil
+        maybeWritten = nil
         isConflicted = false
         draftId = nil
         revision = nil
@@ -351,6 +380,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             }
             if let draftId, let revision, let patch = try changes(), !patch.isEmpty {
                 let sent = fields
+                maybeWritten = sent
+                persist()
                 let draft = try await adapter.patchDraft(draftId, revision: revision, patch, key: JarvisMailKey.new())
                 adopt(draft, sent: sent, isNew: false)
             }
@@ -365,17 +396,23 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             return false
         } catch let failure as JarvisMailError where failure.code == .conflict && draftId != nil {
             // Changed somewhere else: take what Gmail has, keep what is typed here, and ask for a new review.
-            let unsaved = unsavedFields, before = fields
-            if let draftId, let latest = try? await adapter.getDraft(draftId) {
-                merge(latest, unsaved: unsaved, before: before)
+            // The refused write is not there, and a read that fails says why itself.
+            maybeWritten = nil
+            if await read() {
                 step = .edit
                 error = isConflicted ? Self.changedNote
                     : "This draft also changed somewhere else. Read it before sending."
+                saveState = .failed(isConflicted ? Self.changedNote : "Changed elsewhere")
             }
-            saveState = .failed(isConflicted ? Self.changedNote : "Changed elsewhere")
         } catch {
-            if (error as? JarvisMailError)?.outcomeUnknown != true { pendingCreate = nil }
-            if draftId != nil && (error as? JarvisMailError)?.code == .content { distrust(error) }
+            let failure = error as? JarvisMailError
+            let isUnknown = failure?.outcomeUnknown == true
+            if !isUnknown {
+                pendingCreate = nil
+                maybeWritten = nil
+            }
+            // What a lost answer left in Gmail is only known by reading it.
+            if draftId != nil && (isUnknown || failure?.code == .content) { distrust(error) }
             saveState = .failed(failureText(error))
         }
         persist()
@@ -409,9 +446,10 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         do {
             let attachment = try await adapter.upload(
                 JarvisMailUpload(name: name, mimeType: mimeType, data: data), key: JarvisMailKey.new())
-            while let running = saving { _ = await running.value }
-            if isConflicted { return sayReviewFirst() }
-            if await replaceAttachments({ $0.map { .existing($0.id) } + [.upload(attachment.id)] }) { return }
+            if await readyToWrite() {
+                if isConflicted { return sayReviewFirst() }
+                if await replaceAttachments({ $0.map { .existing($0.id) } + [.upload(attachment.id)] }) { return }
+            }
         } catch {
             self.error = JarvisMailStore.message(error)
         }
@@ -441,12 +479,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     private func replaceAttachments(
         _ make: @escaping @MainActor ([JarvisMailAttachment]) -> [JarvisMailAttachmentRef]
     ) async -> Bool {
-        if needsReread {
-            guard await load() else { return false }
-        }
-        while let running = saving { _ = await running.value }
+        guard await readyToWrite() else { return false }
         return await exclusively {
-            guard let draftId = self.draftId, let revision = self.revision else { return false }
+            guard !self.needsReread, let draftId = self.draftId, let revision = self.revision else { return false }
             let sent = self.fields, unsaved = self.unsavedFields
             do {
                 let patch = JarvisMailDraftPatch(attachments: make(self.attachments))
@@ -509,14 +544,18 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     /// Queues exactly what was reviewed. `nil` when it changed after the review; nothing is sent then.
     func send(with coordinator: JarvisMailSendCoordinator) async throws -> JarvisMailSendCoordinator.Outcome? {
-        guard step == .review, !isSending, let reviewed, reviewed.draftId == draftId, reviewed.revision == revision,
+        guard !isSending else { return nil }
+        isSending = true
+        defer { isSending = false }
+        await settle()
+        // A read that failed meanwhile has already said why and gone back to editing.
+        guard !needsReread else { return nil }
+        guard step == .review, let reviewed, reviewed.draftId == draftId, reviewed.revision == revision,
               reviewed.fields.matches(fields) else {
             step = .edit
             error = "The message changed after you reviewed it, so nothing was sent. Review it again."
             return nil
         }
-        isSending = true
-        defer { isSending = false }
         return try await coordinator.send(draftId: reviewed.draftId, revision: reviewed.revision)
     }
 
@@ -572,7 +611,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             isUnsaved: hasUnsavedText,
             isRemoved: isRemoved ? true : nil, base: saved ?? restored,
             isConflicted: isConflicted ? true : nil, lostFiles: lostFiles.isEmpty ? nil : lostFiles,
-            files: draftFiles.isEmpty ? nil : draftFiles
+            files: draftFiles.isEmpty ? nil : draftFiles, maybeWritten: maybeWritten
         ), key: key)
     }
 
@@ -631,6 +670,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         apply(next)
         saved = server
         restored = nil
+        maybeWritten = nil
         attachments = draft.attachments
         draftFiles = draft.attachments.map(\.name)
         lostFiles = []

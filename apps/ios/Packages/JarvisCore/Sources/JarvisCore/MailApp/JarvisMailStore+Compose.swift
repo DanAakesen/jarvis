@@ -145,9 +145,9 @@ extension JarvisMailStore {
     }
 
     /// A compose holding nothing Gmail lacks is read again from scratch, so a copy from before a change in Gmail is
-    /// never shown. One still attaching or sending is kept.
+    /// never shown.
     private func readAfresh(_ kept: JarvisMailComposer) -> JarvisMailComposer {
-        guard let adapter, let draftId = kept.draftId, !kept.hasUnsavedText, kept.uploading == 0,
+        guard let adapter, let draftId = kept.draftId, !kept.isInUse,
               !watchedSends.values.contains(where: { $0 === kept }) else { return kept }
         kept.retire()
         return watched(JarvisMailComposer(
@@ -155,10 +155,10 @@ extension JarvisMailStore {
             messageId: kept.messageId, sourceRevision: kept.sourceRevision, quote: kept.quote, draftId: draftId))
     }
 
-    /// The compose that already has this Gmail draft's text Gmail does not, however it was opened.
+    /// The compose that already has this Gmail draft's text or work Gmail does not, however it was opened.
     private func composing(_ draftId: String) -> JarvisMailComposer? {
         if let kept = heldComposers.values.first(where: {
-            $0.draftId == draftId && $0.accountId == accountId && $0.hasUnsavedText
+            $0.draftId == draftId && $0.accountId == accountId && $0.isInUse
         }) { return kept }
         guard let adapter, let entry = drafts?.all().first(where: {
             $0.record.accountId == accountId && $0.record.draftId == draftId && $0.record.isUnsaved
@@ -196,7 +196,9 @@ extension JarvisMailStore {
         guard let current = composer else { return }
         composer = nil
         current.isClosed = true
-        // An unread draft with nothing typed is only put away, and read again next time.
+        // An unread draft with nothing typed is only put away, and read again next time. Its late answer must not
+        // reach what that next compose keeps.
+        if current.isAwaitingDraft { current.retire() }
         guard !current.isAwaitingDraft, current.hasContent || current.draftId != nil else {
             current.persist()
             heldComposers = heldComposers.filter { $0.value !== current }
