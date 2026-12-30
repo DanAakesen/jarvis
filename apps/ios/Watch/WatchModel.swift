@@ -26,6 +26,17 @@ final class WatchModel: ObservableObject {
         get { composer.draft }
         set { composer.draft = newValue }
     }
+    /// The draft's editor works on a copy; there is none while a turn, a call or dictation is running.
+    func editDraft() -> WatchDraftEdit? {
+        guard !busy, !startingVoice, voiceID == nil, dictationState == .idle, !isSignedOut else { return nil }
+        return composer.editDraft()
+    }
+    func saveDraft(_ text: String, from edit: WatchDraftEdit) { composer.save(text, from: edit) }
+    func discardDraft(_ edit: WatchDraftEdit) {
+        // Words still on their way from dictation must not bring the draft back.
+        cancelDictation()
+        composer.discard(edit)
+    }
     @Published var busy = false
     @Published var error: String?
     @Published private(set) var audioFailure: AudioFailure?

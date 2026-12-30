@@ -27,9 +27,6 @@ public enum WatchDesignMetrics {
     /// The keyboard, mic and Send sit this far above the screen's bottom edge, and the Jarvis mark this far.
     public static let composerBottom = 11.0
     public static let markBottom = 8.0
-    /// The system text field's own insets: the draft is measured with them, so the row wraps where the field wraps.
-    public static let fieldInset = 16.0
-    public static let fieldInsetVertical = 10.0
 
     // MARK: Controls
 

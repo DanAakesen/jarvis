@@ -24,7 +24,8 @@ struct WatchSessionView: View {
     @State private var composerHeight: CGFloat = CGFloat(WatchDesignMetrics.ringButton)
     @State private var safeAreaTop: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
-    @FocusState private var editingDraft: Bool
+    /// The draft open in its editor.
+    @State private var draftEdit: WatchDraftEdit?
 
     private var voiceScreen: Bool {
         model.startingVoice || model.voiceID != nil || model.audioFailure?.phoneLost == true
@@ -73,6 +74,11 @@ struct WatchSessionView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(WatchColor.ground)
         .navigationTitle("").navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $draftEdit) { edit in
+            NavigationStack { WatchDraftEditor(edit: edit) }
+        }
+        // A call takes the screen; the editor closes and the draft stays as it was.
+        .onChange(of: voiceScreen) { _, live in if live { draftEdit = nil } }
         .task {
             beginPendingDictation()
             await loadHistory()
@@ -113,6 +119,8 @@ struct WatchSessionView: View {
     private func beginPendingDictation() {
         guard pendingDictation else { return }
         pendingDictation = false
+        // The open editor has its own mic; a second dictation under it would change the draft being edited.
+        guard draftEdit == nil else { return }
         Task { await Task.yield(); await model.startDictation() }
     }
 
@@ -276,6 +284,10 @@ struct WatchSessionView: View {
                                                          topTrailing: radius))
     }
 
+    private var draftShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: CGFloat(WatchDesignMetrics.rowRadius))
+    }
+
     // MARK: Composer
 
     /// Keyboard, mark and mic; or the draft with Send; or the dictation with Stop.
@@ -354,28 +366,28 @@ struct WatchSessionView: View {
 
     @ViewBuilder
     private var draftContent: some View {
-        // The system field fills whatever height it is offered, so the words size the row (one line, up to three). The
-        // field itself is the visible control: a tap opens its input with these words, Cancel keeps them and Done only
-        // saves them. It is off while a message is in flight; only Send sends.
-        Text(model.draft)
-            .watchType(.body)
-            .lineLimit(3)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, CGFloat(WatchDesignMetrics.fieldInset))
-            .padding(.vertical, CGFloat(WatchDesignMetrics.fieldInsetVertical))
-            .frame(maxWidth: .infinity, minHeight: CGFloat(WatchDesignMetrics.ringButton), alignment: .leading)
-            .hidden()
-            .overlay {
-                TextField("Message", text: $model.draft, axis: .vertical)
-                    .lineLimit(1...3)
-                    .watchType(.body)
-                    .foregroundStyle(WatchColor.ink)
-                    .focused($editingDraft)
-                    .disabled(composerDisabled)
-                    .privacySensitive()
-                    .accessibilityLabel("Edit message")
-                    .accessibilityIdentifier("watch.session.editDraft")
-            }
+        // A solid button, so chat text behind never shows through. It opens the words in their own editor, where Done
+        // only saves them and Delete drops them; only Send sends.
+        Button { draftEdit = model.editDraft() } label: {
+            Text(model.draft)
+                .watchType(.body)
+                .foregroundStyle(composerDisabled ? WatchColor.inkMuted : WatchColor.ink)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, CGFloat(WatchDesignMetrics.rowPaddingHorizontal))
+                .padding(.vertical, CGFloat(WatchDesignMetrics.gap))
+                .frame(maxWidth: .infinity, minHeight: CGFloat(WatchDesignMetrics.ringButton), alignment: .leading)
+                .background(WatchColor.surfaceRaised, in: draftShape)
+                .contentShape(draftShape)
+                .privacySensitive()
+        }
+        .buttonStyle(.plain)
+        .disabled(composerDisabled)
+        .accessibilityLabel("Edit message")
+        .accessibilityValue(model.draft)
+        .accessibilityHint("Opens the draft to edit or delete")
+        .accessibilityIdentifier("watch.session.editDraft")
         WatchRingButton(icon: .arrowUp, label: "Send message", isEnabled: !composerDisabled,
                         identifier: "watch.session.send") {
             sends += 1

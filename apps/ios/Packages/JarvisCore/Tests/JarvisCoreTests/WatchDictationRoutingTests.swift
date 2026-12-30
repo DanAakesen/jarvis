@@ -146,6 +146,49 @@ final class WatchDictationRoutingTests: XCTestCase {
         XCTAssertEqual(composer.draft, "")
     }
 
+    func testDraftEditSavesOnDoneDeletesOnlyTheDraftAndSendsOnce() {
+        var composer = WatchComposer()
+        composer.draft = "Test Shaun"
+        let first = composer.editDraft()!
+        XCTAssertEqual(first.text, "Test Shaun")
+        XCTAssertTrue(composer.save("Test Sean", from: first))
+        XCTAssertEqual(composer.draft, "Test Sean")
+        XCTAssertFalse(composer.sending)
+        // Cancel is an edit that is never handed back.
+        let cancelled = composer.editDraft()!
+        XCTAssertEqual(cancelled.text, "Test Sean")
+        XCTAssertEqual(composer.draft, "Test Sean")
+        XCTAssertTrue(composer.discard(composer.editDraft()!))
+        XCTAssertEqual(composer.draft, "")
+        XCTAssertNil(composer.editDraft())
+        // Nothing from before the delete can bring the words back, even after the same words are written again.
+        composer.draft = "Test Sean"
+        XCTAssertFalse(composer.save("Old words", from: cancelled))
+        XCTAssertFalse(composer.discard(cancelled))
+
+        composer.draft = "New draft"
+        let beforeSend = composer.editDraft()!
+        XCTAssertEqual(composer.beginSend(), "New draft")
+        XCTAssertNil(composer.beginSend())
+        XCTAssertNil(composer.editDraft())
+        XCTAssertFalse(composer.save("Changed in flight", from: beforeSend))
+        XCTAssertFalse(composer.discard(beforeSend))
+        composer.finishSend(success: true)
+        XCTAssertFalse(composer.save("Late", from: beforeSend))
+        XCTAssertEqual(composer.draft, "")
+    }
+
+    func testDraftEditFromBeforeSignOutNeverReachesTheNextAccount() {
+        var composer = WatchComposer()
+        composer.draft = "Call mum"
+        let edit = composer.editDraft()!
+        composer = WatchComposer()
+        composer.draft = "Call mum"
+        XCTAssertFalse(composer.save("Changed", from: edit))
+        XCTAssertFalse(composer.discard(edit))
+        XCTAssertEqual(composer.draft, "Call mum")
+    }
+
     func testDirectNoSpeechDoesNotSendTheSameClipToThePhone() async {
         do {
             _ = try await WatchDictationRouting.transcribe(direct: { " \n" }, phone: {

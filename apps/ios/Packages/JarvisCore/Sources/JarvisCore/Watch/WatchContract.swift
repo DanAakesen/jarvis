@@ -388,13 +388,43 @@ public struct WatchLiftInput: Codable, Equatable, Sendable {
     }
 }
 
+/// One edit of the waiting draft: the words the editor opens with, tied to the composer that held them.
+public struct WatchDraftEdit: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let text: String
+}
+
 /// Dictation never submits a message. Failed sends preserve the draft for manual recovery.
 public struct WatchComposer: Equatable, Sendable {
     public var draft = ""
     public private(set) var sending = false
+    /// New on Delete and with a new composer at sign-out, so an edit begun before either cannot write back.
+    private var generation = UUID()
     public init() {}
     public mutating func appendDictation(_ text: String) {
         draft = draft.isEmpty ? text : draft + " " + text
+    }
+    public func editDraft() -> WatchDraftEdit? {
+        guard !sending, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return WatchDraftEdit(id: generation, text: draft)
+    }
+    /// Done: the edited words replace the draft, without sending. Dropped if that draft is gone, changed or being sent.
+    @discardableResult
+    public mutating func save(_ text: String, from edit: WatchDraftEdit) -> Bool {
+        guard stillHolds(edit) else { return false }
+        draft = text
+        return true
+    }
+    /// Delete: the unsent draft only.
+    @discardableResult
+    public mutating func discard(_ edit: WatchDraftEdit) -> Bool {
+        guard stillHolds(edit) else { return false }
+        draft = ""
+        generation = UUID()
+        return true
+    }
+    private func stillHolds(_ edit: WatchDraftEdit) -> Bool {
+        !sending && edit.id == generation && draft == edit.text
     }
     public mutating func beginSend() -> String? {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
