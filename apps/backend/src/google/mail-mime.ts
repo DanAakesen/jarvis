@@ -334,6 +334,19 @@ function says(text: string, words: string[]) {
     return at++ < have.length;
   });
 }
+/** Whether every word of `claimed` is in `text`, in order, where `claimed` may have run neighbouring words together. */
+export function covers(text: string, claimed: string) {
+  const have = wordsIn(text);
+  let at = 0;
+  return wordsIn(claimed).every(word => {
+    for (; at < have.length; at++) {
+      let joined = '', end = at;
+      while (end < have.length && word.startsWith(joined + have[end]!)) joined += have[end++]!;
+      if (joined === word) { at = end; return true; }
+    }
+    return false;
+  });
+}
 /** How often each address can be read on its own in a text. */
 function addressesIn(text: string) {
   const found = new Map<string, number>();

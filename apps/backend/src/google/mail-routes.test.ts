@@ -624,6 +624,69 @@ describe('owner Mail', () => {
     await saveDraft(box,store,{text:plain + '\nThanks'},'correct',(await open()).revision);
     expect(puts()).toBe(1);
   });
+  // The installed Windows client 3fcd819d0: its format.ts `textToHtml` and `htmlToText`, which make every rich patch.
+  const windowsHtml = (text: string) => text.split(/\n/).map(line => '<div>' + (line || '<br>') + '</div>').join('');
+  const windowsText = (html: string) => html.replace(/<\s*br\s*\/?>/gi,'\n').replace(/<\/(div|p|li|h[1-6]|blockquote|tr)>/gi,'\n').replace(/<[^>]*>/g,'')
+    .replace(/&nbsp;/g,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&amp;/g,'&').replace(/\n{3,}/g,'\n\n').trim();
+  const windowsPatch = (html: string) => ({html,text:windowsText(html)});
+  /** A Gmail that keeps what is written, and a client that reads and saves through the routes. */
+  async function gmailKeeping(mime: string) {
+    const ctx = await setup();
+    const original = ctx.call.getMockImplementation()!;
+    let stored = mime, version = 0;
+    ctx.call.mockImplementation(async (path,options) => {
+      if (path.split('?')[0] !== '/drafts/correct') return original(path,options);
+      if (options?.method === 'PUT') { stored = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString(); version++; }
+      const message = {id:'kept' + version,threadId:'t1',historyId:String(20 + version),labelIds:['DRAFT'],internalDate:'1000',snippet:'',
+        payload:gmailPayload(stored)};
+      return {id:'correct',message:path.includes('format=raw') ? {...message,raw:Buffer.from(stored).toString('base64url')} : message};
+    });
+    const read = async () => (await ctx.app.inject({url:'/mail/drafts/correct',headers})).json();
+    const save = async (payload: object) => ctx.app.inject({method:'PATCH',url:'/mail/drafts/correct',payload,
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + (await read()).revision + '"'}});
+    /** The stored plain and HTML alternatives, as another mail app reads them. */
+    const alternatives = () => {
+      const found: Record<string,string> = {};
+      const walk = (part: Stored) => {
+        if (part.parts) part.parts.forEach(walk);
+        else found[part.mimeType!] = Buffer.from(part.body?.data ?? '','base64url').toString();
+      };
+      walk(gmailPayload(stored) as Stored);
+      return found;
+    };
+    return {...ctx,read,save,alternatives,stored:() => stored,puts:() => version};
+  }
+  it.each([anchor + '<p>Order</p>',anchor + '<h2>Order</h2>','<table><tr><td>' + anchor + '</td><td>Order</td></tr></table>',
+  ])('saves a Windows rich edit with one reading in both alternatives, again after reopening: %s',async html => {
+    const gmail = await gmailKeeping(htmlDraft(html,''));
+    const words = (text: string) => text.split(/\s+/u).filter(Boolean);
+    for (const added of ['Thanks','Again']) {
+      const opened = await gmail.read();
+      const saved = await gmail.save(windowsPatch(opened.html + '<div>' + added + '</div>'));
+      expect(saved.statusCode,saved.body).toBe(200);
+      const {'text/plain':plain,'text/html':rich} = gmail.alternatives();
+      expect(words(plain!)).toEqual(expect.arrayContaining([link,'Order',added]));
+      expect(rich).toContain(link);
+      expect((await gmail.read()).text).toBe(plain);
+      expect(saved.json().text).toBe(plain);
+    }
+    expect(words(gmail.alternatives()['text/plain']!)).toEqual([link,'Order','Thanks','Again']);
+    expect(gmail.puts()).toBe(2);
+  });
+  it('saves Windows edits of a plain draft, spacing and a removed link, and refuses plain words the HTML lacks',async () => {
+    const gmail = await gmailKeeping(['To: friend@example.org','Content-Type: text/plain; charset=UTF-8','','Hi & <all>\r\n\r\nSee ' + link].join('\r\n'));
+    // The editor shows a plain draft as one block a line, and keeps repeated spaces as non-breaking ones.
+    const typed = windowsHtml('Hi &amp; &lt;all&gt;\n\nSee ' + link) + '<div>Two&nbsp; spaces</div>';
+    expect((await gmail.save(windowsPatch(typed))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe('Hi & <all>\n\nSee ' + link + '\nTwo  spaces');
+    // Deleting the link is Dan's own edit.
+    expect((await gmail.save(windowsPatch('<div>Hi</div>'))).statusCode).toBe(200);
+    expect(gmail.alternatives()).toEqual({'text/plain':'Hi','text/html':'<div>Hi</div>'});
+    const refused = await gmail.save({text:'Hi\nDeadline Friday',html:'<div>Hi</div>'});
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json()).toMatchObject({error:'plain_text_differs_from_formatted_text'});
+    expect(gmail.puts()).toBe(2);
+  });
   it('keeps words that only one alternative has, whichever the editor writes from',async () => {
     const mime = htmlDraft('<p>Hi 👍</p>','Hi 👍\nDeadline Friday');
     const formatted = await storedDraft(mime);
