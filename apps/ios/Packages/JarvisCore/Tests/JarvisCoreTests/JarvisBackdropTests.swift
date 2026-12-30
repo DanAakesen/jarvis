@@ -32,6 +32,18 @@ final class JarvisBackdropTests: XCTestCase {
         XCTAssertEqual(JarvisBackdropChoice(values: again), .image(revision))
     }
 
+    func testOpeningDrawsHomesBackdropButThePictureOnlyForTheUnlockedOwnerInView() {
+        for (isUnlocked, isCovered) in [(false, true), (false, false), (true, true), (true, false)] {
+            XCTAssertEqual(JarvisBackdropChoice.dots.underOpening(isUnlocked: isUnlocked, isCovered: isCovered), .dots)
+            XCTAssertEqual(JarvisBackdropChoice.color("#000000").underOpening(isUnlocked: isUnlocked, isCovered: isCovered),
+                           .color("#000000"))
+            // Locked, signed out or in the app switcher: the plain page, neither the picture nor the dots.
+            XCTAssertEqual(JarvisBackdropChoice.image(revision).underOpening(isUnlocked: isUnlocked, isCovered: isCovered),
+                           isUnlocked && !isCovered ? .image(revision) : nil)
+        }
+        XCTAssertEqual(JarvisBackdropChoice.color("#000000").look(mode: .dark), .color("#000000"), "black stays black")
+    }
+
     func testReadableColourMatchesTheSharedContract() {
         // Vectors from packages/contracts/src/backdrop.js, so every device shows the same shade.
         XCTAssertEqual(JarvisBackdropRules.readableColor("#FFD400", mode: .dark), "#473C0D")

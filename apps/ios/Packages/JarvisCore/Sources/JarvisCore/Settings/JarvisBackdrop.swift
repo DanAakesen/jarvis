@@ -34,6 +34,14 @@ public enum JarvisBackdropChoice: Equatable, Sendable {
         if case .image(let revision) = self { return revision }
         return nil
     }
+
+    /// What the cold-start opening draws behind Gravity: the choice Home draws, except that the private picture waits
+    /// for the unlocked owner and never reaches the app switcher. Nil is the plain page, so a picture is never
+    /// preceded by the default dots.
+    public func underOpening(isUnlocked: Bool, isCovered: Bool) -> JarvisBackdropChoice? {
+        if case .image = self, !isUnlocked || isCovered { return nil }
+        return self
+    }
 }
 
 /// The backdrop as drawn: the dotted page, a colour that keeps text readable, or a picture under a layer of the page

@@ -317,6 +317,12 @@ private final class JarvisGateModel: ObservableObject {
         isPrivacyCoverVisible && presentation == .unlocked
     }
 
+    /// Read from the shared Appearance, so a sync during the opening shows at once.
+    var openingBackdrop: JarvisBackdropChoice? {
+        JarvisNativeAppearance.shared.backdrop.underOpening(
+            isUnlocked: presentation == .unlocked, isCovered: isPrivacyCoverVisible)
+    }
+
     /// Decorative motion holds still under the cover, but not while the opening runs beside Face ID.
     var isRenderingPaused: Bool {
         isPrivacyCoverVisible && !(openingState == .visible && presentation != .unlocked)
@@ -861,11 +867,11 @@ struct JarvisGateRootView: View {
 #endif
     }
 
-    /// Plain page colour over the first frames; see the overlay in `body`.
+    /// The opening's own background over the first frames; see the overlay in `body`.
     @ViewBuilder
     private var openingColourCover: some View {
         if model.openingState == .visible && !model.openingRevealsHome {
-            JarvisGatePageColour()
+            JarvisOpeningBackground(choice: model.openingBackdrop)
         }
     }
 
@@ -916,7 +922,7 @@ struct JarvisGateRootView: View {
                 .padding(.bottom, JarvisShellMetrics.navHeight)
                 .jarvisPadding(.bottom, .medium)
         }
-        // The first frames after the static launch screen show the opening's own colour, never a flash of Home.
+        // The first frames after the static launch screen show the opening's own background, never a flash of Home.
         .overlay { openingColourCover }
         // The stored theme is applied at the root as well, so the opening cover follows it.
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
@@ -958,6 +964,25 @@ private struct JarvisGatePageColour: View {
     }
 }
 
+/// Behind Gravity: Home's Appearance backdrop, from the same source and layer, over the plain page. Nil is the plain
+/// page alone (`JarvisBackdropChoice.underOpening`).
+private struct JarvisOpeningBackground: View {
+    let choice: JarvisBackdropChoice?
+
+    var body: some View {
+        ZStack {
+            JarvisGatePageColour()
+            if let choice {
+                JarvisScreenBackground()
+                    .environment(\.jarvisBackdrop, JarvisBackdropState(
+                        choice: choice,
+                        picture: choice.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }))
+            }
+        }
+        .jarvisMotion(.base, value: choice)
+    }
+}
+
 private struct JarvisGateOverlayView: View {
     @ObservedObject var model: JarvisGateModel
 
@@ -984,12 +1009,12 @@ private struct JarvisGateOverlayView: View {
         .environment(\.scenePhase, model.isRenderingPaused ? .inactive : .active)
     }
 
-    /// What lies under the opening. While it gathers it is the page; then the real screen: the gate's own state, the
-    /// first run, or Home itself, uncovered.
+    /// What lies under the opening. While it gathers it is Home's backdrop; then the real screen: the gate's own
+    /// state, the first run, or Home itself, uncovered.
     @ViewBuilder
     private var base: some View {
         if model.openingState == .visible && !model.openingRevealsHome {
-            if model.hidesOpening { JarvisGatePageColour() } else { JarvisScreenBackground() }
+            JarvisOpeningBackground(choice: model.openingBackdrop)
         } else if model.presentation != .unlocked {
             JarvisGateSurface(
                 presentation: model.presentation,
