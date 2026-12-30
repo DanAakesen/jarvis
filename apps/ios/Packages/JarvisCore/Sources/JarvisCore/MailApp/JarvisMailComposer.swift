@@ -118,6 +118,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         error = holdNote
     }
 
+    /// The last read was refused because Gmail's copy cannot be read whole, so trying again is refused the same way.
+    public private(set) var isUnreadable = false
+
     /// An existing draft that has not been read and has nothing typed here: there is nothing safe to edit.
     public var isAwaitingDraft: Bool { draftId != nil && saved == nil && restored == nil && touched.isEmpty }
 
@@ -218,14 +221,15 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     private func read() async -> Bool {
         guard let draftId else { return false }
         let before = fields, unsaved = unsavedFields
-        // A draft being read again shows that it is loading, not the last failure.
-        if isAwaitingDraft {
+        // A draft being read again shows that it is loading, not the last passing failure.
+        if isAwaitingDraft && !isUnreadable {
             error = nil
             saveState = .idle
         }
         do {
             let draft = try await adapter.getDraft(draftId)
             merge(draft, unsaved: unsaved, before: before)
+            isUnreadable = false
             error = holdNote
             saveState = holdNote.map { .failed($0) } ?? (isDirty ? .idle : .saved)
             persist()
@@ -234,6 +238,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             if Self.isGone(error) {
                 loseDraft()
             } else {
+                isUnreadable = (error as? JarvisMailError)?.code == .content
                 saveState = .failed(failureText(error))
                 self.error = failureText(error)
             }
@@ -241,12 +246,14 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         }
     }
 
-    /// The service's words for mail it cannot read whole ("incomplete content") say nothing to Dan.
+    /// The service's words for mail it cannot read whole ("incomplete content") say nothing to Dan. The same request is
+    /// refused again, so he is sent to Gmail; without a link, as the iPhone knows no account to open it in.
     private func failureText(_ error: any Error) -> String {
         guard (error as? JarvisMailError)?.code == .content else { return JarvisMailStore.message(error) }
-        // Without a draft yet, it is the original of a forward that could not be copied.
-        return draftId == nil ? "Jarvis can't read all of the original message yet."
-            : "Jarvis can't read all of this draft yet. It is unchanged in Gmail."
+        // Without a draft yet, it is the original of a forward that cannot be copied.
+        if draftId == nil { return "Jarvis can't copy all of the original message. Forward it from Gmail." }
+        return isAwaitingDraft ? "Open it in Gmail Drafts. Nothing was changed."
+            : "Jarvis can't show this whole draft. Your text stays on this iPhone; open the draft in Gmail Drafts."
     }
 
     /// Takes Gmail's draft without giving up text only this iPhone has: a field keeps it when it was unsaved, or typed

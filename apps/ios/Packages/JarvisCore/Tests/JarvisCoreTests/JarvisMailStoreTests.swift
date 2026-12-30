@@ -1371,7 +1371,9 @@ final class JarvisMailStoreTests: XCTestCase {
 
     // MARK: Opening the draft Dan tapped (#2966)
 
-    private let unreadableNote = "Jarvis can't read all of this draft yet. It is unchanged in Gmail."
+    private let notWholeNote = "Open it in Gmail Drafts. Nothing was changed."
+    private let keptNotWholeNote =
+        "Jarvis can't show this whole draft. Your text stays on this iPhone; open the draft in Gmail Drafts."
 
     func testADraftTheServiceCannotReadIsNeverShownAsAnEmptyMessage() async throws {
         let drafts = MemoryDrafts()
@@ -1381,15 +1383,16 @@ final class JarvisMailStoreTests: XCTestCase {
         var composer = try XCTUnwrap(store.composer)
         try await waits("failed") { composer.error != nil }
         XCTAssertTrue(composer.isAwaitingDraft)
+        XCTAssertTrue(composer.isUnreadable, "reading it again would be refused the same way")
         XCTAssertEqual(composer.title, "Draft")
-        XCTAssertEqual(composer.error, unreadableNote)
+        XCTAssertEqual(composer.error, notWholeNote)
         XCTAssertFalse(composer.canReview)
         store.closeComposer()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertNil(store.notice, "nothing was typed, so nothing is kept")
         XCTAssertEqual(drafts.keys, [])
 
-        // The other draft still opens, and this one once the service can read it.
+        // The other draft still opens, and this one once Gmail's copy can be read.
         let other = try await loaded(store, secondDraft)
         XCTAssertEqual(other.body, "Written elsewhere d2")
         store.closeComposer()
@@ -1397,8 +1400,9 @@ final class JarvisMailStoreTests: XCTestCase {
         composer = try XCTUnwrap(store.composer)
         try await waits("failed again") { composer.error != nil }
         await gmail.setUnreadable(firstDraft, false)
-        await composer.load()
+        await store.activate()
         XCTAssertFalse(composer.isAwaitingDraft)
+        XCTAssertFalse(composer.isUnreadable)
         XCTAssertNil(composer.error)
         XCTAssertEqual(composer.body, "Written elsewhere d1")
         let patches = await gmail.patches, created = await gmail.createdDrafts
@@ -1410,8 +1414,41 @@ final class JarvisMailStoreTests: XCTestCase {
         composer.body = "Typed"
         let written = await composer.save()
         XCTAssertFalse(written)
-        XCTAssertEqual(composer.saveState, .failed(unreadableNote))
+        XCTAssertEqual(composer.saveState, .failed(keptNotWholeNote))
         XCTAssertEqual(composer.body, "Typed")
+    }
+
+    func testTextKeptOnTheIPhoneSurvivesADraftJarvisCannotShow() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        try await editOffline(gmail, store, firstDraft, body: "Typed offline")
+        await gmail.setUnreadable(firstDraft, true)
+
+        var again = await draftStore(gmail, drafts)
+        again.openDraft(firstDraft)
+        var composer = try XCTUnwrap(again.composer)
+        try await waits("told") { composer.error != nil }
+        XCTAssertFalse(composer.isAwaitingDraft, "his text is shown, never an empty editor")
+        XCTAssertEqual(composer.body, "Typed offline")
+        XCTAssertEqual(composer.error, keptNotWholeNote)
+        composer.body = "Typed offline, more"
+        let saved = await composer.save()
+        XCTAssertFalse(saved)
+        let reviewed = await composer.review()
+        XCTAssertFalse(reviewed)
+        again.closeComposer()
+        try await waits("kept") { again.notice?.text == "Draft kept on this iPhone" }
+        let patches = await gmail.patches, created = await gmail.createdDrafts
+        XCTAssertEqual(patches, 0)
+        XCTAssertEqual(created, 0)
+
+        await gmail.setUnreadable(firstDraft, false)
+        again = await draftStore(gmail, drafts)
+        again.openDraft(firstDraft)
+        composer = try XCTUnwrap(again.composer)
+        await composer.load()
+        XCTAssertEqual(composer.body, "Typed offline, more")
+        XCTAssertNil(composer.error)
     }
 
     func testAnOpenDraftThatFailedIsReadAgainOnReturn() async throws {
@@ -1421,9 +1458,12 @@ final class JarvisMailStoreTests: XCTestCase {
         let composer = try XCTUnwrap(store.composer)
         try await waits("failed") { composer.error != nil }
         XCTAssertTrue(composer.isAwaitingDraft)
+        XCTAssertFalse(composer.isUnreadable, "a passing failure can be tried again")
+        XCTAssertEqual(composer.error, "Mail is unavailable right now.")
         await gmail.failDrafts(false)
         await store.activate()
         XCTAssertFalse(composer.isAwaitingDraft)
+        XCTAssertEqual(composer.draftId, firstDraft)
         XCTAssertEqual(composer.body, "Written elsewhere d1")
     }
 

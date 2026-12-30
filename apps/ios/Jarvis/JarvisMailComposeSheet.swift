@@ -135,7 +135,7 @@ struct JarvisMailComposeEditor: View {
     var body: some View {
         VStack(spacing: 0) {
             if composer.isAwaitingDraft {
-                JarvisMailComposeUnread(composer: composer)
+                JarvisMailComposeUnread(store: store, composer: composer)
             } else {
                 JarvisMailComposeField(label: "To", text: $composer.to, isAddress: true)
                 if composer.mode == .replyAll || !composer.cc.isEmpty {
@@ -153,13 +153,17 @@ struct JarvisMailComposeEditor: View {
 
 /// A saved draft before it has been read: nothing to type into, so nothing empty can replace it.
 struct JarvisMailComposeUnread: View {
+    let store: JarvisMailStore
     let composer: JarvisMailComposer
 
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.small) {
-            if let error = composer.error {
+            if composer.isUnreadable {
+                JarvisFailureNotice(title: "Jarvis can't show this whole draft", message: composer.error,
+                                    actionTitle: "Close") { store.closeComposer() }
+            } else if let error = composer.error {
                 JarvisFailureNotice(title: "This draft couldn't be opened", message: error,
                                     actionTitle: "Try again") { Task { await composer.load() } }
             } else {
