@@ -12,7 +12,7 @@
  * `step(account)` is one unit of background work for `sync.ts`: the change feed, then the older mail (mirror) or a warm copy of the newest (no mirror).
  */
 import { decodeEntities } from "./format.ts";
-import { MailError } from "./mail-types.ts";
+import { MailError, rowKey } from "./mail-types.ts";
 import type { ActionItem, ActionKind, BodiesResult, Changes, Detail, Draft, FolderId, Label, MailAdapter, Message, Page, Status, Thread, ThreadsQuery } from "./mail-types.ts";
 import { byRecent, createVault, derivable, folderKey, isDetail, isThread, localSearch, openBox, readStatus, scoped, shows, splitUnread, viewKey, writeStatus } from "./mailbox.ts";
 import type { Blobs, Box, Meta, View } from "./mailbox.ts";
@@ -73,7 +73,10 @@ const searching = (q: Pick<ThreadsQuery, "q">) => !!splitUnread(q.q).rest;
 const prepared = (d: Detail): Detail => (typeof d.thread?.snippet === "string" ? { ...d, thread: { ...d.thread, snippet: decodeEntities(d.thread.snippet) } } : d);
 const LOG = 200;
 
-export function createDurable(options: { blobs: Blobs; base: (accountId: string | null) => MailAdapter; defer?: (run: () => void) => void; now?: () => number; tuning?: Partial<Tuning> }) {
+export type DraftPointers = { held(accountId: string): { draftId: string; threadId: string }[]; drop(accountId: string, draftId: string): void };
+
+/** `pointers` are the page's Resume shortcuts, retired with the draft they name. */
+export function createDurable(options: { blobs: Blobs; base: (accountId: string | null) => MailAdapter; defer?: (run: () => void) => void; now?: () => number; tuning?: Partial<Tuning>; pointers?: DraftPointers }) {
   const { blobs, base } = options;
   const tune: Tuning = { ...DEFAULTS, ...options.tuning };
   const now = options.now ?? (() => Date.now());
@@ -192,6 +195,39 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     box.viewsChanged();
   }
 
+  // ---- Drafts this PC still holds: saved copies and Resume pointers
+
+  async function retire(a: Acct, box: Box, id: string) {
+    await attempt(() => box.dropDraft(id));
+    draftsOutdated(box, id);
+    options.pointers?.drop(a.id, id);
+  }
+  /**
+   * A draft discarded elsewhere must not reopen offline. Those `suspects` picks are asked about by their own id, and only Gmail's "not found"
+   * retires them, so an outage, a lagging mirror or a draft made while a list was read takes nothing away.
+   */
+  async function recheck(a: Acct, box: Box, suspects: (held: [string, string | undefined][]) => string[]) {
+    const held = new Map<string, string | undefined>(options.pointers?.held(a.id).map(p => [p.draftId, p.threadId]));
+    for (const [id, threadId] of await attempt(() => box.heldDrafts()) ?? []) if (!held.get(id)) held.set(id, threadId);
+    for (const id of suspects([...held])) {
+      try { const draft = await ask(a, () => a.inner.getDraft(id)); await attempt(() => box.putDraft(draft)); }
+      catch (error) {
+        if (error instanceof MailError && error.code === "not-found") await retire(a, box, id);
+        else if (soft(error)) return;
+      }
+    }
+  }
+  /** Conversations as the service just described them (0 for one that is gone): fewer draft messages than drafts held means one may be gone. */
+  const recheckThreads = (a: Acct, box: Box, drafts: Map<string, number>) => recheck(a, box, held => held
+    .filter(([, t]) => !!t && drafts.has(t) && held.filter(h => h[1] === t).length > drafts.get(t)!).map(([id]) => id));
+  const recheckThread = (a: Acct, box: Box, detail: Detail) => recheckThreads(a, box, new Map([[detail.thread.threadId, draftMessages(detail)]]));
+  const draftMessages = (d: Detail) => d.messages.filter(m => m.labelIds.includes("DRAFT")).length;
+  /** Every page of the Drafts list: a draft it lacks may be gone. */
+  const recheckListed = (a: Acct, box: Box, listed: Thread[]) => {
+    const ids = new Set(listed.map(t => t.draftId));
+    return recheck(a, box, held => held.map(([id]) => id).filter(id => !ids.has(id)));
+  };
+
   /** A rule list built from every conversation kept: complete once the full sync is done. */
   function build(box: Box, q: ThreadsQuery): View {
     const ids = box.rows().filter(r => shows(r, q)).map(r => r.t).sort(byRecent).map(t => t.threadId);
@@ -210,8 +246,8 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           const p = await ask(a, () => rThreads(a, box, { ...v.query, cursor, limit }));
           if (!live(box, epoch)) throw unavailable();
           if (v.own) {
-            const held = new Set(v.own.map(t => t.draftId));
-            if (p.items.every(isThread)) v.own.push(...p.items.filter(t => !held.has(t.draftId)));
+            const held = new Set(v.own.map(rowKey));
+            if (p.items.every(isThread)) v.own.push(...p.items.filter(t => !held.has(rowKey(t))));
             v.ids = v.own.map(t => t.threadId);
           } else {
             if (p.items.every(isThread)) for (const t of p.items) box.put(t, since, searching(v.query) ? undefined : folderKey(v.query));
@@ -222,6 +258,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           if (p.complete === false) v.complete = false;
           if (p.stale) v.behind = true;
           box.viewsChanged();
+          if (v.own && !v.next && !v.query.q) await recheckListed(a, box, v.own);
         })().finally(() => { a.extending.delete(k); });
         a.extending.set(k, step);
       }
@@ -260,6 +297,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     if (!box.meta.syncCursor && p.syncCursor && !searching(q)) { box.meta.syncCursor = p.syncCursor; a.lost = false; box.save(); }
     const view: View = { query: key(q), ids, next: p.nextCursor, at: now(), ...(own ? { own } : {}) };
     if (box.meta.source === "mirror") { view.complete = p.complete === true; view.unsupported = p.unsupported ?? []; if (p.stale) view.behind = true; }
+    if (own && !p.nextCursor && !q.q) { await recheckListed(a, box, own); if (!live(box, epoch)) throw unavailable(); }
     box.setView(viewKey(q), view);
     a.hot.delete(q.folder);
     return box.view(viewKey(q))!;
@@ -332,6 +370,8 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     if (!live(box, epoch)) return null;
     for (const id of removed) { box.remove(id); follow(box, id); }
     if (changed.length || removed.size) invalidateLabels(a, box);
+    await recheckThreads(a, box, new Map([...got.flatMap(g => g.detail ? [[g.id, draftMessages(g.detail)] as const] : []), ...[...removed].map(id => [id, 0] as const)]));
+    if (!live(box, epoch)) return null;
     return { changed, removed: [...removed] };
   }
   const logged = (a: Acct, from: string, to: string, done: { changed: string[]; removed: string[] }) => {
@@ -459,7 +499,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         catch (error) { if (kept && soft(error)) { learn(a, kept.detail); return { ...kept.detail, saved: true }; } throw error; }
         learn(a, detail);
         const copy = ready(box, detail);
-        if (live(box, epoch) && isDetail(copy)) { await attempt(() => box.putDetail(copy, since, true)); if (live(box, epoch)) follow(box, threadId); }
+        if (live(box, epoch) && isDetail(copy)) { await attempt(() => box.putDetail(copy, since, true)); if (live(box, epoch)) { follow(box, threadId); await recheckThread(a, box, copy); } }
         return detail;
       },
 
@@ -548,7 +588,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         if (!box) return inner.getDraft(id);
         try { const d = await ask(a, () => inner.getDraft(id)); await attempt(() => box.putDraft(d)); return d; }
         catch (error) {
-          if (error instanceof MailError && error.code === "not-found") { await attempt(() => box.dropDraft(id)); draftsOutdated(box, id); }
+          if (error instanceof MailError && error.code === "not-found") await retire(a, box, id);
           const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error;
         }
       },
@@ -559,7 +599,11 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         return d;
       },
       async patchDraft(id, revision, patch, k) { const d = await inner.patchDraft(id, revision, patch, k); await keep(a, d); return d; },
-      async deleteDraft(id, revision, k) { await inner.deleteDraft(id, revision, k); await gone(a, id); },
+      async deleteDraft(id, revision, k) {
+        try { await inner.deleteDraft(id, revision, k); }
+        catch (error) { const box = await mine(); if (box && error instanceof MailError && error.code === "not-found") await retire(a, box, id); throw error; }
+        await gone(a, id);
+      },
       async send(draftId, revision, k) { const r = await inner.send(draftId, revision, k); await gone(a, draftId, true); return r; },
 
       async download(messageId, attachmentId) {
@@ -606,10 +650,10 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       let detail: Detail;
       // A write used an exact Gmail revision, so the answer is read from Gmail's own side (the mirror may not have followed yet).
       try { detail = prepared(await ask(a, () => a.inner.detail(id))); }
-      catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); } throw error; }
+      catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); await recheckThreads(a, box, new Map([[id, 0]])); } throw error; }
       if (live(box, epoch) && isDetail(detail)) {
         if (box.meta.source === "mirror") detail = await carry(box, detail);
-        learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) follow(box, id);
+        learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) { follow(box, id); await recheckThread(a, box, detail); }
       }
       return detail;
     })().finally(() => { if (rereading.get(key)?.promise === promise) rereading.delete(key); });

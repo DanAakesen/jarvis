@@ -3,7 +3,7 @@ import { notify } from "../design/Feedback";
 import { createComposer, emptyCompose, type Composer } from "./compose.ts";
 import { createMailStore } from "./mail-store.ts";
 import { RECENT_STATUS_MS } from "./hub.ts";
-import { mailRuntime } from "./runtime.ts";
+import { holdUnsaved, mailRuntime, takeUnsaved } from "./runtime.ts";
 import type { DraftMode } from "./mail-types.ts";
 
 const noSubscribe = () => () => {};
@@ -31,7 +31,7 @@ export function useMailStore(account: string | null) {
   return { runtime, store, state, status: hub };
 }
 
-export type Writing = { composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; revision?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
+export type Writing = { accountId: string; composer: Composer; mode: DraftMode; threadId?: string; messageId?: string; revision?: string; touched: boolean; inline: boolean; source?: { threadId: string; messageId: string; revision: string } };
 
 /** Whether this writing holds anything worth keeping: the person typed, or Jarvis's suggestion or a rewrite is in the body. An untouched, empty reply is the only thing that is dropped. */
 export const kept = (w: Writing) => w.touched || w.composer.resumed || w.composer.state.suggested > 0 || !!w.composer.state.alternative;
@@ -45,12 +45,21 @@ export function useWriting(store: ReturnType<typeof createMailStore>, accountId:
   const state = useSyncExternalStore(composer ? composer.subscribe : noSubscribe, () => composer ? composer.state : empty);
   const live = useRef<Writing | null>(null);
   live.current = writing;
-  // Leaving the page saves what was typed first; a failure is said, since nothing else will.
+  // Leaving the page saves what was typed first. Text that cannot be saved stays in this window and comes back with Mail.
   useEffect(() => () => {
-    const c = live.current?.composer;
-    if (!c) return;
-    void c.flush().then(() => { if (c.state.saveError) notify("A Mail draft could not be saved. The last changes were lost.", { error: true }); }).finally(() => c.dispose());
+    const w = live.current;
+    if (!w) return;
+    const c = w.composer;
+    void c.flush().then(() => {
+      if (!c.hasUnsaved()) return c.dispose();
+      holdUnsaved({ ...w, inline: false });
+      notify("A Mail draft could not be saved. Your text is kept; open Mail to continue.", { error: true });
+    });
   }, []);
+  useEffect(() => {
+    const held = accountId && !live.current ? takeUnsaved(accountId) : null;
+    if (held) setWriting(held);
+  }, [accountId]);
 
   /** `suggest` names the one message a reply is for (ids and its own revision, frozen by the caller): the editor opens at once and the suggestion fills in when it arrives. */
   async function begin(next: { mode: DraftMode; threadId?: string; messageId?: string; revision?: string; draftId?: string; inline?: boolean; to?: { email: string; name?: string }[]; signature?: string; suggest?: { threadId: string; messageId: string; revision: string } }) {
@@ -63,7 +72,7 @@ export function useWriting(store: ReturnType<typeof createMailStore>, accountId:
         !!store.state.detail?.messages.some(m => m.threadId === source.threadId && m.messageId === source.messageId && m.revision === source.revision),
     });
     const revision = next.suggest?.revision ?? next.revision;
-    setWriting({ composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, revision, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
+    setWriting({ accountId, composer: made, mode: next.mode, threadId: next.threadId, messageId: next.messageId, revision, source: next.suggest, touched: !!next.draftId, inline: next.inline ?? (!next.draftId && next.mode !== "compose") });
     if (next.draftId) await made.open(next.draftId);
     else await made.create({ ...next, revision, suggest: !!next.suggest });
     return made;

@@ -7,7 +7,7 @@ import { MailBusy } from "./MailBusy.tsx";
 import { emptyWords, isKnown, isUnknown, plain, senderName, shortDate } from "./format.ts";
 import { dragType } from "./MailSidebar.tsx";
 import type { MailState } from "./mail-store.ts";
-import type { ActionKind, Thread } from "./mail-types.ts";
+import { rowKey, type ActionKind, type Thread } from "./mail-types.ts";
 
 /**
  * The conversation list: dense rows with the sender, subject, a one-line preview and the time, a + that opens the message under its row,
@@ -69,8 +69,7 @@ export function MailList({ state, name, cursor, bulk, boxRef, slotFor, onOpen, o
           const open = state.openId === thread.threadId;
           const title = plain(thread.subject) || "(no subject)";
           const tab = stop === thread.threadId ? 0 : -1;
-          // Two drafts can answer one conversation, so a Drafts row is told apart by its draft.
-          return <div key={thread.draftId ?? thread.threadId} className="jv-mail-item" role="listitem">
+          return <div key={rowKey(thread)} className="jv-mail-item" role="listitem">
             <div id={"mail-row-" + thread.threadId}
               className={"jv-mail-row" + (open ? " is-open" : "") + (thread.unread ? " is-unread" : "") + (cursor === thread.threadId ? " is-cursor" : "")}
               draggable onDragStart={event => { const ids = onDrag(thread); event.dataTransfer.setData(dragType, JSON.stringify(ids)); event.dataTransfer.effectAllowed = "move"; event.currentTarget.setAttribute("data-dragging", ""); }}

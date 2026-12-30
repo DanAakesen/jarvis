@@ -293,6 +293,8 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   const touched = new Map<string, number>();
   const names = new Map<string, string>();
   const kept = new Map<string, Detail>();
+  const saved = new Map<string, string | undefined>();
+  let scanned: Promise<void> | null = null;
   const remember = (id: string, detail: Detail) => { kept.delete(id); kept.set(id, detail); while (kept.size > DETAILS_IN_MEMORY) kept.delete(kept.keys().next().value!); };
 
   const run = <T>(work: () => Promise<T>): Promise<T> => { const next = tail.then(work, work); tail = next.catch(() => {}); return next; };
@@ -421,8 +423,19 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     viewsChanged() { dirty.views = true; arm(); },
 
     async draft(id: string) { return readJson<Draft>(await names_("dr.", id), isDraft); },
-    async putDraft(draft: Draft) { if (isDraft(draft)) await io.write(await names_("dr.", draft.draftId), encode(draft)); },
-    async dropDraft(id: string) { await io.remove(await names_("dr.", id)); },
+    /** The drafts saved here with the conversation each answers: read once, then followed as they are written. */
+    async heldDrafts(): Promise<[string, string | undefined][]> {
+      scanned ??= (async () => {
+        for (const file of await vault.use(gen, lease => blobs.list(lease, account, "dr."))) {
+          const draft = await readJson<Draft>(file.name, isDraft);
+          if (draft && !saved.has(draft.draftId)) saved.set(draft.draftId, draft.threadId);
+        }
+      })().catch(error => { scanned = null; throw error; });
+      await scanned;
+      return [...saved];
+    },
+    async putDraft(draft: Draft) { if (isDraft(draft)) { await io.write(await names_("dr.", draft.draftId), encode(draft)); saved.set(draft.draftId, draft.threadId); } },
+    async dropDraft(id: string) { await io.remove(await names_("dr.", id)); saved.delete(id); },
 
     async download(messageId: string, attachmentId: string, declared?: number): Promise<{ mimeType: string; bytes: ArrayBuffer } | null> {
       const bytes = await io.read(await names_("a.", messageId + "\n" + attachmentId));
@@ -454,7 +467,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     async reset(source: Meta["source"] = meta.source): Promise<void> {
       seq++;
       meta = { ...blank(account), source, epoch: meta.epoch + 1 };
-      rows.clear(); views.clear(); kept.clear(); touched.clear();
+      rows.clear(); views.clear(); kept.clear(); touched.clear(); saved.clear(); scanned = null;
       dirty.shards.clear(); dirty.meta = false; dirty.views = false;
       await run(async () => {
         await clear();

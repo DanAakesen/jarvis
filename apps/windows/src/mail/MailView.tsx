@@ -22,13 +22,11 @@ import { MailError, type ActionKind, type Attachment, type Draft, type DraftMode
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
 import { useReaderHeight } from "./readerHeight.ts";
 import { kept, useMailStore, useWriting } from "./useMail.ts";
+import { parkedEvent, readParked, writeParked, type Held } from "./parked.ts";
 
 type Chip = "all" | "unread" | "needs_reply";
 type Dialog = { title: string; body?: string; confirm: string; cancel?: string; input?: { label: string; value: string; multiline?: boolean; max?: number }; danger?: boolean; resolve: (value: string | null) => void };
 type Layout = { side: boolean; sideW: number };
-type Held = { threadId: string; mode: DraftMode; messageId?: string };
-/** Replies the person closed, by draft: a conversation can hold several, for different messages. Only hints; the draft in the service says what it answers. */
-type Parked = Record<string, Held>;
 /** Sends whose Undo or failure still has to bring a draft back: the receipt names the send, not the draft, so the pointer is kept here. */
 type Outbox = Record<string, { draftId: string; at: number }>;
 
@@ -38,26 +36,7 @@ const readLayout = (): Layout => {
   catch { return { side: false, sideW: 208 }; }
 };
 const signatureKey = (account: string) => "jarvis.windows.mail.signature." + account;
-// Replies the person closed and can resume, and sends whose Undo or outcome the list still has to act on. A draft lives in the service; these are only pointers to it.
-const parkedKey = (account: string) => "jarvis.windows.mail.replies." + account;
-const modes: DraftMode[] = ["reply", "reply_all", "forward", "compose"];
-const readParked = (account: string): Parked => {
-  const out: Parked = {};
-  try {
-    const raw = JSON.parse(localStorage.getItem(parkedKey(account)) ?? "{}");
-    if (!raw || typeof raw !== "object") return out;
-    for (const [key, v] of Object.entries(raw as Record<string, Record<string, unknown>>)) {
-      if (!v || typeof v !== "object") continue;
-      const mode = modes.includes(v.mode as DraftMode) ? v.mode as DraftMode : "reply";
-      const messageId = typeof v.messageId === "string" ? v.messageId : undefined;
-      // The first version kept one entry per conversation, keyed by the conversation and holding the draft id.
-      if (typeof v.draftId === "string") out[v.draftId] = { threadId: key, mode, messageId };
-      else if (typeof v.threadId === "string") out[key] = { threadId: v.threadId, mode, messageId };
-    }
-  } catch { /* no pointers: the drafts are still in the Drafts folder */ }
-  return out;
-};
-const writeParked = (account: string, all: Parked) => { try { if (Object.keys(all).length) localStorage.setItem(parkedKey(account), JSON.stringify(all)); else localStorage.removeItem(parkedKey(account)); } catch { /* the pointer then lasts until the draft is found in Drafts */ } };
+// Sends whose Undo or outcome the list still has to act on. A draft lives in the service; these are only pointers to it.
 const outboxKey = (account: string) => "jarvis.windows.mail.outbox." + account;
 const outboxDays = 3;
 const readOutbox = (account: string | null): Outbox => {
@@ -135,6 +114,11 @@ export function MailView({ account }: { account: string | null }) {
   const [ghost, setGhost] = useState<{ id: string; detail: MailState["detail"]; height: number } | null>(null);
   const [replyClosing, setReplyClosing] = useState(false);
   const [parkedTick, setParkedTick] = useState(0);
+  useEffect(() => {
+    const reread = () => setParkedTick(n => n + 1);
+    window.addEventListener(parkedEvent, reread);
+    return () => window.removeEventListener(parkedEvent, reread);
+  }, []);
   const cols = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const searchBox = useRef<HTMLInputElement>(null);
@@ -215,8 +199,10 @@ export function MailView({ account }: { account: string | null }) {
     if (!w) return true;
     await w.composer.flush();
     if (w.composer.state.phase === "ready" && (w.composer.state.saveError || w.composer.hasUnsaved())) {
-      const final = w.composer.state.final;
-      const choice = await ask(final
+      const { final, removed } = w.composer.state;
+      const choice = await ask(removed
+        ? { title: "This draft was removed elsewhere", body: "Leave and your unsaved text is lost. Keep editing to save it as a new draft.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
+        : final
         ? { title: "This draft can’t be saved", body: "Gmail can’t read all of this draft, so your edits can’t be saved. Leave and they are lost. Copy your text or open the draft in Gmail first.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
         : { title: "This draft could not be saved", body: "Leave and the last changes are lost. Keep editing to try again.", confirm: "Leave anyway", cancel: "Keep editing", danger: true });
       if (choice === null) return false;
@@ -229,6 +215,7 @@ export function MailView({ account }: { account: string | null }) {
   function park() {
     const w = writing.writing, draftId = w?.composer.state.draft?.draftId;
     if (!w || !accountId || !w.inline || !kept(w) || !draftId || !w.threadId) return;
+    if (w.composer.state.removed) return unpark(draftId);
     writeParked(accountId, { ...readParked(accountId), [draftId]: { threadId: w.threadId, mode: w.mode, messageId: w.messageId } });
     setParkedTick(n => n + 1);
   }

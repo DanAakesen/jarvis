@@ -1,7 +1,7 @@
 import { createMailCache, detailKey, FRESH_MS, MANUAL_GAP_MS, type MailCache } from "./mail-cache.ts";
 import { createConfirmed, flagged, hasUnread, showing, unreadIn, withUnread } from "./mail-unread.ts";
 import { needsRecovery, outcomeOf, RECOVER_COOLDOWN_MS, settleBodies, settleRecovery, type Recovery } from "./recover.ts";
-import { MailError, folderNames, isContentError, partial, type ActionKind, type ActionResult, type Detail, type FolderId, type Label, type MailAdapter, type Page, type Place, type Reread, type Status, type Thread } from "./mail-types.ts";
+import { MailError, folderNames, isContentError, partial, rowKey, type ActionKind, type ActionResult, type Detail, type FolderId, type Label, type MailAdapter, type Page, type Place, type Reread, type Status, type Thread } from "./mail-types.ts";
 
 /**
  * The Mail list, the open conversation and the actions on them. Folder membership always comes from the service; an action
@@ -555,8 +555,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         const since = confirmed.epoch;
         const page = await fetchPage(cursor);
         if (run !== view || account !== state.accountId) return;
-        const seen = new Set(state.items.map(t => t.threadId));
-        set({ items: [...state.items, ...landed(page.items.filter(t => !seen.has(t.threadId)), since)], nextCursor: page.nextCursor, syncCursor: page.syncCursor ?? state.syncCursor, list: "idle" });
+        const seen = new Set(state.items.map(rowKey));
+        set({ items: [...state.items, ...landed(page.items.filter(t => !seen.has(rowKey(t))), since)], nextCursor: page.nextCursor, syncCursor: page.syncCursor ?? state.syncCursor, list: "idle" });
       } catch (error) {
         if (account) cache.noteFailure(account, key, error);
         if (run === view) set({ list: "error", listError: fail(error, "More could not be loaded.") });
@@ -893,7 +893,7 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
           if (!same()) return;
           const rows = landed(head.items, since);
           const rest = state.items.slice(head.items.length);
-          const tail = rest.some(t => touched.has(t.threadId)) ? [] : rest.filter(t => !head.items.some(h => h.threadId === t.threadId));
+          const tail = rest.some(t => touched.has(t.threadId)) ? [] : rest.filter(t => !head.items.some(h => rowKey(h) === rowKey(t)));
           const removed = !!state.openId && changes.removedThreadIds.includes(state.openId);
           set({ items: removed ? [...rows, ...tail] : keepOpen([...rows, ...tail]), nextCursor: tail.length ? state.nextCursor : head.nextCursor, syncCursor: changes.syncCursor, stale: head.stale, partial: partial(head), fetchedAt: head.fetchedAt });
           tidy();

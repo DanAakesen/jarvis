@@ -49,8 +49,10 @@ async function withMailPage(run) {
     const page = {
       window, document, fx, assist, notices: [],
       mount: async () => act(async () => root.render(createElement(Fragment, null, createElement(MailView, { account: "owner" }), createElement(Notices)))),
+      /** Leaves Mail for another page. */
+      unmount: async () => { await act(async () => root.unmount()); root = createRoot(document.querySelector("#root")); },
       /** Leaves Mail and comes back, as a restored view does. */
-      remount: async () => { await act(async () => root.unmount()); root = createRoot(document.querySelector("#root")); await page.mount(); },
+      remount: async () => { await page.unmount(); await page.mount(); },
       /** Lets the page's reads and their short click pauses finish. */
       settle: async () => { for (let i = 0; i < 6; i++) await act(async () => new Promise(resolve => setTimeout(resolve, 100))); },
       load: path => vite.ssrLoadModule(path),
@@ -164,6 +166,34 @@ test("a draft discarded in the provider app leaves Drafts when clicked, and the 
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
   });
 });
+
+test("a reply discarded elsewhere keeps what was typed through leaving Mail, and becomes a new draft on request", options, () => withMailPage(async page => {
+  const { window, document, fx } = page;
+  const dir = await mkdtemp(join(tmpdir(), "jarvis-mail-page-"));
+  window.jarvisWindow = { mail: fx.transport, mailbox: savedCopy(dir) };
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  const click = async element => { await act(async () => element.click()); await page.settle(); };
+  const editor = () => document.querySelector(".jv-mail-editor");
+  try {
+    await page.mount(); await page.settle();
+    await click(document.querySelector("#mail-row-t03 .jv-mail-main"));
+    await click(button("Reply"));
+    const [id] = fx.state.drafts.keys();
+    fx.state.drafts.delete(id);
+    await act(async () => { editor().textContent = "My own words"; editor().dispatchEvent(new window.Event("input", { bubbles: true })); });
+    // Leaving Mail for another page: the save fails, and the text is not thrown away.
+    await page.unmount();
+    await page.settle();
+    await page.mount(); await page.settle();
+    assert.equal(editor()?.textContent, "My own words", "back in Mail with what was typed");
+    assert.match(document.querySelector(".jv-mail-alt")?.textContent ?? "", /removed in another app/);
+    assert.equal(fx.state.drafts.size, 0, "nothing created by itself");
+    await click(button("Save as new draft"));
+    assert.deepEqual([...fx.state.drafts.values()].map(d => d.text), ["My own words"]);
+    assert.equal(document.querySelector(".jv-mail-alt"), null);
+    await (await page.load("/src/mail/runtime.ts")).mailRuntime().durable.release();
+  } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
+}));
 
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
   for (const sync of [true, false]) await withMailPage(async page => {

@@ -50,11 +50,11 @@ async function rig({sync=true,page=50}={}){
     const transport=id=>async(op,input)=>{
       if(options.gate&&(op==="mailThreads"||op==="mailSyncThreads"))await options.gate;
       await options.hold?.(op);
-      const reply=await service(id??options.active??"acct-a").transport(op,input);
+      const reply=options.answer?.(op,input)??await service(id??options.active??"acct-a").transport(op,input);
       await options.late?.(op);
       return reply;
     };
-    return createDurable({blobs,base:id=>createAdapter(transport(id),()=>id),defer:run=>{queue.push(run);},now,tuning:{page,...options.tuning}});
+    return createDurable({blobs,base:id=>createAdapter(transport(id),()=>id),defer:run=>{queue.push(run);},now,pointers:options.pointers,tuning:{page,...options.tuning}});
   };
   const files=async()=>(await readdir(join(dir,"mailbox"),{recursive:true}).catch(()=>[])).filter(f=>f.endsWith(".bin"));
   return {dir,clock,state,fx,service,calls,reads,open,files,done:()=>rm(dir,{recursive:true,force:true})};
@@ -1137,6 +1137,71 @@ for(const sync of [true,false])test(`drafts: a discard the change feed never rep
     r.fx.controls.offline=true;r.clock.t+=4*60_000;
     const saved=await mail.threads({folder:"drafts",limit:50});
     assert.deepEqual([saved.items.map(x=>x.draftId),saved.stale],[[replyDraft],true]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// The Resume pointers the page keeps, as the saved copy sees them.
+const pointers=()=>{const held=new Map();return {held:()=>[...held].map(([draftId,threadId])=>({draftId,threadId})),drop:(_,id)=>{held.delete(id);},park:(id,threadId)=>held.set(id,threadId),ids:()=>[...held.keys()].sort()};};
+const keptReply="s:2234567890123456789",laggingDraft="s:3234567890123456789";
+for(const sync of [true,false])for(const how of ["change feed","Drafts list"])test(`drafts: a reply discarded elsewhere and found by the ${how} is gone offline with its Resume pointer, and nothing else is retired (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Another reply"});
+    // Gmail has this one, though no list shows it yet.
+    r.fx.providerDraft(laggingDraft,"t-lag",{subject:"Just written",text:"Not listed yet"});r.fx.state.threads.delete("t-lag");
+    const park=pointers();park.park(replyDraft,"t08");park.park(keptReply,"t08");park.park(laggingDraft,"t-lag");
+    const durable=r.open({pointers:park});
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    await mail.threads({folder:"drafts",limit:50});
+    await mail.detail("t08");
+    for(const id of [replyDraft,keptReply,ownDraft])await mail.getDraft(id);
+    const seen=r.calls("mailChanges")+r.calls("mailSyncChanges");
+    r.fx.providerDiscard(replyDraft);r.fx.providerDiscard(ownDraft);
+    if(how==="change feed"){r.clock.t+=60_000;await durable.step("acct-a");assert.ok(r.calls("mailChanges")+r.calls("mailSyncChanges")>seen);}
+    else{r.fx.state.log.splice(-2);r.clock.t+=4*60_000;assert.deepEqual(await draftIds(mail),[keptReply]);}
+    assert.deepEqual(park.ids(),[keptReply,laggingDraft]);
+    r.fx.controls.offline=true;
+    await assert.rejects(mail.getDraft(replyDraft));
+    if(how==="Drafts list")await assert.rejects(mail.getDraft(ownDraft));
+    assert.equal((await mail.getDraft(keptReply)).draftId,keptReply,"what is still in Gmail opens offline");
+    await durable.release();
+    const again=r.open({pointers:park});
+    await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,"after a restart too");
+    await again.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a search over Drafts keeps every page, though its rows are conversations",async()=>{
+  const r=await rig({sync:true});
+  try{
+    for(let i=0;i<32;i++){r.clock.t+=60_000;const t=r.fx.deliver("s"+String(i).padStart(2,"0"),{subject:"Quarterly synthetic",text:"body"});t.labelIds.add("DRAFT");}
+    const durable=r.open();
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const q={folder:"drafts",q:"Quarterly",limit:30};
+    const first=await mail.threads(q),rest=await mail.threads({...q,cursor:first.nextCursor});
+    assert.deepEqual([first.items.length,rest.items.length,rest.nextCursor],[30,2,null]);
+    assert.equal(new Set([...first.items,...rest.items].map(x=>x.threadId)).size,32);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: two drafts answering one conversation on different pages are both kept and listed",async()=>{
+  const r=await rig({sync:false});
+  try{
+    const row=(draftId,threadId)=>({threadId,messageId:"m-"+draftId.slice(2),revision:"r1",subject:draftId,from:{email:"owner@example.test"},at:"2026-02-01T10:00:00.000Z",labelIds:["DRAFT"],unread:false,starred:false,important:false,snippet:"",hasAttachments:false,count:1,draftId});
+    const pages=[[...Array.from({length:29},(_,i)=>row("r-"+String(i).padStart(2,"0"),"f"+String(i).padStart(2,"0"))),row(replyDraft,"t08")],[row(keptReply,"t08")]];
+    const durable=r.open({answer:(op,input)=>op==="mailThreads"&&input.folder==="drafts"?{status:200,body:{items:pages[input.cursor?1:0],nextCursor:input.cursor?null:"c1",syncCursor:null,stale:false,fetchedAt:"2026-03-01T10:00:00Z"}}:undefined});
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    await store.init();await flush();
+    await store.setPlace({kind:"folder",id:"drafts"});await flush();
+    assert.equal(store.state.items.length,30);
+    await store.more();await flush();
+    assert.deepEqual(store.state.items.slice(29).map(x=>x.draftId),[replyDraft,keptReply]);
     await durable.release();
   }finally{await r.done();}
 });

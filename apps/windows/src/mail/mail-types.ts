@@ -30,6 +30,8 @@ export type Thread = {
   unread: boolean; starred: boolean; important: boolean; hasAttachments: boolean; count: number;
   draftId?: string;
 };
+/** What tells list rows apart across pages: a Drafts row by its draft (two can answer one conversation), any other by its conversation. */
+export const rowKey = (t: Pick<Thread, "threadId" | "draftId">) => t.draftId ? "draft:" + t.draftId : t.threadId;
 /** `html` is sanitized by the service, and sanitized again here before it reaches the screen (`sanitize.ts`). */
 export type Message = {
   threadId: string; messageId: string; revision: string;

@@ -50,6 +50,8 @@ export type ComposeState = {
    * Nothing here retries or autosaves it again; the person's edits stay in this window and the original stays untouched in Gmail.
    */
   final: boolean;
+  /** The draft was discarded in another app while this window still held changes. Nothing is saved until the person makes a new one. */
+  removed: boolean;
   /** Counts the suggestions put into the body, so the editor knows to show the new text. */
   suggested: number;
   /** A suggestion that arrived after the person had started writing. It waits here, for this draft only, until they use or dismiss it. */
@@ -73,7 +75,7 @@ export type Reviewed = {
 export const emptyCompose = (): ComposeState => ({
   phase: "idle", draft: null, fields: { to: [], cc: [], bcc: [], subject: "", text: "", html: null }, attachments: [], uploading: [],
   dirty: false, saving: false, saveError: "", notice: "", error: "", recipientHint: false, sending: false, receipt: null, selection: null, target: null,
-  suggesting: false, suggestError: "", suggestFinal: false, suggestRetryAt: 0, suggested: 0, alternative: "", rewritable: false, shortening: null, reviewing: null, final: false,
+  suggesting: false, suggestError: "", suggestFinal: false, suggestRetryAt: 0, suggested: 0, alternative: "", rewritable: false, shortening: null, reviewing: null, final: false, removed: false,
 });
 /** Where a draft Mail cannot read is recovered. Gmail opens the account the browser is signed in to; no per-draft link exists in the contract. */
 export const gmailDrafts = "https://mail.google.com/mail/#drafts";
@@ -83,6 +85,7 @@ export const draftUnreadable = {
   send: "Gmail can’t read all of this draft, so it was not sent. The original is unchanged in Gmail and your edits are kept in this window.",
   discard: "Gmail can’t read all of this draft, so it can’t be discarded from here. Open it in Gmail to remove it.",
 };
+const draftRemoved = "This draft was removed in another app. Your text is still here: save it as a new draft to keep it.";
 const printOf = (s: Pick<ComposeState, "fields" | "attachments">) => JSON.stringify([s.fields.to, s.fields.cc, s.fields.bcc, s.fields.subject, s.fields.text, s.fields.html, s.attachments.map(a => a.id)]);
 
 const held = (list: Attachment[]): Held[] => list.map(a => ({ ...a, ref: { attachmentId: a.id } }));
@@ -198,6 +201,10 @@ export function createComposer(options: {
           pendingAttachments = false;
           try { adopt(await adapter.getDraft(draftId)); } catch { /* the next save reads it again */ }
           set({ saving: false, dirty: has(), notice: "An attachment is no longer available. Add it again." });
+          return;
+        }
+        if (error instanceof MailError && error.code === "not-found" && await adapter.getDraft(draftId, { fresh: true }).then(() => false, e => e instanceof MailError && e.code === "not-found")) {
+          set({ saving: false, dirty: true, final: true, removed: true, saveError: draftRemoved });
           return;
         }
         if (error instanceof MailError && error.outcomeUnknown) {
@@ -392,6 +399,25 @@ export function createComposer(options: {
     flush(): Promise<void> {
       cancelTimer?.(); cancelTimer = null;
       return run(async () => { while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; } });
+    },
+
+    /** Keeps what is written in a removed draft: a new draft of the same kind, only when the person asks. The old draft's files went with it. */
+    async saveAsNew(): Promise<void> {
+      const old = state.draft;
+      if (disposed || !state.removed || !old || state.saving) return;
+      set({ saving: true });
+      const source = old.mode !== "compose" && old.messageId ? { mode: old.mode, ...(old.threadId ? { threadId: old.threadId } : {}), messageId: old.messageId } : null;
+      let draft: Draft;
+      try {
+        draft = await adapter.createDraft(source ?? { mode: "compose" }, uuid())
+          // The original went too: what is written is kept as a new message.
+          .catch(error => { if (source && error instanceof MailError && error.code === "not-found") return adapter.createDraft({ mode: "compose" }, uuid()); throw error; });
+      } catch (error) { set({ saving: false, saveError: message(error, "A new draft could not be created. Your text is still here.") }); return; }
+      if (disposed) return;
+      const files = state.attachments.length > 0;
+      pending = { ...state.fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
+      set({ draft, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
+      await api.flush();
     },
 
     async attach(file: { name: string; mimeType: string; bytes: ArrayBuffer }): Promise<boolean> {

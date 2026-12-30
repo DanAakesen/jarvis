@@ -672,6 +672,23 @@ test("open: a conversation that moved before the mark is checked again, so a mes
   }
 });
 
+test("a draft discarded elsewhere keeps the unsaved text, saves nothing by itself, and becomes a new draft only on request", async () => {
+  const r = rig(), composer = r.composer();
+  const m = r.fx.thread("t03").messages.at(-1);
+  const old = (await ready(composer, "reply", { threadId: "t03", messageId: m.messageId, revision: m.revision })).draftId;
+  r.fx.state.drafts.delete(old);
+  composer.edit({ text: "My own words" });
+  await composer.flush();
+  assert.deepEqual([composer.state.removed, composer.state.final, composer.hasUnsaved()], [true, true, true]);
+  assert.match(composer.state.saveError, /removed in another app/);
+  assert.equal(await composer.startReview(), false);
+  assert.equal(r.fx.state.drafts.size, 0, "nothing was created by itself");
+  await composer.saveAsNew();
+  const [draft] = r.fx.state.drafts.values();
+  assert.deepEqual([draft.mode, draft.messageId, draft.text], ["reply", m.messageId, "My own words"]);
+  assert.deepEqual([composer.state.removed, composer.state.dirty, composer.state.saveError, composer.state.draft.draftId], [false, false, "", draft.draftId]);
+});
+
 test("provider draft ids with a colon go out encoded on every draft route, and no other id may carry one", () => {
   const account = "a", key = "11111111-2222-4333-8444-555555555555";
   for (const [draft, sent] of [["s:1234567890123456789", "s%3A1234567890123456789"], ["s:-1234567890123456789", "s%3A-1234567890123456789"]]) {
