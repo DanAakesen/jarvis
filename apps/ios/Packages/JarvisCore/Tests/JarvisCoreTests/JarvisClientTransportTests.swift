@@ -1909,6 +1909,25 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testALateRefusalOfAReplacedSignInKeepsTheNewOne() async throws {
+        let tokenStore = FakeTokenStore(token: "session.earlier.token")
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: try XCTUnwrap(URL(string: "https://jarvis.invalid/api"))),
+            transport: SignedInAgainTransport(tokenStore), tokenStore: tokenStore, accessTokenProvider: provider)
+
+        do {
+            _ = try await client.listTools()
+            XCTFail("Expected sign-in-required error")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired, "the old request is still refused")
+        }
+        let storedToken = try await tokenStore.read()
+        let signInRequests = await provider.signInRequests()
+        XCTAssertEqual(storedToken, "session.newer.token")
+        XCTAssertEqual(signInRequests, 0)
+    }
+
     func testRetriesTransientIdempotentRequestWithinBound() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 503)),
@@ -2777,6 +2796,16 @@ private actor FakeHTTPTransport: HTTPTransport {
     func waitUntilStarted() async {
         if hasStarted { return }
         await withCheckedContinuation { startWaiters.append($0) }
+    }
+}
+
+/// Dan signs in again while the request is on its way, and only then is it refused.
+private actor SignedInAgainTransport: HTTPTransport {
+    private let tokens: FakeTokenStore
+    init(_ tokens: FakeTokenStore) { self.tokens = tokens }
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        try await tokens.write("session.newer.token")
+        return HTTPResponse(statusCode: 401)
     }
 }
 

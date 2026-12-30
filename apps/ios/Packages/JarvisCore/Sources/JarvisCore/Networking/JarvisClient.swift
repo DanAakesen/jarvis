@@ -281,7 +281,7 @@ public final class JarvisClient: Sendable {
                 let response = try await transport.send(request)
                 switch response.statusCode {
                 case 401:
-                    await requireSignIn()
+                    await requireSignIn(rejecting: request)
                     throw JarvisClientError.signInRequired
                 // Mail answers 403 for Gmail access too, so a caller may ask to read the body and decide.
                 case 403 where !additionalSuccessStatuses.contains(403):
@@ -391,7 +391,7 @@ public final class JarvisClient: Sendable {
             let response = try await transport.stream(request)
             switch response.statusCode {
             case 401:
-                await requireSignIn()
+                await requireSignIn(rejecting: request)
                 throw JarvisClientError.signInRequired
             case 403:
                 throw JarvisClientError.notOwner
@@ -509,7 +509,10 @@ public final class JarvisClient: Sendable {
         }
     }
 
-    private func requireSignIn() async {
+    /// A late refusal of a sign-in that has since been replaced says nothing about the current one.
+    private func requireSignIn(rejecting request: HTTPRequest) async {
+        if let current = try? await tokenStore.read(),
+           request.headers["Authorization"]?.hasSuffix(" " + current) == false { return }
         try? await tokenStore.delete()
         await accessTokenProvider.requestSignIn()
     }
