@@ -653,8 +653,15 @@ private actor SlowSignIn: HTTPTransport, TokenStore, AccessTokenProvider {
     private var holdsRead = false
     private(set) var isHolding = false
     private(set) var writes = 0
+    private var losesSends = false
+    private var sent: String?
+    private var isRecorded = false
     func holdNextRead() { holdsRead = true }
     func release() { isHolding = false }
+    /// The service takes a send, but its answer never arrives.
+    func loseSends() { losesSends = true }
+    /// The receipt of a taken send can be read now.
+    func record() { isRecorded = true }
     func read() async throws -> String? {
         if holdsRead {
             holdsRead = false
@@ -668,7 +675,17 @@ private actor SlowSignIn: HTTPTransport, TokenStore, AccessTokenProvider {
     func currentToken(for request: HTTPRequest) async throws -> String { throw JarvisClientError.signInRequired }
     func requestSignIn() async {}
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        if request.method != .get { writes += 1 }
+        if request.method != .get {
+            writes += 1
+            if losesSends {
+                sent = request.headers["Idempotency-Key"]
+                throw HTTPTransportFailure.network
+            }
+        } else if let sent, isRecorded, request.url.lastPathComponent == sent {
+            return HTTPResponse(statusCode: 200, body: Data("""
+            {"sendId":"\(sent)","status":"sent","cancelUntil":"2026-12-28T09:00:10.000Z"}
+            """.utf8))
+        }
         return HTTPResponse(statusCode: 404, body: Data(#"{"error":"missing","message":"missing"}"#.utf8))
     }
 }
@@ -2291,7 +2308,7 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertNotNil(next.sendNotice, "the next sign-in says how it went")
     }
 
-    func testAnEndedSessionPostsNothingAndForgetsOnlyAKeyThatNeverLeft() async throws {
+    func testAnEndedSessionPostsNothingAndLeavesThePendingListAlone() async throws {
         let gmail = FakeGmail()
         let revision = String(repeating: "1", count: 64)
         let pending = MemorySends()
@@ -2312,7 +2329,7 @@ final class JarvisMailStoreTests: XCTestCase {
         }
         XCTAssertEqual(pending.load(), [])
 
-        // Ends between storing a new key and the request: the key never left, so it is not left looking unconfirmed.
+        // Ends between storing a new key and the request: nothing leaves, and the list is left as it is.
         let late = JarvisMailSession()
         let ending = EndingSends(late)
         let coordinator = JarvisMailSendCoordinator(mail: late.holding(gmail), store: ending, session: late)
@@ -2322,9 +2339,49 @@ final class JarvisMailStoreTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is JarvisMailSessionEnded, "\(error)")
         }
-        XCTAssertEqual(ending.load(), [])
+        XCTAssertEqual(ending.load().count, 1)
         let calls = await gmail.sendCalls
         XCTAssertEqual(calls, 0)
+    }
+
+    func testAnEndedSessionNeverTakesTheKeyTheNextOneIsUsing() async throws {
+        let server = SlowSignIn()
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: try XCTUnwrap(URL(string: "https://jarvis.invalid/api"))),
+            transport: server, tokenStore: server, accessTokenProvider: server)
+        let mail = JarvisMailClient(client: client, accountId: FakeGmail().accountId)
+        let pending = MemorySends()
+        let earlier = JarvisMailSession()
+        let first = JarvisMailSendCoordinator(mail: earlier.holding(mail), store: pending, session: earlier)
+        await server.holdNextRead()
+        let sending = Task {
+            try await first.send(draftId: firstDraft, revision: String(repeating: "1", count: 64))
+        }
+        try await until("sign-in read") { await server.isHolding }
+        let key = try XCTUnwrap(pending.load().first).key
+        earlier.end()
+
+        // Dan presses Retry in the next session; it is accepted, but no answer comes back.
+        let session = JarvisMailSession()
+        let next = JarvisMailSendCoordinator(mail: session.holding(mail), store: pending, session: session)
+        await server.loseSends()
+        let retried = try await next.retry(key: key)
+        guard case .notRecorded = retried else { return XCTFail("\(retried)") }
+        await server.release()
+        do {
+            _ = try await sending.value
+            XCTFail("An ended session sent")
+        } catch {
+            XCTAssertTrue(error is JarvisMailSessionEnded, "\(error)")
+        }
+        XCTAssertEqual(pending.load().map(\.key), [key], "the next session still owns it")
+
+        await server.record()
+        let found = await next.recover()
+        guard case .recorded? = found.first else { return XCTFail("The receipt is missed: \(found)") }
+        XCTAssertEqual(pending.load(), [])
+        let writes = await server.writes
+        XCTAssertEqual(writes, 1, "delivered once")
     }
 
     func testNoRequestLeavesWhenTheSessionEndsWhileItsSignInIsRead() async throws {
