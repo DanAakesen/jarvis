@@ -756,6 +756,150 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(Set(sent.map(\.request.requestId)).count, 1)
     }
 
+    // MARK: Changed choices and late replies (#2946)
+
+    /// A check is out for an uncertain approval, so each test decides when it answers.
+    private func checking(
+        _ verdict: FactoryVerdict = .approved, _ draft: FactoryFailureDraft? = nil
+    ) async throws -> (FactoryVerdictStore, HeldVerdictSender, FactoryMemoryVerdictStorage, FactoryOverview, String) {
+        let sender = HeldVerdictSender()
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(nil, storage: storage)
+        outbox.connect(sender)
+        let value = try report([item(1)])
+        outbox.record(verdict, on: value.items[0], project: "1", draft: draft, isOnline: true)
+        outbox.flush()
+        await sender.wait(for: 1)
+        await sender.answer(0, .unconfirmed)
+        await eventually { outbox.entries.first?.phase == .unconfirmed }
+        outbox.reconnected()
+        await sender.wait(for: 2)
+        return (outbox, sender, storage, value, try XCTUnwrap(outbox.entries.first?.id))
+    }
+
+    private func undoNewest(_ outbox: FactoryVerdictStore) throws {
+        XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.toast?.undoID)))
+    }
+
+    /// Nothing may be sent by a later start of the app.
+    private func assertQuietRestart(
+        _ storage: FactoryMemoryVerdictStorage, file: StaticString = #filePath, line: UInt = #line
+    ) async -> FactoryVerdictStore {
+        let sender = FakeVerdictSender()
+        let restarted = store(sender, storage: storage)
+        restarted.reconnected()
+        await restarted.waitForSends()
+        let sent = await sender.sent
+        XCTAssertTrue(sent.isEmpty, file: file, line: line)
+        return restarted
+    }
+
+    func testA409BeforeOrAfterUndoClosesTheRestoredAnswerAlsoAfterARestart() async throws {
+        for undoFirst in [true, false] {
+            let (outbox, sender, storage, value, refused) = try await checking()
+            outbox.record(.failed, on: value.items[0], project: "1", draft: .init(note: "Synthetic"), isOnline: true)
+            if undoFirst {
+                try undoNewest(outbox)
+                XCTAssertTrue(outbox.isChecking(refused), "Its check is still out")
+            }
+            await sender.answer(1, .stale)
+            if !undoFirst {
+                await eventually { outbox.entries.first?.unanswered == nil }
+                try undoNewest(outbox)
+            }
+            await eventually { outbox.entries.first?.phase == .stale }
+            XCTAssertNil(outbox.entries.first?.unanswered)
+
+            let restarted = await assertQuietRestart(storage)
+            restarted.connect(sender)
+            restarted.record(.approved, on: value.items[0], project: "1", isOnline: true)
+            XCTAssertNotEqual(restarted.entries.first?.id, refused)
+        }
+    }
+
+    func testUndoKeepsTheWordsOnlyAnEarlierAnswerHolds() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed, .stale]), storage: storage)
+        let value = try report([item(1)])
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, value.items[0], words)
+        let first = try XCTUnwrap(outbox.entries.first?.id)
+        await send(outbox, .approved, value.items[0])
+        await eventually { outbox.entries.contains { $0.phase == .stale } }
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        try undoNewest(outbox)
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 1), [words])
+
+        let restarted = await assertQuietRestart(storage)
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [words])
+        XCTAssertEqual(restarted.draft(project: "1", issue: 1), words)
+        // Sending the words again is the same answer, so it asks with the same request.
+        let sender = FakeVerdictSender()
+        restarted.connect(sender)
+        await send(restarted, .failed, value.items[0], words)
+        let sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.requestId), [first])
+    }
+
+    func testALateReceiptCountsWhileANewerChoiceWaitsAndAfterUndo() async throws {
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        let (outbox, sender, storage, value, first) = try await checking(.failed, words)
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 1), [words])
+        await sender.answer(1)
+        await eventually { outbox.entries.map(\.phase) == [.holding] }
+        XCTAssertNil(outbox.entries.first?.unanswered)
+        XCTAssertTrue(outbox.keptWords(project: "1", issue: 1).isEmpty, "A receipt is proof they arrived")
+        try undoNewest(outbox)
+        XCTAssertEqual(outbox.entries.map(\.id), [first])
+        XCTAssertEqual(outbox.entries.map(\.phase), [.saved])
+        XCTAssertEqual(outbox.notice?.text, "Saved: #1 sent back")
+        let restarted = await assertQuietRestart(storage)
+        XCTAssertEqual(restarted.answering(value).count(of: .test), 0)
+    }
+
+    func testALateReceiptAfterUndoSavesTheRestoredAnswer() async throws {
+        let (outbox, sender, storage, value, first) = try await checking()
+        outbox.record(.failed, on: value.items[0], project: "1", draft: .init(note: "Synthetic"), isOnline: true)
+        try undoNewest(outbox)
+        await sender.answer(1)
+        await eventually { outbox.entries.first?.phase == .saved }
+        XCTAssertEqual(outbox.entries.map(\.id), [first])
+        _ = await assertQuietRestart(storage)
+    }
+
+    func testALostCheckAfterUndoIsStillAskedAgainForTheReconnectThatOvertookIt() async throws {
+        let (outbox, sender, _, value, first) = try await checking()
+        outbox.record(.failed, on: value.items[0], project: "1", draft: .init(note: "Synthetic"), isOnline: true)
+        outbox.reconnected()
+        try undoNewest(outbox)
+        await sender.answer(1, .unconfirmed)
+        await sender.wait(for: 3)
+        let sent = await sender.sent
+        XCTAssertEqual(sent.map(\.requestId), [first, first, first])
+    }
+
+    func testA409ForAnOldCheckNeverLetsTheSameAnswerChosenAgainResendIt() async throws {
+        let (outbox, sender, storage, value, refused) = try await checking()
+        outbox.record(.failed, on: value.items[0], project: "1", draft: .init(note: "Synthetic"), isOnline: true)
+        outbox.flush()
+        await sender.wait(for: 3)
+        await sender.answer(2, .stale)
+        await eventually { outbox.entries.first?.phase == .stale }
+        // His approval again, while the old check of it is still out.
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.id, refused)
+        await sender.answer(1, .stale)
+        await eventually { outbox.entry(project: "1", issue: 1)?.id != refused }
+        outbox.flush()
+        await sender.wait(for: 4)
+        await sender.answer(3)
+        await eventually { outbox.entry(project: "1", issue: 1)?.phase == .saved }
+        let sent = await sender.sent
+        XCTAssertEqual(sent.map { $0.requestId == refused }, [true, true, false, false])
+        _ = await assertQuietRestart(storage)
+    }
+
     // MARK: Outbox
 
     func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
@@ -1101,6 +1245,33 @@ private actor FakeVerdictSender: FactoryVerdictSending {
         if !failures.isEmpty { throw failures.removeFirst() }
         return FactoryVerdictReceipt(
             requestId: request.requestId, verdict: request.verdict, issue: issue, project: request.project)
+    }
+}
+
+/// Holds every request until the test answers it, so late replies arrive exactly when wanted.
+private actor HeldVerdictSender: FactoryVerdictSending {
+    private(set) var sent: [FactoryVerdictRequest] = []
+    private var replies: [Int: CheckedContinuation<FactoryVerdictFailure?, Never>] = [:]
+
+    func sendVerdict(_ request: FactoryVerdictRequest, issue: Int) async throws -> FactoryVerdictReceipt {
+        let index = sent.count
+        sent.append(request)
+        if let failure = await withCheckedContinuation({ replies[index] = $0 }) { throw failure }
+        return FactoryVerdictReceipt(
+            requestId: request.requestId, verdict: request.verdict, issue: issue, project: request.project)
+    }
+
+    func wait(for requests: Int) async {
+        for _ in 0..<2_000 where replies.count + answered < requests { await Task.yield() }
+    }
+
+    private var answered = 0
+
+    /// No failure is a receipt.
+    func answer(_ index: Int, _ failure: FactoryVerdictFailure? = nil) {
+        guard let reply = replies.removeValue(forKey: index) else { return XCTFail("No request \(index)") }
+        answered += 1
+        reply.resume(returning: failure)
     }
 }
 

@@ -331,8 +331,8 @@ public final class FactoryVerdictStore {
     private var checking: Set<String> = []
     /// Sends a returning connection overtook.
     @ObservationIgnored private var overtaken: Set<String> = []
-    /// Requests the service refused for good (`409`).
-    @ObservationIgnored private var refused: Set<String> = []
+    /// What the service has finally said about a request: saved by a receipt, or refused by a `409`.
+    @ObservationIgnored private var concluded: [String: FactoryVerdictEntry.Phase] = [:]
     /// The entry each waiting answer took the place of, for Undo.
     @ObservationIgnored private var replaced: [String: FactoryVerdictEntry] = [:]
     /// What happened while a newer verdict's Undo was up.
@@ -405,7 +405,7 @@ public final class FactoryVerdictStore {
         entries = []
         drafts = [:]
         settled = []
-        refused = []
+        concluded = [:]
         replaced = [:]
         covered = nil
         notice = nil
@@ -526,19 +526,16 @@ public final class FactoryVerdictStore {
         let entry = entries.remove(at: index)
         if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
         if var before = replaced.removeValue(forKey: id), ![.holding, .sending, .saved].contains(before.phase) {
-            // As it stood: a refused answer stays refused, so Undo never makes one send by itself.
-            entries.removeAll {
-                $0.phase == .kept && ($0.id == before.id || $0.id == before.unanswered?.requestId)
+            // As it stood, with what the service has said since, so Undo never sends a closed request. Only its own
+            // copy of the words goes: words an earlier answer holds stay where he can see them.
+            entries.removeAll { $0.phase == .kept && $0.id == before.id }
+            if let answer = concluded[before.id] { before.phase = answer }
+            if let asked = before.unanswered, before.phase == .saved || concluded[asked.requestId] != nil {
+                before.unanswered = nil
             }
-            if refused.contains(before.id) { before.phase = .stale }
-            if let asked = before.unanswered, refused.contains(asked.requestId) { before.unanswered = nil }
+            // Its check may still be out, and the reply is for this answer again.
+            if sends[before.id] != nil { checking.insert(before.id) }
             entries.append(before)
-        } else if let unanswered = entry.unanswered {
-            // Undo takes back the waiting answer, never one that may already be saved. It holds its own words again.
-            entries.removeAll { $0.phase == .kept && $0.id == unanswered.requestId }
-            entries.append(.init(
-                issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered,
-                seenAt: entry.seenAt))
         }
         clearUndo(id)
         persist()
@@ -694,33 +691,46 @@ public final class FactoryVerdictStore {
             } catch {
                 phase = .unconfirmed
             }
-            self?.finish(id, phase, earlier: earlier, sentAt: sentAt, generation: generation)
+            self?.finish(entry, phase, earlier: earlier, sentAt: sentAt, generation: generation)
         }
     }
 
     private func finish(
-        _ id: String, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, sentAt: Date,
+        _ sent: FactoryVerdictEntry, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, sentAt: Date,
         generation: Int
     ) {
         guard generation == self.generation else { return }
+        let id = sent.id
         sends[id] = nil
         let askAgain = overtaken.remove(id) != nil
         let wasCheck = checking.remove(id) != nil
-        if phase == .stale { retire(id) }
-        let earlier = earlier.flatMap { refused.contains($0.requestId) ? nil : $0 }
-        guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else { return }
+        // A receipt or a `409` is the last word on a request, also after Dan has chosen again or taken that back.
+        let isFinal = phase == .saved || phase == .stale
+        if isFinal { conclude(sent, phase) }
+        let earlier = earlier.flatMap { concluded[$0.requestId] == nil ? $0 : nil }
+        let savedText = "Saved: #\(sent.issue) \(sent.request.verdict == .approved ? "approved" : "sent back")"
+        guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else {
+            // Saved although he has chosen again since, so he is told.
+            if phase == .saved {
+                show(savedText)
+                onAnswer?(sent.projectID, sentAt, true)
+            }
+            return
+        }
         switch entries[index].phase {
         case .sending: break
         // Found saved while the same answer waited again for Undo: there is nothing left to undo.
-        case .holding where wasCheck && phase == .saved:
+        case .holding where phase == .saved:
             holds.removeValue(forKey: id)?.cancel()
             clearUndo(id)
         // The request this waiting answer would repeat is refused for good, so it goes out as a new one.
-        case .holding where wasCheck && phase == .stale:
+        case .holding where phase == .stale:
             renew(index)
             return
         case .unconfirmed, .unavailable:
-            guard wasCheck else { return }
+            guard wasCheck || isFinal else { return }
+        case .refused, .noAccess:
+            guard isFinal else { return }
         default: return
         }
         entries[index].phase = phase
@@ -744,12 +754,7 @@ public final class FactoryVerdictStore {
         // Still unknown after asking again: the row already says so.
         if wasCheck && (phase == .unconfirmed || phase == .unavailable) { return }
         if phase == .saved {
-            // A receipt is proof: these words arrived, and an answer once in doubt is now his.
-            entries.removeAll {
-                $0.phase == .kept && $0.projectID == entry.projectID && $0.issue == entry.issue && $0.draft == entry.draft
-            }
-            persist()
-            show("Saved: #\(entry.issue) \(entry.request.verdict == .approved ? "approved" : "sent back")")
+            show(savedText)
             onAnswer?(entry.projectID, sentAt, true)
         } else if phase == .stale {
             show("#\(entry.issue) changed or already answered. Check it again.", isProblem: true)
@@ -764,13 +769,19 @@ public final class FactoryVerdictStore {
         }
     }
 
-    /// A `409` is final for its request: it is not remembered as possibly saved, so it is never sent or reused again.
-    private func retire(_ id: String) {
-        refused.insert(id)
-        for index in entries.indices where entries[index].unanswered?.requestId == id {
+    /// A request with a final answer is no longer possibly saved, so it is never sent or reused again. A receipt also
+    /// proves its words arrived.
+    private func conclude(_ sent: FactoryVerdictEntry, _ answer: FactoryVerdictEntry.Phase) {
+        concluded[sent.id] = answer
+        for index in entries.indices where entries[index].unanswered?.requestId == sent.id {
             // A later answer stays in doubt only if it was sent itself and has no certain reply.
-            let inDoubt = entries[index].id != id && [.sending, .unconfirmed].contains(entries[index].phase)
+            let inDoubt = entries[index].id != sent.id && [.sending, .unconfirmed].contains(entries[index].phase)
             entries[index].unanswered = inDoubt ? entries[index].request : nil
+        }
+        if answer == .saved {
+            entries.removeAll {
+                $0.phase == .kept && $0.projectID == sent.projectID && $0.issue == sent.issue && $0.draft == sent.draft
+            }
         }
         persist()
     }
