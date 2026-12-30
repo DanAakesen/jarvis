@@ -29,6 +29,12 @@ export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 const testLabel = 'awaiting-test';
 const claimLabel = 'copilotlocal';
 
+type Answer = readonly [status: number, body: object];
+const conflict: Answer = [409, { error: 'Refresh before sending a verdict', code: 'conflict' }];
+const stale: Answer = [409, { error: 'Refresh before sending a verdict', code: 'stale' }];
+const unconfirmed: Answer = [502, { error: 'Not confirmed yet. Send it again to check.', code: 'unconfirmed' }];
+const unavailable: Answer = [503, { error: 'Nothing was saved. Try again.', code: 'unavailable' }];
+
 /**
  * Writes one saved verdict to its issue, as far as that cannot reach a newer test or another developer's claim. The issue's
  * timeline orders comments and label changes, so no clock or updated time is needed:
@@ -171,6 +177,9 @@ export function registerTestVerdicts(
   });
   app.addHook('onClose', async () => { if (timer) clearInterval(timer); });
 
+  // A client that gave up waiting sends the same request again while the first is still at work: both get its answer.
+  const inFlight = new Map<string, { readonly fingerprint: string; readonly answer: Promise<Answer> }>();
+
   app.post<{ Params: { number: string }; Body: unknown }>(
     '/factory/issues/:number/verdict', { bodyLimit: 16 * 1024 }, async (request, reply) => {
       reply.header('Cache-Control', 'no-store');
@@ -180,64 +189,72 @@ export function registerTestVerdicts(
       const { body } = request;
       // Validated here, not by a route schema, which would silently drop unknown fields and coerce types.
       if (!isFactoryTestVerdictRequest(body)) return reply.code(400).send({ error: 'Invalid verdict' });
+      const send = ([status, payload]: Answer) => reply.code(status).send(payload);
       const { testVerdictStore: store, githubIssueClient: github, projectStore } = app;
       const service = overview();
-      const unavailable = () => reply.code(503).send({ error: 'Nothing was saved. Try again.', code: 'unavailable' });
-      if (!store || !github?.readTimeline || !projectStore || !service) return unavailable();
+      if (!store || !github?.readTimeline || !projectStore || !service) return send(unavailable);
 
       const submission = submissionOf(number, body);
-      const receipt: FactoryTestVerdictReceipt = {
+      const running = inFlight.get(submission.requestId);
+      if (running) return send(running.fingerprint === submission.fingerprint ? await running.answer : conflict);
+
+      const receipt: Answer = [200, {
         requestId: body.requestId, verdict: body.verdict, issue: number, project: body.project,
-      };
-      const conflict = () => reply.code(409).send({ error: 'Refresh before sending a verdict', code: 'conflict' });
-      const stale = () => reply.code(409).send({ error: 'Refresh before sending a verdict', code: 'stale' });
-      const unconfirmed = () => reply.code(502)
-        .send({ error: 'Not confirmed yet. Send it again to check.', code: 'unconfirmed' });
-      const answer = (outcome: ApplyOutcome) => outcome === 'saved' ? reply.send(receipt)
-        : outcome === 'replaced' ? stale() : outcome === 'unchanged' ? unavailable() : unconfirmed();
-      // Until the store says this request holds nothing, and again once it may, a failure cannot say nothing was saved.
-      let mayBeSaved = true;
-      try {
-        const existing = await store.get(submission.requestId);
-        mayBeSaved = existing !== null && existing.status !== 'rejected';
-        const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
-        if (existing && existing.status !== 'rejected') {
-          if (existing.fingerprint !== submission.fingerprint) return conflict();
-          if (existing.status === 'done') return reply.send(receipt);
-          if (!project) return unconfirmed();
-          return answer(await finish(app, { store, github, service }, project, existing, false, request.id));
-        }
-        if (!project) return reply.code(404).send({ error: 'Project not found' });
+      } satisfies FactoryTestVerdictReceipt];
+      const answerOf = (outcome: ApplyOutcome) => outcome === 'saved' ? receipt
+        : outcome === 'replaced' ? stale : outcome === 'unchanged' ? unavailable : unconfirmed;
+      const decide = async (): Promise<Answer> => {
+        // Until the store says this request holds nothing, and again once it may, a failure cannot say nothing was saved.
+        let mayBeSaved = true;
+        try {
+          const existing = await store.get(submission.requestId);
+          mayBeSaved = existing !== null && existing.status !== 'rejected';
+          const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
+          if (existing && existing.status !== 'rejected') {
+            if (existing.fingerprint !== submission.fingerprint) return conflict;
+            if (existing.status === 'done') return receipt;
+            if (!project) return unconfirmed;
+            return answerOf(await finish(app, { store, github, service }, project, existing, false, request.id));
+          }
+          if (!project) return [404, { error: 'Project not found' }];
 
-        const issue = await github.readIssue(project.repo, number);
-        if (!issue || issue.isPullRequest) return reply.code(404).send({ error: 'Issue not found' });
-        if (!awaitsDanTest(issue)) return stale();
-        // Rebuilt for this request, so a verdict sent late meets what is delivered now.
-        service.invalidate(project.id);
-        const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === number);
-        if (item?.stale) return unavailable();
-        const note = parseTestNote(await github.readComments(project.repo, number), project.repo.split('/')[0]!);
-        if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
+          const issue = await github.readIssue(project.repo, number);
+          if (!issue || issue.isPullRequest) return [404, { error: 'Issue not found' }];
+          if (!awaitsDanTest(issue)) return stale;
+          // Rebuilt for this request, so a verdict sent late meets what is delivered now.
           service.invalidate(project.id);
-          return stale();
-        }
+          const item = (await service.detailed(project)).items.find((entry) => entry.issue.number === number);
+          if (item?.stale) return unavailable;
+          const note = parseTestNote(await github.readComments(project.repo, number), project.repo.split('/')[0]!);
+          if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
+            service.invalidate(project.id);
+            return stale;
+          }
 
-        if (existing) await store.discard(existing.requestId);
-        const record: TestVerdictRecord = {
-          ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
-          build: note.build ?? null,
-        };
-        // A claim whose answer is lost may still have been committed.
-        mayBeSaved = true;
-        const claimed = await store.claim(record);
-        if (claimed === 'conflict') return conflict();
-        const stored = await store.get(record.requestId);
-        if (!stored || stored.fingerprint !== record.fingerprint) return conflict();
-        if (stored.status === 'done') return reply.send(receipt);
-        return answer(await finish(app, { store, github, service }, project, stored, claimed === 'claimed', request.id));
-      } catch {
-        request.log.warn({ reqId: request.id, route: request.routeOptions.url }, 'factory.test_verdict_failed');
-        return mayBeSaved ? unconfirmed() : unavailable();
+          if (existing) await store.discard(existing.requestId);
+          const record: TestVerdictRecord = {
+            ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
+            build: note.build ?? null,
+          };
+          // A claim whose answer is lost may still have been committed.
+          mayBeSaved = true;
+          const claimed = await store.claim(record);
+          if (claimed === 'conflict') return conflict;
+          const stored = await store.get(record.requestId);
+          if (!stored || stored.fingerprint !== record.fingerprint) return conflict;
+          if (stored.status === 'done') return receipt;
+          return answerOf(await finish(app, { store, github, service }, project, stored, claimed === 'claimed', request.id));
+        } catch {
+          request.log.warn({ reqId: request.id, route: request.routeOptions.url }, 'factory.test_verdict_failed');
+          return mayBeSaved ? unconfirmed : unavailable;
+        }
+      };
+      const answer = decide();
+      inFlight.set(submission.requestId, { fingerprint: submission.fingerprint, answer });
+      try {
+        return send(await answer);
+      } finally {
+        inFlight.delete(submission.requestId);
       }
     });
 }

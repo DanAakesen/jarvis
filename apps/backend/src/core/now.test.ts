@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isNowSseEvent, type JarvisActivityEvent, type WorkspaceSnapshot } from '@jarvis/contracts';
 import { createEventHub } from './event-hub.js';
 import { UiNavigationBroker } from '../ui-navigation/index.js';
-import { registerNowRoutes, type NowFeedUpdate } from './now.js';
+import { boardFrameWindowMs, coalesceBoardFrames, registerNowRoutes, type NowFeedUpdate } from './now.js';
 import { registerWorkspaceCommandRoutes, WorkspaceCommandBroker } from './workspace-commands.js';
 import { createTrustedCalendarAvailability } from './workspace-control-v2.js';
 import { windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
@@ -92,6 +92,29 @@ function openSse(baseUrl: string, path: string, headers: Record<string, string> 
     req.end();
   });
 }
+
+describe('GET /now/events board frames', () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('sends a burst of changes as one frame now and the latest one after the window', () => {
+    vi.useFakeTimers();
+    const sent: string[] = [];
+    const frames = coalesceBoardFrames((projectId, version) => { sent.push(`${projectId}:${version}`); });
+    // Each webhook of a CI run is one change; every frame makes the phone read the board and overview again.
+    for (let version = 1; version <= 20; version += 1) frames.push('2', version);
+    frames.push('3', 1);
+    expect(sent).toEqual(['2:1', '3:1']);
+    vi.advanceTimersByTime(boardFrameWindowMs);
+    expect(sent).toEqual(['2:1', '3:1', '2:20']);
+    vi.advanceTimersByTime(boardFrameWindowMs);
+    frames.push('2', 21);
+    frames.push('2', 22);
+    expect(sent).toEqual(['2:1', '3:1', '2:20', '2:21']);
+    frames.stop();
+    vi.advanceTimersByTime(boardFrameWindowMs);
+    expect(sent).toHaveLength(4);
+  });
+});
 
 describe('GET /now/events workspace-ready handshake (#2563)', () => {
   const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';

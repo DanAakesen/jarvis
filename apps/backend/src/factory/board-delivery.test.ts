@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import type { FastifyRequest } from 'fastify';
 import { expect, it, vi } from 'vitest';
-import { isFactoryBoard } from '@jarvis/contracts';
-import { createFactoryBoard, createGitHubFactoryBoardReader } from './board.js';
+import { isFactoryBoard, type FactoryBoard } from '@jarvis/contracts';
+import { createFactoryBoard, createGitHubFactoryBoardReader, FactoryBoardCache } from './board.js';
 import { evaluateDeployNeed } from './deploy-need.js';
 import { pullRequestTools } from './pull-request-tools.js';
 import { workStatusReadout } from './work-status-readout.js';
@@ -57,6 +57,52 @@ it('never answers that no deployment was needed when a Deploy trigger cannot be 
   }
   expect(evaluateDeployNeed(['on:\n  push:\n    branches: [main]\n'], ['docs/runbook.md'], 'main')).toBe('needed');
   expect(evaluateDeployNeed(['on:\n  workflow_dispatch:\n'], ['docs/runbook.md'], 'main')).toBe('unknown');
+});
+
+it('parses each pull request body once, however many issues the board holds', () => {
+  const issues = Array.from({ length: 300 }, (_, index) => ({
+    number: index + 1, url: `https://github.com/acme/app/issues/${index + 1}`, title: 'Issue', taskCode: null, labels: [],
+    worker: null, state: 'open' as const, updatedAt: '2026-01-01T00:00:00.000Z', closedAt: null,
+    blockedBy: [], blockedByCount: 0, body: null,
+  }));
+  const pullRequests = [7, 8].map((number) => ({
+    number, body: `Closes #${number}`, url: `https://github.com/acme/app/pull/${number}`, draft: false,
+  }));
+  const matchAll = vi.spyOn(String.prototype, 'matchAll');
+  const board = createFactoryBoard('1', 'acme/app', { issues, pullRequests }, [], []);
+  const parses = matchAll.mock.calls.length;
+  matchAll.mockRestore();
+  expect(board.columns.flatMap((column) => column.cards).filter((card) => card.pr)).toHaveLength(2);
+  // One per body, and once more for each issue a pull request closes.
+  expect(parses).toBeLessThanOrEqual(4);
+});
+
+it('gives requests that came before a change the running load, and later ones a single newer load', async () => {
+  const cache = new FactoryBoardCache();
+  const finish: ((fetchedAt: string) => void)[] = [];
+  const load = vi.fn(() => new Promise<FactoryBoard>((resolve) => {
+    finish.push((fetchedAt) => resolve({ project: { id: '2', repo: 'acme/app' }, fetchedAt, stale: false, columns: [] }));
+  }));
+  const answers = async (reads: ReturnType<FactoryBoardCache['get']>[]) =>
+    (await Promise.all(reads)).map(({ board, stale }) => [board.fetchedAt, stale]);
+
+  const early = [cache.get('2', load), cache.get('2', load)];
+  cache.invalidate('2');
+  const late = [cache.get('2', load), cache.get('2', load), cache.get('2', load)];
+  cache.invalidate('2');
+  expect(load).toHaveBeenCalledTimes(1);
+  finish[0]!('first');
+  expect(await answers(early)).toEqual([['first', false], ['first', false]]);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  // Webhooks keep coming during a CI run; the waiting requests are not sent round again.
+  cache.invalidate('2');
+  finish[1]!('second');
+  expect(await answers(late)).toEqual([['second', false], ['second', false], ['second', false]]);
+  expect(load).toHaveBeenCalledTimes(2);
+  const next = cache.get('2', load);
+  expect(load).toHaveBeenCalledTimes(3);
+  finish[2]!('third');
+  expect((await next).board.fetchedAt).toBe('third');
 });
 
 it('keeps required checks pending and reports rules, review, and live queue evidence for the PR head', async () => {

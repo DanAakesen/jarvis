@@ -51,6 +51,8 @@ const maxRepositoryResponseBytes = 1024 * 1024;
 const maxInstallationRepositories = 10_000;
 export const repositoryCacheTtlMs = 5 * 60 * 1000;
 const installationPermissionsCacheTtlMs = 5 * 60 * 1000;
+/** Every installation token handed out has at least this long left, whether just minted or reused. */
+const minTokenLifetimeMs = 50 * 60 * 1000;
 
 export class GitHubAppRequestError extends Error {
   constructor(readonly status: number) {
@@ -144,7 +146,7 @@ function createAppJwt(appId: string, privateKey: string, now: () => number): Pro
     .sign(createPrivateKey(privateKey));
 }
 
-function validInstallationToken(value: unknown, now: () => number): string {
+function validInstallationToken(value: unknown, now: () => number): { readonly token: string; readonly expiresAt: number } {
   const token = object(value);
   const expiresAt = typeof token?.expires_at === 'string' ? Date.parse(token.expires_at) : Number.NaN;
   const lifetime = expiresAt - now();
@@ -155,10 +157,10 @@ function validInstallationToken(value: unknown, now: () => number): string {
     })) {
     throw new GitHubAppResponseError('invalid_response', 'GitHub installation token response is invalid');
   }
-  if (!Number.isFinite(expiresAt) || lifetime < 50 * 60 * 1000 || lifetime > 65 * 60 * 1000) {
+  if (!Number.isFinite(expiresAt) || lifetime < minTokenLifetimeMs || lifetime > 65 * 60 * 1000) {
     throw new GitHubAppResponseError('invalid_token_lifetime', 'GitHub installation token response is invalid');
   }
-  return token.token;
+  return { token: token.token, expiresAt };
 }
 
 async function findInstallation(
@@ -238,7 +240,7 @@ async function createInstallationToken(
       appToken,
       { permissions: { contents: 'read' } },
     );
-    return validInstallationToken(value, now);
+    return validInstallationToken(value, now).token;
   }, now, onTokenMint, scopeKey);
 }
 
@@ -309,6 +311,9 @@ export function createGitHubAppTokenIssuer({
   now = Date.now,
   onTokenMint,
 }: GitHubAppTokenIssuerOptions): GitHubAppTokenIssuer {
+  const tokens = new Map<string, { readonly token: string; readonly expiresAt: number }>();
+  const pendingTokens = new Map<string, Promise<string>>();
+  // Minting costs a Key Vault read, two GitHub calls and a locked SQL status write, so a token is reused while it lasts.
   const issue = async (repository: string, permissions: Record<string, 'read' | 'write'>): Promise<string> => {
     if (!validRepositoryName(repository)) {
       throw new Error('GitHub repository is invalid');
@@ -316,8 +321,12 @@ export function createGitHubAppTokenIssuer({
     const [owner, name] = repository.split('/');
     if (!owner || !name) throw new Error('GitHub repository is invalid');
     const scopeKey = mintScopeKey('repository', repository, permissions);
+    const reusable = tokens.get(scopeKey);
+    if (reusable && reusable.expiresAt - now() >= minTokenLifetimeMs) return reusable.token;
+    const minting = pendingTokens.get(scopeKey);
+    if (minting) return minting;
 
-    return trackTokenMint(async () => {
+    const mint = trackTokenMint(async () => {
       const appToken = await createAppJwt(appId, await getPrivateKey(), now);
 
       const installation = object(await requestJson(
@@ -355,8 +364,12 @@ export function createGitHubAppTokenIssuer({
           }
         }
       }
-      return validInstallationToken(token, now);
-    }, now, onTokenMint, scopeKey);
+      const minted = validInstallationToken(token, now);
+      tokens.set(scopeKey, minted);
+      return minted.token;
+    }, now, onTokenMint, scopeKey).finally(() => { pendingTokens.delete(scopeKey); });
+    pendingTokens.set(scopeKey, mint);
+    return mint;
   };
 
   const permissionCache = new Map<string, {

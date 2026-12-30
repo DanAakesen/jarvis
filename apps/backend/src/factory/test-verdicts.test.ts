@@ -513,6 +513,42 @@ describe('Factory test verdict', () => {
     expect((await send(2858, body)).statusCode).toBe(200);
   });
 
+  it('gives a retry that arrives while the send still runs its answer, and keeps the next approval moving', async () => {
+    const repository = synapse();
+    repository.add(1, ['awaiting-test']);
+    repository.say(1, 'Try: Open it.');
+    const { item, send, read } = await factory(repository);
+    const body = request((await item(2858)).test!.revision);
+    const next = request((await item(1)).test!.revision, { verdict: 'approved', reasons: [] });
+    let release!: () => void;
+    const slow = new Promise<void>((resolve) => { release = resolve; });
+    let held = false;
+    const createComment = repository.client.createComment;
+    repository.client.createComment = async (...args) => {
+      if (args[1] === 2858) {
+        held = true;
+        await slow;
+      }
+      return createComment(...args);
+    };
+    const boardReads = vi.spyOn(repository.reader, 'read');
+
+    const first = send(2858, body).then((response) => response);
+    await vi.waitFor(() => expect(held).toBe(true));
+    const reads = boardReads.mock.calls.length;
+    const retry = send(2858, body).then((response) => response);
+    expect((await send(2858, { ...body, reasons: ['crashes'] })).json()).toMatchObject({ code: 'conflict' });
+    expect(boardReads).toHaveBeenCalledTimes(reads);
+    expect((await send(1, next)).statusCode).toBe(200);
+    release();
+    const answers = await Promise.all([first, retry]);
+
+    expect(answers.map((answer) => answer.statusCode)).toEqual([200, 200]);
+    expect(answers[1]!.json()).toEqual(answers[0]!.json());
+    expect(repository.writes.filter((write) => write.startsWith('comment'))).toEqual(['comment #1', 'comment #2858']);
+    expect((await read()).items.filter((entry) => entry.awaitingTest)).toEqual([]);
+  });
+
   it('counts a test on every device it needs, only for a reader that asks', async () => {
     const repository = github();
     repository.add(1, ['awaiting-test', 'area:iphone', 'area:watch', 'area:chat']);
