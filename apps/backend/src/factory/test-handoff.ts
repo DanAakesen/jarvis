@@ -1,8 +1,8 @@
 /** How a test is described, versioned and answered between Factory Overview and the issue it belongs to. */
 import { createHash } from 'node:crypto';
 import {
-  factoryTestDeviceKeys, type FactoryOverviewRollout, type FactoryTestDeviceCounts, type FactoryTestReason,
-  type FactoryTestVerdict,
+  factoryTestDeviceKeys, factoryTestDeviceOf, type FactoryOverviewRollout, type FactoryTestDeviceCounts,
+  type FactoryTestReason, type FactoryTestVerdict,
 } from '@jarvis/contracts';
 import { testApprovedLabel, testFailedLabel } from './board.js';
 
@@ -76,12 +76,6 @@ export function testRevision(test: {
     shortHash([test.repository.toLowerCase(), test.issue, test.round, merge, test.pr, noteTag(test.note)], 32);
 }
 
-export function deviceOf(area: string | undefined): keyof FactoryTestDeviceCounts {
-  if (area === 'iphone' || area === 'ios') return 'iphone';
-  if (area === 'watch' || area === 'watchos') return 'watch';
-  return area === 'windows' || area === 'backend' ? area : 'other';
-}
-
 const deviceLabel = /^area:\s*(iphone|ios|windows|watch|watchos|backend|other)$/iu;
 
 /**
@@ -91,9 +85,9 @@ const deviceLabel = /^area:\s*(iphone|ios|windows|watch|watchos|backend|other)$/
 export function testDeviceKeysOf(labels: readonly string[], area: string | undefined): (keyof FactoryTestDeviceCounts)[] {
   const named = new Set(labels.flatMap((label) => {
     const name = deviceLabel.exec(label.trim())?.[1];
-    return name ? [deviceOf(name.toLowerCase())] : [];
+    return name ? [factoryTestDeviceOf(name.toLowerCase())] : [];
   }));
-  return named.size > 0 ? factoryTestDeviceKeys.filter((key) => named.has(key)) : [deviceOf(area)];
+  return named.size > 0 ? factoryTestDeviceKeys.filter((key) => named.has(key)) : [factoryTestDeviceOf(area)];
 }
 
 /** What an approved, still open issue is waiting for. Nothing reads as done before it is closed. */

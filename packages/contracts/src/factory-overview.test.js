@@ -104,17 +104,19 @@ test('verdict detail must agree with the counts and sit on the right items', () 
 });
 
 test('a test counts on each of its devices only when it says which', () => {
-  const testing = (number, testDeviceKeys) => item(number, {
-    tone: 'needs_dan', action: 'Try it', awaitingTest: true, ...(testDeviceKeys && { testDeviceKeys }),
+  const testing = (number, testDeviceKeys, area = 'ios') => item(number, {
+    tone: 'needs_dan', action: 'Try it', awaitingTest: true, area: { name: area, source: 'label' },
+    ...(testDeviceKeys && { testDeviceKeys }),
   });
   const counts = { needsDan: 2, awaitingTest: 2, working: 0, queued: 0, done: 0, total: 2 };
   const view = (items, totals, extra = {}) =>
     overview(items, { counts, testDevices: { ...devices, ...totals }, workingStages: stages, ...extra });
   const shared = [testing(1, ['iphone', 'watch']), testing(2, ['watch'])];
   assert.equal(isFactoryOverview(view(shared, { iphone: 1, watch: 2 })), true);
-  assert.equal(isFactoryOverview(view([testing(1), testing(2)], { iphone: 1, watch: 1 })), true);
+  assert.equal(isFactoryOverview(view([testing(1), testing(2, undefined, 'watch')], { iphone: 1, watch: 1 })), true);
   for (const [items, totals] of [
-    [[testing(1), testing(2)], { iphone: 1, watch: 2 }],
+    [[testing(1), testing(2, undefined, 'watch')], { iphone: 1, watch: 2 }],
+    [[testing(1), testing(2, undefined, 'watch')], { iphone: 1, windows: 1 }],
     [shared, { iphone: 1, watch: 1 }],
     [shared, { iphone: 1, watch: 2, windows: 1 }],
     [[testing(1, ['iphone', 'watch']), testing(2)], { iphone: 1, watch: 2 }],
@@ -131,6 +133,28 @@ test('a test counts on each of its devices only when it says which', () => {
   const cut = { counts: { ...counts, needsDan: 3, awaitingTest: 3, total: 3 }, truncated: true };
   assert.equal(isFactoryOverview(view(shared, { iphone: 2, watch: 3 }, cut)), true);
   assert.equal(isFactoryOverview(view(shared, { iphone: 4, watch: 3 }, cut)), false);
+});
+
+test('a cut list never claims more for a device than its listed and unlisted tests allow', () => {
+  const testing = (number, area, testDeviceKeys) => item(number, {
+    tone: 'needs_dan', action: 'Try it', awaitingTest: true, area: { name: area, source: 'label' },
+    ...(testDeviceKeys && { testDeviceKeys }),
+  });
+  // Four tests, three listed and on iPhone and Watch only.
+  const counts = { needsDan: 4, awaitingTest: 4, working: 0, queued: 0, done: 0, total: 4 };
+  const cut = (items, totals) => isFactoryOverview(overview(items, {
+    counts, truncated: true, testDevices: { ...devices, ...totals }, workingStages: stages,
+  }));
+  const legacy = [testing(1, 'iphone'), testing(2, 'watchos'), testing(3, 'ios')];
+  assert.equal(cut(legacy, { iphone: 2, watch: 1, windows: 1 }), true);
+  assert.equal(cut(legacy, { windows: 4 }), false);
+  assert.equal(cut(legacy, { iphone: 1, watch: 1, windows: 1, backend: 1 }), false);
+  const keyed = [testing(1, 'iphone', ['iphone', 'watch']), testing(2, 'watch', ['watch']), testing(3, 'ios', ['iphone'])];
+  assert.equal(cut(keyed, { iphone: 2, watch: 2, windows: 1 }), true);
+  assert.equal(cut(keyed, { iphone: 3, watch: 3 }), true);
+  assert.equal(cut(keyed, { iphone: 2, watch: 2, windows: 4 }), false);
+  assert.equal(cut(keyed, { iphone: 2, watch: 2, windows: 2 }), false);
+  assert.equal(cut(keyed, { iphone: 2, watch: 2 }), false);
 });
 
 test('a verdict names one tested revision; a failed one says why and an approved one says nothing more', () => {

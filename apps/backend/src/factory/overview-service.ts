@@ -134,12 +134,14 @@ function boardSignature(board: FactoryBoard): Map<number, string> {
 }
 
 /** What a client would see change: used to announce a reconcile only when it found something new. */
-function changeSignature(overview: FactoryOverview): string {
-  return JSON.stringify(overview.items.map((item) => [
+function changeSignature({ detailed, byDevice }: Built): string {
+  // Totals are counted before the list is cut, so they can move when no listed item does.
+  const totals = [byDevice.counts, byDevice.testDevices, detailed.testDevices, byDevice.workingStages, byDevice.workingFailing];
+  return JSON.stringify([totals, byDevice.items.map((item) => [
     item.issue.number, item.tone, item.headline, item.steps.map((step) => step.state), item.rollout?.status ?? null, item.stale,
     item.test?.revision ?? null, item.testVerdict ?? null, item.pr?.number ?? null, item.pr?.checks ?? null,
     item.testDeviceKeys ?? null,
-  ]));
+  ])]);
 }
 
 const checkStates = { passed: 'passing', failed: 'failing', pending: 'pending' } as const;
@@ -585,7 +587,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.snapshot = {
         overview, detailed, byDevice, input, weighed, builtAt: now, generation,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null || !setAside,
-        boardSignature: signature, changeSignature: changeSignature(byDevice),
+        boardSignature: signature, changeSignature: changeSignature(built),
       };
       deps.log?.info({
         projectId: project.id, reason, items: overview.counts.total, needsDan: overview.counts.needsDan,

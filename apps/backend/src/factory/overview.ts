@@ -1,8 +1,8 @@
 import {
-  factoryTestDeviceKeys, factoryWorkingStageKeys, type BoardCard, type FactoryBoard, type FactoryOverview,
-  type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout, type FactoryOverviewStep,
-  type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestDeviceCounts, type FactoryTestVerdict,
-  type FactoryWorkingStageCounts,
+  factoryTestDeviceKeys, factoryTestDeviceOf, factoryWorkingStageKeys, type BoardCard, type FactoryBoard,
+  type FactoryOverview, type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout,
+  type FactoryOverviewStep, type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestDeviceCounts,
+  type FactoryTestVerdict, type FactoryWorkingStageCounts,
 } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
@@ -14,7 +14,7 @@ import {
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
 import {
-  approvedHeadline, deviceOf, failedTestHeadline, testDeviceKeysOf, testRevision, type TestNote,
+  approvedHeadline, failedTestHeadline, testDeviceKeysOf, testRevision, type TestNote,
 } from './test-handoff.js';
 
 export const overviewDoneWindowMs = 48 * 60 * 60 * 1000;
@@ -601,7 +601,8 @@ function stageOf(steps: readonly FactoryOverviewStep[]): keyof FactoryWorkingSta
 
 /** Counted over every item, before the list is cut. */
 function totalsOf(items: readonly FactoryOverviewItem[]) {
-  const testDevices = countDevices(items.filter((item) => item.awaitingTest).map((item) => [deviceOf(item.area?.name)]));
+  const testDevices = countDevices(
+    items.filter((item) => item.awaitingTest).map((item) => [factoryTestDeviceOf(item.area?.name)]));
   const workingStages = Object.fromEntries(factoryWorkingStageKeys.map((key) => [key, 0])) as FactoryWorkingStageCounts;
   const workingFailing = { ...workingStages };
   for (const item of items) {

@@ -2025,6 +2025,7 @@ export type FactoryTestVerdict = typeof factoryTestVerdicts[number];
 export type FactoryTestReason = typeof factoryTestReasons[number];
 export type FactoryTestDeviceKey = typeof factoryTestDeviceKeys[number];
 export type FactoryTestDeviceCounts = Record<FactoryTestDeviceKey, number>;
+export function factoryTestDeviceOf(area: string | undefined): FactoryTestDeviceKey;
 export type FactoryWorkingStageCounts = Record<typeof factoryWorkingStageKeys[number], number>;
 export interface FactoryTestVerdictRequest {
   project: string;

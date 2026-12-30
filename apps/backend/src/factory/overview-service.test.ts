@@ -196,6 +196,34 @@ describe('Factory overview service', () => {
     expect(h.announce).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['a test beyond the cut gains Watch', [['area:windows']], [['area:windows', 'area:watch']]],
+    [
+      'only the totals of a reader without device keys move',
+      [['area:iphone', 'area:windows'], ['area:watch']], [['area:iphone'], ['area:watch', 'area:windows']],
+    ],
+  ])('announces a missed change of totals when no listed item changes: %s', async (_name, before, after) => {
+    const h = harness();
+    const listed = Array.from({ length: 150 }, (_, index) => issue(index + 1, { labels: ['awaiting-test', 'area:backend'] }));
+    // Low priority keeps these out of the cut list.
+    const cut = (devices: string[][]) => devices.map((labels, index) =>
+      issue(200 + index, { labels: ['awaiting-test', 'priority:low', ...labels] }));
+    const totals = async () => [
+      (await h.service.detailed(project)).testDevices, (await h.service.detailed(project, true)).testDevices,
+    ];
+    h.world.issues = [...listed, ...cut(before)];
+    await h.service.reconcile();
+    const was = await totals();
+
+    h.world.issues = [...listed, ...cut(after)];
+    await h.service.reconcile();
+    expect(await totals()).not.toEqual(was);
+    expect((await h.service.detailed(project)).items.every((entry) => entry.issue.number <= 150)).toBe(true);
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+  });
+
   it('does not call a change missed when an event arrived for it, and skips inactive projects', async () => {
     const h = harness();
     await h.service.get(project);

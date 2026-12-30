@@ -2808,21 +2808,32 @@ function isCountRecord(value, keys) {
 
 const sumOf = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
 
+/** The device a single area stands for: where a test without `testDeviceKeys` is counted. */
+export function factoryTestDeviceOf(area) {
+  if (area === 'iphone' || area === 'ios') return 'iphone';
+  if (area === 'watch' || area === 'watchos') return 'watch';
+  return area === 'windows' || area === 'backend' ? area : 'other';
+}
+
 /**
- * Totals by device, counted before the list is cut. Without `testDeviceKeys` a test has one device, so they add up to the
- * tests; with them it counts on each of its devices.
+ * Totals by device, counted before the list is cut. A listed test counts on its `testDeviceKeys`, else on the one device
+ * of its area; only the tests the cut left out may add more.
  */
-function isOverviewTestDevices({ testDevices, items, counts, truncated }) {
+function isOverviewTestDevices({ testDevices, items, counts }) {
   if (testDevices === undefined) return items.every((item) => item.testDeviceKeys === undefined);
   if (!isCountRecord(testDevices, factoryTestDeviceKeys)) return false;
   const total = counts.awaitingTest ?? 0;
   const tests = items.filter((item) => item.awaitingTest);
   const keyed = tests.filter((item) => item.testDeviceKeys !== undefined);
-  // A cut list that shows no test does not say which of the two kinds of totals these are.
-  if (keyed.length === 0 && (tests.length > 0 || !truncated)) return sumOf(testDevices) === total;
-  return keyed.length === tests.length && sumOf(testDevices) >= total && factoryTestDeviceKeys.every((key) => {
-    const listed = keyed.filter((item) => item.testDeviceKeys.includes(key)).length;
-    return testDevices[key] <= total && (truncated ? testDevices[key] >= listed : testDevices[key] === listed);
+  if (keyed.length !== 0 && keyed.length !== tests.length) return false;
+  const listed = tests.flatMap((item) => item.testDeviceKeys ?? [factoryTestDeviceOf(item.area?.name)]);
+  const unlisted = total - tests.length;
+  // Without keys every test is on one device. A cut list that shows no test does not say which kind of totals these are.
+  const singles = tests.length > 0 && keyed.length === 0;
+  if (singles ? sumOf(testDevices) !== total : sumOf(testDevices) < listed.length + unlisted) return false;
+  return factoryTestDeviceKeys.every((key) => {
+    const shown = listed.filter((entry) => entry === key).length;
+    return testDevices[key] >= shown && testDevices[key] <= shown + unlisted;
   });
 }
 
