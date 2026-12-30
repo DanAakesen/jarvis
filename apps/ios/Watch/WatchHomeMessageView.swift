@@ -30,6 +30,12 @@ struct WatchHomeMessageView: View {
                 .padding(.horizontal, WatchDesignMetrics.pagePadding)
                 .padding(.bottom, WatchDesignMetrics.pagePadding)
             }
+            // Its eye, or the iPhone's, just marked the message on screen: move to the next unread one.
+            .onChange(of: message(shown)) { old, new in
+                if let old, let new, old.ref == new.ref, !old.isSeen, new.isSeen {
+                    opened = connection.dashboard?.homeBriefing?.messages(at: context.date).first?.ref
+                }
+            }
         }
         .background(WatchColor.ground)
         .navigationTitle("Home message")
@@ -41,6 +47,13 @@ struct WatchHomeMessageView: View {
     private func resolvedPage(now: Date) -> WatchHomeMessagePage {
         guard !connection.isSignedOut, let briefing = connection.dashboard?.homeBriefing else { return .notCurrent }
         return briefing.page(opened: opened, now: now)
+    }
+
+    private func message(_ page: WatchHomeMessagePage) -> WatchHomeMessage? {
+        switch page {
+        case .current(let message), .revised(let message): message
+        case .gone, .empty, .allSeen, .notCurrent: nil
+        }
     }
 
     private func pin() {
@@ -65,6 +78,8 @@ struct WatchHomeMessageView: View {
             }
         case .empty:
             WatchStateView.empty("No message right now", message: "Nothing in your Home briefing is current.", icon: .sunrise)
+        case .allSeen:
+            WatchStateView.empty("All caught up", message: "You have seen every message.", icon: .checkmarkCircleFill)
         case .notCurrent:
             WatchStateView.empty("Not current", message: "Open Jarvis on your iPhone to refresh your briefing.", icon: .clock)
         }
@@ -120,8 +135,8 @@ struct WatchBriefingCards: View {
                     .scrollIndicators(.hidden)
                     if messages.count > 1 { dots(messages) }
                 }
-                .onAppear { keepSelection(messages) }
-                .onChange(of: messages.map(\.ref.id)) { _, _ in keepSelection(messages) }
+                .onAppear { keepSelection(messages.map(\.ref.id), previous: []) }
+                .onChange(of: messages.map(\.ref.id)) { old, new in keepSelection(new, previous: old) }
             }
         }
     }
@@ -131,8 +146,11 @@ struct WatchBriefingCards: View {
         return connection.dashboard?.homeBriefing?.messages(at: now) ?? []
     }
 
-    private func keepSelection(_ messages: [WatchHomeMessage]) {
-        if !messages.contains(where: { $0.ref.id == selection }) { selection = messages.first?.ref.id }
+    /// A card that left (seen, expired) hands over to the one that took its place, else the one before.
+    private func keepSelection(_ ids: [String], previous: [String]) {
+        guard !ids.isEmpty, !ids.contains(where: { $0 == selection }) else { return }
+        let index = selection.flatMap { previous.firstIndex(of: $0) } ?? 0
+        selection = ids[min(index, ids.count - 1)]
     }
 
     private func card(_ message: WatchHomeMessage) -> some View {

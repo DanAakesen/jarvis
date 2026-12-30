@@ -52,26 +52,30 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
     }
 
     /// What the page behind a tap on the glance shows at `now`. `opened` is the message the glance showed when it was
-    /// tapped; nil follows the first live message. The same trust rule as `message(at:)` applies, so the page never
+    /// tapped; nil follows the first unread message. The same trust rule as `message(at:)` applies, so the page never
     /// shows text the glance would not, and it is worked out again from this copy each time the copy or the clock
     /// changes: a message that was replaced, dismissed or expired while the page is open is never shown as current.
+    /// One Dan has seen is still there, so a page opened on it shows it as seen, never as gone.
     public func page(opened: JarvisHomeBriefingRef?, now: Date) -> WatchHomeMessagePage {
-        switch JarvisHomeBriefingWidgetData.resolve(section, now: now) {
-        case .empty:
-            return opened == nil ? .empty : .gone(current: nil)
-        case .content:
+        let state = JarvisHomeBriefingWidgetData.resolve(section, now: now)
+        switch state {
+        case .empty, .content(_, isStale: false):
             let live = messages(at: now)
-            guard !live.isEmpty else { return .notCurrent }
-            guard let opened else { return .current(live[0]) }
-            guard let match = live.first(where: { $0.ref.id == opened.id }) else { return .gone(current: live[0]) }
-            return match.ref.revision == opened.revision ? .current(match) : .revised(match)
-        case .loading, .error, .offline:
+            let seen = section.value?.unexpired(at: now).filter { $0.seen == true }.map(message) ?? []
+            if let opened, let match = (live + seen).first(where: { $0.ref.id == opened.id }) {
+                return match.ref.revision == opened.revision ? .current(match) : .revised(match)
+            }
+            if let first = live.first { return opened == nil ? .current(first) : .gone(current: first) }
+            if case .content = state, section.value?.isCaughtUp(at: now) != true { return .notCurrent }
+            if opened != nil { return .gone(current: nil) }
+            return section.value?.isCaughtUp(at: now) == true ? .allSeen : .empty
+        case .content, .loading, .error, .offline:
             return .notCurrent
         }
     }
 
-    /// Every live message in the server's order, for the session's swipeable card. None from a read that failed or is
-    /// overdue. An entry with no visible headline is not a message, as on the glance.
+    /// Every unread message still live, in the server's order, for the session's swipeable card. None from a read that
+    /// failed or is overdue. An entry with no visible headline is not a message, as on the glance.
     public func messages(at now: Date) -> [WatchHomeMessage] {
         guard case .content(let data, let isStale) = JarvisHomeBriefingWidgetData.resolve(section, now: now),
               !isStale else { return [] }
@@ -84,7 +88,7 @@ public struct WatchHomeBriefing: Codable, Equatable, Sendable {
         return WatchHomeMessage(
             ref: entry.ref, headline: entry.headline.trimmingCharacters(in: .whitespacesAndNewlines),
             highlights: entry.highlights, body: text?.isEmpty == false ? text : nil, expiresAt: entry.expiresAt,
-            isSeen: body?.seen == true)
+            isSeen: entry.seen == true || body?.seen == true)
     }
 
     /// What to queue to the iPhone when Dan marks this message as seen; nil from a copy that names no sign-in.
@@ -175,6 +179,8 @@ public enum WatchHomeMessagePage: Equatable, Sendable {
     case gone(current: WatchHomeMessage?)
     /// The server confirmed that the briefing has nothing live.
     case empty
+    /// Messages are still live and Dan has seen them all.
+    case allSeen
     /// Not read yet, or a failed or overdue read: nothing is claimed about the briefing.
     case notCurrent
 }

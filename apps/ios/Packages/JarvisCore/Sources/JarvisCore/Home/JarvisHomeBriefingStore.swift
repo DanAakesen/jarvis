@@ -125,6 +125,8 @@ public final class JarvisHomeBriefingStore {
     /// What the card draws.
     public enum Phase: Equatable, Sendable {
         case loading, ready
+        /// Messages are still true and Dan has marked every one of them seen.
+        case caughtUp
         /// The server itself said, in a read that is not overdue, that it has nothing for Home.
         case empty
         /// No message is live and the server has not confirmed that none is coming: the last one expired here, or the
@@ -141,8 +143,10 @@ public final class JarvisHomeBriefingStore {
     /// A read that answers this soon after Home appears is part of arriving.
     static let arrivalWindow: TimeInterval = 1
 
-    /// Live messages in the order the server sent them.
+    /// Live messages in the order the server sent them, seen ones included.
     public private(set) var items: [JarvisHomeBriefingItem] = []
+    /// A seen message Dan opened by name (a Lock Screen tap). Home keeps showing it until he presses its eye or leaves.
+    private var openedID: String?
     public private(set) var server: JarvisHomeBriefing.State?
     public private(set) var failure: Failure?
     public private(set) var isLoading = false
@@ -265,11 +269,21 @@ public final class JarvisHomeBriefingStore {
 
     // MARK: Derived
 
+    /// What Home pages through, in server order: the live messages Dan has not marked seen.
+    public var pages: [JarvisHomeBriefingItem] {
+        items.filter { !isSeen($0) || $0.id == openedID }
+    }
+
+    private func isSeen(_ item: JarvisHomeBriefingItem) -> Bool {
+        item.seen == true || confirmedSeen.contains(item.ref)
+    }
+
     public var phase: Phase {
-        if !items.isEmpty { return .ready }
+        if !pages.isEmpty { return .ready }
         if let failure { return expiredUnderWait ? .unconfirmed : .failed(failure) }
         if server == .unavailable { return .unavailable }
         if server == nil { return .loading }
+        if !items.isEmpty { return .caughtUp }
         return isConfirmedEmpty && !confirmationLapsed && !isConfirmationOverdue ? .empty : .unconfirmed
     }
 
@@ -280,15 +294,15 @@ public final class JarvisHomeBriefingStore {
     }
 
     public var selectedIndex: Int {
-        items.firstIndex { $0.id == selectedID } ?? 0
+        pages.firstIndex { $0.id == selectedID } ?? 0
     }
 
     public var selected: JarvisHomeBriefingItem? {
-        items.first { $0.id == selectedID } ?? items.first
+        pages.first { $0.id == selectedID } ?? pages.first
     }
 
     /// Messages are shown with their old text only while the last read could not be refreshed.
-    public var isShowingOldItems: Bool { !items.isEmpty && failure != nil }
+    public var isShowingOldItems: Bool { !pages.isEmpty && failure != nil }
 
     /// A follow-up needs a message that is true now and a store that is not mid-failure.
     public func isCurrent(_ item: JarvisHomeBriefingItem) -> Bool {
@@ -412,6 +426,7 @@ public final class JarvisHomeBriefingStore {
         reader = nil
         isConnected = false
         items = []
+        openedID = nil
         server = nil
         failure = nil
         isLoading = false
@@ -447,7 +462,7 @@ public final class JarvisHomeBriefingStore {
     }
 
     private var freshLimit: TimeInterval {
-        failure != nil ? Self.freshAfterFailure : (items.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
+        failure != nil ? Self.freshAfterFailure : (pages.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
     }
 
     /// True while the server's own Retry-After holds back every read, the owner's retry included.
@@ -599,7 +614,7 @@ public final class JarvisHomeBriefingStore {
     // MARK: Selection
 
     public func select(id: String) {
-        guard items.contains(where: { $0.id == id }) else { return }
+        guard pages.contains(where: { $0.id == id }) else { return }
         holds += 1
         if id != selected?.id { notice = nil }
         selectedID = id
@@ -607,14 +622,19 @@ public final class JarvisHomeBriefingStore {
 
     /// Steps to the previous (-1) or next (+1) message, wrapping.
     public func step(_ offset: Int) {
-        guard items.count > 1 else { return }
-        select(id: items[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: items.count)].id)
+        let pages = pages
+        guard pages.count > 1 else { return }
+        select(id: pages[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: pages.count)].id)
     }
 
-    /// The pager reports the page in view. Only Dan's own swipe moves the selection; a refresh, a reorder or the pager
-    /// settling never does.
-    public func pageShown(_ id: String?, byReader: Bool) {
-        if byReader, let id, id != selected?.id { select(id: id) }
+    /// Applies a change to what Home pages through and keeps the selection: the same message, else the one that took
+    /// its place.
+    private func reselecting(_ change: () -> Void) {
+        let shown = selected?.id
+        let index = selectedIndex
+        change()
+        selectedID = JarvisHomeBriefingSelection.reselect(pages, id: shown, index: index)
+        if selectedID != shown, notice == .latest || notice == .gone { notice = nil }
     }
 
     // MARK: Visit
@@ -639,15 +659,20 @@ public final class JarvisHomeBriefingStore {
     /// Dan is touching the card.
     public func readerHolds() { holds += 1 }
 
+    /// Dan left Home: a seen message he had opened again goes.
+    public func endVisit() {
+        if openedID != nil { reselecting { openedID = nil } }
+    }
+
     private func openOnUnread() {
         let order = items.map(\.id)
         guard focusing == 0, !order.isEmpty else { return }
-        func isMarked(_ ref: JarvisHomeBriefingRef) -> Bool { confirmedSeen.contains(ref) || unsentSeen.contains(ref) }
-        let unread = items.first { !isMarked($0.ref) }
+        // A receipt still on its way, or not saved: he has been through that one.
+        let unread = items.first { !isSeen($0) && !unsentSeen.contains($0.ref) }
         if order != visitedOrder {
             visitedOrder = order
-            selectedID = unread?.id ?? order.first
-        } else if let selected, isMarked(selected.ref), let unread {
+            selectedID = unread?.id ?? pages.first?.id
+        } else if let selected, unsentSeen.contains(selected.ref), let unread {
             selectedID = unread.id
         }
     }
@@ -661,9 +686,15 @@ public final class JarvisHomeBriefingStore {
     }
 
     /// Dan pressed the eye on exactly this revision, here or on the Watch. Nothing else calls this: not swiping, time in
-    /// view, leaving, opening or Continue. It never votes, dismisses, changes the message or moves what the card shows.
+    /// view, leaving, opening or Continue. It never votes, dismisses or changes the message; once the server has recorded
+    /// it, the message leaves what the card pages through.
     public func markSeen(_ ref: JarvisHomeBriefingRef) {
         guard canMarkSeen else { return }
+        // His eye on a seen message he had opened again: it goes, and nothing is sent twice.
+        if let openedID, items.contains(where: { $0.id == openedID && $0.ref == ref && isSeen($0) }) {
+            reselecting { self.openedID = nil }
+            return
+        }
         queueSeen(ref)
     }
 
@@ -780,9 +811,11 @@ public final class JarvisHomeBriefingStore {
     /// The server has this revision as seen.
     private func confirm(_ ref: JarvisHomeBriefingRef) {
         guard !confirmedSeen.contains(ref) else { return }
-        confirmedSeen.append(ref)
-        if confirmedSeen.count > Self.rememberedSeen { confirmedSeen.removeFirst() }
-        unsentSeen.removeAll { $0 == ref }
+        reselecting {
+            confirmedSeen.append(ref)
+            if confirmedSeen.count > Self.rememberedSeen { confirmedSeen.removeFirst() }
+            unsentSeen.removeAll { $0 == ref }
+        }
         refusedSeen.remove(ref)
         saveSeen()
     }
@@ -851,21 +884,27 @@ public final class JarvisHomeBriefingStore {
         await reload()
         guard isConnected, session == current else { return }
         guard failure == nil, confirmations > before else {
-            if let ref, let held = items.first(where: { $0.id == ref.id }) { selectedID = held.id }
+            if let ref, let held = items.first(where: { $0.id == ref.id }) { open(held) }
             return
         }
         switch JarvisHomeBriefingOpening.resolve(ref, live: items, state: server ?? .empty) {
         case .current(let item):
-            selectedID = item.id
+            open(item)
         case .revised(let item):
-            selectedID = item.id
+            open(item)
             notice = .latest
-        case .gone(let remaining):
-            selectedID = remaining.first?.id
+        case .gone:
+            selectedID = pages.first?.id
             notice = .gone
         case .nothing:
             break
         }
+    }
+
+    /// Shows the message a tap named, seen or not: a seen one is kept for this visit, so it is never reported gone.
+    private func open(_ item: JarvisHomeBriefingItem) {
+        openedID = isSeen(item) ? item.id : nil
+        selectedID = item.id
     }
 
     // MARK: Expiry
@@ -879,9 +918,7 @@ public final class JarvisHomeBriefingStore {
             scheduleExpiry()
             return
         }
-        let index = selectedIndex
-        items = live
-        selectedID = JarvisHomeBriefingSelection.reselect(live, id: selectedID, index: index)
+        reselecting { items = live }
         if live.isEmpty {
             // Only a wait the server asked for counts; a plain offline or error failure keeps its own report.
             expiredUnderWait = failure != nil && isHeld
@@ -955,7 +992,7 @@ public final class JarvisHomeBriefingStore {
         confirmationLapsed = false
         expiredUnderWait = false
         scheduleConfirmationLapse()
-        selectedID = JarvisHomeBriefingSelection.reselect(items, id: selectedID, index: index)
+        selectedID = JarvisHomeBriefingSelection.reselect(pages, id: selectedID, index: index)
         changed()
     }
 
@@ -1045,7 +1082,8 @@ public extension JarvisHomeBriefingStore {
         }
         let entries = items.map {
             JarvisHomeBriefingWidgetData.Entry(
-                id: $0.id, revision: $0.revision, headline: $0.headline, highlights: $0.highlights, expiresAt: $0.expiresAt
+                id: $0.id, revision: $0.revision, headline: $0.headline, highlights: $0.highlights, expiresAt: $0.expiresAt,
+                seen: isSeen($0) ? true : nil
             )
         }
         let data = JarvisHomeBriefingWidgetData(
@@ -1064,7 +1102,7 @@ public extension JarvisHomeBriefingStore {
         let carried = Set(section.value?.entries.map(\.ref) ?? [])
         let bodies = items.filter { carried.contains($0.ref) }.map {
             WatchHomeBriefing.Body(id: $0.id, revision: $0.revision, text: $0.body,
-                                   seen: confirmedSeen.contains($0.ref) ? true : $0.seen)
+                                   seen: isSeen($0) ? true : $0.seen)
         }
         return WatchHomeBriefing(section: section, bodies: bodies, sentAt: sentAt)
     }

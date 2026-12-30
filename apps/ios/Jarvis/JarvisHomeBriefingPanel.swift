@@ -3,9 +3,9 @@ import SwiftUI
 import UIKit.UIGestureRecognizerSubclass
 
 /// The Home briefing card on Home: the same messages, in the same order, that the Windows Home and the Lock Screen
-/// widget show. Dan swipes between them and presses the eye on the one he has seen; nothing turns or is marked on its
-/// own. It draws what `JarvisHomeBriefingStore` holds and never asks for a new briefing: paging is local, and the seen
-/// receipt is the one write.
+/// widget show. Dan swipes anywhere on the card between them and presses the eye on the one he has seen, which then
+/// leaves the card; nothing turns or is marked on its own. It draws what `JarvisHomeBriefingStore` holds and never asks
+/// for a new briefing: paging is local, and the seen receipt is the one write.
 struct JarvisHomeBriefingPanel: View {
     let store: JarvisHomeBriefingStore
     let language: JarvisAppLanguage
@@ -16,8 +16,10 @@ struct JarvisHomeBriefingPanel: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
-    @State private var page: String?
-    @State private var pagePhase = ScrollPhase.idle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The finger's travel while it swipes.
+    @State private var drag: CGFloat = 0
+    @State private var width: CGFloat = 0
     @State private var hasLeft = false
 
     private func copy(_ key: JarvisTodayLocalizationKey) -> String {
@@ -48,6 +50,9 @@ struct JarvisHomeBriefingPanel: View {
         .overlay(alignment: .topTrailing) { overlayEye }
         // A finger on the card (reading, swiping or pressing) keeps a late read from moving it.
         .gesture(JarvisTouchObserver { if $0 { store.readerHolds() } })
+        // Sideways only, so Home still scrolls; the whole card pages, not just the text.
+        .gesture(JarvisSwipeThroughPan(isEnabled: store.pages.count > 1, onMove: follow, onEnd: swipe, onCancel: settle))
+        .jarvisMotion(.base, value: store.phase)
         .task { await store.beginVisit() }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -59,12 +64,12 @@ struct JarvisHomeBriefingPanel: View {
                 }
             case .background:
                 hasLeft = true
-                settleSeen()
+                leave()
             default:
                 break
             }
         }
-        .onDisappear { settleSeen() }
+        .onDisappear { leave() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(copy(.panelBriefing))
         .accessibilityIdentifier("today.panel")
@@ -85,7 +90,8 @@ struct JarvisHomeBriefingPanel: View {
 
     /// Leaving the card: a receipt may have changed the server's order, so it is read now, while nothing is on screen,
     /// and the next visit and the Lock Screen start from it. Leaving marks nothing.
-    private func settleSeen() {
+    private func leave() {
+        store.endVisit()
         let store = store
         var lease = UIBackgroundTaskIdentifier.invalid
         lease = UIApplication.shared.beginBackgroundTask(withName: "Home briefing seen") {
@@ -105,6 +111,9 @@ struct JarvisHomeBriefingPanel: View {
         switch store.phase {
         case .ready:
             if let item = store.selected { message(item) }
+        case .caughtUp:
+            JarvisEmptyState(title: copy(.briefingCaughtUp), message: copy(.briefingCaughtUpMessage), isPadded: false)
+                .accessibilityIdentifier("today.briefing.caughtUp")
         case .loading:
             VStack(alignment: .leading, spacing: theme.spacing.small) {
                 JarvisSkeletonLine(width: nil)
@@ -214,39 +223,41 @@ struct JarvisHomeBriefingPanel: View {
         }
     }
 
-    /// Dan swipes between the messages. All pages are laid out, so the card keeps the height of the longest and never
-    /// jumps. Nothing else is drawn for paging.
+    /// All messages lie side by side, so the card keeps the height of the longest and never jumps. Nothing else is
+    /// drawn for paging.
     private func pages(_ item: JarvisHomeBriefingItem) -> some View {
-        ScrollView(.horizontal) {
-            HStack(alignment: .top, spacing: 0) {
-                ForEach(store.items, id: \.id) { message in
-                    text(message).containerRelativeFrame(.horizontal)
-                }
-            }
-            .scrollTargetLayout()
+        JarvisBriefingPageRow(position: CGFloat(store.selectedIndex), drag: drag) {
+            ForEach(store.pages, id: \.id) { message in text(message) }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .scrollTargetBehavior(.paging)
-        .scrollIndicators(.hidden)
-        .scrollDisabled(store.items.count < 2)
-        .scrollPosition(id: $page)
-        .jarvisMotion(.base, value: page)
-        .onScrollPhaseChange { old, phase in
-            pagePhase = phase
-            guard phase == .idle else { return }
-            // A swipe that has come to rest names the message; anything else returns to the selected one.
-            store.pageShown(page, byReader: old == .interacting || old == .decelerating)
-            page = store.selectedID
-        }
-        .onChange(of: page) { _, id in
-            if pagePhase == .interacting || pagePhase == .decelerating {
-                store.pageShown(id, byReader: true)
-            } else if pagePhase == .idle, id != store.selectedID {
-                page = store.selectedID
-            }
-        }
-        .onChange(of: store.selectedID, initial: true) { _, id in page = id }
+        .clipped()
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }, action: { width = $0 })
+        .jarvisMotion(.base, value: store.selectedID)
+        .jarvisMotion(.base, value: store.pages.map(\.id))
         .accessibilityRepresentation { spoken(item) }
+    }
+
+    /// The message the swipe leads to; nothing wraps.
+    private func neighbour(_ translation: CGFloat) -> String? {
+        let index = store.selectedIndex + (translation < 0 ? 1 : -1)
+        return store.pages.indices.contains(index) ? store.pages[index].id : nil
+    }
+
+    private func follow(_ translation: CGFloat) {
+        guard !reduceMotion else { return }
+        drag = neighbour(translation) == nil ? translation / JarvisBriefingPaging.endResistance : translation
+    }
+
+    private func swipe(_ translation: CGFloat, _ velocity: CGFloat) {
+        let flicked = abs(velocity) > JarvisBriefingPaging.flickSpeed && velocity * translation > 0
+        let turns = flicked || abs(translation) > width * JarvisBriefingPaging.turnShare
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
+            drag = 0
+            if turns, let id = neighbour(translation) { store.select(id: id) }
+        }
+    }
+
+    private func settle() {
+        JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) { drag = 0 }
     }
 
     /// VoiceOver and Switch Control get one element that stays while the pages move under it: the shown message and,
@@ -259,10 +270,10 @@ struct JarvisHomeBriefingPanel: View {
                 .joined(separator: ", "))
             .accessibilityAddTraits([.isStaticText, .isHeader])
             .accessibilityIdentifier("today.briefing.item")
-        if store.items.count > 1 {
+        if store.pages.count > 1 {
             message
                 .accessibilityValue(JarvisTodayLocalization.string(
-                    .briefingPosition, String(store.selectedIndex + 1), String(store.items.count), language: language
+                    .briefingPosition, String(store.selectedIndex + 1), String(store.pages.count), language: language
                 ))
                 .accessibilityAdjustableAction { direction in store.step(direction == .increment ? 1 : -1) }
                 .accessibilityScrollAction { edge in
@@ -303,6 +314,39 @@ struct JarvisHomeBriefingPanel: View {
         case .gone: copy(.briefingNoticeGone)
         }
     }
+}
+
+/// The messages side by side, each as wide as the card and the row as tall as the longest; `position` is the shown one
+/// and `drag` the finger's travel.
+private struct JarvisBriefingPageRow: Layout {
+    var position: CGFloat
+    var drag: CGFloat
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(position, drag) }
+        set { (position, drag) = (newValue.first, newValue.second) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) }
+        return CGSize(width: proposal.width ?? sizes.map(\.width).max() ?? 0, height: sizes.map(\.height).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let page = ProposedViewSize(width: bounds.width, height: nil)
+        for (index, subview) in subviews.enumerated() {
+            let x = bounds.minX + (CGFloat(index) - position) * bounds.width + drag
+            subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading, proposal: page)
+        }
+    }
+}
+
+private enum JarvisBriefingPaging {
+    /// A swipe turns the page past this share of the card, or with a flick.
+    static let turnShare: CGFloat = 0.25
+    static let flickSpeed: CGFloat = 400
+    /// How much less the card follows the finger where there is no further message.
+    static let endResistance: CGFloat = 3
 }
 
 /// Reports whether a finger is on the view and never claims the touch, so buttons and scrolling work as before.
