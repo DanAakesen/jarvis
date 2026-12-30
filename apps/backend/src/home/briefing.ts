@@ -369,7 +369,7 @@ function stampsFor(
     }
     // A failed Health read is not changed evidence: today's published figure stays while Health may still be used.
     if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:${kept.changesOnly ? 'change-' : ''}`)) {
-      if (!homeHealthPermitted(settings)) return;
+      if (!homeHealthPermitted(settings, id)) return;
       stamps.push(kept.stamps[index]!);
       continue;
     }
@@ -415,12 +415,16 @@ async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: A
 
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
-  /** Null when the Health service could not be read, which is not the same as having no figures. */
+  /**
+   * Null when the Health service could not be read, which is not the same as having no figures. `weekly` says whether the
+   * weekly comparison answered, which an empty one does and a failed or late one does not.
+   */
   async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
-    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
+    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return { facts: [], weekly: true };
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
-      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded, { changes })), dayKey(now()), settings);
+      const figures = await boundedRead(bounded, () => options.health!(bounded, { changes }));
+      return { facts: homeHealthFacts(figures, dayKey(now()), settings), weekly: Array.isArray(figures?.changes) };
     } catch {
       signal.throwIfAborted();
       return null;
@@ -448,12 +452,12 @@ export function createHomeBriefing(options: Options) {
     let healthUnread: 'all' | 'changes' | undefined;
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
-        const figures = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
-        if (figures) {
+        const read = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
+        if (read) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
-          for (const figure of figures) health.set(figure.refId, figure);
-          healthUnread = undefined;
+          for (const figure of read.facts) health.set(figure.refId, figure);
+          healthUnread = changes && !read.weekly ? 'changes' : undefined;
         } else {
           // A failed reread keeps what the day read confirmed, including the figures it no longer gave.
           healthUnread = healthRead && !healthUnread ? 'changes' : 'all';

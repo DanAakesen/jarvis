@@ -1112,6 +1112,78 @@ describe('observed source text', () => {
     expect(await headlines()).toEqual(['Sleep is improving']);
   });
 
+  it('keeps weekly cards while the real weekly comparison is down, and retires them when it finds no change', async () => {
+    const f = await quietDay('');
+    let meals = 2;
+    const slept: HomeHealthWeek = { facts: [{ key: 'sleep', comparison: 'down', current: 6.4, previous: 7.1,
+      currentDays: 6, previousDays: 6, change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h from the week before.' }] };
+    const up = async () => slept;
+    const rejected = async (): Promise<HomeHealthWeek> => { throw new Error('fixture'); };
+    const stalled = () => new Promise<never>(() => {});
+    let weekly = up;
+    const source = homeHealthSource({
+      read: async () => ({
+        today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: meals, steps: 4_730, sleepHours: 6 }],
+        todayBudget: { kcal: { remainingKcal: 662 }, protein: { state: 'known', remainingGrams: 58 } },
+        todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
+        targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
+      }),
+      weeklyAssessment: () => weekly(),
+    });
+    const allowed = await f.proactive.settings.read();
+    let settings = allowed;
+    const service = f.create(f.situation, source, async () => settings);
+    let minute = 0;
+    const plan = async () => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const next = await service.plan(signal);
+      if (next.kind !== 'run') throw new Error(`expected a run, got ${next.kind}`);
+      return next.assessment;
+    };
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    const sleep = { ...figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep') };
+    const dinner = figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories');
+
+    const healthy = await plan();
+    expect(healthy.stage({ items: [sleep, dinner] })).toBe(true);
+    expect(await healthy.publish(signal)).toBe('published');
+    const [card] = (await service.read(signal)).items;
+
+    // The day read still answers and confirms that no meal is logged, while the comparison is down.
+    weekly = rejected;
+    meals = 0;
+    expect(await headlines()).toEqual([sleep.headline]);
+    expect(await service.seen(card!.id, card!.revision, signal)).toBe('seen');
+    expect(await service.resolve(card!, signal)).toMatchObject({ headline: sleep.headline, body: sleep.body });
+    const quiet = await plan();
+    expect(JSON.parse(quiet.prompt).health.map((h: { refId: string }) => h.refId)).not.toContain(healthRef('change-sleep'));
+    expect(quiet.stage({ items: [sleep] })).toBe(false);
+    expect(quiet.stage({ items: [] })).toBe(true);
+    expect(await quiet.publish(signal)).toBe('published');
+    weekly = up;
+    expect((await service.read(signal, true)).items).toEqual([{ ...card, seen: true }]);
+
+    const shorter = { ...sleep, headline: 'Sleep was shorter this week' };
+    const staged = await plan();
+    expect(staged.stage({ items: [shorter] })).toBe(true);
+    weekly = stalled;
+    expect(await staged.publish(signal)).toBe('published');
+    weekly = rejected;
+    expect(await headlines()).toEqual([shorter.headline]);
+    settings = { ...allowed, sources: { ...allowed.sources, nutrition: false } };
+    expect(await headlines()).toEqual([shorter.headline]);
+    settings = { ...allowed, sources: { ...allowed.sources, health: false } };
+    expect(await headlines()).toEqual([]);
+    settings = allowed;
+    weekly = async () => ({ facts: [] });
+    expect(await headlines()).toEqual([]);
+    weekly = rejected;
+    expect(await headlines()).toEqual([shorter.headline]);
+    f.set('2026-07-14T19:00:01Z');
+    expect(await headlines()).toEqual([]);
+  }, 15_000);
+
   it('does not show a card that expires while Health is being read', async () => {
     const f = await quietDay('');
     let delayed = false;

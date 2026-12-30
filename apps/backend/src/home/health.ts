@@ -25,7 +25,10 @@ export type HomeHealth = {
   /** The last night, dated by the Europe/Copenhagen day it ended. The target is only ever the one Dan set. */
   sleep?: { date: string; minutes: number; targetMinutes?: number | null } | null;
   workouts?: readonly { name: string; muscles?: readonly string[]; caloriesBurned?: number | null }[] | null;
-  /** Changes the Health service judged meaningful, each one short sentence with a stable key. */
+  /**
+   * Changes the Health service judged meaningful, each one short sentence with a stable key. Empty when the weekly
+   * comparison found none; null when it was not read or could not be.
+   */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
 };
 
@@ -45,9 +48,18 @@ export type HomeHealthFact = {
 
 export const homeHealthRefPrefix = 'home-health:';
 
-/** Whether every figure Home can cite is still permitted, so a published card may be kept while Health cannot be read. */
-export const homeHealthPermitted = (settings: ProactiveSettings) => settings.suggestionScope !== 'work' &&
-  findingAllowed(settings, 'status', 'personal', []) && proactiveEvidenceSourcesAllowed(settings, ['health', 'nutrition']);
+// The weekly protein comparison rests on logged meals; every other one on Apple Health.
+const changeSource = (key: string) => key === 'protein' ? 'nutrition' : 'health';
+
+/**
+ * Whether a published figure may be kept while it cannot be read. A weekly change needs the source it needs when read; any
+ * other figure needs both Health sources.
+ */
+export const homeHealthPermitted = (settings: ProactiveSettings, refId: string) => {
+  const change = refId.split(':change-')[1];
+  return settings.suggestionScope !== 'work' && findingAllowed(settings, 'status', 'personal', []) &&
+    proactiveEvidenceSourcesAllowed(settings, change ? [changeSource(change)] : ['health', 'nutrition']);
+};
 
 /** The part of the Health service's `HealthProgress` day read that Home uses. */
 export type HomeHealthProgress = {
@@ -132,7 +144,7 @@ function changesFromWeek({ facts }: HomeHealthWeek): NonNullable<HomeHealth['cha
         (currentDays ?? 0) >= least.days && (previousDays ?? 0) >= least.days;
     })
     .slice(0, 2)
-    .map(({ key, text }) => ({ key: key.toLowerCase(), source: key === 'protein' ? 'nutrition' : 'health', text }));
+    .map(({ key, text }) => ({ key: key.toLowerCase(), source: changeSource(key), text }));
 }
 
 export type HomeHealthReader = {
