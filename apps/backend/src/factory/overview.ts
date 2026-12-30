@@ -1,7 +1,8 @@
 import {
   factoryTestDeviceKeys, factoryWorkingStageKeys, type BoardCard, type FactoryBoard, type FactoryOverview,
   type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout, type FactoryOverviewStep,
-  type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestVerdict, type FactoryWorkingStageCounts,
+  type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestDeviceCounts, type FactoryTestVerdict,
+  type FactoryWorkingStageCounts,
 } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
@@ -12,7 +13,9 @@ import {
 } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
-import { approvedHeadline, deviceOf, failedTestHeadline, testRevision, type TestNote } from './test-handoff.js';
+import {
+  approvedHeadline, deviceOf, failedTestHeadline, testDeviceKeysOf, testRevision, type TestNote,
+} from './test-handoff.js';
 
 export const overviewDoneWindowMs = 48 * 60 * 60 * 1000;
 /** Evidence older than two reconcile intervals is shown as stale, never as current. */
@@ -101,6 +104,8 @@ export interface OverviewBuild {
   readonly overview: FactoryOverview;
   /** The same work with test, verdict, stage and `Refs` detail for `verdicts=1`. */
   readonly detailed: FactoryOverview;
+  /** `detailed` with every device of each test, for a client that asks with `X-Jarvis-Test-Devices: 1`. */
+  readonly byDevice: FactoryOverview;
   /** Commits whose rollout needs a GitHub Actions answer before the overview can be final. */
   readonly actionsLookups: readonly string[];
   /** Commits with no Deploy run whose changed files still have to be read. */
@@ -481,6 +486,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const drift: FactoryOverviewDrift[] = [...(input.extraDrift ?? [])];
   const items: FactoryOverviewItem[] = [];
   const detailed: FactoryOverviewItem[] = [];
+  const testDevices = new Map<number, (keyof FactoryTestDeviceCounts)[]>();
   let anyStale = board.stale || now - boardFetchedAt > overviewStaleAfterMs;
   for (const column of board.columns) {
     for (const card of column.cards) {
@@ -525,6 +531,9 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       if (detail.lookup) lookups.add(detail.lookup);
       if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
       detailed.push(detail.item);
+      if (detail.item.awaitingTest) {
+        testDevices.set(card.issue.number, testDeviceKeysOf(card.issue.labels, detail.item.area?.name));
+      }
     }
   }
   const rank = (item: FactoryOverviewItem) => item.priority === null ? unrankedPriorityRank : priorityRank[item.priority];
@@ -557,12 +566,28 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   // What Dan sent back keeps its place when the detailed list is cut, so his note stays in reach.
   const sentBack = new Set(detailed.filter((item) => item.testVerdict === 'failed' && item.tone !== 'done').slice(0, overviewMaxItems));
   const others = detailed.filter((item) => !sentBack.has(item)).slice(0, overviewMaxItems - sentBack.size);
+  const verdictView = { ...overview, ...totalsOf(detailed), items: [...sentBack, ...others].sort(order) };
   return {
     overview,
-    detailed: { ...overview, ...totalsOf(detailed), items: [...sentBack, ...others].sort(order) },
+    detailed: verdictView,
+    byDevice: {
+      ...verdictView,
+      testDevices: countDevices([...testDevices.values()]),
+      items: verdictView.items.map((item) => {
+        const keys = testDevices.get(item.issue.number);
+        return keys ? { ...item, testDeviceKeys: keys } : item;
+      }),
+    },
     actionsLookups: [...lookups],
     deployNeedLookups: [...needs.values()],
   };
+}
+
+/** A test is counted on each device listed for it. */
+function countDevices(tests: readonly (readonly (keyof FactoryTestDeviceCounts)[])[]): FactoryTestDeviceCounts {
+  const counts = Object.fromEntries(factoryTestDeviceKeys.map((key) => [key, 0])) as FactoryTestDeviceCounts;
+  for (const key of tests.flat()) counts[key] += 1;
+  return counts;
 }
 
 /** The stage of the pipeline an item is at, read from its steps as the iPhone reads them. */
@@ -576,11 +601,10 @@ function stageOf(steps: readonly FactoryOverviewStep[]): keyof FactoryWorkingSta
 
 /** Counted over every item, before the list is cut. */
 function totalsOf(items: readonly FactoryOverviewItem[]) {
-  const testDevices = Object.fromEntries(factoryTestDeviceKeys.map((key) => [key, 0])) as NonNullable<FactoryOverview['testDevices']>;
+  const testDevices = countDevices(items.filter((item) => item.awaitingTest).map((item) => [deviceOf(item.area?.name)]));
   const workingStages = Object.fromEntries(factoryWorkingStageKeys.map((key) => [key, 0])) as FactoryWorkingStageCounts;
   const workingFailing = { ...workingStages };
   for (const item of items) {
-    if (item.awaitingTest) testDevices[deviceOf(item.area?.name)] += 1;
     if (item.tone !== 'working') continue;
     const stage = stageOf(item.steps);
     workingStages[stage] += 1;

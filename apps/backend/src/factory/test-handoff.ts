@@ -1,6 +1,9 @@
 /** How a test is described, versioned and answered between Factory Overview and the issue it belongs to. */
 import { createHash } from 'node:crypto';
-import type { FactoryOverviewRollout, FactoryTestDeviceCounts, FactoryTestReason, FactoryTestVerdict } from '@jarvis/contracts';
+import {
+  factoryTestDeviceKeys, type FactoryOverviewRollout, type FactoryTestDeviceCounts, type FactoryTestReason,
+  type FactoryTestVerdict,
+} from '@jarvis/contracts';
 import { testApprovedLabel, testFailedLabel } from './board.js';
 
 export const testVerdictLabels: Record<FactoryTestVerdict, { name: string; color: string; description: string }> = {
@@ -77,6 +80,20 @@ export function deviceOf(area: string | undefined): keyof FactoryTestDeviceCount
   if (area === 'iphone' || area === 'ios') return 'iphone';
   if (area === 'watch' || area === 'watchos') return 'watch';
   return area === 'windows' || area === 'backend' ? area : 'other';
+}
+
+const deviceLabel = /^area:\s*(iphone|ios|windows|watch|watchos|backend|other)$/iu;
+
+/**
+ * Every device a test has to be tried on: each `area:` label that names one, in a fixed order. A test with none counts on the
+ * device its single area implies, so no test is left out of the filters.
+ */
+export function testDeviceKeysOf(labels: readonly string[], area: string | undefined): (keyof FactoryTestDeviceCounts)[] {
+  const named = new Set(labels.flatMap((label) => {
+    const name = deviceLabel.exec(label.trim())?.[1];
+    return name ? [deviceOf(name.toLowerCase())] : [];
+  }));
+  return named.size > 0 ? factoryTestDeviceKeys.filter((key) => named.has(key)) : [deviceOf(area)];
 }
 
 /** What an approved, still open issue is waiting for. Nothing reads as done before it is closed. */

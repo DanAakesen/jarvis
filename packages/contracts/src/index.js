@@ -2808,6 +2808,29 @@ function isCountRecord(value, keys) {
 
 const sumOf = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
 
+/**
+ * Totals by device, counted before the list is cut. Without `testDeviceKeys` a test has one device, so they add up to the
+ * tests; with them it counts on each of its devices.
+ */
+function isOverviewTestDevices({ testDevices, items, counts, truncated }) {
+  if (testDevices === undefined) return items.every((item) => item.testDeviceKeys === undefined);
+  if (!isCountRecord(testDevices, factoryTestDeviceKeys)) return false;
+  const total = counts.awaitingTest ?? 0;
+  const tests = items.filter((item) => item.awaitingTest);
+  const keyed = tests.filter((item) => item.testDeviceKeys !== undefined);
+  // A cut list that shows no test does not say which of the two kinds of totals these are.
+  if (keyed.length === 0 && (tests.length > 0 || !truncated)) return sumOf(testDevices) === total;
+  return keyed.length === tests.length && sumOf(testDevices) >= total && factoryTestDeviceKeys.every((key) => {
+    const listed = keyed.filter((item) => item.testDeviceKeys.includes(key)).length;
+    return testDevices[key] <= total && (truncated ? testDevices[key] >= listed : testDevices[key] === listed);
+  });
+}
+
+function isTestDeviceKeys(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((key) => factoryTestDeviceKeys.includes(key)) &&
+    new Set(value).size === value.length;
+}
+
 /** A verdict on one tested revision. Failed needs a reason or a note; approved takes neither. */
 export function isFactoryTestVerdictRequest(value) {
   if (!hasExactKeys(value, ['project', 'revision', 'requestId', 'verdict', 'reasons'], ['note'])) return false;
@@ -2846,10 +2869,11 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback'])) return false;
+  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback', 'testDeviceKeys'])) return false;
   // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
   if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
   if (value.test !== undefined && (value.awaitingTest !== true || !isOverviewTest(value.test))) return false;
+  if (value.testDeviceKeys !== undefined && (value.awaitingTest !== true || !isTestDeviceKeys(value.testDeviceKeys))) return false;
   if (value.testVerdict !== undefined &&
       (value.awaitingTest !== undefined || !factoryTestVerdicts.includes(value.testVerdict))) return false;
   if (value.testFeedback !== undefined && (value.testVerdict !== 'failed' || !isTestFeedback(value.testFeedback))) return false;
@@ -2904,8 +2928,6 @@ export function isFactoryOverview(value) {
     (counts.awaitingTest === undefined ||
       Number.isSafeInteger(counts.awaitingTest) && counts.awaitingTest >= 0 && counts.awaitingTest <= counts.needsDan) &&
     // Totals by device and by stage are counted before the item list is cut.
-    (value.testDevices === undefined || isCountRecord(value.testDevices, factoryTestDeviceKeys) &&
-      sumOf(value.testDevices) === (counts.awaitingTest ?? 0)) &&
     (value.workingStages === undefined || isCountRecord(value.workingStages, factoryWorkingStageKeys) &&
       sumOf(value.workingStages) === counts.working) &&
     (value.workingFailing === undefined || value.workingStages !== undefined &&
@@ -2913,6 +2935,7 @@ export function isFactoryOverview(value) {
       factoryWorkingStageKeys.every((key) => value.workingFailing[key] <= value.workingStages[key])) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
+    isOverviewTestDevices(value) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
     value.items.filter((item) => item.awaitingTest).length <= (counts.awaitingTest ?? 0) &&
     typeof value.truncated === 'boolean' &&

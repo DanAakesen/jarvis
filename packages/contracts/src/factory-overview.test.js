@@ -103,6 +103,36 @@ test('verdict detail must agree with the counts and sit on the right items', () 
   }
 });
 
+test('a test counts on each of its devices only when it says which', () => {
+  const testing = (number, testDeviceKeys) => item(number, {
+    tone: 'needs_dan', action: 'Try it', awaitingTest: true, ...(testDeviceKeys && { testDeviceKeys }),
+  });
+  const counts = { needsDan: 2, awaitingTest: 2, working: 0, queued: 0, done: 0, total: 2 };
+  const view = (items, totals, extra = {}) =>
+    overview(items, { counts, testDevices: { ...devices, ...totals }, workingStages: stages, ...extra });
+  const shared = [testing(1, ['iphone', 'watch']), testing(2, ['watch'])];
+  assert.equal(isFactoryOverview(view(shared, { iphone: 1, watch: 2 })), true);
+  assert.equal(isFactoryOverview(view([testing(1), testing(2)], { iphone: 1, watch: 1 })), true);
+  for (const [items, totals] of [
+    [[testing(1), testing(2)], { iphone: 1, watch: 2 }],
+    [shared, { iphone: 1, watch: 1 }],
+    [shared, { iphone: 1, watch: 2, windows: 1 }],
+    [[testing(1, ['iphone', 'watch']), testing(2)], { iphone: 1, watch: 2 }],
+    [[testing(1, ['watch', 'watch']), testing(2, ['watch'])], { watch: 2 }],
+    [[testing(1, []), testing(2, ['watch'])], { watch: 2 }],
+    [[testing(1, ['tablet']), testing(2, ['watch'])], { watch: 2 }],
+  ]) {
+    assert.equal(isFactoryOverview(view(items, totals)), false, JSON.stringify(totals));
+  }
+  // Keys belong to tests, and only come with the totals.
+  const keyedWork = [item(1, { testDeviceKeys: ['iphone'] })];
+  assert.equal(isFactoryOverview(overview(keyedWork, { testDevices: devices })), false);
+  assert.equal(isFactoryOverview(overview(shared, { counts })), false);
+  const cut = { counts: { ...counts, needsDan: 3, awaitingTest: 3, total: 3 }, truncated: true };
+  assert.equal(isFactoryOverview(view(shared, { iphone: 2, watch: 3 }, cut)), true);
+  assert.equal(isFactoryOverview(view(shared, { iphone: 4, watch: 3 }, cut)), false);
+});
+
 test('a verdict names one tested revision; a failed one says why and an approved one says nothing more', () => {
   const body = {
     project: '1', revision: 'r'.repeat(32), requestId: '0f8e7d6c-5b4a-4938-a271-605f4e3d2c1b', verdict: 'failed', reasons: ['crashes'],
