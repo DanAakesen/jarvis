@@ -6,12 +6,17 @@ import WidgetKit
 // app compile this file; the app draws it only in DEBUG previews.
 //
 // Counts stay visible in Always-On; event titles, health numbers, task and briefing text are `.privacySensitive()`.
-// Tinted faces recolour everything, so done and late segments keep different strengths. Missing data is a dash,
-// never zero.
+// Tinted faces recolour everything and keep only opacity, so every empty part of progress is drawn faint. Missing
+// data is a dash, never zero.
 
 /// The design's colours, read in a view body so a change of theme redraws it.
 enum WatchGlanceTone {
     static var palette: JarvisDesignPalette { .current }
+
+    /// The empty part of a ring, bar or dot row. On a tinted face the opaque line colour would look done.
+    static func empty(_ rendering: WidgetRenderingMode) -> Color {
+        rendering == .fullColor ? palette.lineStrong : palette.ink.opacity(FaceMetrics.tintedEmpty)
+    }
 }
 
 /// Geist at a fixed size: a complication is laid out by the system and does not follow Dynamic Type.
@@ -49,6 +54,7 @@ private enum FaceMetrics {
     static let itemGap: CGFloat = 5
     static let button: CGFloat = 22
     static let dim = 0.55
+    static let tintedEmpty = 0.25
 }
 
 /// What a glance says aloud. Personal values are spoken only when the system shows them.
@@ -96,6 +102,7 @@ private struct WatchArc: View {
 /// The track is dashed while the Watch holds no events for today.
 struct WatchDateGlance: View {
     let entry: WatchEntry
+    @Environment(\.widgetRenderingMode) private var rendering
 
     var body: some View {
         let palette = WatchGlanceTone.palette
@@ -103,7 +110,7 @@ struct WatchDateGlance: View {
             WatchDayRing(events: $0, now: entry.date, calendar: entry.calendar)
         }
         ZStack {
-            WatchArc(from: 135, to: 405, color: palette.lineStrong, dashed: ring == nil)
+            WatchArc(from: 135, to: 405, color: WatchGlanceTone.empty(rendering), dashed: ring == nil)
             if let ring {
                 ForEach(Array(ring.arcs.enumerated()), id: \.offset) { _, arc in
                     WatchArc(from: 135 + arc.start * 270, to: 135 + arc.end * 270,
@@ -147,7 +154,7 @@ struct WatchTaskRingGlance: View {
             if let ring, ring.total > 0 {
                 segments(ring)
             } else {
-                WatchArc(from: -90, to: 270, color: palette.lineStrong, dashed: ring == nil)
+                WatchArc(from: -90, to: 270, color: WatchGlanceTone.empty(rendering), dashed: ring == nil)
             }
             center(ring)
         }
@@ -177,12 +184,9 @@ struct WatchTaskRingGlance: View {
 
     private func color(_ kind: Kind) -> Color {
         let palette = WatchGlanceTone.palette
-        if rendering != .fullColor { return kind == .open ? palette.ink.opacity(0.25) : palette.ink }
-        switch kind {
-        case .done: return palette.accent
-        case .late: return palette.critical
-        case .open: return palette.lineStrong
-        }
+        if kind == .open { return WatchGlanceTone.empty(rendering) }
+        if rendering != .fullColor { return palette.ink }
+        return kind == .done ? palette.accent : palette.critical
     }
 
     @ViewBuilder private func center(_ ring: WatchTaskRing?) -> some View {
@@ -382,9 +386,11 @@ struct WatchTodayGlance: View {
                     Text(lead(next)).font(WatchGlanceType.text(12, .semibold)).foregroundStyle(palette.accent)
                         .widgetAccentable()
                     Text(next.entry.title).font(WatchGlanceType.text(12, .semibold)).foregroundStyle(palette.ink)
-                    Spacer(minLength: 0)
-                    trailing(next).font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
-                        .layoutPriority(1)
+                    if let detail = trailing(next) {
+                        Spacer(minLength: 0)
+                        detail.font(WatchGlanceType.text(11)).foregroundStyle(palette.inkMuted)
+                            .layoutPriority(1)
+                    }
                 }
                 .lineLimit(1)
                 .privacySensitive()
@@ -405,12 +411,14 @@ struct WatchTodayGlance: View {
         }
     }
 
-    /// A countdown only for a timed event still to come today; an all-day event says "all day".
-    private func trailing(_ next: WatchNextEvent) -> Text {
+    /// A countdown only for a timed event still to come today. A later all-day event says "all day"; today's has no
+    /// detail, so its name gets the room.
+    private func trailing(_ next: WatchNextEvent) -> Text? {
         switch next.timing {
         case .upcoming: Text("in \(Text(next.entry.start, style: .relative))")
         case .now: Text("until \(next.entry.end.formatted(.dateTime.hour().minute()))")
-        case .allDayToday, .laterAllDay: Text("all day")
+        case .allDayToday: nil
+        case .laterAllDay: Text("all day")
         case .laterDay: Text(next.entry.start.formatted(.dateTime.hour().minute()))
         }
     }
@@ -419,6 +427,7 @@ struct WatchTodayGlance: View {
 /// Steps against today's goal, raised when the week is behind, with a tick at the plain target.
 struct WatchStepsRow: View {
     let entry: WatchEntry
+    @Environment(\.widgetRenderingMode) private var rendering
 
     var body: some View {
         let palette = WatchGlanceTone.palette
@@ -451,7 +460,7 @@ struct WatchStepsRow: View {
         let palette = WatchGlanceTone.palette
         return GeometryReader { proxy in
             ZStack(alignment: .leading) {
-                Capsule().fill(palette.lineStrong)
+                Capsule().fill(WatchGlanceTone.empty(rendering))
                 if let fraction, fraction > 0 {
                     Capsule().fill(palette.accent).frame(width: max(FaceMetrics.bar, proxy.size.width * fraction))
                         .widgetAccentable()
@@ -471,6 +480,7 @@ struct WatchStepsRow: View {
 /// Gym and run this week, a dot per planned session.
 struct WatchTrainingRow: View {
     let health: WatchHealthSnapshot?
+    @Environment(\.widgetRenderingMode) private var rendering
 
     var body: some View {
         HStack(spacing: FaceMetrics.itemGap) {
@@ -488,7 +498,7 @@ struct WatchTrainingRow: View {
             Text(title)
             if let done, let goal, goal > 0, goal <= 7 {
                 ForEach(0..<goal, id: \.self) { index in
-                    Circle().fill(index < done ? palette.accent : palette.lineStrong)
+                    Circle().fill(index < done ? palette.accent : WatchGlanceTone.empty(rendering))
                         .frame(width: FaceMetrics.dot, height: FaceMetrics.dot)
                         .widgetAccentable(index < done)
                 }
