@@ -164,7 +164,11 @@ private final class JarvisGateModel: ObservableObject {
     }
     @Published private(set) var isAskingForNotifications = false
     @Published private var cover = JarvisPrivacyCover() {
-        didSet { linkAccessMayHaveChanged() }
+        didSet {
+            // Coming back after Face ID starts the opening's unlocked part.
+            if presentation == .unlocked { updateOpening() }
+            linkAccessMayHaveChanged()
+        }
     }
     private var isPrivacyCoverVisible: Bool { cover.isVisible }
     /// The link the gate has let through; ContentView opens it.
@@ -312,9 +316,10 @@ private final class JarvisGateModel: ObservableObject {
         shouldCoverContent || openingState == .visible
     }
 
-    /// Inactive or backgrounded over an unlocked app: the opening, with its name and counts, is not drawn.
+    /// Inactive or backgrounded after the opening was seen unlocked: it, with its name and counts, is not drawn. Face
+    /// ID's own inactive phase comes before that and keeps the spiral up.
     var hidesOpening: Bool {
-        isPrivacyCoverVisible && presentation == .unlocked
+        presentation == .unlocked && openingRun.isHidden(behindCover: isPrivacyCoverVisible)
     }
 
     /// Read from the shared Appearance, so a sync during the opening shows at once.
@@ -326,9 +331,9 @@ private final class JarvisGateModel: ObservableObject {
             .map { JarvisBackdropState(choice: $0, picture: picture) }
     }
 
-    /// Decorative motion holds still under the cover, but not while the opening runs beside Face ID.
+    /// Decorative motion holds still under the cover, but not while the opening runs through Face ID.
     var isRenderingPaused: Bool {
-        isPrivacyCoverVisible && !(openingState == .visible && presentation != .unlocked)
+        isPrivacyCoverVisible && !(openingState == .visible && openingRun.unlockedAt == nil)
     }
 
     init() {
@@ -551,7 +556,9 @@ private final class JarvisGateModel: ObservableObject {
             break
         case .unlocked:
             let isFirst = openingRun.unlockedAt == nil
-            openingRun.unlock(at: Date())
+            openingRun.unlock(at: Date(), isCovered: isPrivacyCoverVisible)
+            // Not seen yet: the cover's lift calls this again.
+            if openingRun.unlockedAt == nil { break }
             if firstRunStep != nil {
                 openingRun.end(.attention, at: Date())
             } else if isFirst {
@@ -1010,7 +1017,8 @@ private struct JarvisGateOverlayView: View {
             if model.openingState == .visible, !model.hidesOpening, let field = model.openingField {
                 JarvisOpeningView(
                     run: model.openingRun, timing: model.openingTiming, field: field,
-                    reporter: model.openingReporter, isUnlocked: model.presentation == .unlocked,
+                    reporter: model.openingReporter,
+                    isUnlocked: model.presentation == .unlocked && model.openingRun.unlockedAt != nil,
                     onSkip: model.skipOpening
                 )
                 // A gate that needs Dan takes taps while the particles still leave.

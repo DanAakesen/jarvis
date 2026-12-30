@@ -97,6 +97,9 @@ public struct JarvisOpeningTiming: Equatable, Sendable {
     public static let dataWait: TimeInterval = 8
 
     public var ready: TimeInterval
+    /// Ready and the burst wait at least this long after the unlocked opening is first seen, so every source still
+    /// flies in however long Face ID took.
+    public var gather: TimeInterval
     /// Ready shows this long before the burst into Home.
     public var hold: TimeInterval
     public var burst: TimeInterval
@@ -108,11 +111,12 @@ public struct JarvisOpeningTiming: Equatable, Sendable {
 
     public static func make(motionScale: Double, reduceMotion: Bool) -> Self {
         if reduceMotion || !motionScale.isFinite || motionScale <= 0 {
-            return .init(ready: 2.0, hold: 1.2, burst: 0.4, failedBurst: 3.2, factor: 1, isStill: true)
+            return .init(ready: 2.0, gather: 1.5, hold: 1.2, burst: 0.4, failedBurst: 3.2, factor: 1, isStill: true)
         }
         let factor = JarvisDesignTokens.Motion.durationFactor(scale: motionScale)
             / JarvisDesignTokens.Motion.durationFactor(scale: JarvisDesignTokens.Motion.defaultScale)
-        return .init(ready: 3.15, hold: 0.7, burst: 0.85, failedBurst: 3.85, factor: factor, isStill: false)
+        return .init(ready: 3.15, gather: 2.25, hold: 0.7, burst: 0.85, failedBurst: 3.85, factor: factor,
+                     isStill: false)
     }
 }
 
@@ -175,10 +179,18 @@ public struct JarvisOpeningRun: Equatable, Sendable {
         if startedAt == nil { startedAt = date }
     }
 
-    public mutating func unlock(at date: Date) {
-        guard unlockedAt == nil else { return }
+    /// Unlocks the opening, but only once it can be seen: Face ID makes the app inactive and can succeed before it is
+    /// back in front. Until then nothing personal joins and no timer runs; the owner calls again when the cover lifts.
+    public mutating func unlock(at date: Date, isCovered: Bool = false) {
+        guard unlockedAt == nil, !isCovered else { return }
         unlockedAt = date
         statuses[.unlocked] = .fresh
+    }
+
+    /// A cover hides the opening only once it has been seen unlocked. Before that it holds nothing personal and stays
+    /// up, moving, through Face ID's own inactive phase.
+    public func isHidden(behindCover isCovered: Bool) -> Bool {
+        isCovered && unlockedAt != nil
     }
 
     /// One read's answer. Nothing changes once Ready is on screen or the burst has started.
@@ -236,7 +248,7 @@ public struct JarvisOpeningRun: Equatable, Sendable {
         var ready: TimeInterval?
         var burst = latestBurst
         if let settledAt {
-            let settled = max(relative(settledAt), unlocked)
+            let settled = max(relative(settledAt), unlocked + timing.gather * timing.factor)
             if hasFailure {
                 burst = min(max(settled, timing.failedBurst * timing.factor), latestBurst)
             } else {

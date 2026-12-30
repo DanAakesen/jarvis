@@ -41,7 +41,69 @@ final class JarvisOpeningTests: XCTestCase {
         run.end(.skipped, at: at(0.3))
         XCTAssertEqual(run.plan(motion), .waiting, "a tap before Face ID does nothing")
         run.unlock(at: at(5))
-        XCTAssertEqual(run.plan(motion).ready!, 5, accuracy: 0.001)
+        XCTAssertEqual(run.plan(motion).ready!, 7.25, accuracy: 0.001)
+    }
+
+    // MARK: Face ID
+
+    /// Launched in front; the Face ID prompt has made the app inactive. Success and the return then come in either order.
+    private func askingFaceID() -> (JarvisPrivacyCover, JarvisOpeningRun) {
+        var cover = JarvisPrivacyCover()
+        cover.observe(isSceneActive: true)
+        cover.authenticationStarted()
+        cover.left()
+        var run = JarvisOpeningRun()
+        run.begin(at: start)
+        return (cover, run)
+    }
+
+    /// Seen unlocked at `unlock`: Ready waits for the sources, every one flies in, and eight seconds still bound it.
+    private func assertPlaysInFull(_ run: JarvisOpeningRun, from unlock: Double,
+                                   file: StaticString = #filePath, line: UInt = #line) {
+        let plan = run.plan(motion)
+        XCTAssertEqual(plan.ready ?? 0, unlock + 2.25, accuracy: 0.001, file: file, line: line)
+        XCTAssertLessThanOrEqual(plan.finish ?? .infinity, unlock + JarvisOpeningTiming.dataWait, file: file, line: line)
+        var field = JarvisGravityField()
+        let frame = run.frame(at: at(unlock), timing: motion)
+        for source in JarvisOpeningSource.allCases {
+            field.add(source, at: frame.time, latestBreak: frame.burst.map { $0 - 0.2 })
+        }
+        XCTAssertEqual(field.cards.count, JarvisOpeningSource.allCases.count, file: file, line: line)
+    }
+
+    func testSlowFaceIDSuccessBeforeTheReturnKeepsTheSpiralAndSpendsNothingUnseen() {
+        var (cover, run) = askingFaceID()
+        answer(&run, at: 1)
+        XCTAssertFalse(cover.unlockFinished(now: at(5), policy: JarvisGatePolicy()))
+        run.unlock(at: at(5), isCovered: cover.isVisible)
+        XCTAssertNil(run.unlockedAt, "no sources, name or counts while covered")
+        XCTAssertEqual(run.plan(motion), .waiting, "no timer runs while the app is not in front")
+        XCTAssertFalse(run.isHidden(behindCover: cover.isVisible), "the spiral stays through Face ID")
+        run.end(.skipped, at: at(5.1))
+        XCTAssertEqual(run.plan(motion), .waiting, "no skip before it is seen unlocked")
+
+        XCTAssertFalse(cover.returned(isUnlocked: true, now: at(5.4), policy: JarvisGatePolicy()))
+        run.unlock(at: at(5.4), isCovered: cover.isVisible)
+        assertPlaysInFull(run, from: 5.4)
+    }
+
+    func testReturningBeforeASlowFaceIDSuccessStartsTheUnlockedPartAtOnce() {
+        var (cover, run) = askingFaceID()
+        answer(&run, at: 1)
+        XCTAssertFalse(cover.returned(isUnlocked: false, now: at(4.8), policy: JarvisGatePolicy()))
+        XCTAssertFalse(run.isHidden(behindCover: cover.isVisible))
+        XCTAssertFalse(cover.unlockFinished(now: at(5), policy: JarvisGatePolicy()))
+        run.unlock(at: at(5), isCovered: cover.isVisible)
+        assertPlaysInFull(run, from: 5)
+    }
+
+    func testLeavingAfterTheOpeningWasSeenUnlockedHidesIt() {
+        var (cover, run) = askingFaceID()
+        XCTAssertFalse(cover.returned(isUnlocked: false, now: at(1), policy: JarvisGatePolicy()))
+        XCTAssertFalse(cover.unlockFinished(now: at(1), policy: JarvisGatePolicy()))
+        run.unlock(at: at(1), isCovered: cover.isVisible)
+        cover.left()
+        XCTAssertTrue(run.isHidden(behindCover: cover.isVisible))
     }
 
     func testASlowReadHoldsWithoutReadyAndEndsWithinEightSecondsOfUnlock() {
