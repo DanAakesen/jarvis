@@ -14,7 +14,7 @@ import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-su
 import { createMailReads } from './mail-readable.js';
 import { bytes, parts } from './mail-mime.js';
 import { presentationHtml } from './mail-presentation.js';
-import { canSend, dispatch, fileLimit, getDraft, saveDraft, UnreadableDraft } from './mail-drafts.js';
+import { canSend, dispatch, fileLimit, getDraft, OpenInGmail, saveDraft, UnreadableDraft } from './mail-drafts.js';
 import { replay, type MailStore, type Operation } from './mail-store.js';
 
 const keySchema = z.uuid().transform(v => v.toLowerCase());
@@ -153,12 +153,12 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       const status = (e as {statusCode?:number}).statusCode;
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
       // Closed words only, so a refused draft can be told apart without its id, addresses or content.
-      if (err instanceof UnreadableDraft) {
-        req.log.warn({gap:err.gap.status,parts:err.gap.parts.map(p => p.part + ':' + p.reason)},'mail.draft_unreadable');
-      }
+      const refused = err instanceof UnreadableDraft ? {gap:err.gap.status,parts:err.gap.parts.map(p => p.part + ':' + p.reason)}
+        : err instanceof OpenInGmail ? {gap:'unrepresented',parts:[]} : undefined;
+      if (refused) req.log.warn(refused,'mail.draft_unreadable');
       if (err.code === 429) reply.header('Retry-After',String(err.retryAfterSeconds));
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
-        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
+        err.explanation ?? err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
         ...(err.code === 422 ? {retryable:false} : {})});
     });
     app.get('/mail/status',async () => {

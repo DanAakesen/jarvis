@@ -488,6 +488,79 @@ describe('owner Mail', () => {
       expect(warn.mock.calls).toEqual([[logged,'mail.draft_unreadable']]);
     }
   });
+  const htmlDraft = (html: string, plain?: string) => plain === undefined
+    ? ['To: friend@example.org','Content-Type: text/html; charset=UTF-8','',html].join('\r\n')
+    : ['To: friend@example.org','Content-Type: multipart/alternative; boundary="a"','','--a','Content-Type: text/plain; charset=UTF-8','',plain,
+      '--a','Content-Type: text/html; charset=UTF-8','',html,'--a--',''].join('\r\n');
+  it('checks a rewrite against the HTML it already proved whole, never a second read',async () => {
+    const {box,store,call,raw} = await setup();
+    const original = call.getMockImplementation()!;
+    const html = '<p><a href="https://example.org/offer">Read the offer</a></p>';
+    let reads = 0;
+    // Only the first read of the body is whole.
+    call.mockImplementation(async (path,options) => path === '/messages/draft1/attachments/html'
+      ? {data:Buffer.from(++reads === 1 ? html : '<p>Read the offer</p>').toString('base64url')} : original(path,options));
+    raw().payload = {headers:raw().payload.headers,mimeType:'text/html',body:{size:html.length,attachmentId:'html'}} as never;
+    const draft = (await getDraft(box,store,'correct')).draft;
+    reads = 0;
+    await expect(saveDraft(box,store,{text:'Read the offer Thanks'},'correct',draft.revision))
+      .rejects.toMatchObject({code:400,reason:'edit_in_gmail_to_keep_links_and_images'});
+    expect(call.mock.calls.some(([,options]) => options?.method === 'PUT')).toBe(false);
+  });
+  it.each([
+    ['another letter case in the path','<a href="https://example.org/Offer/A2">https://example.org/offer/a2</a>'],
+    ['another letter case in the query','<a href="https://example.org/?q=A">https://example.org/?q=a</a>'],
+    ['a longer address than the link','<a href="https://example.org/order">https://example.org/order/details</a>'],
+    ['words joined to the address','<a href="https://example.org/order">https://example.org/order</a>/details'],
+    ['words around the address','<a href="https://example.org/a">see https://example.org/a</a>'],
+    ['a lost https','<a href="https://example.org/">example.org</a>'],
+    ['a lost mail subject','<a href="mailto:dan@example.org?subject=Hi">dan@example.org</a>'],
+    ['a relative address','<a href="/offer">/offer</a>'],
+  ])('refuses a body change that would leave %s',async (_name,html) => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html));
+    await expect(saveDraft(box,store,{text:'New words'},'correct',(await open()).revision)).rejects.toMatchObject({code:400});
+    expect(puts()).toBe(0);
+  });
+  it.each([
+    '<a href="HTTPS://Example.ORG/Path?q=A">https://example.org/Path?q=A</a>',
+    '(<a href="https://example.org/a">https://example.org/a</a>).<br>Next',
+    '<div><a href="http://example.org/">example.org</a></div><div>Bye</div>',
+    '&lt;<a href="mailto:dan@Example.org">dan@example.org</a>&gt; wrote:',
+  ])('lets the body change when the words lead to the same place: %s',async html => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html));
+    await saveDraft(box,store,{text:'New words'},'correct',(await open()).revision);
+    expect(puts()).toBe(1);
+  });
+  it.each([
+    ['a remote picture','<div><img src="https://example.org/p.png" alt="Price list"></div>',''],
+    ['an inline picture with no file behind it','<img src="data:image/png;base64,iVBORw0KGgo=" alt="Price list">',undefined],
+    ['a picture beside an object placeholder','<p><img src="cid:gone" alt="Price list"></p>','\ufffc\r\n'],
+    ['a drawing','<div><svg><title>Price list</title></svg>&nbsp;</div>',undefined],
+  ])('sends a draft that holds only %s to Gmail instead of opening it blank',async (_name,html,plain) => {
+    const {app,raw,puts} = await storedDraft(htmlDraft(html,plain));
+    raw().payload = gmailPayload(htmlDraft(html,plain)) as never;
+    const warn = vi.spyOn(app.log,'warn');
+    const answer = await app.inject({url:'/mail/drafts/correct',headers});
+    expect(answer.statusCode).toBe(422);
+    expect(answer.json()).toEqual({error:'open_in_gmail',retryable:false,
+      message:'Open this draft in Gmail. It holds a picture or other content that Jarvis cannot show.'});
+    expect(warn.mock.calls).toEqual([[{gap:'unrepresented',parts:[]},'mail.draft_unreadable']]);
+    expect(puts()).toBe(0);
+  });
+  it('keeps empty drafts editable, shows words a blank plain part leaves out and lists a picture as a file',async () => {
+    for (const [html,plain] of [['<div><br></div>',''],['<html><head><meta charset="utf-8"></head><body></body></html>',undefined]] as const) {
+      const {box,store,open,puts} = await storedDraft(htmlDraft(html,plain));
+      const draft = await open();
+      expect(draft.text.trim()).toBe('');
+      await saveDraft(box,store,{text:'New words'},'correct',draft.revision);
+      expect(puts()).toBe(1);
+    }
+    expect((await (await storedDraft(htmlDraft('<p>Real words</p>','\r\n'))).open()).text).toBe('Real words');
+    const picture = ['To: friend@example.org','Content-Type: multipart/related; boundary="r"','','--r','Content-Type: text/html; charset=UTF-8','',
+      '<img src="cid:photo">','--r','Content-Type: image/png','Content-Disposition: inline; filename="photo.png"','Content-ID: <photo>',
+      'Content-Transfer-Encoding: base64','','iVBORw0KGgo=','--r--',''].join('\r\n');
+    expect(await (await storedDraft(picture)).open()).toMatchObject({text:'',attachments:[{name:'photo.png'}]});
+  });
   it('keeps links, images and styles byte for byte when only the subject or recipients change',async () => {
     const {box,store,call,open} = await storedDraft(richMime);
     const body = richMime.slice(richMime.indexOf('\r\n\r\n'));

@@ -419,7 +419,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   // Which body format of a refused draft failed and why: closed words only, never an id, address or content.
   if (input.msg === 'mail.draft_unreadable') {
     const fields: Record<string, unknown> = {};
-    if (typeof input.gap === 'string' && ['alternative','partial','unavailable'].includes(input.gap)) fields.gap = input.gap;
+    if (typeof input.gap === 'string' && ['alternative','partial','unavailable','unrepresented'].includes(input.gap)) fields.gap = input.gap;
     if (Array.isArray(input.parts)) {
       fields.parts = input.parts.slice(0,8).filter(part => typeof part === 'string' &&
         /^(?:text|html):(?:incomplete|invalid|unsupported_encoding|too_large|missing)$/u.test(part));

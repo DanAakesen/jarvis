@@ -893,6 +893,30 @@ describe('drafts changed in the provider app', () => {
     expect(ids((await get('/mail/sync/threads?folder=drafts')).json())).toEqual([reply, solo]);
   });
 
+  it('refuses a live drafts page after a draft vanished from an earlier page without any history', async () => {
+    const { gmail, get } = await mailbox();
+    gmail.send('t3');
+    gmail.draft('d3', 't3');
+    const page = async (cursor?: string) => get('/mail/threads?folder=drafts&limit=1' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+    const first = (await page()).json();
+    expect(ids(first)).toEqual(['d3']);
+    expect(ids((await page(first.nextCursor)).json())).toEqual([solo]);
+    gmail.threads.delete('t3');
+    const stale = await page(first.nextCursor);
+    expect([stale.statusCode, stale.json().error]).toEqual([409, 'stale_cursor']);
+    expect(ids((await page()).json())).toEqual([solo]);
+  });
+
+  it('reads every listed draft the mirror lacks, past one batch, before calling the folder whole', async () => {
+    const { gmail, store, mirrored, change, settle } = await mailbox();
+    for (let i = 0; i < 25; i++) { gmail.send(`s${i}`); gmail.draft(`d-${i}`, `s${i}`); }
+    await settle();
+    for (let i = 0; i < 25; i++) await store.remove(account, `s${i}`);
+    await change();
+    expect(await store.drafts(account, 100)).toMatchObject({ items: { length: 27 } });
+    expect(await mirrored()).toMatchObject({ complete: true, stale: false });
+  });
+
   it('keeps a surviving draft that a full refresh skipped between thread pages', async () => {
     const { gmail, settle, refresh, get } = await setup({}, true, true).then(world =>
       ({ ...world, get: (url: string) => world.app.inject({ url, headers }) }));
@@ -943,8 +967,8 @@ describe('drafts changed in the provider app', () => {
     change(gmail);
     const moved = await follow();
     expect([moved.statusCode, moved.json().error ?? ids(moved.json())]).toEqual([409, 'stale_cursor']);
-    // A first page reads the list once; a following page reads its own page and the history since the first.
-    expect([followed, gmail.calls.filter(call => call === 'history').length]).toEqual([2, 2]);
+    // A first page reads the list once; a following page reads its own page, the page before it and the history since the first.
+    expect([followed, gmail.calls.filter(call => call === 'history').length]).toEqual([3, 2]);
     expect(ids((await page('limit=10')).json())).toEqual(expected);
   });
 

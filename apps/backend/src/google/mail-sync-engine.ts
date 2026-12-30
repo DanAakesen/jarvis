@@ -409,10 +409,10 @@ export function createMailSync(options: MailSyncOptions) {
         finally { await flushSkips(account, ctx); }
         list = await reconcileDrafts(box, account);
       }
-      // Not done while an unlisted draft is still to be checked; one that stays after that keeps the folder partial.
+      // Not done while a draft Gmail dropped, or one it lists and the mirror cannot show, is still to be checked.
       const left = await unlisted();
       const { streams } = (await store.state(account))!;
-      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: !unchecked(left).length,
+      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: !unchecked([...left, ...list.missing]).length,
         partial: list.partial || left.length > 0, listed: list.requested } } });
     }
     const progress = state.streams[name];

@@ -196,9 +196,10 @@ export async function decodeBodies(box: Mailbox, raw: RawMessage, bodies: Part[]
  * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
  * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
  * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
- * a throttle or an unavailable Gmail still rejects so the caller can wait or retry.
+ * a throttle or an unavailable Gmail still rejects so the caller can wait or retry. `verifiedHtml` receives the source of
+ * the HTML parts proven whole, so a caller never has to read them a second time.
  */
-export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMessage> {
+export async function readMessage(box: Mailbox, raw: RawMessage, verifiedHtml?: string[]): Promise<MailMessage> {
   const head = envelope(raw, box);
   const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
     contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
@@ -216,6 +217,7 @@ export async function readMessage(box: Mailbox, raw: RawMessage): Promise<MailMe
   const whole = (kind: 'text' | 'html') => !failed.some(f => f.kind === kind);
   const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
   const html = content('html');
+  verifiedHtml?.push(...html);
   let rich: ReturnType<typeof inertHtml> | undefined;
   // HTML too complex to rebuild still has its words, read in one pass without its layout.
   let unformatted = '';
@@ -276,32 +278,80 @@ export function withHeaders(stored: string, changed: { subject?: string; to?: Ma
   return Buffer.from(fields.join(newline) + mime.slice(end.index),'latin1').toString('base64url');
 }
 
-// Elements a rebuilt draft cannot carry.
-const embedded = new Set(['img','svg','video','audio','object','embed','iframe']);
-const linkTarget = (value: string) => value.trim().toLowerCase().replace(/^(?:mailto:|tel:|https?:\/\/)/u,'').replace(/\/$/u,'');
-const words = (node: DefaultTreeAdapterMap['node']): string => tree.isTextNode(node) ? node.value
-  : 'childNodes' in node ? node.childNodes.map(words).join('') : '';
-function holdsLinkOrImage(node: DefaultTreeAdapterMap['node']): boolean {
-  if (tree.isElementNode(node)) {
-    if (embedded.has(node.tagName)) return true;
-    const href = node.tagName === 'a' ? node.attrs.find(a => a.name === 'href')?.value : undefined;
-    // A link that shows its own address is still usable as plain text.
-    if (href && !href.startsWith('#') && !words(node).toLowerCase().includes(linkTarget(href))) return true;
+// Elements that show something plain formatting cannot carry.
+const embedded = new Set(['img','svg','math','video','audio','object','embed','iframe','canvas','input','textarea','select','button']);
+type Element = DefaultTreeAdapterMap['element'];
+const embeds = (element: Element) => embedded.has(element.tagName) ||
+  element.attrs.some(a => a.name === 'background' || (a.name === 'style' && /url\s*\(/iu.test(a.value)));
+// The kept elements that set their text apart from its surroundings.
+const separates = new Set('p br div hr blockquote pre h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
+function someElement(node: DefaultTreeAdapterMap['node'], test: (element: Element) => boolean): boolean {
+  return (tree.isElementNode(node) && test(node)) || ('childNodes' in node && node.childNodes.some(child => someElement(child,test)));
+}
+
+/** Whether writing `shown` as plain text leads exactly where `href` leads. */
+function sameDestination(href: string, shown: string) {
+  // A link reader stops at a space and leaves closing punctuation out.
+  if (/\s/u.test(shown) || /[.,;:!?'"]$/u.test(shown)) return false;
+  const mail = /^mailto:([^?#@]+)@([^?#@]+)$/iu.exec(href);
+  if (mail) {
+    const at = shown.lastIndexOf('@');
+    return at > 0 && shown.slice(0,at) === mail[1] && shown.slice(at + 1).toLowerCase() === mail[2]!.toLowerCase();
   }
-  return 'childNodes' in node && node.childNodes.some(holdsLinkOrImage);
+  // An address written without a scheme is read as http.
+  const written = /^https?:\/\//iu.test(shown) ? shown
+    : /^[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?=[/?#]|$)/u.test(shown) ? 'http://' + shown : undefined;
+  if (!written || !/^https?:\/\//iu.test(href)) return false;
+  // URL parsing folds only what never matters: the case of scheme and host, a default port and an empty path.
+  try { return new URL(written).href === new URL(href).href; } catch { return false; }
+}
+
+/** Whether only the words of this HTML would lose an embedded element or where a link leads. */
+function losesContent(root: DefaultTreeAdapterMap['node']) {
+  if (someElement(root,embeds)) return true;
+  let text = '';
+  const links: { href: string; start: number; end: number }[] = [];
+  (function walk(node: DefaultTreeAdapterMap['node'], shown: boolean) {
+    if (tree.isTextNode(node)) { if (shown) text += node.value; return; }
+    const element = tree.isElementNode(node) ? node : undefined;
+    const separator = element && separates.has(element.tagName) ? '\n' : '';
+    text += separator;
+    const start = text.length;
+    if ('childNodes' in node) for (const child of node.childNodes) walk(child,shown && !(element && unshown(element)));
+    const href = element?.tagName === 'a' ? element.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
+    if (href && !href.startsWith('#')) links.push({ href, start, end: text.length });
+    text += separator;
+  })(root,true);
+  return links.some(({ href, start, end }) => {
+    const inner = text.slice(start,end);
+    const shown = inner.trim();
+    const from = start + inner.length - inner.trimStart().length;
+    // The address must stand alone, or the words next to it would become part of it.
+    return !shown || !/(?:^|\s)[(<[{"']*$/u.test(text.slice(Math.max(0,from - 32),from)) ||
+      !/^[)>\]}"'.,;:!?]*(?:\s|$)/u.test(text.slice(from + shown.length)) || !sameDestination(href,shown);
+  });
 }
 /**
  * Whether writing this draft again from Jarvis's plain formatting and files would lose a link, an image or where an image
- * sits in the text. Fonts and colours are not counted.
+ * sits in the text. Fonts and colours are not counted. `html` is the source `readMessage` proved whole.
  */
-export async function rebuildLoses(box: Mailbox, raw: RawMessage) {
-  const { files, bodies } = parts(raw);
-  if (files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')))) return true;
-  const html = bodies.filter(p => kindOf(p) === 'html');
-  const { decoded } = await decodeBodies(box,raw,html);
-  return html.some(part => {
-    const root = parseMailFragment(decoded.get(part) ?? '');
-    return !root || holdsLinkOrImage(root);
+export function rebuildLoses(raw: RawMessage, html: string[]) {
+  const inline = parts(raw).files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')));
+  return inline || html.some(source => {
+    const root = parseMailFragment(source);
+    return !root || losesContent(root);
+  });
+}
+/** Whether the HTML holds something that neither its words nor the file list show, such as a remote picture. */
+export function holdsUnlistedContent(raw: RawMessage, html: string[]) {
+  const listed = new Set(parts(raw).files.map(f => header(f.part,'content-id').replace(/^<|>$/gu,'')).filter(Boolean));
+  const unlisted = (element: Element) => {
+    const source = element.tagName === 'img' ? element.attrs.find(a => a.name === 'src')?.value ?? '' : '';
+    return embeds(element) && !(/^cid:/iu.test(source) && listed.has(source.slice(4)));
+  };
+  return html.some(source => {
+    const root = parseMailFragment(source);
+    return !root || someElement(root,unlisted);
   });
 }
 

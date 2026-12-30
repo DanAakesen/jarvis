@@ -4,8 +4,8 @@ import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef, type MailContentGap } from '@jarvis/contracts';
 import { check, DamagedContent, digest, draftPath, fault, MailFault, MiB, opaque, opaqueDraft, openMailbox, type Mailbox } from './mail-session.js';
-import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, rebuildLoses, verified, withHeaders,
-  type DraftFile, type RawMessage } from './mail-mime.js';
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, holdsUnlistedContent, inertHtml, parts, readMessage, rebuildLoses,
+  verified, withHeaders, type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
 import type { DraftSource, MailStore } from './mail-store.js';
 import type { GoogleApiClient } from './api-client.js';
@@ -82,15 +82,30 @@ export class UnreadableDraft extends DamagedContent {
   constructor(readonly gap: MailContentGap) { super('incomplete_content'); }
 }
 
+/** A draft whose content Jarvis cannot show, so that nobody takes it for a blank one. */
+export class OpenInGmail extends MailFault {
+  constructor() {
+    super(422,'open_in_gmail');
+    this.explanation = 'Open this draft in Gmail. It holds a picture or other content that Jarvis cannot show.';
+  }
+}
+// Spaces, invisible marks and the placeholder character some editors put where a picture sits.
+const blank = (text: string) => !text.replace(/[\s\u00ad\u200b-\u200d\u2060\ufeff\ufffc]/gu,'');
+
 export async function getDraft(box: Mailbox, store: MailStore, draftId: string, expected?: string) {
   const value = await box.call(draftPath(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
   check(value.id === draftId);
   const raw = gmailMessage.parse(value.message);
   // Another mail app discards a draft by moving it to the Bin. It is gone here too, and nothing may save over it or send it.
   check(!raw.labelIds.includes('TRASH'),404,'missing');
-  const mail = await readMessage(box,raw);
+  const html: string[] = [];
+  const mail = await readMessage(box,raw,html);
   // Saving would overwrite the Gmail draft with the part that could be read.
   if (mail.contentGap) throw new UnreadableDraft(mail.contentGap);
+  // A plain part can be blank while the HTML beside it has the words.
+  const words = mail.html && blank(mail.text) ? inertHtml(mail.html).text : '';
+  const text = blank(words) ? mail.text : words;
+  if (blank(text) && holdsUnlistedContent(raw,html)) throw new OpenInGmail();
   const revision = digest('draft',draftId,mail.revision);
   check(expected === undefined || revision === expected);
   const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
@@ -99,8 +114,8 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   const invalid = (['to','cc','bcc'] as const).some(key => header(raw.payload,key) && !(key === 'bcc' ? bcc : mail[key]).length);
   const draft = mailDraftSchema.parse({ ...meta, draftId, revision, to:mail.to, cc:mail.cc,
     mailSelection:{accountId:box.accountId,threadId:mail.threadId,messageId:mail.messageId,revision:mail.revision},
-    ...(invalid ? {recipientReviewRequired:true} : {}), bcc, subject:mail.subject, text:mail.text, html:mail.html, attachments:mail.attachments });
-  return { draft, raw, refs };
+    ...(invalid ? {recipientReviewRequired:true} : {}), bcc, subject:mail.subject, text, html:mail.html, attachments:mail.attachments });
+  return { draft, raw, refs, html };
 }
 
 /** The draft's stored MIME, proven to be the message that was just checked. */
@@ -151,7 +166,7 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       isDeepStrictEqual(patch.attachments ?? base.attachments,base.attachments)) {
       headersOnly = { ...(patch.subject !== undefined && patch.subject !== fields.subject ? {subject:patch.subject} : {}),
         ...(patch.to ? {to:patch.to} : {}), ...(patch.cc ? {cc:patch.cc} : {}), ...(patch.bcc ? {bcc:patch.bcc} : {}) };
-    } else check(!await rebuildLoses(box,raw),400,'edit_in_gmail_to_keep_links_and_images');
+    } else check(!rebuildLoses(raw,current.html),400,'edit_in_gmail_to_keep_links_and_images');
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);
