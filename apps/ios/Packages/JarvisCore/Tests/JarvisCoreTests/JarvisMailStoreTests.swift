@@ -514,10 +514,14 @@ private actor FakeGmail: JarvisMailAdapter {
 
     private var isHoldingUpload = false
     func holdUploads(_ holds: Bool) { isHoldingUpload = holds }
+    private var uploadsSucceed = false
+    func allowUploads() { uploadsSucceed = true }
 
     func upload(_ file: JarvisMailUpload, key: String) async throws -> JarvisMailAttachment {
         while isHoldingUpload { try await Task.sleep(for: .milliseconds(5)) }
-        throw JarvisMailError(.invalid, message: "-")
+        guard uploadsSucceed else { throw JarvisMailError(.invalid, message: "-") }
+        return try decode(JarvisMailAttachment.self,
+                          ["id": "u1", "name": file.name, "mimeType": file.mimeType, "size": 1])
     }
 
     func download(messageId: String, attachmentId: String) async throws -> Data { Data() }
@@ -1812,6 +1816,162 @@ final class JarvisMailStoreTests: XCTestCase {
         let sent = await gmail.sent
         XCTAssertEqual(sent, [])
         XCTAssertEqual(composer.step, .edit)
+        XCTAssertNotNil(composer.error, "nothing sent is never silent")
+    }
+
+    // MARK: Replacing a removed draft, and sign-out (#2966)
+
+    func testTheReplacementOfARemovedDraftIsSentExactlyOnce() async throws {
+        for answer in [LateAnswer.unreadable, .unavailable, .lost] {
+            for hasFile in [false, true] {
+                let note = "\(answer), file: \(hasFile)"
+                let (gmail, store) = await withTwoDrafts()
+                if hasFile { await gmail.attachFile(firstDraft, name: "plan.pdf") }
+                let composer: JarvisMailComposer
+                if answer == .lost {
+                    composer = try await loaded(store, firstDraft)
+                    composer.body = "Mine"
+                    await gmail.losePatchAnswer()
+                    let saved = await composer.save()
+                    XCTAssertFalse(saved)
+                } else {
+                    try await editOffline(gmail, store, firstDraft, body: "Mine")
+                    await arrange(answer, gmail)
+                    store.openDraft(firstDraft)
+                    composer = try XCTUnwrap(store.composer)
+                    try await waits("failed read") { composer.error != nil }
+                    await recover(gmail)
+                }
+                await gmail.discardDraft(firstDraft)
+                var reviewed = await composer.review()
+                XCTAssertFalse(reviewed, note)
+                XCTAssertTrue(composer.isRemoved, note)
+                reviewed = await composer.review()
+                XCTAssertTrue(reviewed, "\(note): \(composer.error ?? "")")
+                XCTAssertEqual(composer.body, "Mine", note)
+                XCTAssertNotEqual(composer.draftId, firstDraft, note)
+                let revision = try XCTUnwrap(composer.revision, note)
+                await store.send()
+                await store.send()
+                let sent = await gmail.sent
+                XCTAssertEqual(sent, [revision], "\(note): \(composer.error ?? "no error")")
+            }
+        }
+    }
+
+    /// A new sign-in over the same stored drafts, typing newer text than what was on its way.
+    private func signInAgain(_ gmail: FakeGmail, _ drafts: MemoryDrafts) async throws -> JarvisMailComposer {
+        let next = await draftStore(gmail, drafts)
+        next.openDraft(firstDraft)
+        let composer = try XCTUnwrap(next.composer)
+        try await waits("shown") { !composer.isAwaitingDraft }
+        composer.body = "Latest in new session"
+        composer.persist()
+        return composer
+    }
+
+    private func storedBody(_ drafts: MemoryDrafts, _ composer: JarvisMailComposer) -> String? {
+        drafts.load(composer.key)?.body
+    }
+
+    func testAReadFromBeforeSignOutNeverOverwritesNewerTyping() async throws {
+        for answer in [LateAnswer.saved, .missing, .unreadable, .unavailable] {
+            let drafts = MemoryDrafts()
+            let (gmail, store) = await withTwoDrafts(drafts)
+            try await editOffline(gmail, store, firstDraft, body: "Unsaved previous session")
+            await gmail.holdNextDraftCall()
+            store.openDraft(firstDraft)
+            let prior = try XCTUnwrap(store.composer)
+            try await untilDraftCallWaits(gmail)
+            store.reset()
+            let newer = try await signInAgain(gmail, drafts)
+            await arrange(answer, gmail)
+            await gmail.releaseDrafts()
+            await prior.settle()
+            XCTAssertEqual(storedBody(drafts, newer), "Latest in new session", "\(answer)")
+        }
+    }
+
+    func testAnAutosaveFromBeforeSignOutNeverOverwritesNewerTyping() async throws {
+        for answer in LateAnswer.allCases {
+            let drafts = MemoryDrafts()
+            let (gmail, store) = await withTwoDrafts(drafts)
+            let prior = try await loaded(store, firstDraft)
+            prior.body = "On its way"
+            await gmail.holdNextDraftCall()
+            let autosave = Task { await prior.save() }
+            try await untilDraftCallWaits(gmail)
+            store.reset()
+            let newer = try await signInAgain(gmail, drafts)
+            await arrange(answer, gmail)
+            await gmail.releaseDrafts()
+            _ = await autosave.value
+            await prior.settle()
+            XCTAssertEqual(storedBody(drafts, newer), "Latest in new session", "\(answer)")
+        }
+    }
+
+    func testAConflictReadFromBeforeSignOutNeverOverwritesNewerTyping() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        let prior = try await loaded(store, firstDraft)
+        await gmail.editDraft(firstDraft, text: "Changed in Gmail")
+        prior.body = "Old session"
+        await gmail.holdNextDraftCall()
+        let autosave = Task { await prior.save() }
+        try await untilDraftCallWaits(gmail)
+        store.reset()
+        let newer = try await signInAgain(gmail, drafts)
+        await gmail.releaseDrafts()
+        _ = await autosave.value
+        XCTAssertEqual(storedBody(drafts, newer), "Latest in new session")
+    }
+
+    func testTextTypedJustBeforeSignOutIsStillThere() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        let composer = try await loaded(store, firstDraft)
+        composer.body = "Not yet autosaved"
+        store.reset()
+        composer.body = "Typed into a sheet on its way out"
+        composer.persist()
+        XCTAssertEqual(storedBody(drafts, composer), "Not yet autosaved")
+        let next = await draftStore(gmail, drafts)
+        next.openDraft(firstDraft)
+        XCTAssertEqual(next.composer?.body, "Not yet autosaved")
+    }
+
+    func testNothingIsWrittenOrSentForAComposeFromBeforeSignOut() async throws {
+        enum Work: CaseIterable { case send, removeFile, attach }
+        for work in Work.allCases {
+            let (gmail, store) = await withTwoDrafts()
+            await gmail.attachFile(firstDraft, name: "plan.pdf")
+            await gmail.allowUploads()
+            let composer = try await loaded(store, firstDraft)
+            let file = try XCTUnwrap(composer.attachments.first)
+            let reviewed = await composer.review()
+            XCTAssertTrue(reviewed)
+            await gmail.holdNextDraftCall()
+            let reading = Task { await composer.load() }
+            try await untilDraftCallWaits(gmail)
+            let working = Task {
+                switch work {
+                case .send: await store.send()
+                case .removeFile: await composer.remove(file)
+                case .attach:
+                    await composer.attach(name: "a.pdf", mimeType: "application/pdf", data: Data([1]),
+                                          choice: composer.attachChoice())
+                }
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            store.reset()
+            await gmail.releaseDrafts()
+            _ = await reading.value
+            await working.value
+            let sent = await gmail.sent, writes = await gmail.patchAttempts
+            XCTAssertEqual(sent, [], "\(work)")
+            XCTAssertEqual(writes, 0, "\(work)")
+        }
     }
 
     func testAReplyStillAttachingIsTheSameComposeFromDrafts() async throws {

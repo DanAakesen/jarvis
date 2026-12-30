@@ -1435,8 +1435,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         notice = nil
         sendNotice = nil
         conversation = nil
+        // Nothing detached here may keep, write or send anything later; what is on screen is stored first.
+        if let composer, composer.hasUnsavedText { composer.persist() }
+        for kept in [composer].compactMap({ $0 }) + heldComposers.values + watchedSends.values { kept.retire() }
         composer = nil
-        for kept in heldComposers.values where kept.isAwaitingDraft { kept.retire() }
         heldComposers = [:]
         watchedSends = [:]
         trackedSends = []

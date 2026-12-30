@@ -259,6 +259,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         }
         do {
             let draft = try await adapter.getDraft(draftId)
+            // An answer about a draft this compose no longer has says nothing about its new one.
+            guard draftId == self.draftId else { return false }
             merge(draft, unsaved: unsaved, before: before)
             isUnreadable = false
             needsReread = false
@@ -267,6 +269,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             persist()
             return true
         } catch {
+            guard draftId == self.draftId else { return false }
             if Self.isGone(error) {
                 loseDraft()
             } else {
@@ -329,7 +332,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         return failure.code == .notFound && failure.reason == "missing"
     }
 
-    /// Replaced by a fresh compose of the same draft: whatever it still reads changes nothing.
+    /// Replaced, put away unread or signed out: whatever still arrives for it keeps, writes and sends nothing.
     func retire() {
         isDiscarded = true
     }
@@ -343,6 +346,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         restored = nil
         maybeWritten = nil
         isConflicted = false
+        // A failed read was about the draft that is gone.
+        needsReread = false
+        isUnreadable = false
         draftId = nil
         revision = nil
         saved = nil
@@ -378,7 +384,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
                 pendingCreate = nil
                 adopt(draft, sent: pending.sent, isNew: true)
             }
-            if let draftId, let revision, let patch = try changes(), !patch.isEmpty {
+            if !isDiscarded, let draftId, let revision, let patch = try changes(), !patch.isEmpty {
                 let sent = fields
                 maybeWritten = sent
                 persist()
@@ -481,7 +487,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     ) async -> Bool {
         guard await readyToWrite() else { return false }
         return await exclusively {
-            guard !self.needsReread, let draftId = self.draftId, let revision = self.revision else { return false }
+            guard !self.isDiscarded, !self.needsReread, let draftId = self.draftId,
+                  let revision = self.revision else { return false }
             let sent = self.fields, unsaved = self.unsavedFields
             do {
                 let patch = JarvisMailDraftPatch(attachments: make(self.attachments))
@@ -548,8 +555,13 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         isSending = true
         defer { isSending = false }
         await settle()
-        // A read that failed meanwhile has already said why and gone back to editing.
-        guard !needsReread else { return nil }
+        guard !isDiscarded else { return nil }
+        // A failed read has gone back to editing; it is never silent about why nothing was sent.
+        guard !needsReread else {
+            step = .edit
+            error = error ?? "Gmail's draft could not be read, so nothing was sent. Review it again."
+            return nil
+        }
         guard step == .review, let reviewed, reviewed.draftId == draftId, reviewed.revision == revision,
               reviewed.fields.matches(fields) else {
             step = .edit
