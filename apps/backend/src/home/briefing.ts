@@ -14,7 +14,7 @@ import {
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
 import { sharedRead } from '../core/shared-read.js';
-import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
+import { retainsObservedText, type PiSituationService, type PiSituationView, type SituationMark } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
@@ -76,7 +76,8 @@ type Document = {
   closed?: 'dismissed';
 };
 export interface BriefingStore {
-  read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
+  /** `mark` is the `situationMark` of what the cards are judged against, read after the row. */
+  read(signal?: AbortSignal): Promise<{ revision: string; state: Document; mark: SituationMark } | null>;
   save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
 }
 export type HomePublication = 'published' | 'superseded' | 'skipped' | 'unavailable';
@@ -134,7 +135,7 @@ export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generat
 // Stands in when the feed has no card left to judge. Without a state, nothing checked against it passes.
 const unreadView: PiSituationView = {
   state: null, revision: 0, hash: null, policyRevision: '', staleSources: [], missingSources: [], disabledSources: [],
-  freshSources: [], asOf: null, updatedAt: null, lastActivation: null,
+  freshSources: [], asOf: null, updatedAt: null, lastActivation: null, mark: { settings: '', refs: {} },
 };
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 // A stored item keeps its figures while they move a little, so it says when they were right. The mark is display only.
@@ -460,6 +461,10 @@ async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: A
   return result;
 }
 
+// Whether a view judges the stored cards, current and replaced, as the authority read with their row would.
+const sameAuthority = ({ entries, replaced = [] }: Document, row: SituationMark, view: SituationMark) =>
+  row.settings === view.settings && [...entries, ...replaced].every(entry => entry.refIds.every(id => row.refs[id] === view.refs[id]));
+
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
   // Orders Health reads, strictly forward even within one millisecond.
@@ -492,30 +497,47 @@ export function createHomeBriefing(options: Options) {
       return null;
     }
   }
+  /**
+   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one. When
+   * the row's authority differs for a record a card cites, they were read across a change and both are read again.
+   */
+  async function feedAndSituation(signal: AbortSignal, activation?: PiSituationView, feed?: ReadTrace) {
+    for (let attempt = 1; ; attempt++) {
+      const settings = await step(feed, 'settings', signal, () => options.settings(signal));
+      if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
+      // Whatever is still running when this attempt settles is cancelled, whichever side failed.
+      const settled = new AbortController();
+      const reading = AbortSignal.any([signal, settled.signal]);
+      const dropped = new AbortController();
+      const judging = AbortSignal.any([reading, dropped.signal]);
+      const stored = step(feed, 'briefing', reading, () => store.read(reading));
+      const situation = activation ? Promise.resolve(activation)
+        : step(feed, 'situation', judging, () => options.situation.read(judging, settings));
+      // The feed may turn out not to need the situation, so an early failure waits until that is known.
+      situation.catch(() => {});
+      // With no stored card left to show, the feed neither waits for the situation nor fails with it.
+      const needed = !feed ? situation : stored.then(row => {
+        if (row?.state.entries.some(entry => Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(row.state, entry))) {
+          return situation;
+        }
+        dropped.abort();
+        feed.pending.delete('situation');
+        return unreadView;
+      });
+      const [row, view] = await Promise.all([stored, needed]).finally(() => settled.abort());
+      signal.throwIfAborted();
+      // A view the caller read for its own wake stays as it is, and an unread one judges nothing.
+      if (activation || !row || view === unreadView || sameAuthority(row.state, row.mark, view.mark)) {
+        return { settings, row, view };
+      }
+      if (attempt === 3) throw new Error('briefing_contention');
+    }
+  }
   /** Only the GET feed read passes `feed`, to time its stages: it judges stored cards and nothing else. */
   async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, feed?: ReadTrace) {
-    const settings = await step(feed, 'settings', signal, () => options.settings(signal));
-    if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    // The stored feed and the situation are read side by side, so a caller that needs both waits only for the slower one.
-    const stored = step(feed, 'briefing', signal, () => store.read(signal));
-    const unused = new AbortController();
-    const reading = AbortSignal.any([signal, unused.signal]);
-    const situation = activation ? Promise.resolve(activation)
-      : step(feed, 'situation', reading, () => options.situation.read(reading, settings));
-    // The feed may turn out not to need the situation, so an early failure waits until that is known.
-    situation.catch(() => {});
-    // With no stored card left to show, the feed neither waits for the situation nor fails with it.
-    const needed = !feed ? situation : stored.then(row => {
-      if (row?.state.entries.some(entry => Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(row.state, entry))) {
-        return situation;
-      }
-      unused.abort();
-      feed.pending.delete('situation');
-      return unreadView;
-    });
-    // A read left behind when the other one failed is cancelled.
-    const [row, view] = await Promise.all([stored, needed]).finally(() => unused.abort());
-    signal.throwIfAborted();
+    const read = await feedAndSituation(signal, activation, feed);
+    if (!read) return;
+    const { settings, row, view } = read;
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
     // Read only when something needs it: a live item that cites today's figures, or an assessment about to be made.

@@ -44,6 +44,8 @@ import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { createHomeGenerationStore, homeLeaseMs, nilRevision } from '../home/generation.js';
 import { createSqlHomeBackend } from './home-generation-store.js';
+import { sqlBriefingStore } from './home-briefing-store.js';
+import { createHomeBriefing } from '../home/briefing.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -173,6 +175,67 @@ async function situationReceiptScenario() {
     signal);
   expect((await store.read(owner, signal, { view: true }))!.authoritativeRefs).toEqual([]);
   expect(await unused()).toBe(piled);
+}
+
+/** The Home row and a situation view mark the same authority in real SQL, and a change between their reads is noticed. */
+async function homeMarkScenario() {
+  const signal = AbortSignal.timeout(60_000);
+  const owner = randomUUID();
+  let tick = Date.parse('2026-11-16T08:00:00.000Z');
+  const at = () => new Date(tick);
+  const proactive = createProactiveStore(pool, owner);
+  const situation = createPiSituationService({ owner, store: createPiSituationStore(pool), proactive, now: at, sources: [] });
+  const observe = () => situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt: at().toISOString(),
+    facts: [{ ref: 'event:walk', kind: 'event', label: 'Walk', text: 'Walk at 14', observedAt: at().toISOString() }] }, signal);
+  const rows = sqlBriefingStore(pool, owner);
+  let held: Promise<void> | undefined;
+  let viewed: (() => void) | undefined;
+  const home = createHomeBriefing({
+    store: { save: rows.save, read: async (s) => {
+      const wait = held;
+      held = undefined;
+      await wait;
+      return rows.read(s);
+    } },
+    situation: { read: async (s, settings) => {
+      const view = await situation.read(s, settings);
+      viewed?.();
+      return view;
+    } },
+    settings: () => proactive.settings.read(), instruction: async () => '', budget: async () => 'ok', now: at,
+  });
+  const marks = async () => [(await rows.read(signal))!.mark, (await situation.read(signal)).mark];
+  try {
+    await observe();
+    const view = await situation.read(signal);
+    const assessment = (await home.prepare(view, false, signal))!;
+    expect(assessment.stage({ items: [{ headline: 'A planned walk is coming up', body: 'It fits the afternoon.',
+      highlights: ['planned walk'], expiresAt: new Date(tick + 6 * 3_600_000).toISOString(), category: 'suggestion',
+      scope: 'personal', refIds: [view.state!.refs[0]!.id] }] })).toBe(true);
+    expect(await assessment.publish(signal)).toBe('published');
+    const [published, current] = await marks();
+    expect(published).toEqual(current);
+    tick += 60_000;
+    await observe();
+    expect(await marks()).toEqual([published, published]);
+    const card = (await home.read(signal)).items[0]!;
+    expect(card.headline).toBe('A planned walk is coming up');
+
+    // Calendar is switched off after the view is read and before the row is.
+    const release = Promise.withResolvers<void>();
+    const seen = Promise.withResolvers<void>();
+    held = release.promise;
+    viewed = seen.resolve;
+    const chat = home.resolve({ id: card.id, revision: card.revision }, signal);
+    await seen.promise;
+    await proactive.settings.patch({ sources: { calendar: false } });
+    release.resolve();
+    expect(await chat).toBe('stale');
+    const [off, offView] = await marks();
+    expect(off).toEqual(offView);
+    expect(off).not.toEqual(published);
+    expect((await home.read(signal)).items).toEqual([]);
+  } finally { await pool.request().batch('DELETE FROM dbo.home_briefing;'); }
 }
 
 /** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
@@ -3245,6 +3308,7 @@ describe('real SQL Server migration contract', () => {
           .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
 
         await situationReceiptScenario();
+        await homeMarkScenario();
         await homeGenerationScenario();
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');

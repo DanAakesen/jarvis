@@ -12,6 +12,8 @@ import {
   piSituationHash,
   projectSourceObservations,
   sanitizeLegacyPiSituationState,
+  situationMark,
+  type SituationMark,
   sourceRefsFor,
   staleReasonsFor,
   PiSituationError,
@@ -150,25 +152,62 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
   finally { signal.removeEventListener('abort', cancel); }
 }
 
+const authorityColumns = `authority.receipt_id, authority.source_id, authority.ref_id,
+    authority.provider_identity,
+    authority.label, authority.evidence_scope, authority.mail_subject_fingerprint, authority.observed_at, authority.expires_at, authority.material_hash,
+    authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason`;
+// Receipts are never removed, so no load may grow with them: each seeks by ref, and the forced join order keeps that
+// plan whatever the table's size or statistics. A view needs the active receipt of each ref in the state (at most 48).
+const viewAuthoritySelect = `SELECT ${authorityColumns}
+  FROM (SELECT JSON_VALUE(item.[value], '$.source') COLLATE Latin1_General_100_BIN2 AS source_id,
+      JSON_VALUE(item.[value], '$.id') COLLATE Latin1_General_100_BIN2 AS ref_id
+    FROM dbo.pi_situational_state AS current_state CROSS APPLY OPENJSON(current_state.state_json, '$.refs') AS item
+    WHERE current_state.owner_object_id = @owner) AS wanted
+  INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
+    ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id AND authority.ref_id = wanted.ref_id
+      AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL`;
+
+/**
+ * Appended to another owner-scoped read (`@owner`), these statements return what `situationMarkFromRows` needs in the
+ * same round trip, so a reader learns whether its view is still current without another one.
+ */
+export const situationMarkSelect = `
+  SELECT paused, monthly_budget_dkk, background_turns_per_day, daily_outreach_limit, daily_x_watch_checks_limit,
+    sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
+  FROM dbo.proactive_settings WHERE owner_object_id = @owner;
+  SELECT source_id, state, observed_at, verified_at, invalidated_at
+  FROM dbo.proactive_source_status WHERE owner_object_id = @owner;
+  SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id = @owner;
+  ${viewAuthoritySelect};`;
+
+export function situationMarkFromRows([settings, statuses, state, authority]: readonly unknown[][]): SituationMark {
+  const row = (settings as ProactiveSettingsRow[])[0];
+  const stored = (state as { state_json: string }[])[0];
+  const time = (value: Date | string | null) => value === null ? null : date(value).toISOString();
+  try {
+    return situationMark(
+      proactiveSettingsRevision(row ? proactiveSettingsFromRow(row) : defaultProactiveSettings()),
+      (statuses as { source_id: SourceId; state: 'ok' | 'unavailable' | 'stale'; observed_at: Date | string | null;
+        verified_at: Date | string; invalidated_at: Date | string | null }[]).map((status) => ({
+        id: status.source_id, state: status.state, observedAt: time(status.observed_at),
+        verifiedAt: date(status.verified_at).toISOString(), invalidatedAt: time(status.invalidated_at),
+      })),
+      stored ? {
+        state: sanitizeLegacyPiSituationState(JSON.parse(stored.state_json)).state,
+        authoritativeRefs: safeAuthorityRefs((authority as AuthorityRow[]).map(authorityRef)),
+      } : null,
+    );
+  } catch {
+    // Matches no view, and the view read that follows reports what is wrong.
+    return { settings: '', refs: {} };
+  }
+}
+
 /** Bounded, owner-scoped situational state. The row is revision checked; provider conversation state is never used. */
 export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationStore {
   const select = `SELECT owner_object_id, schema_version, revision, state_json, content_hash,
     last_activation_id, last_activation_type, last_activation_source, last_activation_at,
     as_of_at, updated_at FROM dbo.pi_situational_state`;
-  const authorityColumns = `authority.receipt_id, authority.source_id, authority.ref_id,
-      authority.provider_identity,
-      authority.label, authority.evidence_scope, authority.mail_subject_fingerprint, authority.observed_at, authority.expires_at, authority.material_hash,
-      authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason`;
-  // Receipts are never removed, so no load may grow with them: each seeks by ref, and the forced join order keeps that
-  // plan whatever the table's size or statistics. A view needs the active receipt of each ref in the state (at most 48).
-  const viewAuthoritySelect = `SELECT ${authorityColumns}
-    FROM (SELECT JSON_VALUE(item.[value], '$.source') COLLATE Latin1_General_100_BIN2 AS source_id,
-        JSON_VALUE(item.[value], '$.id') COLLATE Latin1_General_100_BIN2 AS ref_id
-      FROM dbo.pi_situational_state AS current_state CROSS APPLY OPENJSON(current_state.state_json, '$.refs') AS item
-      WHERE current_state.owner_object_id = @owner) AS wanted
-    INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
-      ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id AND authority.ref_id = wanted.ref_id
-        AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL`;
   // Writers can use a ref's active receipt, the exact generation it names (even once superseded) and one unused lookup of
   // the same material. Other pending generations are never loaded, however many there are. One activated receipt of an
   // observed source shows it was seen before; the oldest come first, so unused lookups are not walked.

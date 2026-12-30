@@ -263,6 +263,48 @@ export interface PiSituationView {
   readonly asOf: string | null;
   readonly updatedAt: string | null;
   readonly lastActivation: PiSituationRecord['lastActivation'];
+  /** `situationMark` of what this view was built from. */
+  readonly mark: SituationMark;
+}
+
+/** What judging the stored cards depends on: the settings, and each record a view may use, by ref id. */
+export type SituationMark = { readonly settings: string; readonly refs: Readonly<Record<string, string>> };
+
+/**
+ * Marks each receipt-backed record with its material, facts, follow-ups, evidence policy and source availability. A poll
+ * that only verifies the same material again leaves its mark unchanged.
+ */
+export function situationMark(
+  policyRevision: string,
+  statuses: readonly Pick<SourceStatus, 'id' | 'state' | 'observedAt' | 'verifiedAt' | 'invalidatedAt'>[],
+  record: Pick<PiSituationRecord, 'state' | 'authoritativeRefs'> | null,
+): SituationMark {
+  if (!record) return { settings: policyRevision, refs: {} };
+  const receipts = record.authoritativeRefs ?? [];
+  const state = retainAuthoritativePiSituationState(record.state, receipts);
+  const evidence = new Map(receipts
+    .filter((receipt) => receipt.activatedAt !== null && receipt.invalidatedAt === null)
+    .map((receipt) => [authorityKey(receipt), receipt.evidence]));
+  const byStatus = new Map(statuses.map((status) => [status.id, status]));
+  const held = new Map(state.sources.map(({ id, verifiedAt }) => [id, verifiedAt]));
+  const availability = (source: SourceId) => {
+    const status = byStatus.get(source);
+    if (!status) return null;
+    const verified = held.get(source);
+    const at = status.verifiedAt ?? status.observedAt;
+    // A view treats a source as stale while the state holds another generation than its status.
+    return [status.state, status.observedAt === null, status.invalidatedAt ?? null,
+      verified === undefined || at === null || Date.parse(verified) === Date.parse(at)];
+  };
+  return { settings: policyRevision, refs: Object.fromEntries(state.refs.map((ref) => [ref.id,
+    createHash('sha256').update(JSON.stringify([
+      ref.source, ref.identity, ref.label, ref.materialHash, ref.expiresAt, evidence.get(authorityKey(ref)),
+      availability(ref.source),
+      state.facts.filter(({ refIds }) => refIds.includes(ref.id))
+        .map((fact) => [fact.id, fact.refIds, fact.text, fact.stale, fact.expiresAt]).sort(),
+      state.followUps.filter(({ refIds }) => refIds.includes(ref.id))
+        .map((item) => [item.id, item.refIds, item.text, item.dueAt]).sort(),
+    ])).digest('hex')])) };
 }
 
 export interface PiSituationService {
@@ -821,6 +863,7 @@ export function createPiSituationService(options: {
       revision: record?.revision ?? 1,
       hash: record?.hash ?? null,
       policyRevision: proactiveSettingsRevision(settings),
+      mark: situationMark(proactiveSettingsRevision(settings), statuses, record),
       staleSources,
       missingSources,
       disabledSources,
