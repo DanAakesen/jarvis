@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSyncNotificationSchema, mailSyncRefreshSchema,
+import { mailDraftIdSchema, mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSyncNotificationSchema, mailSyncRefreshSchema,
   mailThreadsQuerySchema, type MailDetail, type MailSyncChanges, type MailSyncDetail, type MailSyncLabels, type MailSyncPage } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
@@ -9,7 +9,7 @@ import { message, unreadIn } from './mail-read.js';
 import { bytes, parts } from './mail-mime.js';
 import type { createCooldown, Quota } from './mail-throttle.js';
 import type { MailStore } from './mail-store.js';
-import { createMailSync, attachmentLimit, maxSkipped, readSyncCursor, syncCursor, type MailSync, type MailSyncOptions } from './mail-sync-engine.js';
+import { createMailSync, attachmentLimit, draftsRead, maxDrafts, maxSkipped, readSyncCursor, syncCursor, type MailSync, type MailSyncOptions } from './mail-sync-engine.js';
 import { folderQuery } from './mail-sync-query.js';
 import type { MailSyncPort } from './mail-sync-port.js';
 import { createActiveMailbox, type ActiveMailboxResolver } from './mail-active.js';
@@ -46,12 +46,12 @@ interface Snapshot { generation: number; seq: number }
 /** The page cursor carries the change position read before the first page, so every page of one listing reports the same list snapshot. */
 const encodePage = (account: string, scope: unknown, snapshot: Snapshot, next: NonNullable<ThreadPage['next']>) =>
   cursor(pageScope(account, scope), `${snapshot.generation}.${snapshot.seq}.${next.at}.${next.id}`);
-function decodePage(account: string, scope: unknown, value: string | undefined) {
+function decodePage(account: string, scope: unknown, value: string | undefined, idSchema: z.ZodType<string>) {
   if (!value) return undefined;
   const [generation, seq, at, ...rest] = resume(pageScope(account, scope), value).split('.');
   const id = rest.join('.');
   const numbers = [generation, seq, at].map(Number);
-  check(rest.length > 0 && numbers.every(Number.isSafeInteger) && mailIdSchema.safeParse(id).success, 409, 'stale_cursor');
+  check(rest.length > 0 && numbers.every(Number.isSafeInteger) && idSchema.safeParse(id).success, 409, 'stale_cursor');
   return { snapshot: { generation: numbers[0]!, seq: numbers[1]! }, at: numbers[2]!, id };
 }
 
@@ -64,22 +64,34 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
   };
   const readPage = async (sync: MailSync, account: string, q: z.infer<typeof mailThreadsQuerySchema>, scope: unknown): Promise<MailSyncPage> => {
     const current = await readState(sync, account);
-    const paged = decodePage(account, scope, q.cursor);
-    const at = paged && { at: paged.at, id: paged.id };
+    // Drafts are listed by draft id; a search over them reads the mirrored threads that carry a DRAFT label.
+    const byDraft = q.folder === 'drafts' && !q.q?.trim();
     // The change position is read before the page. A change committed meanwhile is then in the page and again in `changes`, never missed.
     const stored = await store.state(account);
+    // The mirrored draft list is read whole, and its cursors belong to exactly those drafts: a changed list refuses them.
+    const drafts = byDraft ? (await store.drafts(account, maxDrafts)).items : undefined;
+    const pageKey = drafts ? [scope, digest(drafts.map(t => [t.draftId, t.messageId]))] : scope;
+    const paged = decodePage(account, pageKey, q.cursor, byDraft ? mailDraftIdSchema : mailIdSchema);
+    const at = paged && { at: paged.at, id: paged.id };
     check(stored && (!paged || paged.snapshot.generation === stored.generation), 409, 'stale_cursor');
     const snapshot = paged?.snapshot ?? { generation: stored.generation, seq: stored.seq };
-    const stale = !current.recentReady || current.phase === 'recovering' || current.phase === 'error' || current.phase === 'reconnect';
+    const stale = !current.recentReady || ['recovering', 'paused', 'error', 'reconnect'].includes(current.phase);
     let page: ThreadPage;
     let unsupported: string[] = [];
     let unreadOnly = false;
     // Exhaustive only when the mirror is whole and current, every term was applied and the mirror can answer each term.
     // Free text reads a bounded set of body words per thread, and an attachment filter needs the bodies, so neither is proof of "no more".
-    let answerable = true;
-    // Drafts are listed by draft id; a search over them reads the mirrored threads that carry a DRAFT label.
-    if (q.folder === 'drafts' && !q.q?.trim()) {
-      page = await store.drafts(account, q.limit, at);
+    let answerable: boolean;
+    let behind = false;
+    if (drafts) {
+      const from = paged ? drafts.findIndex(t => t.draftId === paged.id) + 1 : 0;
+      const items = drafts.slice(from, from + q.limit);
+      const last = items.at(-1);
+      page = { items, next: last && from + items.length < drafts.length ? { at: Date.parse(last.at), id: last.draftId! } : null };
+      // Whole only when the list was read from Gmail after every change asked for up to this read.
+      const after = (await store.state(account))!;
+      behind = !draftsRead(stored) || !draftsRead(after) || after.draftsRequested !== stored.draftsRequested;
+      answerable = !stored.streams.drafts.partial && !after.streams.drafts.partial;
     } else {
       const parsed = folderQuery(q, at);
       unsupported = parsed.unsupported;
@@ -93,9 +105,9 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     const unread = await store.unreadLabels(account, page.items.filter(t => t.unread).map(t => t.threadId));
     const items = page.items.map(t => t.unread ? { ...t, unread: unreadIn(unread.get(t.threadId) ?? [], q.folder, q.labelId) } : t)
       .filter(t => !unreadOnly || t.unread);
-    return { items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
-      syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
-      source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
+    return { items, nextCursor: page.next ? encodePage(account, pageKey, snapshot, page.next) : null,
+      syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale: stale || behind, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
+      source: 'mirror', complete: current.historyComplete && !stale && !behind && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
   };
   const readDetail = async (sync: MailSync, account: string, id: string, focus?: string): Promise<MailSyncDetail> => {
     await sync.ensure(account);

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
   type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
-import { check, DamagedContent, digest, fault, MailFault, MiB, opaque, openMailbox, type Mailbox } from './mail-session.js';
+import { check, DamagedContent, digest, draftPath, fault, MailFault, MiB, opaque, opaqueDraft, openMailbox, type Mailbox } from './mail-session.js';
 import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, verified,
   type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
@@ -77,7 +77,7 @@ async function filesFor(box: Mailbox, store: MailStore, source: RawMessage | und
 }
 
 export async function getDraft(box: Mailbox, store: MailStore, draftId: string, expected?: string) {
-  const value = await box.call('/drafts/' + opaque(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
+  const value = await box.call(draftPath(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
   check(value.id === draftId);
   const raw = gmailMessage.parse(value.message);
   const mail = await readMessage(box,raw);
@@ -138,10 +138,10 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
     text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });
   const threadId = source.mode === 'forward' ? undefined : source.threadId ?? (source.refs.length ? raw?.threadId : undefined);
   const mime = buildMime(draft,files,source.refs,randomUUID());
-  const result = await box.call(draftId ? '/drafts/' + draftId : '/drafts',
+  const result = await box.call(draftId ? draftPath(draftId) : '/drafts',
     { method:draftId ? 'PUT' : 'POST', body:{ message:{raw:mime,...(threadId ? {threadId} : {})} } });
   try {
-    const id = opaque(result.id);
+    const id = opaqueDraft(result.id);
     check(!draftId || draftId === id);
     await store.source(box.accountId,id,source);
     return (await getDraft(box,store,id)).draft;
@@ -165,7 +165,7 @@ export async function dispatch(store: MailStore, google: GoogleApiClient, owner:
     const {draft,raw} = await getDraft(box,store,job.draftId,job.revision);
     canSend(draft);
     // Pin the exact MIME bytes even if another Gmail client edits the draft during dispatch.
-    const snapshot = await box.call('/drafts/' + job.draftId + '?format=raw',{maxResponseBytes:40 * MiB});
+    const snapshot = await box.call(draftPath(job.draftId) + '?format=raw',{maxResponseBytes:40 * MiB});
     const current = z.object({id:z.string(),threadId:z.string(),raw:z.string().min(1)}).parse(snapshot.message);
     check(snapshot.id === job.draftId && current.id === raw.id && current.threadId === raw.threadId);
     attempted = true;

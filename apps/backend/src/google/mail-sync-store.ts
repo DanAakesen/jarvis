@@ -10,21 +10,26 @@ interface StateRow {
 }
 const iso = (value: Date | null) => value ? value.toISOString() : null;
 const date = (value: string | null) => value ? new Date(value) : null;
-const toState = (r: StateRow): SyncState => ({
-  stage: r.stage, historyId: r.history_id, generation: r.generation, seq: Number(r.seq), floorSeq: Number(r.floor_seq), sweep: r.sweep,
-  streams: JSON.parse(r.streams_json) as SyncState['streams'], pending: JSON.parse(r.pending_json) as string[],
-  skipped: JSON.parse(r.skipped_json) as string[],
-  recentReady: r.recent_ready, historyComplete: r.history_complete, recovering: r.recovering, lastSyncedAt: iso(r.last_synced_at), nextAttemptAt: iso(r.next_attempt_at),
-  failures: r.failures, error: r.error, labelsAt: iso(r.labels_at), notifyState: r.notify_state, notifyExpiresAt: iso(r.notify_expires_at),
-});
+const toState = (r: StateRow): SyncState => {
+  const { requested = 0, ...streams } = JSON.parse(r.streams_json) as SyncState['streams'] & { requested?: number };
+  return {
+    stage: r.stage, historyId: r.history_id, generation: r.generation, seq: Number(r.seq), floorSeq: Number(r.floor_seq), sweep: r.sweep,
+    streams, draftsRequested: requested, pending: JSON.parse(r.pending_json) as string[],
+    skipped: JSON.parse(r.skipped_json) as string[],
+    recentReady: r.recent_ready, historyComplete: r.history_complete, recovering: r.recovering, lastSyncedAt: iso(r.last_synced_at), nextAttemptAt: iso(r.next_attempt_at),
+    failures: r.failures, error: r.error, labelsAt: iso(r.labels_at), notifyState: r.notify_state, notifyExpiresAt: iso(r.notify_expires_at),
+  };
+};
+/** The draft request count lives in `streams_json`; a write of the streams keeps the stored value in the same statement. */
+const requested = "ISNULL(TRY_CONVERT(int,JSON_VALUE(streams_json,'$.requested')),0)";
 
-type Column = { column: string; type: () => sql.ISqlTypeFactoryWithNoParams | sql.ISqlType; value: (state: SyncState) => unknown };
+type Column = { column: string; type: () => sql.ISqlTypeFactoryWithNoParams | sql.ISqlType; value: (state: SyncState) => unknown; set?: (value: string) => string };
 const columns: Partial<Record<keyof SyncState, Column>> = {
   stage: { column: 'stage', type: () => sql.VarChar(16), value: s => s.stage },
   historyId: { column: 'history_id', type: () => sql.VarChar(32), value: s => s.historyId },
   generation: { column: 'generation', type: () => sql.Int, value: s => s.generation },
   sweep: { column: 'sweep', type: () => sql.Int, value: s => s.sweep },
-  streams: { column: 'streams_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.streams) },
+  streams: { column: 'streams_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.streams), set: v => `JSON_MODIFY(${v},'$.requested',${requested})` },
   pending: { column: 'pending_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.pending) },
   skipped: { column: 'skipped_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.skipped) },
   recentReady: { column: 'recent_ready', type: () => sql.Bit, value: s => s.recentReady },
@@ -104,9 +109,12 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
         const request = req(account);
         const next = { ...(await read(account))!, ...patch } as SyncState;
         entries.forEach(([, c], i) => request.input('v' + i, c.type(), c.value(next)));
-        await request.query(`UPDATE dbo.mail_sync_state SET ${entries.map(([, c], i) => `${c.column}=@v${i}`).join(',')},updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
+        await request.query(`UPDATE dbo.mail_sync_state SET ${entries.map(([, c], i) => `${c.column}=${c.set?.('@v' + i) ?? '@v' + i}`).join(',')},updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
       }
       return (await read(account))!;
+    },
+    async invalidateDrafts(account) {
+      await req(account).query(`UPDATE dbo.mail_sync_state SET streams_json=JSON_MODIFY(streams_json,'$.requested',${requested}+1),updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
     },
     async claim(account, holder, ttlMs) {
       const result = await req(account).input('holder', sql.UniqueIdentifier, holder).input('ttl', sql.Int, ttlMs).query(
@@ -174,9 +182,10 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
           `DELETE FROM dbo.mail_search WHERE account_id=@account AND thread_id=@thread;
            INSERT dbo.mail_search(account_id,kind,token,thread_id)
              SELECT DISTINCT @account,k,t,@thread FROM OPENJSON(@tokens) WITH (k char(1) '$.k', t nvarchar(64) '$.t')`);
-        // Only messages that are new or changed are rewritten; an unchanged message keeps its stored row.
-        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s') j
-           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state)`;
+        // Only messages that are new or changed (revision, place, body state or draft details) are rewritten; the rest keep their stored row.
+        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s', d nvarchar(max) '$.d' AS JSON) j
+           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state
+             AND ISNULL(j.d,N'') COLLATE Latin1_General_100_BIN2=ISNULL(m.draft_json,N'') COLLATE Latin1_General_100_BIN2)`;
         await request().input('messages', json, messages).query(
           `DELETE m FROM dbo.mail_messages m WHERE m.account_id=@account AND m.thread_id=@thread AND NOT ${same};
            INSERT dbo.mail_messages(account_id,message_id,thread_id,history_id,at_ms,position,body_state,message_json,draft_json)
@@ -259,17 +268,11 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
         `SELECT TOP (@top) t.at_ms,t.thread_id,t.summary_json FROM dbo.mail_threads t WHERE ${where.join(' AND ')} ORDER BY t.at_ms DESC,t.thread_id DESC`);
       return pageOf(result.recordset.map(r => ({ at: Number(r.at_ms), id: r.thread_id, json: r.summary_json })), query.limit);
     },
-    async drafts(account, limit, cursor) {
-      const request = req(account).input('top', sql.Int, limit + 1);
-      let more = '';
-      if (cursor) {
-        request.input('cat', sql.BigInt, cursor.at).input('cid', id, cursor.id);
-        more = ' AND (m.at_ms<@cat OR (m.at_ms=@cat AND d.draft_id<@cid))';
-      }
-      const result = await request.query<{ at_ms: number | string; draft_id: string; draft_json: string }>(
+    async drafts(account, limit) {
+      const result = await req(account).input('top', sql.Int, limit + 1).query<{ at_ms: number | string; draft_id: string; draft_json: string }>(
         `SELECT TOP (@top) m.at_ms,d.draft_id,m.draft_json FROM dbo.mail_drafts d
          JOIN dbo.mail_messages m ON m.account_id=d.account_id AND m.message_id=d.message_id
-         WHERE d.account_id=@account AND m.draft_json IS NOT NULL${more} ORDER BY m.at_ms DESC,d.draft_id DESC`);
+         WHERE d.account_id=@account AND m.draft_json IS NOT NULL ORDER BY m.at_ms DESC,d.draft_id DESC`);
       return pageOf(result.recordset.map(r => ({ at: Number(r.at_ms), id: r.draft_id, json: JSON.stringify({ ...JSON.parse(r.draft_json), draftId: r.draft_id }) })), limit);
     },
     async thread(account, threadId): Promise<MirrorThread | undefined> {

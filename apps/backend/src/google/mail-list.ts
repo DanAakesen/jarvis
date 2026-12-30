@@ -1,15 +1,23 @@
 import { z } from 'zod';
-import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { matchesView, readThread, summarize, summaryMessage, message, unreadIn } from './mail-read.js';
+import { matchesView, readThread, summarize, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
 import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
-import { aborted, bindMailbox, boundedMap, check, cursor, digest, MailFault, resume, type Mailbox } from './mail-session.js';
+import { aborted, bindMailbox, boundedMap, check, cursor, digest, fault, MailFault, resume, type Mailbox } from './mail-session.js';
 
 const rowSchema = z.object({ id:mailIdSchema, historyId:z.unknown().optional(),
   message:z.object({ threadId:mailIdSchema, id:mailIdSchema }).optional() });
+const draftRowSchema = rowSchema.extend({ id:mailDraftIdSchema });
 type Row = z.infer<typeof rowSchema>;
+
+// Gmail's page tokens count positions, so a draft saved, discarded or sent while paging would repeat one draft and drop
+// another, on any later page. A drafts cursor therefore also carries the mailbox position the first page was read at.
+const draftCursorSchema = z.tuple([z.string(), z.string().regex(/^\d+$/u)]); // page token, first page's history ID
+function draftCursor(value: string) {
+  try { return draftCursorSchema.parse(JSON.parse(value)); } catch { throw new MailFault(409,'stale_cursor'); }
+}
 
 function listPath(box: Mailbox, q: MailThreadsQuery) {
   const scope = digest(box.accountId,q.folder,q.labelId,q.q);
@@ -17,7 +25,9 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
   const label = q.folder === 'label' ? q.labelId : q.folder === 'needs_reply' ? 'INBOX' :
     q.folder === 'waiting' ? 'SENT' : drafts || q.folder === 'archive' ? undefined : q.folder.toUpperCase();
   const params = new URLSearchParams({ maxResults: String(q.limit) });
-  if (q.cursor) params.set('pageToken',resume(scope,q.cursor));
+  const resumed = q.cursor ? resume(scope,q.cursor) : undefined;
+  const [token,since] = drafts && resumed ? draftCursor(resumed) : [resumed];
+  if (token) params.set('pageToken',token);
   if (label) params.set('labelIds',label);
   if (q.folder === 'spam' || q.folder === 'trash') params.set('includeSpamTrash','true');
   // Promotions, social, forum and update tabs never hold a personal request, so Gmail skips them before any thread is read.
@@ -25,7 +35,7 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
     q.folder === 'needs_reply' ? '-category:promotions -category:social -category:forums -category:updates' : '', q.q].filter(Boolean).join(' ');
   if (search) params.set('q',search);
   params.set('fields',drafts ? 'nextPageToken,drafts(id,message(id,threadId))' : 'nextPageToken,threads(id,historyId)');
-  return {scope,path:(drafts ? '/drafts?' : '/threads?') + params};
+  return {scope,since,path:(drafts ? '/drafts?' : '/threads?') + params};
 }
 
 /** The labels of each unread message, so one cached row can answer for whichever folder lists it. */
@@ -124,7 +134,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
 
   async function loadPage(session: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
     const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options),quotaUnits(path,options?.method) / 40)};
-    const {scope,path} = listPath(box,q);
+    const {scope,since,path} = listPath(box,q);
     const drafts = q.folder === 'drafts';
     const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
     const target = (row: Row) => drafts ? row.message?.id : row.id;
@@ -167,8 +177,15 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       metrics.stage = 'list';
       const listStart = Date.now();
       const listing = await session.call(path).finally(() => { metrics.listMs += Date.now() - listStart; });
-      const rows = z.array(rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
+      const rows = z.array(drafts ? draftRowSchema : rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
       metrics.rows = rows.length;
+      // Checked after this page is read, so any change that shifted it since the first page is seen. Expired history counts.
+      if (since) {
+        const start = Date.now();
+        const changed = await draftsChangedSince(session,since).catch(error => { if (fault(error).code === 404) return true; throw error; })
+          .finally(() => { metrics.listMs += Date.now() - start; });
+        check(!changed,409,'stale_cursor');
+      }
       if (!drafts) for (const row of rows) if (typeof row.historyId === 'string') options.observe?.(box.accountId,row.id,row.historyId);
       metrics.stage = drafts ? 'draft' : 'thread';
       // A 404 only proves a deletion race when the refreshed page no longer lists that resource.
@@ -176,8 +193,9 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       // Finish the in-flight reads so a simultaneous permission or quota failure still surfaces.
       const items = await boundedMap(rows,async row => !pass && missing ? undefined : readRow(row));
       if (!pass && missing) continue;
+      const next = listing.nextPageToken ? z.string().parse(listing.nextPageToken) : undefined;
       const page = {items:items.filter((i): i is MailThread => !!i && (!unreadView(q.q) || i.unread)),
-        nextCursor:listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
+        nextCursor:next ? cursor(scope,drafts ? JSON.stringify([next,since ?? resume(session.accountId,session.syncCursor)]) : next) : null,
         syncCursor:session.syncCursor, stale:false, fetchedAt:new Date().toISOString()};
       metrics.stage = 'complete';
       return page;

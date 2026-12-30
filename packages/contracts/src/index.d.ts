@@ -2661,6 +2661,7 @@ export interface MailError {
   retryable?: false;
 }
 export const mailIdSchema: ZodType<string>;
+export const mailDraftIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
 export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
 export const mailSenderSchema: ZodType<MailSender>;
@@ -2685,6 +2686,7 @@ export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
 export const mailDraftSchema: ZodType<MailDraft>;
 export const mailReceiptSchema: ZodType<MailReceipt>;
 export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailDraftDeletedSchema: ZodType<MailDeleted>;
 export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
 export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;
