@@ -50,6 +50,8 @@ final class JarvisWidgetSnapshotPublisher {
         notesClient = JarvisNotesClient(client: client)
         calendarSource = JarvisBackendCalendarSource(client: client)
         briefing.connect(JarvisHomeBriefingClient(client: client))
+        // At once, not behind the widget reads below: Home shows the briefing first.
+        briefing.prefetch()
         JarvisFactoryWidgetActions.queue = store.map { JarvisFactoryWidgetActionQueue(directory: $0.directory) }
         JarvisFactoryWidgetActions.handler = { [weak self] action, id in
             guard let self else { throw JarvisFactoryWidgetActions.Failure.unavailable }
@@ -89,8 +91,10 @@ final class JarvisWidgetSnapshotPublisher {
         async let delivery = loadDelivery(now: now)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
+        // Beside the widget reads, never behind them: the briefing is what Home and the Lock Screen show first.
+        async let briefingRead: Void = briefing.ensure()
         let (gymResult, factoryResult, notesResult) = await (gym, factory, notes)
-        await briefing.ensure()
+        await briefingRead
         apply(await composition, to: &snapshot.composition)
         apply(await agenda, to: &snapshot.agenda)
         applyDelivery(await delivery, to: &snapshot.delivery)

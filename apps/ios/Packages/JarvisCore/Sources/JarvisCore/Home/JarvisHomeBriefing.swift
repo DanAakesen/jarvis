@@ -16,8 +16,9 @@ public struct JarvisHomeBriefingRef: Equatable, Hashable, Sendable {
     }
 }
 
-public struct JarvisHomeBriefingItem: Equatable, Sendable {
-    public enum Feedback: String, Equatable, Sendable { case up, down }
+/// `Codable` is only for the copy the store keeps on this iPhone; the wire is read by `JarvisHomeBriefing.decode`.
+public struct JarvisHomeBriefingItem: Codable, Equatable, Sendable {
+    public enum Feedback: String, Codable, Equatable, Sendable { case up, down }
 
     public let id: String
     public let revision: String
