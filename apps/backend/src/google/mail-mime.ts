@@ -27,13 +27,13 @@ export function inertHtml(input: string) {
   const html: string[] = [];
   let text = '';
   const anchors: { href: string; start: number; end: number }[] = [];
-  // The structure a mail app marks in plain text: quoted stretches, list items with their mark and bold words.
+  // The structure a mail app marks in plain text: quoted stretches, list items with their mark and bold elements.
   const quotes: { start: number; end: number }[] = [];
   const items: { start: number; end: number; mark: string }[] = [];
   const bolds: { start: number; end: number }[] = [];
   const numbers = new Map<object, number>();
   const newLine = () => { if (text && !text.endsWith('\n')) text += '\n'; };
-  function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
+  function walk(node: DefaultTreeAdapterMap['node'], depth: number, bolded = false) {
     check(depth < 128, 413, 'too_large');
     if (tree.isTextNode(node)) {
       text += node.value;
@@ -62,15 +62,13 @@ export function inertHtml(input: string) {
       }
       items.push(item = { start, end: start, mark });
     }
-    if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
+    const bold = tag === 'b' || tag === 'strong';
+    if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1, bolded || bold);
     if (kept && kept !== 'br' && kept !== 'hr') html.push('</' + kept + '>');
     // An item with nothing to read has no mark.
     if (item) item.end = text.slice(start).replace(unseen, ' ').trim() ? text.length : start;
     if (tag === 'blockquote') quotes.push({ start, end: text.length });
-    if (tag === 'b' || tag === 'strong') {
-      const inner = text.slice(start).replace(unseen, ' ');
-      if (inner.trim()) bolds.push({ start: start + inner.length - inner.trimStart().length, end: start + inner.trimEnd().length });
-    }
+    if (bold && !bolded && text.slice(start).replace(unseen, ' ').trim()) bolds.push({ start, end: text.length });
     const href = tag === 'a' ? element!.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
     if (href && !href.startsWith('#')) anchors.push({ href, start, end: text.length });
     if (block && tag !== 'br') newLine();
@@ -81,20 +79,42 @@ export function inertHtml(input: string) {
     const shown = inner.trim();
     return { href, shown, alone: !!shown && standsAlone(text, start + inner.length - inner.trimStart().length, shown.length) };
   });
-  /** Each word with how deeply it is quoted, the mark of the list item it begins and whether bold begins or ends at it. */
-  const words = () => {
-    const opens = new Set(bolds.map(b => b.start)), closes = new Set(bolds.map(b => b.end));
+  /**
+   * Where a mail app may write `*` for bold: nowhere, around each bold element as it spans or drawn in to its words, or
+   * around a run of adjoining ones. One of these holds for a whole draft.
+   */
+  const boldStars = () => {
+    const drawn = bolds.map(({ start, end }) => {
+      const inner = text.slice(start, end).replace(unseen, ' ');
+      return { start: start + inner.length - inner.trimStart().length, end: start + inner.trimEnd().length };
+    });
+    const runs: typeof drawn = [];
+    for (const span of drawn) {
+      if (runs.at(-1)?.end === span.start) runs.at(-1)!.end = span.end;
+      else runs.push({ ...span });
+    }
+    return [[], ...[bolds, drawn, runs].map(spans => spans.flatMap(({ start, end }) => [start, end]))];
+  };
+  /** Each word, with these `*` written in, how deeply it is quoted and the mark of the list item it begins. */
+  const words = (stars: number[]) => {
+    let starred = '', from = 0;
+    for (const at of stars) { starred += text.slice(from, at) + '*'; from = at; }
+    starred += text.slice(from);
     const steps = quotes.flatMap(q => [[q.start, 1], [q.end, -1]] as const).sort((a, b) => a[0] - b[0]);
-    const found: { word: string; depth: number; mark: string | undefined; opens: boolean; closes: boolean }[] = [];
-    let step = 0, depth = 0, item = 0, mark: string | undefined;
-    for (const match of text.matchAll(/\S+/gu)) {
-      while (step < steps.length && steps[step]![0] <= match.index) depth += steps[step++]![1];
-      for (; item < items.length && items[item]!.start <= match.index; item++) if (match.index < items[item]!.end) mark = items[item]!.mark;
+    const found: { word: string; depth: number; mark: string | undefined }[] = [];
+    let step = 0, depth = 0, item = 0, written = 0, seen = 0, line = 0, mark: string | undefined;
+    for (const match of starred.matchAll(/\S+/gu)) {
+      while (written < stars.length && stars[written]! + written < match.index) written++;
+      const at = match.index - written;
+      // A line is quoted as a whole, so a `*` written at the very end of a quoted line is still in the quote.
+      const broken = text.slice(seen, at).lastIndexOf('\n');
+      if (broken >= 0) line = seen + broken + 1;
+      seen = at;
+      while (step < steps.length && steps[step]![0] <= line) depth += steps[step++]![1];
+      for (; item < items.length && items[item]!.start <= at; item++) if (at < items[item]!.end) mark = items[item]!.mark;
       const word = match[0].replace(unseen, '');
       if (!word) continue;
-      const visible = match[0].replace(unseen, ' ');
-      found.push({ word, depth, mark, opens: opens.has(match.index + visible.length - visible.trimStart().length),
-        closes: closes.has(match.index + visible.trimEnd().length) });
+      found.push({ word, depth, mark });
       mark = undefined;
     }
     return found;
@@ -121,7 +141,7 @@ export function inertHtml(input: string) {
     }
     return (out + text.slice(from)).trim();
   };
-  return { html: html.join(''), text: text.trim(), links, words, plain };
+  return { html: html.join(''), text: text.trim(), links, boldStars, words, plain };
 }
 
 export interface Part {
@@ -410,11 +430,11 @@ type Words = ReturnType<ReturnType<typeof inertHtml>['words']>;
 const isMark = (written: string, mark: string) => mark === '-' ? /^[-*•]$/u.test(written) : written === mark || written === mark.slice(0,-1) + ')';
 /**
  * Whether `plain`, line by line, writes these words with the marks a mail app writes for their structure: as many quote
- * marks as a line's words are quoted deep, a list item's mark only before its first word and asterisks only around bold
- * words. A line of only quote marks is a blank quoted line. Every other sign counts as written.
+ * marks as a line's words are quoted deep and a list item's mark only before its first word. A line of only quote marks
+ * is a blank quoted line. Every other sign counts as written.
  */
 function sameStructure(words: Words, plain: string) {
-  let at = 0, bold = false;
+  let at = 0;
   for (const raw of plain.replace(unseen,'').split('\n')) {
     let line = raw.trim();
     const depth = words[at]?.depth ?? 0;
@@ -432,29 +452,20 @@ function sameStructure(words: Words, plain: string) {
     for (let i = 0; i < written.length; i++) {
       const next = words[at];
       if (!next || next.depth !== depth) return false;
-      let word = written[i]!;
-      // What follows tells a list mark from the same sign among the item's own words. It may still carry its bold mark.
-      const after = written[1];
-      if (!i && next.mark && isMark(word,next.mark) &&
-        (after === next.word || (next.opens && after?.replace(/^\*|\*$/gu,'') === next.word))) continue;
-      if (next.opens && word !== next.word && word.startsWith('*')) { bold = true; word = word.slice(1); }
-      if (bold && next.closes) {
-        if (!word.endsWith('*')) return false;
-        bold = false;
-        word = word.slice(0,-1);
-      }
-      if (word !== next.word) return false;
+      // What follows tells a list mark from the same sign among the item's own words.
+      if (!i && next.mark && isMark(written[0]!,next.mark) && written[1] === next.word) continue;
+      if (written[i] !== next.word) return false;
       at++;
     }
   }
-  return at === words.length && !bold;
+  return at === words.length;
 }
 /**
- * Whether `plain` says what this HTML says, as bare words or with the structure marked. `joined` is for a client's own
- * reading of the HTML it sends, which may run separate lines together.
+ * Whether `plain` says what this HTML says, as bare words or with its quotes, lists and bold marked. `joined` is for a
+ * client's own reading of the HTML it sends, which may run separate lines together.
  */
 export function sameReading(rich: ReturnType<typeof inertHtml>, plain: string, joined = false) {
-  return sameWords(rich.text,plain,joined) || sameStructure(rich.words(),plain);
+  return sameWords(rich.text,plain,joined) || rich.boldStars().some(stars => sameStructure(rich.words(stars),plain));
 }
 /** How often each address can be read on its own in a text. */
 function addressesIn(text: string) {

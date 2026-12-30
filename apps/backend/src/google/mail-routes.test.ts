@@ -756,6 +756,64 @@ describe('owner Mail', () => {
     expect((await desk.save({text:(await desk.read()).text + '\nDan'})).statusCode).toBe(200);
     expect(desk.alternatives()['text/plain']).toBe(written + '\nBye\nDan');
   });
+  const withFile = (html: string, plain: string) => ['To: friend@example.org','Content-Type: multipart/mixed; boundary="m"','',
+    '--m','Content-Type: multipart/alternative; boundary="a"','','--a','Content-Type: text/plain; charset=UTF-8','',plain,
+    '--a','Content-Type: text/html; charset=UTF-8','',html,'--a--','--m','Content-Type: application/pdf',
+    'Content-Disposition: attachment; filename="file.pdf"','','%PDF-1.0','--m--',''].join('\r\n');
+  it.each([
+    ['a quoted amount before a full stop','<div>Hi</div><blockquote>Pay <b>500 DKK</b>.</blockquote>','Hi\n> Pay *500 DKK*.'],
+    ['a name before a comma','<div>Hello <b>Dan</b>,</div>','Hello *Dan*,'],
+    ['bold inside a word and in brackets','<div>un<b>believ</b>able (<strong>sure</strong>)!</div>','un*believ*able (*sure*)!'],
+    ['adjoining bold elements marked apart','<div><b>Pay</b><b>ment</b> due</div>','*Pay**ment* due'],
+    ['adjoining bold elements marked as one','<div><b>Pay</b><b>ment</b> due</div>','*Payment* due'],
+    ['nested bold','<div><b><strong>Now</strong></b>, please</div>','*Now*, please'],
+    ['a space inside the marks','<div><b>Total: </b>-500 DKK</div>','*Total: *-500 DKK'],
+    ['a space outside the marks','<div><b>Total: </b>-500 DKK</div>','*Total:* -500 DKK'],
+    ['a space inside the marks at a line end','<div><b>Thanks, </b></div><div>Dan</div>','*Thanks, *\nDan'],
+    ['a space inside the marks at a quote end','<div>Hi</div><blockquote><b>Thanks, </b></blockquote>','Hi\n> *Thanks, *'],
+    ['bold list items','<ul><li><b>Rent</b>: 500</li><li><b>5 * 3</b></li></ul>','* *Rent*: 500\n* *5 * 3*'],
+    ['literal stars beside bold','<div><b>*</b> 2*3 = <b>6</b>*</div>','*** 2*3 = *6**'],
+    ['bold left unmarked','<div>Pay <b>500 DKK</b>.</div>','Pay 500 DKK.'],
+  ])('keeps a formatted reply with %s editable and whole',async (_name,html,plain) => {
+    const phone = await gmailKeeping(withFile(html,plain));
+    expect((await phone.save({subject:'Re: Plans'})).statusCode).toBe(200);
+    expect(bodyOf(phone.stored())).toBe(bodyOf(withFile(html,plain)));
+    const typed = plain + '\nThanks';
+    const saved = await phone.save({text:typed});
+    expect(saved.statusCode,saved.body).toBe(200);
+    expect((await phone.read()).text).toBe(typed);
+    expect(phone.alternatives()).toMatchObject({'application/pdf':'%PDF-1.0'});
+    const desk = await gmailKeeping(withFile(html,plain));
+    for (const added of ['Thanks','Again']) {
+      const edited = await desk.save(windowsPatch((await desk.read()).html + '<div>' + added + '</div>'));
+      expect(edited.statusCode,edited.body).toBe(200);
+      expect((await desk.read()).text).toBe(desk.alternatives()['text/plain']);
+    }
+    expect(desk.alternatives()['text/html']).toBe(inertHtml(html + '<div>Thanks</div><div>Again</div>').html);
+    expect(desk.alternatives()['application/pdf']).toBe('%PDF-1.0');
+    const submitted = await (await gmailKeeping(plainDraft)).save({text:plain,html});
+    expect(submitted.statusCode,submitted.body).toBe(200);
+  });
+  it.each([
+    ['changed punctuation','<div>Pay <b>500 DKK</b>.</div>','Pay *500 DKK*,'],
+    ['a lost amount sign','<div><b>-500</b> DKK</div>','*500* DKK'],
+    ['a star only one reading has','<div>2<b>3</b></div>','2*3'],
+    ['a lost literal star','<div><b>x</b> 5*</div>','*x* 5'],
+    ['an unpaired mark','<div><b>500</b> DKK</div>','*500 DKK'],
+    ['marks around other words','<div><b>500</b> DKK</div>','500 *DKK*'],
+    ['marks where nothing is bold','<div>500</div>','*500*'],
+    ['a bullet for a bold minus','<div><b>- 500</b></div>','*• 500*'],
+    ['another number on a bold item','<ol><li><b>Pay</b></li></ol>','2. *Pay*'],
+    ['another link case','<div><b>See</b> <a href="https://example.org/a-b">https://example.org/a-b</a></div>','*See* https://example.org/A-b'],
+    ['another link path','<div><b>See</b> <a href="https://example.org/a-b">https://example.org/a-b</a></div>','*See* https://example.org/a/b'],
+  ])('writes nothing over a formatted reply with %s',async (_name,html,plain) => {
+    const gmail = await gmailKeeping(withFile(html,plain));
+    for (const patch of [{text:plain + '\nThanks'},windowsPatch(html + '<div>Thanks</div>')]) {
+      expect((await gmail.save(patch)).statusCode).toBe(400);
+    }
+    expect((await (await gmailKeeping(plainDraft)).save({text:plain,html})).statusCode).toBe(400);
+    expect(gmail.puts()).toBe(0);
+  });
   it('marks the quotes and lists of a draft that has only HTML, so an edit does not unquote them',async () => {
     const gmail = await gmailKeeping(htmlDraft('<div>Yes</div><blockquote><ol start="1"><li>Pay -500</li></ol></blockquote>',''));
     expect((await gmail.read()).text).toBe('Yes\n> 1. Pay -500');
