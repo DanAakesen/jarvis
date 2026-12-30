@@ -20,7 +20,7 @@ bridge, which CI smoke-tests over a local WebSocket.
 | `model_contract.py` | Types the model clients share: `StreamingModelClient`, `ConversationSummarizer`, `AcknowledgmentBoundary` and `ToolLoopStalled` |
 | `state.py` | `ModelMessage`, `ModelImage` and the `ModelSettings` snapshot that chat, the model client and the tool client share, plus the retained voice bridge's session state |
 | `jarvis_tools.py` | `BackendToolClient` for the backend tool registry, the per-turn request context and the loaders for the two JSON contracts below |
-| `tool_lookup.py` | `find_tools` and `call_tool` meta tools on the Responses path; the backend ranks voice tools the same way in `apps/backend/src/voice/voice-tools.ts` |
+| `tool_lookup.py` | `find_tools` and `call_tool` on the Responses path. The model looks up tools and calls a match from the same turn. |
 | `calendar_flow.py` | Calendar replies use backend evidence, never conversational staging claims |
 | `visual_context.py` | Bounded provenance for user-requested visual observations |
 | `stream_keepalive.py` | Keeps a streamed turn connected without a time limit on its work |
