@@ -108,25 +108,91 @@ it('answers by the deadline even when a dependency ignores it, and logs which pa
   await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'timeout', stage: 'settings' })));
 });
 
-it('reads the situation for the feed only while a stored card could still be shown', async () => {
-  const { create, situation, publish, set } = await fixture();
-  const card = await publish();
-  const read = vi.fn(situation.read);
-  const service = create({ read });
-  expect((await service.read(signal)).items).toHaveLength(1);
-  expect(read).toHaveBeenCalledTimes(1);
+const never = () => new Promise<never>(() => {});
+const later = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+it('needs the situation for the feed only while a stored card could still be shown', async () => {
+  const f = await fixture();
+  const card = await f.publish();
+  let situationSignal: AbortSignal | undefined;
+  let answer: () => Promise<never> = never;
+  const log = vi.fn();
+  const service = f.create({ read: s => { situationSignal = s; return answer(); } }, undefined, undefined, log);
+  const down = () => Promise.reject(new Error('situation down'));
   // A live card is never shown without the situation that vouches for it.
-  read.mockRejectedValue(new Error('situation down'));
+  answer = down;
   await expect(service.read(signal)).rejects.toThrow('situation down');
-  read.mockClear();
-  read.mockImplementation(() => new Promise<never>(() => {}));
-  // Past its expiry, and once removed, the card needs no situation: a stalled one does not hold up the empty feed.
-  set('2026-07-14T19:00:00Z');
-  expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
-  set('2026-07-14T05:30:00Z');
-  await create(situation).feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
-  expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
-  expect(read).not.toHaveBeenCalled();
+  log.mockClear();
+  // Expired or removed, the card needs none: a stalled or failing one neither holds up nor fails the empty feed.
+  const expired = async () => f.set('2026-07-14T19:00:00Z');
+  const removed = async () => {
+    f.set('2026-07-14T05:30:00Z');
+    await f.create().feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
+  };
+  for (const empty of [expired, removed]) {
+    await empty();
+    for (const situation of [never, down]) {
+      answer = situation;
+      expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
+      expect(situationSignal!.aborted).toBe(true);
+    }
+  }
+  expect(log).not.toHaveBeenCalled();
+});
+
+it.each(['Home', 'Seen', 'Chat'] as const)('answers %s inside five seconds when the stored feed and the situation each take 2.75', async operation => {
+  const f = await fixture();
+  const card = await f.publish();
+  vi.useFakeTimers();
+  try {
+    const stored = f.store.read;
+    vi.spyOn(f.store, 'read').mockImplementation(async s => { await later(2_750); return stored(s); });
+    const service = f.create({ read: async (s, settings) => { await later(2_750); return f.situation.read(s, settings); } });
+    const deadline = new AbortController();
+    setTimeout(() => deadline.abort(new DOMException('deadline', 'TimeoutError')), 5_000);
+    const result = operation === 'Home' ? service.read(deadline.signal)
+      : operation === 'Seen' ? service.seen(card.id, card.revision, deadline.signal)
+      : service.resolve({ id: card.id, revision: card.revision }, deadline.signal);
+    result.catch(() => {});
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(result).resolves.toEqual({
+      Home: expect.objectContaining({ items: [expect.objectContaining({ id: card.id })] }),
+      Seen: 'seen',
+      Chat: expect.objectContaining({ headline: card.headline }),
+    }[operation]);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(['Home', 'Chat'] as const)('ends %s at once when the stored feed fails or the caller leaves, cancelling its situation read', async operation => {
+  const f = await fixture();
+  const card = await f.publish();
+  let situationSignal: AbortSignal | undefined;
+  const service = f.create({ read: s => { situationSignal = s; return never(); } });
+  const call = (s: AbortSignal) => operation === 'Home' ? service.read(s) : service.resolve({ id: card.id, revision: card.revision }, s);
+  vi.spyOn(f.store, 'read').mockRejectedValueOnce(new Error('store down'));
+  await expect(call(signal)).rejects.toThrow('store down');
+  expect(situationSignal!.aborted).toBe(true);
+  situationSignal = undefined;
+  const caller = new AbortController();
+  const waiting = call(caller.signal);
+  await vi.waitFor(() => expect(situationSignal).toBeDefined());
+  caller.abort(new Error('caller left'));
+  await expect(waiting).rejects.toThrow('caller left');
+  expect(situationSignal!.aborted).toBe(true);
+});
+
+it('names only the reads still outstanding when the feed deadline passes', async () => {
+  const f = await fixture();
+  await f.publish();
+  const log = vi.fn();
+  const timedOut = async (service: ReturnType<typeof f.create>, stage: string) => {
+    await expect(service.read(AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'TimeoutError' });
+    await vi.waitFor(() => expect(log).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'timeout', stage })));
+  };
+  await timedOut(f.create({ read: never }, undefined, undefined, log), 'situation');
+  vi.spyOn(f.store, 'read').mockImplementation(never);
+  await timedOut(f.create(f.situation, undefined, undefined, log), 'briefing');
+  await timedOut(f.create({ read: never }, undefined, undefined, log), 'briefing+situation');
 });
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {

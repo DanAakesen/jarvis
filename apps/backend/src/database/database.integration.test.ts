@@ -126,6 +126,53 @@ async function situationReceiptScenario() {
   }, signal);
   expect(patched.record.state.refs.map(ref => ref.identity)).toContain('event:Lake');
   expect(await receiptsOf('event:Lake')).toEqual([{ active: 1, reason: null }]);
+
+  // Unused lookups of one record pile up. Reads and writes take only the ones they name.
+  const walk = patched.record.state.refs.find(ref => ref.identity === 'event:Walk')!;
+  await pool.request().input('owner', sql.UniqueIdentifier, owner).input('ref', sql.NVarChar(120), walk.id).query(`
+    INSERT dbo.pi_situation_ref_authority (receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+      observed_at, material_hash, verified_at)
+    SELECT NEWID(), @owner, N'calendar', @ref, N'event:Walk', N'Walk', DATEADD(second, n, '2026-11-02'),
+      LOWER(CONVERT(char(64), HASHBYTES('SHA2_256', CONCAT('lookup', n)), 2)), DATEADD(second, n, '2026-11-02')
+    FROM (SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbered`);
+  const unused = async () => (await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ n: number }>(`
+    SELECT COUNT(*) AS n FROM dbo.pi_situation_ref_authority
+    WHERE owner_object_id = @owner AND activated_at IS NULL AND invalidated_at IS NULL`)).recordset[0]!.n;
+  const pendingOf = async (refs: Parameters<typeof store.read>[2]) => (await store.read(owner, signal, refs))!
+    .authoritativeRefs.filter(ref => ref.activatedAt === null).map(ref => ref.materialHash);
+  expect((await store.read(owner, signal))!.authoritativeRefs).toHaveLength(3);
+  // Two lookups in the same millisecond with different material stay separate generations.
+  tick += 60_000;
+  const lookedUp = (materialHash: string) => ({ id: walk.id, source: 'calendar' as const, identity: 'event:Walk', label: 'Walk',
+    observedAt: at().toISOString(), expiresAt: null, materialHash, verifiedAt: at().toISOString(),
+    activatedAt: null, invalidatedAt: null, staleReason: null });
+  const policy = proactiveSettingsRevision(await proactive.settings.read());
+  const [third, fourth] = [lookedUp('c'.repeat(64)), lookedUp('d'.repeat(64))];
+  await store.recordLookupAuthority(owner, third, policy, signal);
+  await store.recordLookupAuthority(owner, fourth, policy, signal);
+  expect(await pendingOf({ refs: [third] })).toEqual([third.materialHash]);
+  expect((await pendingOf({ refs: [third, fourth] })).sort()).toEqual([third.materialHash, fourth.materialHash]);
+  // A later observation of looked-up material finds that lookup, and no other.
+  expect(await pendingOf({ refs: [{ ...third, verifiedAt: new Date(tick + 1).toISOString() }] })).toEqual([third.materialHash]);
+  const piled = await unused();
+  await expect(observe({ Walk: 'Walk moved to 16', Dinner: 'Dinner at 18' })).resolves.toMatchObject({ changed: true });
+  tick += 60_000;
+  listed = { Walk: 'Walk moved to 17' };
+  const again = await service.lookup({ source: 'calendar', ref: 'event:Walk' }, signal) as { verifiedRef: Record<string, unknown> };
+  expect(await unused()).toBe(piled + 1);
+  const before = (await store.read(owner, signal))!;
+  const saved = await service.patch({
+    expectedRevision: before.revision, expectedHash: before.hash, policyRevision: policy,
+    patch: { upsertRefs: [again.verifiedRef] }, activation: { id: randomUUID(), type: 'event', source: 'test', at: at() },
+  }, signal);
+  expect(saved.record.authoritativeRefs!.length).toBeLessThan(10);
+  expect(await unused()).toBe(piled);
+  // A failing source retires its active receipts and leaves unused lookups alone.
+  tick += 60_000;
+  await service.observe('calendar', { source: 'calendar', state: 'unavailable', reason: 'fixture', observedAt: at().toISOString(), facts: [] },
+    signal);
+  expect((await store.read(owner, signal, { view: true }))!.authoritativeRefs).toEqual([]);
+  expect(await unused()).toBe(piled);
 }
 
 /** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
@@ -3108,7 +3155,7 @@ describe('real SQL Server migration contract', () => {
           lookupPolicy,
           signal,
         );
-        const beforeExactPatch = await situations.read(lookupOwner, signal);
+        const beforeExactPatch = await situations.read(lookupOwner, signal, { refs: [secondLookup, thirdLookup] });
         expect(beforeExactPatch?.authoritativeRefs).toHaveLength(3);
         expect(beforeExactPatch?.authoritativeRefs.filter(({ activatedAt }) =>
           activatedAt === null)).toHaveLength(2);
@@ -3136,7 +3183,7 @@ describe('real SQL Server migration contract', () => {
           verifiedAt: secondLookup.verifiedAt,
           label: 'Second',
         });
-        const exactRead = await situations.read(lookupOwner, signal, { refs: [firstRef] });
+        const exactRead = await situations.read(lookupOwner, signal, { refs: [firstRef, thirdLookup] });
         expect(exactRead?.authoritativeRefs.find(({ materialHash }) =>
           materialHash === secondLookup.materialHash)).toMatchObject({
           activatedAt: expect.any(String),

@@ -496,15 +496,27 @@ export function createHomeBriefing(options: Options) {
   async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, feed?: ReadTrace) {
     const settings = await step(feed, 'settings', signal, () => options.settings(signal));
     if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    const row = await step(feed, 'briefing', signal, () => store.read(signal));
+    // The stored feed and the situation are read side by side, so a caller that needs both waits only for the slower one.
+    const stored = step(feed, 'briefing', signal, () => store.read(signal));
+    const unused = new AbortController();
+    const reading = AbortSignal.any([signal, unused.signal]);
+    const situation = activation ? Promise.resolve(activation)
+      : step(feed, 'situation', reading, () => options.situation.read(reading, settings));
+    // The feed may turn out not to need the situation, so an early failure waits until that is known.
+    situation.catch(() => {});
+    // With no stored card left to show, the feed neither waits for the situation nor fails with it.
+    const needed = !feed ? situation : stored.then(row => {
+      if (row?.state.entries.some(entry => Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(row.state, entry))) {
+        return situation;
+      }
+      unused.abort();
+      feed.pending.delete('situation');
+      return unreadView;
+    });
+    // A read left behind when the other one failed is cancelled.
+    const [row, view] = await Promise.all([stored, needed]).finally(() => unused.abort());
     signal.throwIfAborted();
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
-    // With no stored card left to show, the feed neither waits for the situation nor fails with it.
-    const nothingToJudge = feed && !state.entries.some(entry =>
-      Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(state, entry));
-    const view = activation ?? (nothingToJudge ? unreadView
-      : await step(feed, 'situation', signal, () => options.situation.read(signal, settings)));
-    signal.throwIfAborted();
     const at = now().getTime();
     // Read only when something needs it: a live item that cites today's figures, or an assessment about to be made.
     const todayFigures = `${homeHealthRefPrefix}${dayKey(new Date(at))}:`;

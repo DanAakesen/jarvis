@@ -169,32 +169,41 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
     INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
       ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id AND authority.ref_id = wanted.ref_id
         AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL`;
-  // Writers can use a ref's active and pending receipts and the exact generation it names, even once superseded. One
-  // activated receipt of an observed source shows it was seen before.
+  // Writers can use a ref's active receipt, the exact generation it names (even once superseded) and one unused lookup of
+  // the same material. Other pending generations are never loaded, however many there are. One activated receipt of an
+  // observed source shows it was seen before; the oldest come first, so unused lookups are not walked.
   const authoritySelect = (lock: string) => {
-    const of = (hints: string) => `SELECT ${authorityColumns}
-      FROM OPENJSON(@refs) WITH (source_id nvarchar(16) '$.source', ref_id nvarchar(120) '$.id',
-        verified_at datetime2(7) '$.verifiedAt') AS wanted
-      INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (${hints}, ${lock})
-        ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id COLLATE Latin1_General_100_BIN2
+    const wanted = `FROM OPENJSON(@refs) WITH (source_id nvarchar(16) '$.source', ref_id nvarchar(120) '$.id',
+        verified_at datetime2(7) '$.verifiedAt', material_hash char(64) '$.materialHash') AS wanted`;
+    const named = `authority.owner_object_id = @owner AND authority.source_id = wanted.source_id COLLATE Latin1_General_100_BIN2
           AND authority.ref_id = wanted.ref_id COLLATE Latin1_General_100_BIN2`;
+    const of = (hints: string) => `SELECT ${authorityColumns}
+      ${wanted}
+      INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (${hints}, ${lock}) ON ${named}`;
     return `SELECT * FROM (SELECT TOP (1) ${authorityColumns}
         FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, ${lock})
         WHERE authority.owner_object_id = @owner AND authority.source_id = @observed
-          AND authority.activated_at IS NOT NULL) AS earlier
+          AND authority.activated_at IS NOT NULL
+        ORDER BY authority.verified_at) AS earlier
       UNION ALL ${of('FORCESEEK, INDEX(UX_pi_situation_ref_authority_active)')}
         AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL
-      UNION ALL ${of('FORCESEEK, INDEX(UX_pi_situation_ref_authority_pending)')}
-        AND authority.activated_at IS NULL AND authority.invalidated_at IS NULL
+      UNION ALL SELECT lookup.* ${wanted}
+      CROSS APPLY (SELECT TOP (1) ${authorityColumns}
+        FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_pending), ${lock})
+        WHERE ${named} AND authority.material_hash = wanted.material_hash COLLATE Latin1_General_100_BIN2
+          AND authority.activated_at IS NULL AND authority.invalidated_at IS NULL) AS lookup
       UNION ALL ${of('FORCESEEK(IX_pi_situation_ref_authority_owner_source(owner_object_id, source_id, verified_at))')}
-        AND authority.verified_at >= wanted.verified_at AND authority.verified_at < DATEADD(millisecond, 1, wanted.verified_at)`;
+        AND authority.verified_at >= wanted.verified_at AND authority.verified_at < DATEADD(millisecond, 1, wanted.verified_at)
+        AND (authority.material_hash = wanted.material_hash COLLATE Latin1_General_100_BIN2
+          OR authority.material_hash IS NULL AND wanted.material_hash IS NULL)`;
   };
   const lockedSelect = authoritySelect('UPDLOCK, HOLDLOCK');
   // Outside a transaction nothing is held for a later write, which re-reads under locks.
   const plannedSelect = authoritySelect('READCOMMITTEDLOCK');
   const wantedRefs = (request: sql.Request, owner: string, refs: readonly PiSituationRefKey[], observed?: SourceId) => request
     .input('owner', sql.UniqueIdentifier, owner)
-    .input('refs', sql.NVarChar(sql.MAX), JSON.stringify(refs.map(({ source, id, verifiedAt }) => ({ source, id, verifiedAt }))))
+    .input('refs', sql.NVarChar(sql.MAX), JSON.stringify(refs.map(({ source, id, verifiedAt, materialHash }) =>
+      ({ source, id, verifiedAt, materialHash }))))
     .input('observed', sql.NVarChar(16), observed ?? null);
   const receipts = (rows: readonly AuthorityRow[]) => safeAuthorityRefs([...new Map(rows.map(row => [row.receipt_id, row])).values()]
     // A superseded copy of a generation goes first, so matching by generation ends on the one still standing.
@@ -538,7 +547,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
                   AND invalidated_at IS NULL;`);
             continue;
           }
-          await activeRequest.query(`MERGE dbo.pi_situation_ref_authority WITH (HOLDLOCK) AS target
+          await activeRequest.query(`MERGE dbo.pi_situation_ref_authority WITH (HOLDLOCK, INDEX(UX_pi_situation_ref_authority_active)) AS target
             USING (SELECT @owner AS owner_object_id,
               @source COLLATE Latin1_General_100_BIN2 AS source_id,
               @ref COLLATE Latin1_General_100_BIN2 AS ref_id) AS source
@@ -694,13 +703,14 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               .input('invalidatedAt', sql.DateTime2, new Date(observation.verifiedAt))
               .input('staleReason', sql.NVarChar(160),
                 effective.reason ?? 'source_unavailable');
-            await activeRequest.query(`UPDATE dbo.pi_situation_ref_authority
+            await activeRequest.query(`UPDATE authority
               SET invalidated_at = @invalidatedAt,
                 stale_reason = @staleReason
-              WHERE owner_object_id = @owner
-                AND source_id = @source
-                AND activated_at IS NOT NULL
-                AND invalidated_at IS NULL;`);
+              FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
+              WHERE authority.owner_object_id = @owner
+                AND authority.source_id = @source
+                AND authority.activated_at IS NOT NULL
+                AND authority.invalidated_at IS NULL;`);
           }
           activeRequest = new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, input.owner)
@@ -875,12 +885,10 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           verified_at: Date | string;
         }>(`
           SELECT provider_identity, material_hash, verified_at
-          FROM dbo.pi_situation_ref_authority WITH (UPDLOCK, HOLDLOCK)
+          FROM dbo.pi_situation_ref_authority WITH (UPDLOCK, HOLDLOCK, FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
           WHERE owner_object_id = @owner
-            AND source_id COLLATE Latin1_General_100_BIN2 =
-              @source COLLATE Latin1_General_100_BIN2
-            AND ref_id COLLATE Latin1_General_100_BIN2 =
-              @ref COLLATE Latin1_General_100_BIN2
+            AND source_id = @source COLLATE Latin1_General_100_BIN2
+            AND ref_id = @ref COLLATE Latin1_General_100_BIN2
             AND activated_at IS NOT NULL
             AND invalidated_at IS NULL;`);
         const active = existingAuthority.recordset[0];

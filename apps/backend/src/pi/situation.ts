@@ -202,14 +202,14 @@ export type PiSituationFollowUpAction =
     };
   };
 
-export type PiSituationRefKey = Pick<PiSituationState['refs'][number], 'source' | 'id' | 'verifiedAt'>;
+export type PiSituationRefKey = Pick<PiSituationState['refs'][number], 'source' | 'id' | 'verifiedAt' | 'materialHash'>;
 
 export interface PiSituationStore {
   readonly atomicObservations: boolean;
   /**
-   * Receipts are kept forever, so a record holds only what its refs and those named in `refs` can use: their exact
-   * generation and their active and pending ones. `observed` adds one activated receipt of that source, if it has any.
-   * A `view` holds only the active ones.
+   * Receipts are kept forever, so a record holds only what its refs and those named in `refs` can use: the active receipt,
+   * the exact named generation and one unused lookup of the same material. `observed` adds one activated receipt of that
+   * source, if it has any. A `view` holds only the active ones.
    */
   read(owner: string, signal: AbortSignal, options?: {
     readonly view?: boolean;
@@ -1229,7 +1229,10 @@ export function createPiSituationService(options: {
         status.invalidatedAt !== null &&
         Date.parse(verifiedAt) <= Date.parse(status.invalidatedAt);
       if (directReadAt && observationInvalidated) return { changed: false, baseline: false, admissible: false };
-      let current = await options.store.read(options.owner, signal, { refs: sampled, observed: source });
+      // Receipts answer "was this source seen before" only when its status does not already say so.
+      let current = await options.store.read(options.owner, signal, {
+        refs: sampled, ...(status?.state === 'ok' ? {} : { observed: source }),
+      });
       if (!current) {
         current = await options.store.initialize(
           options.owner,
