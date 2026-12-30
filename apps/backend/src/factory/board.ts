@@ -45,7 +45,7 @@ export const boardStopActivity = {
   sessionExpired: 'Session expired',
   stoppedWithoutPullRequest: 'Agent stopped without a pull request',
 } as const;
-const awaitingTestLabel = 'awaiting-test';
+export const awaitingTestLabel = 'awaiting-test';
 /** What Dan's verdict leaves on an issue until the Orchestrator picks it up. */
 export const testFailedLabel = 'test-failed';
 export const testApprovedLabel = 'test-approved';

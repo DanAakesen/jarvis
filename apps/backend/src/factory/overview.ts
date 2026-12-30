@@ -41,6 +41,8 @@ export interface IssueEvidence {
     readonly mergedAt?: string;
     /** The branch it merged into; only the default branch counts as delivery. */
     readonly baseBranch?: string;
+    /** Other merges closing the issue in the same second: their order cannot be told, so all of them name the delivery. */
+    readonly tied?: readonly string[];
   } | null;
   readonly readAt: number;
   /** Part of the read failed or was skipped: `pull` is the best merge confirmed so far and a newer one may be missing. */
@@ -81,16 +83,25 @@ export interface RefsPull {
 /** The open and the merged-into-default pull requests that only refer to an issue, documentation-only ones left out. */
 export interface RefsDisplay {
   readonly open?: RefsPull | undefined;
-  readonly merged?: (RefsPull & { readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string }) | undefined;
+  /** `tied` are other such merges in the same second as this one. */
+  readonly merged?: (RefsPull & {
+    readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string; readonly tied?: readonly string[];
+  }) | undefined;
 }
 
-/** The newest delivery of an issue: the merge that closes it, or a later one that only refers to it. */
+/**
+ * The newest delivery of an issue: the merge that closes it, or a later one that only refers to it. Merges of one second cannot be
+ * put in order, so all of them name it.
+ */
 export function deliveredMerge(
   pull: IssueEvidence['pull'] | undefined, refs: RefsDisplay['merged'],
 ): { readonly sha: string; readonly at: number | null } | null {
   const closedAt = Date.parse(pull?.mergedAt ?? '');
-  if (refs && (!pull?.mergeSha || refs.mergedAt > closedAt)) return { sha: refs.mergeSha, at: refs.mergedAt };
-  return pull?.mergeSha ? { sha: pull.mergeSha, at: Number.isFinite(closedAt) ? closedAt : null } : null;
+  const closing = pull?.mergeSha && !(refs && refs.mergedAt > closedAt) ? [pull.mergeSha, ...pull.tied ?? []] : [];
+  const referring = refs && (!pull?.mergeSha || refs.mergedAt >= closedAt) ? [refs.mergeSha, ...refs.tied ?? []] : [];
+  const shas = [...new Set([...closing, ...referring])].sort();
+  if (shas.length === 0) return null;
+  return { sha: shas.join(), at: closing.length === 0 ? refs!.mergedAt : Number.isFinite(closedAt) ? closedAt : null };
 }
 
 export interface CurrentVerdict {
@@ -104,8 +115,8 @@ export interface CurrentVerdict {
 }
 
 export interface DisplayEvidence {
-  /** Test notes of the open test issues whose comments could be read. */
-  readonly notes: ReadonlyMap<number, TestNote>;
+  /** Test notes of the open test issues whose timeline could be read, each with the test request that stands. */
+  readonly notes: ReadonlyMap<number, TestNote & { readonly request: string }>;
   readonly refs: ReadonlyMap<number, RefsDisplay>;
 }
 
@@ -682,14 +693,15 @@ function detailItem(
   if (base.awaitingTest && note && verdicts !== null) {
     // The revision names the newest delivery, also beside an open pull request or a later one that only refers to the issue.
     const delivered = deliveredMerge(input.evidence.get(number)?.pull, display?.refs.get(number)?.merged);
+    const { request, ...words } = note;
     item = {
       ...item,
       test: {
         revision: testRevision({
           repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
-          pr: item.pr?.number ?? null, note,
+          pr: item.pr?.number ?? null, note: words, request,
         }),
-        ...note,
+        ...words,
       },
     };
   }

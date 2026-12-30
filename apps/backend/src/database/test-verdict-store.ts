@@ -85,6 +85,20 @@ export function createTestVerdictStore(pool: sql.ConnectionPool): TestVerdictSto
         throw error;
       }
     },
+    async refuse(record) {
+      const { recordset } = await byRequest(record.requestId)
+        .input('project', sql.BigInt, record.projectId)
+        .input('issue', sql.Int, record.issue)
+        .input('revision', sql.VarChar(64), record.revision)
+        .input('verdict', sql.VarChar(8), record.verdict)
+        .input('fingerprint', sql.Char(64), record.fingerprint)
+        .query<Row>(alone(`
+          IF NOT EXISTS (SELECT 1 FROM dbo.factory_test_verdicts WHERE request_id=@request)
+            INSERT dbo.factory_test_verdicts (request_id, project_id, issue_number, revision, verdict, reasons, fingerprint, status)
+              VALUES (@request, @project, @issue, @revision, @verdict, N'[]', @fingerprint, 'rejected');
+          SELECT ${columns} FROM dbo.factory_test_verdicts WHERE request_id=@request;`));
+      return stored(recordset[0]!);
+    },
     async lease(requestId, seconds) {
       const owner = randomUUID();
       const { recordset } = await byRequest(requestId)

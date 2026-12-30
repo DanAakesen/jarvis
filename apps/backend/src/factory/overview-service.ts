@@ -5,6 +5,7 @@ import {
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
+import type { IssueTimelineEntry } from '../github/issues.js';
 import {
   awaitsDanTest, createFactoryBoard, refsIssueNumbers, type FactoryBoardPullRequestSource, type FactoryBoardReader,
   type WorkPullRequest,
@@ -18,7 +19,7 @@ import {
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
 import type { TaskRecord, TaskStore } from './task-store.js';
-import { documentationOnly, noteTag, parseTestNote, type TestNote } from './test-handoff.js';
+import { documentationOnly, noteTag, parseTestNote, testEvents, type TestNote } from './test-handoff.js';
 import type { TestVerdictStore } from './test-verdict-store.js';
 
 /** A snapshot younger than this is served as is; events and the reconcile pass refresh it sooner. */
@@ -52,8 +53,11 @@ export interface FactoryOverviewDeps {
   readonly deployments: {
     latestDeployment(repository: string, branch: string, signal?: AbortSignal, sha?: string): Promise<GitHubActionsDeploymentRun | null>;
   };
-  /** Issue comments, read for the `Try:` / `Expect:` note of a test. */
-  readonly comments?: (repository: string, issue: number) => Promise<readonly { author: string; body: string }[]>;
+  /**
+   * The issue's timeline: the `Try:` / `Expect:` note of a test is in its comments, and which request for the test stands is in
+   * its label events.
+   */
+  readonly timeline?: (repository: string, issue: number) => Promise<readonly IssueTimelineEntry[]>;
   /** Saved test verdicts. Never their private notes. */
   readonly verdicts?: Pick<TestVerdictStore, 'current' | 'supersede'> | undefined;
   /** Tells clients that this project's overview changed; the service never reacts to its own announcement. */
@@ -66,21 +70,23 @@ export interface FactoryOverviewDeps {
   };
 }
 
-/** What the delivery named by an open test's revision was read from. */
+/** What an open test's revision was read from. */
 export interface TestBasis {
-  /** Every pull request it depends on was read, and known to be documentation only or not. */
+  /** Every pull request the delivery depends on was read, can be named and put in order, and is known to be code or not. */
   readonly complete: boolean;
   /** When that delivery merged; null when the revision names none. */
   readonly deliveredAt: number | null;
   /** The pull requests that were read, and those of them that had merged. */
   readonly read: ReadonlySet<number>;
   readonly merged: ReadonlySet<number>;
+  /** The test note, null when the timeline could not be read, and the newest test request or verdict read with it. */
+  readonly note: TestNote | null;
+  readonly asked: string;
 }
 
-export const unreadBasis: TestBasis = { complete: false, deliveredAt: null, read: new Set(), merged: new Set() };
-
-/** What a read found a pull request to be; `untimed` merged without saying when. */
-type Sighting = 'open' | 'merged' | 'untimed';
+export const unreadBasis: TestBasis = {
+  complete: false, deliveredAt: null, read: new Set(), merged: new Set(), note: null, asked: '',
+};
 
 interface Built {
   readonly overview: FactoryOverview;
@@ -95,7 +101,7 @@ interface Snapshot extends Built {
   /** What the overview was derived from, so newer confirmed evidence can be applied without reading anything. */
   readonly input: OverviewInput;
   /** Per issue, the merged pull requests its evidence in `input` has taken into account. */
-  readonly weighed: ReadonlyMap<number, ReadonlySet<number>>;
+  readonly weighed: ReadonlyMap<number, ReadonlyMap<number, WorkPullRequest>>;
   readonly builtAt: number;
   readonly generation: number;
   readonly changes: number;
@@ -125,14 +131,20 @@ interface ProjectState {
   pending: Pending | null;
   /** `weighed` are the merged pull requests the answer has taken into account, `referring` the ones that only mention it. */
   evidence: Map<string, {
-    readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string; readonly weighed: ReadonlySet<number>;
-    readonly referring: readonly WorkPullRequest[]; readonly seen: ReadonlyMap<number, Sighting>; readonly generation: number;
+    readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string;
+    readonly weighed: ReadonlyMap<number, WorkPullRequest>;
+    readonly referring: readonly WorkPullRequest[]; readonly seen: ReadonlyMap<number, boolean>; readonly generation: number;
   }>;
   /** Issues a verdict check had read again: from a build of at least this generation, with these pull requests too. */
   recheck: Map<number, { readonly generation: number; readonly pulls: Set<number> }>;
   /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
   deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
-  notes: Map<number, { readonly note: TestNote; readonly updatedAt: string; readonly expiresAt: number }>;
+  notes: Map<number, {
+    readonly note: TestNote; readonly request: string; readonly asked: string; readonly updatedAt: string;
+    readonly expiresAt: number; readonly generation: number;
+  }>;
+  /** Issues whose timeline a verdict check had read again, from a build of at least this generation. */
+  reread: Map<number, number>;
   /** Whether a pull request changes documentation only. A merged one never changes. */
   documentation: Map<number, { readonly only: boolean; readonly expiresAt: number | null }>;
   missed: { readonly drift: FactoryOverviewDrift; readonly until: number }[];
@@ -144,8 +156,8 @@ export interface FactoryOverviewService {
   /** The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note. */
   detailed(project: Project, perDevice?: boolean): Promise<FactoryOverview>;
   /**
-   * The issue's test from reads that begin after this call, to check an answer against. With `pulls`, that issue's delivery is
-   * read again instead of taken from what is kept, those pull requests included.
+   * The issue's test from reads that begin after this call, to check an answer against; its timeline is read again. With `pulls`,
+   * its delivery is read again too instead of taken from what is kept, those pull requests included.
    */
   checked(project: Project, issue: number, pulls?: readonly number[]): Promise<{
     readonly item: FactoryOverview['items'][number] | undefined; readonly basis: TestBasis;
@@ -199,8 +211,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     if (!state) {
       state = {
         generation: 0, changes: 0, events: 0, snapshot: null, announced: null, pending: null,
-        evidence: new Map(), recheck: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(),
-        missed: [], reconciledAt: null,
+        evidence: new Map(), recheck: new Map(), deployNeeds: new Map(), notes: new Map(), reread: new Map(),
+        documentation: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
     }
@@ -213,16 +225,18 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       .filter((pull) => pull.number === task?.pullRequest?.number || pull.linkedIssues.includes(issue));
 
   /** Whether a merge of this issue has been confirmed that its evidence never took into account. */
-  const unweighed = (project: Project, issue: number, task: TaskRecord | undefined, weighed: ReadonlySet<number> | undefined) =>
+  const unweighed = (project: Project, issue: number, task: TaskRecord | undefined,
+    weighed: ReadonlyMap<number, WorkPullRequest> | undefined) =>
     confirmedMerges(project, issue, task).some((pull) => !weighed?.has(pull.number));
 
   /**
-   * With no token nothing is read: only the merges already confirmed are weighed. `seen` collects what each pull request read
-   * was found to be, and `extra` names pull requests to read beyond the newest ones.
+   * With no token nothing is read: only the merges already confirmed are weighed. `weighed` collects the merged pull requests
+   * that close the issue, `seen` whether each one read had merged, and `extra` names pull requests to read beyond the newest ones.
    */
   async function readEvidence(
-    project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number, weighed: Set<number>,
-    referring: WorkPullRequest[] = [], seen: Map<number, Sighting> = new Map(), extra: Iterable<number> = [],
+    project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number,
+    weighed: Map<number, WorkPullRequest>, referring: WorkPullRequest[] = [], seen: Map<number, boolean> = new Map(),
+    extra: Iterable<number> = [],
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -236,18 +250,25 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     });
     const readPull = async (number: number): Promise<Pull> => {
       const known = confirmed.mergedPull(project.repo, number);
-      if (known?.linkedIssues.includes(issue)) return known;
+      // One that cannot be named yet is read again, as GitHub may say more later.
+      if (known?.linkedIssues.includes(issue) && known.mergeSha && known.baseBranch) return known;
       const pull = await reader.readPullRequest!(project.repo, token!, number);
       confirmed.recordPull(project.repo, pull);
       return pull;
     };
-    const delivered = (pull: Pull): IssueEvidence => ({
-      pull: {
-        number: pull.number, url: pull.url, mergeSha: pull.mergeSha,
-        ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}), ...(pull.baseBranch ? { baseBranch: pull.baseBranch } : {}),
-      },
-      readAt: now, failed: false,
-    });
+    const delivered = (pull: Pull): IssueEvidence => {
+      const at = Date.parse(pull.mergedAt ?? '');
+      const tied = [...weighed.values()].flatMap((other) =>
+        other.number !== pull.number && other.mergeSha && Date.parse(other.mergedAt ?? '') === at ? [other.mergeSha] : []);
+      return {
+        pull: {
+          number: pull.number, url: pull.url, mergeSha: pull.mergeSha,
+          ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}), ...(pull.baseBranch ? { baseBranch: pull.baseBranch } : {}),
+          ...(tied.length ? { tied } : {}),
+        },
+        readAt: now, failed: false,
+      };
+    };
     // A merge into another branch is not delivery: a default-branch merge of the issue wins unless that one is newer.
     let onDefault: Pull | null = null;
     let elsewhere: Pull | null = null;
@@ -256,10 +277,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       ? delivered(elsewhere && !notBefore(onDefault, elsewhere) ? elsewhere : onDefault) : null;
     // Any issue can be delivered again, closed ones included, so every candidate is weighed and the newest merge wins.
     const consider = (pull: Pull) => {
-      const merged = pull.state === 'merged';
-      seen.set(pull.number, !merged ? 'open' : Number.isFinite(Date.parse(pull.mergedAt ?? '')) ? 'merged' : 'untimed');
-      if (!merged) return;
-      weighed.add(pull.number);
+      seen.set(pull.number, pull.state === 'merged');
+      if (pull.state !== 'merged') return;
+      weighed.set(pull.number, pull);
       if (pull.baseBranch !== project.default_branch) {
         if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
       } else if (!onDefault || notBefore(pull, onDefault)) onDefault = pull;
@@ -274,7 +294,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const candidates = token === null ? [] : new Set([...newest, ...[...extra].filter((number) => number !== hint)]);
     for (const number of candidates) {
       const pull = await attempt(readPull(number));
-      if (pull) seen.set(number, pull.state === 'merged' ? 'merged' : 'open');
+      if (pull) seen.set(number, pull.state === 'merged');
       if (pull?.linkedIssues.includes(issue)) consider(pull);
       else if (pull?.refsIssues?.includes(issue)) referring.push(pull);
     }
@@ -288,7 +308,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   async function refreshEvidence(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
     tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number, generation: number,
-  ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlySet<number>>; incomplete: boolean }> {
+  ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlyMap<number, WorkPullRequest>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
     for (const key of state.evidence.keys()) if (!wanted.has(key)) state.evidence.delete(key);
@@ -315,9 +335,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }).sort((left, right) => Number(rechecked(right)) - Number(rechecked(left)) || readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
-      const weighed = new Set<number>();
+      const weighed = new Map<number, WorkPullRequest>();
       const referring: WorkPullRequest[] = [];
-      const seen = new Map<number, Sighting>();
+      const seen = new Map<number, boolean>();
       const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed, referring, seen,
         state.recheck.get(card.issue.number)?.pulls);
       // Only a closed issue's default-branch merge is final; everything else can still change.
@@ -326,7 +346,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed, referring, seen, generation });
     });
     const evidence = new Map<number, IssueEvidence>();
-    const weighed = new Map<number, ReadonlySet<number>>();
+    const weighed = new Map<number, ReadonlyMap<number, WorkPullRequest>>();
     let incomplete = missing.length > batch.length;
     for (const card of cards) {
       const cached = state.evidence.get(keyOf(card));
@@ -359,7 +379,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const { number } = card.issue;
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
       const entry = unweighed(project, number, task, weighed.get(number))
-        ? await readEvidence(project, null, card, task, input.now, new Set()) : input.evidence.get(number);
+        ? await readEvidence(project, null, card, task, input.now, new Map()) : input.evidence.get(number);
       if (!entry) continue;
       // Nothing is read here, so the latest reading of the issue says whether this is complete: Chat/Voice's since, else the snapshot's.
       const complete = confirmed.completeSince(project.repo, number, input.now) ?? input.evidence.get(number)?.failed !== true;
@@ -438,21 +458,33 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }
   }
 
-  /** Reads the test notes of the open test issues; an unchanged one is kept for a while. Returns true when some are still unread. */
-  async function refreshNotes(state: ProjectState, project: Project, cards: readonly BoardCard[], reconciling: boolean): Promise<boolean> {
-    const { comments } = deps;
+  /**
+   * Reads the test note and the standing test request of the open test issues from their timelines; an unchanged one is kept for
+   * a while. Returns true when some are still unread.
+   */
+  async function refreshNotes(
+    state: ProjectState, project: Project, cards: readonly BoardCard[], reconciling: boolean, generation: number,
+  ): Promise<boolean> {
+    const { timeline } = deps;
     for (const number of state.notes.keys()) if (!cards.some((card) => card.issue.number === number)) state.notes.delete(number);
-    if (!comments) return false;
+    if (!timeline) return false;
     const owner = project.repo.split('/')[0]!;
+    // A verdict check asked for this issue's to be read again.
+    const reread = (card: BoardCard) =>
+      (state.notes.get(card.issue.number)?.generation ?? 0) < (state.reread.get(card.issue.number) ?? 0);
     const stale = cards.filter((card) => {
       const cached = state.notes.get(card.issue.number);
-      return reconciling || !cached || cached.updatedAt !== card.issue.updatedAt || cached.expiresAt <= deps.now();
-    });
+      return reconciling || !cached || reread(card) || cached.updatedAt !== card.issue.updatedAt || cached.expiresAt <= deps.now();
+    }).sort((left, right) => Number(reread(right)) - Number(reread(left)));
     let unread = stale.length > maxNoteReads;
     await mapLimited(stale.slice(0, maxNoteReads), evidenceConcurrency, async ({ issue }) => {
       try {
-        const note = parseTestNote(await comments(project.repo, issue.number), owner);
-        state.notes.set(issue.number, { note, updatedAt: issue.updatedAt, expiresAt: deps.now() + noteTtlMs });
+        const entries = await timeline(project.repo, issue.number);
+        const note = parseTestNote(entries.flatMap((entry) => entry.type === 'commented' ? [entry] : []), owner);
+        state.notes.set(issue.number, {
+          note, request: testEvents(entries, false).at(-1)?.name ?? '', asked: testEvents(entries, true).at(-1)?.name ?? '',
+          updatedAt: issue.updatedAt, expiresAt: deps.now() + noteTtlMs, generation,
+        });
       } catch {
         // A note that cannot be read is not replaced by an older one: a verdict must apply to what Dan is shown.
         state.notes.delete(issue.number);
@@ -564,8 +596,17 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       for (const pull of landed.filter((pull) => !timed(pull))) {
         if (await documentation(state, project, token, pull.number, true, budget) !== true) unread.add(issue.number);
       }
-      const merged = await firstDelivery(issue.number, landed.filter(timed)
-        .sort((left, right) => Date.parse(right.mergedAt!) - Date.parse(left.mergedAt!) || right.number - left.number), true);
+      const landedInOrder = landed.filter(timed)
+        .sort((left, right) => Date.parse(right.mergedAt!) - Date.parse(left.mergedAt!) || right.number - left.number);
+      const merged = await firstDelivery(issue.number, landedInOrder, true);
+      // Merges of one second cannot be put in order, so every one that carries code names the delivery.
+      const tied: string[] = [];
+      for (const pull of merged ? landedInOrder : []) {
+        if (pull.number === merged!.number || Date.parse(pull.mergedAt!) !== Date.parse(merged!.mergedAt!)) continue;
+        const only = await documentation(state, project, token, pull.number, true, budget);
+        if (only === undefined) unread.add(issue.number);
+        else if (!only) tied.push(pull.mergeSha!);
+      }
       if (!openPull && !merged) continue;
       const checks = openPull ? records.pullRequests.find((record) => record.number === openPull.number)?.checks : undefined;
       const shownOpen: RefsPull | undefined = openPull
@@ -576,6 +617,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         merged: merged ? {
           number: merged.number, url: merged.url, draft: false, checks: merged.checksObserved ? checkStates[merged.checks] : 'none',
           mergeSha: merged.mergeSha!, mergedAt: Date.parse(merged.mergedAt!), baseBranch: merged.baseBranch!,
+          ...(tied.length ? { tied } : {}),
         } : undefined,
       });
     }
@@ -610,7 +652,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
         reason === 'reconcile', now, generation,
       );
-      const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile');
+      const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile', generation);
       const setAside = verdicts === null || await setAsideReplaced(state, project, testing, verdicts);
       const referring = new Map(cards.flatMap((card) => {
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
@@ -620,18 +662,30 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const basis = new Map(testing.map((card): [number, TestBasis] => {
         const { number } = card.issue;
         const entry = evidence.get(number);
-        const seen = state.evidence.get(`${number}:${card.issue.closedAt}`)?.seen ?? new Map<number, Sighting>();
-        const merged = new Set([...seen].flatMap(([pull, sighting]) => sighting === 'open' ? [] : [pull]));
-        // A closing merge without a time cannot be ordered against another one.
-        const unordered = merged.size > 1 && [...seen.values()].includes('untimed');
+        const kept = state.evidence.get(`${number}:${card.issue.closedAt}`);
+        const seen = kept?.seen ?? new Map<number, boolean>();
+        const merged = new Set([...seen].flatMap(([pull, landed]) => landed ? [pull] : []));
+        const delivery = deliveredMerge(entry?.pull, refs.get(number)?.merged);
+        // A closing merge that cannot be named, or put in order against the others, may be the delivery.
+        const doubtful = [...kept?.weighed.values() ?? []].some((pull) => {
+          const at = Date.parse(pull.mergedAt ?? '');
+          const named = Boolean(pull.mergeSha && pull.baseBranch);
+          if (!Number.isFinite(at)) return !named || merged.size > 1;
+          return !named && !(delivery?.at != null && at < delivery.at);
+        });
+        const note = state.notes.get(number);
         return [number, {
-          complete: entry?.failed === false && !unclassified.has(number) && !unordered,
-          deliveredAt: deliveredMerge(entry?.pull, refs.get(number)?.merged)?.at ?? null,
+          complete: entry?.failed === false && !unclassified.has(number) && !doubtful,
+          deliveredAt: delivery?.at ?? null,
           read: new Set(seen.keys()),
           merged,
+          note: note?.note ?? null,
+          asked: note?.asked ?? '',
         }];
       }));
-      const display: DisplayEvidence = { notes: new Map([...state.notes].map(([number, { note }]) => [number, note])), refs };
+      const display: DisplayEvidence = {
+        notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs,
+      };
       const previous = state.snapshot;
       const signature = boardSignature(board);
       missedEvents(state, previous, signature, events, now);
@@ -690,7 +744,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         const last = await retold(project, previous);
         const aged = (overview: FactoryOverview): FactoryOverview =>
           ({ ...overview, stale: true, items: overview.items.map((item) => ({ ...item, stale: true })) });
-        return { overview: aged(last.overview), detailed: aged(last.detailed), byDevice: aged(last.byDevice), basis: last.basis };
+        // Nothing was read just now, so there is nothing to check an answer against.
+        return { overview: aged(last.overview), detailed: aged(last.detailed), byDevice: aged(last.byDevice), basis: new Map() };
       }
       throw error;
     }
@@ -756,6 +811,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     },
     async checked(project, issue, pulls) {
       const state = expire(project.id);
+      state.reread.set(issue, state.generation);
       if (pulls !== undefined) {
         const named = state.recheck.get(issue)?.pulls ?? new Set<number>();
         for (const pull of pulls) named.add(pull);
@@ -813,8 +869,8 @@ export function registerFactoryOverview(
       reader: app.factoryBoardReader,
       tokens: githubAppTokenIssuer,
       deployments: createGitHubActionsRunClient(githubAppTokenIssuer),
-      ...(githubIssueClient
-        ? { comments: (repository: string, issue: number) => githubIssueClient.readComments(repository, issue) } : {}),
+      ...(githubIssueClient?.readTimeline
+        ? { timeline: (repository: string, issue: number) => githubIssueClient.readTimeline!(repository, issue) } : {}),
       verdicts: testVerdictStore ?? undefined,
       confirmed: app.factoryDeliveryEvidence,
       announce: (projectId) => {

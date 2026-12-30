@@ -9,11 +9,11 @@ import {
   factoryTestReasons, isFactoryTestVerdictRequest, type FactoryTestVerdictReceipt, type FactoryTestVerdictRequest,
 } from '@jarvis/contracts';
 import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
-import { awaitsDanTest, linkedIssueNumbers, refsIssueNumbers } from './board.js';
+import { awaitingTestLabel as testLabel, awaitsDanTest, linkedIssueNumbers, refsIssueNumbers } from './board.js';
 import type { FactoryOverviewService, TestBasis } from './overview-service.js';
 import type { Project } from './projects.js';
 import {
-  noteTag, parseTestNote, testBuildOf, testVerdictLabels, verdictComment, verdictMarker, verdictMarkerPrefix,
+  noteTag, parseTestNote, testBuildOf, testEvents, testVerdictLabels, verdictComment, verdictMarker,
 } from './test-handoff.js';
 import type { StoredTestVerdict, TestVerdictRecord, TestVerdictStore } from './test-verdict-store.js';
 
@@ -40,24 +40,7 @@ export interface VerdictCheck {
 
 class OwnershipLost extends Error {}
 
-const testLabel = 'awaiting-test';
 const claimLabel = 'copilotlocal';
-
-/**
- * The test requests and verdicts on an issue other than this verdict's own comment, in timeline order. Each is named by
- * GitHub's event, as two can share a second.
- */
-function asksAndAnswers(timeline: readonly IssueTimelineEntry[], marker: string) {
-  return timeline.flatMap((entry, index) => {
-    const found = entry.type === 'labeled' ? entry.label.toLowerCase() === testLabel
-      : entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix) &&
-        !entry.body.includes(marker);
-    return found && entry.type !== 'pull' ? [{ index, at: entry.at, name: entry.id ?? `${index}:${entry.at}` }] : [];
-  });
-}
-
-/** Names the newest of them, `''` when there is none. */
-const lastAsked = (timeline: readonly IssueTimelineEntry[], marker: string) => asksAndAnswers(timeline, marker).at(-1)?.name ?? '';
 
 /**
  * The pull requests behind which a later delivery could hide: they close or refer to the issue (or GitHub did not send their text),
@@ -121,7 +104,7 @@ export async function applyVerdict(
     if (!record.revision.startsWith(noteTag(parseTestNote(comments, repository.split('/')[0]!)))) return null;
     // Asked for again or answered anew: after our comment, or while we have none, since the answer was accepted. A row that
     // does not name what it was accepted on is judged by its time, counting the same second as later.
-    const others = asksAndAnswers(timeline, marker);
+    const others = testEvents(timeline, true, marker);
     const latest = others.at(-1)?.name ?? '';
     if (posted ? others.some((entry) => entry.index > at)
       : asked !== null ? latest !== asked
@@ -208,8 +191,11 @@ async function checkDelivery(
     const { item, basis } = read;
     const revision = item && !item.stale && basis.complete ? item.test?.revision : undefined;
     if (revision === undefined) return { test: 'unknown' };
-    // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
-    if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return { test: 'other' };
+    // Once posted only the build has to match: a draft pull request opened for the rework is not another build. A row that
+    // names no request holds a revision built without one, and its timeline is judged by time instead.
+    if (posted || record.asked === null ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) {
+      return { test: 'other' };
+    }
     const covers = (latest: readonly IssueTimelineEntry[]) => missing(basis, latest, true).length === 0;
     return covers(timeline) ? { test: 'same', covers } : { test: 'unknown' };
   } catch {
@@ -327,42 +313,51 @@ export function registerTestVerdicts(
           const existing = await store.get(submission.requestId);
           mayBeSaved = existing !== null && existing.status !== 'rejected';
           const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
-          if (existing) {
-            const settled = standing(existing);
-            if (settled) return settled;
-            if (!project) return unconfirmed;
-            return answerOf(await finish(app, { store, github, service }, project, existing, request.id));
-          }
+          /** Answers a saved request as it stands, finishing one still pending. */
+          const take = async (saved: StoredTestVerdict, first?: TestBasis): Promise<Answer> => standing(saved) ??
+            (project ? answerOf(await finish(app, { store, github, service }, project, saved, request.id, first)) : unconfirmed);
+          if (existing) return await take(existing);
           if (!project) return [404, { error: 'Project not found' }];
 
-          // Read together. The issue's answer still comes first, as a missing one has no timeline to read.
-          const reading = Promise.all([service.checked(project, number), github.readTimeline!(project.repo, number)]);
+          // Read together. The issue's answer still comes first, as a missing one has no test to read.
+          const reading = service.checked(project, number);
           reading.catch(() => undefined);
           const issue = await github.readIssue(project.repo, number);
           if (!issue || issue.isPullRequest) return [404, { error: 'Issue not found' }];
-          if (!awaitsDanTest(issue)) return stale;
-          const [{ item, basis }, timeline] = await reading;
+          const offered = {
+            ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
+          };
+          /** Saves the refusal, without the note, so the same request stays refused whatever the issue shows later. */
+          const refuse = async (answer: Answer): Promise<Answer> => {
+            const held = await store.refuse({ ...offered, note: null, reasons: [], build: null, asked: null });
+            return held.status === 'rejected' && held.fingerprint === submission.fingerprint ? answer : take(held);
+          };
+          if (!awaitsDanTest(issue)) return await refuse(stale);
+          let { item, basis } = await reading;
+          // A failed read of the delivery is kept for a while, so one that would decide against him is made again.
+          if (item?.test && item.test.revision !== body.revision && !basis.complete) {
+            ({ item, basis } = await service.checked(project, number, []));
+          }
           if (item?.stale) return unavailable;
-          const comments = timeline.flatMap((entry) => entry.type === 'commented' ? [entry] : []);
-          const note = parseTestNote(comments, project.repo.split('/')[0]!);
-          if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
+          const test = item?.test;
+          const otherNote = basis.note !== null && !body.revision.startsWith(noteTag(basis.note));
+          // Only a note, or a test read in full, can say Dan answered another one; without them nothing is refused or saved.
+          if (!otherNote && (!test || (test.revision !== body.revision && !basis.complete))) return unavailable;
+          if (otherNote || test?.revision !== body.revision) {
             service.invalidate(project.id);
-            return stale;
+            return await refuse(stale);
           }
 
-          const record: TestVerdictRecord = {
-            ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
-            build: note.build ?? null, asked: lastAsked(timeline, verdictMarker(submission.requestId)),
-          };
+          const record: TestVerdictRecord = { ...offered, build: test.build ?? null, asked: basis.asked };
           // A claim whose answer is lost may still have been committed.
           mayBeSaved = true;
           const claimed = await store.claim(record);
-          if (claimed === 'conflict') return conflict;
+          // Another answer holds this test; this request stays refused also if that one is later given up.
+          if (claimed === 'conflict') return await refuse(conflict);
           const stored = await store.get(record.requestId);
-          if (!stored) return conflict;
-          return standing(stored) ?? answerOf(await finish(
-            app, { store, github, service }, project, stored, request.id, claimed === 'claimed' ? basis : undefined,
-          ));
+          // Removed again by another attempt at this request, which wrote nothing.
+          if (!stored) return unconfirmed;
+          return await take(stored, claimed === 'claimed' ? basis : undefined);
         } catch {
           request.log.warn({ reqId: request.id, route: request.routeOptions.url }, 'factory.test_verdict_failed');
           return mayBeSaved ? unconfirmed : unavailable;

@@ -11,7 +11,7 @@ import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { createMemoryTestVerdictStore } from './test-verdict-store.testkit.js';
 import { testVerdictSweepMs } from './test-verdicts.js';
-import { verdictMarker } from './test-handoff.js';
+import { testBuildOf, testRevision, verdictMarker } from './test-handoff.js';
 import { checkVerdictOwnership } from './test-verdict-ownership.testkit.js';
 
 const project: Project = {
@@ -270,6 +270,30 @@ function documentationGainsCode(repository: ReturnType<typeof github>) {
   });
 }
 
+/** The revision the release before this one built for #2858 as `synapse` sets it up. */
+const previousRevision = () => testRevision({
+  repository: 'dan/app', issue: 2858, round: 0, merge: null, pr: 2900,
+  note: { try: 'Ask one question in Chat.', expect: 'The sources show in the same conversation.' },
+});
+
+/** A new developer takes #2858 and puts it up for testing again, under the same note and build. */
+function putUpAgain(repository: ReturnType<typeof github>) {
+  repository.unlabel(2858, 'awaiting-test');
+  repository.unlabel(2858, 'CopilotLocal');
+  repository.label(2858, 'CopilotLocal');
+  repository.label(2858, 'awaiting-test');
+}
+
+type Kind = 'closing' | 'referring';
+/** A merge of code for #2858 into main. */
+function merge(repository: ReturnType<typeof github>, number: number, kind: Kind, change: Partial<WorkPullRequest> = {}) {
+  repository.mergedPulls.set(number, {
+    number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed',
+    mergeSha: String(number % 10).repeat(40), mergedAt: new Date(Date.now() - 3_600_000).toISOString(), baseBranch: 'main',
+    linkedIssues: kind === 'closing' ? [2858] : [], refsIssues: kind === 'referring' ? [2858] : [], ...change,
+  });
+}
+
 /** What shows on GitHub once the answered test is gone. */
 const contradictions: Record<string, (repository: ReturnType<typeof github>) => void> = {
   'a new test note': (repository) => repository.say(2858, 'Try: Ask twice.\nExpect: Two answers.\nBuild: 413'),
@@ -453,7 +477,8 @@ describe('Factory test verdict', () => {
     ]);
     expect(answers.map((answer) => answer.statusCode).sort()).toEqual([200, 409]);
     expect(repository.writes.filter((write) => write.startsWith('comment'))).toHaveLength(1);
-    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['done']);
+    expect([...verdicts.rows.values()].map((row) => [row.status, row.note]).sort())
+      .toEqual([['done', null], ['rejected', null]]);
   });
 
   it('finishes a verdict whose answer was lost without posting it twice', async () => {
@@ -718,8 +743,8 @@ describe('Factory test verdict', () => {
     const timelineRead = repository.client.readTimeline!.bind(repository.client);
     let timelines = 0;
     repository.client.readTimeline = async (...args) => {
-      // The answer's own reading comes first, then the two around the second read of the test.
-      if (++timelines === 3 && moment === 'timeline') deliverAgain(repository);
+      // The answer's own reading of the test, the attempt, its second check of the test, then the attempt again.
+      if (++timelines === 4 && moment === 'timeline') deliverAgain(repository);
       return timelineRead(...args);
     };
 
@@ -750,14 +775,11 @@ describe('Factory test verdict', () => {
     delete repository.failures.commentResponse;
     const labels = [...repository.issues.get(2858)!.labels];
     // The redelivery lands after the check has read the delivery, while it reads the note, before any webhook.
-    const commentsRead = repository.client.readComments.bind(repository.client);
-    let delivered = false;
-    repository.client.readComments = async (...args) => {
-      if (!delivered) {
-        delivered = true;
-        deliverAgain(repository);
-      }
-      return commentsRead(...args);
+    const timelineRead = repository.client.readTimeline!.bind(repository.client);
+    let timelines = 0;
+    repository.client.readTimeline = async (...args) => {
+      if (++timelines === 2) deliverAgain(repository);
+      return timelineRead(...args);
     };
     for (let attempt = 0; attempt < 2; attempt += 1) expect((await send(2858, body)).statusCode).toBe(502);
     expect(repository.issues.get(2858)!.labels).toEqual(labels);
@@ -817,11 +839,13 @@ describe('Factory test verdict', () => {
         return answered(repo, token, number);
       }) as never;
 
-      expect((await send(2858, body)).statusCode).toBe(502);
-      await sweep();
+      // Asked for again since he read it, it is another test, but nothing is refused until that can be told.
+      const again = label === 'applied again';
+      expect((await send(2858, body)).statusCode).toBe(again ? 503 : 502);
+      if (!again) await sweep();
       expect(repository.writes).toEqual([]);
       expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
-      expect([...verdicts.rows.values()].map((row) => [row.status, row.note])).toEqual([['pending', note]]);
+      expect([...verdicts.rows.values()].map((row) => [row.status, row.note])).toEqual(again ? [] : [['pending', note]]);
 
       repository.reader[read] = answered as never;
       expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
@@ -859,8 +883,8 @@ describe('Factory test verdict', () => {
   });
 
   it.each([
-    // Held on the attempt's second reading of the timeline, after it found nothing posted: the reproduced double comment.
-    ['before the first write', 'readTimeline', 3],
+    // Held on the attempt's second reading of the issue, after it found nothing posted: the reproduced double comment.
+    ['before the first write', 'readIssue', 3],
     // Held on a write that follows the comment.
     ['between two writes', 'ensureLabel', 1],
   ] as const)('lets recovery take over a slow attempt %s, which then writes and records nothing', async (_when, held, call) => {
@@ -1065,6 +1089,156 @@ describe('Factory test verdict', () => {
       expect(repository.writes).toEqual(writes);
       expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected', 'pending']);
     });
+
+  it.each(paths)('writes nothing on a test put up again after he read it, on %s', async (how) => {
+    const { repository, item, send, sweep, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { note });
+    if (how !== 'submission') {
+      repository.failures.removeClaim = new Error('socket hang up');
+      expect((await send(2858, body)).statusCode).toBe(502);
+      delete repository.failures.removeClaim;
+    }
+    putUpAgain(repository);
+    if (how === 'recovery') await sweep();
+    else expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
+
+    expect(repository.writes).toEqual([]);
+    expect(repository.issues.get(2858)!.labels).toEqual(expect.arrayContaining(['CopilotLocal', 'awaiting-test']));
+    // Only an answer that was already saved keeps its note.
+    expect([...verdicts.rows.values()].map((row) => [row.status, row.note]))
+      .toEqual([['rejected', how === 'submission' ? null : note]]);
+    expect((await item(2858)).test!.revision).not.toBe(body.revision);
+  });
+
+  it('keeps one revision through activity that is not another test', async () => {
+    const { repository, item } = await factory(synapse());
+    const { revision } = (await item(2858)).test!;
+    repository.say(2858, 'Still looking.', 'someone-else');
+    repository.label(2858, 'P0');
+    repository.unlabel(2858, 'area:chat');
+    documentationFollowUp(repository);
+    apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+    expect((await item(2858)).test!.revision).toBe(revision);
+  });
+
+  it.each(['the test label is gone', 'the note changed', 'another build was delivered'] as const)(
+    'keeps a request refused before it was saved refused, also after a restart, when %s', async (why) => {
+      const first = await factory(synapse());
+      const { repository, verdicts } = first;
+      const body = request((await first.item(2858)).test!.revision, { note });
+      if (why === 'the test label is gone') repository.unlabel(2858, 'awaiting-test');
+      else if (why === 'the note changed') contradictions['a new test note']!(repository);
+      else deliverAgain(repository);
+      expect((await first.send(2858, body)).json()).toMatchObject({ code: 'stale' });
+      expect([...verdicts.rows.values()].map((row) => [row.status, row.note, row.reasons])).toEqual([['rejected', null, []]]);
+
+      repository.label(2858, 'awaiting-test');
+      const restarted = await factory(repository, verdicts);
+      const retries = await Promise.all([restarted.send(2858, body), restarted.send(2858, body)]);
+      expect(retries.map((response) => response.statusCode)).toEqual([409, 409]);
+      expect(repository.writes).toEqual([]);
+      expect([...first.logged, ...restarted.logged].filter((line) => line.includes(note))).toEqual([]);
+    });
+
+  it('keeps the second device refused when the first device’s answer comes to nothing', async () => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    const { revision } = (await item(2858)).test!;
+    const [first, second] = [0, 1].map(() => request(revision, { verdict: 'approved', reasons: [] }));
+    const createComment = repository.client.createComment.bind(repository.client);
+    let release: (() => void) | undefined;
+    repository.client.createComment = async (...args) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return createComment(...args);
+    };
+    repository.failures.createComment = new GitHubIssueRequestError(403);
+
+    const waiting = send(2858, first!).then((response) => response);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    expect((await send(2858, second!)).json()).toMatchObject({ code: 'conflict' });
+    release!();
+    expect((await waiting).statusCode).toBe(503);
+    delete repository.failures.createComment;
+    repository.client.createComment = createComment;
+
+    expect((await send(2858, second!)).statusCode).toBe(409);
+    expect((await send(2858, first!)).statusCode).toBe(200);
+    expect(repository.writes.filter((write) => write.startsWith('comment'))).toEqual(['comment #2858']);
+    expect([...verdicts.rows.values()].map((row) => row.status).sort()).toEqual(['done', 'rejected']);
+  });
+
+  it('saves and refuses nothing while the test cannot be read', async () => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { note });
+    const timelineRead = repository.client.readTimeline!.bind(repository.client);
+    repository.client.readTimeline = async () => { throw new Error('rate limited'); };
+    expect((await send(2858, body)).statusCode).toBe(503);
+    expect(verdicts.rows.size).toBe(0);
+    repository.client.readTimeline = timelineRead;
+    expect((await send(2858, body)).statusCode).toBe(200);
+  });
+
+  it.each(paths)('approves nothing over a closing merge with no commit, on %s', async (how) => {
+    const context = await factory(synapse());
+    const { repository, send, verdicts } = context;
+    repository.deploys.answered = true;
+    // Old enough to count as deployed once it is read.
+    const mergedAt = new Date(Date.now() - 3_600_000).toISOString();
+    const { body, status } = await answerThrough(context, how, () => merge(repository, 2951, 'closing', { mergeSha: null, mergedAt }));
+    if (status !== null) expect(status).toBe(502);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['pending']);
+
+    // Once GitHub names the commit, it is another delivery than the one he read.
+    merge(repository, 2951, 'closing', { mergedAt });
+    expect((await send(2858, body)).statusCode).toBe(409);
+    expect(repository.writes).toEqual([]);
+  });
+
+  it.each([['referring', 'referring', 2941], ['closing', 'closing', 2961], ['closing', 'referring', 2941]] as const)(
+    'approves nothing once a %s and a %s merge share a second', async (first, second, number) => {
+      const repository = synapse();
+      repository.deploys.answered = true;
+      const mergedAt = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d{3}Z$/u, 'Z');
+      merge(repository, 2950, first, { mergedAt });
+      const before = await factory(repository);
+      const body = request((await before.item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+      // Numbered so that picking by number or by reading order would keep the one he saw.
+      merge(repository, number, second, { mergedAt, mergeSha: 'e'.repeat(40) });
+      // A restarted service has no memory of which of them it saw first.
+      const { item, send } = await factory(repository, before.verdicts);
+
+      expect((await send(2858, body)).statusCode).toBe(409);
+      expect(repository.writes).toEqual([]);
+      // Read with both of them, the test can be answered.
+      const both = (await item(2858)).test!.revision;
+      expect(both).not.toBe(body.revision);
+      expect((await send(2858, request(both, { verdict: 'approved', reasons: [] }))).statusCode).toBe(200);
+    });
+
+  it('asks a client holding a revision from the previous release to read the test again', async () => {
+    const { repository, item, send } = await factory(synapse());
+    const { revision } = (await item(2858)).test!;
+    const before = previousRevision();
+    expect(testBuildOf(before)).toBe(testBuildOf(revision));
+    expect(before).not.toBe(revision);
+    expect((await send(2858, request(before))).json()).toMatchObject({ code: 'stale' });
+    expect(repository.writes).toEqual([]);
+    expect((await send(2858, request(revision))).statusCode).toBe(200);
+  });
+
+  it.each([
+    ['finishes', () => {}, 'done'],
+    ['gives up on a build delivered since', deliverAgain, 'rejected'],
+  ])('%s an answer the previous release left pending', async (_what, change, status) => {
+    const context = await factory(synapse());
+    const { repository, verdicts } = context;
+    await answerThrough(context, 'recovery', () => {
+      // As that release saved it: no request named, and a revision built without one.
+      for (const [id, row] of verdicts.rows) verdicts.rows.set(id, { ...row, asked: null, revision: previousRevision() });
+      change(repository);
+    });
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual([status]);
+  });
 
   it('keeps the same ownership rules in memory as in SQL', async () => {
     await checkVerdictOwnership(createMemoryTestVerdictStore().store, (issue, change = {}) => ({

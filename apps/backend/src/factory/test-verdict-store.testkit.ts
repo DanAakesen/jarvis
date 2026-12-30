@@ -43,6 +43,15 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
       });
       return 'claimed';
     },
+    async refuse(record) {
+      if (!rows.has(record.requestId)) {
+        rows.set(record.requestId, {
+          ...record, reasons: [], note: null, build: null, asked: null, status: 'rejected', attempts: 0, createdAt: now(), ...ended,
+          completedAt: 0, superseded: false,
+        });
+      }
+      return { ...rows.get(record.requestId)! };
+    },
     async lease(requestId, seconds) {
       const row = pendingRow(requestId);
       if (!row || !free(row)) return 'busy';

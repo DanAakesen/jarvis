@@ -4,7 +4,7 @@ import type { TestVerdictRecord, TestVerdictStore } from './test-verdict-store.j
 
 const stranger = '00000000-0000-4000-8000-000000000000';
 
-/** Uses issues 100 to 104. `record` makes a new pending verdict; a negative lease has already run out. */
+/** Uses issues 100 to 107. `record` makes a new pending verdict; a negative lease has already run out. */
 export async function checkVerdictOwnership(
   store: TestVerdictStore, record: (issue: number, change?: Partial<TestVerdictRecord>) => TestVerdictRecord,
 ): Promise<void> {
@@ -101,4 +101,23 @@ export async function checkVerdictOwnership(
   await store.claim(unsent);
   expect(await store.discard(unsent.requestId, await own(unsent.requestId))).toBe(true);
   expect(await row(unsent.requestId)).toBeNull();
+
+  // A refusal keeps nothing of the note, stays for its request and stands in nobody's way.
+  const waiting = record(105);
+  await store.claim(waiting);
+  await later();
+  const refused = record(105);
+  expect(await store.refuse(refused)).toMatchObject({ status: 'rejected', note: null, reasons: [], asked: null });
+  expect(await store.claim(refused)).toBe('duplicate');
+  expect(await store.lease(refused.requestId, 60)).toBe('busy');
+  expect(await store.complete(waiting.requestId, await own(waiting.requestId))).toBe(true);
+  // A request already saved is returned as it stands.
+  expect(await store.refuse(waiting)).toMatchObject({ status: 'done', note: waiting.note, reasons: waiting.reasons });
+  const free = record(106);
+  await store.refuse(free);
+  expect(await store.claim(record(106))).toBe('claimed');
+  const racing = record(107);
+  const [claimed, held] = await Promise.all([store.claim(racing), store.refuse(racing)]);
+  expect(held.status).toBe(claimed === 'claimed' ? 'pending' : 'rejected');
+  expect(await row(racing.requestId)).toMatchObject({ status: held.status });
 }
