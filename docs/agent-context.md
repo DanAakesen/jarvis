@@ -145,7 +145,7 @@ The board workflow uses `PROJECT_TOKEN` from the `project-board` environment; it
 
 ### TestFlight build
 
-**Dan tests features on his phone.** While he is waiting, the release owner dispatches the round preview immediately after a new app revision is pushed. Check for an existing upload of that revision first. At other times ask before dispatch. Tell Dan if compilation is still pending. Once Apple confirms the matching build is available, give him the build number, a short test list and known issues immediately. CI and review can finish in parallel. A failed upload goes straight back to the Developer. A pending check must never become a reason to withhold an available preview.
+**Dan tests features on his phone.** Dan has given standing approval for internal TestFlight builds, including while he is away. The release owner checks for an existing upload of the exact revision and dispatches one combined iPhone and Watch preview as soon as a new app revision is pushed. Do not ask for approval again. If Apple is still processing an upload, check its receipt without uploading again. Tell Dan if compilation is still pending. Once Apple confirms the matching build is available, give him the build number, a short test list and known issues immediately. CI and review can finish in parallel. A failed upload goes straight back to the Developer. A pending check must never become a reason to withhold an available preview.
 
 Aim for well under 20 minutes for the fast iPhone checks. If they grow slow, identify the slow step and remove duplication or move expensive scenarios out of the routine path. Preserve the required checks. Keep the round open until Dan approves the tested app and the exact head meets the merge requirements.
 
