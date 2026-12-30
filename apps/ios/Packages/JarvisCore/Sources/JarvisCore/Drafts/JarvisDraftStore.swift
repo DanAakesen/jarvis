@@ -92,6 +92,7 @@ public final class JarvisDraftStore: @unchecked Sendable {
     private let root: URL
     private let lock = NSLock()
     private var account: String?
+    private var ended = 0
     private var claimed = Set<String>()
     private var holders: [String: UUID] = [:]
 
@@ -103,10 +104,14 @@ public final class JarvisDraftStore: @unchecked Sendable {
 
     public var currentAccount: String? { lock.withLock { account } }
 
+    /// How many sign-ins have ended. Work begun before the latest one must not read or write the drafts again.
+    public var endedSignIns: Int { lock.withLock { ended } }
+
     /// Binds the store to the signed-in account, or to none (`nil`) on sign-out. Nothing is deleted either way.
     public func bind(account newAccount: String?) {
         let changed: Bool = lock.withLock {
             guard account != newAccount else { return false }
+            if account != nil { ended += 1 }
             account = newAccount
             return true
         }

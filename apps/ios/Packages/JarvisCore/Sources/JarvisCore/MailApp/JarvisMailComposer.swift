@@ -73,6 +73,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     @ObservationIgnored private var pendingCreate: (key: String, input: JarvisMailDraftCreate, sent: Fields)?
     @ObservationIgnored private var reviewed: (draftId: String, revision: String, fields: Fields)?
     @ObservationIgnored private var isDiscarded = false
+    /// Retired, or its sign-in has ended: it keeps, writes and sends nothing.
+    private var isDetached: Bool { isDiscarded || drafts?.hasEnded == true }
     @ObservationIgnored private var isConflicted = false
     @ObservationIgnored private var lostFiles: [String] = []
     /// Names of the files in the Gmail draft, as last read or written.
@@ -192,7 +194,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         persist()
         while let running = saving { _ = await running.value }
         // Nothing is typed into a draft that has not been read, so there is nothing to save.
-        guard !isDiscarded, !isAwaitingDraft else { return false }
+        guard !isDetached, !isAwaitingDraft else { return false }
         persist()
         if needsReread && draftId != nil && (force || press != nil || isDirty) {
             guard await load() else { return false }
@@ -340,7 +342,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     /// Gmail no longer has the draft. Text typed but not saved there stays on this iPhone as its own unsent compose;
     /// with none, nothing is kept.
     func loseDraft() {
-        guard !isDiscarded, let gone = draftId else { return }
+        guard !isDetached, let gone = draftId else { return }
         removals += 1
         let hasEdits = !unsavedFields.isEmpty && hasContent
         restored = nil
@@ -375,6 +377,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     }
 
     private func performSave() async -> Bool {
+        // Checked again here: sign-out can come between claiming the lane and writing.
+        guard !isDetached else { return false }
         saveState = .saving
         do {
             if draftId == nil {
@@ -384,7 +388,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
                 pendingCreate = nil
                 adopt(draft, sent: pending.sent, isNew: true)
             }
-            if !isDiscarded, let draftId, let revision, let patch = try changes(), !patch.isEmpty {
+            if !isDetached, let draftId, let revision, let patch = try changes(), !patch.isEmpty {
                 let sent = fields
                 maybeWritten = sent
                 persist()
@@ -487,7 +491,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     ) async -> Bool {
         guard await readyToWrite() else { return false }
         return await exclusively {
-            guard !self.isDiscarded, !self.needsReread, let draftId = self.draftId,
+            guard !self.isDetached, !self.needsReread, let draftId = self.draftId,
                   let revision = self.revision else { return false }
             let sent = self.fields, unsaved = self.unsavedFields
             do {
@@ -555,7 +559,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         isSending = true
         defer { isSending = false }
         await settle()
-        guard !isDiscarded else { return nil }
+        guard !isDetached else { return nil }
         // A failed read has gone back to editing; it is never silent about why nothing was sent.
         guard !needsReread else {
             step = .edit
@@ -573,7 +577,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     /// Asks Jarvis for a reply to the exact source message. Typed text is never replaced; a suggestion is offered.
     public func suggest() async {
-        guard canSuggest, !isSuggesting, !isAwaitingDraft, let threadId, let messageId else { return }
+        guard canSuggest, !isDetached, !isSuggesting, !isAwaitingDraft, let threadId, let messageId else { return }
         isSuggesting = true
         defer { isSuggesting = false }
         let start = body
@@ -593,7 +597,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
                 text = try await adapter.replySuggestion(threadId: threadId, messageId: messageId, revision: revision,
                                                          key: JarvisMailKey.new())
             }
-            guard !Task.isCancelled, !isDiscarded else { return }
+            guard !Task.isCancelled, !isDetached else { return }
             if body == start && start.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 body = text
                 suggestion = nil
@@ -614,7 +618,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     /// Keeps the text on this iPhone, so it survives the app being closed.
     public func persist() {
         // An unread draft with nothing typed has nothing to keep, and must not replace what was stored.
-        guard !isDiscarded, let drafts, !isAwaitingDraft else { return }
+        guard !isDetached, let drafts, !isAwaitingDraft else { return }
         guard hasContent || draftId != nil else { return drafts.remove(key) }
         drafts.save(JarvisMailDraftRecord(
             accountId: adapter.accountId, mode: mode, threadId: threadId, messageId: messageId,

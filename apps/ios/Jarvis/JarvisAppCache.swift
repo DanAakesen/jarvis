@@ -50,7 +50,8 @@ enum JarvisAppCache {
     /// Sign-out and account change: remove every cached entry. Drafts are not cached data and are kept.
     static func clear() async {
         await shared.clear()
-        JarvisDraftStore.shared.bind(account: nil)
+        // Mail stores what is on screen and lets go before the drafts are unbound.
+        await JarvisMailStore.endSessions(unbinding: .shared)
     }
 
     /// A repository over the app cache for one kind of data. Pages read through it and never call the network

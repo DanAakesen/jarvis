@@ -132,31 +132,52 @@ public protocol JarvisMailDraftKeeping: Sendable {
     func remove(_ key: String)
     /// Every kept compose with its key, the latest written first.
     func all() -> [(key: String, record: JarvisMailDraftRecord)]
+    /// The same drafts for the current sign-in only.
+    func forThisSignIn() -> any JarvisMailDraftKeeping
+    /// The sign-in this was made for has ended: it reads and writes nothing more, and nor may its owner write to Gmail.
+    var hasEnded: Bool { get }
+}
+
+extension JarvisMailDraftKeeping {
+    public func forThisSignIn() -> any JarvisMailDraftKeeping { self }
+    public var hasEnded: Bool { false }
 }
 
 /// Unsent text in the app's protected, account-bound draft store.
 public struct JarvisMailDraftFiles: JarvisMailDraftKeeping {
     private let store: JarvisDraftStore
+    private var signIn: Int?
 
     public init(store: JarvisDraftStore = .shared) {
         self.store = store
     }
 
+    public func forThisSignIn() -> any JarvisMailDraftKeeping {
+        var files = self
+        files.signIn = store.endedSignIns
+        return files
+    }
+
+    public var hasEnded: Bool { signIn.map { $0 != store.endedSignIns } ?? false }
+
     public func load(_ key: String) -> JarvisMailDraftRecord? {
-        store.read(.mail, key: key)?.body(JarvisMailDraftRecord.self)
+        guard !hasEnded else { return nil }
+        return store.read(.mail, key: key)?.body(JarvisMailDraftRecord.self)
     }
 
     public func save(_ record: JarvisMailDraftRecord, key: String) {
-        guard let entry = try? JarvisDraftRecord(kind: .mail, key: key, baseVersion: record.revision,
-                                                 isNew: record.draftId == nil, body: record) else { return }
+        guard !hasEnded, let entry = try? JarvisDraftRecord(kind: .mail, key: key, baseVersion: record.revision,
+                                                            isNew: record.draftId == nil, body: record) else { return }
         try? store.write(entry)
     }
 
     public func remove(_ key: String) {
+        guard !hasEnded else { return }
         store.remove(.mail, key: key)
     }
 
     public func all() -> [(key: String, record: JarvisMailDraftRecord)] {
-        store.all(.mail).compactMap { entry in entry.body(JarvisMailDraftRecord.self).map { (entry.key, $0) } }
+        guard !hasEnded else { return [] }
+        return store.all(.mail).compactMap { entry in entry.body(JarvisMailDraftRecord.self).map { (entry.key, $0) } }
     }
 }

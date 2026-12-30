@@ -657,7 +657,7 @@ final class JarvisMailStoreTests: XCTestCase {
     private let firstDraft = "s:1234567890123456789"
     private let secondDraft = "s:-1234567890123456789"
 
-    private func withTwoDrafts(_ drafts: MemoryDrafts = MemoryDrafts()) async -> (FakeGmail, JarvisMailStore) {
+    private func withTwoDrafts(_ drafts: any JarvisMailDraftKeeping = MemoryDrafts()) async -> (FakeGmail, JarvisMailStore) {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
         await gmail.addDraft(firstDraft, thread: "t1", message: "d1")
@@ -667,7 +667,7 @@ final class JarvisMailStoreTests: XCTestCase {
         return (gmail, store)
     }
 
-    private func draftStore(_ gmail: FakeGmail, _ drafts: MemoryDrafts) async -> JarvisMailStore {
+    private func draftStore(_ gmail: FakeGmail, _ drafts: any JarvisMailDraftKeeping) async -> JarvisMailStore {
         let backend = JarvisMailBackend(status: { try await gmail.status() },
                                         adapter: { $0 == gmail.accountId ? gmail : FakeGmail(accountId: $0) },
                                         pendingSends: MemorySends(), followedSends: MemoryFollowed())
@@ -1860,7 +1860,7 @@ final class JarvisMailStoreTests: XCTestCase {
     }
 
     /// A new sign-in over the same stored drafts, typing newer text than what was on its way.
-    private func signInAgain(_ gmail: FakeGmail, _ drafts: MemoryDrafts) async throws -> JarvisMailComposer {
+    private func signInAgain(_ gmail: FakeGmail, _ drafts: any JarvisMailDraftKeeping) async throws -> JarvisMailComposer {
         let next = await draftStore(gmail, drafts)
         next.openDraft(firstDraft)
         let composer = try XCTUnwrap(next.composer)
@@ -1870,7 +1870,7 @@ final class JarvisMailStoreTests: XCTestCase {
         return composer
     }
 
-    private func storedBody(_ drafts: MemoryDrafts, _ composer: JarvisMailComposer) -> String? {
+    private func storedBody(_ drafts: any JarvisMailDraftKeeping, _ composer: JarvisMailComposer) -> String? {
         drafts.load(composer.key)?.body
     }
 
@@ -1995,6 +1995,160 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertTrue(store.composer === composer, "one compose per Gmail draft while a file is on its way")
         await gmail.holdUploads(false)
         await attaching.value
+    }
+
+    // MARK: Sign-out over the app's draft files (#2966)
+
+    /// The files the app keeps drafts in, in a folder of their own.
+    private func draftFolder() -> (JarvisDraftStore, JarvisMailDraftFiles) {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("mail-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let folder = JarvisDraftStore(directory: directory, account: "owner")
+        return (folder, JarvisMailDraftFiles(store: folder))
+    }
+
+    /// The app's sign-out boundary, or a store that is only dropped or replaced while its drafts are unbound.
+    private enum SignOut: CaseIterable { case boundary, unbindOnly, resetFirst }
+
+    private func signOut(_ how: SignOut, _ store: JarvisMailStore, _ folder: JarvisDraftStore) {
+        switch how {
+        case .boundary: JarvisMailStore.endSessions(unbinding: folder)
+        case .unbindOnly: folder.bind(account: nil)
+        case .resetFirst:
+            store.reset()
+            folder.bind(account: nil)
+        }
+        folder.bind(account: "owner")
+    }
+
+    func testNothingFromAnEndedSignInReachesTheNextOne() async throws {
+        for how in SignOut.allCases {
+            for answer in LateAnswer.allCases {
+                for isWriting in [false, true] {
+                    let note = "\(how) \(answer), writing: \(isWriting)"
+                    let (folder, files) = draftFolder()
+                    let (gmail, store) = await withTwoDrafts(files)
+                    let prior: JarvisMailComposer
+                    var autosave: Task<Bool, Never>?
+                    if isWriting {
+                        prior = try await loaded(store, firstDraft)
+                        prior.body = "From before"
+                        await gmail.holdNextDraftCall()
+                        autosave = Task { await prior.save() }
+                    } else {
+                        try await editOffline(gmail, store, firstDraft, body: "From before")
+                        await gmail.holdNextDraftCall()
+                        store.openDraft(firstDraft)
+                        prior = try XCTUnwrap(store.composer)
+                    }
+                    try await untilDraftCallWaits(gmail)
+                    signOut(how, store, folder)
+                    let newer = try await signInAgain(gmail, files)
+                    await arrange(answer, gmail)
+                    await gmail.releaseDrafts()
+                    _ = await autosave?.value
+                    await prior.settle()
+                    XCTAssertEqual(storedBody(files, newer), "Latest in new session", note)
+
+                    await recover(gmail)
+                    let writes = await gmail.patchAttempts
+                    prior.body = "Typed into the old sheet"
+                    _ = await prior.save()
+                    let reviewed = await prior.review()
+                    XCTAssertFalse(reviewed, note)
+                    let after = await gmail.patchAttempts
+                    XCTAssertEqual(after, writes, note)
+                    XCTAssertEqual(storedBody(files, newer), "Latest in new session", note)
+                }
+            }
+        }
+    }
+
+    func testAStoreSignOutDidNotResetSendsAndWritesNothing() async throws {
+        let (folder, files) = draftFolder()
+        let (gmail, store) = await withTwoDrafts(files)
+        await gmail.attachFile(firstDraft, name: "plan.pdf")
+        await gmail.allowUploads()
+        let composer = try await loaded(store, firstDraft)
+        let file = try XCTUnwrap(composer.attachments.first)
+        let reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        signOut(.unbindOnly, store, folder)
+        let before = files.all().map(\.record)
+        await store.send()
+        await composer.remove(file)
+        await composer.attach(name: "a.pdf", mimeType: "application/pdf", data: Data([1]),
+                              choice: composer.attachChoice())
+        composer.loseDraft()
+        store.composeNew()
+        let stale = try XCTUnwrap(store.composer)
+        stale.to = "kim@example.com"
+        stale.body = "From the old store"
+        stale.persist()
+        let created = await stale.save(force: true)
+        XCTAssertFalse(created)
+        let sent = await gmail.sent, writes = await gmail.patchAttempts
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(writes, 0)
+        XCTAssertEqual(files.all().map(\.record), before)
+    }
+
+    func testAnEditChangedBackBeforeSignOutStaysChangedBack() async throws {
+        for how in [SignOut.boundary, .resetFirst] {
+            let (folder, files) = draftFolder()
+            let (gmail, store) = await withTwoDrafts(files)
+            let text = await gmail.draftText(firstDraft)
+            let original = try XCTUnwrap(text)
+            try await editOffline(gmail, store, firstDraft, body: "Withdrawn")
+            await gmail.holdNextDraftCall()
+            store.openDraft(firstDraft)
+            let prior = try XCTUnwrap(store.composer)
+            try await untilDraftCallWaits(gmail)
+            prior.body = original
+            signOut(how, store, folder)
+            await gmail.releaseDrafts()
+            await prior.settle()
+            let next = await draftStore(gmail, files)
+            next.openDraft(firstDraft)
+            let reopened = try XCTUnwrap(next.composer)
+            await reopened.load()
+            _ = await reopened.save()
+            XCTAssertEqual(reopened.body, original, "\(how)")
+            let held = await gmail.draftText(firstDraft)
+            XCTAssertEqual(held, original, "\(how)")
+        }
+    }
+
+    func testANewMessageEmptiedBeforeSignOutDoesNotReturn() async throws {
+        let (folder, files) = draftFolder()
+        let (gmail, store) = await withTwoDrafts(files)
+        store.composeNew()
+        store.composer?.body = "Never mind"
+        store.composer?.persist()
+        store.composer?.body = ""
+        signOut(.boundary, store, folder)
+        let next = await draftStore(gmail, files)
+        next.composeNew()
+        XCTAssertEqual(next.composer?.body, "")
+    }
+
+    func testTypingSurvivesSignOutAndTheSameStoreKeepsStoringAfterwards() async throws {
+        let (folder, files) = draftFolder()
+        let (gmail, store) = await withTwoDrafts(files)
+        let composer = try await loaded(store, firstDraft)
+        composer.body = "Typed, not yet saved"
+        signOut(.boundary, store, folder)
+        XCTAssertNil(store.composer)
+        await store.connect()
+        store.openDraft(firstDraft)
+        let again = try XCTUnwrap(store.composer)
+        XCTAssertEqual(again.body, "Typed, not yet saved")
+        await again.load()
+        again.body = "After signing in again"
+        again.persist()
+        XCTAssertEqual(files.load(again.key)?.body, "After signing in again")
+        _ = await again.save()
+        try await untilGmailHas(gmail, "After signing in again", "the same store")
     }
 
     func testAnOpenDraftThatFailedIsReadAgainOnReturn() async throws {

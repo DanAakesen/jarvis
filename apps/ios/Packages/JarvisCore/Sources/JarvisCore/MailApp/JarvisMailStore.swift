@@ -114,7 +114,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     @ObservationIgnored let backend: JarvisMailBackend
     @ObservationIgnored private let snapshots: (any JarvisMailSnapshotKeeping)?
-    @ObservationIgnored let drafts: (any JarvisMailDraftKeeping)?
+    /// What composes keep their text in; taken anew for each sign-in, so an ended one can write nothing.
+    @ObservationIgnored private(set) var drafts: (any JarvisMailDraftKeeping)?
     @ObservationIgnored let now: @Sendable () -> Date
     @ObservationIgnored let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private(set) var adapter: (any JarvisMailAdapter)?
@@ -177,9 +178,23 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) }) {
         self.backend = backend
         self.snapshots = snapshots
-        self.drafts = drafts
+        self.drafts = drafts?.forThisSignIn()
         self.now = now
         self.sleep = sleep
+        Self.alive = Self.alive.filter { $0.store != nil } + [Weak(store: self)]
+    }
+
+    private struct Weak { weak var store: JarvisMailStore? }
+    /// Every Mail store alive, so sign-out reaches one whose screen is only being replaced.
+    private static var alive: [Weak] = []
+
+    /// Sign-out: each store keeps what is on screen and lets go while it can still be written, and only then are the
+    /// drafts unbound. Replacing the signed-in shell does not reset a store by itself.
+    public static func endSessions(unbinding files: JarvisDraftStore) {
+        let stores = alive.compactMap(\.store)
+        stores.forEach { $0.reset() }
+        files.bind(account: nil)
+        stores.forEach { $0.drafts = $0.drafts?.forThisSignIn() }
     }
 
     // MARK: What the page shows
@@ -1409,6 +1424,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         capabilities = nil
         phase = .idle
         isOffline = false
+        drafts = drafts?.forThisSignIn()
     }
 
     private func clearContent() {
@@ -1435,8 +1451,9 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         notice = nil
         sendNotice = nil
         conversation = nil
-        // Nothing detached here may keep, write or send anything later; what is on screen is stored first.
-        if let composer, composer.hasUnsavedText { composer.persist() }
+        // Nothing detached here may keep, write or send anything later. What is on screen is stored first, also when
+        // Dan changed it back, so an earlier stored copy cannot return.
+        composer?.persist()
         for kept in [composer].compactMap({ $0 }) + heldComposers.values + watchedSends.values { kept.retire() }
         composer = nil
         heldComposers = [:]
