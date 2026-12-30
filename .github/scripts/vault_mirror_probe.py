@@ -16,7 +16,7 @@ RUN_OUTCOMES = {"ok", "ok-noop", "skipped-busy", "needs-attention", "failed"}
 RUN_REASONS = {
     "auth", "policy-missing", "repo-not-private", "pull-failed", "guard-tripped",
     "conflict", "secret-match", "push-rejected", "upload-failed", "state-corrupt",
-    "timeout", "unexpected",
+    "timeout", "unexpected", "upload-paused",
 }
 GUARD_REASONS = {
     "invalid-input", "max-changed-G", "max-changed-O", "max-deletes-G",
@@ -304,7 +304,7 @@ def probe(
             },
         }
         raise ProbeError("vault_mirror_guard_tripped:" + json.dumps(evidence, sort_keys=True))
-    if outcome == "needs-attention" and runner.get("reason") not in {"conflict", "secret-match"}:
+    if outcome == "needs-attention" and runner.get("reason") not in {"conflict", "secret-match", "upload-paused"}:
         raise ProbeError(f"vault_mirror_needs_attention:{runner.get('reason') or 'unknown'}")
     if verdict == "failed":
         raise ProbeError(f"vault_mirror_run_failed:{runner.get('reason') or 'unknown'}")

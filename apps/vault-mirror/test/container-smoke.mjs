@@ -60,7 +60,9 @@ try {
       createGitHub() {
         return {
           async verifyRepository() {},
-          async snapshot() { return { head: 'a'.repeat(40), tree: 'b'.repeat(40), files: new Map() }; },
+          async snapshot() {
+            return { head: 'a'.repeat(40), tree: 'b'.repeat(40), files: new Map(), paths: [] };
+          },
           async readFile() { throw new Error('No files expected in smoke test'); },
           async commit() { throw new Error('No commit expected in smoke test'); },
         };
@@ -96,6 +98,11 @@ try {
             await assertPath();
             assert.equal(mode, 'pull-only');
           },
+          async serverFiles() { return new Map(); },
+          async serverFolders() { return []; },
+          async serverRevisions() { return new Map(); },
+          async serverCopies() { return new Map(); },
+          async serverChanges() { return []; },
           async sync(mode) {
             await assertPath();
             assert.equal(mode, 'pull-only');
