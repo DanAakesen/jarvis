@@ -183,10 +183,13 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
 
     public var draft: FactoryFailureDraft? { request.draft }
 
-    /// The latest failed answer sent for this test, the one holding what he wrote.
-    var wordsRequest: FactoryVerdictRequest? {
-        [request, unanswered].compactMap { $0 }.first { $0.verdict == .failed }
+    /// The failed answers sent for this test, newest first: what he wrote.
+    var sentWords: [FactoryVerdictRequest] {
+        [request, unanswered].compactMap { $0 }.filter { $0.verdict == .failed }
     }
+
+    /// The latest failed answer sent for this test.
+    var wordsRequest: FactoryVerdictRequest? { sentWords.first }
 
     /// Back on the list, though an answer for it may still be saved.
     public var mayStillSave: Bool {
@@ -218,26 +221,44 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// A test Dan answered that a report has since confirmed, so an older list does not offer it again. It holds no words.
+public struct FactorySettledVerdict: Codable, Equatable, Sendable {
+    public let project: String
+    public let issue: Int
+    public let revision: String
+    /// When the report he answered from, and the one that confirmed it, were built.
+    public let seenAt: String?
+    public let confirmedAt: String
+}
+
 public protocol FactoryVerdictStorage: Sendable {
     func load() -> [FactoryVerdictEntry]
     func save(_ entries: [FactoryVerdictEntry])
+    func loadSettled() -> [FactorySettledVerdict]
+    func save(settled: [FactorySettledVerdict])
 }
 
 public final class FactoryMemoryVerdictStorage: FactoryVerdictStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [FactoryVerdictEntry]
+    private var settled: [FactorySettledVerdict] = []
 
     public init(_ entries: [FactoryVerdictEntry] = []) { self.entries = entries }
 
     public func load() -> [FactoryVerdictEntry] { lock.withLock { entries } }
 
     public func save(_ entries: [FactoryVerdictEntry]) { lock.withLock { self.entries = entries } }
+
+    public func loadSettled() -> [FactorySettledVerdict] { lock.withLock { settled } }
+
+    public func save(settled: [FactorySettledVerdict]) { lock.withLock { self.settled = settled } }
 }
 
-/// Unsent and unconfirmed verdicts, notes included, in a private protected file outside backups. It survives a lapsed
-/// session and is removed on sign-out.
+/// Unsent and unconfirmed verdicts, notes included, in a private protected file outside backups, with the confirmed
+/// ones beside it. Both survive a lapsed session and are removed on sign-out.
 public struct FactoryFileVerdictStorage: FactoryVerdictStorage {
     private let file: URL
+    private var settledFile: URL { file.deletingPathExtension().appendingPathExtension("settled.json") }
 
     public init(file: URL = FactoryFileVerdictStorage.defaultFile()) { self.file = file }
 
@@ -247,13 +268,21 @@ public struct FactoryFileVerdictStorage: FactoryVerdictStorage {
         return base.appendingPathComponent("JarvisFactory", isDirectory: true).appendingPathComponent("verdicts.json")
     }
 
-    public func load() -> [FactoryVerdictEntry] {
+    public func load() -> [FactoryVerdictEntry] { read(file) }
+
+    public func save(_ entries: [FactoryVerdictEntry]) { write(entries, to: file) }
+
+    public func loadSettled() -> [FactorySettledVerdict] { read(settledFile) }
+
+    public func save(settled: [FactorySettledVerdict]) { write(settled, to: settledFile) }
+
+    private func read<Value: Decodable>(_ file: URL) -> [Value] {
         guard let data = try? Data(contentsOf: file) else { return [] }
-        return (try? JSONDecoder().decode([FactoryVerdictEntry].self, from: data)) ?? []
+        return (try? JSONDecoder().decode([Value].self, from: data)) ?? []
     }
 
-    public func save(_ entries: [FactoryVerdictEntry]) {
-        guard !entries.isEmpty, let data = try? JSONEncoder().encode(entries) else {
+    private func write<Value: Encodable>(_ values: [Value], to file: URL) {
+        guard !values.isEmpty, let data = try? JSONEncoder().encode(values) else {
             try? FileManager.default.removeItem(at: file)
             return
         }
@@ -296,8 +325,9 @@ public final class FactoryVerdictStore {
     @ObservationIgnored public var onAnswer: (@MainActor (_ projectID: String, _ since: Date, _ reached: Bool) -> Void)?
 
     private var drafts: [String: FactoryFailureDraft] = [:]
-    /// Per project, the issues a report showed as answered and when that report was built.
-    private var settled: [String: [Int: String]] = [:]
+    /// Answers a report has confirmed; an older list must not offer them again, also after a restart.
+    private var settled: [FactorySettledVerdict]
+    private static let maximumSettled = 200
     /// Lost answers being asked about again.
     private var checking: Set<String> = []
     /// What happened while a newer verdict's Undo was up.
@@ -315,6 +345,7 @@ public final class FactoryVerdictStore {
     ) {
         self.storage = storage
         self.sleep = sleep
+        settled = storage.loadSettled()
         // What still waited when the app closed had been decided, so it is sent once connected.
         entries = storage.load().map { entry in
             var entry = entry
@@ -358,7 +389,7 @@ public final class FactoryVerdictStore {
         holds = [:]
         entries = []
         drafts = [:]
-        settled = [:]
+        settled = []
         covered = nil
         notice = nil
         persist()
@@ -367,7 +398,7 @@ public final class FactoryVerdictStore {
     /// The one line about answers: the newest Undo, else the latest outcome, else what is still on its way. It comes
     /// from the outbox and the server's receipts, never from a refresh.
     public var toast: FactoryVerdictNotice? {
-        let onTheWay = entries.filter { $0.phase == .sending || checking.contains($0.id) }
+        let onTheWay = entries.filter { $0.phase != .kept && ($0.phase == .sending || checking.contains($0.id)) }
         if let notice {
             guard let undoID = notice.undoID, !onTheWay.isEmpty else { return notice }
             return FactoryVerdictNotice(
@@ -379,13 +410,21 @@ public final class FactoryVerdictStore {
         return FactoryVerdictNotice(text, id: Self.progressID)
     }
 
+    /// The report without what Dan has answered: waiting, on its way, saved, or confirmed since it was built. `issue`
+    /// keeps one row shown a moment longer.
+    public func answering(_ report: FactoryOverview, except issue: Int? = nil) -> FactoryOverview {
+        report.answering(
+            entries.filter { $0.issue != issue }, settled: settled.filter { $0.issue != issue })
+    }
+
     /// Issues Dan has answered and that are on their way or saved, for lists that are not the report. `listedAt` is
-    /// when such a list was built: one from before the report that settled an answer does not offer it again.
+    /// when such a list was built: one from before the report that confirmed an answer does not offer it again.
     public func answered(project: String, listedAt: String? = nil) -> Set<Int> {
         var issues = Set(entries.filter { $0.projectID == project && $0.hidesTest }.map(\.issue))
         if let listed = listedAt.flatMap(FactoryOverviewTime.date) {
-            for (issue, reported) in settled[project] ?? [:]
-            where FactoryOverviewTime.date(reported).map({ listed < $0 }) == true { issues.insert(issue) }
+            issues.formUnion(settled.filter {
+                $0.project == project && FactoryOverviewTime.date($0.confirmedAt).map { listed < $0 } == true
+            }.map(\.issue))
         }
         return issues
     }
@@ -431,9 +470,10 @@ public final class FactoryVerdictStore {
         if let same = earlier.first(where: { $0.isSameAnswer(as: request) }) { request = same }
         guard request.isValid else { return false }
         flush()
-        // An answer to a newer test is no proof that what he wrote for the older one arrived.
-        if let previous, previous.request.revision != revision, previous.phase != .saved { protect(previous) }
+        // What he wrote stays on the phone when a different answer takes its place, until something shows it arrived.
+        if let previous, previous.phase != .saved { protect(previous, replacedBy: request) }
         entries.removeAll { $0.projectID == project && $0.issue == item.issue.number && $0.phase != .kept }
+        settled.removeAll { $0.project == project && $0.issue == item.issue.number }
         if let previous, previous.id != request.requestId { checking.remove(previous.id) }
         entries.append(.init(
             issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered, seenAt: reportedAt))
@@ -465,6 +505,8 @@ public final class FactoryVerdictStore {
         if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
         // Undo takes back the waiting answer, never one that may already be saved.
         if let unanswered = entry.unanswered {
+            // The restored answer holds its own words again.
+            entries.removeAll { $0.phase == .kept && $0.id == unanswered.requestId }
             entries.append(.init(
                 issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered,
                 seenAt: entry.seenAt))
@@ -497,6 +539,14 @@ public final class FactoryVerdictStore {
     /// from is ignored.
     public func reconcile(_ report: FactoryOverview) {
         let before = entries
+        let settledBefore = settled
+        // A newer test of the same work is a new one to answer.
+        settled.removeAll { record in
+            guard record.project == report.project.id, !report.isOlder(than: record.seenAt),
+                  let revision = report.items.first(where: { $0.issue.number == record.issue })?.test?.revision
+            else { return false }
+            return revision != record.revision
+        }
         for entry in before where entry.projectID == report.project.id {
             let item = report.items.first { $0.issue.number == entry.issue }
             if entry.phase == .kept {
@@ -509,16 +559,14 @@ public final class FactoryVerdictStore {
                 let unsent = entry.phase == .holding || entry.phase == .sending
                 let nothingToLose = !unsent && entry.unanswered == nil && entry.wordsRequest == nil
                 if !report.truncated && (entry.phase == .saved || nothingToLose) {
-                    if entry.phase == .saved {
-                        settled[entry.projectID, default: [:]][entry.issue] = report.generatedAt
-                    }
+                    if entry.phase == .saved { confirm(entry, revision: nil, in: report) }
                     remove(entry.id)
                 }
                 continue
             }
             if let answered = item.verdict {
                 if entry.phase != .sending {
-                    settled[entry.projectID, default: [:]][entry.issue] = report.generatedAt
+                    confirm(entry, revision: item.test?.revision, in: report)
                     settle(entry, answered, item)
                 }
             } else if let revision = item.test?.revision, revision != entry.request.revision {
@@ -539,16 +587,26 @@ public final class FactoryVerdictStore {
                 }
             }
         }
-        if entries != before { persist() }
+        if entries != before || settled != settledBefore { persist() }
+    }
+
+    private func confirm(_ entry: FactoryVerdictEntry, revision: String?, in report: FactoryOverview) {
+        settled.removeAll { $0.project == entry.projectID && $0.issue == entry.issue }
+        settled.append(.init(
+            project: entry.projectID, issue: entry.issue, revision: revision ?? entry.request.revision,
+            seenAt: entry.seenAt, confirmedAt: report.generatedAt))
+        settled.removeFirst(max(settled.count - Self.maximumSettled, 0))
     }
 
     /// The report shows an answer. Without a receipt it does not say whose, so nothing is called saved by him.
     private func settle(_ entry: FactoryVerdictEntry, _ answered: FactoryVerdict, _ item: FactoryOverviewItem) {
         remove(entry.id)
         guard entry.phase != .saved else { return }
+        for words in entry.sentWords where words.draft.map({ Self.holds(item, $0) }) != true {
+            protect(words, issue: entry.issue)
+        }
         let marked = "#\(entry.issue) marked \(answered == .approved ? "approved" : "failed")"
         if let words = entry.wordsRequest?.draft, !Self.holds(item, words) {
-            protect(entry)
             let other = answered == .failed && item.testFeedback != nil ? " with other feedback" : ""
             show("\(marked)\(other). Your words are kept here.", isProblem: true)
         } else if entry.unanswered != nil {
@@ -557,11 +615,15 @@ public final class FactoryVerdictStore {
     }
 
     /// Stays in the protected file, outside every other store, until proof of arrival or sign-out.
-    private func protect(_ entry: FactoryVerdictEntry) {
-        guard let words = entry.wordsRequest,
-              !keptWords(project: entry.projectID, issue: entry.issue).contains(where: { $0 == words.draft })
-        else { return }
-        entries.append(.init(issue: entry.issue, request: words, phase: .kept))
+    private func protect(_ entry: FactoryVerdictEntry, replacedBy request: FactoryVerdictRequest? = nil) {
+        for words in entry.sentWords where request.map({ words.isSameAnswer(as: $0) }) != true {
+            protect(words, issue: entry.issue)
+        }
+    }
+
+    private func protect(_ words: FactoryVerdictRequest, issue: Int) {
+        guard let draft = words.draft, !keptWords(project: words.project, issue: issue).contains(draft) else { return }
+        entries.append(.init(issue: issue, request: words, phase: .kept))
     }
 
     private static func holds(_ item: FactoryOverviewItem, _ words: FactoryFailureDraft) -> Bool {
@@ -629,8 +691,15 @@ public final class FactoryVerdictStore {
         }
         entries[index].phase = phase
         // Any other answer is certain that this attempt saved nothing; it says nothing about an earlier one.
-        if phase == .saved { entries[index].unanswered = nil }
-        else if phase != .unconfirmed { entries[index].unanswered = earlier }
+        if phase == .saved {
+            // This receipt proves nothing about words sent before under another answer.
+            if let displaced = entries[index].unanswered, !displaced.isSameAnswer(as: entries[index].request) {
+                protect(displaced, issue: entries[index].issue)
+            }
+            entries[index].unanswered = nil
+        } else if phase != .unconfirmed {
+            entries[index].unanswered = earlier
+        }
         let entry = entries[index]
         persist()
         // Still unknown after asking again: the row already says so.
@@ -679,7 +748,10 @@ public final class FactoryVerdictStore {
         }
     }
 
-    private func persist() { storage.save(entries) }
+    private func persist() {
+        storage.save(entries)
+        storage.save(settled: settled)
+    }
 
     private static func key(_ project: String, _ issue: Int) -> String { "\(project)#\(issue)" }
 }
@@ -692,14 +764,19 @@ public extension FactoryOverview {
         return built < other
     }
 
-    /// Tests Dan has just answered leave To test and its counts, also in a report from before his answer. Where they
-    /// go is the server's to say.
-    func answering(_ entries: [FactoryVerdictEntry]) -> FactoryOverview {
+    /// Tests Dan has answered leave To test and its counts, also in a report from before his answer, and stay out while
+    /// a report cannot name the test's revision. A different revision brings the test back. Where it goes is the
+    /// server's to say.
+    func answering(_ entries: [FactoryVerdictEntry], settled: [FactorySettledVerdict] = []) -> FactoryOverview {
+        let answers = entries.filter { $0.projectID == project.id && $0.hidesTest }
+            .map { (issue: $0.issue, revision: $0.request.revision, seenAt: $0.seenAt) }
+            + settled.filter { $0.project == project.id }
+            .map { (issue: $0.issue, revision: $0.revision, seenAt: $0.seenAt) }
         var result = self
-        for entry in entries where entry.projectID == project.id && entry.hidesTest {
+        for answer in answers {
             guard let index = result.items.firstIndex(where: {
-                $0.issue.number == entry.issue && $0.canAnswer
-                    && ($0.test?.revision == entry.request.revision || isOlder(than: entry.seenAt))
+                $0.issue.number == answer.issue && $0.tone == .test && $0.verdict == nil
+                    && ($0.test.map { $0.revision == answer.revision } != false || isOlder(than: answer.seenAt))
             }) else { continue }
             let item = result.items.remove(at: index)
             result.counts.tests = max((result.counts.tests ?? 0) - 1, 0)

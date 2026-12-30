@@ -148,11 +148,12 @@ final class JarvisFactoryStore: ObservableObject {
     /// The event stream lost the network.
     func streamLostNetwork() { isOffline = true }
 
-    /// The stream is back. It proves the network only, never that figures are current.
-    func streamConnected() {
+    /// The stream is back. It proves the network only, never that figures are current. A reply lost on the way is asked
+    /// about again after any reconnect, whether or not the phone had been marked offline.
+    func streamConnected(reconnected: Bool) {
+        if reconnected || isOffline { verdicts.recover() }
         guard isOffline else { return }
         isOffline = false
-        verdicts.recover()
         for project in projects { changed(project.id) }
     }
 

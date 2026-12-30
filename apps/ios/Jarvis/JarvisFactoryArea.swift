@@ -406,10 +406,9 @@ struct JarvisFactoryArea: View {
         }
     }
 
-    /// The report with verdicts that wait, send or are saved taken out; an approval being shown stays for a moment.
+    /// The report with what Dan has answered taken out; an approval being shown stays for a moment.
     private func shownReport(_ id: String) -> FactoryOverview? {
-        store.feeds[id]?.report?.answering(
-            verdicts.entries.filter { !($0.projectID == projectID && $0.issue == settlingIssue) })
+        store.feeds[id]?.report.map { verdicts.answering($0, except: id == projectID ? settlingIssue : nil) }
     }
 
     private func openProject(_ id: String) {
@@ -523,7 +522,7 @@ struct JarvisFactoryArea: View {
             if segment == .board {
                 FactoryBoardView(
                     board: board,
-                    report: feed?.report,
+                    report: shownReport(project.id),
                     searchText: searchText,
                     context: context,
                     expandedTaskID: $store.context.expandedTaskID,
@@ -534,7 +533,7 @@ struct JarvisFactoryArea: View {
             } else {
                 FactoryTasksView(
                     board: board,
-                    report: feed?.report,
+                    report: shownReport(project.id),
                     searchText: searchText,
                     selectedAgent: $selectedAgent,
                     selectedState: $selectedState,
@@ -819,7 +818,7 @@ struct JarvisFactoryArea: View {
                         guard !Task.isCancelled else { return }
                         streamConnectedAt = Date()
                         boardEventFailures = 0
-                        store.streamConnected()
+                        store.streamConnected(reconnected: recovering)
                         // Changes aren't replayed: each shown project is read again, paced like any event.
                         if recovering {
                             for project in store.projects {

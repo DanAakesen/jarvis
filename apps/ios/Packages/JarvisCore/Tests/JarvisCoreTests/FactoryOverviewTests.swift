@@ -1413,6 +1413,33 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(state.data?.tests, 1)
     }
 
+    func testAnOlderCopyNeverConfirmsAPull() throws {
+        var feed = FactoryProjectFeed()
+        feed.require(since: checkedAt, board: true)
+        _ = feed.beginRead()
+        feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0))
+        feed.accept(try board(fetchedAt: "2026-03-10T12:00:00Z"))
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.state, .current)
+
+        for (seconds, olderReport) in [(60.0, true), (120.0, false)] {
+            let pulled = checkedAt.addingTimeInterval(seconds)
+            feed.require(since: pulled, board: true)
+            _ = feed.beginRead()
+            XCTAssertEqual(
+                feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0,
+                                       at: olderReport ? "2026-03-10T11:00:00Z" : "2026-03-10T12:00:00Z")),
+                !olderReport)
+            XCTAssertEqual(
+                feed.accept(try board(fetchedAt: olderReport ? "2026-03-10T12:00:00Z" : "2026-03-10T11:00:00Z",
+                                      stale: true)),
+                olderReport)
+            feed.finishRead(succeeded: true)
+            XCTAssertEqual(feed.state, .lastAvailable)
+            XCTAssertTrue(feed.hasAnswered(since: pulled), "The pull ends")
+        }
+    }
+
     func testABurstOfChangesNeverDisturbsTheListOrHoldsAPull() throws {
         let opened = checkedAt
         var feed = FactoryProjectFeed()

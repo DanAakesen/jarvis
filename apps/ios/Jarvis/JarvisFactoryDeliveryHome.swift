@@ -37,7 +37,7 @@ enum FactoryDeliveryLoader {
                 ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
                 return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
             },
-            answered: { report in await MainActor.run { report.answering(JarvisFactoryVerdicts.shared.entries) } }
+            answered: { report in await MainActor.run { JarvisFactoryVerdicts.shared.answering(report) } }
         )
     }
 }

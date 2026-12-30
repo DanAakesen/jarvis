@@ -33,6 +33,9 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     private var attemptedFor: Date?
     private var finishedFor: Date?
     private var confirmedFor: Date?
+    /// The latest copy offered was built before the one shown.
+    private var reportRejected = false
+    private var boardRejected = false
 
     public init() {}
 
@@ -66,12 +69,16 @@ public struct FactoryProjectFeed: Equatable, Sendable {
               attemptedFor.map({ $0 < required }) ?? true else { return nil }
         isReading = true
         attemptedFor = required
+        reportRejected = false
+        boardRejected = false
         return required
     }
 
     public mutating func finishRead(succeeded: Bool) {
         // Whether this is the read that answers something he asked for.
         let asked = isOwed && requiredSince.map { required in attemptedFor.map { $0 >= required } ?? false } == true
+        // A read that only brought an older copy confirms nothing about what is shown.
+        let succeeded = succeeded && !reportRejected && !(wantsBoard && boardRejected)
         isReading = false
         finishedFor = attemptedFor
         failures = succeeded ? 0 : failures + 1
@@ -93,14 +100,18 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// False when the value was built before the one already shown.
     @discardableResult
     public mutating func accept(_ value: FactoryOverview) -> Bool {
-        if Self.isOlder(value.generatedAt, than: overview?.generatedAt) { return false }
+        reportRejected = Self.isOlder(value.generatedAt, than: overview?.generatedAt)
+        if reportRejected { return false }
         overview = value.keepingFeedback(of: overview)
         return true
     }
 
-    public mutating func accept(_ value: FactoryBoard) {
-        if Self.isOlder(value.fetchedAt, than: board?.fetchedAt) { return }
+    @discardableResult
+    public mutating func accept(_ value: FactoryBoard) -> Bool {
+        boardRejected = Self.isOlder(value.fetchedAt, than: board?.fetchedAt)
+        if boardRejected { return false }
         board = value
+        return true
     }
 
     /// The report with tests told apart from decisions. An older server needs the board's labels, so without them

@@ -414,6 +414,73 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [])
     }
 
+    func testAnAnsweredTestStaysOutWhileItsRevisionCannotBeReadAlsoAfterARestart() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender(), storage: storage)
+        let value = try report([item(1)])
+        // The backend could not read the Try comment, so the test has no revision.
+        let unreadable = try report([item(1, revision: nil)], extra: ["generatedAt": "2026-03-10T12:01:00Z"])
+        await send(outbox, .approved, value.items[0])
+        await eventually { outbox.entries.first?.phase == .saved }
+        XCTAssertEqual(outbox.answering(unreadable).count(of: .test), 0)
+        XCTAssertEqual(outbox.answering(unreadable).items.count, 0)
+
+        outbox.reconcile(try report(
+            [item(1, tone: "queued", extra: ["testVerdict": "approved"])],
+            extra: ["generatedAt": "2026-03-10T12:05:00Z"]))
+        XCTAssertTrue(outbox.entries.isEmpty)
+        // After a restart, cached copies from before the confirmation still do not offer it.
+        let restarted = store(FakeVerdictSender(), storage: storage)
+        XCTAssertEqual(restarted.answering(value).count(of: .test), 0)
+        XCTAssertEqual(restarted.answering(unreadable).count(of: .test), 0)
+        XCTAssertEqual(restarted.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [1])
+
+        // A named newer test is a new one, and stays offered when it cannot be read later.
+        let newer = try report([item(1, revision: "r2")], extra: ["generatedAt": "2026-03-10T12:10:00Z"])
+        XCTAssertEqual(restarted.answering(newer).count(of: .test), 1)
+        restarted.reconcile(newer)
+        XCTAssertEqual(restarted.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [])
+        let later = try report([item(1, revision: nil)], extra: ["generatedAt": "2026-03-10T12:20:00Z"])
+        XCTAssertEqual(restarted.answering(later).count(of: .test), 1)
+        XCTAssertTrue(storage.loadSettled().isEmpty)
+    }
+
+    func testEveryUnconfirmedNoteSurvivesADifferentSavedAnswerAndARestart() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender([.unconfirmed, .unconfirmed]), storage: storage)
+        let value = try report([item(1)])
+        let first = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic first")
+        let second = FactoryFailureDraft(reasons: [.tooSlow], note: "Synthetic second")
+        await send(outbox, .failed, value.items[0], first)
+        await send(outbox, .failed, value.items[0], second)
+        await send(outbox, .approved, value.items[0])
+        await eventually { outbox.entries.contains { $0.phase == .saved } }
+
+        let restarted = store(FakeVerdictSender(), storage: storage)
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [first, second])
+        // An approval shown by the report proves nothing about the words; matching feedback does, for those words.
+        restarted.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "approved"])]))
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [first, second])
+        restarted.reconcile(try answered(1, first))
+        XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [second])
+        restarted.clear()
+        XCTAssertTrue(storage.load().isEmpty && storage.loadSettled().isEmpty)
+    }
+
+    func testUndoOfADifferentAnswerRestoresTheUncertainOneOnce() async throws {
+        let outbox = store(FakeVerdictSender([.unconfirmed]))
+        let value = try report([item(1)])
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        await send(outbox, .failed, value.items[0], words)
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.keptWords(project: "1", issue: 1), [words])
+        XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.entry(project: "1", issue: 1)?.id)))
+        XCTAssertEqual(outbox.entries.map(\.phase), [.unconfirmed])
+        XCTAssertEqual(outbox.draft(project: "1", issue: 1), words)
+    }
+
+    // MARK: Outbox
+
     func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
         let sender = FakeVerdictSender()
         let sleeper = ManualSleeper()
@@ -701,6 +768,13 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(FactoryFileVerdictStorage(file: file).load(), [entry])
         storage.save([])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+        let settled = FactorySettledVerdict(
+            project: "1", issue: 1, revision: "r1", seenAt: nil, confirmedAt: "2026-03-10T12:00:00Z")
+        storage.save(settled: [settled])
+        XCTAssertEqual(FactoryFileVerdictStorage(file: file).loadSettled(), [settled])
+        XCTAssertTrue(FactoryFileVerdictStorage(file: file).load().isEmpty)
+        storage.save(settled: [])
+        XCTAssertTrue(FactoryFileVerdictStorage(file: file).loadSettled().isEmpty)
     }
 }
 
