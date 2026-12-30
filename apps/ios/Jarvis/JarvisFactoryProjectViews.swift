@@ -164,7 +164,7 @@ struct FactoryProjectCard: View {
                     Image(systemName: JarvisFactoryGlyph.device(item.device))
                         .font(JarvisFont.font(size: 12))
                         .foregroundStyle(testColour)
-                        .accessibilityLabel(item.device.label)
+                        .accessibilityLabel(item.deviceLabel)
                     Text(JarvisHomeDelivery.headline(item.issue.title))
                         .font(JarvisFont.font(size: 13, weight: .medium))
                         .foregroundStyle(design.palette.ink)
@@ -355,7 +355,7 @@ struct FactoryOverviewView: View {
         var listed = focus.flatMap { $0.tone == tone ? report.items(focusedOn: $0) : nil }
             ?? (tone == .test ? report.newestTests : report.items(in: tone))
         if tone == .test, !isSearching, let device = activeDevice(report) {
-            listed = listed.filter { $0.device == device }
+            listed = listed.filter { $0.devices.contains(device) }
         }
         return listed.filter { $0.matches(searchText) }
     }
@@ -449,7 +449,7 @@ struct FactoryOverviewView: View {
     /// Work a long list left out is said, not read as none; tests can also be searched on GitHub.
     @ViewBuilder
     private func notes(_ tone: FactoryOverviewTone, report: FactoryOverview) -> some View {
-        let unlisted = report.unlisted(of: tone)
+        let unlisted = tone == .test ? report.unlistedTests(on: activeDevice(report)) : report.unlisted(of: tone)
         if unlisted > 0 {
             FactoryQuietLine(text: counted(.focusUnlisted, unlisted))
             if tone == .test, let url = testsOnGitHub(report) {

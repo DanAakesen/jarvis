@@ -51,7 +51,7 @@ final class JarvisFactoryStore: ObservableObject {
         // A confirmed or refused verdict changes what the server says about that project.
         verdicts.onAnswer = { [weak self] projectID in
             Task {
-                await JarvisAppCache.invalidate(.factory, scope: "overview:\(projectID)")
+                await JarvisAppCache.invalidate(.factory, scope: JarvisFactoryClient.overviewCacheScope(projectID))
                 self?.require(projectID)
             }
         }
@@ -203,7 +203,7 @@ final class JarvisFactoryStore: ObservableObject {
         _ projectID: String, client: JarvisFactoryClient, since: Date, generation: UUID
     ) async -> Bool {
         let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-            .factory, scope: "overview:\(projectID)"
+            .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID)
         ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
         var succeeded = false
         // A kept copy leaves Dan's feedback out, so it is asked for again.
