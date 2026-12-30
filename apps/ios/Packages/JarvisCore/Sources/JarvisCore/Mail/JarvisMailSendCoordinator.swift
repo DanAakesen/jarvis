@@ -51,12 +51,16 @@ public actor JarvisMailSendCoordinator {
 
     private let mail: any JarvisMailAdapter
     private let store: any JarvisMailPendingSendStore
+    private let session: JarvisMailSession?
     private var sending: [String: Task<Outcome, any Error>] = [:]
     private var cancelKeys: [String: String] = [:]
 
-    public init(mail: any JarvisMailAdapter, store: any JarvisMailPendingSendStore = JarvisMailUserDefaultsPendingSendStore()) {
+    /// With a `session`, an ended one sends nothing more and leaves the pending keys for the next to recover.
+    public init(mail: any JarvisMailAdapter, store: any JarvisMailPendingSendStore = JarvisMailUserDefaultsPendingSendStore(),
+                session: JarvisMailSession? = nil) {
         self.mail = mail
         self.store = store
+        self.session = session
     }
 
     public func pending() -> [JarvisMailPendingSend] {
@@ -69,10 +73,11 @@ public actor JarvisMailSendCoordinator {
         if let held = pending().first(where: { $0.draftId == draftId && $0.revision == revision }) {
             return try await resume(held)
         }
+        try session?.check()
         let entry = JarvisMailPendingSend(key: JarvisMailKey.new(), accountId: mail.accountId, draftId: draftId,
                                           revision: revision, startedAt: Date())
         store.save(store.load() + [entry])
-        return try await post(entry)
+        return try await post(entry, isNew: true)
     }
 
     /// Dan's repeat of one pending send. It looks the key up first and only then sends it again.
@@ -112,22 +117,28 @@ public actor JarvisMailSendCoordinator {
         if let running = sending[entry.key] { return try await running.value }
         let found = await lookUp(entry)
         guard case .notRecorded = found else { return found }
-        return try await post(entry)
+        // The lookup may have outlasted the session: the key waits for the next one.
+        try session?.check()
+        return try await post(entry, isNew: false)
     }
 
-    private func post(_ entry: JarvisMailPendingSend) async throws -> Outcome {
+    private func post(_ entry: JarvisMailPendingSend, isNew: Bool) async throws -> Outcome {
         if let running = sending[entry.key] { return try await running.value }
-        let task = Task { try await deliver(entry) }
+        let task = Task { try await deliver(entry, isNew: isNew) }
         sending[entry.key] = task
         defer { sending[entry.key] = nil }
         return try await task.value
     }
 
-    private func deliver(_ entry: JarvisMailPendingSend) async throws -> Outcome {
+    private func deliver(_ entry: JarvisMailPendingSend, isNew: Bool) async throws -> Outcome {
         do {
             let receipt = try await mail.send(draftId: entry.draftId, revision: entry.revision, key: entry.key)
             remove(entry.key)
             return .recorded(receipt)
+        } catch let ended as JarvisMailSessionEnded {
+            // It never left the phone. A new key is taken back; an earlier one may have arrived before, so it stays.
+            if isNew { forget(entry.key) }
+            throw ended
         } catch let error as JarvisMailError where Self.isLost(error) {
             return await lookUp(entry)
         } catch is CancellationError {
@@ -155,7 +166,12 @@ public actor JarvisMailSendCoordinator {
         error.outcomeUnknown || [.network, .unavailable, .server].contains(error.code)
     }
 
+    /// An ended session settles nothing: the next one looks the key up itself.
     private func remove(_ key: String) {
+        if session?.hasEnded != true { forget(key) }
+    }
+
+    private func forget(_ key: String) {
         store.save(store.load().filter { $0.key != key })
     }
 }

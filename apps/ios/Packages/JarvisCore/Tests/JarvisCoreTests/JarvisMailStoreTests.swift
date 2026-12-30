@@ -422,6 +422,11 @@ private actor FakeGmail: JarvisMailAdapter {
 
     func act(_ items: [JarvisMailActionItem], _ action: JarvisMailAction, labelId: String?,
              key: String) async throws -> [JarvisMailActionResult] {
+        if holdsAct {
+            holdsAct = false
+            isHoldingAct = true
+            while isHoldingAct { try await Task.sleep(for: .milliseconds(5)) }
+        }
         try online()
         actions.append("\(action.rawValue) " + items.map { $0.threadId + ($0.messageId.map { "/" + $0 } ?? "") }
             .joined(separator: ","))
@@ -516,8 +521,10 @@ private actor FakeGmail: JarvisMailAdapter {
     func holdUploads(_ holds: Bool) { isHoldingUpload = holds }
     private var uploadsSucceed = false
     func allowUploads() { uploadsSucceed = true }
+    private(set) var uploadAttempts = 0
 
     func upload(_ file: JarvisMailUpload, key: String) async throws -> JarvisMailAttachment {
+        uploadAttempts += 1
         while isHoldingUpload { try await Task.sleep(for: .milliseconds(5)) }
         guard uploadsSucceed else { throw JarvisMailError(.invalid, message: "-") }
         return try decode(JarvisMailAttachment.self,
@@ -531,7 +538,18 @@ private actor FakeGmail: JarvisMailAdapter {
         return try decode(JarvisMailReceipt.self, ["sendId": sendId, "status": status, "cancelUntil": until])
     }
 
+    private(set) var sendCalls = 0
+    private var holdsLookup = false
+    private(set) var isHoldingLookup = false
+    func holdNextLookup() { holdsLookup = true }
+    func releaseLookup() { isHoldingLookup = false }
+    private var holdsAct = false
+    private(set) var isHoldingAct = false
+    func holdNextAct() { holdsAct = true }
+    func releaseAct() { isHoldingAct = false }
+
     func send(draftId: String, revision: String, key: String) async throws -> JarvisMailReceipt {
+        sendCalls += 1
         try online()
         while isHoldingSend { try await Task.sleep(for: .milliseconds(5)) }
         if dropNextSend {
@@ -564,7 +582,14 @@ private actor FakeGmail: JarvisMailAdapter {
         return try receipt(sendId, "cancelled")
     }
 
-    func receiptByKey(_ key: String) async throws -> JarvisMailReceipt { try await receipt(sendId: key) }
+    func receiptByKey(_ key: String) async throws -> JarvisMailReceipt {
+        if holdsLookup {
+            holdsLookup = false
+            isHoldingLookup = true
+            while isHoldingLookup { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        return try await receipt(sendId: key)
+    }
     func queuedSends() async throws -> [JarvisMailReceipt] { [] }
     func sendLookup(draftId: String, revision: String) async throws -> JarvisMailReceipt? { nil }
 
@@ -609,6 +634,43 @@ private final class Clock: @unchecked Sendable {
     private var value = Date()
     var now: Date { lock.withLock { value } }
     func advance(_ seconds: TimeInterval) { lock.withLock { value.addTimeInterval(seconds) } }
+}
+
+/// Ends the session as soon as a key is stored, before its request can leave.
+private final class EndingSends: JarvisMailPendingSendStore, @unchecked Sendable {
+    private let kept = MemorySends()
+    private let session: JarvisMailSession
+    init(_ session: JarvisMailSession) { self.session = session }
+    func load() -> [JarvisMailPendingSend] { kept.load() }
+    func save(_ sends: [JarvisMailPendingSend]) {
+        kept.save(sends)
+        if !sends.isEmpty { session.end() }
+    }
+}
+
+/// The app's client over a server whose stored sign-in can be slow to read.
+private actor SlowSignIn: HTTPTransport, TokenStore, AccessTokenProvider {
+    private var holdsRead = false
+    private(set) var isHolding = false
+    private(set) var writes = 0
+    func holdNextRead() { holdsRead = true }
+    func release() { isHolding = false }
+    func read() async throws -> String? {
+        if holdsRead {
+            holdsRead = false
+            isHolding = true
+            while isHolding { try await Task.sleep(for: .milliseconds(5)) }
+        }
+        return "js.signed-in"
+    }
+    func write(_ token: String) async throws {}
+    func delete() async throws {}
+    func currentToken(for request: HTTPRequest) async throws -> String { throw JarvisClientError.signInRequired }
+    func requestSignIn() async {}
+    func send(_ request: HTTPRequest) async throws -> HTTPResponse {
+        if request.method != .get { writes += 1 }
+        return HTTPResponse(statusCode: 404, body: Data(#"{"error":"missing","message":"missing"}"#.utf8))
+    }
 }
 
 private final class MemorySends: JarvisMailPendingSendStore, @unchecked Sendable {
@@ -657,20 +719,22 @@ final class JarvisMailStoreTests: XCTestCase {
     private let firstDraft = "s:1234567890123456789"
     private let secondDraft = "s:-1234567890123456789"
 
-    private func withTwoDrafts(_ drafts: any JarvisMailDraftKeeping = MemoryDrafts()) async -> (FakeGmail, JarvisMailStore) {
+    private func withTwoDrafts(_ drafts: any JarvisMailDraftKeeping = MemoryDrafts(),
+                               pending: MemorySends = MemorySends()) async -> (FakeGmail, JarvisMailStore) {
         let gmail = FakeGmail()
         await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
         await gmail.addDraft(firstDraft, thread: "t1", message: "d1")
         await gmail.addDraft(secondDraft, thread: "new", message: "d2")
-        let store = await draftStore(gmail, drafts)
+        let store = await draftStore(gmail, drafts, pending: pending)
         await store.show(.folder(.drafts))
         return (gmail, store)
     }
 
-    private func draftStore(_ gmail: FakeGmail, _ drafts: any JarvisMailDraftKeeping) async -> JarvisMailStore {
+    private func draftStore(_ gmail: FakeGmail, _ drafts: any JarvisMailDraftKeeping,
+                            pending: MemorySends = MemorySends()) async -> JarvisMailStore {
         let backend = JarvisMailBackend(status: { try await gmail.status() },
                                         adapter: { $0 == gmail.accountId ? gmail : FakeGmail(accountId: $0) },
-                                        pendingSends: MemorySends(), followedSends: MemoryFollowed())
+                                        pendingSends: pending, followedSends: MemoryFollowed())
         let store = JarvisMailStore(backend: backend, drafts: drafts, sleep: { _ in throw CancellationError() })
         await store.connect()
         return store
@@ -2149,6 +2213,187 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertEqual(files.load(again.key)?.body, "After signing in again")
         _ = await again.save()
         try await untilGmailHas(gmail, "After signing in again", "the same store")
+    }
+
+    // MARK: Writes waiting when a sign-in ends (#2966)
+
+    private func until(_ what: String, _ condition: @Sendable () async -> Bool) async throws {
+        for _ in 0..<400 {
+            if await condition() { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("Timed out: \(what)")
+    }
+
+    func testAnUnconfirmedSendRetriedAcrossSignOutIsSentOnlyByANewPress() async throws {
+        for how in SignOut.allCases {
+            for viaRetry in [true, false] {
+                let note = "\(how), retry notice: \(viaRetry)"
+                let (folder, files) = draftFolder()
+                let pending = MemorySends()
+                let (gmail, store) = await withTwoDrafts(files, pending: pending)
+                let composer = try await loaded(store, firstDraft)
+                var reviewed = await composer.review()
+                XCTAssertTrue(reviewed, note)
+                let revision = try XCTUnwrap(composer.revision)
+                await gmail.dropSend()
+                await store.send()
+                let offered = try XCTUnwrap(store.sendNotice, note)
+                if !viaRetry {
+                    let reopened = try await loaded(store, firstDraft)
+                    reviewed = await reopened.review()
+                    XCTAssertTrue(reviewed, note)
+                }
+                await gmail.holdNextLookup()
+                let trying = Task {
+                    if viaRetry { await store.performNoticeAction(offered) } else { await store.send() }
+                }
+                try await until("lookup") { await gmail.isHoldingLookup }
+                signOut(how, store, folder)
+                let next = await draftStore(gmail, files, pending: pending)
+                await gmail.releaseLookup()
+                await trying.value
+                var calls = await gmail.sendCalls, sent = await gmail.sent
+                XCTAssertEqual(calls, 1, "the old press posts nothing more: \(note)")
+                XCTAssertEqual(sent, [], note)
+                XCTAssertEqual(pending.load().count, 1, "still unconfirmed, not forgotten: \(note)")
+
+                let again = try XCTUnwrap(next.sendNotice, note)
+                guard case .sendAgain = again.action else { return XCTFail("No retry offered: \(note)") }
+                await next.performNoticeAction(again)
+                calls = await gmail.sendCalls
+                sent = await gmail.sent
+                XCTAssertEqual(calls, 2, note)
+                XCTAssertEqual(sent, [revision], note)
+                XCTAssertEqual(pending.load(), [], note)
+            }
+        }
+    }
+
+    func testASendOnItsWayAtSignOutIsFoundByTheNextSignInNotSentAgain() async throws {
+        let (folder, files) = draftFolder()
+        let pending = MemorySends()
+        let (gmail, store) = await withTwoDrafts(files, pending: pending)
+        let composer = try await loaded(store, firstDraft)
+        let reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        await gmail.holdSend()
+        let sending = Task { await store.send() }
+        try await until("posting") { await gmail.sendCalls == 1 }
+        signOut(.boundary, store, folder)
+        await gmail.releaseSend()
+        await sending.value
+        XCTAssertEqual(pending.load().count, 1, "the ended session settles nothing")
+        let next = await draftStore(gmail, files, pending: pending)
+        let calls = await gmail.sendCalls
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(pending.load(), [])
+        XCTAssertNotNil(next.sendNotice, "the next sign-in says how it went")
+    }
+
+    func testAnEndedSessionPostsNothingAndForgetsOnlyAKeyThatNeverLeft() async throws {
+        let gmail = FakeGmail()
+        let revision = String(repeating: "1", count: 64)
+        let pending = MemorySends()
+        let session = JarvisMailSession()
+        session.end()
+        let ended = JarvisMailSendCoordinator(mail: session.holding(gmail), store: pending, session: session)
+        for isCancel in [false, true] {
+            do {
+                if isCancel {
+                    _ = try await ended.cancel(sendId: JarvisMailKey.new())
+                } else {
+                    _ = try await ended.send(draftId: firstDraft, revision: revision)
+                }
+                XCTFail("An ended session acted")
+            } catch {
+                XCTAssertTrue(error is JarvisMailSessionEnded, "\(error)")
+            }
+        }
+        XCTAssertEqual(pending.load(), [])
+
+        // Ends between storing a new key and the request: the key never left, so it is not left looking unconfirmed.
+        let late = JarvisMailSession()
+        let ending = EndingSends(late)
+        let coordinator = JarvisMailSendCoordinator(mail: late.holding(gmail), store: ending, session: late)
+        do {
+            _ = try await coordinator.send(draftId: firstDraft, revision: revision)
+            XCTFail("An ended session sent")
+        } catch {
+            XCTAssertTrue(error is JarvisMailSessionEnded, "\(error)")
+        }
+        XCTAssertEqual(ending.load(), [])
+        let calls = await gmail.sendCalls
+        XCTAssertEqual(calls, 0)
+    }
+
+    func testNoRequestLeavesWhenTheSessionEndsWhileItsSignInIsRead() async throws {
+        let server = SlowSignIn()
+        let client = try JarvisClient(
+            configuration: JarvisClientConfiguration(baseURL: try XCTUnwrap(URL(string: "https://jarvis.invalid/api"))),
+            transport: server, tokenStore: server, accessTokenProvider: server)
+        let session = JarvisMailSession()
+        let mail = session.holding(JarvisMailClient(client: client, accountId: FakeGmail().accountId))
+        await server.holdNextRead()
+        let sending = Task {
+            try await mail.send(draftId: firstDraft, revision: String(repeating: "1", count: 64), key: JarvisMailKey.new())
+        }
+        try await until("sign-in read") { await server.isHolding }
+        session.end()
+        await server.release()
+        do {
+            _ = try await sending.value
+            XCTFail("An ended session sent")
+        } catch {
+            XCTAssertTrue(error is JarvisMailSessionEnded, "\(error)")
+        }
+        let writes = await server.writes
+        XCTAssertEqual(writes, 0)
+    }
+
+    func testAFileWaitingForASaveAtSignOutIsNotUploaded() async throws {
+        for how in SignOut.allCases {
+            let (folder, files) = draftFolder()
+            let (gmail, store) = await withTwoDrafts(files)
+            await gmail.allowUploads()
+            let composer = try await loaded(store, firstDraft)
+            composer.body = "Changed before picking the file"
+            await gmail.holdNextDraftCall()
+            let attaching = Task {
+                await composer.attach(name: "a.pdf", mimeType: "application/pdf", data: Data([1]),
+                                      choice: composer.attachChoice())
+            }
+            try await untilDraftCallWaits(gmail)
+            signOut(how, store, folder)
+            _ = await draftStore(gmail, files)
+            await gmail.releaseDrafts()
+            await attaching.value
+            let uploads = await gmail.uploadAttempts, writes = await gmail.patchAttempts
+            XCTAssertEqual(uploads, 0, "\(how)")
+            XCTAssertEqual(writes, 1, "\(how): only the save already on its way")
+        }
+    }
+
+    func testAChangeQueuedBehindAnotherIsDroppedAtSignOut() async throws {
+        for how in SignOut.allCases {
+            let (folder, files) = draftFolder()
+            let gmail = FakeGmail()
+            await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+            let store = await draftStore(gmail, files)
+            await store.show(.folder(.inbox))
+            let id = try row(store, "t2").id
+            await gmail.holdNextAct()
+            let first = store.perform(.star, on: [id])
+            try await until("first change") { await gmail.isHoldingAct }
+            let second = store.perform(.archive, on: [id])
+            signOut(how, store, folder)
+            await store.connect()
+            await gmail.releaseAct()
+            await first?.value
+            await second?.value
+            let actions = await gmail.actions
+            XCTAssertEqual(actions, ["star t2"], "\(how)")
+        }
     }
 
     func testAnOpenDraftThatFailedIsReadAgainOnReturn() async throws {

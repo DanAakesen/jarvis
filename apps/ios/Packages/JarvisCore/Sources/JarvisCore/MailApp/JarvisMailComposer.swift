@@ -454,6 +454,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             return
         }
         do {
+            // The save may have outlasted the sign-in.
+            guard !isDetached else { return }
             let attachment = try await adapter.upload(
                 JarvisMailUpload(name: name, mimeType: mimeType, data: data), key: JarvisMailKey.new())
             if await readyToWrite() {

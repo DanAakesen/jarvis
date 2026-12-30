@@ -120,6 +120,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored let sleep: @Sendable (TimeInterval) async throws -> Void
     @ObservationIgnored private(set) var adapter: (any JarvisMailAdapter)?
     @ObservationIgnored private(set) var sends: JarvisMailSendCoordinator?
+    /// The right to write of this sign-in and account. Sign-out and an account change end it.
+    @ObservationIgnored private var session: JarvisMailSession?
     @ObservationIgnored private(set) var generation = UUID()
     /// The status read on its way, shared by everything that needs the account meanwhile.
     @ObservationIgnored private var connecting: (id: UUID, task: Task<Bool, Never>)?
@@ -344,9 +346,15 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                     return false
                 }
                 accountId = id
-                let adapter = backend.adapter(id)
+                // The same sign-in and account keep their session, so a reconnect strands nothing.
+                if session?.hasEnded != false {
+                    let drafts = self.drafts
+                    session = JarvisMailSession { drafts?.hasEnded == true }
+                }
+                guard let session else { return false }
+                let adapter = session.holding(backend.adapter(id))
                 self.adapter = adapter
-                sends = JarvisMailSendCoordinator(mail: adapter, store: backend.pendingSends)
+                sends = JarvisMailSendCoordinator(mail: adapter, store: backend.pendingSends, session: session)
                 list.error = nil
                 phase = .ready
                 isConnected = true
@@ -975,8 +983,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     private func enqueue(_ threads: [String], _ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
         let earlier = threads.compactMap { chains[$0] }
+        let session = session
         let task = Task { @MainActor in
             for prior in earlier { await prior.value }
+            // Queued for a sign-in or account that has ended: it neither runs nor reports.
+            guard session?.hasEnded != true else { return }
             await work()
         }
         for id in threads { chains[id] = task }
@@ -1428,6 +1439,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     }
 
     private func clearContent() {
+        // First: nothing queued, retried or waiting under this sign-in or account may write from here on.
+        session?.end()
         pages = [:]
         paging = []
         reads = [:]

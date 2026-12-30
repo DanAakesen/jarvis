@@ -15,6 +15,11 @@ public enum JarvisClientError: Error, Equatable, Sendable {
     case responseDecodingFailure
 }
 
+/// Set around a request that must not leave once its owner is gone; asked again just before every attempt.
+enum JarvisDispatch {
+    @TaskLocal static var check: (@Sendable () throws -> Void)?
+}
+
 public struct RetryPolicy: Sendable {
     public let maximumRetries: Int
     public let delay: Duration
@@ -271,6 +276,7 @@ public final class JarvisClient: Sendable {
         var retries = 0
         while true {
             try Task.checkCancellation()
+            try JarvisDispatch.check?()
             do {
                 let response = try await transport.send(request)
                 switch response.statusCode {
