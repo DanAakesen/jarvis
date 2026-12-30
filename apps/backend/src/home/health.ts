@@ -201,6 +201,15 @@ const input = z.object({
 const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
 const count = (value: number) => value.toLocaleString('en-GB');
 
+/**
+ * Every figure a read answered, whatever the switches allow, so a figure held back by a switch never looks like evidence
+ * that is gone. Only identities are kept of it.
+ */
+export const homeHealthAnswered = (raw: unknown, today: string, settings: ProactiveSettings) => homeHealthFacts(raw, today, {
+  ...settings, paused: false, suggestionScope: 'all', categories: { ...settings.categories, status: true },
+  sources: { ...settings.sources, health: true, nutrition: true },
+});
+
 /** The facts Home may offer and cite today, limited to what the source settings allow. */
 export function homeHealthFacts(raw: unknown, today: string, settings: ProactiveSettings): HomeHealthFact[] {
   const parsed = input.safeParse(raw);

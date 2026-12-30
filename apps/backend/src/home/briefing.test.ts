@@ -1184,6 +1184,110 @@ describe('observed source text', () => {
     expect(await headlines()).toEqual([]);
   }, 15_000);
 
+  const sleepFact: HomeHealthWeek['facts'][number] = { key: 'sleep', comparison: 'down', current: 6.4, previous: 7.1,
+    currentDays: 6, previousDays: 6, change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h from the week before.' };
+  // The real adapter over a reader whose meals and weekly comparison can change or fail under a running plan.
+  const overlapping = async () => {
+    const f = await quietDay('');
+    const health = { meals: 2, weekly: [sleepFact] as HomeHealthWeek['facts'] | 'down', day: 'up' as 'up' | 'down' };
+    const source = homeHealthSource({
+      read: async () => {
+        if (health.day === 'down') throw new Error('fixture');
+        return {
+          today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: health.meals, steps: 4_730, sleepHours: 6 }],
+          todayBudget: { kcal: { remainingKcal: 662 }, protein: { state: 'known', remainingGrams: 58 } },
+          todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
+          targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
+        };
+      },
+      weeklyAssessment: async () => {
+        if (health.weekly === 'down') throw new Error('fixture');
+        return { facts: health.weekly };
+      },
+    });
+    const service = f.create(f.situation, source);
+    let minute = 0;
+    const plan = async () => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const next = await service.plan(signal);
+      if (next.kind !== 'run') throw new Error(`expected a run, got ${next.kind}`);
+      return next.assessment;
+    };
+    const stage = async (...items: ReturnType<typeof figureCard>[]) => {
+      const assessment = await plan();
+      expect(assessment.stage({ items })).toBe(true);
+      return assessment;
+    };
+    const publish = async (...items: ReturnType<typeof figureCard>[]) => (await stage(...items)).publish(signal);
+    const items = async () => (await service.read(signal)).items;
+    return { health, service, stage, publish, items };
+  };
+
+  it.each([
+    ['finds no notable change', [], false],
+    ['finds no notable change and fails before the publication', [], true],
+    ['reports a different change', [{ ...sleepFact, current: 5.9, change: -1.2,
+      text: 'Sleep 5.9 h per night, down 1.2 h from the week before.' }], false],
+  ] as const)('keeps a weekly card retired once a publication knows the comparison %s', async (_case, next, fails) => {
+    const f = await overlapping();
+    const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+    const reworded = { ...card, headline: 'Sleep was shorter this week' };
+    expect(await f.publish(card)).toBe('published');
+    const [first] = await f.items();
+    expect(await f.publish(reworded)).toBe('published');
+    const [second] = await f.items();
+    const older = await f.stage(card);
+    // Merely replaced by a rewording: the exact version still answers through an outage.
+    f.health.weekly = 'down';
+    expect(await f.service.resolve(first!, signal)).toMatchObject({ headline: card.headline });
+
+    f.health.weekly = [...next];
+    const quiet = await f.stage();
+    if (fails) f.health.weekly = 'down';
+    expect(await quiet.publish(signal)).toBe('published');
+
+    f.health.weekly = 'down';
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(first!, signal)).toBe('stale');
+    expect(await f.service.resolve(second!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+
+    // A plan that read the comparison afterwards is current, and publishes through an outage.
+    f.health.weekly = [sleepFact];
+    const later = await f.stage(card);
+    f.health.weekly = 'down';
+    expect(await later.publish(signal)).toBe('published');
+    expect((await f.items()).map(i => i.headline)).toEqual([card.headline]);
+  });
+
+  it('retires a card that was only ever staged, once a quiet publication knows its comparison is gone', async () => {
+    const f = await overlapping();
+    const older = await f.stage(figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night',
+      'change-sleep'));
+    f.health.weekly = [];
+    expect(await f.publish()).toBe('published');
+    f.health.weekly = 'down';
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+  });
+
+  it('keeps a day figure retired once a publication saw it gone, even when Health cannot be read at all', async () => {
+    const f = await overlapping();
+    const card = figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories');
+    expect(await f.publish(card)).toBe('published');
+    const [shown] = await f.items();
+    const older = await f.stage(card);
+    f.health.meals = 0;
+    expect(await f.publish()).toBe('published');
+    f.health.day = 'down';
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+  });
+
   it('does not show a card that expires while Health is being read', async () => {
     const f = await quietDay('');
     let delayed = false;

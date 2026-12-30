@@ -8,7 +8,7 @@ import {
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { homeFindings, type HomeFinding } from './findings.js';
 import {
-  homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact,
+  homeHealthAnswered, homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact,
 } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
@@ -34,6 +34,10 @@ type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
   item: HomeBriefingItem; stamps: string[]; urgent?: true; found?: HomeFinding[];
 };
+/** The figures an answered Health read gave, as the stamps a card holds, and when that read started. */
+type Answer = { at: number; stamps: string[] };
+/** The day figures and the weekly comparison answer apart, so one failing leaves the other. */
+type Answers = { day?: Answer; week?: Answer };
 /** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
   id: string; ref: string; headline: string; vote: 'down' | 'dismissed' | 'seen';
@@ -54,6 +58,8 @@ type Document = {
   entries: Entry[];
   /** Versions a publication or a vote replaced. A follow-up or read of the card Dan chose still lands while it is still true. */
   replaced?: Entry[];
+  /** The newest Health answers any publication has known. A card whose figure a newer one no longer gave stays retired. */
+  answers?: Answers;
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
   /** Versions Dan has read (words and evidence), so changed copy or evidence returns as unread. */
@@ -129,6 +135,25 @@ const dated = (body: string, at: Date) => {
 };
 const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
 const citesHealth = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
+const isWeekly = (refId: string) => refId.includes(':change-');
+const figureStamps = (figures: readonly HomeHealthFact[]) =>
+  [...new Set(figures.flatMap(f => [digest([f.refId, f.text]), digest([f.refId, f.material])]))];
+function newestAnswers(...known: (Answers | undefined)[]): Answers {
+  const newest = (part: keyof Answers) => known.reduce<Answer | undefined>((best, answers) => {
+    const next = answers?.[part];
+    return next && (!best || next.at > best.at) ? next : best;
+  }, undefined);
+  const day = newest('day');
+  const week = newest('week');
+  return { ...(day ? { day } : {}), ...(week ? { week } : {}) };
+}
+// An answer newer than a card's own evidence that no longer gives one of its figures confirms that evidence is gone.
+const retired = (entry: Entry, known: Answers, evidence: Answers | undefined) => entry.refIds.some((id, i) => {
+  if (!id.startsWith(homeHealthRefPrefix)) return false;
+  const part = isWeekly(id) ? 'week' : 'day';
+  const answer = known[part];
+  return !!answer && answer.at > (evidence?.[part]?.at ?? 0) && !answer.stamps.includes(entry.stamps[i]!);
+});
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
@@ -415,16 +440,25 @@ async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: A
 
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
+  // Orders Health reads, strictly forward even within one millisecond.
+  let lastRead = 0;
+  const readOrder = () => lastRead = Math.max(now().getTime(), lastRead + 1);
   /**
    * Null when the Health service could not be read, which is not the same as having no figures. `weekly` says whether the
    * weekly comparison answered, which an empty one does and a failed or late one does not.
    */
   async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
-    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return { facts: [], weekly: true };
+    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) {
+      return { facts: [], weekly: true, answered: undefined };
+    }
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
       const figures = await boundedRead(bounded, () => options.health!(bounded, { changes }));
-      return { facts: homeHealthFacts(figures, dayKey(now()), settings), weekly: Array.isArray(figures?.changes) };
+      const today = dayKey(now());
+      return {
+        facts: homeHealthFacts(figures, today, settings), weekly: Array.isArray(figures?.changes),
+        answered: figures?.date === today ? homeHealthAnswered(figures, today, settings) : undefined,
+      };
     } catch {
       signal.throwIfAborted();
       return null;
@@ -450,14 +484,22 @@ export function createHomeBriefing(options: Options) {
     let healthRead: 'day' | 'all' | undefined;
     // Today's figures no successful read covered: all of them, or only the weekly changes.
     let healthUnread: 'all' | 'changes' | undefined;
+    const answered: Answers = {};
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
+        const at = readOrder();
         const read = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
         if (read) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
           for (const figure of read.facts) health.set(figure.refId, figure);
           healthUnread = changes && !read.weekly ? 'changes' : undefined;
+          if (read.answered) {
+            answered.day = { at, stamps: figureStamps(read.answered.filter(f => !isWeekly(f.refId))) };
+            if (changes && read.weekly) {
+              answered.week = { at, stamps: figureStamps(read.answered.filter(f => isWeekly(f.refId))) };
+            }
+          }
         } else {
           // A failed reread keeps what the day read confirmed, including the figures it no longer gave.
           healthUnread = healthRead && !healthUnread ? 'changes' : 'all';
@@ -488,7 +530,7 @@ export function createHomeBriefing(options: Options) {
       if (earlier && citesToday(earlier)) await loadHealth(citesChange([earlier]));
       return shown ?? (earlier && valid(earlier) ? earlier : undefined);
     };
-    return { current, state, entries, settings, valid, find, view, health, loadHealth, save: (next: Document) => {
+    return { current, state, entries, settings, valid, find, view, health, answered, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, fitted(next), signal);
     } };
@@ -704,12 +746,16 @@ export function createHomeBriefing(options: Options) {
           });
           if (publicationSignal.aborted) return 'skipped';
           if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
+          // The newest Health answers this publication knows: the stored ones, its plan's and the ones just read.
+          const answers = newestAnswers(latest.state.answers, snap.answered, latest.answered);
+          const usable = (entry: Entry) => latest.valid(entry) && !retired(entry, answers, snap.answered);
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
-          if (cards.length && !cards.some(latest.valid)) return 'superseded';
+          if (cards.length && !cards.some(usable)) return 'superseded';
           // Judged again after every read, so a card that expired or lost its figure meanwhile is not carried over.
-          const shown = latest.entries.filter(latest.valid);
+          const live = (entry: Entry) => !retired(entry, answers, latest.state.answers);
+          const shown = latest.entries.filter(e => latest.valid(e) && live(e));
           const replacements = slots.map(({ entry }) => {
-            if (!entry || !latest.valid(entry)) return undefined;
+            if (!entry || !usable(entry)) return undefined;
             const prior = shown.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
             const same = prior.item.headline === entry.item.headline && unmarked(prior.item.body) === unmarked(entry.item.body) &&
@@ -735,10 +781,10 @@ export function createHomeBriefing(options: Options) {
             const passed = latest.state.assessmentId !== state.assessmentId;
             const versions = new Set(entries.map(e => e.item.revision));
             const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
-              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime())
+              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && live(e))
               .slice(-replacedHistory);
-            if (await latest.save({ ...kept, entries, replaced, assessmentId, generatedAt, basis: passed ? latest.state.basis! : basis,
-              ...(staged.length ? { contentId: assessmentId } : {}),
+            if (await latest.save({ ...kept, entries, replaced, answers, assessmentId, generatedAt,
+              basis: passed ? latest.state.basis! : basis, ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
             // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
