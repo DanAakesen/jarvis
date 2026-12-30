@@ -300,7 +300,8 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   const touched = new Map<string, number>();
   const names = new Map<string, string>();
   const kept = new Map<string, Detail>();
-  const saved = new Map<string, DraftRef>(), retired = new Map<string, number>(), doubted = new Map<string, number>(), written = new Map<string, number>();
+  // `latest` is the newest answer applied to each draft: a read counts from when it was asked, a save from when it was confirmed.
+  const saved = new Map<string, DraftRef>(), retired = new Map<string, number>(), doubted = new Map<string, number>(), latest = new Map<string, number>();
   let scanned: Promise<void> | null = null;
   const remember = (id: string, detail: Detail) => { kept.delete(id); kept.set(id, detail); while (kept.size > DETAILS_IN_MEMORY) kept.delete(kept.keys().next().value!); };
 
@@ -442,18 +443,21 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
       await scanned;
       return [...saved];
     },
-    /** `since` is the mark of the read that returned it: an answer older than a confirmed save or removal is not kept. Draft files change one at a time. */
+    /** `since` is when its read was asked (`asking`): an answer older than what was applied since, or than a confirmed removal, is not kept. Draft files change one at a time. */
     putDraft(draft: Draft, since?: number) {
       return run(async () => {
-        if (!isDraft(draft) || (since !== undefined && (box.retired(draft.draftId, since) || box.savedSince(draft.draftId, since)))) return;
+        if (!isDraft(draft) || (since !== undefined && (box.retired(draft.draftId, since) || box.superseded(draft.draftId, since)))) return;
+        if (since !== undefined) latest.set(draft.draftId, since);
         await io.write(await names_("dr.", draft.draftId), encode(draft));
         saved.set(draft.draftId, refOf(draft));
       });
     },
     dropDraft(id: string) { return run(async () => { await io.remove(await names_("dr.", id)); saved.delete(id); }); },
-    /** The service confirmed a save: a read begun before now may still carry the text from before it. */
-    wroteDraft(id: string) { written.set(id, ++seq); },
-    savedSince: (id: string, since: number): boolean => (written.get(id) ?? -1) > since,
+    /** The order of a draft read: each one is told apart from every other, so the later request wins whichever answers first. */
+    asking: () => ++seq,
+    /** The service confirmed a save: a read asked before now may still carry the text from before it. */
+    wroteDraft(id: string) { latest.set(id, ++seq); },
+    superseded: (id: string, since: number): boolean => (latest.get(id) ?? -1) > since,
     /** The provider said it is gone, or we deleted it: a read already under way cannot bring it back. */
     retireDraft(id: string) { retired.set(id, ++seq); box.settle(id); return box.dropDraft(id); },
     retired: (id: string, since = -1): boolean => (retired.get(id) ?? -1) > since,

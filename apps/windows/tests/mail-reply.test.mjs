@@ -43,9 +43,10 @@ async function withMailPage(run) {
     const fx = createFixture();
     const { MailView } = await vite.ssrLoadModule("/src/mail/MailView.tsx");
     const assist = await vite.ssrLoadModule("/src/mail/assist.ts");
-    const { useNotifications } = await vite.ssrLoadModule("/src/design/Feedback.tsx");
-    // The app's own notices, recorded without drawing them.
-    const Notices = () => { page.notices = useNotifications("owner").popups; return null; };
+    const { useNotifications, Feedback } = await vite.ssrLoadModule("/src/design/Feedback.tsx");
+    // The app's own notices, drawn as the app draws them.
+    const library = { tasks: { items: [], edits: new Set() }, saving: false, toggleTask() {} }, feed = { pending: [], deciding: null, decide() {} };
+    const Notices = () => { const alerts = useNotifications("owner"); page.notices = alerts.popups; return createElement(Feedback, { library, alerts, feed }); };
     const page = {
       window, document, fx, assist, notices: [],
       mount: async () => act(async () => root.render(createElement(Fragment, null, createElement(MailView, { account: "owner" }), createElement(Notices)))),
@@ -241,6 +242,8 @@ test("a standalone draft found missing on its second read is said once, leaves D
     const open = async id => { reads = 0; await click(document.querySelector("#mail-row-" + id + " .jv-mail-main")); };
     const announced = new Set();
     const told = () => { for (const n of page.notices) if (/sent or removed/.test(n.message)) announced.add(n.id); return announced.size; };
+    // What is on screen now.
+    const stack = () => [...document.querySelectorAll(".jv-feedback-stack .jv-feedback")].map(el => el.textContent);
     const lost = () => ({ status: 404, body: { error: "not_found" } });
     const gone = id => input => { fx.providerDiscard(id); return fx.transport("mailDraftGet", input); };
     const closed = (id, times) => {
@@ -258,18 +261,25 @@ test("a standalone draft found missing on its second read is said once, leaves D
       closed("t-a", 1);
       assert.deepEqual(Object.keys(JSON.parse(window.localStorage.getItem(pointers) ?? "{}")), ["s:-3333333333333333333"], "only its pointer");
       // A 404 that says nothing about the draft leaves it, with Retry.
+      const { notify } = await page.load("/src/design/Feedback.tsx");
+      await act(async () => notify("Something else happened."));
       second = lost;
       await open("t-b");
       assert.match(document.querySelector(".jv-mail-write").textContent, /could not be opened\. It is still saved/);
+      assert.match(stack().join(" "), /still saved/);
       await click(button(".jv-mail-write", "Retry"));
       assert.equal(document.querySelector(".jv-mail-editor")?.textContent, "Second", "and Retry opens it");
+      assert.doesNotMatch(stack().join(" "), /still saved/, "the earlier failure is taken down");
       await click(button(".jv-mail-write", "Close"));
       await open("t-b");
-      assert.match(document.querySelector(".jv-mail-write").textContent, /still saved/);
+      assert.match(stack().join(" "), /still saved/);
       second = null;
       fx.providerDiscard("s:-2222222222222222222");
       await click(button(".jv-mail-write", "Retry"));
       closed("t-b", 2);
+      assert.doesNotMatch(stack().join(" "), /still saved/, "only the final outcome for this draft is on screen");
+      assert.equal(stack().filter(text => /sent or removed/.test(text)).length, 2, "one for each discarded draft");
+      assert.ok(stack().some(text => text.includes("Something else happened.")), "an unrelated notice stays");
       await (await page.load("/src/mail/runtime.ts")).mailRuntime().durable.release();
     } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
   });

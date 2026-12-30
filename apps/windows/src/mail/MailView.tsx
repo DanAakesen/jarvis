@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowClockwise, MagnifyingGlass, PencilSimpleLine, SidebarSimple, Signature, X, Envelope } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { Menu, MenuRow } from "../design/Menu";
-import { notify } from "../design/Feedback";
+import { notify, withdraw } from "../design/Feedback";
 import { still } from "../design/motion";
 import { Empty, Loading } from "../design/Widget";
 import { useExitGuard } from "../ui/useExitGuard";
@@ -306,9 +306,11 @@ export function MailView({ account }: { account: string | null }) {
     finally { finding.current = false; }
   }
 
+  // One notice per draft: its latest outcome replaces what was said before, and opening it takes it down.
+  const draftTag = (draftId: string) => "mail-draft:" + accountId + ":" + draftId;
   /** A draft the provider confirmed is missing: its own pointer goes, it is said once and Drafts is read again. Nothing else is touched. */
   function saidGone(draftId: string) {
-    unpark(draftId); notify(draftSentOrRemoved, { error: true });
+    unpark(draftId); notify(draftSentOrRemoved, { error: true, tag: draftTag(draftId) });
     store.invalidate();
     if (store.state.place.kind === "folder" && store.state.place.id === "drafts") void store.load({ fresh: true });
   }
@@ -322,7 +324,9 @@ export function MailView({ account }: { account: string | null }) {
   }
   useEffect(() => {
     const w = writing.writing;
-    if (w?.draftId && writing.state.phase === "failed" && writing.state.removed) closeGone(w.composer, w.draftId);
+    if (!w?.draftId) return;
+    if (writing.state.phase === "ready") withdraw(draftTag(w.draftId));
+    else if (writing.state.phase === "failed" && writing.state.removed) closeGone(w.composer, w.draftId);
   }, [writing.state]);
 
   /**
@@ -333,18 +337,19 @@ export function MailView({ account }: { account: string | null }) {
    */
   async function openDraft(draftId: string): Promise<boolean> {
     let draft: Draft;
+    const tag = draftTag(draftId);
     try { draft = await store.adapter.getDraft(draftId); }
     catch (error) {
       if (draftGone(error)) saidGone(draftId);
-      else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
-      else notify(error instanceof MailError && error.code === "not-found" ? draftNotOpened : reason(error, draftNotOpened), { error: true });
+      else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, tag, open: () => openLink(gmailDrafts) });
+      else notify(error instanceof MailError && error.code === "not-found" ? draftNotOpened : reason(error, draftNotOpened), { error: true, tag });
       return false;
     }
     const { threadId, messageId } = draft;
     /** The editor reads the draft once more, so it can fail too. */
     const failed = (made: Composer) => {
       if (made.state.removed) return closeGone(made, draftId);
-      notify(made.state.error, { error: true });
+      notify(made.state.error, { error: true, tag });
     };
     const alone = async (why?: string) => {
       store.closeDetail(); setGhost(null); setClosing(false); setReplyClosing(false); setActive("");
@@ -366,7 +371,7 @@ export function MailView({ account }: { account: string | null }) {
     if (made?.state.phase === "failed") {
       // A removed draft's editor is closed by `failed`.
       if (!made.state.removed) void writing.leave();
-      if (made.state.final) notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
+      if (made.state.final) notify(draftUnreadable.open, { error: true, tag, open: () => openLink(gmailDrafts) });
       else failed(made);
       return false;
     }

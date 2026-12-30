@@ -1319,6 +1319,69 @@ for(const sync of [true,false])test(`drafts: a slow background retry or editor r
   }
 });
 
+for(const sync of [true,false])test(`drafts: an older read never overwrites what a later successful read brought, in either arrival order, and offline shows the newer text (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Other reply"});
+    let holding=0,fail=false,down=false;
+    const gates=[];
+    const durable=r.open({
+      answer:op=>{if(op!=="mailDraftGet")return;if(fail){fail=false;return {status:503,body:{error:"unavailable"}};}if(down){down=false;return {status:404,body:{error:"missing"}};}},
+      late:async op=>{if(holding&&op==="mailDraftGet"){holding--;await new Promise(done=>gates.push(done));}}});
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    await mail.threads({folder:"inbox",limit:50});
+    await mail.getDraft(replyDraft);await mail.getDraft(keptReply);
+    // Saved again in another app: what Gmail holds from now on.
+    const resave=text=>{r.fx.providerDiscard(replyDraft);r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text});};
+    const held=async start=>{const n=gates.length;holding=1;const promise=start();for(let i=0;i<50&&gates.length===n;i++)await wait();assert.equal(gates.length,n+1,"held");return {promise,release:gates[n]};};
+    // What a restart would find with Gmail out of reach: a second copy over the same files.
+    const offlineText=async()=>{await (await durable.peek("acct-a")).flush();r.fx.controls.offline=true;const other=r.open();const got=await other.adapterFor("acct-a").getDraft(replyDraft);await other.release();r.fx.controls.offline=false;return got.text;};
+    const step=()=>{r.clock.t+=60_000;return durable.step("acct-a");};
+
+    // A slow background retry, then the editor opens a newer outside edit.
+    resave("Saved elsewhere");fail=true;await step();
+    const retry=await held(step);
+    resave("Newer words");
+    assert.equal((await mail.getDraft(replyDraft)).text,"Newer words");
+    retry.release();await retry.promise;
+    assert.equal(await offlineText(),"Newer words","after the slow retry");
+
+    // Two editor reads, the older answering last: its caller gets the newer text too.
+    resave("Third");const older=await held(()=>mail.getDraft(replyDraft));
+    resave("Fourth");
+    assert.equal((await mail.getDraft(replyDraft)).text,"Fourth");
+    older.release();
+    assert.equal((await older.promise).text,"Fourth");
+    assert.equal(await offlineText(),"Fourth","the older editor read answered last");
+
+    // Both held, answering in request order: the later request still wins.
+    resave("Fifth");const first=await held(()=>mail.getDraft(replyDraft));
+    resave("Sixth");const second=await held(()=>mail.getDraft(replyDraft));
+    first.release();await first.promise;second.release();
+    assert.equal((await second.promise).text,"Sixth");
+    assert.equal(await offlineText(),"Sixth","the slower later request wins");
+
+    // A later read that fails replaces nothing: the earlier success is still kept.
+    resave("Seventh");const slow=await held(()=>mail.getDraft(replyDraft));
+    fail=true;
+    assert.equal((await mail.getDraft(replyDraft)).text,"Sixth","an outage answers from the copy");
+    slow.release();
+    assert.equal((await slow.promise).text,"Seventh");
+    assert.equal(await offlineText(),"Seventh","a failure is not a newer answer");
+
+    // A late "missing" from an older request does not undo a newer success.
+    down=true;const stale=await held(()=>mail.getDraft(replyDraft));
+    assert.equal((await mail.getDraft(replyDraft)).text,"Seventh");
+    stale.release();
+    assert.equal((await stale.promise).text,"Seventh");
+    assert.equal(await offlineText(),"Seventh");
+    assert.equal((await mail.getDraft(keptReply)).text,"Other reply","the other reply is untouched");
+    await durable.release();
+  }finally{await r.done();}
+});
+
 test("drafts: a 404 that does not say the draft is missing retires nothing",async()=>{
   const r=await rig({sync:false});
   try{

@@ -213,11 +213,11 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     // Noted before asking and saved with the change position, so a failure here is asked again after that position has moved on.
     for (const id of ids) box.doubt(id);
     for (const id of ids) {
-      const since = box.mark();
+      const since = box.asking();
       try { const draft = await a.inner.getDraft(id); await attempt(() => box.putDraft(draft, since)); box.settle(id, since); }
       catch (error) {
-        // A save that landed meanwhile is newer than this answer, so the question stays for the next sync.
-        if (draftGone(error)) { if (!box.savedSince(id, since)) await retire(a, box, id); }
+        // A newer answer arrived meanwhile, so this "missing" is out of date and the question stays for the next sync.
+        if (draftGone(error)) { if (!box.superseded(id, since)) await retire(a, box, id); }
         // Unreadable is still there. An outage or any other answer leaves the question open for the next sync.
         else if (isContentError(error)) box.settle(id, since);
         else if (error instanceof MailError && (error.code === "network" || error.code === "throttled")) return;
@@ -603,19 +603,17 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       async getDraft(id, options) {
         const box = await mine();
         if (!box) return inner.getDraft(id);
-        const since = box.mark();
+        const since = box.asking();
         const removed = () => new MailError("not-found", "That draft was sent or removed.", { status: 404, reason: "missing" });
-        // A save that landed while this was in flight is newer than its answer, so the saved one is what the editor gets.
-        const newer = async () => box.savedSince(id, since) ? await attempt(() => box.draft(id)) : null;
+        // A save or a later read that landed meanwhile is newer than this answer, so the editor gets the kept one.
+        const newer = async () => box.superseded(id, since) ? await attempt(() => box.draft(id)) : null;
         try {
           const d = await ask(a, () => inner.getDraft(id));
           // An answer that was already on its way when the draft was confirmed gone says nothing now.
           if (box.retired(id, since)) throw removed();
-          const saved = await newer();
-          if (saved) return saved;
           await attempt(() => box.putDraft(d, since));
           box.settle(id, since);
-          return d;
+          return (await newer()) ?? d;
         }
         catch (error) {
           if (draftGone(error)) { const saved = await newer(); if (saved) return saved; await retire(a, box, id); }
