@@ -24,6 +24,17 @@ export function fakeGmail(initial = 'owner@example.org') {
   let expired = false;
   let failure: (() => unknown) | undefined;
   const corrupt = new Set<string>();
+  /** Gmail draft id to the message it currently holds. */
+  const drafts = new Map<string, string>();
+  const found = (messageId: string) => [...threads.values()].flat().find(m => m.id === messageId);
+  /** A draft save or discard deletes its old message for good; an emptied thread goes with it. */
+  function dropMessage(messageId: string) {
+    const message = found(messageId);
+    if (!message) return;
+    const rest = threads.get(message.threadId)!.filter(m => m.id !== messageId);
+    if (rest.length) threads.set(message.threadId, rest); else threads.delete(message.threadId);
+    bump('messagesDeleted', message.threadId);
+  }
   const labels = [{ id: 'INBOX', name: 'INBOX', type: 'system' }, { id: 'SENT', name: 'SENT', type: 'system' }, { id: 'Label_1', name: 'Receipts', type: 'user' }];
 
   const bump = (type: typeof log[number]['type'], threadId: string, message?: FakeMessage, changed?: string[]) => {
@@ -95,7 +106,23 @@ export function fakeGmail(initial = 'owner@example.org') {
           ...(e.changed ? { labelIds: e.changed } : {}) });
         return { historyId: String(history), history: entries.map(e => ({ id: String(e.id), [key[e.type]]: [record(e)] })) };
       }
-      case 'drafts': return { drafts: [] };
+      case 'drafts': {
+        if (id) {
+          const messageId = drafts.get(decodeURIComponent(id));
+          const message = messageId ? found(messageId) : undefined;
+          if (!message) throw new GoogleApiError('not-found');
+          return { id: decodeURIComponent(id), message: render(message, full) };
+        }
+        const rows = [...drafts].flatMap(([draftId, messageId]) => {
+          const message = found(messageId);
+          return message ? [{ id: draftId, message: { id: message.id, threadId: message.threadId }, at: message.at }] : [];
+        }).sort((a, b) => b.at - a.at);
+        const start = Number(url.searchParams.get('pageToken') ?? 0);
+        const size = Number(url.searchParams.get('maxResults') ?? 100);
+        const page = rows.slice(start, start + size).map(({ id, message }) => ({ id, message }));
+        // Gmail leaves out an empty list.
+        return { ...(page.length ? { drafts: page } : {}), ...(start + size < rows.length ? { nextPageToken: String(start + size) } : {}) };
+      }
       default: throw new GoogleApiError('not-found');
     }
   });
@@ -138,6 +165,15 @@ export function fakeGmail(initial = 'owner@example.org') {
       }
     },
     drop(threadId: string) { threads.delete(threadId); bump('messagesDeleted', threadId); },
+    /** Saves a draft in the provider app: a new message replaces the old one under the same draft id. */
+    draft(draftId: string, threadId: string, patch: Partial<FakeMessage> = {}): FakeMessage {
+      const old = drafts.get(draftId);
+      const message = this.send(threadId, { labels: ['DRAFT'], from: email, to: 'friend@example.org', ...patch });
+      drafts.set(draftId, message.id);
+      if (old) dropMessage(old);
+      return message;
+    },
+    discard(draftId: string) { dropMessage(drafts.get(draftId)!); drafts.delete(draftId); },
     /** The next history read fails the way Gmail answers an expired start id. */
     expireHistory(on = true) { expired = on; },
     fail(make: (() => unknown) | undefined) { failure = make; },

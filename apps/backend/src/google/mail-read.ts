@@ -174,6 +174,21 @@ async function touchedSince(box: Mailbox, start: string) {
   return undefined;
 }
 /**
+ * Whether a draft may have been saved, discarded or sent since `start`. Gmail keeps no labels for a deleted message, so
+ * any deletion counts; other mail that leaves drafts alone does not. More history than is read counts too.
+ */
+export async function draftsChangedSince(box: Mailbox, start: string) {
+  const params = new URLSearchParams({ startHistoryId:start, maxResults:'500' });
+  for (let page = 0; page < 8; page++) {
+    const result = await box.call('/history?' + params, { maxResponseBytes: 5 * MiB });
+    const touched = touchedLabels(result.history);
+    if (!touched || touched.has('DRAFT') || historyRecords.parse(result.history).some(r => r.messagesDeleted.length)) return true;
+    if (typeof result.nextPageToken !== 'string') return false;
+    params.set('pageToken',result.nextPageToken);
+  }
+  return true;
+}
+/**
  * Folder counts are read from Gmail on every call. The owner's labels, which can be many, are kept per mailbox and read
  * again only when Gmail's history names them, so a refresh costs a few calls however many labels exist.
  */

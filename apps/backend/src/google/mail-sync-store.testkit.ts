@@ -41,6 +41,27 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect(await store.state(a)).toMatchObject({ historyId: '42', seq: 1 });
     });
 
+    it('counts draft invalidations and keeps the count across other state writes', async () => {
+      const { store, a } = await ready();
+      expect((await store.state(a))!.draftsRequested).toBe(0);
+      await Promise.all([store.invalidateDrafts(a), store.invalidateDrafts(a)]);
+      const streams = { ...freshState().streams, drafts: { pageToken: null, done: true, count: 0, partial: false, listed: 2 } };
+      expect(await store.patch(a, { streams, historyId: '7' })).toMatchObject({ draftsRequested: 2, streams: { drafts: { listed: 2 } } });
+      await store.invalidateDrafts(a);
+      expect((await store.state(a))!.draftsRequested).toBe(3);
+    });
+
+    it('stores draft details added to a message without a new revision', async () => {
+      const { store, a } = await ready();
+      const thread = mirrorThread('t1', 1000);
+      await store.put(a, thread, 1);
+      await store.replaceDrafts(a, [{ draftId: 's:-1', messageId: 't1-m1', threadId: 't1' }]);
+      expect((await store.drafts(a, 10)).items).toEqual([]);
+      thread.messages[0]!.draft = { ...thread.summary, draftId: undefined } as MailThread;
+      await store.put(a, thread, 1);
+      expect((await store.drafts(a, 10)).items.map(d => d.draftId)).toEqual(['s:-1']);
+    });
+
     it('lists newest first with a stable cursor across equal times, and filters by label, text and attachment', async () => {
       const { store, a } = await ready();
       for (let i = 0; i < 7; i++) await store.put(a, mirrorThread(`t${i}`, i < 4 ? 5000 : 1000 * i, { labels: i % 2 ? ['INBOX', 'UNREAD'] : ['INBOX'], subject: i === 6 ? 'Invoice for March' : `Note ${i}`,

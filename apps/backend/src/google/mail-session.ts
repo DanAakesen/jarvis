@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mailIdSchema, type MailStatus } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailStatus } from '@jarvis/contracts';
 import { GoogleApiError, type GmailSession, type GoogleApiClient } from './api-client.js';
 
 export const undoSeconds = 10;
@@ -46,6 +46,8 @@ export function fault(error: unknown) {
 }
 export const digest = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 export const opaque = (value: unknown) => mailIdSchema.parse(value);
+export const opaqueDraft = (value: unknown) => mailDraftIdSchema.parse(value);
+export const draftPath = (draftId: string) => '/drafts/' + encodeURIComponent(opaqueDraft(draftId));
 export function cursor(scope: string, value: string) {
   return Buffer.from(JSON.stringify([scope, value])).toString('base64url');
 }
