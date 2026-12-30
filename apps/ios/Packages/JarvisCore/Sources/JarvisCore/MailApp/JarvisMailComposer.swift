@@ -1,6 +1,15 @@
 import Foundation
 import Observation
 
+/// What the editor showed when Dan opened a picker. It goes back with what he picked, so a removal that arrives while
+/// he picks is not recreated, and the file reaches only the compose it was picked for.
+public struct JarvisMailAttachChoice: Sendable, Equatable {
+    let composer: UUID
+    let removals: Int
+    /// The removal was on screen with no files lost, so attaching makes a new draft.
+    let recreates: Bool
+}
+
 /// One message Dan is writing. It is saved as a Gmail draft as he types, and sent only from the review of an exact
 /// saved revision.
 @MainActor @Observable public final class JarvisMailComposer: Identifiable {
@@ -323,19 +332,28 @@ import Observation
         return false
     }
 
-    public func attach(name: String, mimeType: String, data: Data) async {
+    /// Read when a picker opens.
+    public func attachChoice() -> JarvisMailAttachChoice {
+        JarvisMailAttachChoice(composer: id, removals: removals, recreates: isRemoved && lostFiles.isEmpty)
+    }
+
+    public func attach(name: String, mimeType: String, data: Data, choice: JarvisMailAttachChoice) async {
+        guard choice.composer == id else { return }
         guard data.count <= 10 * 1024 * 1024 else {
             error = "\(name) is larger than 10 MB."
             return
         }
         uploading += 1
         defer { uploading -= 1 }
-        let hadDraft = draftId != nil
-        // A removal already on screen, with no files lost, is recreated by attaching, as by Review.
-        let press = isRemoved && lostFiles.isEmpty ? removals : nil
+        // Only a removal on screen when the picker opened is recreated; one found since is named as lost.
+        let press = choice.recreates && isRemoved && lostFiles.isEmpty ? choice.removals : nil
         // Saving first waits for a read or save under way, so a conflict or removal is known before adding.
         guard await save(force: true, press: press) else {
-            if hadDraft && draftId == nil { leftBehind(name) } else if press == nil && holdNote != nil { sayReviewFirst() }
+            if removals != choice.removals {
+                leftBehind(name)
+            } else if press == nil && holdNote != nil {
+                sayReviewFirst()
+            }
             return
         }
         do {
