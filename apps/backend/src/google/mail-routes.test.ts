@@ -9,7 +9,7 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
+import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, sameReading, threadRevision } from './mail-mime.js';
 import { createQuota } from './mail-throttle.js';
 import { actions, changes, matchesView, summarize } from './mail-read.js';
 import { gmailMessageContent } from './message-content.js';
@@ -699,6 +699,8 @@ describe('owner Mail', () => {
     ['another letter case','Code AbC','Code abc'],
     ['a space inside a number','Pay 1 500','Pay 1500'],
     ['a list mark where there is no list','- 500','500'],
+    ['a bullet in place of a minus','• 500 DKK','- 500 DKK'],
+    ['a star in place of a minus','* 500 DKK','- 500 DKK'],
   ])('writes nothing when the two readings differ by %s',async (_name,plain,shown) => {
     const sent = await gmailKeeping(plainDraft);
     const refused = await sent.save({text:plain,html:'<div>' + shown + '</div>'});
@@ -717,6 +719,73 @@ describe('owner Mail', () => {
     const list = await gmailKeeping(htmlDraft('<ul><li>one</li></ul><div>500</div>','- one\n- 500'));
     expect((await list.save({text:'- one\n- 500\nThanks'})).statusCode).toBe(400);
     expect(list.puts()).toBe(0);
+    const html = '<ul><li>one</li></ul><div>- 500 DKK</div>';
+    const other = await gmailKeeping(htmlDraft(html,'- one\n• 500 DKK'));
+    expect((await other.save({text:'- one\n• 500 DKK\nThanks'})).statusCode).toBe(400);
+    expect((await (await gmailKeeping(plainDraft)).save({text:'- one\n* 500 DKK',html})).statusCode).toBe(400);
+    expect(other.puts()).toBe(0);
+    expect((await (await gmailKeeping(htmlDraft(html,'• one\n- 500 DKK'))).save({text:'• one\n- 500 DKK\nThanks'})).statusCode).toBe(200);
+  });
+  // A reply as the Gmail app stores it: wrapped and blank quoted lines, a quoted list and a quote within the quote.
+  const replyHtml = ['<div dir="ltr">Sure, see you Friday.</div><br><div class="gmail_quote">',
+    '<div dir="ltr" class="gmail_attr">On Tue, 30 Dec 2026 at 22:00, Friend &lt;<a href="mailto:friend@example.org">friend@example.org</a>&gt; wrote:<br></div>',
+    '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">',
+    '<div dir="ltr">Hi Dan, the balance is -500 DKK and it is due before the end of the week, so please do not wait.<div><br></div>',
+    '<div>Items:</div><ul><li>Rent</li><li>Power &gt; 5 kWh, see <a href="https://example.org/a-b">https://example.org/a-b</a></li></ul>',
+    '<ol><li>Pay</li></ol></div><blockquote class="gmail_quote"><div>Earlier: 12 500</div></blockquote></blockquote></div>'].join('');
+  const replyPlain = ['Sure, see you Friday.','','On Tue, 30 Dec 2026 at 22:00, Friend <friend@example.org>','wrote:','',
+    '> Hi Dan, the balance is -500 DKK and it is due before the end of the','> week, so please do not wait.','>','> Items:',
+    '>    - Rent','>    - Power > 5 kWh, see https://example.org/a-b','> 1. Pay','>',
+    '>> Earlier: 12 500','>',''].join('\r\n');
+  it('edits a quoted Gmail reply from either client and keeps its quote, list, amounts and links on reopening',async () => {
+    const phone = await gmailKeeping(htmlDraft(replyHtml,replyPlain));
+    const typed = replyPlain.replace('see you Friday','see you Saturday');
+    expect((await phone.save({text:typed})).statusCode).toBe(200);
+    expect((await phone.read()).text).toBe(typed);
+    const desk = await gmailKeeping(htmlDraft(replyHtml,replyPlain));
+    const opened = await desk.read();
+    const saved = await desk.save(windowsPatch(opened.html.replace('see you Friday','see you Saturday')));
+    expect(saved.statusCode,saved.body).toBe(200);
+    const written = ['Sure, see you Saturday.','','On Tue, 30 Dec 2026 at 22:00, Friend <friend@example.org> wrote:',
+      '> Hi Dan, the balance is -500 DKK and it is due before the end of the week, so please do not wait.','> ','> Items:',
+      '> - Rent','> - Power > 5 kWh, see https://example.org/a-b','> 1. Pay','> > Earlier: 12 500'].join('\n');
+    expect(desk.alternatives()['text/plain']).toBe(written);
+    expect((await desk.read()).text).toBe(written);
+    // The saved draft stays editable from both clients.
+    expect((await desk.save(windowsPatch((await desk.read()).html + '<div>Bye</div>'))).statusCode).toBe(200);
+    expect((await desk.save({text:(await desk.read()).text + '\nDan'})).statusCode).toBe(200);
+    expect(desk.alternatives()['text/plain']).toBe(written + '\nBye\nDan');
+  });
+  it('marks the quotes and lists of a draft that has only HTML, so an edit does not unquote them',async () => {
+    const gmail = await gmailKeeping(htmlDraft('<div>Yes</div><blockquote><ol start="1"><li>Pay -500</li></ol></blockquote>',''));
+    expect((await gmail.read()).text).toBe('Yes\n> 1. Pay -500');
+    expect((await gmail.save({text:'Yes please\n> 1. Pay -500'})).statusCode).toBe(200);
+    expect((await gmail.read()).text).toBe('Yes please\n> 1. Pay -500');
+  });
+  it.each([
+    '<blockquote><br></blockquote><div>&gt; 500</div>',
+    '<blockquote><div>-500</div><br></blockquote><div>&gt; &gt;</div>',
+    '<ul><li>\u200b</li><li><b>*b*</b> <br></li></ul>',
+    '<ol><li><ul><li>\u200b</li></ul><b>500</b></li></ol>',
+  ])('reads back the plain text it writes for %s',(html) => {
+    const rich = inertHtml(html);
+    expect(sameReading(rich,rich.plain())).toBe(true);
+  });
+  it.each([
+    ['a changed amount',(plain: string) => plain.replace('-500','500')],
+    ['a dropped quoted line',(plain: string) => plain.replace('> week, so please do not wait.\r\n','')],
+    ['a dropped comparison sign',(plain: string) => plain.replace('Power > 5','Power 5')],
+    ['a quote mark on words that are not quoted',(plain: string) => plain.replace('Sure,','> Sure,')],
+    ['quoted words written as not quoted',(plain: string) => plain.replace('> week','week')],
+    ['a shallower nested quote',(plain: string) => plain.replace('>> Earlier','> Earlier')],
+    ['another list number',(plain: string) => plain.replace('> 1. Pay','> 2. Pay')],
+    ['another address',(plain: string) => plain.replace('/a-b','/a/b')],
+  ])('writes nothing over a quoted reply whose readings differ by %s',async (_name,change) => {
+    const gmail = await gmailKeeping(htmlDraft(replyHtml,change(replyPlain)));
+    for (const patch of [{text:change(replyPlain) + 'Thanks'},windowsPatch(replyHtml.replace('Friday','Saturday'))]) {
+      expect((await gmail.save(patch)).statusCode).toBe(400);
+    }
+    expect(gmail.puts()).toBe(0);
   });
   it.each([
     ['<div>Balance -500 DKK, 1,5 % &amp; €20 (a/b)</div>','Balance -500 DKK, 1,5 % & €20 (a/b)'],

@@ -98,14 +98,14 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   const raw = gmailMessage.parse(value.message);
   // Another mail app discards a draft by moving it to the Bin. It is gone here too, and nothing may save over it or send it.
   check(!raw.labelIds.includes('TRASH'),404,'missing');
-  const html: string[] = [];
-  const mail = await readMessage(box,raw,html);
+  const stored = { html: [] as string[], plain: '' };
+  const mail = await readMessage(box,raw,stored);
   // Saving would overwrite the Gmail draft with the part that could be read.
   if (mail.contentGap) throw new UnreadableDraft(mail.contentGap);
-  // A plain part can be blank while the HTML beside it has the words.
-  const words = mail.html && blank(mail.text) ? inertHtml(mail.html).text : '';
-  const text = blank(words) ? mail.text : words;
-  if (blank(text) && holdsUnlistedContent(raw,html)) throw new OpenInGmail();
+  // A plain part can be blank while the HTML beside it has the words. Their quote and list marks must survive an edit.
+  const derived = mail.html && blank(stored.plain) ? inertHtml(stored.html.join('\n')).plain() : '';
+  const text = blank(derived) ? mail.text : derived;
+  if (blank(text) && holdsUnlistedContent(raw,stored.html)) throw new OpenInGmail();
   const revision = digest('draft',draftId,mail.revision);
   check(expected === undefined || revision === expected);
   const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
@@ -115,7 +115,7 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   const draft = mailDraftSchema.parse({ ...meta, draftId, revision, to:mail.to, cc:mail.cc,
     mailSelection:{accountId:box.accountId,threadId:mail.threadId,messageId:mail.messageId,revision:mail.revision},
     ...(invalid ? {recipientReviewRequired:true} : {}), bcc, subject:mail.subject, text, html:mail.html, attachments:mail.attachments });
-  return { draft, raw, refs, html };
+  return { draft, raw, refs, html: stored.html };
 }
 
 /** The draft's stored MIME, proven to be the message that was just checked. */
@@ -183,8 +183,8 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       check(!losesLink([patch.html],rich!),400,'write_the_link_address_in_the_text');
       check(patch.text === undefined || sameReading(rich!,patch.text,true),400,'plain_text_differs_from_formatted_text');
     }
-    // Both alternatives then come from the HTML: the client's own reading may join blocks.
-    const words = patch.html ? rich!.text.replaceAll('\u00a0',' ') : patch.text ?? base.text ?? '';
+    // Both alternatives then come from the HTML: the client's own reading may join blocks and drop quote and list marks.
+    const words = patch.html ? rich!.plain().replaceAll('\u00a0',' ') : patch.text ?? base.text ?? '';
     const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
       to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
       text:words, html:rich?.html, attachments:files.map(f => f.attachment) });

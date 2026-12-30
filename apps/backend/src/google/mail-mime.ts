@@ -27,8 +27,10 @@ export function inertHtml(input: string) {
   const html: string[] = [];
   let text = '';
   const anchors: { href: string; start: number; end: number }[] = [];
-  // Where a mail app writes marks into plain text for structure the HTML shows itself: -1 and 2 for bold, 0 quotes, 1 lists.
-  const marks: { at: number; order: number; mark: string }[] = [];
+  // The structure a mail app marks in plain text: quoted stretches, list items with their mark and bold words.
+  const quotes: { start: number; end: number }[] = [];
+  const items: { start: number; end: number; mark: string }[] = [];
+  const bolds: { start: number; end: number }[] = [];
   const numbers = new Map<object, number>();
   const newLine = () => { if (text && !text.endsWith('\n')) text += '\n'; };
   function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
@@ -49,22 +51,26 @@ export function inertHtml(input: string) {
     else if (block) newLine();
     if (kept) html.push('<' + kept + '>');
     const start = text.length;
+    let item: typeof items[number] | undefined;
     if (tag === 'li') {
       const list = element!.parentNode as DefaultTreeAdapterMap['element'];
-      let mark = '- ';
+      let mark = '-';
       if (list.tagName === 'ol') {
         const number = numbers.get(list) ?? Number(list.attrs.find(a => a.name === 'start')?.value ?? 1);
         numbers.set(list, number + 1);
-        mark = number + '. ';
+        mark = number + '.';
       }
-      marks.push({ at: start, order: 1, mark });
+      items.push(item = { start, end: start, mark });
     }
     if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
     if (kept && kept !== 'br' && kept !== 'hr') html.push('</' + kept + '>');
-    if (tag === 'blockquote') {
-      for (let line = start; line < text.length; line = text.indexOf('\n', line) + 1 || text.length) marks.push({ at: line, order: 0, mark: '> ' });
+    // An item with nothing to read has no mark.
+    if (item) item.end = text.slice(start).replace(unseen, ' ').trim() ? text.length : start;
+    if (tag === 'blockquote') quotes.push({ start, end: text.length });
+    if (tag === 'b' || tag === 'strong') {
+      const inner = text.slice(start).replace(unseen, ' ');
+      if (inner.trim()) bolds.push({ start: start + inner.length - inner.trimStart().length, end: start + inner.trimEnd().length });
     }
-    if ((tag === 'b' || tag === 'strong') && text.length > start) marks.push({ at: start, order: 2, mark: '*' }, { at: text.length, order: -1, mark: '*' });
     const href = tag === 'a' ? element!.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
     if (href && !href.startsWith('#')) anchors.push({ href, start, end: text.length });
     if (block && tag !== 'br') newLine();
@@ -75,16 +81,47 @@ export function inertHtml(input: string) {
     const shown = inner.trim();
     return { href, shown, alone: !!shown && standsAlone(text, start + inner.length - inner.trimStart().length, shown.length) };
   });
-  // The words as plain text may hold them: bare, with quote and list marks, with bold marks and with both.
-  const readings = () => [[], [0, 1], [-1, 2], [-1, 0, 1, 2]].map(orders => {
+  /** Each word with how deeply it is quoted, the mark of the list item it begins and whether bold begins or ends at it. */
+  const words = () => {
+    const opens = new Set(bolds.map(b => b.start)), closes = new Set(bolds.map(b => b.end));
+    const steps = quotes.flatMap(q => [[q.start, 1], [q.end, -1]] as const).sort((a, b) => a[0] - b[0]);
+    const found: { word: string; depth: number; mark: string | undefined; opens: boolean; closes: boolean }[] = [];
+    let step = 0, depth = 0, item = 0, mark: string | undefined;
+    for (const match of text.matchAll(/\S+/gu)) {
+      while (step < steps.length && steps[step]![0] <= match.index) depth += steps[step++]![1];
+      for (; item < items.length && items[item]!.start <= match.index; item++) if (match.index < items[item]!.end) mark = items[item]!.mark;
+      const word = match[0].replace(unseen, '');
+      if (!word) continue;
+      const visible = match[0].replace(unseen, ' ');
+      found.push({ word, depth, mark, opens: opens.has(match.index + visible.length - visible.trimStart().length),
+        closes: closes.has(match.index + visible.trimEnd().length) });
+      mark = undefined;
+    }
+    return found;
+  };
+  /** The plain alternative of a rebuilt draft: the words, with the marks that keep quoted lines and list items apart. */
+  const plain = () => {
+    const inserts: { at: number; order: number; mark: string }[] = [];
+    for (const { start, end } of quotes) {
+      // Blank lines that end a quote are left unmarked: a lone mark there could read back as a `>` after the quote.
+      const last = start + text.slice(start, end).replace(unseen, ' ').trimEnd().length;
+      for (let line = start; line < last; line = text.indexOf('\n', line) + 1 || last) inserts.push({ at: line, order: 0, mark: '> ' });
+    }
+    // Items that begin at the same word share one mark, the innermost one.
+    const listed = new Map<number, string>();
+    for (const { start, end, mark } of items) {
+      const first = text.slice(start, end).replace(unseen, ' ').search(/\S/u);
+      if (first >= 0) listed.set(start + first, mark + ' ');
+    }
+    for (const [at, mark] of listed) inserts.push({ at, order: 1, mark });
     let out = '', from = 0;
-    for (const { at, mark } of marks.filter(m => orders.includes(m.order)).sort((a, b) => a.at - b.at || a.order - b.order)) {
+    for (const { at, mark } of inserts.sort((a, b) => a.at - b.at || a.order - b.order)) {
       out += text.slice(from, at) + mark;
       from = at;
     }
-    return out + text.slice(from);
-  });
-  return { html: html.join(''), text: text.trim(), links, readings };
+    return (out + text.slice(from)).trim();
+  };
+  return { html: html.join(''), text: text.trim(), links, words, plain };
 }
 
 export interface Part {
@@ -245,10 +282,10 @@ export async function decodeBodies(box: Mailbox, raw: RawMessage, bodies: Part[]
  * One message, with every body part proven complete before it is shown. A part that fails is never passed on as text:
  * the same message's other format is used when it is whole (multipart/alternative), and what cannot be recovered is
  * named in `contentGap`. Sender, recipients, subject, date and attachments always survive. Only damage becomes a gap;
- * a throttle or an unavailable Gmail still rejects so the caller can wait or retry. `verifiedHtml` receives the source of
- * the HTML parts proven whole, so a caller never has to read them a second time.
+ * a throttle or an unavailable Gmail still rejects so the caller can wait or retry. `verified` receives the source of
+ * the HTML parts proven whole and the text the plain parts themselves held, so a caller never has to read them again.
  */
-export async function readMessage(box: Mailbox, raw: RawMessage, verifiedHtml?: string[]): Promise<MailMessage> {
+export async function readMessage(box: Mailbox, raw: RawMessage, verified?: { html: string[]; plain: string }): Promise<MailMessage> {
   const head = envelope(raw, box);
   const unreadable = (reason: GapReason): MailMessage => ({ ...head, text: '', attachments: [],
     contentGap: { status: 'unavailable', parts: [{ part: 'text', reason }] } });
@@ -265,8 +302,9 @@ export async function readMessage(box: Mailbox, raw: RawMessage, verifiedHtml?: 
   const { decoded, failed } = await decodeBodies(box, raw, bodies);
   const whole = (kind: 'text' | 'html') => !failed.some(f => f.kind === kind);
   const content = (kind: 'text' | 'html') => whole(kind) ? bodies.filter(p => kindOf(p) === kind).map(p => decoded.get(p)!) : [];
+  // Only the two parts that were proven while reading; a second, unproven read could lose text.
   const html = content('html');
-  verifiedHtml?.push(...html);
+  verified?.html.push(...html);
   let rich: ReturnType<typeof inertHtml> | undefined;
   // HTML too complex to rebuild still has its words, read in one pass without its layout.
   let unformatted = '';
@@ -278,6 +316,7 @@ export async function readMessage(box: Mailbox, raw: RawMessage, verifiedHtml?: 
     for (const part of bodies.filter(p => kindOf(p) === 'html')) failed.push({ part, kind: 'html', reason });
   }
   const plain = content('text').join('\n');
+  if (verified) verified.plain = plain;
   const text = plain || rich?.text || unformatted;
   // A failed part is covered when the same alternative holds a verified part of the other format, that format is shown whole
   // and it actually carries content: an empty alternative proves nothing about what the damaged part said. HTML that is
@@ -366,14 +405,56 @@ function sameWords(exact: string, plain: string, joined: boolean) {
   }
   return at === words.length;
 }
+type Words = ReturnType<ReturnType<typeof inertHtml>['words']>;
+/** Whether `written` is the mark of a list item: a bullet, or the item's own number. */
+const isMark = (written: string, mark: string) => mark === '-' ? /^[-*•]$/u.test(written) : written === mark || written === mark.slice(0,-1) + ')';
 /**
- * Whether `plain` says what this HTML says, with or without the marks mail apps write for quotes, lists and bold. Such a
- * list mark may be `*` or `•`, and a quote in a quote `>>`.
+ * Whether `plain`, line by line, writes these words with the marks a mail app writes for their structure: as many quote
+ * marks as a line's words are quoted deep, a list item's mark only before its first word and asterisks only around bold
+ * words. A line of only quote marks is a blank quoted line. Every other sign counts as written.
+ */
+function sameStructure(words: Words, plain: string) {
+  let at = 0, bold = false;
+  for (const raw of plain.replace(unseen,'').split('\n')) {
+    let line = raw.trim();
+    const depth = words[at]?.depth ?? 0;
+    if (!line) continue;
+    if (/^(?:>\s*)+$/u.test(line)) {
+      const marks = line.split('>').length - 1;
+      // With more marks than the next word is quoted deep, a `>` of its own makes the line that word, not a blank one.
+      if (marks <= Math.max(depth,words[at - 1]?.depth ?? 0) && !(marks > depth && words[at]?.word.startsWith('>'))) continue;
+    }
+    for (let quoted = 0; quoted < depth; quoted++) {
+      if (!line.startsWith('>')) return false;
+      line = line.slice(1).trimStart();
+    }
+    const written = line.split(/\s+/u).filter(Boolean);
+    for (let i = 0; i < written.length; i++) {
+      const next = words[at];
+      if (!next || next.depth !== depth) return false;
+      let word = written[i]!;
+      // What follows tells a list mark from the same sign among the item's own words. It may still carry its bold mark.
+      const after = written[1];
+      if (!i && next.mark && isMark(word,next.mark) &&
+        (after === next.word || (next.opens && after?.replace(/^\*|\*$/gu,'') === next.word))) continue;
+      if (next.opens && word !== next.word && word.startsWith('*')) { bold = true; word = word.slice(1); }
+      if (bold && next.closes) {
+        if (!word.endsWith('*')) return false;
+        bold = false;
+        word = word.slice(0,-1);
+      }
+      if (word !== next.word) return false;
+      at++;
+    }
+  }
+  return at === words.length && !bold;
+}
+/**
+ * Whether `plain` says what this HTML says, as bare words or with the structure marked. `joined` is for a client's own
+ * reading of the HTML it sends, which may run separate lines together.
  */
 export function sameReading(rich: ReturnType<typeof inertHtml>, plain: string, joined = false) {
-  const [bare, ...marked] = rich.readings();
-  const listed = plain.replace(/^>{2,}/gmu,quote => [...quote].join(' ')).replace(/^([> \t]*)[*•](?=[ \t])/gmu,'$1-');
-  return sameWords(bare!,plain,joined) || marked.some(reading => sameWords(reading,listed,joined));
+  return sameWords(rich.text,plain,joined) || sameStructure(rich.words(),plain);
 }
 /** How often each address can be read on its own in a text. */
 function addressesIn(text: string) {
