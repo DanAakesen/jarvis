@@ -235,12 +235,12 @@ public final class JarvisHomeBriefingStore {
 
     // MARK: Saved copy
 
-    static let copyKey = "home.briefing.copy.v1"
-    private struct SavedCopy: Codable {
-        var account: String
-        var readAt: Date
-        var items: [JarvisHomeBriefingItem]
-    }
+    /// The one entry of `copies`, under the sign-in's own folder.
+    nonisolated static let copyKey = "homeBriefing"
+    /// The last answer's text. A storage of its own: forgetting removes everything in it, whoever it was for.
+    @ObservationIgnored private let copies: (any JarvisCacheStorage)?
+    /// Its reads, writes and removals run one after the other, so a late write never brings back what was forgotten.
+    @ObservationIgnored private var copyWork: Task<Void, Never>?
 
     // MARK: Visit
 
@@ -254,11 +254,13 @@ public final class JarvisHomeBriefingStore {
     public init(
         now: @escaping @Sendable () -> Date = { Date() },
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { try await Task.sleep(for: .seconds($0)) },
-        defaults: UserDefaults? = nil
+        defaults: UserDefaults? = nil,
+        copies: (any JarvisCacheStorage)? = nil
     ) {
         self.now = now
         self.sleep = sleep
         self.defaults = defaults
+        self.copies = copies
     }
 
     // MARK: Derived
@@ -321,32 +323,59 @@ public final class JarvisHomeBriefingStore {
         }
     }
 
-    /// Shows this sign-in's last answer while the first read runs: only a recent one, and only messages that are still
-    /// true and not marked seen. `server` stays unknown and no follow-up is offered until the server answers.
+    /// Shows this sign-in's last answer while the first read runs, without holding that read or this call. Only a recent
+    /// one comes back, and only messages that are still true and not marked seen.
     private func restoreCopy() {
-        guard let data = defaults?.data(forKey: Self.copyKey),
-              let saved = try? JSONDecoder().decode(SavedCopy.self, from: data), saved.account == account else { return }
-        let age = now().timeIntervalSince(saved.readAt)
+        guard let account else { return }
+        let current = session
+        queueCopy { [weak self] copies in
+            guard let entry = await copies.read(account: account, key: Self.copyKey) else { return }
+            await self?.restore(entry, session: current)
+        }
+    }
+
+    /// `server` stays unknown and no follow-up is offered until the server answers. An answer that arrived first, or a
+    /// sign-out meanwhile, makes the copy history.
+    private func restore(_ entry: JarvisCacheEntry, session read: UUID) {
+        guard read == session, readAt == nil, items.isEmpty,
+              let saved = try? JSONDecoder().decode([JarvisHomeBriefingItem].self, from: entry.data) else { return }
+        let age = now().timeIntervalSince(entry.fetchedAt)
         guard age >= 0, age < JarvisWidgetPolicy.staleAfter(.briefing) else { return }
-        let live = saved.items.filter {
+        let live = saved.filter {
             $0.expiresAt > now() && $0.seen != true && !confirmedSeen.contains($0.ref) && !unsentSeen.contains($0.ref)
         }
         guard !live.isEmpty else { return }
         items = live
-        readAt = saved.readAt
+        readAt = entry.fetchedAt
         selectedID = live.first?.id
         isOutdated = true
         scheduleExpiry()
     }
 
     private func keepCopy() {
-        guard let account, let readAt, !items.isEmpty,
-              let data = try? JSONEncoder().encode(SavedCopy(account: account, readAt: readAt, items: items)) else {
-            defaults?.removeObject(forKey: Self.copyKey)
+        guard let account, let readAt, !items.isEmpty, let data = try? JSONEncoder().encode(items) else {
+            forgetCopy()
             return
         }
-        defaults?.set(data, forKey: Self.copyKey)
+        let entry = JarvisCacheEntry(data: data, fetchedAt: readAt, validator: nil)
+        queueCopy { await $0.write(entry, account: account, key: Self.copyKey) }
     }
+
+    private func forgetCopy() {
+        queueCopy { await $0.removeAll() }
+    }
+
+    private func queueCopy(_ work: @escaping @Sendable (any JarvisCacheStorage) async -> Void) {
+        guard let copies else { return }
+        let earlier = copyWork
+        copyWork = Task {
+            await earlier?.value
+            await work(copies)
+        }
+    }
+
+    /// Waits for the saved copy's reads and writes.
+    func settleCopies() async { await copyWork?.value }
 
     /// Dan signed out on this iPhone, or its session was revoked: nothing owed survives, also after a lapse. This is
     /// the only thing that discards it.
@@ -358,7 +387,7 @@ public final class JarvisHomeBriefingStore {
     /// The sign-in lapsed or is not there: everything shown goes, the saved copy with it, and the widget copy is
     /// cleared through `onChange`. What the owner marked seen waits out of sight for him to sign in again.
     public func disconnect() {
-        defaults?.removeObject(forKey: Self.copyKey)
+        forgetCopy()
         if let owed = defaults?.data(forKey: Self.seenKey) {
             defaults?.set(owed, forKey: Self.lapsedSeenKey)
             defaults?.removeObject(forKey: Self.seenKey)
@@ -521,7 +550,7 @@ public final class JarvisHomeBriefingStore {
             // The server answered, so receipts kept while it could not be reached go now.
             sendSeen()
         case .success(.olderServer):
-            defaults?.removeObject(forKey: Self.copyKey)
+            forgetCopy()
             items = []
             server = nil
             generatedAt = nil
