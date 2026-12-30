@@ -17,6 +17,7 @@ import { sharedRead } from '../core/shared-read.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
+import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { dayKey, localTimeLabel } from '../proactive/time.js';
 import { findingCategories, type FindingCategory, type ProactiveSettings, type SourceId } from '../proactive/types.js';
 
@@ -152,8 +153,8 @@ function newestAnswers(...known: (Answers | undefined)[]): Answers {
   return newest;
 }
 // Settings decide what may be remembered, so they are applied to answers read under earlier ones too.
-const permittedAnswers = (answers: Answers, settings: ProactiveSettings | null) => Object.fromEntries(Object.entries(answers)
-  .filter(([key]) => settings && homeHealthPermitted(settings, key.replace(':core', '') as HomeHealthComponent))) as Answers;
+const permittedAnswers = (answers: Answers, settings: ProactiveSettings) => Object.fromEntries(Object.entries(answers)
+  .filter(([key]) => homeHealthPermitted(settings, key.replace(':core', '') as HomeHealthComponent))) as Answers;
 const citedCores = (refIds: readonly string[], cores: Cores): Cores => Object.fromEntries(refIds.flatMap(id => {
   const core = id.startsWith(homeHealthRefPrefix) ? cores[homeHealthComponent(id)] : undefined;
   return core ? [[homeHealthComponent(id), core]] : [];
@@ -801,6 +802,13 @@ export function createHomeBriefing(options: Options) {
             !quoted(old) && !fresh.some(e => e.item.id === old.item.id || e.refIds[0] === ref || sameCard(e, old))));
           // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
           const entries = !slots.length ? shown : [...new Set(ranked)].slice(0, 7);
+          // All of this was judged under the attempt's settings, so judge it again if they changed, and write nothing blind.
+          const finalSettings = await boundedRead(publicationSignal, () => options.settings(publicationSignal)).catch(error => {
+            if (publicationSignal.aborted) return null;
+            throw error;
+          });
+          if (publicationSignal.aborted || !finalSettings) return 'skipped';
+          if (proactiveSettingsRevision(finalSettings) !== proactiveSettingsRevision(latest.settings)) continue;
           try {
             const kept: Document = { ...latest.state };
             delete kept.closed;
@@ -813,10 +821,9 @@ export function createHomeBriefing(options: Options) {
             const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
               .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && !retired(e, answers))
               .slice(-replacedHistory);
-            // Only what the settings still permit is newly remembered, checked last; earlier publications' records stay.
-            const permission = await boundedRead(publicationSignal, () => options.settings(publicationSignal));
+            // Answers read under earlier settings are newly remembered only where these still permit; stored ones stay.
             const remembered = newestAnswers(latest.state.answers,
-              permittedAnswers(newestAnswers(snap.known.answers, heard), permission));
+              permittedAnswers(newestAnswers(snap.known.answers, heard), finalSettings));
             if (await latest.save({ ...kept, entries, replaced, answers: remembered, assessmentId, generatedAt,
               basis: passed ? latest.state.basis! : basis, ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';

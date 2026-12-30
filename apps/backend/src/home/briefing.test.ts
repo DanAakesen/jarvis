@@ -1271,6 +1271,32 @@ describe('observed source text', () => {
       expect(await f.service.resolve(shown!, signal)).toBe('stale');
     });
 
+  // Settings change in the middle of the publication: after its settings are read, while it reads the stored document.
+  it.each([
+    ['narrow to work', { suggestionScope: 'work' as const }, 'superseded', []],
+    ['switch nutrition off', { sources: { nutrition: false } }, 'published', ['A walk would help']],
+    ['become unavailable', null, 'skipped', []],
+  ] as const)('judges the whole publication by the final settings when they %s', async (_case, change, outcome, written) => {
+    const f = await overlapping();
+    const assessment = await f.stage(figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps'),
+      figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories'));
+    const allowed = await f.proactive.settings.read();
+    let settings: ProactiveSettings | null = allowed;
+    f.proactive.settings.read = async () => settings!;
+    const read = f.store.read;
+    vi.spyOn(f.store, 'read').mockImplementationOnce(async signal => {
+      settings = change && { ...allowed, ...change,
+        sources: { ...allowed.sources, ...('sources' in change ? change.sources : {}) } };
+      return read(signal);
+    });
+    expect(await assessment.publish(signal)).toBe(outcome);
+    expect(f.stored()!.state.entries.map(e => e.item.headline)).toEqual(written);
+    expect(JSON.stringify(f.stored()!.state)).not.toContain('calories');
+    settings = allowed;
+    f.health.day = 'down';
+    expect((await f.items()).map(i => i.headline)).toEqual(written);
+  });
+
   it.each([
     ['nutrition switched off', { sources: { nutrition: false } }, ['burn', 'sleep', 'steps', 'week:health', 'workouts']],
     ['a work-only scope', { suggestionScope: 'work' as const }, []],
