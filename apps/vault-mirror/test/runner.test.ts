@@ -107,11 +107,16 @@ class World {
   private readonly history = new Map<number, { path: string; text: string | null; device: string }>();
   private queued: number[] = [];
 
+  /** A server that keeps the previous writer's device on a deletion. */
+  deleteKeepsDevice = false;
+
   constructor(private readonly root: string) {}
 
   save(path: string, text: string | null, device = 'phone'): void {
-    if (text === null) delete this.server[path];
-    else this.server[path] = text;
+    if (text === null) {
+      delete this.server[path];
+      if (this.deleteKeepsDevice) device = this.history.get(this.revisions.get(path)!)?.device ?? device;
+    } else this.server[path] = text;
     this.revisions.set(path, ++this.revision);
     this.history.set(this.revision, { path, text, device });
   }
@@ -1322,8 +1327,11 @@ describe('a save under an unconfirmed upload is put back', () => {
   const held = { ...stable, [plan]: common, [gone]: 'keep\n' };
 
   /** Jarvis's change lands without an acknowledgement, after another device saved while the upload was open. */
-  async function under(git: Files, others: () => [string, string | null][], reason = 'upload-failed' as const) {
+  async function under(
+    git: Files, others: () => [string, string | null][], reason = 'upload-failed' as const, keepDevice = false,
+  ) {
     const vault = await world();
+    vault.deleteKeepsDevice = keepDevice;
     await vault.seed({ disk: held, git, base: held });
     vault.failUpload = 'lose-ack';
     vault.uploadError = reason;
@@ -1334,6 +1342,78 @@ describe('a save under an unconfirmed upload is put back', () => {
     return vault;
   }
   const both = (vault: World, path: string) => [vault.server[path], vault.git.get(path)];
+  const deleted = (): Files => {
+    const git: Files = { ...held };
+    delete git[gone];
+    return git;
+  };
+
+  it('holds a save when the deletion over it does not show who made it', async () => {
+    const vault = await under(deleted(), () => [[gone, 'keep\n']], 'upload-failed', true);
+    for (let run = 0; run < 2; run++) {
+      expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', conflictPaths: [gone] });
+      expect(both(vault, gone)).toEqual([undefined, undefined]);
+    }
+    vault.save(gone, 'keep\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflictPaths: [] });
+    expect(vault.git.get(gone)).toBe('keep\n');
+  });
+
+  it('does not bring back a note deleted again after the save', async () => {
+    const vault = await under(deleted(), () => [[gone, 'keep\n']]);
+    vault.save(gone, 'again\n');
+    vault.save(gone, null);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [gone], writtenBack: 0 });
+    expect(both(vault, gone)).toEqual([undefined, undefined]);
+  });
+
+  it('lists nothing when both sides deleted the note', async () => {
+    const vault = await under(deleted(), () => [[gone, null]]);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [], pendingWriteBack: 0 });
+  });
+
+  it('commits a put-back the cap puts off to Git at once, and writes it to Obsidian next run', async () => {
+    const vault = await under(deleted(), () => [[gone, 'keep\n']]);
+    vault.git.set('Notes/A.md', 'a\n');
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({
+      conflictPaths: [gone], writtenBack: 1, pendingWriteBack: 1,
+    });
+    expect(both(vault, gone)).toEqual([undefined, 'keep\n']);
+    await vault.run();
+    expect(both(vault, gone)).toEqual(['keep\n', 'keep\n']);
+  });
+
+  it.each(['lose-ack', 'drop'] as const)('lists nothing for a deleted name created again (%s)', async failUpload => {
+    const vault = await world();
+    await vault.seed({ disk: held, git: held, base: held });
+    vault.save(made, 'first\n');
+    await vault.run();
+    vault.save(made, null);
+    await vault.run();
+    vault.git.set(made, 'from jarvis\n');
+    vault.failUpload = failUpload;
+    expect((await vault.run()).status).toMatchObject({ outcome: 'failed', conflictPaths: [] });
+    delete vault.failUpload;
+    for (let run = 0; run < 2; run++) {
+      expect((await vault.run()).status).toMatchObject({ conflictPaths: [], pendingWriteBack: 0 });
+    }
+    expect(both(vault, made)).toEqual(['from jarvis\n', 'from jarvis\n']);
+    vault.save(made, 'dan edits\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflictPaths: [] });
+    expect(vault.git.get(made)).toBe('dan edits\n');
+  });
+
+  it('takes no old deletion for a save under an earlier release\'s create', async () => {
+    const vault = await world();
+    const git = { ...held, [made]: 'from jarvis\n' };
+    await vault.seed({ disk: held, git, base: held, pending: { [made]: write('from jarvis\n') } });
+    vault.save(made, 'first\n');
+    vault.save(made, null);
+    await vault.releasedRun();
+    vault.save(made, 'from jarvis\n', DEVICE_NAME);
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [], pendingWriteBack: 0 });
+    expect(both(vault, made)).toEqual(['from jarvis\n', 'from jarvis\n']);
+  });
 
   it.each([
     ['the old text', common, common, 'upload-failed'],

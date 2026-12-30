@@ -36,7 +36,8 @@ export function findLateSaves(
     if (!record) continue;
     const save = latestChanges(changes.filter(change =>
       change.device !== DEVICE_NAME && change.uid > record.revision)).get(path);
-    if (!save) continue;
+    // A deletion under Jarvis's deletion loses nothing.
+    if (!save || save.deleted && pending.kind === 'delete') continue;
     late.set(path, {
       sent: pending.kind === 'write' ? pending.file.text : null, held: state.base[path]?.text ?? null, save,
     });
@@ -47,12 +48,13 @@ export function findLateSaves(
 export function judgeLateSave(entry: LateSave, now: ServerChange | undefined): 'settled' | 'restore' | 'listed' {
   if (!now) return 'listed';
   if (now.device !== DEVICE_NAME) {
-    // The CLI can record its own deletion under the previous device, so only a later deletion counts for one.
-    const newer = !now.deleted || entry.sent !== null || entry.save !== undefined && now.uid > entry.save.uid;
-    return newer ? 'settled' : 'listed';
+    // A deletion's device does not show who made it: Jarvis's own may carry the previous writer's. So it settles
+    // nothing about Jarvis's delete; only Obsidian saving the note again does.
+    return !now.deleted || entry.sent !== null ? 'settled' : 'listed';
   }
-  // A deletion is never repeated over Jarvis's write.
-  return entry.save && !entry.save.deleted && now.uid > entry.save.uid ? 'restore' : 'listed';
+  // A deletion is never repeated over Jarvis's write, and a deleted note returns only while Jarvis's delete stands.
+  return entry.save && !entry.save.deleted && now.uid > entry.save.uid && (entry.sent !== null || now.deleted)
+    ? 'restore' : 'listed';
 }
 
 /** The other save's text; undefined while it cannot be read from the server. */

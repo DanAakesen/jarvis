@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { contentHash, contentSize, normalizeContent, normalizePath, spellingsByIdentity } from '../engine/normalize.js';
-import type { LateSave } from './late-saves.js';
+import { latestChanges, type LateSave } from './late-saves.js';
 import { noteName } from './names.js';
 import type { MirrorState } from './state.js';
 import type { GitHubSnapshot, ServerChange } from './types.js';
@@ -101,7 +101,7 @@ export function serverCopies(
 
 /**
  * An earlier release saved pending changes without a record. The copy its last run saw stands in for one; a note the
- * server did not have then counts as saved since.
+ * server did not have then counts as saved since that note's last deletion.
  */
 export function recordEarlierPending(
   state: MirrorState,
@@ -109,12 +109,14 @@ export function recordEarlierPending(
   files: ReadonlyMap<string, string>,
   revisions: ReadonlyMap<string, number>,
   local: WorkspaceSnapshot,
+  changes: readonly ServerChange[],
 ): void {
   const known = serverCopies(files, revisions, local);
   const listed = new Set([...files.keys()].map(noteName));
+  const deletions = latestChanges(changes.filter(change => change.deleted));
   for (const [path, pending] of Object.entries(state.pendingWriteBack)) {
-    const seen = known.get(path) ??
-      (listed.has(noteName(path)) ? undefined : { revision: 0, name: null, heldBytes: null, heldText: null });
+    const seen = known.get(path) ?? (listed.has(noteName(path)) ? undefined :
+      { revision: deletions.get(path)?.uid ?? 0, name: null, heldBytes: null, heldText: null });
     if (!uploads.has(path) && seen) {
       uploads.set(path, { ...seen, change: pending.kind === 'write' ? pending.file.text : null });
     }

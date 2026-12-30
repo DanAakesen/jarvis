@@ -102,6 +102,7 @@ try {
           async serverFolders() { return []; },
           async serverRevisions() { return new Map(); },
           async serverCopies() { return new Map(); },
+          async serverChanges() { return []; },
           async sync(mode) {
             await assertPath();
             assert.equal(mode, 'pull-only');

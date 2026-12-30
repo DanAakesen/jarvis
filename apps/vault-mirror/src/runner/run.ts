@@ -536,14 +536,13 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     // The server record before this pull, to tell which changes the pull failed to apply.
     const previous = await obsidian.serverFiles().catch(() => undefined);
     const previousRevisions = previous && await obsidian.serverRevisions().catch(() => undefined);
+    // Read before the pull discards it: saves under an unconfirmed upload, and what was already deleted.
+    const unpulled = Object.keys(state.pendingWriteBack).length > 0 ? await obsidian.serverChanges() : [];
     if (previous && previousRevisions) {
       recordEarlierPending(state, uploads, previous, previousRevisions,
-        await snapshotWorkspace(workspace.workingCopy));
+        await snapshotWorkspace(workspace.workingCopy), unpulled);
     }
-    // Other saves under an unconfirmed upload are read before the pull discards the CLI's record of them.
-    if (Object.keys(state.pendingWriteBack).some(path => uploads.has(path))) {
-      findLateSaves(state, uploads, await obsidian.serverChanges(), late);
-    }
+    findLateSaves(state, uploads, unpulled, late);
     try { await obsidian.sync('pull-only', 'pull', assertLease); }
     catch (error) {
       if (error instanceof ObCommandError) throw new RunFailure(error.reason);
@@ -583,20 +582,18 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     const revisions = await obsidian.serverRevisions();
     const copies = serverCopies(held, revisions, before);
     const beforeText = new Map([...before.files].map(([path, file]) => [normalizePath(path), file.text]));
+    const changes = latestChanges(await obsidian.serverChanges());
     // A listed note whose other save can be read goes back over Jarvis's write.
     const saves = new Map<string, string>();
-    if (late.size > 0) {
-      const changes = latestChanges(await obsidian.serverChanges());
-      for (const [path, entry] of late) {
-        const verdict = judgeLateSave(entry, changes.get(path));
-        if (verdict === 'settled') late.delete(path);
-        else if (verdict === 'restore' && !collisions.has(path)) {
-          const text = await savedText(entry, obsidian, assertLease);
-          if (text === undefined) continue;
-          // Saved with the very text Jarvis sent, so nothing was lost.
-          if (entry.sent !== null && contentHash(text) === contentHash(entry.sent)) late.delete(path);
-          else saves.set(path, text);
-        }
+    for (const [path, entry] of late) {
+      const verdict = judgeLateSave(entry, changes.get(path));
+      if (verdict === 'settled') late.delete(path);
+      else if (verdict === 'restore' && !collisions.has(path)) {
+        const text = await savedText(entry, obsidian, assertLease);
+        if (text === undefined) continue;
+        // Saved with the very text Jarvis sent, so nothing was lost.
+        if (entry.sent !== null && contentHash(text) === contentHash(entry.sent)) late.delete(path);
+        else saves.set(path, text);
       }
     }
     const githubSnapshot = await github.snapshot(signal);
@@ -646,10 +643,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
       // A Git edit that cannot be merged with the later save, or removed the note since, loses to it.
       lost = [...kept].filter(([path, record]) => planned.resolved.includes(path) ||
         record.change !== null && gitText(snapshot, path) === undefined).map(([path]) => path);
-      // A restore the planner skipped or left for a later run is not committed; it stays listed.
+      // A restore the planner skipped is not committed and stays listed. One it only puts off goes to Git now, as the
+      // CLI's record it rests on may not outlive the next upload.
       const writable = new Set([...planned.unwritten, ...obActions(planned.actions).map(action => action.path)]);
       for (const path of restored.keys()) {
-        if (!writable.has(path) || planned.deferred.includes(path)) restored.delete(path);
+        if (!writable.has(path)) restored.delete(path);
       }
       restoring = [...restored.keys()];
       restoreActions = [...restored].flatMap(([path, text]): Action[] => {
@@ -745,8 +743,11 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
           state.pendingWriteBack[action.path] = pending;
           const copy = copies.get(action.path);
           const change = pending.kind === 'write' ? pending.file.text : null;
-          // A new note has no server copy to record; revision 0 lets a save made under the upload still be found.
-          uploads.set(action.path, { ...copy ?? { revision: 0, name: null, heldBytes: null, heldText: null }, change });
+          // A new note has no server copy to record. Its last deletion is the baseline for a save made under the upload.
+          uploads.set(action.path, {
+            ...copy ?? { revision: changes.get(action.path)?.uid ?? 0, name: null, heldBytes: null, heldText: null },
+            change,
+          });
         }
         if (writeBack() === 'on' && writesToObsidian.length > 0) {
           // Saved before anything changes: a run that dies mid-upload must still know what it sent.

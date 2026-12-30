@@ -213,7 +213,16 @@ it back, to Git and Obsidian, as an ordinary planned change, so guards, limits,
 screening and the name pause apply. Text Obsidian held before replaces Jarvis's
 write; other text is merged with Git, and Obsidian wins what cannot be merged.
 Jarvis's replaced text stays in Git history, and that run lists the note. A
-deletion is never repeated over Jarvis's write; the note stays listed.
+put-back that the per-run cap puts off is committed to Git at once and written
+to Obsidian by a later run.
+
+A deletion is never repeated over Jarvis's write, and a deletion both sides made
+lists nothing. The server, not the CLI, says which device a deletion came from,
+and the CLI records what it is told. So after Jarvis deleted a note, a deletion
+under another device may be Jarvis's own or a later one in Obsidian: the save is
+not put back, and the note stays listed, holding the CLI's record of the save,
+until Obsidian saves that note again. This also lists a note that really was
+saved and then deleted again in Obsidian.
 
 Otherwise the note is only listed: after a confirmed upload the CLI no longer
 holds the save. Nothing at all is recorded when the connection drops before the
