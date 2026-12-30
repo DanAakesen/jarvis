@@ -808,6 +808,43 @@ describe('drafts changed in the provider app', () => {
     expect(ids((await get('/mail/sync/threads?folder=drafts')).json())).toEqual([reply, solo]);
   });
 
+  it('keeps a surviving draft that a full refresh skipped between thread pages', async () => {
+    const { gmail, settle, refresh, get } = await setup({}, true, true).then(world =>
+      ({ ...world, get: (url: string) => world.app.inject({ url, headers }) }));
+    gmail.draft(solo, 'd-old', { text: 'Kept' });
+    gmail.fill(99);
+    gmail.draft(reply, 'd-new', { text: 'Discarded meanwhile' });
+    await settle();
+    let cut = false;
+    // Discarding the newest thread after the first page shifts the oldest one out of the second.
+    intercept(gmail, path => { if (!cut && path.startsWith('/threads?') && path.includes('pageToken=')) { cut = true; gmail.discard(reply); } });
+    await refresh();
+    expect(cut).toBe(true);
+    expect(mailSyncPageSchema.parse((await get('/mail/sync/threads?folder=drafts')).json()))
+      .toMatchObject({ items: [{ draftId: solo }], complete: true, stale: false });
+  });
+
+  it.each([
+    ['a draft saved again moved to the top', (gmail: ReturnType<typeof fakeGmail>) => { gmail.draft(reply, 't1', { text: 'Now the newest' }); }, [reply, solo]],
+    ['the first draft was discarded', (gmail: ReturnType<typeof fakeGmail>) => { gmail.discard(solo); }, [reply]],
+  ])('refuses a live page cursor once %s, checking only on a following page', async (_name, change, expected) => {
+    const { gmail, get } = await mailbox();
+    const page = (query: string) => get('/mail/threads?folder=drafts&' + query);
+    const lists = () => gmail.calls.filter(call => call === 'drafts').length;
+    gmail.reset();
+    const first = (await page('limit=1')).json();
+    expect(lists()).toBe(1);
+    const follow = () => page('limit=1&cursor=' + encodeURIComponent(first.nextCursor));
+    expect(ids((await follow()).json())).toEqual([reply]);
+    const followed = lists();
+    change(gmail);
+    const moved = await follow();
+    expect([moved.statusCode, moved.json().error ?? ids(moved.json())]).toEqual([409, 'stale_cursor']);
+    // A following page reads its own page and the one before it; a first page reads once.
+    expect(followed).toBe(3);
+    expect(ids((await page('limit=10')).json())).toEqual(expected);
+  });
+
   it('does not trust a mirror synced before the draft list was reconciled', async () => {
     const { store, mirrored } = await mailbox();
     // What the running service stores: listed, with no record of which changes the list covers.

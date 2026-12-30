@@ -485,7 +485,12 @@ export function createMailSync(options: MailSyncOptions) {
     // A refresh stops after the changes, so an out of date draft list is read here, in the same run.
     if (state.recentReady && !state.pending.length && !draftsRead(state) && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
     if (!state.pending.length && !nextStream(state) && now() <= deadline) {
-      if (state.recovering) await store.prune(account, state.sweep);
+      if (state.recovering) {
+        // Thread pages read while the mailbox changed can skip mail Gmail still has, so the drafts are checked again after pruning.
+        await store.invalidateDrafts(account);
+        await store.prune(account, state.sweep);
+        state = await step(box, account, state, 'drafts', ctx);
+      }
       if (state.stage !== 'idle' || !state.historyComplete || state.recovering) state = await store.patch(account, { stage: 'idle', historyComplete: true, recovering: false });
       if (ctx.changed > 0) await store.compact(account, changeKeep);
     }

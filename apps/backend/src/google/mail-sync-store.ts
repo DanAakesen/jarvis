@@ -182,9 +182,10 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
           `DELETE FROM dbo.mail_search WHERE account_id=@account AND thread_id=@thread;
            INSERT dbo.mail_search(account_id,kind,token,thread_id)
              SELECT DISTINCT @account,k,t,@thread FROM OPENJSON(@tokens) WITH (k char(1) '$.k', t nvarchar(64) '$.t')`);
-        // Only messages that are new or changed are rewritten; an unchanged message keeps its stored row.
-        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s') j
-           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state)`;
+        // Only messages that are new or changed (revision, place, body state or draft details) are rewritten; the rest keep their stored row.
+        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s', d nvarchar(max) '$.d' AS JSON) j
+           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state
+             AND ISNULL(j.d,N'') COLLATE Latin1_General_100_BIN2=ISNULL(m.draft_json,N'') COLLATE Latin1_General_100_BIN2)`;
         await request().input('messages', json, messages).query(
           `DELETE m FROM dbo.mail_messages m WHERE m.account_id=@account AND m.thread_id=@thread AND NOT ${same};
            INSERT dbo.mail_messages(account_id,message_id,thread_id,history_id,at_ms,position,body_state,message_json,draft_json)

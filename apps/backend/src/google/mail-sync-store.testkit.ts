@@ -51,6 +51,17 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect((await store.state(a))!.draftsRequested).toBe(3);
     });
 
+    it('stores draft details added to a message without a new revision', async () => {
+      const { store, a } = await ready();
+      const thread = mirrorThread('t1', 1000);
+      await store.put(a, thread, 1);
+      await store.replaceDrafts(a, [{ draftId: 's:-1', messageId: 't1-m1', threadId: 't1' }]);
+      expect((await store.drafts(a, 10)).items).toEqual([]);
+      thread.messages[0]!.draft = { ...thread.summary, draftId: undefined } as MailThread;
+      await store.put(a, thread, 1);
+      expect((await store.drafts(a, 10)).items.map(d => d.draftId)).toEqual(['s:-1']);
+    });
+
     it('lists newest first with a stable cursor across equal times, and filters by label, text and attachment', async () => {
       const { store, a } = await ready();
       for (let i = 0; i < 7; i++) await store.put(a, mirrorThread(`t${i}`, i < 4 ? 5000 : 1000 * i, { labels: i % 2 ? ['INBOX', 'UNREAD'] : ['INBOX'], subject: i === 6 ? 'Invoice for March' : `Note ${i}`,

@@ -122,6 +122,33 @@ describe('mail sync engine', () => {
     expect((await store.drafts(account, 10)).items).toMatchObject([{ messageId: saved.id }]);
   });
 
+  it('reads the drafts again after a full refresh pruned mail Gmail still has, also when a restart interrupted it', async () => {
+    const { gmail, store, sync, build, settle, clock } = setup();
+    gmail.draft('s:-1234567890123456789', 'd-old');
+    gmail.fill(99);
+    gmail.draft('s:1234567890123456789', 'd-new');
+    await sync.ensure(account);
+    await settle();
+    let cut = false;
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (!cut && path.startsWith('/threads?') && path.includes('pageToken=')) { cut = true; gmail.discard('s:1234567890123456789'); }
+      // Only the repair after pruning reads the skipped thread again, and it fails here.
+      if (cut && path.startsWith('/threads/d-old')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    expect(await sync.run(account, { scope: 'full', force: true })).toBe('wait');
+    expect(await store.thread(account, 'd-old')).toBeUndefined();
+    expect(draftsRead((await store.state(account))!)).toBe(false);
+    gmail.call.mockImplementation(original);
+    sync.stop();
+    clock.now += 60_000;
+    await settle(build());
+    expect((await store.drafts(account, 10)).items.map(t => t.draftId)).toEqual(['s:-1234567890123456789']);
+    expect(await store.state(account)).toMatchObject({ recovering: false, historyComplete: true });
+    expect(draftsRead((await store.state(account))!)).toBe(true);
+  });
+
   it('reads the draft list again for a mirror synced before drafts were reconciled, by polling after a restart', async () => {
     const { gmail, store, sync, build, settle, clock } = setup();
     gmail.draft('d1', 't1');

@@ -12,13 +12,20 @@ const rowSchema = z.object({ id:mailIdSchema, historyId:z.unknown().optional(),
 const draftRowSchema = rowSchema.extend({ id:mailDraftIdSchema });
 type Row = z.infer<typeof rowSchema>;
 
+// Gmail's page tokens count positions, so a draft saved or discarded between two pages would repeat one draft and drop
+// another. A drafts cursor therefore also names the page before it, which must be unchanged for the next to follow on.
+const draftCursorSchema = z.tuple([z.string(), z.string().nullable(), z.string()]); // token, previous token, previous page
+const draftsSeen = (rows: Row[]) => digest(rows.map(r => [r.id, r.message?.id]));
+function draftCursor(value: string) {
+  try { return draftCursorSchema.parse(JSON.parse(value)); } catch { throw new MailFault(409,'stale_cursor'); }
+}
+
 function listPath(box: Mailbox, q: MailThreadsQuery) {
   const scope = digest(box.accountId,q.folder,q.labelId,q.q);
   const drafts = q.folder === 'drafts';
   const label = q.folder === 'label' ? q.labelId : q.folder === 'needs_reply' ? 'INBOX' :
     q.folder === 'waiting' ? 'SENT' : drafts || q.folder === 'archive' ? undefined : q.folder.toUpperCase();
   const params = new URLSearchParams({ maxResults: String(q.limit) });
-  if (q.cursor) params.set('pageToken',resume(scope,q.cursor));
   if (label) params.set('labelIds',label);
   if (q.folder === 'spam' || q.folder === 'trash') params.set('includeSpamTrash','true');
   // Promotions, social, forum and update tabs never hold a personal request, so Gmail skips them before any thread is read.
@@ -26,7 +33,15 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
     q.folder === 'needs_reply' ? '-category:promotions -category:social -category:forums -category:updates' : '', q.q].filter(Boolean).join(' ');
   if (search) params.set('q',search);
   params.set('fields',drafts ? 'nextPageToken,drafts(id,message(id,threadId))' : 'nextPageToken,threads(id,historyId)');
-  return {scope,path:(drafts ? '/drafts?' : '/threads?') + params};
+  const at = (token?: string | null) => {
+    const page = new URLSearchParams(params);
+    if (token) page.set('pageToken',token);
+    return (drafts ? '/drafts?' : '/threads?') + page;
+  };
+  const resumed = q.cursor ? resume(scope,q.cursor) : undefined;
+  if (!drafts || !resumed) return {scope,token:resumed,path:at(resumed)};
+  const [token,before,seen] = draftCursor(resumed);
+  return {scope,token,path:at(token),previous:{path:at(before),seen}};
 }
 
 /** The labels of each unread message, so one cached row can answer for whichever folder lists it. */
@@ -125,7 +140,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
 
   async function loadPage(session: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
     const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options),quotaUnits(path,options?.method) / 40)};
-    const {scope,path} = listPath(box,q);
+    const {scope,token,path,previous} = listPath(box,q);
     const drafts = q.folder === 'drafts';
     const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
     const target = (row: Row) => drafts ? row.message?.id : row.id;
@@ -170,6 +185,12 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       const listing = await session.call(path).finally(() => { metrics.listMs += Date.now() - listStart; });
       const rows = z.array(drafts ? draftRowSchema : rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
       metrics.rows = rows.length;
+      // Read after this page, so a change that shifted it shows in the one before it.
+      if (previous) {
+        const start = Date.now();
+        const before = await session.call(previous.path).finally(() => { metrics.listMs += Date.now() - start; });
+        check(draftsSeen(z.array(draftRowSchema).max(q.limit).default([]).parse(before.drafts)) === previous.seen,409,'stale_cursor');
+      }
       if (!drafts) for (const row of rows) if (typeof row.historyId === 'string') options.observe?.(box.accountId,row.id,row.historyId);
       metrics.stage = drafts ? 'draft' : 'thread';
       // A 404 only proves a deletion race when the refreshed page no longer lists that resource.
@@ -177,8 +198,9 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       // Finish the in-flight reads so a simultaneous permission or quota failure still surfaces.
       const items = await boundedMap(rows,async row => !pass && missing ? undefined : readRow(row));
       if (!pass && missing) continue;
+      const next = listing.nextPageToken ? z.string().parse(listing.nextPageToken) : undefined;
       const page = {items:items.filter((i): i is MailThread => !!i && (!unreadView(q.q) || i.unread)),
-        nextCursor:listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
+        nextCursor:next ? cursor(scope,drafts ? JSON.stringify([next,token ?? null,draftsSeen(rows)]) : next) : null,
         syncCursor:session.syncCursor, stale:false, fetchedAt:new Date().toISOString()};
       metrics.stage = 'complete';
       return page;
