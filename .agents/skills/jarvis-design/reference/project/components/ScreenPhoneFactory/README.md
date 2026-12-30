@@ -18,10 +18,12 @@ The Factory on iPhone, reached from More (#2946). Dan approved this design in De
 - Swipe a test right to Approve, left to Failed. Nothing rests open.
 - An opened test: number and title, device, "Ready for your test", the path to the test when there is a pull request, **Try** and **Expect**, what Dan wrote after a failed test, facts, then **Approve**, **Failed**, **Open** and one line saying what Approve does.
 - **Failed** opens a sheet: reason chips, an optional private note, **Send back**. A note over the service limit is shown, never cut.
-- Approve shows a green "Approved" for a moment. Every verdict waits five seconds with **Undo**, and is sent at once when Dan leaves.
-- A test that comes back says why. "Not confirmed" (caution colour) when the answer may still be saved: "Your approval may still go through" (or "failed result") in the opened item and the Failed sheet. "Not saved, try again" (red) only when nothing can have been saved. "Check again" when it changed or already has an answer.
-- Only a receipt is called "saved". A report showing the item answered says "Marked failed" or "Marked approved". Words the report does not show stay in the opened item under "Kept on this phone, not confirmed sent" (selectable), with "Words kept" in caution on the row, and prefill the sheet on a later test. They are never sent by themselves.
+- Approve shows "Approving" for a moment. Every verdict waits five seconds with **Undo**, and is sent at once when Dan leaves. The row and its count go at once; the line above the bar says "Approving #N" or "Sending back #N", then "Saved: #N approved" or "Saved: #N sent back" on the server's receipt.
+- Closing the Failed sheet without **Send back** discards what was typed.
+- A test that comes back says why. "Not confirmed" (caution colour) when the answer may still be saved: "Your approval may still go through" (or "failed result") in the opened item and the Failed sheet; "Checking…" while the same request is asked about again. "Not saved, try again" (red) only when nothing can have been saved. "Check again" when it changed or already has an answer.
+- Only a receipt is called "saved". A report showing the item answered says "#N marked failed" or "#N marked approved". Words the report does not show stay in the opened item under "Kept on this phone, not confirmed sent" (selectable), with "Words kept" in caution on the row, and prefill the sheet on a later test. They are never sent by themselves.
 - Offline disables Approve and Failed. An item without a test revision says it cannot be answered yet.
+- The header says when the figures were checked, never "Live". Updates from GitHub are read quietly and never move the list.
 
 ## Words
 

@@ -16,46 +16,86 @@ public enum FactoryReadState: Equatable, Sendable {
     case lastAvailable
 }
 
-/// One project's delivery report and board, the newest reason to read them and which copy is on screen. One read
-/// runs at a time, an older answer never replaces a newer one and a copy from before the latest reason to read is
-/// never called current.
+/// One project's delivery report and board, the newest reasons to read them and which copy is on screen. One read
+/// runs at a time, an older answer never replaces a newer one, and only a reason Dan gave (opening, returning, pulling)
+/// shows as updating; event-driven reads happen quietly behind what is shown.
 public struct FactoryProjectFeed: Equatable, Sendable {
     public private(set) var overview: FactoryOverview?
     public private(set) var board: FactoryBoard?
     public private(set) var wantsBoard = false
     public private(set) var isReading = false
-    private var failed = false
+    private var failures = 0
+    /// Counts stale answers in a row; one Dan asked for counts twice, so it shows at once.
+    private var staleReads = 0
+    private var hasRead = false
     private var requiredSince: Date?
+    private var quietSince: Date?
     private var attemptedFor: Date?
+    private var finishedFor: Date?
     private var confirmedFor: Date?
 
     public init() {}
 
-    /// A new reason to read: the Factory opened or came to the front, Dan acted or GitHub changed. `board` asks for
-    /// the board too, for the open project only.
-    public mutating func require(since date: Date, board: Bool = false) {
-        requiredSince = requiredSince.map { max($0, date) } ?? date
+    /// A new reason to read: the Factory opened or came to the front, Dan acted, or (`quiet`) GitHub changed. `board`
+    /// asks for the board too, only while it is on screen.
+    public mutating func require(since date: Date, board: Bool = false, quiet: Bool = false) {
+        if quiet {
+            quietSince = quietSince.map { max($0, date) } ?? date
+        } else if requiredSince.map({ date > $0 }) ?? true {
+            requiredSince = date
+            failures = 0
+        }
         wantsBoard = board
     }
+
+    /// The board came on screen: read it for the current reasons without asking for the report again.
+    public mutating func showBoard() {
+        guard !wantsBoard else { return }
+        wantsBoard = true
+        attemptedFor = nil
+        // Owed again, so a board that cannot be read says so instead of loading forever.
+        confirmedFor = nil
+    }
+
+    public mutating func hideBoard() { wantsBoard = false }
 
     /// The moment the next read must be at or after. Nil while one runs or nothing is owed; a failed read is only
     /// repeated for a new reason.
     public mutating func beginRead() -> Date? {
-        guard !isReading, let required = requiredSince, attemptedFor.map({ $0 < required }) ?? true else { return nil }
+        guard !isReading, let required = [requiredSince, quietSince].compactMap({ $0 }).max(),
+              attemptedFor.map({ $0 < required }) ?? true else { return nil }
         isReading = true
         attemptedFor = required
         return required
     }
 
     public mutating func finishRead(succeeded: Bool) {
+        // Whether this is the read that answers something he asked for.
+        let asked = isOwed && requiredSince.map { required in attemptedFor.map { $0 >= required } ?? false } == true
         isReading = false
-        failed = !succeeded
-        if succeeded { confirmedFor = attemptedFor }
+        finishedFor = attemptedFor
+        failures = succeeded ? 0 : failures + 1
+        guard succeeded else { return }
+        confirmedFor = attemptedFor
+        hasRead = true
+        staleReads = isStale ? staleReads + (asked ? 2 : 1) : 0
     }
 
-    public mutating func accept(_ value: FactoryOverview) {
-        if Self.isOlder(value.generatedAt, than: overview?.generatedAt) { return }
+    /// The read covering a reason given at `date` has finished, whatever later changes still have to be read.
+    public func hasAnswered(since date: Date) -> Bool { finishedFor.map { $0 >= date } ?? false }
+
+    /// Whether the running read failing is worth saying: Dan asked for it, or the one before failed too.
+    public var failureWouldShow: Bool { isOwed || failures > 0 }
+
+    /// A read has answered at least once, so what is shown is a confirmed report and not only a kept copy.
+    public var hasConfirmed: Bool { hasRead }
+
+    /// False when the value was built before the one already shown.
+    @discardableResult
+    public mutating func accept(_ value: FactoryOverview) -> Bool {
+        if Self.isOlder(value.generatedAt, than: overview?.generatedAt) { return false }
         overview = value.keepingFeedback(of: overview)
+        return true
     }
 
     public mutating func accept(_ value: FactoryBoard) {
@@ -70,13 +110,20 @@ public struct FactoryProjectFeed: Equatable, Sendable {
         return overview.separatingTests(board)
     }
 
+    /// One failed or stale background read changes nothing Dan sees; one he asked for, or two in a row, does.
     public var state: FactoryReadState {
-        guard report != nil || board != nil else { return failed && !isReading ? .unavailable : .loading }
-        if failed && !isReading { return .lastAvailable }
-        if requiredSince != confirmedFor { return .updating }
-        // A board read while the project was open says nothing about its card afterwards.
-        return report?.stale == true || (wantsBoard && board?.stale == true) ? .partial : .current
+        guard report != nil || board != nil else { return failures > 0 && !isReading ? .unavailable : .loading }
+        if isOwed { return failures > 0 ? .lastAvailable : .updating }
+        if failures > 1 { return .lastAvailable }
+        return isStale && staleReads > 1 ? .partial : .current
     }
+
+    private var isOwed: Bool {
+        requiredSince.map { required in confirmedFor.map { $0 < required } ?? true } ?? false
+    }
+
+    /// A board read while the project was open says nothing about its card afterwards.
+    private var isStale: Bool { report?.stale == true || (wantsBoard && board?.stale == true) }
 
     /// When the figures on screen were checked: the older of the copies being kept current.
     public var checkedAt: Date? {

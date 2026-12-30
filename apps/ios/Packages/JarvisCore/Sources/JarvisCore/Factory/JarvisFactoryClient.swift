@@ -36,12 +36,15 @@ public final class JarvisFactoryClient: Sendable {
         }
     }
 
+    /// Board and overview reads take over 20 s at the 95th percentile, longer on a weak network.
+    public static let readTimeout: Duration = .seconds(60)
+
     public func fetchBoard(projectId: String, validator: String?) async throws -> JarvisFetchResult<FactoryBoard> {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
         return try await client.conditionalGet(
             path: ["factory", "board"],
             queryItems: [URLQueryItem(name: "project", value: projectId)],
-            validator: validator
+            validator: validator, timeout: Self.readTimeout, limitToConfiguredTimeout: false
         ) { try Self.parseBoard($0, projectId: projectId) }
     }
 
@@ -59,7 +62,7 @@ public final class JarvisFactoryClient: Sendable {
             ],
             // Asks for every device a test must be tried on (#2970); older servers ignore it.
             headers: ["X-Jarvis-Test-Devices": "1"],
-            validator: validator
+            validator: validator, timeout: Self.readTimeout, limitToConfiguredTimeout: false
         ) { try Self.parseOverview($0, projectId: projectId) }
         // Dan's feedback is not kept on disk, so a "not modified" answer could not give it back.
         if case .modified(let overview, _) = result, overview.items.contains(where: { $0.testFeedback != nil }) {

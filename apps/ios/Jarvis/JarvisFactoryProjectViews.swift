@@ -264,6 +264,8 @@ struct FactoryVerdictActions {
     let entry: (Int) -> FactoryVerdictEntry?
     /// Words he sent for an item that nothing has shown to have arrived.
     let kept: (Int) -> [FactoryFailureDraft]
+    /// A lost answer being asked about again.
+    let isChecking: (String) -> Bool
     /// The item whose approval is shown before it leaves the list.
     let settling: Int?
     let approve: (FactoryOverviewItem) -> Void

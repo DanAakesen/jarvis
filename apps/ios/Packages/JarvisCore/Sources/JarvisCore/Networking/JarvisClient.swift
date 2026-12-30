@@ -574,6 +574,7 @@ extension JarvisClient {
         validator: String?,
         accept: String = "application/json",
         timeout: Duration? = nil,
+        limitToConfiguredTimeout: Bool = true,
         parse: (HTTPResponse) throws -> Value
     ) async throws -> JarvisFetchResult<Value> {
         var headers = headers
@@ -586,7 +587,8 @@ extension JarvisClient {
             idempotent: true,
             additionalSuccessStatuses: [304],
             accept: accept,
-            timeout: timeout
+            timeout: timeout,
+            limitToConfiguredTimeout: limitToConfiguredTimeout
         )
         if response.statusCode == 304 { return .notModified }
         return .modified(try parse(response), validator: response.header("ETag"))

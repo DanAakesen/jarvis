@@ -130,7 +130,9 @@ extension JarvisFactoryClient: FactoryVerdictSending {
             // "nothing saved". Dan's retry sends the same request id.
             let response = try await client.performAuthenticatedRequest(
                 method: .post, path: ["factory", "issues", String(issue), "verdict"],
-                body: try JSONEncoder().encode(request), idempotent: false, additionalSuccessStatuses: [409, 503])
+                body: try JSONEncoder().encode(request), idempotent: false, additionalSuccessStatuses: [409, 503],
+                // Saving writes to GitHub and has taken 26 s; the usual 30 s would call a saved answer lost.
+                timeout: .seconds(90), limitToConfiguredTimeout: false)
             guard response.body.count <= Self.maximumResponseBytes else { throw FactoryVerdictFailure.unconfirmed }
             switch response.statusCode {
             case 200:
@@ -167,12 +169,17 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     public internal(set) var phase: Phase
     /// The first request for this test that was sent without a certain answer: it may still be saved.
     public internal(set) var unanswered: FactoryVerdictRequest?
+    /// When the report he answered from was built. An older one says nothing about this answer.
+    public internal(set) var seenAt: String?
 
     public var id: String { request.requestId }
     public var projectID: String { request.project }
 
     /// While it waits, sends or is saved, the test is off the list.
     public var hidesTest: Bool { phase == .holding || phase == .sending || phase == .saved }
+
+    /// The last reply was lost, so asking again with the same request finds out; the server saves it once.
+    var isRecoverable: Bool { phase == .unconfirmed || (phase == .unavailable && unanswered == request) }
 
     public var draft: FactoryFailureDraft? { request.draft }
 
@@ -263,14 +270,14 @@ public struct FactoryFileVerdictStorage: FactoryVerdictStorage {
     }
 }
 
-/// The toast: what happened, with Undo while the verdict still waits.
+/// The toast: what happened or is on its way, with Undo while the newest verdict still waits.
 public struct FactoryVerdictNotice: Equatable, Identifiable, Sendable {
     public let id: UUID
     public let text: String
     public let undoID: String?
 
-    init(_ text: String, undoID: String? = nil) {
-        id = UUID()
+    init(_ text: String, undoID: String? = nil, id: UUID = UUID()) {
+        self.id = id
         self.text = text
         self.undoID = undoID
     }
@@ -280,13 +287,21 @@ public struct FactoryVerdictNotice: Equatable, Identifiable, Sendable {
 public final class FactoryVerdictStore {
     public static let hold: Duration = .seconds(5)
     static let noticeLife: Duration = .seconds(4)
+    private static let progressID = UUID()
 
     public private(set) var entries: [FactoryVerdictEntry]
     public private(set) var notice: FactoryVerdictNotice?
-    /// The server answered for a project, so it is read again.
-    @ObservationIgnored public var onAnswer: (@MainActor (_ projectID: String) -> Void)?
+    /// The server answered or an answer is in doubt, so the project is read again, at or after `since`. `reached` is
+    /// true when the server itself answered.
+    @ObservationIgnored public var onAnswer: (@MainActor (_ projectID: String, _ since: Date, _ reached: Bool) -> Void)?
 
     private var drafts: [String: FactoryFailureDraft] = [:]
+    /// Per project, the issues a report showed as answered and when that report was built.
+    private var settled: [String: [Int: String]] = [:]
+    /// Lost answers being asked about again.
+    private var checking: Set<String> = []
+    /// What happened while a newer verdict's Undo was up.
+    @ObservationIgnored private var covered: (text: String, isProblem: Bool)?
     @ObservationIgnored private let storage: any FactoryVerdictStorage
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private var sender: (any FactoryVerdictSending)?
@@ -308,11 +323,24 @@ public final class FactoryVerdictStore {
         }
     }
 
-    /// The owner is signed in: what still has to be sent goes now, with the same requests.
+    /// The owner is signed in: what still has to be sent goes now, and lost answers are asked about, with the same
+    /// requests.
     public func connect(_ sender: any FactoryVerdictSending) {
         self.sender = sender
         for entry in entries where entry.phase == .sending { send(entry.id) }
+        recover()
     }
+
+    /// Asks again about answers whose reply was lost, with the identical request, so nothing is saved twice.
+    public func recover() {
+        guard sender != nil else { return }
+        for entry in entries where entry.isRecoverable && sends[entry.id] == nil {
+            checking.insert(entry.id)
+            send(entry.id)
+        }
+    }
+
+    public func isChecking(_ id: String) -> Bool { checking.contains(id) }
 
     /// Access lapsed: nothing is sent or applied until the owner is back.
     public func disconnect() {
@@ -320,6 +348,7 @@ public final class FactoryVerdictStore {
         generation += 1
         sends.values.forEach { $0.cancel() }
         sends = [:]
+        checking = []
     }
 
     /// Sign-out: nothing decided here is ever sent by a later session.
@@ -329,8 +358,36 @@ public final class FactoryVerdictStore {
         holds = [:]
         entries = []
         drafts = [:]
+        settled = [:]
+        covered = nil
         notice = nil
         persist()
+    }
+
+    /// The one line about answers: the newest Undo, else the latest outcome, else what is still on its way. It comes
+    /// from the outbox and the server's receipts, never from a refresh.
+    public var toast: FactoryVerdictNotice? {
+        let onTheWay = entries.filter { $0.phase == .sending || checking.contains($0.id) }
+        if let notice {
+            guard let undoID = notice.undoID, !onTheWay.isEmpty else { return notice }
+            return FactoryVerdictNotice(
+                "\(notice.text) \u{B7} \(onTheWay.count) more sending", undoID: undoID, id: notice.id)
+        }
+        guard let first = onTheWay.first else { return nil }
+        let text = onTheWay.count > 1 ? "Sending \(onTheWay.count) answers\u{2026}"
+            : "\(checking.contains(first.id) ? "Checking" : "Sending") #\(first.issue)\u{2026}"
+        return FactoryVerdictNotice(text, id: Self.progressID)
+    }
+
+    /// Issues Dan has answered and that are on their way or saved, for lists that are not the report. `listedAt` is
+    /// when such a list was built: one from before the report that settled an answer does not offer it again.
+    public func answered(project: String, listedAt: String? = nil) -> Set<Int> {
+        var issues = Set(entries.filter { $0.projectID == project && $0.hidesTest }.map(\.issue))
+        if let listed = listedAt.flatMap(FactoryOverviewTime.date) {
+            for (issue, reported) in settled[project] ?? [:]
+            where FactoryOverviewTime.date(reported).map({ listed < $0 }) == true { issues.insert(issue) }
+        }
+        return issues
     }
 
     public func entry(project: String, issue: Int) -> FactoryVerdictEntry? {
@@ -356,7 +413,7 @@ public final class FactoryVerdictStore {
     @discardableResult
     public func record(
         _ verdict: FactoryVerdict, on item: FactoryOverviewItem, project: String,
-        draft: FactoryFailureDraft? = nil, isOnline: Bool, requestID: UUID = UUID()
+        draft: FactoryFailureDraft? = nil, isOnline: Bool, requestID: UUID = UUID(), reportedAt: String? = nil
     ) -> Bool {
         guard item.canAnswer, let revision = item.test?.revision else { return false }
         if let draft { keep(draft, project: project, issue: item.issue.number) }
@@ -377,14 +434,19 @@ public final class FactoryVerdictStore {
         // An answer to a newer test is no proof that what he wrote for the older one arrived.
         if let previous, previous.request.revision != revision, previous.phase != .saved { protect(previous) }
         entries.removeAll { $0.projectID == project && $0.issue == item.issue.number && $0.phase != .kept }
-        entries.append(.init(issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered))
+        if let previous, previous.id != request.requestId { checking.remove(previous.id) }
+        entries.append(.init(
+            issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered, seenAt: reportedAt))
         // An approval keeps what he wrote for a failed one of this test, in case it does not go through.
         let key = Self.key(project, item.issue.number)
         let written = previous.flatMap { $0.request.revision == revision ? $0.draft : nil } ?? unanswered?.draft
         drafts[key] = verdict == .failed ? nil : drafts[key] ?? written
         persist()
         let id = request.requestId
-        notice = FactoryVerdictNotice(verdict == .approved ? "Approved" : "Sent back to the queue", undoID: id)
+        if let current = notice, current.undoID == nil { covered = (current.text, false) }
+        let number = item.issue.number
+        notice = FactoryVerdictNotice(
+            verdict == .approved ? "Approving #\(number)" : "Sending back #\(number)", undoID: id)
         holds[id] = Task { [weak self, sleep] in
             guard (try? await sleep(Self.hold)) != nil else { return }
             self?.commit(id)
@@ -403,9 +465,11 @@ public final class FactoryVerdictStore {
         if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
         // Undo takes back the waiting answer, never one that may already be saved.
         if let unanswered = entry.unanswered {
-            entries.append(.init(issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered))
+            entries.append(.init(
+                issue: entry.issue, request: unanswered, phase: .unconfirmed, unanswered: unanswered,
+                seenAt: entry.seenAt))
         }
-        if notice?.undoID == id { notice = nil }
+        clearUndo(id)
         persist()
         return true
     }
@@ -414,7 +478,7 @@ public final class FactoryVerdictStore {
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .holding }) else { return }
         holds.removeValue(forKey: id)?.cancel()
         entries[index].phase = .sending
-        if notice?.undoID == id { notice = nil }
+        clearUndo(id)
         persist()
         send(id)
     }
@@ -429,7 +493,8 @@ public final class FactoryVerdictStore {
     }
 
     /// A fresh report says what is handled and which test is offered now; an old verdict is never sent for a newer one.
-    /// It proves no delivery of his words unless its feedback holds them.
+    /// It proves no delivery of his words unless its feedback holds them. A report built before the one he answered
+    /// from is ignored.
     public func reconcile(_ report: FactoryOverview) {
         let before = entries
         for entry in before where entry.projectID == report.project.id {
@@ -438,15 +503,24 @@ public final class FactoryVerdictStore {
                 if let item, let words = entry.draft, Self.holds(item, words) { entries.removeAll { $0 == entry } }
                 continue
             }
+            if report.isOlder(than: entry.seenAt) { continue }
             guard let item else {
                 // Gone from the list proves nothing about delivery, so only what holds no words and no doubt goes.
                 let unsent = entry.phase == .holding || entry.phase == .sending
                 let nothingToLose = !unsent && entry.unanswered == nil && entry.wordsRequest == nil
-                if !report.truncated && (entry.phase == .saved || nothingToLose) { remove(entry.id) }
+                if !report.truncated && (entry.phase == .saved || nothingToLose) {
+                    if entry.phase == .saved {
+                        settled[entry.projectID, default: [:]][entry.issue] = report.generatedAt
+                    }
+                    remove(entry.id)
+                }
                 continue
             }
             if let answered = item.verdict {
-                if entry.phase != .sending { settle(entry, answered, item) }
+                if entry.phase != .sending {
+                    settled[entry.projectID, default: [:]][entry.issue] = report.generatedAt
+                    settle(entry, answered, item)
+                }
             } else if let revision = item.test?.revision, revision != entry.request.revision {
                 switch entry.phase {
                 case .holding:
@@ -454,7 +528,7 @@ public final class FactoryVerdictStore {
                     if let index = entries.firstIndex(where: { $0.id == entry.id && $0.phase == .holding }) {
                         entries[index].phase = .stale
                     }
-                    show("It changed. Check it again.", replacingUndo: entry.id)
+                    show("#\(entry.issue) changed. Check it again.", isProblem: true, replacingUndo: entry.id)
                 case .saved:
                     remove(entry.id)
                 case .unconfirmed, .unavailable, .refused, .noAccess:
@@ -472,11 +546,11 @@ public final class FactoryVerdictStore {
     private func settle(_ entry: FactoryVerdictEntry, _ answered: FactoryVerdict, _ item: FactoryOverviewItem) {
         remove(entry.id)
         guard entry.phase != .saved else { return }
-        let marked = "Marked \(answered == .approved ? "approved" : "failed")"
+        let marked = "#\(entry.issue) marked \(answered == .approved ? "approved" : "failed")"
         if let words = entry.wordsRequest?.draft, !Self.holds(item, words) {
             protect(entry)
             let other = answered == .failed && item.testFeedback != nil ? " with other feedback" : ""
-            show("\(marked)\(other). Your words are kept here.")
+            show("\(marked)\(other). Your words are kept here.", isProblem: true)
         } else if entry.unanswered != nil {
             show(entry.wordsRequest == nil ? "\(marked)." : "\(marked) with the same feedback.")
         }
@@ -499,18 +573,21 @@ public final class FactoryVerdictStore {
     private func remove(_ id: String) {
         holds.removeValue(forKey: id)?.cancel()
         entries.removeAll { $0.id == id && $0.phase != .kept }
-        if notice?.undoID == id { notice = nil }
+        checking.remove(id)
+        clearUndo(id)
     }
 
     private func send(_ id: String) {
-        guard let sender, sends[id] == nil,
-              let index = entries.firstIndex(where: { $0.id == id && $0.phase == .sending }) else { return }
+        guard let sender, sends[id] == nil, let index = entries.firstIndex(where: {
+            $0.id == id && ($0.phase == .sending || checking.contains(id) && $0.isRecoverable)
+        }) else { return }
         let entry = entries[index]
         // Marked before it leaves, so a restart mid-flight still knows it may be saved.
         let earlier = entry.unanswered
         entries[index].unanswered = earlier ?? entry.request
         persist()
         let generation = generation
+        let sentAt = Date()
         sends[id] = Task { [weak self] in
             let phase: FactoryVerdictEntry.Phase
             do {
@@ -528,53 +605,77 @@ public final class FactoryVerdictStore {
             } catch {
                 phase = .unconfirmed
             }
-            self?.finish(id, phase, earlier: earlier, generation: generation)
+            self?.finish(id, phase, earlier: earlier, sentAt: sentAt, generation: generation)
         }
     }
 
     private func finish(
-        _ id: String, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, generation: Int
+        _ id: String, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, sentAt: Date,
+        generation: Int
     ) {
         guard generation == self.generation else { return }
         sends[id] = nil
-        guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .sending }) else { return }
+        let wasCheck = checking.remove(id) != nil
+        guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else { return }
+        switch entries[index].phase {
+        case .sending: break
+        // Found saved while the same answer waited again for Undo: there is nothing left to undo.
+        case .holding where wasCheck && phase == .saved:
+            holds.removeValue(forKey: id)?.cancel()
+            clearUndo(id)
+        case .unconfirmed, .unavailable:
+            guard wasCheck else { return }
+        default: return
+        }
         entries[index].phase = phase
         // Any other answer is certain that this attempt saved nothing; it says nothing about an earlier one.
         if phase == .saved { entries[index].unanswered = nil }
         else if phase != .unconfirmed { entries[index].unanswered = earlier }
         let entry = entries[index]
         persist()
+        // Still unknown after asking again: the row already says so.
+        if wasCheck && (phase == .unconfirmed || phase == .unavailable) { return }
         if phase == .saved {
             // A receipt is proof: these words arrived, and an answer once in doubt is now his.
             entries.removeAll {
                 $0.phase == .kept && $0.projectID == entry.projectID && $0.issue == entry.issue && $0.draft == entry.draft
             }
             persist()
-            if earlier != nil {
-                show("Your \(entry.request.verdict == .approved ? "approval" : "failed result") was saved.")
-            }
-            onAnswer?(entry.projectID)
+            show("Saved: #\(entry.issue) \(entry.request.verdict == .approved ? "approved" : "sent back")")
+            onAnswer?(entry.projectID, sentAt, true)
         } else if phase == .stale {
-            show("Changed or already answered. Check it again.")
-            onAnswer?(entry.projectID)
+            show("#\(entry.issue) changed or already answered. Check it again.", isProblem: true)
+            onAnswer?(entry.projectID, Date(), true)
         } else if entry.mayStillSave {
-            show("Not confirmed. It may still go through.")
-            onAnswer?(entry.projectID)
+            show("#\(entry.issue) not confirmed. It may still go through.", isProblem: true)
+            onAnswer?(entry.projectID, Date(), false)
         } else if phase == .unavailable {
-            show("Jarvis is unavailable. Nothing was saved.")
+            show("Jarvis is unavailable. #\(entry.issue) not saved.", isProblem: true)
         } else {
-            show("Couldn\u{2019}t save. It\u{2019}s back in your list.")
+            show("#\(entry.issue) not saved. It\u{2019}s back in your list.", isProblem: true)
         }
     }
 
-    /// A newer verdict's Undo is never covered; its row still says what went wrong.
-    private func show(_ text: String, replacingUndo: String? = nil) {
-        if let undoID = notice?.undoID, undoID != replacingUndo { return }
+    /// A newer verdict's Undo is never covered: what happened is said once it is gone, a problem before a success.
+    private func show(_ text: String, isProblem: Bool = false, replacingUndo: String? = nil) {
+        if let undoID = notice?.undoID, undoID != replacingUndo {
+            if isProblem || covered?.isProblem != true { covered = (text, isProblem) }
+            return
+        }
         let next = FactoryVerdictNotice(text)
         notice = next
         Task { [weak self, sleep] in
             guard (try? await sleep(Self.noticeLife)) != nil, self?.notice?.id == next.id else { return }
             self?.notice = nil
+        }
+    }
+
+    private func clearUndo(_ id: String) {
+        guard notice?.undoID == id else { return }
+        notice = nil
+        if let waiting = covered {
+            covered = nil
+            show(waiting.text, isProblem: waiting.isProblem)
         }
     }
 
@@ -584,12 +685,21 @@ public final class FactoryVerdictStore {
 }
 
 public extension FactoryOverview {
-    /// Tests Dan has just answered leave To test and its counts. Where they go is the server's to say.
+    /// Built before `moment`, the server time of a report already read.
+    internal func isOlder(than moment: String?) -> Bool {
+        guard let built = FactoryOverviewTime.date(generatedAt),
+              let other = moment.flatMap(FactoryOverviewTime.date) else { return false }
+        return built < other
+    }
+
+    /// Tests Dan has just answered leave To test and its counts, also in a report from before his answer. Where they
+    /// go is the server's to say.
     func answering(_ entries: [FactoryVerdictEntry]) -> FactoryOverview {
         var result = self
         for entry in entries where entry.projectID == project.id && entry.hidesTest {
             guard let index = result.items.firstIndex(where: {
-                $0.issue.number == entry.issue && $0.canAnswer && $0.test?.revision == entry.request.revision
+                $0.issue.number == entry.issue && $0.canAnswer
+                    && ($0.test?.revision == entry.request.revision || isOlder(than: entry.seenAt))
             }) else { continue }
             let item = result.items.remove(at: index)
             result.counts.tests = max((result.counts.tests ?? 0) - 1, 0)
@@ -604,5 +714,19 @@ public extension FactoryOverview {
             }
         }
         return result
+    }
+}
+
+public extension FactoryBoard {
+    /// Tests Dan has just answered are not offered on the Board or Tasks while the board still carries their label.
+    func answering(_ issues: Set<Int>) -> FactoryBoard {
+        guard !issues.isEmpty else { return self }
+        return FactoryBoard(
+            project: project, fetchedAt: fetchedAt, stale: stale,
+            columns: columns.map { column in
+                FactoryBoardColumn(id: column.id, cards: column.cards.filter { card in
+                    !(issues.contains(card.issue.number) && FactoryAwaitingTest.marks(card.issue))
+                })
+            })
     }
 }

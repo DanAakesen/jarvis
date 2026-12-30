@@ -147,6 +147,8 @@ final class FactoryVerdictTests: XCTestCase {
         let url = try await transport.requests.first.map { $0.url.query() ?? "" }
         XCTAssertEqual(url, "project=1&include=tests&verdicts=1")
         let asked = await transport.requests.first?.headers
+        let waits = await transport.requests.first?.timeout
+        XCTAssertEqual(waits, JarvisFactoryClient.readTimeout, "Slow reads are waited for")
         XCTAssertEqual(asked?["X-Jarvis-Test-Devices"], "1")
         XCTAssertEqual(overview.items[0].currentFeedback?.reasons, [.crashes])
         XCTAssertEqual(overview.items[0].currentFeedback?.note, note)
@@ -279,6 +281,7 @@ final class FactoryVerdictTests: XCTestCase {
             let sent = try await transport.requests
             XCTAssertEqual(sent.first?.url.path, "/api/factory/issues/2858/verdict")
             XCTAssertEqual(sent.first?.method, .post)
+            XCTAssertEqual(sent.first?.timeout, .seconds(90), "A 26 s save is not given up on")
             var json = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(sent.first?.body)) as? [String: Any])
             XCTAssertEqual(json.removeValue(forKey: "project") as? String, "1")
             XCTAssertEqual(json.removeValue(forKey: "revision") as? String, "r1")
@@ -325,7 +328,91 @@ final class FactoryVerdictTests: XCTestCase {
         }
     }
 
-    // MARK: Outbox
+    // MARK: Slow network (#2946)
+
+    func testConsecutiveApprovalsSayWhatIsOnItsWayAndConfirmWithoutARefresh() async throws {
+        let gate = ManualSleeper()
+        let outbox = store(FakeVerdictSender(gate: gate))
+        var reached = [Bool]()
+        outbox.onAnswer = { _, _, answered in reached.append(answered) }
+        let value = try report([item(1), item(2), item(3)])
+
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.toast?.text, "Approving #1")
+        outbox.record(.approved, on: value.items[1], project: "1", isOnline: true)
+        outbox.record(.approved, on: value.items[2], project: "1", isOnline: true)
+        XCTAssertEqual(outbox.toast?.text, "Approving #3 \u{B7} 2 more sending")
+        XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 0, "Rows and count go at once")
+        outbox.flush()
+        XCTAssertEqual(outbox.toast?.text, "Sending 3 answers\u{2026}")
+        await gate.wait(for: 3)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.allSatisfy { $0.phase == .saved } }
+        XCTAssertEqual(outbox.toast?.text.hasPrefix("Saved: #"), true)
+        XCTAssertEqual(reached, [true, true, true])
+    }
+
+    func testALostReplyIsAskedAboutWithTheSameRequestAndSavedOnce() async throws {
+        let sender = FakeVerdictSender([.unconfirmed, .unconfirmed])
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        await send(outbox, .approved, value.items[0])
+        let id = try XCTUnwrap(outbox.entries.first?.id)
+        XCTAssertEqual(outbox.entries.first?.problem, "Not confirmed")
+        XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 1, "Back on the list")
+
+        // The Factory opened again: asked once, however often it is asked for, and still unknown.
+        outbox.recover()
+        outbox.recover()
+        XCTAssertTrue(outbox.isChecking(id))
+        await outbox.waitForSends()
+        await eventually { !outbox.isChecking(id) }
+        var sent = await sender.sent
+        XCTAssertEqual(sent.map(\.request.requestId), [id, id])
+        XCTAssertEqual(sent.first?.request, sent.last?.request)
+
+        // After a restart it is asked again and the server, which saved it, answers once.
+        let replay = FakeVerdictSender()
+        let restarted = store(replay, storage: storage)
+        await restarted.waitForSends()
+        await eventually { restarted.entries.first?.phase == .saved }
+        XCTAssertEqual(restarted.toast?.text, "Saved: #1 approved")
+        XCTAssertEqual(value.answering(restarted.entries).count(of: .test), 0)
+        sent = await replay.sent
+        XCTAssertEqual(sent.map(\.request.requestId), [id])
+    }
+
+    func testAnOlderReportNeverBringsAnAnsweredTestBack() async throws {
+        let outbox = store(FakeVerdictSender())
+        let value = try report([item(1, revision: "r2")])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true,
+                      reportedAt: "2026-03-10T12:00:00Z")
+        outbox.flush()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .saved }
+
+        // A slow read from before the answer, with an earlier test or without the item, and the same report again.
+        let early: [String: Any] = ["generatedAt": "2026-03-10T11:00:00Z"]
+        let older = try report([item(1, revision: "r1")], extra: early)
+        for stale in [older, try report([item(2)], extra: early), value] {
+            outbox.reconcile(stale)
+            XCTAssertEqual(outbox.entries.map(\.phase), [.saved])
+        }
+        XCTAssertEqual(older.answering(outbox.entries).count(of: .test), 0)
+        XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 0)
+        // The server's own word settles it.
+        outbox.reconcile(try report(
+            [item(1, tone: "queued", extra: ["testVerdict": "approved"])],
+            extra: ["generatedAt": "2026-03-10T12:05:00Z"]))
+        XCTAssertTrue(outbox.entries.isEmpty)
+        // A board read before that report still carries the label; one read after it speaks for itself.
+        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [1])
+        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:06:00Z"), [])
+        outbox.clear()
+        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [])
+    }
 
     func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
         let sender = FakeVerdictSender()
@@ -388,7 +475,7 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(value.answering(outbox.entries).count(of: .test), 1, "The item is back")
         XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
-        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
+        XCTAssertEqual(outbox.notice?.text, "#1 not confirmed. It may still go through.")
 
         XCTAssertTrue(outbox.record(.failed, on: value.items[0], project: "1", draft: draft, isOnline: true))
         outbox.flush()
@@ -397,14 +484,14 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(sent.count, 2)
         XCTAssertEqual(sent[0].request, sent[1].request, "Saved once, however often it is sent")
         await eventually { outbox.entries.first?.phase == .saved }
-        XCTAssertEqual(outbox.notice?.text, "Your failed result was saved.", "A receipt is proof")
+        XCTAssertEqual(outbox.notice?.text, "Saved: #1 sent back", "A receipt is proof")
     }
 
     func testAnAnswerThatMayBeSavedIsNeverCalledUnsavedUntilTheReportSettlesIt() async throws {
         let sender = FakeVerdictSender([.unconfirmed, .unavailable, .stale])
         let outbox = store(sender)
         var read = [String]()
-        outbox.onAnswer = { read.append($0) }
+        outbox.onAnswer = { project, _, _ in read.append(project) }
         let value = try report([item(1)])
         let draft = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
         let warning = "Your failed result may still go through. Send it again to check."
@@ -421,7 +508,7 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.phase, .unavailable)
         XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.problem, "Not confirmed")
         XCTAssertEqual(outbox.entry(project: "1", issue: 1)?.explanation, warning)
-        XCTAssertEqual(outbox.notice?.text, "Not confirmed. It may still go through.")
+        XCTAssertEqual(outbox.notice?.text, "#1 not confirmed. It may still go through.")
 
         // Undo of an opposite answer brings the uncertain one back, with its words.
         XCTAssertTrue(outbox.record(.approved, on: value.items[0], project: "1", isOnline: true))
@@ -438,7 +525,7 @@ final class FactoryVerdictTests: XCTestCase {
         // The server shows an answer later. Without a receipt it may be anyone's, and his words are not on it.
         outbox.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "failed"])]))
         XCTAssertNil(outbox.entry(project: "1", issue: 1))
-        XCTAssertEqual(outbox.notice?.text, "Marked failed. Your words are kept here.")
+        XCTAssertEqual(outbox.notice?.text, "#1 marked failed. Your words are kept here.")
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), draft)
 
         // With nothing uncertain, the service's word that it saved nothing is said as it is.
@@ -448,7 +535,7 @@ final class FactoryVerdictTests: XCTestCase {
         await clean.waitForSends()
         await eventually { clean.entries.first?.phase == .unavailable }
         XCTAssertEqual(clean.entry(project: "1", issue: 1)?.problem, "Not saved, try again")
-        XCTAssertEqual(clean.notice?.text, "Jarvis is unavailable. Nothing was saved.")
+        XCTAssertEqual(clean.notice?.text, "Jarvis is unavailable. #1 not saved.")
         sent = await sender.sent
         XCTAssertEqual(sent.count, 3)
     }
@@ -467,7 +554,7 @@ final class FactoryVerdictTests: XCTestCase {
         await eventually { restarted.entries.first?.phase == .unavailable }
         XCTAssertEqual(restarted.entry(project: "1", issue: 1)?.problem, "Not confirmed")
         restarted.reconcile(try report([item(1, tone: "queued", extra: ["testVerdict": "approved"])]))
-        XCTAssertEqual(restarted.notice?.text, "Marked approved.")
+        XCTAssertEqual(restarted.notice?.text, "#1 marked approved.")
         outbox.clear()
         gate.fire()
     }
@@ -501,7 +588,7 @@ final class FactoryVerdictTests: XCTestCase {
         outbox.reconcile(try answered(1, a))
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), b)
         XCTAssertEqual(storage.load().compactMap(\.draft), [b], "In the protected file, so a restart keeps it")
-        XCTAssertEqual(outbox.notice?.text, "Marked failed with other feedback. Your words are kept here.")
+        XCTAssertEqual(outbox.notice?.text, "#1 marked failed with other feedback. Your words are kept here.")
 
         // After a restart it prefills and is never sent by itself, also when a newer test is approved.
         let replay = FakeVerdictSender()
@@ -541,14 +628,14 @@ final class FactoryVerdictTests: XCTestCase {
         await send(same, .failed, item, words)
         same.reconcile(try answered(2, words))
         XCTAssertTrue(same.entries.isEmpty)
-        XCTAssertEqual(same.notice?.text, "Marked failed with the same feedback.")
+        XCTAssertEqual(same.notice?.text, "#2 marked failed with the same feedback.")
     }
 
     func testStaleAndNewRevisionsAreNeverWritten() async throws {
         let sender = FakeVerdictSender([.stale])
         let outbox = store(sender)
         var answered = [String]()
-        outbox.onAnswer = { answered.append($0) }
+        outbox.onAnswer = { project, _, _ in answered.append(project) }
         let value = try report([item(1), item(2)])
 
         outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
@@ -556,7 +643,7 @@ final class FactoryVerdictTests: XCTestCase {
         await outbox.waitForSends()
         await eventually { outbox.entries.first?.phase == .stale }
         XCTAssertEqual(answered, ["1"], "Read again")
-        XCTAssertEqual(outbox.notice?.text, "Changed or already answered. Check it again.")
+        XCTAssertEqual(outbox.notice?.text, "#1 changed or already answered. Check it again.")
 
         // A newer test arrives while a verdict still waits: it is not sent.
         outbox.record(.approved, on: value.items[1], project: "1", isOnline: true)

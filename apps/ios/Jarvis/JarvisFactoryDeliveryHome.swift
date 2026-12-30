@@ -26,16 +26,18 @@ enum FactoryDeliveryLoader {
             },
             overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-                    .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID)
+                    .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
+                    refreshTimeout: JarvisFactoryClient.readTimeout
                 ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
                 return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
             },
             board: { (projectID: String) async -> JarvisResolved<FactoryBoard> in
                 let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
-                    .factory, scope: projectID
+                    .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
                 ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
                 return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
-            }
+            },
+            answered: { report in await MainActor.run { report.answering(JarvisFactoryVerdicts.shared.entries) } }
         )
     }
 }
@@ -75,8 +77,8 @@ final class FactoryDeliveryHomeModel: ObservableObject {
         guard let client else { return }
         let since = opening ? Date() : nil
         let request = state.begin(opening: opening)
-        if opening, state.data == nil,
-           let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {
+        // The kept copy, with tests just answered taken out, shows at once while the read runs.
+        if opening, let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {
             state.showCached(cached, for: request)
         }
         let result: Result<JarvisDeliveryLoad, any Error>

@@ -58,10 +58,12 @@ enum JarvisAppCache {
     static func repository<Value: Codable & Sendable & Equatable>(
         _ kind: JarvisRepositoryKind,
         scope: String = "",
+        refreshTimeout: Duration = JarvisRepositoryKind.refreshTimeout,
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async -> JarvisRepository<Value> {
         await bindIfNeeded()
-        return JarvisRepository(cache: shared, kind: kind, scope: scope, fetch: fetch)
+        return JarvisRepository(
+            cache: shared, kind: kind, scope: scope, refreshTimeout: refreshTimeout, fetch: fetch)
     }
 
     /// The one cached copy of the shared sleep goal, read by Settings, Home and Health.

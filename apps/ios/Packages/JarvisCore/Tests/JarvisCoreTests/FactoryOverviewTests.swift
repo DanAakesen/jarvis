@@ -1327,6 +1327,140 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[2], [1]])
     }
 
+    func testEventReadsHappenQuietlyAndOnlyAskedForOrRepeatedFailuresShow() throws {
+        let opened = checkedAt
+        var feed = FactoryProjectFeed()
+        feed.require(since: opened)
+        XCTAssertNotNil(feed.beginRead())
+        feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0))
+        feed.finishRead(succeeded: true)
+        for (seconds, expected) in [(40.0, FactoryReadState.current), (80.0, .lastAvailable)] {
+            feed.require(since: opened.addingTimeInterval(seconds), quiet: true)
+            XCTAssertEqual(feed.state, .current, "A server event shows nothing")
+            XCTAssertNotNil(feed.beginRead())
+            feed.finishRead(succeeded: false)
+            XCTAssertEqual(feed.state, expected, "One lost read changes nothing; a second says so")
+        }
+        // Pulling asks anew, and its failure says so at once.
+        feed.require(since: opened.addingTimeInterval(90))
+        XCTAssertEqual(feed.state, .updating)
+        XCTAssertNotNil(feed.beginRead())
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable)
+        feed.require(since: opened.addingTimeInterval(120))
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: true)
+        XCTAssertTrue(feed.state == .current && feed.hasConfirmed)
+        // A board brought on screen is read for the same reason, and says when it cannot be.
+        feed.showBoard()
+        XCTAssertEqual(feed.beginRead(), opened.addingTimeInterval(120))
+        XCTAssertEqual(feed.state, .updating)
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable)
+    }
+
+    func testABurstOfEventsMakesOneReadAndAFailingOneWaitsLonger() {
+        var pacer = FactoryRefreshPacer()
+        let start = checkedAt
+        XCTAssertEqual(pacer.delay(for: "1", now: start), FactoryRefreshPacer.burst)
+        XCTAssertNil(pacer.delay(for: "1", now: start.addingTimeInterval(1)), "The burst is one read")
+        XCTAssertEqual(pacer.delay(for: "2", now: start), FactoryRefreshPacer.burst)
+        pacer.fired("1")
+        pacer.startedRead("1", at: start)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(10)), 20, "Reads start 30 s apart")
+        pacer.fired("1")
+        pacer.finishedRead("1", succeeded: false)
+        pacer.finishedRead("1", succeeded: false)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(10)), 110)
+        pacer.fired("1")
+        for _ in 0..<10 { pacer.finishedRead("1", succeeded: false) }
+        XCTAssertEqual(pacer.delay(for: "1", now: start), FactoryRefreshPacer.longest)
+        pacer.fired("1")
+        pacer.finishedRead("1", succeeded: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(40)), FactoryRefreshPacer.burst)
+    }
+
+    func testASlowAnswerIsNotOfflineAndAnAnsweredTestLeavesTheBoardAndHome() async throws {
+        XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(JarvisClientError.timedOut))
+        XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(URLError(.timedOut)))
+        XCTAssertTrue(JarvisFactoryConnectionPolicy.isNetworkFailure(JarvisClientError.networkFailure))
+
+        let cards = try board([1: ["awaiting-test"], 2: ["needs-decision"]]).answering([1, 2])
+        XCTAssertEqual(cards.columns.flatMap(\.cards).map(\.id), [2], "Only an answered test leaves")
+
+        let tests = [1, 2].map { item($0, tone: "needs_dan", action: "Try it", awaitingTest: true) }
+        let value = try report(tests, counts: (2, 0, 0, 0), awaitingTest: 2)
+        let saved = try await readDelivery(value)
+        let list = [project("1")]
+        let answered = try await FactoryDeliveryReader.load(
+            now: checkedAt,
+            projects: { JarvisResolved(value: list, error: nil) },
+            overview: { _ in JarvisResolved(value: value, error: nil) },
+            board: { _ in JarvisResolved(value: nil, error: nil) },
+            answered: { report in
+                var report = report
+                report.items.removeAll { $0.id == 1 }
+                report.counts.tests = 1
+                return report
+            }
+        )
+        var state = FactoryDeliveryHomeState()
+        state.finish(state.begin(), .success(saved))
+        XCTAssertEqual(state.data?.tests, 2)
+        // Returning Home shows the kept copy without the answered test at once.
+        let returned = state.begin(opening: true)
+        state.showCached(answered, for: returned)
+        XCTAssertEqual(state.data?.tests, 1)
+    }
+
+    func testABurstOfChangesNeverDisturbsTheListOrHoldsAPull() throws {
+        let opened = checkedAt
+        var feed = FactoryProjectFeed()
+        feed.require(since: opened)
+        _ = feed.beginRead()
+        feed.accept(try report([], counts: (0, 0, 0, 0), awaitingTest: 0))
+        feed.finishRead(succeeded: true)
+
+        // The backend marks a board stale when a change overtook its read; the next event reads it again.
+        for (seconds, stale, expected) in [
+            (40.0, true, FactoryReadState.current), (80.0, false, .current), (120.0, true, .current),
+            (160.0, true, .partial),
+        ] {
+            feed.require(since: opened.addingTimeInterval(seconds), board: true, quiet: true)
+            _ = feed.beginRead()
+            feed.accept(try board(fetchedAt: "2026-03-10T12:0\(Int(seconds) / 40):00Z", stale: stale))
+            XCTAssertNotEqual(feed.state, .lastAvailable)
+            feed.finishRead(succeeded: true)
+            XCTAssertEqual(feed.state, expected, "at \(seconds)")
+        }
+
+        // Dan pulls while a change's read runs, and more changes keep arriving.
+        feed.require(since: opened.addingTimeInterval(200), quiet: true)
+        _ = feed.beginRead()
+        let pulled = opened.addingTimeInterval(201)
+        feed.require(since: pulled)
+        XCTAssertTrue(feed.failureWouldShow, "He asked, so a failure is said")
+        feed.finishRead(succeeded: true)
+        XCTAssertFalse(feed.hasAnswered(since: pulled), "That read began before he pulled")
+        _ = feed.beginRead()
+        feed.require(since: opened.addingTimeInterval(230), quiet: true)
+        feed.finishRead(succeeded: true)
+        XCTAssertTrue(feed.hasAnswered(since: pulled), "The pull ends although another read is owed")
+        XCTAssertNotNil(feed.beginRead())
+        XCTAssertFalse(feed.failureWouldShow, "One failed read behind the page says nothing")
+    }
+
+    func testAnOlderReportFromABusyServerNeverAddsAnAnsweredTestBack() async throws {
+        let tests = [1, 2].map { item($0, tone: "needs_dan", action: "Try it", awaitingTest: true) }
+        let newer = try await readDelivery(report(
+            [tests[1]], counts: (1, 0, 0, 0), awaitingTest: 1, at: "2026-03-10T12:05:00Z"))
+        let older = try await readDelivery(report(tests, counts: (2, 0, 0, 0), awaitingTest: 2))
+        var state = FactoryDeliveryHomeState()
+        state.finish(state.begin(), .success(newer))
+        state.finish(state.begin(), .success(older))
+        XCTAssertEqual(state.data?.tests, 1)
+    }
+
     func testAProjectFeedNeverCallsAnOlderCopyCurrentAndReadsOncePerReason() throws {
         let opened = checkedAt
         let answered = checkedAt.addingTimeInterval(30)

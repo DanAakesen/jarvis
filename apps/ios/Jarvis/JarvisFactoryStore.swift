@@ -16,7 +16,8 @@ enum JarvisFactoryVerdicts {
 }
 
 /// The Factory's reads and where Dan is in it, kept for the session so a return shows what he left while it is read
-/// again. One read per project runs at a time; a new reason during it is met by one more read.
+/// again. One read per project runs at a time; a new reason during it is met by one more read. Server events are paced
+/// and read quietly, so a busy project never keeps the page reloading.
 @MainActor
 final class JarvisFactoryStore: ObservableObject {
     @Published var context = FactoryViewContext() {
@@ -25,16 +26,19 @@ final class JarvisFactoryStore: ObservableObject {
             guard context != oldValue else { return }
             placeRevision += 1
             unresolvedTaskID = nil
+            if context.projectID != oldValue.projectID || context.segment != oldValue.segment { placeChanged() }
         }
     }
     @Published private(set) var projects: [FactoryProject] = []
     @Published private(set) var isLoadingProjects = true
     @Published private(set) var projectsFailed = false
     @Published private(set) var feeds: [String: FactoryProjectFeed] = [:]
-    /// The latest read could not reach the server.
+    /// The network is gone: a read or the event stream could not reach the server.
     @Published private(set) var isOffline = false
     /// A task link whose project could not be found.
     @Published private(set) var unresolvedTaskID: String?
+    /// Bumped when a paced event asks an open releases page to read again.
+    @Published private(set) var releaseChanges: [String: Int] = [:]
 
     let verdicts: FactoryVerdictStore
     private var client: JarvisFactoryClient?
@@ -43,17 +47,21 @@ final class JarvisFactoryStore: ObservableObject {
     private var projectsRequest = UUID()
     private var placeRevision = 0
     private var accessChanges: AnyCancellable?
+    private var pacer = FactoryRefreshPacer()
+    /// The newest server event of a project not yet read.
+    private var eventAt: [String: Date] = [:]
+    private var pacedReads: [String: Task<Void, Never>] = [:]
+    /// A report read this recently is enough when Dan opens a project.
+    private static let recent: TimeInterval = 30
 
     init(verdicts: FactoryVerdictStore = JarvisFactoryVerdicts.shared) {
         self.verdicts = verdicts
         accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.clear() } }
-        // A confirmed or refused verdict changes what the server says about that project.
-        verdicts.onAnswer = { [weak self] projectID in
-            Task {
-                await JarvisAppCache.invalidate(.factory, scope: JarvisFactoryClient.overviewCacheScope(projectID))
-                self?.require(projectID)
-            }
+        // What the server says about that project changed; the answer itself never waits for this read.
+        verdicts.onAnswer = { [weak self] projectID, since, reached in
+            if reached { self?.isOffline = false }
+            self?.require(projectID, since: since, quiet: true)
         }
     }
 
@@ -62,6 +70,11 @@ final class JarvisFactoryStore: ObservableObject {
         verdicts.disconnect()
         loops.values.forEach { $0.cancel() }
         loops = [:]
+        pacedReads.values.forEach { $0.cancel() }
+        pacedReads = [:]
+        eventAt = [:]
+        pacer = FactoryRefreshPacer()
+        releaseChanges = [:]
         feeds = [:]
         projects = []
         context = FactoryViewContext()
@@ -89,34 +102,68 @@ final class JarvisFactoryStore: ObservableObject {
         await loadProjects(since: since)
     }
 
-    /// Reads every listed project again, the open one with its board.
+    /// Reads every listed project again, the open one with its board when that is on screen.
     func refresh(since: Date = Date()) {
         for project in projects { require(project.id, since: since) }
         if let open = context.projectID { require(open, since: since) }
     }
 
-    func require(_ projectID: String, since: Date = Date()) {
-        guard let client else { return }
-        var feed = feeds[projectID] ?? FactoryProjectFeed()
-        feed.require(since: since, board: projectID == context.projectID)
-        feeds[projectID] = feed
-        guard loops[projectID] == nil else { return }
-        let generation = generation
-        loops[projectID] = Task { await self.drive(projectID, client: client, generation: generation) }
+    /// Pull to refresh on one project: waits only for what that page shows.
+    func refreshProject(_ projectID: String) async {
+        verdicts.recover()
+        let since = Date()
+        require(projectID, since: since)
+        await waitForRead(projectID, since: since)
     }
 
-    func waitForReads() async {
-        for task in Array(loops.values) { await task.value }
+    /// Pull to refresh on the list of projects.
+    func refreshAll(client: JarvisFactoryClient?) async {
+        let since = Date()
+        await open(client: client)
+        for project in projects { await waitForRead(project.id, since: since) }
+    }
+
+    /// Ends with the read that covers the pull; reads that later changes cause are not waited for.
+    private func waitForRead(_ projectID: String, since: Date) async {
+        while loops[projectID] != nil, feeds[projectID]?.hasAnswered(since: since) != true {
+            guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return }
+        }
+    }
+
+    func require(_ projectID: String, since: Date = Date(), quiet: Bool = false) {
+        guard let client else { return }
+        var feed = feeds[projectID] ?? FactoryProjectFeed()
+        feed.require(since: since, board: showsBoard(projectID), quiet: quiet)
+        feeds[projectID] = feed
+        startLoop(projectID, client: client)
+    }
+
+    /// The server said a project changed. Pages that show it read it, paced; others read it when shown.
+    func changed(_ projectID: String) {
+        guard projects.contains(where: { $0.id == projectID }) else { return }
+        eventAt[projectID] = Date()
+        schedulePacedRead(projectID)
+    }
+
+    /// The event stream lost the network.
+    func streamLostNetwork() { isOffline = true }
+
+    /// The stream is back. It proves the network only, never that figures are current.
+    func streamConnected() {
+        guard isOffline else { return }
+        isOffline = false
+        verdicts.recover()
+        for project in projects { changed(project.id) }
     }
 
     func openProject(_ projectID: String) {
         context.open(projectID)
-        require(projectID)
+        require(projectID, since: Date().addingTimeInterval(-Self.recent))
     }
 
     func apply(_ focus: FactoryWorkFocus) {
         context.apply(focus, listed: projects.map(\.id))
-        if let projectID = context.projectID { require(projectID) }
+        if let projectID = context.projectID { require(projectID, since: Date().addingTimeInterval(-Self.recent)) }
     }
 
     /// A task link opens the project that holds the task. A slow lookup never moves Dan after he went elsewhere or the
@@ -137,7 +184,7 @@ final class JarvisFactoryStore: ObservableObject {
             return false
         }
         context.showTask(taskID, projectID: projectID)
-        require(projectID)
+        require(projectID, since: Date().addingTimeInterval(-Self.recent))
         return true
     }
 
@@ -158,7 +205,10 @@ final class JarvisFactoryStore: ObservableObject {
         for await update in repository.updates(newerThan: { _ in since }) {
             guard !Task.isCancelled, generation == self.generation, request == projectsRequest else { return }
             switch update {
-            case .cached(let value, _), .fresh(let value): listed(value, since: since)
+            case .cached(let value, _): listed(value, since: since)
+            case .fresh(let value):
+                listed(value, since: since)
+                isOffline = false
             case .failed: projectsFailed = true
             case .refreshing: break
             }
@@ -173,10 +223,47 @@ final class JarvisFactoryStore: ObservableObject {
         refresh(since: since)
     }
 
+    private func showsBoard(_ projectID: String) -> Bool {
+        projectID == context.projectID && (context.segment == .board || context.segment == .tasks)
+    }
+
+    private func startLoop(_ projectID: String, client: JarvisFactoryClient) {
+        guard loops[projectID] == nil else { return }
+        let generation = generation
+        loops[projectID] = Task { await self.drive(projectID, client: client, generation: generation) }
+    }
+
+    /// The board is read when it comes on screen, and events held for a page are read once it shows.
+    private func placeChanged() {
+        if let open = context.projectID, let client, feeds[open] != nil {
+            if showsBoard(open) { feeds[open]?.showBoard() } else { feeds[open]?.hideBoard() }
+            startLoop(open, client: client)
+        }
+        for projectID in Array(eventAt.keys) { schedulePacedRead(projectID) }
+    }
+
+    private func schedulePacedRead(_ projectID: String) {
+        guard context.projectID == nil || context.projectID == projectID, eventAt[projectID] != nil,
+              let delay = pacer.delay(for: projectID, now: Date()) else { return }
+        let generation = generation
+        pacedReads[projectID] = Task { [weak self] in
+            guard (try? await Task.sleep(for: .seconds(delay))) != nil else { return }
+            guard let self, generation == self.generation else { return }
+            self.pacer.fired(projectID)
+            // Left the page meanwhile: kept for when it shows again.
+            guard self.context.projectID == nil || self.context.projectID == projectID,
+                  let since = self.eventAt.removeValue(forKey: projectID) else { return }
+            self.releaseChanges[projectID, default: 0] += 1
+            self.require(projectID, since: since, quiet: true)
+        }
+    }
+
     private func drive(_ projectID: String, client: JarvisFactoryClient, generation: UUID) async {
         while generation == self.generation, let since = feeds[projectID]?.beginRead() {
+            pacer.startedRead(projectID, at: Date())
             let succeeded = await read(projectID, client: client, since: since, generation: generation)
             guard generation == self.generation else { return }
+            pacer.finishedRead(projectID, succeeded: succeeded)
             feeds[projectID]?.finishRead(succeeded: succeeded)
         }
         if generation == self.generation { loops[projectID] = nil }
@@ -203,7 +290,8 @@ final class JarvisFactoryStore: ObservableObject {
         _ projectID: String, client: JarvisFactoryClient, since: Date, generation: UUID
     ) async -> Bool {
         let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-            .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID)
+            .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
+            refreshTimeout: JarvisFactoryClient.readTimeout
         ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
         var succeeded = false
         // A kept copy leaves Dan's feedback out, so it is asked for again.
@@ -214,13 +302,17 @@ final class JarvisFactoryStore: ObservableObject {
                 feeds[projectID]?.accept(value)
                 succeeded = !isStale
             case .fresh(let value):
-                feeds[projectID]?.accept(value)
-                verdicts.reconcile(value)
+                if feeds[projectID]?.accept(value) == true { verdicts.reconcile(value) }
                 succeeded = true
                 isOffline = false
             case .failed(let error, _):
                 succeeded = false
-                isOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
+                // One quiet read that fails is not a lost network; one he asked for, or a second, is.
+                if !JarvisFactoryConnectionPolicy.isNetworkFailure(error) {
+                    isOffline = false
+                } else if feeds[projectID]?.failureWouldShow == true {
+                    isOffline = true
+                }
             case .refreshing: break
             }
         }
@@ -232,7 +324,7 @@ final class JarvisFactoryStore: ObservableObject {
     ) async -> Bool {
         guard wanted else { return true }
         let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
-            .factory, scope: projectID
+            .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
         ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
         var succeeded = false
         for await update in repository.updates(newerThan: { _ in since }) {
@@ -245,9 +337,8 @@ final class JarvisFactoryStore: ObservableObject {
                 feeds[projectID]?.accept(value)
                 succeeded = true
                 isOffline = false
-            case .failed(let error, _):
-                succeeded = false
-                isOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
+            // Only the report says offline: a board that failed beside a good report is not a lost network.
+            case .failed: succeeded = false
             case .refreshing: break
             }
         }

@@ -19,12 +19,14 @@ public enum FactoryDeliveryReader {
 
     /// Reads the project list and then one overview per project. An overview that does not say what waits for a test
     /// needs the board's labels for it. A project without any copy of what it needs fails the whole read: counts over
-    /// some of the projects, or tests counted as red decisions, would be wrong.
+    /// some of the projects, or tests counted as red decisions, would be wrong. `answered` takes out tests Dan has
+    /// just answered, so an older report does not count them again.
     public static func load(
         now: Date,
         projects: @Sendable () async -> JarvisResolved<[FactoryProject]>,
         overview: @escaping @Sendable (String) async -> JarvisResolved<FactoryOverview>,
-        board: @escaping @Sendable (String) async -> JarvisResolved<FactoryBoard>
+        board: @escaping @Sendable (String) async -> JarvisResolved<FactoryBoard>,
+        answered: @escaping @Sendable (FactoryOverview) async -> FactoryOverview = { $0 }
     ) async throws -> JarvisDeliveryLoad {
         let list = try await read(projects)
         // Projects are independent. Keep the server's order for ties and failure reporting, even when
@@ -34,9 +36,12 @@ public enum FactoryDeliveryReader {
             for (index, project) in list.value.prefix(maximumProjects).enumerated() {
                 group.addTask {
                     let result = try await read { await overview(project.id) }
-                    guard !result.value.namesTests else { return (index, result.value.separatingTests(), result.failure) }
+                    guard !result.value.namesTests else {
+                        return (index, await answered(result.value.separatingTests()), result.failure)
+                    }
                     let labels = try await read { await board(project.id) }
-                    return (index, result.value.separatingTests(labels.value), result.failure ?? labels.failure)
+                    let report = await answered(result.value.separatingTests(labels.value))
+                    return (index, report, result.failure ?? labels.failure)
                 }
             }
             var results = [ProjectResult]()
@@ -93,9 +98,11 @@ public struct FactoryDeliveryHomeState: Sendable {
         return request
     }
 
-    /// The copy on the phone, shown while the newer read runs. It never replaces an answer already on screen.
+    /// The copy on the phone, shown while the newer read runs. It replaces figures on screen only while Home opens and
+    /// only when built no earlier, so a return after answering a test counts it at once and never goes back.
     public mutating func showCached(_ load: JarvisDeliveryLoad, for request: Int) {
-        guard request == self.request, data == nil else { return }
+        guard request == self.request,
+              data.map({ isUpdating && load.data.generatedAt >= $0.generatedAt }) ?? true else { return }
         data = load.data
         couldNotLoad = false
     }
@@ -105,7 +112,12 @@ public struct FactoryDeliveryHomeState: Sendable {
         isUpdating = false
         switch result {
         case .success(let load):
-            data = load.data
+            // A server catching up with a burst of changes can answer with an older report; it never adds a test back.
+            let addsBack = data.map {
+                load.data.generatedAt < $0.generatedAt && (load.data.tests ?? 0) > ($0.tests ?? 0)
+                    && load.data.projects?.map(\.id) == $0.projects?.map(\.id)
+            } ?? false
+            if !addsBack { data = load.data }
             isLastAvailable = load.isLastAvailable
             couldNotLoad = false
         case .failure:

@@ -84,12 +84,6 @@ enum JarvisFactoryPreviewState: String {
     }
 }
 
-private enum FactoryConnectionState {
-    case connected
-    case reconnecting
-    case offline
-}
-
 /// The Factory area: every project as a card, then one project's Overview, Board, Tasks and Releases. A task, a
 /// release and the new-task card open in place. Opening anything only reads; every action that starts work needs its
 /// own explicit tap.
@@ -108,10 +102,9 @@ struct JarvisFactoryArea: View {
     /// Projects whose releases could not be read again.
     @State private var releaseErrors = Set<String>()
     @State private var contentRequest = UUID()
-    @State private var connection: FactoryConnectionState = .connected
-    @State private var streamConnected = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var releasesReadAt: [String: Date] = [:]
+    @State private var streamConnectedAt: Date?
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
@@ -132,7 +125,8 @@ struct JarvisFactoryArea: View {
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
     private var verdicts: FactoryVerdictStore { store.verdicts }
-    private var isOnline: Bool { connection != .offline && !store.isOffline }
+    private var isOffline: Bool { store.isOffline || previewState == .offline }
+    private var isOnline: Bool { !isOffline }
     private var projectID: String? { store.context.projectID }
     private var segment: FactorySegment { store.context.segment }
     private var isReleases: Bool { projectID != nil && segment == .releases }
@@ -140,7 +134,9 @@ struct JarvisFactoryArea: View {
     private var releaseView: FactoryReleaseView? { projectID.flatMap { releaseViews[$0] } }
     private var project: FactoryProject? { store.projects.first { $0.id == projectID } }
     private var releaseError: Bool { projectID.map { releaseErrors.contains($0) } ?? false }
-    private var contentKey: String { "\(projectID ?? "")-\(isReleases)-\(refreshVersion)" }
+    private var contentKey: String {
+        "\(projectID ?? "")-\(isReleases)-\(refreshVersion)-\(projectID.flatMap { store.releaseChanges[$0] } ?? 0)"
+    }
     private var canWrite: Bool { client != nil && !store.projects.isEmpty }
 
     private var taskContext: FactoryTaskContext? {
@@ -153,32 +149,36 @@ struct JarvisFactoryArea: View {
         )
     }
 
-    /// Live only while the update stream is connected and everything on screen was read since the latest reason to
-    /// read it. Releases have no stream, so they never say Live; they say when they were read, also while offline.
+    /// One status for the page on screen: when its figures were checked, or why not. It never claims "Live", since
+    /// an open event stream says nothing about what is shown, and quiet background reads do not change it.
     private var freshness: (state: JarvisFreshnessState, text: String)? {
         let releasesRead = isReleases && releaseView != nil
             ? projectID.flatMap { releasesReadAt[$0] }.map { JarvisFactoryTime.checked($0, language: language) }
             : nil
-        func dated(_ word: String) -> String { releasesRead.map { "\(word), as of \($0)" } ?? word }
-        if connection == .offline || store.isOffline { return (.failed, dated(copy.text(.offline))) }
-        if connection == .reconnecting { return (.partial, dated(copy.text(.reconnecting))) }
         if isReleases {
+            func dated(_ word: String) -> String { releasesRead.map { "\(word), as of \($0)" } ?? word }
+            if isOffline { return (.failed, dated(copy.text(.offline))) }
             guard releaseView != nil else { return nil }
-            return (releaseError ? .partial : .stale, releasesRead.map { "As of \($0)" } ?? "Cached, time unknown")
+            if releaseError {
+                return (.partial, releasesRead.map { "Last available, as of \($0)" } ?? "Last available")
+            }
+            return (.stale, releasesRead.map { "As of \($0)" } ?? "Cached, time unknown")
         }
         let feeds = projectID.map { [store.feeds[$0]] } ?? store.projects.map { store.feeds[$0.id] }
         guard !feeds.isEmpty else { return nil }
-        let state = FactoryOverviewCopy.combined(feeds.map { $0?.state ?? .loading })
         let checked = feeds.compactMap { $0?.checkedAt }.min()
             .map { JarvisFactoryTime.checked($0, language: language) }
+        if isOffline {
+            return (.failed, checked.map { "\(copy.text(.offline)), checked \($0)" } ?? copy.text(.offline))
+        }
+        var states = feeds.map { $0?.state ?? .loading }
+        if projectID == nil && store.projectsFailed { states.append(.lastAvailable) }
+        let state = FactoryOverviewCopy.combined(states)
         let text = FactoryOverviewCopy.status(state, checked: checked) ?? copy.text(.cached)
         switch state {
-        case .current:
-            if streamConnected && previewState == nil { return (.live, "Live") }
-            return (.stale, text)
+        case .current, .partial: return (.stale, text)
         case .loading, .updating, .lastAvailable: return (.partial, text)
         case .unavailable: return (.failed, text)
-        case .partial: return (.stale, text)
         }
     }
 
@@ -198,11 +198,6 @@ struct JarvisFactoryArea: View {
         self.store = store
         _searchText = State(initialValue: previewState == .search ? "Synthetic" : "")
         _searching = State(initialValue: previewState == .search)
-        if previewState == .offline {
-            _connection = State(initialValue: .offline)
-        } else if previewState == .reconnecting {
-            _connection = State(initialValue: .reconnecting)
-        }
     }
 
     var body: some View {
@@ -268,9 +263,7 @@ struct JarvisFactoryArea: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { sendPendingVerdicts() }
             guard phase == .background, liveUpdatesEnabled else { return }
-            streamConnected = false
-            connection = .reconnecting
-            // Board changes aren't replayed. Returning reads everything again.
+            // Board changes aren't replayed, so releases are read again on the next look.
             for project in store.projects { changedReleases.insert(project.id) }
         }
         .task(id: previewKey) { applyPreviewState() }
@@ -380,9 +373,12 @@ struct JarvisFactoryArea: View {
         }
     }
 
-    /// Only a confirmed report with nothing open counts as quiet; anything else keeps its card and its age.
+    /// Only a confirmed report with nothing open counts as quiet. It stays there while it is read again, so the list
+    /// does not jump; anything failed or incomplete keeps its card.
     private func isQuiet(_ id: String) -> Bool {
-        store.feeds[id]?.state == .current && shownReport(id)?.openCount == 0
+        guard let feed = store.feeds[id], feed.hasConfirmed, feed.state == .current || feed.state == .updating
+        else { return false }
+        return shownReport(id)?.openCount == 0
     }
 
     private func quietProjects(_ projects: [FactoryProject]) -> some View {
@@ -432,7 +428,6 @@ struct JarvisFactoryArea: View {
         scrollingPage { proxy in
             segmentBody(project, proxy: proxy)
         }
-        .jarvisStale(segment != .floor && feed?.board?.stale == true)
         .id(project.id)
     }
 
@@ -512,6 +507,7 @@ struct JarvisFactoryArea: View {
                     isOnline: isOnline,
                     entry: { verdicts.entry(project: project.id, issue: $0) },
                     kept: { verdicts.keptWords(project: project.id, issue: $0) },
+                    isChecking: { verdicts.isChecking($0) },
                     settling: settlingIssue,
                     approve: { approve($0) },
                     fail: { fail($0) }
@@ -521,7 +517,9 @@ struct JarvisFactoryArea: View {
                 onClearSearch: clearFilters,
                 onRetry: { store.require(project.id) }
             )
-        } else if let board = feed?.board, let context = taskContext {
+        } else if let board = feed?.board.map({ shown in
+            shown.answering(verdicts.answered(project: project.id, listedAt: shown.fetchedAt))
+        }), let context = taskContext {
             if segment == .board {
                 FactoryBoardView(
                     board: board,
@@ -545,7 +543,7 @@ struct JarvisFactoryArea: View {
                     onClearFilters: clearFilters
                 )
             }
-        } else if let feed, !feed.isReading, feed.state != .loading {
+        } else if let feed, !feed.isReading, feed.state == .lastAvailable || feed.state == .unavailable {
             JarvisFailureNotice(
                 title: "Factory did not load",
                 message: "Nothing was changed. Try again in a moment.",
@@ -585,51 +583,20 @@ struct JarvisFactoryArea: View {
         }
     }
 
+    /// Only an action Dan has to take gets a banner, so a slow or failed read never pushes the page down; the header
+    /// says how current it is and pull to refresh reads again.
     @ViewBuilder
     private var banners: some View {
-        let showsCached = !isReleases && feed?.board?.stale == true
-        let showsConnection = connection != .connected
-        let showsError = (isReleases ? releaseError && releaseView != nil : feed?.state == .lastAvailable)
-            || (store.projectsFailed && !store.projects.isEmpty)
-        if showsCached || showsConnection || showsError || store.unresolvedTaskID != nil {
-            VStack(spacing: theme.spacing.xSmall) {
-                if let taskID = store.unresolvedTaskID {
-                    JarvisStatusBanner(
-                        systemImage: "exclamationmark.circle",
-                        title: "Could not open that task.",
-                        message: "Its project was not found.",
-                        isBad: true,
-                        actionTitle: copy.text(.retry)
-                    ) {
-                        Task {
-                            if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
-                        }
-                    }
-                }
-                if showsConnection {
-                    JarvisStatusBanner(
-                        systemImage: connection == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath",
-                        title: connection == .offline ? "Offline." : "Reconnecting.",
-                        message: connection == .offline
-                            ? "Showing what was here. Nothing can be started until you are back."
-                            : "Updates continue when the connection is back."
-                    )
-                }
-                if showsCached && !showsConnection {
-                    JarvisStatusBanner(
-                        systemImage: "tray.full",
-                        title: "Cached.",
-                        message: "Showing the last board that was loaded."
-                    )
-                }
-                if showsError {
-                    JarvisStatusBanner(
-                        systemImage: "exclamationmark.circle",
-                        title: "Could not refresh.",
-                        message: "Showing what was loaded before.",
-                        isBad: true,
-                        actionTitle: copy.text(.retry)
-                    ) { Task { await refresh() } }
+        if let taskID = store.unresolvedTaskID {
+            JarvisStatusBanner(
+                systemImage: "exclamationmark.circle",
+                title: "Could not open that task.",
+                message: "Its project was not found.",
+                isBad: true,
+                actionTitle: copy.text(.retry)
+            ) {
+                Task {
+                    if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
                 }
             }
             .padding(.horizontal, theme.spacing.large)
@@ -641,8 +608,11 @@ struct JarvisFactoryArea: View {
 
     private func approve(_ item: FactoryOverviewItem) {
         guard let projectID,
-              verdicts.record(.approved, on: item, project: projectID, isOnline: isOnline) else { return }
-        // The opened card shows "Approved" for a moment before the row leaves the list.
+              verdicts.record(
+                .approved, on: item, project: projectID, isOnline: isOnline,
+                reportedAt: store.feeds[projectID]?.report?.generatedAt)
+        else { return }
+        // The opened card shows "Approving" for a moment before the row leaves the list.
         guard !reduceMotion, store.context.expandedIssue == item.issue.number else { return }
         let issue = item.issue.number
         settlingIssue = issue
@@ -672,7 +642,6 @@ struct JarvisFactoryArea: View {
             pending: entry.flatMap { $0.mayStillSave ? $0.explanation : nil },
             initial: verdicts.draft(project: target.project, issue: target.issue),
             isOnline: isOnline,
-            onChange: { verdicts.keep($0, project: target.project, issue: target.issue) },
             onSend: { sendBack(target, draft: $0) },
             onClose: { failing = nil }
         )
@@ -680,14 +649,17 @@ struct JarvisFactoryArea: View {
 
     /// The verdict belongs to the revision the sheet was opened on; a newer one is checked again first.
     private func sendBack(_ target: FactoryFailingItem, draft: FactoryFailureDraft) {
-        let current = store.feeds[target.project]?.report?.items.first { $0.issue.number == target.issue }
+        let report = store.feeds[target.project]?.report
+        let current = report?.items.first { $0.issue.number == target.issue }
         guard let current, current.canAnswer, current.test?.revision == target.revision else {
             verdicts.keep(draft, project: target.project, issue: target.issue)
             verdicts.changedUnderfoot()
             failing = nil
             return
         }
-        guard verdicts.record(.failed, on: current, project: target.project, draft: draft, isOnline: isOnline)
+        guard verdicts.record(
+            .failed, on: current, project: target.project, draft: draft, isOnline: isOnline,
+            reportedAt: report?.generatedAt)
         else { return }
         failing = nil
         if store.context.expandedIssue == target.issue { store.context.expandedIssue = nil }
@@ -812,24 +784,25 @@ struct JarvisFactoryArea: View {
                 }
             }
             guard !Task.isCancelled, contentRequest == request else { return }
-            connection = previewState == .offline
-                ? .offline : previewState == .reconnecting ? .reconnecting : .connected
             changedReleases.remove(projectID)
         } catch {
             guard !Task.isCancelled, contentRequest == request else { return }
             releaseErrors.insert(projectID)
-            if JarvisFactoryConnectionPolicy.isNetworkFailure(error) { connection = .offline }
+            // A paced read behind the page never calls the phone offline.
+            if force && JarvisFactoryConnectionPolicy.isNetworkFailure(error) { store.streamLostNetwork() }
         }
     }
 
+    /// Pull to refresh waits only for what the page shows.
     private func refresh() async {
         guard !refreshing else { return }
         refreshing = true
         if isReleases {
             await loadReleases(force: true)
+        } else if let projectID {
+            await store.refreshProject(projectID)
         } else {
-            await store.open(client: client)
-            await store.waitForReads()
+            await store.refreshAll(client: client)
         }
         refreshing = false
     }
@@ -838,40 +811,40 @@ struct JarvisFactoryArea: View {
         guard liveUpdatesEnabled, let client else { return }
         var reconnecting = false
         while !Task.isCancelled {
+            streamConnectedAt = nil
             do {
                 let recovering = reconnecting
                 try await client.listenForBoardUpdates(onConnected: {
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
-                        if recovering {
-                            for project in store.projects { changedReleases.insert(project.id) }
-                            refreshVersion += 1
-                            store.refresh()
-                        }
+                        streamConnectedAt = Date()
                         boardEventFailures = 0
-                        boardRetrySeconds = 1
-                        streamConnected = true
-                        connection = .connected
+                        store.streamConnected()
+                        // Changes aren't replayed: each shown project is read again, paced like any event.
+                        if recovering {
+                            for project in store.projects {
+                                changedReleases.insert(project.id)
+                                store.changed(project.id)
+                            }
+                        }
                     }
                 }) { update in
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
                         changedReleases.insert(update.projectId)
-                        // A read already running is not stopped; one more follows it.
-                        if store.projects.contains(where: { $0.id == update.projectId }) {
-                            store.require(update.projectId)
-                        }
-                        if update.projectId == projectID && isReleases { refreshVersion += 1 }
+                        store.changed(update.projectId)
                     }
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 boardEventFailures += 1
-                let failedOffline = JarvisFactoryConnectionPolicy.isNetworkFailure(error)
-                    && boardEventFailures >= JarvisFactoryConnectionPolicy.offlineAfterFailures
-                connection = failedOffline ? .offline : .reconnecting
+                if JarvisFactoryConnectionPolicy.isNetworkFailure(error),
+                   boardEventFailures >= JarvisFactoryConnectionPolicy.offlineAfterFailures {
+                    store.streamLostNetwork()
+                }
             }
-            streamConnected = false
+            // Only a stream that held starts the waits over, so one closed at once is not hammered.
+            if let connected = streamConnectedAt, Date().timeIntervalSince(connected) > 30 { boardRetrySeconds = 1 }
             reconnecting = true
             do {
                 try await Task.sleep(for: .seconds(boardRetrySeconds))
@@ -979,10 +952,10 @@ private struct FactoryHeader: View {
         .padding(.bottom, theme.spacing.small)
     }
 
-    /// What just happened to a verdict, with Undo while it still waits.
+    /// The newest verdict's Undo, what just happened to one, or what is still on its way.
     @ViewBuilder
     private var toast: some View {
-        if let notice = verdicts.notice {
+        if let notice = verdicts.toast {
             let undo: (() -> Void)? = notice.undoID.map { id in { verdicts.undo(id) } }
             JarvisToast(
                 text: notice.text,

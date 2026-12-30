@@ -491,15 +491,15 @@ private func isValidSubmissionID(_ value: String) -> Bool {
     ) != nil
 }
 
-/// What the Factory page may call "offline". Only a real network failure counts: a server error, a rejected token
-/// or an event stream the server closed while the phone was online must not show the offline notice.
+/// What the Factory page may call "offline". Only a lost network counts: a server error, a rejected token, a slow
+/// answer that timed out or an event stream the server closed while the phone was online must not show it.
 public enum JarvisFactoryConnectionPolicy {
     public static func isNetworkFailure(_ error: Error) -> Bool {
         if let error = error as? JarvisClientError {
-            return error == .networkFailure || error == .timedOut
+            return error == .networkFailure
         }
         if let error = error as? URLError {
-            return [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .timedOut, .cannotConnectToHost,
+            return [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .cannotConnectToHost,
                     .cannotFindHost, .dnsLookupFailed].contains(error.code)
         }
         return false

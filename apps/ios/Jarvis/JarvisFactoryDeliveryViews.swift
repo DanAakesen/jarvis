@@ -91,7 +91,9 @@ struct FactoryDeliveryRow: View {
             if let colour { part.foregroundColor = colour }
             line.append(part)
         }
-        if let entry, let problem = entry.problem, item.verdict == nil {
+        if let entry, verdicts.isChecking(entry.id), item.verdict == nil {
+            add("Checking\u{2026}", colour: design.palette.caution)
+        } else if let entry, let problem = entry.problem, item.verdict == nil {
             add(problem, colour: entry.mayStillSave ? design.palette.caution : design.palette.critical)
         } else if item.verdict == .approved {
             add(item.approvedText, colour: design.palette.positive)
@@ -192,7 +194,8 @@ struct FactoryOpenedItem: View {
     private var standingWord: (text: String, colour: Color) {
         let palette = design.palette
         let factory = JarvisPalette.shared.factoryColors
-        if isSettling { return ("Approved", palette.positive) }
+        // Not "Approved" until the server says so.
+        if isSettling { return ("Approving", palette.inkMuted) }
         if item.canAnswer { return ("Ready for your test", factory.color(.test)) }
         if item.verdict == .approved { return (item.approvedText, palette.inkMuted) }
         if item.currentFeedback != nil { return ("Changes asked", palette.inkMuted) }
@@ -321,7 +324,7 @@ struct FactoryOpenedItem: View {
             row {
                 if canAnswer || isSettling {
                     JarvisLabelledButton(
-                        title: isSettling ? "Approved" : "Approve", systemImage: JarvisFactoryGlyph.check,
+                        title: isSettling ? "Approving" : "Approve", systemImage: JarvisFactoryGlyph.check,
                         identifier: "factory.verdict.approve.\(number)", isDisabled: !verdicts.isOnline,
                         isFullWidth: true, role: isSettling ? .positive : .primary
                     ) { if !isSettling { verdicts.approve(item) } }
@@ -367,6 +370,9 @@ struct FactoryOpenedItem: View {
     private var consequence: String? {
         let entry = verdicts.entry(item.issue.number)
         // Said also offline or without a test to answer: he must know his answer may still go through.
+        if let entry, verdicts.isChecking(entry.id), item.verdict == nil {
+            return "Checking whether your answer went through."
+        }
         if let entry, entry.mayStillSave, item.verdict == nil { return entry.explanation }
         if canAnswer || isSettling {
             if !verdicts.isOnline { return "Approve and Failed need a connection." }
@@ -387,13 +393,13 @@ struct FactoryFailingItem: Identifiable {
     var id: String { "\(project)#\(issue)#\(revision)" }
 }
 
-/// What failed (ScreenPhoneFactory): reasons and an optional private note. Closing keeps what was written.
+/// What failed (ScreenPhoneFactory): reasons and an optional private note. Nothing is kept until Send back; closing
+/// without it discards what was typed.
 struct FactoryFailedSheet: View {
     let title: String
     /// An answer already sent for this test that may still be saved.
     var pending: String?
     let isOnline: Bool
-    let onChange: (FactoryFailureDraft) -> Void
     let onSend: (FactoryFailureDraft) -> Void
     let onClose: () -> Void
     @State private var draft: FactoryFailureDraft
@@ -402,13 +408,11 @@ struct FactoryFailedSheet: View {
 
     init(
         title: String, pending: String? = nil, initial: FactoryFailureDraft, isOnline: Bool,
-        onChange: @escaping (FactoryFailureDraft) -> Void, onSend: @escaping (FactoryFailureDraft) -> Void,
-        onClose: @escaping () -> Void
+        onSend: @escaping (FactoryFailureDraft) -> Void, onClose: @escaping () -> Void
     ) {
         self.title = title
         self.pending = pending
         self.isOnline = isOnline
-        self.onChange = onChange
         self.onSend = onSend
         self.onClose = onClose
         _draft = State(initialValue: initial)
@@ -446,7 +450,7 @@ struct FactoryFailedSheet: View {
                             ? "\(draft.noteOverflow) over the \(FactoryFailureDraft.maximumNote) character limit." : nil,
                         identifier: "factory.failed.note", isMultiline: true)
                     if !isOnline {
-                        Text("Needs a connection. What you wrote stays here.")
+                        Text("Needs a connection. Closing discards what you wrote.")
                             .jarvisType(.micro)
                             .foregroundStyle(design.palette.inkFaint)
                     }
@@ -459,7 +463,6 @@ struct FactoryFailedSheet: View {
             }
             .padding(.bottom, theme.spacing.large)
         }
-        .onChange(of: draft) { _, value in onChange(value) }
         .jarvisSheetChrome(detents: [.medium, .large])
     }
 }
