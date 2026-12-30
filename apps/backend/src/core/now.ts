@@ -14,39 +14,6 @@ import { formatSseEvent, registerSseShutdown, writeSseEvent } from './sse.js';
 
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
 const idSchema = { type: 'string', pattern: '^[1-9][0-9]{0,18}$', maxLength: 19 };
-/** A CI run changes the board on nearly every webhook, and each frame makes a client read the board and overview again. */
-export const boardFrameWindowMs = 10_000;
-
-/** Sends a project's first board change at once, then at most one frame per window carrying the latest version. */
-export function coalesceBoardFrames(send: (projectId: string, version: number) => void) {
-  const windows = new Map<string, { readonly timer: NodeJS.Timeout; latest?: number }>();
-  const open = (projectId: string) => {
-    windows.set(projectId, {
-      timer: setTimeout(() => {
-        const held = windows.get(projectId)?.latest;
-        windows.delete(projectId);
-        if (held === undefined) return;
-        open(projectId);
-        send(projectId, held);
-      }, boardFrameWindowMs),
-    });
-  };
-  return {
-    push(projectId: string, version: number) {
-      const window = windows.get(projectId);
-      if (window) {
-        window.latest = version;
-        return;
-      }
-      open(projectId);
-      send(projectId, version);
-    },
-    stop() {
-      for (const { timer } of windows.values()) clearTimeout(timer);
-      windows.clear();
-    },
-  };
-}
 
 export type NowActivityCategory = 'attention' | 'release' | 'credential' | 'alert';
 
@@ -269,14 +236,10 @@ export function registerNowRoutes(app: FastifyInstance) {
     let unsubscribeActivity: () => void = () => {};
     let closeWorkspace = () => {};
     let unregisterSessionConnection = () => {};
-    const boards = coalesceBoardFrames((projectId, version) => {
-      if (!closed && !writeSseEvent(response, { event: 'board', data: { projectId, version } })) end();
-    });
     const cleanup = () => {
       if (closed) return;
       closed = true;
       clearInterval(heartbeat);
-      boards.stop();
       unsubscribe();
       unsubscribeActivity();
       closeWorkspace();
@@ -297,11 +260,10 @@ export function registerNowRoutes(app: FastifyInstance) {
         if (!writeSseEvent(response, { event: 'settings_changed', data: {} })) end();
         return;
       }
-      if (event.type === 'board') {
-        boards.push(event.projectId, event.version);
-        return;
-      }
-      if (!writeSseEvent(response, { event: 'now', data: {} })) end();
+      const frame: NowSseEvent = event.type === 'board'
+        ? { event: 'board', data: { projectId: event.projectId, version: event.version } }
+        : { event: 'now', data: {} };
+      if (!writeSseEvent(response, frame)) end();
     });
     unsubscribeActivity = app.jarvisActivityHub.subscribe((event) => {
       if (closed) return;

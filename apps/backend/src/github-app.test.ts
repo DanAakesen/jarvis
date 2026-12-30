@@ -8,36 +8,32 @@ const { privateKey } = generateKeyPairSync('rsa', {
   publicKeyEncoding: { type: 'spki', format: 'pem' },
 });
 
-it('mints one token per permission set while it lasts, and never keeps a failure', async () => {
-  let now = Date.parse('2026-01-01T00:00:00Z');
+it('shares only a read mint still in progress for the same repository and permissions, and keeps no token', async () => {
   let minted = 0;
   let failing = false;
   const fetchImpl = vi.fn(async (input: string | URL | Request) => {
     if (String(input).endsWith('/installation')) return Response.json({ id: 7 });
     if (failing) return new Response('', { status: 502 });
     minted += 1;
-    return Response.json({ token: `token-${minted}`, expires_at: new Date(now + 60 * 60_000).toISOString() });
+    return Response.json({ token: `token-${minted}`, expires_at: new Date(Date.now() + 60 * 60_000).toISOString() });
   });
-  const onTokenMint = vi.fn(async () => {});
-  const issuer = createGitHubAppTokenIssuer({
-    appId: '1', getPrivateKey: async () => privateKey, fetch: fetchImpl as typeof fetch, now: () => now, onTokenMint,
-  });
+  const issuer = createGitHubAppTokenIssuer({ appId: '1', getPrivateKey: async () => privateKey, fetch: fetchImpl as typeof fetch });
+  const together = async (...reads: Promise<string>[]) => new Set(await Promise.all(reads)).size;
+  const read = () => issuer.issueForRepositoryRead('dan/app');
 
-  // A board and an overview read together, then again a few minutes later.
-  const together = await Promise.all(Array.from({ length: 20 }, () => issuer.issueForRepositoryRead('dan/app')));
-  expect(new Set(together)).toEqual(new Set(['token-1']));
-  now += 9 * 60_000;
-  expect(await issuer.issueForRepositoryRead('dan/app')).toBe('token-1');
-  expect(fetchImpl).toHaveBeenCalledTimes(2);
-  expect(await issuer.issueForActions('dan/app')).toBe('token-2');
+  expect(await together(read(), read(), issuer.issueForRepositoryRead('Dan/App'))).toBe(1);
+  expect(minted).toBe(1);
+  // A later request starts over, so a permission change applies to it.
+  await read();
+  expect(minted).toBe(2);
+  expect(await together(read(), issuer.issueForRepositoryRead('dan/other'), issuer.issueForActions('dan/app'))).toBe(3);
+  // Every write has its own token, also when two run at once.
+  expect(await together(issuer.issueForIssuesWrite('dan/app'), issuer.issueForIssuesWrite('dan/app'))).toBe(2);
+  expect(await together(issuer.issue('dan/app'), issuer.issue('dan/app'))).toBe(2);
 
-  // Under 50 minutes left it is no longer handed out, as a fresh token is promised that long.
-  now += 2 * 60_000;
-  expect(await issuer.issueForRepositoryRead('dan/app')).toBe('token-3');
-  now += 20 * 60_000;
   failing = true;
-  await expect(issuer.issueForRepositoryRead('dan/app')).rejects.toThrow('GitHub App request failed');
+  const failed = await Promise.allSettled([read(), read()]);
+  expect(failed.map((result) => result.status)).toEqual(['rejected', 'rejected']);
   failing = false;
-  expect(await issuer.issueForRepositoryRead('dan/app')).toBe('token-4');
-  expect(onTokenMint.mock.calls.map((call) => (call as unknown[])[0])).toEqual(['ok', 'ok', 'ok', 'failed', 'ok']);
+  await expect(read()).resolves.toMatch(/^token-/u);
 });

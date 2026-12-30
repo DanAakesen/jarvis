@@ -549,6 +549,32 @@ describe('Factory test verdict', () => {
     expect((await read()).items.filter((entry) => entry.awaitingTest)).toEqual([]);
   });
 
+  it('confirms two approvals sent at the same moment on their own issues, and shows a new test at once', async () => {
+    const repository = synapse();
+    repository.add(1, ['awaiting-test']);
+    repository.say(1, 'Try: Open it.');
+    const { item, send, read } = await factory(repository);
+    const approval = async (number: number) =>
+      request((await item(number)).test!.revision, { verdict: 'approved', reasons: [] });
+    const [first, second] = [await approval(2858), await approval(1)];
+
+    const answers = await Promise.all([send(2858, first), send(1, second)]);
+    expect(answers.map((answer) => [answer.statusCode, answer.json().issue, answer.json().requestId])).toEqual(
+      [[200, 2858, first.requestId], [200, 1, second.requestId]]);
+    for (const number of [1, 2858]) {
+      expect(repository.issues.get(number)!.labels).toContain('test-approved');
+      expect(repository.issues.get(number)!.labels).not.toContain('awaiting-test');
+      expect(repository.writes.filter((write) => write === `comment #${number}`)).toHaveLength(1);
+    }
+    expect((await read()).items.map((entry) => [entry.awaitingTest, entry.testVerdict])).toEqual(
+      [[undefined, 'approved'], [undefined, 'approved']]);
+
+    repository.say(1, 'Try: Open it again.');
+    repository.label(1, 'awaiting-test');
+    apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+    expect(await item(1)).toMatchObject({ awaitingTest: true, test: { try: 'Open it again.' } });
+  });
+
   it('counts a test on every device it needs, only for a reader that asks', async () => {
     const repository = github();
     repository.add(1, ['awaiting-test', 'area:iphone', 'area:watch', 'area:chat']);

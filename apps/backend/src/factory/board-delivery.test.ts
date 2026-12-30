@@ -73,12 +73,19 @@ it('parses each pull request body once, however many issues the board holds', ()
   const parses = matchAll.mock.calls.length;
   matchAll.mockRestore();
   expect(board.columns.flatMap((column) => column.cards).filter((card) => card.pr)).toHaveLength(2);
-  // One per body, and once more for each issue a pull request closes.
-  expect(parses).toBeLessThanOrEqual(4);
+  expect(parses).toBe(pullRequests.length);
 });
 
-it('gives requests that came before a change the running load, and later ones a single newer load', async () => {
-  const cache = new FactoryBoardCache();
+it('answers earlier readers without a newer load but marked stale, and later readers from one newer load', async () => {
+  let settling = false;
+  const cache: FactoryBoardCache = new FactoryBoardCache(() => {
+    // The first clock read after a load resolves is the cache storing it, before any reader has its answer.
+    if (settling) {
+      settling = false;
+      queueMicrotask(() => { cache.invalidate('2'); });
+    }
+    return 0;
+  });
   const finish: ((fetchedAt: string) => void)[] = [];
   const load = vi.fn(() => new Promise<FactoryBoard>((resolve) => {
     finish.push((fetchedAt) => resolve({ project: { id: '2', repo: 'acme/app' }, fetchedAt, stale: false, columns: [] }));
@@ -88,21 +95,21 @@ it('gives requests that came before a change the running load, and later ones a 
 
   const early = [cache.get('2', load), cache.get('2', load)];
   cache.invalidate('2');
-  const late = [cache.get('2', load), cache.get('2', load), cache.get('2', load)];
-  cache.invalidate('2');
+  const late = [cache.get('2', load), cache.get('2', load)];
   expect(load).toHaveBeenCalledTimes(1);
   finish[0]!('first');
-  expect(await answers(early)).toEqual([['first', false], ['first', false]]);
+  expect(await answers(early)).toEqual([['first', true], ['first', true]]);
   await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2));
-  // Webhooks keep coming during a CI run; the waiting requests are not sent round again.
-  cache.invalidate('2');
   finish[1]!('second');
-  expect(await answers(late)).toEqual([['second', false], ['second', false], ['second', false]]);
+  expect(await answers(late)).toEqual([['second', false], ['second', false]]);
   expect(load).toHaveBeenCalledTimes(2);
-  const next = cache.get('2', load);
-  expect(load).toHaveBeenCalledTimes(3);
+
+  cache.invalidate('2');
+  const overtaken = cache.get('2', load);
+  settling = true;
   finish[2]!('third');
-  expect((await next).board.fetchedAt).toBe('third');
+  expect(await answers([overtaken])).toEqual([['third', true]]);
+  expect(load).toHaveBeenCalledTimes(3);
 });
 
 it('keeps required checks pending and reports rules, review, and live queue evidence for the PR head', async () => {

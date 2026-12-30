@@ -51,8 +51,6 @@ const maxRepositoryResponseBytes = 1024 * 1024;
 const maxInstallationRepositories = 10_000;
 export const repositoryCacheTtlMs = 5 * 60 * 1000;
 const installationPermissionsCacheTtlMs = 5 * 60 * 1000;
-/** Every installation token handed out has at least this long left, whether just minted or reused. */
-const minTokenLifetimeMs = 50 * 60 * 1000;
 
 export class GitHubAppRequestError extends Error {
   constructor(readonly status: number) {
@@ -146,7 +144,7 @@ function createAppJwt(appId: string, privateKey: string, now: () => number): Pro
     .sign(createPrivateKey(privateKey));
 }
 
-function validInstallationToken(value: unknown, now: () => number): { readonly token: string; readonly expiresAt: number } {
+function validInstallationToken(value: unknown, now: () => number): string {
   const token = object(value);
   const expiresAt = typeof token?.expires_at === 'string' ? Date.parse(token.expires_at) : Number.NaN;
   const lifetime = expiresAt - now();
@@ -157,10 +155,10 @@ function validInstallationToken(value: unknown, now: () => number): { readonly t
     })) {
     throw new GitHubAppResponseError('invalid_response', 'GitHub installation token response is invalid');
   }
-  if (!Number.isFinite(expiresAt) || lifetime < minTokenLifetimeMs || lifetime > 65 * 60 * 1000) {
+  if (!Number.isFinite(expiresAt) || lifetime < 50 * 60 * 1000 || lifetime > 65 * 60 * 1000) {
     throw new GitHubAppResponseError('invalid_token_lifetime', 'GitHub installation token response is invalid');
   }
-  return { token: token.token, expiresAt };
+  return token.token;
 }
 
 async function findInstallation(
@@ -240,7 +238,7 @@ async function createInstallationToken(
       appToken,
       { permissions: { contents: 'read' } },
     );
-    return validInstallationToken(value, now).token;
+    return validInstallationToken(value, now);
   }, now, onTokenMint, scopeKey);
 }
 
@@ -311,9 +309,9 @@ export function createGitHubAppTokenIssuer({
   now = Date.now,
   onTokenMint,
 }: GitHubAppTokenIssuerOptions): GitHubAppTokenIssuer {
-  const tokens = new Map<string, { readonly token: string; readonly expiresAt: number }>();
-  const pendingTokens = new Map<string, Promise<string>>();
-  // Minting costs a Key Vault read, two GitHub calls and a locked SQL status write, so a token is reused while it lasts.
+  // Reads that arrive while the same repository and permissions are being minted share that mint. Nothing is kept once it
+  // settles, and every write mints its own token.
+  const mintingReads = new Map<string, Promise<string>>();
   const issue = async (repository: string, permissions: Record<string, 'read' | 'write'>): Promise<string> => {
     if (!validRepositoryName(repository)) {
       throw new Error('GitHub repository is invalid');
@@ -321,10 +319,9 @@ export function createGitHubAppTokenIssuer({
     const [owner, name] = repository.split('/');
     if (!owner || !name) throw new Error('GitHub repository is invalid');
     const scopeKey = mintScopeKey('repository', repository, permissions);
-    const reusable = tokens.get(scopeKey);
-    if (reusable && reusable.expiresAt - now() >= minTokenLifetimeMs) return reusable.token;
-    const minting = pendingTokens.get(scopeKey);
-    if (minting) return minting;
+    const readOnly = Object.values(permissions).every((access) => access === 'read');
+    const shared = readOnly ? mintingReads.get(scopeKey) : undefined;
+    if (shared) return shared;
 
     const mint = trackTokenMint(async () => {
       const appToken = await createAppJwt(appId, await getPrivateKey(), now);
@@ -364,12 +361,12 @@ export function createGitHubAppTokenIssuer({
           }
         }
       }
-      const minted = validInstallationToken(token, now);
-      tokens.set(scopeKey, minted);
-      return minted.token;
-    }, now, onTokenMint, scopeKey).finally(() => { pendingTokens.delete(scopeKey); });
-    pendingTokens.set(scopeKey, mint);
-    return mint;
+      return validInstallationToken(token, now);
+    }, now, onTokenMint, scopeKey);
+    if (!readOnly) return mint;
+    const reading = mint.finally(() => { mintingReads.delete(scopeKey); });
+    mintingReads.set(scopeKey, reading);
+    return reading;
   };
 
   const permissionCache = new Map<string, {

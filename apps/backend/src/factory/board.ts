@@ -1376,10 +1376,10 @@ export class FactoryBoardCache {
   private result({ entry, ...diagnostic }: FactoryBoardCacheSnapshot): {
     board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   } {
-    // Everyone here asked before any change that overtook the load, so only a failed load makes their answer old.
+    // An earlier reader is not held for a newer load, so a change since this one began has to show as stale.
     return {
       board: entry.board,
-      stale: 'failure' in diagnostic,
+      stale: entry.invalidated || entry.expiresAt <= this.now(),
       ...(entry.source ? { source: entry.source } : {}),
       ...diagnostic,
     };
@@ -1562,12 +1562,11 @@ export function refsIssueNumbers(text: string | null, repository: string): Set<n
 }
 
 export function desiredFactoryBoardStatus(
-  issue: Pick<FactoryBoardIssue, 'number' | 'labels'> & { blockedBy: number | readonly number[] },
-  linkedPullRequests: readonly Pick<FactoryBoardPullRequestSource, 'body' | 'draft'>[],
+  issue: Pick<FactoryBoardIssue, 'labels'> & { blockedBy: number | readonly number[] },
+  linked: readonly Pick<FactoryBoardPullRequestSource, 'draft'>[],
 ): 'Backlog' | 'Needs Dan' | 'Ready' | 'In progress' | 'In review' {
   // An open decision or test comes first: a worker label or a pull request on the issue does not hide that Dan is waited for.
   if (hasLabel(issue.labels, decisionLabel) || hasLabel(issue.labels, awaitingTestLabel)) return 'Needs Dan';
-  const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
