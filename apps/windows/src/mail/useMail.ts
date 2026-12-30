@@ -3,7 +3,7 @@ import { notify } from "../design/Feedback";
 import { createComposer, emptyCompose, type Composer } from "./compose.ts";
 import { createMailStore } from "./mail-store.ts";
 import { RECENT_STATUS_MS } from "./hub.ts";
-import { holdUnsaved, mailRuntime, takeUnsaved } from "./runtime.ts";
+import { holdUnsaved, isUnsaved, mailRuntime, releaseUnsaved, takeUnsaved } from "./runtime.ts";
 import type { DraftMode } from "./mail-types.ts";
 
 const noSubscribe = () => () => {};
@@ -45,15 +45,17 @@ export function useWriting(store: ReturnType<typeof createMailStore>, accountId:
   const state = useSyncExternalStore(composer ? composer.subscribe : noSubscribe, () => composer ? composer.state : empty);
   const live = useRef<Writing | null>(null);
   live.current = writing;
-  // Leaving the page saves what was typed first. Text that cannot be saved stays in this window and comes back with Mail.
+  // Leaving the page saves what was typed first. Until that is done, and if it fails, the text waits in this window and comes back with Mail.
   useEffect(() => () => {
     const w = live.current;
     if (!w) return;
     const c = w.composer;
+    const waiting = c.hasUnsaved() ? { ...w, inline: false } : null;
+    if (waiting) holdUnsaved(waiting);
     void c.flush().then(() => {
-      if (!c.hasUnsaved()) return c.dispose();
-      holdUnsaved({ ...w, inline: false });
-      notify("A Mail draft could not be saved. Your text is kept; open Mail to continue.", { error: true });
+      if (!waiting) return c.dispose();
+      if (!c.hasUnsaved()) { if (releaseUnsaved(waiting)) c.dispose(); }
+      else if (isUnsaved(waiting)) notify("A Mail draft could not be saved. Your text is kept; open Mail to continue.", { error: true });
     });
   }, []);
   useEffect(() => {

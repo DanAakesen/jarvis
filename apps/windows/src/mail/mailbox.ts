@@ -241,6 +241,10 @@ export type View = { query: Pick<ThreadsQuery, "folder" | "labelId" | "q">; ids:
   /** What the mirror said of this list: whether it holds the whole history, the search terms it did not apply, and that it was behind. A list built here says its own. */
   complete?: boolean; unsupported?: string[]; behind?: true };
 
+/** Where a saved draft sits: its conversation and its own message, which Gmail replaces on every save. */
+export type DraftRef = { threadId?: string; messageId?: string };
+const refOf = (d: Draft): DraftRef => ({ threadId: d.mailSelection?.threadId ?? d.threadId, messageId: d.mailSelection?.messageId });
+
 const SHARDS = 128, VIEWS = 24, PERSISTED_IDS = 2000, DETAILS_IN_MEMORY = 30;
 const shardOf = (id: string) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0; return h % SHARDS; };
 const shardName = (n: number) => "t." + n.toString(16).padStart(2, "0");
@@ -293,7 +297,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   const touched = new Map<string, number>();
   const names = new Map<string, string>();
   const kept = new Map<string, Detail>();
-  const saved = new Map<string, string | undefined>();
+  const saved = new Map<string, DraftRef>(), retired = new Map<string, number>();
   let scanned: Promise<void> | null = null;
   const remember = (id: string, detail: Detail) => { kept.delete(id); kept.set(id, detail); while (kept.size > DETAILS_IN_MEMORY) kept.delete(kept.keys().next().value!); };
 
@@ -423,19 +427,29 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     viewsChanged() { dirty.views = true; arm(); },
 
     async draft(id: string) { return readJson<Draft>(await names_("dr.", id), isDraft); },
-    /** The drafts saved here with the conversation each answers: read once, then followed as they are written. */
-    async heldDrafts(): Promise<[string, string | undefined][]> {
+    /** The drafts saved here with where each was: read once, then followed as they are written. */
+    async heldDrafts(): Promise<[string, DraftRef][]> {
       scanned ??= (async () => {
         for (const file of await vault.use(gen, lease => blobs.list(lease, account, "dr."))) {
           const draft = await readJson<Draft>(file.name, isDraft);
-          if (draft && !saved.has(draft.draftId)) saved.set(draft.draftId, draft.threadId);
+          if (draft && !saved.has(draft.draftId)) saved.set(draft.draftId, refOf(draft));
         }
       })().catch(error => { scanned = null; throw error; });
       await scanned;
       return [...saved];
     },
-    async putDraft(draft: Draft) { if (isDraft(draft)) { await io.write(await names_("dr.", draft.draftId), encode(draft)); saved.set(draft.draftId, draft.threadId); } },
-    async dropDraft(id: string) { await io.remove(await names_("dr.", id)); saved.delete(id); },
+    /** `since` is the mark of the read that returned it: a draft confirmed gone after that is not saved again. Draft files change one at a time. */
+    putDraft(draft: Draft, since?: number) {
+      return run(async () => {
+        if (!isDraft(draft) || (since !== undefined && box.retired(draft.draftId, since))) return;
+        await io.write(await names_("dr.", draft.draftId), encode(draft));
+        saved.set(draft.draftId, refOf(draft));
+      });
+    },
+    dropDraft(id: string) { return run(async () => { await io.remove(await names_("dr.", id)); saved.delete(id); }); },
+    /** The provider said it is gone, or we deleted it: a read already under way cannot bring it back. */
+    retireDraft(id: string) { retired.set(id, ++seq); return box.dropDraft(id); },
+    retired: (id: string, since = -1): boolean => (retired.get(id) ?? -1) > since,
 
     async download(messageId: string, attachmentId: string, declared?: number): Promise<{ mimeType: string; bytes: ArrayBuffer } | null> {
       const bytes = await io.read(await names_("a.", messageId + "\n" + attachmentId));

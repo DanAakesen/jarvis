@@ -689,6 +689,28 @@ test("a draft discarded elsewhere keeps the unsaved text, saves nothing by itsel
   assert.deepEqual([composer.state.removed, composer.state.dirty, composer.state.saveError, composer.state.draft.draftId], [false, false, "", draft.draftId]);
 });
 
+test("a lost answer to Save as new draft is repeated with the same key, so there is one draft", async () => {
+  const r = rig(), lose = { next: false };
+  const transport = async (operation, input) => {
+    const reply = await r.fx.transport(operation, input);
+    if (lose.next && operation === "mailDraftCreate") { lose.next = false; throw new TypeError("connection lost"); }
+    return reply;
+  };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  const m = r.fx.thread("t03").messages.at(-1);
+  const old = (await ready(composer, "reply", { threadId: "t03", messageId: m.messageId, revision: m.revision })).draftId;
+  r.fx.state.drafts.delete(old);
+  composer.edit({ text: "My own words" });
+  await composer.flush();
+  lose.next = true;
+  await composer.saveAsNew();
+  assert.deepEqual([composer.state.removed, r.fx.state.drafts.size], [true, 1]);
+  await composer.saveAsNew();
+  assert.deepEqual([...r.fx.state.drafts.values()].map(d => d.text), ["My own words"]);
+  assert.deepEqual([composer.state.removed, composer.state.dirty, composer.state.saveError], [false, false, ""]);
+});
+
 test("provider draft ids with a colon go out encoded on every draft route, and no other id may carry one", () => {
   const account = "a", key = "11111111-2222-4333-8444-555555555555";
   for (const [draft, sent] of [["s:1234567890123456789", "s%3A1234567890123456789"], ["s:-1234567890123456789", "s%3A-1234567890123456789"]]) {

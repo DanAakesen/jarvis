@@ -50,7 +50,7 @@ export function mailRuntime(): Runtime {
   return runtime;
 }
 
-/** A draft Mail could not save when its page closed, kept until Mail opens again. Jarvis asks before closing while one waits. */
+/** A draft Mail has not saved yet when its page closed, kept until it is saved or Mail takes it back. Jarvis asks before closing while one waits. */
 let unsaved: { writing: Writing; release: () => void } | null = null;
 export function holdUnsaved(writing: Writing) {
   unsaved?.release();
@@ -62,12 +62,18 @@ export function holdUnsaved(writing: Writing) {
   if (window.jarvisWindow) window.addEventListener("beforeunload", guard);
   unsaved = { writing, release: () => window.removeEventListener("beforeunload", guard) };
 }
+/** True when that writing was still waiting and is now let go; false when Mail has it back. */
+export function releaseUnsaved(writing: Writing) {
+  if (unsaved?.writing !== writing) return false;
+  unsaved.release(); unsaved = null;
+  return true;
+}
 export function takeUnsaved(accountId: string): Writing | null {
-  if (unsaved?.writing.accountId !== accountId) return null;
-  const { writing, release } = unsaved;
-  release(); unsaved = null;
+  const writing = unsaved?.writing.accountId === accountId ? unsaved.writing : null;
+  if (writing) releaseUnsaved(writing);
   return writing;
 }
+export const isUnsaved = (writing: Writing) => unsaved?.writing === writing;
 
 /** Tests and the fixtures replace the runtime; the app never does. */
 export function resetMailRuntime(next: Runtime | null = null) { unsaved?.release(); unsaved = null; runtime?.sync?.stop(); runtime?.durable?.dispose(); runtime?.hub.dispose(); runtime = next; }

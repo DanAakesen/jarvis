@@ -195,6 +195,35 @@ test("a reply discarded elsewhere keeps what was typed through leaving Mail, and
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
 }));
 
+test("leaving Mail while a save is still out keeps the warning and brings the editor back", options, () => withMailPage(async page => {
+  const { window, document, fx } = page;
+  let release, waiting = false;
+  const slow = new Promise(done => { release = done; });
+  window.jarvisWindow = { mail: async (operation, input) => {
+    if (operation === "mailDraftPatch") { waiting = true; await slow; }
+    return fx.transport(operation, input);
+  } };
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+  const click = async element => { await act(async () => element.click()); await page.settle(); };
+  const editor = () => document.querySelector(".jv-mail-editor");
+  const asks = () => { const event = new window.Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; };
+  await page.mount(); await page.settle();
+  await click(document.querySelector("#mail-row-t03 .jv-mail-main"));
+  await click(button("Reply"));
+  await act(async () => { editor().textContent = "Still typing"; editor().dispatchEvent(new window.Event("input", { bubbles: true })); });
+  await page.unmount();
+  await page.settle();
+  assert.ok(waiting, "the save is out");
+  assert.ok(asks(), "Jarvis still asks before closing");
+  await page.mount(); await page.settle();
+  assert.equal(editor()?.textContent, "Still typing", "back before the answer");
+  await act(async () => release());
+  await page.settle();
+  assert.deepEqual([...fx.state.drafts.values()].map(d => d.text), ["Still typing"]);
+  assert.equal(editor()?.textContent, "Still typing");
+  assert.equal(asks(), false);
+}));
+
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
   for (const sync of [true, false]) await withMailPage(async page => {
     const { window, document, fx } = page;

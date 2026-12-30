@@ -183,6 +183,30 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
     counting = true;
     void (async () => { do { recount = false; await api.loadLabels(); } while (recount); })().finally(() => { counting = false; });
   }
+  /**
+   * Reads the current list again from page one, as far as it was shown and one page on, and swaps it in whole. A failure, a second move or a
+   * newer view leaves the rows as they are.
+   */
+  async function relist(account: string, key: string, run: number) {
+    const shown = state.items.length, since = confirmed.epoch, current = () => run === view && account === state.accountId;
+    try {
+      let page = await cache.read(account, key, () => fetchPage(), true);
+      const items = [...page.items], seen = new Set(items.map(rowKey));
+      let incomplete = partial(page);
+      while (current() && items.length <= shown && page.nextCursor) {
+        page = await fetchPage(page.nextCursor);
+        incomplete ||= partial(page);
+        for (const t of page.items) if (!seen.has(rowKey(t))) { seen.add(rowKey(t)); items.push(t); }
+      }
+      if (!current()) return;
+      const rows = keepOpen(landed(items, since));
+      set({ items: rows, nextCursor: page.nextCursor, syncCursor: page.syncCursor ?? state.syncCursor, stale: page.stale, partial: incomplete, fetchedAt: page.fetchedAt, list: "idle", retryAt: null, selected: state.selected.filter(id => showing(rows, state.unreadOnly).some(t => t.threadId === id)) });
+    } catch (error) {
+      if (!current()) return;
+      cache.noteFailure(account, key, error);
+      set({ list: "error", listError: "The list changed while it was loading and could not be read again. Try again." });
+    }
+  }
   /** A page that held no unread rows must not end the Unread view while the service has more: keep reading until a row shows or the pages end. */
   async function fill() {
     if (filling) return;
@@ -558,6 +582,8 @@ export function createMailStore(options: { adapterFor: (accountId: string | null
         const seen = new Set(state.items.map(rowKey));
         set({ items: [...state.items, ...landed(page.items.filter(t => !seen.has(rowKey(t))), since)], nextCursor: page.nextCursor, syncCursor: page.syncCursor ?? state.syncCursor, list: "idle" });
       } catch (error) {
+        // The list moved on under its page cursor (a draft saved again): read it again from page one, once.
+        if (account && error instanceof MailError && error.reason === "stale_cursor") { if (run === view && account === state.accountId) await relist(account, key, run); return; }
         if (account) cache.noteFailure(account, key, error);
         if (run === view) set({ list: "error", listError: fail(error, "More could not be loaded.") });
       }

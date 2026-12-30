@@ -18,7 +18,7 @@ import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMai
 import { adrift, remember, restore, type Spot } from "./focus.ts";
 import { draftUnreadable, gmailDrafts } from "./compose.ts";
 import { riskyFile, senderName } from "./format.ts";
-import { MailError, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
+import { MailError, draftGone, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
 import { useReaderHeight } from "./readerHeight.ts";
 import { kept, useMailStore, useWriting } from "./useMail.ts";
@@ -317,7 +317,7 @@ export function MailView({ account }: { account: string | null }) {
     let draft: Draft;
     try { draft = await store.adapter.getDraft(draftId); }
     catch (error) {
-      if (error instanceof MailError && error.code === "not-found") {
+      if (draftGone(error)) {
         unpark(draftId); notify(gone, { error: true });
         if (store.state.place.kind === "folder" && store.state.place.id === "drafts") { store.invalidate(); void store.load({ fresh: true }); }
       }

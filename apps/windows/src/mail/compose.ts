@@ -1,6 +1,6 @@
 import { htmlToText, textToHtml } from "./format.ts";
 import { proposeShorter, type ShortenProposal } from "./shorten.ts";
-import { MailError, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
+import { MailError, draftGone, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
 import type { Sends, Submitted } from "./sends.ts";
 
 /**
@@ -117,6 +117,8 @@ export function createComposer(options: {
   const now = options.now ?? Date.now;
   /** The key of a suggestion request whose outcome is not settled (a lost answer or a Gmail pause), so asking again is the same request. */
   let suggestKey: { id: string; tag: string } | null = null;
+  /** The request keys of an unsettled Save as new draft, for the removed draft it recovers. */
+  let recovery: { draftId: string; keys: [string, string]; asked: boolean } | null = null;
   let state = emptyCompose();
   let pending: Edit = {};
   let pendingAttachments = false;
@@ -203,7 +205,7 @@ export function createComposer(options: {
           set({ saving: false, dirty: has(), notice: "An attachment is no longer available. Add it again." });
           return;
         }
-        if (error instanceof MailError && error.code === "not-found" && await adapter.getDraft(draftId, { fresh: true }).then(() => false, e => e instanceof MailError && e.code === "not-found")) {
+        if (error instanceof MailError && error.code === "not-found" && await adapter.getDraft(draftId, { fresh: true }).then(() => false, draftGone)) {
           set({ saving: false, dirty: true, final: true, removed: true, saveError: draftRemoved });
           return;
         }
@@ -401,23 +403,40 @@ export function createComposer(options: {
       return run(async () => { while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; } });
     },
 
-    /** Keeps what is written in a removed draft: a new draft of the same kind, only when the person asks. The old draft's files went with it. */
-    async saveAsNew(): Promise<void> {
-      const old = state.draft;
-      if (disposed || !state.removed || !old || state.saving) return;
-      set({ saving: true });
-      const source = old.mode !== "compose" && old.messageId ? { mode: old.mode, ...(old.threadId ? { threadId: old.threadId } : {}), messageId: old.messageId } : null;
-      let draft: Draft;
-      try {
-        draft = await adapter.createDraft(source ?? { mode: "compose" }, uuid())
-          // The original went too: what is written is kept as a new message.
-          .catch(error => { if (source && error instanceof MailError && error.code === "not-found") return adapter.createDraft({ mode: "compose" }, uuid()); throw error; });
-      } catch (error) { set({ saving: false, saveError: message(error, "A new draft could not be created. Your text is still here.") }); return; }
-      if (disposed) return;
-      const files = state.attachments.length > 0;
-      pending = { ...state.fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
-      set({ draft, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
-      await api.flush();
+    /**
+     * Keeps what is written in a removed draft: a new draft of the same kind, only when the person asks. The old draft's files went with it.
+     * A retry repeats the same request keys, so an answer lost on the way back cannot make a second draft.
+     */
+    saveAsNew(): Promise<void> {
+      return run(async () => {
+        const old = state.draft;
+        if (disposed || !state.removed || !old) return;
+        set({ saving: true });
+        if (recovery?.draftId !== old.draftId) recovery = { draftId: old.draftId, keys: [uuid(), uuid()], asked: false };
+        const { keys, asked } = recovery, replay = asked ? { replay: true as const } : undefined;
+        recovery.asked = true;
+        const source = old.mode !== "compose" && old.messageId ? { mode: old.mode, ...(old.threadId ? { threadId: old.threadId } : {}), messageId: old.messageId } : null;
+        let draft: Draft;
+        try {
+          const receipt = await adapter.createDraft(source ?? { mode: "compose" }, keys[0], replay).catch(error => {
+            // The original went too: what is written is kept as a new message.
+            if (source && draftGone(error)) return adapter.createDraft({ mode: "compose" }, keys[1], replay);
+            throw error;
+          });
+          // A repeated key answers with the first receipt, so the draft is read as it is now.
+          draft = asked ? await adapter.getDraft(receipt.draftId, { fresh: true }) : receipt;
+        } catch (error) {
+          if (asked && draftGone(error)) recovery = null;
+          set({ saving: false, saveError: message(error, "A new draft could not be created. Your text is still here.") });
+          return;
+        }
+        if (disposed) return;
+        recovery = null;
+        const files = state.attachments.length > 0;
+        pending = { ...state.fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
+        set({ draft, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
+        while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; }
+      });
     },
 
     async attach(file: { name: string; mimeType: string; bytes: ArrayBuffer }): Promise<boolean> {
@@ -517,7 +536,7 @@ export function createComposer(options: {
             try { const latest = await adapter.getDraft(draft.draftId); await adapter.deleteDraft(latest.draftId, latest.revision, uuid()); }
             catch { set({ saveError: "The draft could not be discarded." }); return false; }
           } else if (error instanceof MailError && error.code === "content") { set({ final: true, saveError: draftUnreadable.discard }); return false; }
-          else if (!(error instanceof MailError && error.code === "not-found")) { set({ saveError: message(error, "The draft could not be discarded.") }); return false; }
+          else if (!draftGone(error)) { set({ saveError: message(error, "The draft could not be discarded.") }); return false; }
         }
       }
       set(emptyCompose());

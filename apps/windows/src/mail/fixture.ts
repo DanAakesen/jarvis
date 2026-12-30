@@ -310,11 +310,20 @@ export function createFixture(options: FixtureOptions = {}) {
       return { status: 200, body: { accountId, phase: controls.phase, recentReady: true, historyComplete: controls.historyComplete, counts: { threads: all.length, messages: msgs.length, bodiesPending: msgs.filter(m => controls.pendingBodies.has(m.messageId)).length, bodiesUnavailable: msgs.filter(m => m.contentGap && m.contentGap.status !== "alternative").length, files: msgs.reduce((n, m) => n + m.attachments.length, 0) }, syncCursor: mirrorCursor(), lastSyncedAt: iso(now()), nextAttemptAt: null, notifications: { state: "watching", expiresAt: iso(now() + 24 * HOUR) }, error: null } };
     }
     if (what === "threads" && !tid) {
-      const at = q.cursor ? /^(c\d+)_(m(\d+)x\d+)$/.exec(q.cursor) : null;
-      if (q.cursor && (!at || Number(at[3]) !== generation)) return problem(409, "stale_cursor", "stale cursor");
+      // As the service: a mirrored Drafts page cursor belongs to the exact drafts listed, so a draft saved again or discarded refuses it.
+      let listed = "";
+      if (q.folder === "drafts" && !q.q?.trim()) {
+        let h = 0;
+        for (const ch of [...state.drafts.values()].map(d => d.draftId + " " + d.gmailId).join("\n")) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+        listed = "_d" + h.toString(36);
+      }
+      const at = q.cursor ? /^(c\d+)_(m(\d+)x\d+)(_d\w+)?$/.exec(q.cursor) : null;
+      if (q.cursor && (!at || Number(at[3]) !== generation || (at[4] ?? "") !== listed)) return problem(409, "stale_cursor", "stale cursor");
       const limit = q.limit ? Number(q.limit) : 30;
       if (!(limit >= 1 && limit <= 100)) return problem(400, "limit", "Too many rows asked for.");
       const out2 = page(paged(select(q), { cursor: at?.[1], limit }, q.folder ?? "inbox", q.labelId), !!q.q, at?.[2], (q.q ?? "").replace(/\bin:anywhere\b/g, ""));
+      const next = (out2.body as Body).nextCursor;
+      if (next) (out2.body as Body).nextCursor = next + listed;
       if (bad("mailSyncThreads")) (out2.body as Body).extra = true;
       return out2;
     }

@@ -1189,6 +1189,146 @@ test("drafts: a search over Drafts keeps every page, though its rows are convers
   }finally{await r.done();}
 });
 
+test("drafts: two replies on one conversation with only the discarded one saved here still lose it offline",async()=>{
+  for(const sync of [true,false]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Another reply"});
+      const park=pointers();park.park(replyDraft,"t08");
+      const durable=r.open({pointers:park});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.detail("t08");
+      await mail.getDraft(replyDraft);
+      r.fx.providerDiscard(replyDraft);
+      r.clock.t+=60_000;await durable.step("acct-a");
+      assert.deepEqual(park.ids(),[],sync?"mirror":"direct");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open({pointers:park});
+      await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,sync?"mirror":"direct");
+      await again.release();
+    }finally{await r.done();}
+  }
+});
+
+test("drafts: a read that answers after the draft was confirmed gone restores nothing",async()=>{
+  for(const sync of [true,false]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      const park=pointers();park.park(replyDraft,"t08");
+      let release,held=false,armed=false;
+      const slow=new Promise(done=>{release=done;});
+      const durable=r.open({pointers:park,late:async op=>{if(armed&&op==="mailDraftGet"&&!held){held=true;await slow;}}});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.detail("t08");
+      armed=true;
+      const reading=mail.getDraft(replyDraft);
+      reading.catch(()=>{});
+      for(let i=0;i<50&&!held;i++)await wait();
+      assert.ok(held);
+      r.fx.providerDiscard(replyDraft);
+      r.clock.t+=60_000;await durable.step("acct-a");
+      release();
+      await assert.rejects(reading,e=>e.code==="not-found",sync?"mirror":"direct");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open({pointers:park});
+      await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,"after a restart");
+      await again.release();
+    }finally{await r.done();}
+  }
+});
+
+test("drafts: a 404 that does not say the draft is missing retires nothing",async()=>{
+  const r=await rig({sync:false});
+  try{
+    providerDrafts(r);
+    const park=pointers();park.park(replyDraft,"t08");
+    let lost=false;
+    const durable=r.open({pointers:park,answer:op=>lost&&op==="mailDraftGet"?{status:404,body:{error:"not_found"}}:undefined});
+    const mail=durable.adapterFor("acct-a");
+    await mail.getDraft(replyDraft);
+    lost=true;
+    await assert.rejects(mail.getDraft(replyDraft),e=>e.code==="not-found");
+    await mail.detail("t08");
+    assert.deepEqual(park.ids(),[replyDraft]);
+    lost=false;r.fx.controls.offline=true;
+    assert.equal((await mail.getDraft(replyDraft)).draftId,replyDraft,"the saved copy still opens");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// 32 provider drafts, the mirrored Drafts list on screen with its first page, and one of the rest saved again behind it.
+async function pagedDrafts(r,options){
+  for(let i=0;i<32;i++){r.clock.t+=60_000;r.fx.providerDraft("s:"+(100+i),"d"+String(i).padStart(2,"0"),{subject:"Draft "+i,text:"text"});}
+  const durable=r.open(options);
+  await settleSync(r,durable);
+  const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+  await store.init();await flush();
+  await store.setPlace({kind:"folder",id:"drafts"});await flush();
+  assert.equal(store.state.items.length,30);
+  const resave=()=>{r.clock.t+=60_000;r.fx.providerDiscard("s:100");r.fx.providerDraft("s:100","d00",{subject:"Saved again",text:"newer"});};
+  return {durable,store,flush,resave};
+}
+
+test("drafts: Load More after a draft was saved again reads the list once from page one and keeps every draft once",async()=>{
+  const r=await rig({sync:true});
+  try{
+    const {durable,store,flush,resave}=await pagedDrafts(r);
+    resave();
+    const before=r.calls("mailSyncThreads");
+    await store.more();await flush();
+    const ids=store.state.items.map(x=>x.draftId);
+    assert.deepEqual([ids.length,new Set(ids).size,ids[0],store.state.items[0].subject],[32,32,"s:100","Saved again"]);
+    assert.deepEqual([store.state.list,store.state.listError,store.state.nextCursor],["idle","",null]);
+    assert.equal(r.calls("mailSyncThreads")-before,3,"the refused page, page one and page two");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a list that keeps changing is read again only once, and the rows on screen stay",async()=>{
+  const r=await rig({sync:true});
+  try{
+    let refuse=false;
+    const {durable,store,flush,resave}=await pagedDrafts(r,{answer:(op,input)=>refuse&&op==="mailSyncThreads"&&input.cursor?{status:409,body:{error:"stale_cursor"}}:undefined});
+    const shown=store.state.items.map(x=>x.draftId);
+    resave();refuse=true;
+    const before=r.calls("mailSyncThreads");
+    await store.more();await flush();
+    assert.deepEqual(store.state.items.map(x=>x.draftId),shown);
+    assert.equal(store.state.list,"error");
+    assert.match(store.state.listError,/changed while it was loading/);
+    assert.equal(r.calls("mailSyncThreads")-before,1,"only page one: the answers that refuse never reach the fixture");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a list left while it is read again is not overwritten by it",async()=>{
+  const r=await rig({sync:true});
+  try{
+    let release,asked=-1;
+    const slow=new Promise(done=>{release=done;});
+    // The refused page goes through; the reread of page one waits.
+    const {durable,store,flush,resave}=await pagedDrafts(r,{hold:async op=>{if(asked>=0&&op==="mailSyncThreads"&&++asked===2)await slow;}});
+    resave();asked=0;
+    const more=store.more();
+    for(let i=0;i<50&&asked<2;i++)await wait();
+    assert.equal(asked,2);
+    await store.setPlace({kind:"folder",id:"inbox"});await flush();
+    release();await more;await flush();
+    assert.ok(store.state.items.every(x=>!x.draftId),"the Inbox is on screen");
+    assert.equal(store.state.list,"idle");
+    await durable.release();
+  }finally{await r.done();}
+});
+
 test("drafts: two drafts answering one conversation on different pages are both kept and listed",async()=>{
   const r=await rig({sync:false});
   try{

@@ -135,6 +135,8 @@ export class MailError extends Error {
   }
 }
 export const isContentError = (error: unknown): error is MailError => error instanceof MailError && error.code === "content";
+/** Only `404 missing` says a draft is gone; any other not-found (a route, a source, an attachment) leaves it where it is. */
+export const draftGone = (error: unknown) => error instanceof MailError && error.code === "not-found" && error.reason === "missing";
 
 export interface MailAdapter {
   status(): Promise<Status>;
