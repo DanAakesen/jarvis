@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-30 — Dan ([#2963](https://github.com/DanAakesen/jarvis/pull/2963)) | Standing approval covers internal TestFlight previews even while Dan is away. Send one combined iPhone and Watch build for each new app revision. Check the existing upload before dispatch and report availability as soon as Apple confirms it. Device acceptance remains separate. |
 | 2026-12-29 — Dan ([#2956](https://github.com/DanAakesen/jarvis/pull/2956)) | Dan approved read-only checks for scheduled Home briefings only. Ordinary PI runs keep their existing permissions. |
 | 2026-12-13 — Owner ([#2296](https://github.com/DanAakesen/jarvis/issues/2296)) | Notification sound is out of scope for good. The owner controls sound on his phone; nothing in Jarvis chooses, changes or offers a setting for it, no design draws it, and nobody asks him about it. |
 | 2026-12-13 — Owner ([#2527](https://github.com/DanAakesen/jarvis/issues/2527)) | A fix to something that should reach the owner counts only when a real event has reached the owner's phone. Tests alone do not close such an issue. |
@@ -21,6 +22,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 ## Decisions of the last 14 days
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
+
+### 2026-12-30 · Preserve newer Obsidian saves on retry ([#2933](https://github.com/DanAakesen/jarvis/pull/2933))
+
+After an upload loses confirmation, keep a newer Obsidian save even when its text matches the older version. A deliberate restore and an unchanged save can look identical. Git history retains the earlier edit. Pause uploads if sync could rewrite or remove a name, preserve both copies and continue downloads. The final check cannot prevent a concurrent edit during the upload itself.
 
 ### 2026-12-30 · Keep email pictures proportional and visible text available ([#2960](https://github.com/DanAakesen/jarvis/pull/2960))
 
