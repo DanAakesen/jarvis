@@ -94,6 +94,26 @@ private actor FakeGmail: JarvisMailAdapter {
 
     /// The service cannot read drafts just now.
     func failDrafts(_ value: Bool) { failsDrafts = value }
+    /// Gmail's copy has a content gap, so the service will neither read nor write it (422).
+    private var unreadable: Set<String> = []
+    func setUnreadable(_ draftId: String, _ value: Bool) {
+        if value { unreadable.insert(draftId) } else { unreadable.remove(draftId) }
+    }
+    private func whole(_ draftId: String) throws {
+        if unreadable.contains(draftId) {
+            throw JarvisMailError(.content, message: "incomplete content", status: 422, reason: "incomplete_content")
+        }
+    }
+    private(set) var patches = 0
+    /// Gmail stores a written draft with its own line endings and adds names to addresses.
+    private var rewrites = false
+    func rewriteDrafts() { rewrites = true }
+    private func rewrite(_ object: inout [String: Any]) {
+        guard rewrites, let text = object["text"] as? String else { return }
+        object["text"] = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\n", with: "\r\n")
+            + (text.hasSuffix("\n") ? "" : "\r\n")
+        object["to"] = (object["to"] as? [[String: Any]])?.map { $0.merging(["name": "Anna"]) { first, _ in first } }
+    }
 
     private func draftsAnswer() throws {
         try online()
@@ -430,9 +450,12 @@ private actor FakeGmail: JarvisMailAdapter {
         createdDrafts += 1
         let id = "draft\(drafts.count + 1)"
         let recipients = input.to.map(addresses) ?? (input.mode == .reply ? [["email": "maja@example.com"]] : [])
-        drafts[id] = ["draftId": id, "revision": "\(id)-1", "mode": input.mode.rawValue, "to": recipients,
-                      "cc": input.cc.map(addresses) ?? [], "bcc": [], "subject": input.subject ?? "Re: Subject t1",
-                      "text": input.text ?? "", "attachments": []]
+        var object: [String: Any] = ["draftId": id, "revision": "\(id)-1", "mode": input.mode.rawValue,
+                                     "to": recipients, "cc": input.cc.map(addresses) ?? [], "bcc": [],
+                                     "subject": input.subject ?? "Re: Subject t1", "text": input.text ?? "",
+                                     "attachments": []]
+        rewrite(&object)
+        drafts[id] = object
         return try draft(id)
     }
 
@@ -440,6 +463,7 @@ private actor FakeGmail: JarvisMailAdapter {
         try await held()
         try draftsAnswer()
         draftReads += 1
+        try whole(draftId)
         return try draft(draftId)
     }
 
@@ -448,13 +472,16 @@ private actor FakeGmail: JarvisMailAdapter {
         try await held()
         try draftsAnswer()
         _ = try draft(draftId)
+        try whole(draftId)
         guard var object = drafts[draftId], object["revision"] as? String == revision else {
             throw JarvisMailError(.conflict, message: "changed", status: 409)
         }
+        patches += 1
         if let to = patch.to { object["to"] = addresses(to) }
         if let text = patch.text { object["text"] = text }
         if let subject = patch.subject { object["subject"] = subject }
         object["revision"] = revision + "+"
+        rewrite(&object)
         drafts[draftId] = object
         return try draft(draftId)
     }
@@ -1340,6 +1367,185 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertTrue(reviewed)
         created = await gmail.createdDrafts
         XCTAssertEqual(created, 1)
+    }
+
+    // MARK: Opening the draft Dan tapped (#2966)
+
+    private let unreadableNote = "Jarvis can't read all of this draft yet. It is unchanged in Gmail."
+
+    func testADraftTheServiceCannotReadIsNeverShownAsAnEmptyMessage() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        await gmail.setUnreadable(firstDraft, true)
+        store.openDraft(firstDraft)
+        var composer = try XCTUnwrap(store.composer)
+        try await waits("failed") { composer.error != nil }
+        XCTAssertTrue(composer.isAwaitingDraft)
+        XCTAssertEqual(composer.title, "Draft")
+        XCTAssertEqual(composer.error, unreadableNote)
+        XCTAssertFalse(composer.canReview)
+        store.closeComposer()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(store.notice, "nothing was typed, so nothing is kept")
+        XCTAssertEqual(drafts.keys, [])
+
+        // The other draft still opens, and this one once the service can read it.
+        let other = try await loaded(store, secondDraft)
+        XCTAssertEqual(other.body, "Written elsewhere d2")
+        store.closeComposer()
+        store.openDraft(firstDraft)
+        composer = try XCTUnwrap(store.composer)
+        try await waits("failed again") { composer.error != nil }
+        await gmail.setUnreadable(firstDraft, false)
+        await composer.load()
+        XCTAssertFalse(composer.isAwaitingDraft)
+        XCTAssertNil(composer.error)
+        XCTAssertEqual(composer.body, "Written elsewhere d1")
+        let patches = await gmail.patches, created = await gmail.createdDrafts
+        XCTAssertEqual(patches, 0)
+        XCTAssertEqual(created, 0)
+
+        // A gap found while writing keeps the text here and says why.
+        await gmail.setUnreadable(firstDraft, true)
+        composer.body = "Typed"
+        let written = await composer.save()
+        XCTAssertFalse(written)
+        XCTAssertEqual(composer.saveState, .failed(unreadableNote))
+        XCTAssertEqual(composer.body, "Typed")
+    }
+
+    func testAnOpenDraftThatFailedIsReadAgainOnReturn() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        await gmail.failDrafts(true)
+        store.openDraft(firstDraft)
+        let composer = try XCTUnwrap(store.composer)
+        try await waits("failed") { composer.error != nil }
+        XCTAssertTrue(composer.isAwaitingDraft)
+        await gmail.failDrafts(false)
+        await store.activate()
+        XCTAssertFalse(composer.isAwaitingDraft)
+        XCTAssertEqual(composer.body, "Written elsewhere d1")
+    }
+
+    func testAPhoneAppDraftOpensWithItsTextAndNothingIsWritten() async throws {
+        let drafts = MemoryDrafts()
+        let (gmail, store) = await withTwoDrafts(drafts)
+        await gmail.editDraft(firstDraft, subject: "", text: "Line one\r\nLine two\r\n")
+        await gmail.holdDrafts()
+        store.openDraft(firstDraft)
+        var composer = try XCTUnwrap(store.composer)
+        try await untilDraftCallWaits(gmail)
+        XCTAssertTrue(composer.isAwaitingDraft, "no empty editor while it is read")
+        await gmail.releaseDrafts()
+        try await waits("read") { !composer.isAwaitingDraft }
+        XCTAssertEqual(composer.title, "Draft")
+        XCTAssertEqual(composer.body, "Line one\r\nLine two\r\n")
+        store.closeComposer()
+        try await Task.sleep(for: .milliseconds(50))
+        let again = await draftStore(gmail, drafts)
+        composer = try await loaded(again, firstDraft)
+        XCTAssertEqual(composer.body, "Line one\r\nLine two\r\n")
+        again.closeComposer()
+        try await Task.sleep(for: .milliseconds(50))
+        let patches = await gmail.patches, created = await gmail.createdDrafts
+        XCTAssertEqual(patches, 0)
+        XCTAssertEqual(created, 0)
+    }
+
+    func testAJarvisDraftRoundTripsAfterGmailRewritesIt() async throws {
+        let gmail = FakeGmail()
+        await gmail.rewriteDrafts()
+        let drafts = MemoryDrafts()
+        let store = await draftStore(gmail, drafts)
+        store.composeNew(JarvisMailLink(to: ["a@example.com"], body: "Hi\nSee you"))
+        var composer = try XCTUnwrap(store.composer)
+        let saved = await composer.save()
+        XCTAssertTrue(saved)
+        let id = try XCTUnwrap(composer.draftId)
+        store.closeComposer()
+        try await Task.sleep(for: .milliseconds(50))
+
+        var again = await draftStore(gmail, drafts)
+        composer = try await loaded(again, id)
+        XCTAssertEqual(composer.body, "Hi\r\nSee you\r\n")
+        composer.body += "At five"
+        await gmail.setOffline(true)
+        again.closeComposer()
+        try await waits("kept") { again.notice?.text == "Draft kept on this iPhone" }
+        await gmail.setOffline(false)
+        // Another app saves it with other line endings: the same words, so not a change.
+        await gmail.editDraft(id, text: "Hi\nSee you")
+        again = await draftStore(gmail, drafts)
+        again.openDraft(id)
+        composer = try XCTUnwrap(again.composer)
+        await composer.load()
+        XCTAssertNil(composer.error)
+        let written = await composer.save()
+        XCTAssertTrue(written)
+        let text = await gmail.draftText(id)
+        XCTAssertEqual(text, "Hi\r\nSee you\r\nAt five\r\n")
+        let created = await gmail.createdDrafts
+        XCTAssertEqual(created, 1)
+    }
+
+    func testOpeningFromDraftsShowsTextTypedInItsReply() async throws {
+        for restarts in [false, true] {
+            let gmail = FakeGmail()
+            await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+            let drafts = MemoryDrafts()
+            var store = await draftStore(gmail, drafts)
+            await store.open(try row(store, "t1")).value
+            store.reply(.reply, to: try XCTUnwrap(store.conversation?.latest))
+            var composer = try XCTUnwrap(store.composer)
+            composer.body = "First"
+            let created = await composer.save()
+            XCTAssertTrue(created)
+            let id = try XCTUnwrap(composer.draftId)
+            composer.body = "First, then more"
+            await gmail.setOffline(true)
+            store.closeComposer()
+            try await waits("kept") { store.notice?.text == "Draft kept on this iPhone" }
+            await gmail.setOffline(false)
+
+            if restarts { store = await draftStore(gmail, drafts) }
+            store.openDraft(id)
+            composer = try XCTUnwrap(store.composer)
+            XCTAssertEqual(composer.body, "First, then more", "restarts \(restarts)")
+            await composer.load()
+            XCTAssertEqual(composer.body, "First, then more")
+        }
+    }
+
+    func testADraftDiscardedInAnotherAppLeavesTheInboxRowAndStaysGone() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX"])])
+        await gmail.add("t2", [Message(id: "m2", labels: ["INBOX"])])
+        await gmail.addDraft(firstDraft, thread: "t1", message: "d1")
+        let written = SavedInbox()
+        let store = unconnected(gmail, snapshots: written)
+        await store.connect()
+        await gmail.freezeSavedCopy()
+        await store.activate()
+        XCTAssertTrue(try row(store, "t1").isDraft, "Gmail still has it")
+        let before = await written.load()
+
+        await gmail.discardDraft(firstDraft)
+        await store.activate()
+        XCTAssertFalse(try row(store, "t1").isDraft)
+        await store.sync()
+        XCTAssertFalse(try row(store, "t1").isDraft, "the saved copy does not bring it back")
+        await store.setFilter(.unread)
+        await store.setFilter(.all)
+        XCTAssertFalse(try row(store, "t1").isDraft)
+
+        // After a restart, from an Inbox saved on the iPhone before the discard.
+        let cache = SavedInbox()
+        await cache.save(try XCTUnwrap(before))
+        let again = unconnected(gmail, snapshots: cache)
+        await again.activate()
+        XCTAssertFalse(try row(again, "t1").isDraft)
+        await again.sync()
+        XCTAssertFalse(try row(again, "t1").isDraft)
     }
 
     private func connected(_ gmail: FakeGmail, pending: MemorySends = MemorySends(),

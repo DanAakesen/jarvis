@@ -143,6 +143,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var seenMessages: [String: Set<String>] = [:]
     /// Draft messages Gmail no longer has, so a saved copy cannot bring them back.
     @ObservationIgnored private var goneDraftMessages: Set<String> = []
+    /// Per conversation, the revisions whose draft Gmail no longer has, and its row as Gmail gives it now.
+    @ObservationIgnored private var lostDrafts: [String: (stale: Set<String>, row: JarvisMailRow)] = [:]
     @ObservationIgnored private var chains: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var undos: [UUID: Undo] = [:]
     @ObservationIgnored private var details: [String: JarvisMailDetail] = [:]
@@ -224,9 +226,11 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         await restoreSnapshot()
         if adapter == nil, await !establish() { return }
         let key = currentKey
-        // Drafts are written and discarded wherever Dan reads mail, so a return asks Gmail again.
+        // Drafts are written and discarded wherever Dan reads mail, so a return asks Gmail again, also for a list
+        // that shows a draft: the saved copy can lag behind.
         if key.place == .folder(.drafts) { pages[key]?.readAt = nil }
-        switch await freshen(key) {
+        let read: ReadResult? = showsDraftMark ? await startRead(key, direct: true).value : await freshen(key)
+        switch read {
         case nil: await loadLabelsIfStale()
         case .landed: await loadLabels()
         case .failed(let message): showFailure(of: key, message)
@@ -237,9 +241,13 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             await freshenInbox()
         }
         await checkDrafts()
+        // A draft that could not be opened is read again once Mail is back.
+        if let open = composer, open.isAwaitingDraft, open.error != nil { await open.load() }
         await recoverSends()
         await flushDrafts()
     }
+
+    private var showsDraftMark: Bool { place != .folder(.drafts) && rows.contains(where: \.isDraft) }
 
     /// Signed-in prefetch, so Mail opens on the Inbox's All and Unread lists and its counts. Reads only: nothing is
     /// opened, marked, sent or saved to Gmail and no pictures are fetched. A read that is fresh or already on its way
@@ -459,7 +467,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             }
         }
         markListsStale()
-        await reload()
+        await reload(direct: showsDraftMark)
         await loadLabels()
         await recoverSends()
     }
@@ -1436,6 +1444,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         outdated = []
         seenMessages = [:]
         goneDraftMessages = []
+        lostDrafts = [:]
         chains = [:]
         undos = [:]
         details = [:]
@@ -1562,7 +1571,10 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     private func land(_ page: JarvisMailPage, _ request: ListRequest, in key: ListKey, requested: Int, read: UUID) {
         let isShown = key == currentKey
         let held = pages[key] ?? ListPage()
-        let incoming = page.items.map(JarvisMailRow.init).compactMap {
+        if !request.mirror && key.place != .folder(.drafts) {
+            noteLostDrafts(held.rows, live: page.items.map(JarvisMailRow.init))
+        }
+        let incoming = listedRows(page, fromCopy: request.mirror).compactMap {
             overlay($0, in: key, requested: requested, isShown: isShown)
         }
         var next = incoming
@@ -1598,7 +1610,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     private func append(_ page: JarvisMailPage, to key: ListKey, requested: Int) {
         let isShown = key == currentKey
-        let incoming = page.items.map(JarvisMailRow.init).compactMap {
+        let incoming = listedRows(page, fromCopy: pages[key]?.request?.mirror == true).compactMap {
             overlay($0, in: key, requested: requested, isShown: isShown)
         }
         let held = Set(pages[key]?.rows.map(\.id) ?? [])
@@ -1607,6 +1619,30 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         }
         pages[key]?.nextCursor = page.nextCursor
         if isShown { follow(incoming) }
+    }
+
+    /// A page's rows. Where the saved copy still shows a draft Gmail no longer has, Gmail's row stands in.
+    private func listedRows(_ page: JarvisMailPage, fromCopy: Bool) -> [JarvisMailRow] {
+        page.items.map(JarvisMailRow.init).map { row in
+            guard fromCopy, let lost = lostDrafts[row.threadId], lost.stale.contains(row.revision) else { return row }
+            var live = lost.row
+            // The copy's row says whether it is unread in this folder.
+            if row.isUnread { live.labelIds.insert("UNREAD") } else { live.labelIds.remove("UNREAD") }
+            return live
+        }
+    }
+
+    /// Only Gmail's own answer for a conversation says its draft is gone; a row missing from a page proves nothing.
+    private func noteLostDrafts(_ held: [JarvisMailRow], live: [JarvisMailRow]) {
+        for row in live {
+            guard !row.isDraft else {
+                lostDrafts[row.threadId] = nil
+                continue
+            }
+            var stale = lostDrafts[row.threadId]?.stale ?? []
+            stale.formUnion(held.filter { $0.threadId == row.threadId && $0.isDraft }.map(\.revision))
+            if !stale.isEmpty { lostDrafts[row.threadId] = (stale, row) }
+        }
     }
 
     /// The open conversation and the selection follow what the shown list now says.

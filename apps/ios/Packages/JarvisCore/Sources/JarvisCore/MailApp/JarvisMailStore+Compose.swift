@@ -74,7 +74,7 @@ extension JarvisMailStore {
     public func reply(_ mode: JarvisMailDraftMode, to message: JarvisMailMessage, suggest: Bool = false) {
         guard let adapter, allowCompose() else { return }
         let key = "\(mode.rawValue):\(message.messageId)"
-        let next: JarvisMailComposer
+        var next: JarvisMailComposer
         if let kept = held(key) {
             next = kept
         } else if let record = storedDraft(key) {
@@ -93,17 +93,20 @@ extension JarvisMailStore {
             )
             _ = watched(next)
         }
-        heldComposers[key] = next
+        // The same Gmail draft edited from Drafts holds newer text than this reply.
+        if let draftId = next.draftId, !next.hasUnsavedText, let other = composing(draftId) { next = other }
+        heldComposers[heldKey(next)] = next
         let read = present(next)
         // Reply all and Forward need the server's recipients and copied content before Dan can check them.
-        if mode != .reply && next.draftId == nil { Task { await next.save(force: true) } }
-        if suggest { Task { await next.suggest() } }
+        if mode != .reply && next.draftId == nil { Task { [next] in await next.save(force: true) } }
+        if suggest { Task { [next] in await next.suggest() } }
         if let read {
             let run = generation
+            let composed = next
             Task {
                 _ = await read.value
                 // Its draft was discarded in Gmail and nothing unsaved is left: Reply starts afresh.
-                if next.draftId == nil && !next.isRemoved && !next.isClosed && run == generation {
+                if composed.draftId == nil && !composed.isRemoved && !composed.isClosed && run == generation {
                     reply(mode, to: message)
                 }
             }
@@ -128,17 +131,21 @@ extension JarvisMailStore {
     public func openDraft(_ draftId: String) {
         guard let adapter, allowCompose() else { return }
         let key = "draft:\(draftId)"
-        let next: JarvisMailComposer
-        if let kept = held(key) {
-            next = kept
-        } else if let record = storedDraft(key), record.isUnsaved {
-            next = watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
-        } else {
-            next = watched(JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
-                                              draftId: draftId))
-        }
-        heldComposers[key] = next
+        let next = composing(draftId) ?? held(key) ?? watched(JarvisMailComposer(
+            key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts, draftId: draftId))
+        heldComposers[heldKey(next)] = next
         present(next)
+    }
+
+    /// The compose that already has this Gmail draft's text Gmail does not, however it was opened.
+    private func composing(_ draftId: String) -> JarvisMailComposer? {
+        if let kept = heldComposers.values.first(where: {
+            $0.draftId == draftId && $0.accountId == accountId && $0.hasUnsavedText
+        }) { return kept }
+        guard let adapter, let entry = drafts?.all().first(where: {
+            $0.record.accountId == accountId && $0.record.draftId == draftId && $0.record.isUnsaved
+        }) else { return nil }
+        return watched(JarvisMailComposer(key: entry.key, record: entry.record, adapter: adapter, drafts: drafts))
     }
 
     /// Only Gmail's drafts list says which saved draft a message is.
@@ -171,14 +178,15 @@ extension JarvisMailStore {
         guard let current = composer else { return }
         composer = nil
         current.isClosed = true
-        guard current.hasContent || current.draftId != nil else {
+        // An unread draft with nothing typed is only put away, and read again next time.
+        guard !current.isAwaitingDraft, current.hasContent || current.draftId != nil else {
             current.persist()
             heldComposers = heldComposers.filter { $0.value !== current }
             return
         }
         current.persist()
         heldComposers[heldKey(current)] = current
-        let wrote = current.isDirty
+        let wrote = current.hasUnsavedText
         let hadDraft = current.draftId != nil
         let run = generation
         Task {

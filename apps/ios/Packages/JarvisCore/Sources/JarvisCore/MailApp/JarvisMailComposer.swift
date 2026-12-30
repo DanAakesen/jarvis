@@ -118,14 +118,20 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         error = holdNote
     }
 
+    /// An existing draft that has not been read and has nothing typed here: there is nothing safe to edit.
+    public var isAwaitingDraft: Bool { draftId != nil && saved == nil && restored == nil && touched.isEmpty }
+
     public var title: String {
         switch mode {
-        case .compose: "New message"
+        case .compose: isGmailDraft ? "Draft" : "New message"
         case .reply: "Reply"
         case .replyAll: "Reply all"
         case .forward: "Forward"
         }
     }
+
+    /// Opened from Gmail's drafts rather than written here.
+    private var isGmailDraft: Bool { key.drop { $0 != "/" }.hasPrefix("/draft:") }
 
     /// Jarvis can write a reply to a received message, never a forward or a new mail.
     public var canSuggest: Bool { (mode == .reply || mode == .replyAll) && messageId != nil && threadId != nil }
@@ -145,6 +151,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         guard let base = saved ?? restored else { return touched }
         return Set(Fields.names.filter { !fields.same($0, as: base) })
     }
+
+    /// Something typed here is not in Gmail yet.
+    var hasUnsavedText: Bool { draftId == nil ? isDirty : !unsavedFields.isEmpty }
 
     var accountId: String { adapter.accountId }
 
@@ -167,7 +176,8 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     /// `press` is set for Review or Attach: the removals found when Dan pressed it.
     private func save(force: Bool, press: Int?) async -> Bool {
         while let running = saving { _ = await running.value }
-        guard !isDiscarded else { return false }
+        // Nothing is typed into a draft that has not been read, so there is nothing to save.
+        guard !isDiscarded, !isAwaitingDraft else { return false }
         persist()
         guard (force && draftId == nil) || isDirty || pendingCreate != nil else {
             isConflicted = false
@@ -208,6 +218,11 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
     private func read() async -> Bool {
         guard let draftId else { return false }
         let before = fields, unsaved = unsavedFields
+        // A draft being read again shows that it is loading, not the last failure.
+        if isAwaitingDraft {
+            error = nil
+            saveState = .idle
+        }
         do {
             let draft = try await adapter.getDraft(draftId)
             merge(draft, unsaved: unsaved, before: before)
@@ -219,11 +234,19 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             if Self.isGone(error) {
                 loseDraft()
             } else {
-                saveState = .failed(JarvisMailStore.message(error))
-                self.error = JarvisMailStore.message(error)
+                saveState = .failed(failureText(error))
+                self.error = failureText(error)
             }
             return false
         }
+    }
+
+    /// The service's words for mail it cannot read whole ("incomplete content") say nothing to Dan.
+    private func failureText(_ error: any Error) -> String {
+        guard (error as? JarvisMailError)?.code == .content else { return JarvisMailStore.message(error) }
+        // Without a draft yet, it is the original of a forward that could not be copied.
+        return draftId == nil ? "Jarvis can't read all of the original message yet."
+            : "Jarvis can't read all of this draft yet. It is unchanged in Gmail."
     }
 
     /// Takes Gmail's draft without giving up text only this iPhone has: a field keeps it when it was unsaved, or typed
@@ -236,9 +259,9 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
         for name in Fields.names where unsaved.contains(name) || !local.same(name, as: before) {
             next[name] = local[name]
             // A draft never read on this iPhone has nothing to lose where Gmail's field is empty.
-            let moved = base.map { !server.same(name, as: $0) }
+            let moved = base.map { !server.sameText(name, as: $0) }
                 ?? (revision == nil ? !server[name].isEmpty : draft.revision != revision)
-            if moved && !local.same(name, as: server) { isBoth = true }
+            if moved && !local.sameText(name, as: server) { isBoth = true }
         }
         if draft.revision != revision { step = .edit }
         revision = draft.revision
@@ -326,7 +349,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
             saveState = .failed(isConflicted ? Self.changedNote : "Changed elsewhere")
         } catch {
             if (error as? JarvisMailError)?.outcomeUnknown != true { pendingCreate = nil }
-            saveState = .failed(JarvisMailStore.message(error))
+            saveState = .failed(failureText(error))
         }
         persist()
         return false
@@ -404,7 +427,7 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
                 self.persist()
                 return true
             } catch {
-                if Self.isGone(error) { self.loseDraft() } else { self.error = JarvisMailStore.message(error) }
+                if Self.isGone(error) { self.loseDraft() } else { self.error = self.failureText(error) }
                 return false
             }
         }
@@ -504,13 +527,14 @@ public struct JarvisMailAttachChoice: Sendable, Equatable {
 
     /// Keeps the text on this iPhone, so it survives the app being closed.
     public func persist() {
-        guard !isDiscarded, let drafts else { return }
+        // An unread draft with nothing typed has nothing to keep, and must not replace what was stored.
+        guard !isDiscarded, let drafts, !isAwaitingDraft else { return }
         guard hasContent || draftId != nil else { return drafts.remove(key) }
         drafts.save(JarvisMailDraftRecord(
             accountId: adapter.accountId, mode: mode, threadId: threadId, messageId: messageId,
             sourceRevision: sourceRevision, quote: quote, to: to, cc: cc, subject: subject, body: body,
             draftId: draftId, revision: revision, touched: touched,
-            isUnsaved: draftId == nil ? isDirty : !unsavedFields.isEmpty,
+            isUnsaved: hasUnsavedText,
             isRemoved: isRemoved ? true : nil, base: saved ?? restored,
             isConflicted: isConflicted ? true : nil, lostFiles: lostFiles.isEmpty ? nil : lostFiles,
             files: draftFiles.isEmpty ? nil : draftFiles
@@ -627,6 +651,17 @@ private extension JarvisMailDraftText {
     /// Addresses compare as addresses: Gmail writes them its own way.
     func same(_ name: String, as other: Self) -> Bool {
         name == "to" || name == "cc" ? Self.sameAddresses(self[name], other[name]) : self[name] == other[name]
+    }
+
+    /// Whether another app changed the words: Gmail and others rewrite line endings and trailing space.
+    func sameText(_ name: String, as other: Self) -> Bool {
+        guard name == "body" else { return same(name, as: other) }
+        let words = { (text: String) in
+            var tidy = text.replacingOccurrences(of: "\r\n", with: "\n")
+            while tidy.last?.isWhitespace == true { tidy.removeLast() }
+            return tidy
+        }
+        return words(body) == words(other.body)
     }
 
     func matches(_ other: Self) -> Bool {

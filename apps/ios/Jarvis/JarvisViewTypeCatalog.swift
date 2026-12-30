@@ -195,6 +195,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisMailComposeReview", { JarvisMailComposeReview.Body.self }),
         ("JarvisMailComposeSheet", { JarvisMailComposeSheet.Body.self }),
         ("JarvisMailComposeSummaryRow", { JarvisMailComposeSummaryRow.Body.self }),
+        ("JarvisMailComposeUnread", { JarvisMailComposeUnread.Body.self }),
         ("JarvisMailEarlierMessage", { JarvisMailEarlierMessage.Body.self }),
         ("JarvisMailFoldersSheet", { JarvisMailFoldersSheet.Body.self }),
         ("JarvisMailLatestMessage", { JarvisMailLatestMessage.Body.self }),

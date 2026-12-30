@@ -7,7 +7,7 @@ private enum JarvisMailComposeMetrics {
     static let inset: CGFloat = 18
     static let fieldLabel: CGFloat = 56
     static let fieldHeight: CGFloat = 40
-    static let savedWidth: CGFloat = 64
+    static let savedWidth: CGFloat = 76
     static let bodyMinimum: CGFloat = 126
     static let footerVertical: CGFloat = 8
     static let dot: CGFloat = 5
@@ -95,7 +95,8 @@ struct JarvisMailComposeHeader: View {
     @Environment(\.jarvisTheme) private var theme
 
     private var savedText: String {
-        switch composer.saveState {
+        if composer.isAwaitingDraft { return "" }
+        return switch composer.saveState {
         case .idle: ""
         case .saving: "Saving"
         case .saved: "Saved"
@@ -116,6 +117,7 @@ struct JarvisMailComposeHeader: View {
                 .jarvisType(.micro)
                 .foregroundStyle(design.palette.inkFaint)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
                 .frame(width: JarvisMailComposeMetrics.savedWidth, alignment: .trailing)
         }
         .padding(.horizontal, theme.spacing.medium)
@@ -132,16 +134,47 @@ struct JarvisMailComposeEditor: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            JarvisMailComposeField(label: "To", text: $composer.to, isAddress: true)
-            if composer.mode == .replyAll || !composer.cc.isEmpty {
-                JarvisMailComposeField(label: "Cc", text: $composer.cc, isAddress: true)
+            if composer.isAwaitingDraft {
+                JarvisMailComposeUnread(composer: composer)
+            } else {
+                JarvisMailComposeField(label: "To", text: $composer.to, isAddress: true)
+                if composer.mode == .replyAll || !composer.cc.isEmpty {
+                    JarvisMailComposeField(label: "Cc", text: $composer.cc, isAddress: true)
+                }
+                JarvisMailComposeField(label: "Subject", text: $composer.subject, isAddress: false)
+                JarvisMailComposeMessage(composer: composer)
+                JarvisMailComposeProblem(composer: composer)
+                JarvisMailComposeEditFooter(store: store, composer: composer,
+                                            showsPhotos: $showsPhotos, showsFiles: $showsFiles)
             }
-            JarvisMailComposeField(label: "Subject", text: $composer.subject, isAddress: false)
-            JarvisMailComposeMessage(composer: composer)
-            JarvisMailComposeProblem(composer: composer)
-            JarvisMailComposeEditFooter(store: store, composer: composer,
-                                        showsPhotos: $showsPhotos, showsFiles: $showsFiles)
         }
+    }
+}
+
+/// A saved draft before it has been read: nothing to type into, so nothing empty can replace it.
+struct JarvisMailComposeUnread: View {
+    let composer: JarvisMailComposer
+
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: theme.spacing.small) {
+            if let error = composer.error {
+                JarvisFailureNotice(title: "This draft couldn't be opened", message: error,
+                                    actionTitle: "Try again") { Task { await composer.load() } }
+            } else {
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    JarvisSkeletonLine(width: JarvisMailComposeMetrics.fieldLabel)
+                    JarvisSkeletonLine()
+                    JarvisSkeletonLine()
+                }
+                .padding(.horizontal, JarvisMailComposeMetrics.inset)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Loading draft")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.top, theme.spacing.medium)
     }
 }
 
