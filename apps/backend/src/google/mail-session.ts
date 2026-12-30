@@ -6,6 +6,8 @@ export const undoSeconds = 10;
 export const throttleSeconds = 30;
 export const MiB = 1024 * 1024;
 export class MailFault extends Error {
+  /** A sentence shown to the owner in place of the reason's own words. */
+  explanation?: string;
   constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
 /** What Gmail returned for one message or part cannot be proven complete. It comes back the same on every retry, so 422, never 503. */
