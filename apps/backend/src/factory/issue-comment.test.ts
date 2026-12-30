@@ -205,6 +205,10 @@ describe('the issue timeline a test verdict is checked against', () => {
     { event: 'commented', body: 'no author' } as never,
     mention(13, null) as never,
     mention(14, merged) as never,
+    // GitHub's schema makes the merge time optional, and an embedded source need not carry its text.
+    { event: 'cross-referenced', source: { issue: {
+      html_url: 'https://github.com/DanAakesen/jarvis/pull/16', pull_request: {},
+    } } } as never,
     { event: 'cross-referenced', source: { issue: { number: 15, title: 'An issue', html_url: 'https://github.com/x/y/issues/15' } } } as never,
   ]);
   const client = (oversized: boolean) => {
@@ -221,12 +225,15 @@ describe('the issue timeline a test verdict is checked against', () => {
   };
 
   it.each([['in full pages', false], ['in smaller pages when one is too large', true]])(
-    'keeps comments, label changes and merged pull requests in order, read %s', async (_how, oversized) => {
+    'keeps comments, label changes and pull request references in order, read %s', async (_how, oversized) => {
+      const pull = (number: number) => `https://github.com/DanAakesen/jarvis/pull/${number}`;
       await expect(client(oversized).readTimeline!('DanAakesen/jarvis', 12)).resolves.toEqual([
         { type: 'labeled', label: 'awaiting-test', at: '2026-01-01T00:00:00Z' },
         { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
         { type: 'unlabeled', label: 'awaiting-test' },
-        { type: 'merged', url: 'https://github.com/DanAakesen/jarvis/pull/14', text: 'Rework\nRefs #12', at: merged },
+        { type: 'pull', url: pull(13), text: 'Rework\nRefs #12', mergedAt: null },
+        { type: 'pull', url: pull(14), text: 'Rework\nRefs #12', mergedAt: merged },
+        { type: 'pull', url: pull(16), text: null },
       ]);
     });
 });

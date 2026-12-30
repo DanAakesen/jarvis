@@ -1,7 +1,8 @@
 /** In-memory TestVerdictStore with the SQL store's rules, for tests. */
+import { randomUUID } from 'node:crypto';
 import type { StoredTestVerdict, TestVerdictStore } from './test-verdict-store.js';
 
-type Saved = StoredTestVerdict & { leasedUntil: number; completedAt: number; superseded: boolean };
+type Saved = StoredTestVerdict & { leasedUntil: number; leaseOwner: string | null; completedAt: number; superseded: boolean };
 
 export function createMemoryTestVerdictStore(now: () => number = Date.now) {
   const rows = new Map<string, Saved>();
@@ -9,6 +10,15 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
     const row = rows.get(requestId);
     return row?.status === 'pending' ? row : undefined;
   };
+  const owned = (requestId: string, owner: string) => {
+    const row = pendingRow(requestId);
+    return row?.leaseOwner === owner && row.leasedUntil >= now() ? row : undefined;
+  };
+  const free = (row: Saved) => row.leasedUntil === 0 || row.leasedUntil < now();
+  const sameIssue = (mine: Saved) => [...rows.values()]
+    .filter((row) => row.projectId === mine.projectId && row.issue === mine.issue && row.status !== 'rejected');
+  const newer = (mine: Saved) => sameIssue(mine).some((row) => row.createdAt > mine.createdAt);
+  const ended = { leasedUntil: 0, leaseOwner: null } as const;
   const latest = (projectId: string) => {
     const found = new Map<number, { row: Saved; rounds: number }>();
     for (const row of rows.values()) {
@@ -28,31 +38,50 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
         row.issue === record.issue && row.revision === record.revision);
       if (taken) return 'conflict';
       rows.set(record.requestId, {
-        ...record, status: 'pending', attempts: 0, createdAt: now(), leasedUntil: 0, completedAt: 0, superseded: false,
+        ...record, status: 'pending', attempts: 0, createdAt: now(), ...ended, completedAt: 0, superseded: false,
       });
       return 'claimed';
     },
     async lease(requestId, seconds) {
       const row = pendingRow(requestId);
-      if (!row || row.leasedUntil > now()) return false;
+      if (!row || !free(row)) return 'busy';
+      if (newer(row)) return 'superseded';
+      if (sameIssue(row).some((other) => other.status === 'pending' && !free(other))) return 'busy';
+      const owner = randomUUID();
+      rows.set(requestId, { ...row, leaseOwner: owner, leasedUntil: now() + seconds * 1000 });
+      return { owner };
+    },
+    async renew(requestId, owner, seconds) {
+      const row = owned(requestId, owner);
+      if (!row || newer(row)) return false;
       rows.set(requestId, { ...row, leasedUntil: now() + seconds * 1000 });
       return true;
     },
-    async release(requestId) {
+    async release(requestId, owner) {
       const row = pendingRow(requestId);
-      if (row) rows.set(requestId, { ...row, leasedUntil: 0, attempts: row.attempts + 1 });
+      if (row?.leaseOwner === owner) rows.set(requestId, { ...row, ...ended, attempts: row.attempts + 1 });
     },
-    async complete(requestId) {
-      const row = pendingRow(requestId);
-      if (row) rows.set(requestId, { ...row, status: 'done', completedAt: now(), leasedUntil: 0 });
+    async complete(requestId, owner) {
+      const row = owned(requestId, owner);
+      if (row) rows.set(requestId, { ...row, ...ended, status: 'done', completedAt: now() });
+      return Boolean(row);
     },
-    async discard(requestId) { if (rows.get(requestId)?.status !== 'done') rows.delete(requestId); },
-    async reject(requestId) {
+    async discard(requestId, owner) {
+      return (rows.get(requestId)?.status === 'rejected' || Boolean(owner && owned(requestId, owner))) && rows.delete(requestId);
+    },
+    async reject(requestId, owner) {
+      const row = owned(requestId, owner);
+      if (row) rows.set(requestId, { ...row, ...ended, status: 'rejected' });
+      return Boolean(row);
+    },
+    async abandon(requestId) {
       const row = pendingRow(requestId);
-      if (row) rows.set(requestId, { ...row, status: 'rejected', leasedUntil: 0 });
+      if (!row || !free(row)) return false;
+      rows.set(requestId, { ...row, ...ended, status: 'rejected' });
+      return true;
     },
     async pending(limit) {
-      return [...rows.values()].filter((row) => row.status === 'pending' && row.leasedUntil <= now() && row.createdAt < now() - 30_000)
+      return [...rows.values()].filter((row) => row.status === 'pending' && free(row) && row.createdAt < now() - 30_000)
         .sort((left, right) => left.createdAt - right.createdAt).slice(0, limit);
     },
     async current(projectId) {

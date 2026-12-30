@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import type { FactoryTestReason, FactoryTestVerdict } from '@jarvis/contracts';
 import type { CurrentVerdict } from '../factory/overview.js';
@@ -21,6 +22,7 @@ const stored = (row: Row): StoredTestVerdict => ({
 
 export function createTestVerdictStore(pool: sql.ConnectionPool): TestVerdictStore {
   const byRequest = (requestId: string, request = pool.request()) => request.input('request', sql.UniqueIdentifier, requestId);
+  const byOwner = (requestId: string, owner: string | null) => byRequest(requestId).input('owner', sql.UniqueIdentifier, owner);
   const byProject = (projectId: string, request = databaseReadRequest(pool)) => request.input('project', sql.BigInt, projectId);
   return {
     async get(requestId) {
@@ -74,25 +76,82 @@ export function createTestVerdictStore(pool: sql.ConnectionPool): TestVerdictSto
       }
     },
     async lease(requestId, seconds) {
-      const { rowsAffected } = await byRequest(requestId).input('seconds', sql.Int, seconds).query(`
-        UPDATE dbo.factory_test_verdicts SET lease_until=DATEADD(second, @seconds, SYSUTCDATETIME())
-          WHERE request_id=@request AND status='pending' AND (lease_until IS NULL OR lease_until < SYSUTCDATETIME());`);
+      const owner = randomUUID();
+      const { recordset } = await byRequest(requestId)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('seconds', sql.Int, seconds)
+        .query<{ outcome: 'held' | 'busy' | 'superseded' }>(`
+          SET XACT_ABORT ON;
+          BEGIN TRY
+            BEGIN TRANSACTION;
+            -- One at a time, so two verdicts of one issue cannot both become its writer.
+            DECLARE @lock int;
+            EXEC @lock = sys.sp_getapplock @Resource = N'jarvis.factory-test-verdict', @LockMode = 'Exclusive',
+              @LockOwner = 'Transaction', @LockTimeout = 10000;
+            IF @lock < 0 THROW 51002, 'Could not acquire the test verdict lock', 1;
+            DECLARE @project bigint, @issue int, @created datetime2(3), @now datetime2(3) = SYSUTCDATETIME();
+            SELECT @project=project_id, @issue=issue_number, @created=created_at FROM dbo.factory_test_verdicts
+              WHERE request_id=@request AND status='pending' AND (lease_until IS NULL OR lease_until < @now);
+            IF @project IS NULL
+              SELECT 'busy' AS outcome;
+            ELSE IF EXISTS (SELECT 1 FROM dbo.factory_test_verdicts
+                WHERE project_id=@project AND issue_number=@issue AND status <> 'rejected' AND created_at > @created)
+              SELECT 'superseded' AS outcome;
+            ELSE IF EXISTS (SELECT 1 FROM dbo.factory_test_verdicts
+                WHERE project_id=@project AND issue_number=@issue AND status='pending' AND lease_until >= @now)
+              SELECT 'busy' AS outcome;
+            ELSE
+            BEGIN
+              UPDATE dbo.factory_test_verdicts SET lease_owner=@owner, lease_until=DATEADD(second, @seconds, @now)
+                WHERE request_id=@request;
+              SELECT 'held' AS outcome;
+            END;
+            COMMIT TRANSACTION;
+          END TRY
+          BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            THROW;
+          END CATCH;`);
+      const outcome = recordset[0]!.outcome;
+      return outcome === 'held' ? { owner } : outcome;
+    },
+    async renew(requestId, owner, seconds) {
+      const { rowsAffected } = await byOwner(requestId, owner).input('seconds', sql.Int, seconds).query(`
+        UPDATE mine SET lease_until=DATEADD(second, @seconds, SYSUTCDATETIME()) FROM dbo.factory_test_verdicts AS mine
+          WHERE mine.request_id=@request AND mine.lease_owner=@owner AND mine.status='pending'
+            AND mine.lease_until >= SYSUTCDATETIME() AND NOT EXISTS (SELECT 1 FROM dbo.factory_test_verdicts AS newer
+              WHERE newer.project_id=mine.project_id AND newer.issue_number=mine.issue_number AND newer.status <> 'rejected'
+                AND newer.created_at > mine.created_at);`);
       return rowsAffected[0] === 1;
     },
-    async release(requestId) {
-      await byRequest(requestId).query(`UPDATE dbo.factory_test_verdicts SET lease_until=NULL, attempts=attempts+1
-        WHERE request_id=@request AND status='pending';`);
+    async release(requestId, owner) {
+      await byOwner(requestId, owner).query(`UPDATE dbo.factory_test_verdicts
+        SET lease_until=NULL, lease_owner=NULL, attempts=attempts+1
+        WHERE request_id=@request AND lease_owner=@owner AND status='pending';`);
     },
-    async complete(requestId) {
-      await byRequest(requestId).query(`UPDATE dbo.factory_test_verdicts
-        SET status='done', completed_at=SYSUTCDATETIME(), lease_until=NULL WHERE request_id=@request AND status='pending';`);
+    async complete(requestId, owner) {
+      const { rowsAffected } = await byOwner(requestId, owner).query(`UPDATE dbo.factory_test_verdicts
+        SET status='done', completed_at=SYSUTCDATETIME(), lease_until=NULL, lease_owner=NULL
+        WHERE request_id=@request AND lease_owner=@owner AND status='pending' AND lease_until >= SYSUTCDATETIME();`);
+      return rowsAffected[0] === 1;
     },
-    async discard(requestId) {
-      await byRequest(requestId).query(`DELETE FROM dbo.factory_test_verdicts WHERE request_id=@request AND status<>'done';`);
+    async discard(requestId, owner) {
+      const { rowsAffected } = await byOwner(requestId, owner ?? null).query(`DELETE FROM dbo.factory_test_verdicts
+        WHERE request_id=@request AND (status='rejected'
+          OR (status='pending' AND lease_owner=@owner AND lease_until >= SYSUTCDATETIME()));`);
+      return rowsAffected[0] === 1;
     },
-    async reject(requestId) {
-      await byRequest(requestId).query(`UPDATE dbo.factory_test_verdicts SET status='rejected', lease_until=NULL
-        WHERE request_id=@request AND status='pending';`);
+    async reject(requestId, owner) {
+      const { rowsAffected } = await byOwner(requestId, owner).query(`UPDATE dbo.factory_test_verdicts
+        SET status='rejected', lease_until=NULL, lease_owner=NULL
+        WHERE request_id=@request AND lease_owner=@owner AND status='pending' AND lease_until >= SYSUTCDATETIME();`);
+      return rowsAffected[0] === 1;
+    },
+    async abandon(requestId) {
+      const { rowsAffected } = await byRequest(requestId).query(`UPDATE dbo.factory_test_verdicts
+        SET status='rejected', lease_until=NULL, lease_owner=NULL
+        WHERE request_id=@request AND status='pending' AND (lease_until IS NULL OR lease_until < SYSUTCDATETIME());`);
+      return rowsAffected[0] === 1;
     },
     async pending(limit) {
       const { recordset } = await databaseReadRequest(pool).input('limit', sql.Int, limit).query<Row>(`

@@ -22,12 +22,15 @@ export interface GitHubIssueComment {
   readonly body: string;
 }
 
-/** A comment or a label change, in the order GitHub records them, or a merged pull request that mentions the issue. */
+/** A comment or a label change, in the order GitHub records them, or a pull request that mentions the issue. */
 export type IssueTimelineEntry =
-  | { readonly type: 'commented'; readonly author: string; readonly body: string }
+  | { readonly type: 'commented'; readonly author: string; readonly body: string; readonly at?: string }
   | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly at?: string }
-  /** `text` is its title and body; `at` is when it merged, not where it sits in the timeline. */
-  | { readonly type: 'merged'; readonly url: string; readonly text: string; readonly at: string };
+  /**
+   * `text` is its title and body, null when GitHub did not send them. `mergedAt` is null when it is not merged and absent when
+   * GitHub did not say.
+   */
+  | { readonly type: 'pull'; readonly url: string; readonly text: string | null; readonly mergedAt?: string | null };
 
 export interface GitHubIssueReference {
   readonly number: number;
@@ -209,21 +212,27 @@ function parsedIssue(value: unknown, repository: string, issue: number): GitHubI
 
 function timelineEntry(value: unknown): IssueTimelineEntry[] {
   if (!object(value)) return [];
+  const at = typeof value.created_at === 'string' ? { at: value.created_at } : {};
   if (value.event === 'commented') {
     const author = object(value.user) ? value.user : value.actor;
     return object(author) && typeof author.login === 'string' && typeof value.body === 'string'
-      ? [{ type: 'commented', author: author.login, body: value.body }] : [];
+      ? [{ type: 'commented', author: author.login, body: value.body, ...at }] : [];
   }
   if (value.event === 'cross-referenced') {
     const source = object(value.source) && object(value.source.issue) ? value.source.issue : null;
-    const merged = source && object(source.pull_request) ? source.pull_request.merged_at : null;
-    return source && typeof merged === 'string' && typeof source.html_url === 'string' && typeof source.title === 'string'
-      ? [{ type: 'merged', url: source.html_url, text: `${source.title}\n${typeof source.body === 'string' ? source.body : ''}`,
-        at: merged }] : [];
+    if (!source || typeof source.html_url !== 'string') return [];
+    const pull = object(source.pull_request) ? source.pull_request : null;
+    if (!pull && !source.html_url.includes('/pull/')) return [];
+    const merged = pull?.merged_at;
+    return [{
+      type: 'pull', url: source.html_url,
+      text: typeof source.title === 'string' && source.body !== undefined
+        ? `${source.title}\n${typeof source.body === 'string' ? source.body : ''}` : null,
+      ...(merged === null || typeof merged === 'string' ? { mergedAt: merged } : {}),
+    }];
   }
   return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
-    ? [{ type: value.event, label: value.label.name, ...(typeof value.created_at === 'string' ? { at: value.created_at } : {}) }]
-    : [];
+    ? [{ type: value.event, label: value.label.name, ...at }] : [];
 }
 
 export function createGitHubIssueClient(

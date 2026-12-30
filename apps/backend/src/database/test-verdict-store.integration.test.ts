@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import type { TestVerdictRecord } from '../factory/test-verdict-store.js';
+import type { TestVerdictRecord, TestVerdictStore } from '../factory/test-verdict-store.js';
+import { checkVerdictOwnership } from '../factory/test-verdict-ownership.testkit.js';
 import { loadDatabaseConfig } from './config.js';
-import { applyMigrations, readMigrations } from './migrations.js';
+import { applyMigrations, readDownMigration, readMigrations, revertMigration } from './migrations.js';
 import { createTestVerdictStore } from './test-verdict-store.js';
 
 const configuration = loadDatabaseConfig();
@@ -15,16 +16,20 @@ const administrator = new sql.ConnectionPool({ ...configuration, database: 'mast
 const pool = new sql.ConnectionPool({ ...configuration, database });
 let projectId = '';
 
+async function insertProject(target: sql.ConnectionPool): Promise<string> {
+  const inserted = await target.request().query<{ id: string }>(`INSERT dbo.projects
+      (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
+    OUTPUT CONVERT(varchar(20), inserted.id) AS id
+    VALUES (N'Jarvis', N'example/jarvis', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');`);
+  return inserted.recordset[0]!.id;
+}
+
 beforeAll(async () => {
   await administrator.connect();
   await administrator.request().batch(`CREATE DATABASE [${database}];`);
   await pool.connect();
   await applyMigrations(pool, await readMigrations());
-  const inserted = await pool.request().query<{ id: string }>(`INSERT dbo.projects
-      (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
-    OUTPUT CONVERT(varchar(20), inserted.id) AS id
-    VALUES (N'Jarvis', N'example/jarvis', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');`);
-  projectId = inserted.recordset[0]!.id;
+  projectId = await insertProject(pool);
 });
 
 afterAll(async () => {
@@ -41,6 +46,12 @@ const record = (issue: number, change: Partial<TestVerdictRecord> = {}): TestVer
   note: 'Æøå note — private', build: '412', fingerprint: 'f'.repeat(64), ...change,
 });
 
+async function own(store: TestVerdictStore, requestId: string): Promise<string> {
+  const lease = await store.lease(requestId, 60);
+  expect(lease).toHaveProperty('owner');
+  return (lease as { owner: string }).owner;
+}
+
 it('keeps one verdict per revision and hands it to one worker at a time', async () => {
   const store = createTestVerdictStore(pool);
   const first = record(1);
@@ -51,24 +62,71 @@ it('keeps one verdict per revision and hands it to one worker at a time', async 
   expect([left, right].sort()).toEqual(['claimed', 'conflict']);
   expect(await store.get(first.requestId)).toMatchObject({ ...first, status: 'pending', attempts: 0 });
 
-  expect(await store.lease(first.requestId, 60)).toBe(true);
-  expect(await store.lease(first.requestId, 60)).toBe(false);
-  await store.release(first.requestId);
+  const owner = await own(store, first.requestId);
+  expect(await store.lease(first.requestId, 60)).toBe('busy');
+  await store.release(first.requestId, owner);
   expect(await store.get(first.requestId)).toMatchObject({ attempts: 1 });
-  expect(await store.lease(first.requestId, 60)).toBe(true);
+  const again = await own(store, first.requestId);
   expect((await store.pending(10)).map((row) => row.requestId)).not.toContain(first.requestId);
   expect(await store.current(projectId)).toEqual(new Map());
 
-  await store.complete(first.requestId);
-  await store.discard(first.requestId);
+  expect(await store.complete(first.requestId, again)).toBe(true);
+  expect(await store.discard(first.requestId)).toBe(false);
   expect(await store.get(first.requestId)).toMatchObject({ status: 'done' });
+});
+
+it('lets only the current owner write or finish a verdict', async () => {
+  await checkVerdictOwnership(createTestVerdictStore(pool), record);
+});
+
+it('adds the owner to verdicts saved without one and rolls back without losing them', async () => {
+  const name = '0177_factory_test_verdict_owner.sql';
+  const earlier = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
+  await administrator.request().batch(`CREATE DATABASE [${earlier}];`);
+  const upgraded = new sql.ConnectionPool({ ...configuration, database: earlier });
+  try {
+    await upgraded.connect();
+    const migrations = await readMigrations();
+    const added = migrations.findIndex((migration) => migration.name === name);
+    const before = migrations.slice(0, added);
+    const after = migrations.slice(0, added + 1);
+    await applyMigrations(upgraded, before);
+    const project = await insertProject(upgraded);
+    const store = createTestVerdictStore(upgraded);
+    // As the release without owners saved them: one waiting, one it is still writing.
+    const waiting = record(5, { projectId: project });
+    const writing = record(6, { projectId: project });
+    await store.claim(waiting);
+    await store.claim(writing);
+    await upgraded.request().input('request', sql.UniqueIdentifier, writing.requestId)
+      .query('UPDATE dbo.factory_test_verdicts SET lease_until=DATEADD(second, 60, SYSUTCDATETIME()) WHERE request_id=@request;');
+
+    expect(await applyMigrations(upgraded, after)).toEqual([name]);
+    expect(await store.lease(writing.requestId, 60)).toBe('busy');
+    expect(await store.renew(writing.requestId, randomUUID(), 60)).toBe(false);
+    expect(await store.complete(writing.requestId, randomUUID())).toBe(false);
+    expect(await store.complete(waiting.requestId, await own(store, waiting.requestId))).toBe(true);
+
+    await revertMigration(upgraded, after, await readDownMigration(name));
+    const { recordset } = await upgraded.request().query<{ length: number | null; status: string }>(`SELECT
+      COL_LENGTH(N'dbo.factory_test_verdicts', N'lease_owner') AS length, status
+      FROM dbo.factory_test_verdicts ORDER BY issue_number;`);
+    expect(recordset).toEqual([{ length: null, status: 'done' }, { length: null, status: 'pending' }]);
+
+    expect(await applyMigrations(upgraded, after)).toEqual([name]);
+    expect(await store.get(writing.requestId)).toMatchObject({ status: 'pending', note: writing.note });
+  } finally {
+    await upgraded.close();
+    await administrator.request().batch(`ALTER DATABASE [${earlier}] SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+      DROP DATABASE [${earlier}];`);
+  }
 });
 
 it('tells the standing verdict and keeps the note out of everything but the feedback', async () => {
   const store = createTestVerdictStore(pool);
   const failed = record(3);
   await store.claim(failed);
-  await store.complete(failed.requestId);
+  await store.complete(failed.requestId, await own(store, failed.requestId));
   expect((await store.current(projectId)).get(3)).toMatchObject({ verdict: 'failed', rounds: 1, revision: failed.revision });
   expect(await store.feedback(projectId, [3, 4])).toEqual(new Map([[3, { reasons: ['crashes'], note: failed.note }]]));
 
@@ -78,13 +136,13 @@ it('tells the standing verdict and keeps the note out of everything but the feed
 
   const approved = record(3, { revision: 's'.repeat(32), verdict: 'approved', reasons: [], note: null });
   await store.claim(approved);
-  await store.complete(approved.requestId);
+  await store.complete(approved.requestId, await own(store, approved.requestId));
   expect((await store.current(projectId)).get(3)).toMatchObject({ verdict: 'approved', rounds: 2 });
   expect(await store.feedback(projectId, [3])).toEqual(new Map());
 
   const refused = record(4);
   await store.claim(refused);
-  await store.reject(refused.requestId);
+  await store.reject(refused.requestId, await own(store, refused.requestId));
   expect((await store.current(projectId)).has(4)).toBe(false);
   expect(await store.claim(record(4))).toBe('claimed');
 });

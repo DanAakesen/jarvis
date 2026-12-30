@@ -10,7 +10,7 @@ import {
 } from '@jarvis/contracts';
 import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
 import { awaitsDanTest, linkedIssueNumbers, refsIssueNumbers } from './board.js';
-import type { FactoryOverviewService } from './overview-service.js';
+import type { FactoryOverviewService, TestBasis } from './overview-service.js';
 import type { Project } from './projects.js';
 import {
   noteTag, parseTestNote, testBuildOf, testVerdictLabels, verdictComment, verdictMarker, verdictMarkerPrefix,
@@ -26,24 +26,42 @@ export const testVerdictSweepMs = 60_000;
 /** `replaced`: the test is no longer the one Dan answered, so nothing more is written and the verdict is given up. */
 export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 
-/** Whether the test now offered is the one answered. `unknown`: that could not be established. */
-export type OfferedTest = 'same' | 'other' | 'unknown';
+/** Whether the delivery answered still stands. `covers` comes when it had to be read again, so GitHub is read again too. */
+export interface DeliveryAnswer {
+  readonly test: 'same' | 'other' | 'unknown';
+  readonly covers?: (timeline: readonly IssueTimelineEntry[]) => boolean;
+}
+
+export interface VerdictCheck {
+  delivery(timeline: readonly IssueTimelineEntry[], posted: boolean): Promise<DeliveryAnswer>;
+  /** Renews this attempt's ownership; false once it has run out or another attempt or a newer verdict has taken over. */
+  held(): Promise<boolean>;
+}
+
+class OwnershipLost extends Error {}
 
 const testLabel = 'awaiting-test';
 const claimLabel = 'copilotlocal';
 
 /**
- * The pull requests that close or refer to the issue and merged since its test was last asked for, so any may be a newer build than
- * the one tried. Both times are GitHub's own.
+ * The pull requests behind which a later delivery could hide: they close or refer to the issue (or GitHub did not send their text),
+ * may have merged, and the evidence neither read them as merged nor shows a later delivery. Fresh evidence only has to have read
+ * one whose merge GitHub does not state.
  */
-function mergedSinceAsked(timeline: readonly IssueTimelineEntry[], repository: string, issue: number): string[] {
-  const asked = timeline.reduce((last, entry) =>
-    entry.type === 'labeled' && entry.label.toLowerCase() === testLabel && entry.at ? Date.parse(entry.at) : last, 0);
+function unaccounted(
+  timeline: readonly IssueTimelineEntry[], repository: string, issue: number, basis: TestBasis, fresh: boolean,
+): number[] {
   const pulls = `https://github.com/${repository}/pull/`.toLowerCase();
-  return timeline.flatMap((entry) => entry.type === 'merged' && !(Date.parse(entry.at) < asked) &&
-    entry.url.toLowerCase().startsWith(pulls) &&
-    (linkedIssueNumbers(entry.text, repository).has(issue) || refsIssueNumbers(entry.text, repository).has(issue))
-    ? [entry.url] : []);
+  return timeline.flatMap((entry) => {
+    if (entry.type !== 'pull' || entry.mergedAt === null || !entry.url.toLowerCase().startsWith(pulls)) return [];
+    if (entry.text !== null && !linkedIssueNumbers(entry.text, repository).has(issue) &&
+        !refsIssueNumbers(entry.text, repository).has(issue)) return [];
+    const number = Number(entry.url.slice(pulls.length));
+    if (!Number.isSafeInteger(number) || number < 1) return [];
+    const known = entry.mergedAt === undefined ? fresh && basis.read.has(number)
+      : basis.merged.has(number) || (basis.deliveredAt !== null && Date.parse(entry.mergedAt) < basis.deliveredAt);
+    return known ? [] : [number];
+  });
 }
 
 type Answer = readonly [status: number, body: object];
@@ -53,75 +71,98 @@ const unconfirmed: Answer = [502, { error: 'Not confirmed yet. Send it again to 
 const unavailable: Answer = [503, { error: 'Nothing was saved. Try again.', code: 'unavailable' }];
 
 /**
- * Writes one saved verdict to its issue, as far as that cannot reach a newer test or another developer's claim. The issue's
- * timeline orders comments and label changes, so no clock or updated time is needed:
- * - another test note, a later test request or a later verdict means the test was replaced;
+ * Writes one saved verdict to its issue, as far as that cannot reach a newer test or another developer's claim. The newest reading
+ * of GitHub before the first write decides:
+ * - another test note, a later test request or another verdict since means the test was replaced;
  * - a claim is released only before anything is posted, and only when it is older than the test request;
- * - a test still labelled is answered only while `offered` finds it to be the same one; another one found before anything is
- *   posted gives the verdict up.
- * `unchanged` means this call left nothing on GitHub.
+ * - a test still labelled is answered only while `check.delivery` finds its delivery to be the same one; another one found before
+ *   anything is posted gives the verdict up.
+ * Each write first renews ownership. `unchanged` means this call left nothing on GitHub.
  */
 export async function applyVerdict(
-  github: GitHubIssueClient, repository: string, record: TestVerdictRecord,
-  offered: (posted: boolean, timeline: readonly IssueTimelineEntry[]) => Promise<OfferedTest>,
+  github: GitHubIssueClient, repository: string, record: TestVerdictRecord & { readonly createdAt: number },
+  check: VerdictCheck,
 ): Promise<ApplyOutcome> {
   const { issue, verdict } = record;
   const own = testVerdictLabels[verdict];
   const opposite = testVerdictLabels[verdict === 'failed' ? 'approved' : 'failed'].name;
+  const marker = verdictMarker(record.requestId);
   let writing = false;
   let changed = false;
   let posted = false;
-  try {
-    // Neither read depends on the other, and reading them together mints one token.
-    const [timeline, found] = await Promise.all([
-      github.readTimeline!(repository, issue), github.readIssue(repository, issue),
-    ]);
-    if (!found) return 'replaced';
-    const marker = verdictMarker(record.requestId);
+  /** How often the test was asked for or answered by another verdict when this attempt first read it. */
+  let before: number | null = null;
+  // Neither read depends on the other, and reading them together mints one token.
+  const read = () => Promise.all([github.readTimeline!(repository, issue), github.readIssue(repository, issue)]);
+  /** What one reading says; null when the answered test is gone. */
+  const judge = ([timeline, found]: Awaited<ReturnType<typeof read>>) => {
+    if (!found) return null;
     const at = timeline.findIndex((entry) => entry.type === 'commented' && entry.body.includes(marker));
     posted = at >= 0;
     const lastLabeled = (name: string) => timeline.reduce(
       (last, entry, index) => entry.type === 'labeled' && entry.label.toLowerCase() === name ? index : last, -1);
     const comments = timeline.flatMap((entry) => entry.type === 'commented' ? [entry] : []);
-    if (!record.revision.startsWith(noteTag(parseTestNote(comments, repository.split('/')[0]!)))) return 'replaced';
-    if (posted && (lastLabeled(testLabel) > at || timeline.slice(at + 1).some((entry) =>
-      entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix)))) {
-      return 'replaced';
-    }
+    if (!record.revision.startsWith(noteTag(parseTestNote(comments, repository.split('/')[0]!)))) return null;
+    // Asked for again or answered anew: after our comment, or while we have none, since the verdict was saved. A change between
+    // two readings of one attempt counts whatever its time says.
+    const others = timeline.flatMap((entry, index) =>
+      (entry.type === 'labeled' && entry.label.toLowerCase() === testLabel) ||
+      (entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix) &&
+        !entry.body.includes(marker)) ? [{ at: entry.at, index }] : []);
+    if (others.some((entry) => posted ? entry.index > at : Date.parse(entry.at ?? '') > record.createdAt)) return null;
+    if (!posted && before !== null && others.length !== before) return null;
+    before = others.length;
     const labels = new Set(found.labels.map((name) => name.toLowerCase()));
     const testing = labels.has(testLabel);
-    if (!posted && (!testing || found.state !== 'open')) return 'replaced';
-    // A test that cannot be shown to be the same one is left alone and tried again. Asked right before the first write.
-    if (testing && found.state === 'open') {
-      const test = await offered(posted, timeline);
+    if (!posted && (!testing || found.state !== 'open')) return null;
+    return { timeline, at, lastLabeled, labels, testing, open: found.state === 'open' };
+  };
+  const write = async (change: () => unknown) => {
+    if (!await check.held()) throw new OwnershipLost();
+    writing = true;
+    await change();
+  };
+  try {
+    let seen = judge(await read());
+    if (!seen) return 'replaced';
+    // A test that cannot be shown to be the same one is left alone and tried again.
+    if (seen.testing && seen.open) {
+      const { test, covers } = await check.delivery(seen.timeline, posted);
       if (test !== 'same') return test === 'other' && !posted ? 'replaced' : 'unconfirmed';
+      if (covers) {
+        // Reading it again took a while, so what GitHub shows now decides.
+        seen = judge(await read());
+        if (!seen) return 'replaced';
+        if (seen.testing && seen.open && !covers(seen.timeline)) return 'unconfirmed';
+      }
     }
+    const { at, lastLabeled, labels, testing } = seen;
 
     if (verdict === 'failed' && !posted && labels.has(claimLabel) && lastLabeled(claimLabel) <= lastLabeled(testLabel)) {
-      writing = true;
-      await github.removeLabel(repository, issue, 'CopilotLocal');
+      await write(() => github.removeLabel(repository, issue, 'CopilotLocal'));
       changed = true;
     }
     if (!posted) {
-      writing = true;
-      await github.createComment(repository, issue, verdictComment({
+      await write(() => github.createComment(repository, issue, verdictComment({
         verdict, reasons: record.reasons, build: record.build, hasNote: record.note !== null,
-      }), undefined, marker);
+      }), undefined, marker));
       posted = true;
     }
     // Once the test label is gone, a verdict label taken off again on pickup is not put back.
     const applied = at >= 0 && lastLabeled(own.name) > at;
-    writing = true;
     if (testing || !applied) {
-      await github.ensureLabel?.(repository, own.name, own.color, own.description);
-      await github.addLabels(repository, issue, [own.name]);
+      await write(() => github.ensureLabel?.(repository, own.name, own.color, own.description));
+      await write(() => github.addLabels(repository, issue, [own.name]));
     }
-    if (labels.has(opposite) && (testing || lastLabeled(opposite) < at)) await github.removeLabel(repository, issue, opposite);
+    if (labels.has(opposite) && (testing || lastLabeled(opposite) < at)) {
+      await write(() => github.removeLabel(repository, issue, opposite));
+    }
     // Last, so the test stays visible until the verdict is on the issue.
-    if (testing) await github.removeLabel(repository, issue, testLabel);
+    if (testing) await write(() => github.removeLabel(repository, issue, testLabel));
     const after = new Set((await github.readIssue(repository, issue))?.labels.map((name) => name.toLowerCase()));
     return !after.has(testLabel) && (after.has(own.name) || applied) ? 'saved' : 'unconfirmed';
   } catch (error) {
+    if (error instanceof OwnershipLost) return 'unconfirmed';
     const refused = error instanceof GitHubIssueRequestError && error.status >= 400 && error.status < 500 && error.status !== 408;
     return !posted && !changed && (!writing || refused) ? 'unchanged' : 'unconfirmed';
   }
@@ -133,42 +174,64 @@ interface Dependencies {
   readonly service: FactoryOverviewService;
 }
 
-/** Applies a saved verdict while holding it, and records how that went. `first` is the request that saved it. */
+/**
+ * Whether the delivery Dan answered still stands. The first request's own reading does while it accounts for every delivery in the
+ * timeline; otherwise, and always on recovery, it is read again. Only complete evidence says yes or no.
+ */
+async function checkDelivery(
+  service: FactoryOverviewService, project: Project, record: TestVerdictRecord, first: TestBasis | undefined,
+  timeline: readonly IssueTimelineEntry[], posted: boolean,
+): Promise<DeliveryAnswer> {
+  const missing = (basis: TestBasis, latest: readonly IssueTimelineEntry[], fresh: boolean) =>
+    unaccounted(latest, project.repo, record.issue, basis, fresh);
+  if (first?.complete && missing(first, timeline, false).length === 0) return { test: 'same' };
+  try {
+    let read = await service.checked(project, record.issue, first ? missing(first, timeline, false) : []);
+    // A delivery beyond the newest pull requests is read by name, once the test itself could be read.
+    const beyond = read.item?.stale === false && read.basis.complete ? missing(read.basis, timeline, true) : [];
+    if (beyond.length > 0) read = await service.checked(project, record.issue, beyond);
+    const { item, basis } = read;
+    const revision = item && !item.stale && basis.complete ? item.test?.revision : undefined;
+    if (revision === undefined) return { test: 'unknown' };
+    // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
+    if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return { test: 'other' };
+    const covers = (latest: readonly IssueTimelineEntry[]) => missing(basis, latest, true).length === 0;
+    return covers(timeline) ? { test: 'same', covers } : { test: 'unknown' };
+  } catch {
+    return { test: 'unknown' };
+  }
+}
+
+/** Applies a saved verdict while owning it, and records how that went. `first` is what the request that saved it read. */
 async function finish(
   app: FastifyInstance, { store, github, service }: Dependencies, project: Project, record: StoredTestVerdict,
-  first: boolean, reqId?: string,
+  reqId?: string, first?: TestBasis,
 ): Promise<ApplyOutcome> {
-  if (!await store.lease(record.requestId, leaseSeconds)) return 'unconfirmed';
-  // Events elsewhere say nothing about this test; a merge for its issue may, and only that has the first request read it again.
-  const offered = async (posted: boolean, timeline: readonly IssueTimelineEntry[]): Promise<OfferedTest> => {
-    const merged = new Set(mergedSinceAsked(timeline, project.repo, record.issue));
-    // The first request has just read the test.
-    if (first && merged.size === 0) return 'same';
-    try {
-      // Read afresh, so a build delivered since is seen.
-      const item = (await service.checked(project, record.issue)).items.find((entry) => entry.issue.number === record.issue);
-      const revision = item && !item.stale ? item.test?.revision : undefined;
-      if (revision === undefined) return 'unknown';
-      // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
-      if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return 'other';
-      // That reading may not hold what merged while it was made.
-      const since = mergedSinceAsked(await github.readTimeline!(project.repo, record.issue), project.repo, record.issue);
-      return since.every((url) => merged.has(url)) ? 'same' : 'unknown';
-    } catch {
-      return 'unknown';
-    }
-  };
-  let outcome = await applyVerdict(github, project.repo, record, offered);
-  if (outcome === 'saved' || outcome === 'replaced') {
-    await (outcome === 'saved' ? store.complete(record.requestId) : store.reject(record.requestId));
-    app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
-  } else if (outcome === 'unchanged' && first) {
-    await store.discard(record.requestId);
+  const lease = await store.lease(record.requestId, leaseSeconds);
+  if (lease === 'busy') return 'unconfirmed';
+  let outcome: ApplyOutcome;
+  if (lease === 'superseded') {
+    // A newer answer for the issue was saved, so this one is never written.
+    outcome = await store.abandon(record.requestId) ? 'replaced' : 'unconfirmed';
   } else {
-    // An earlier attempt may have written something, so this one cannot say nothing changed.
-    outcome = 'unconfirmed';
-    await store.release(record.requestId);
+    const { owner } = lease;
+    outcome = await applyVerdict(github, project.repo, record, {
+      held: () => store.renew(record.requestId, owner, leaseSeconds),
+      delivery: (timeline, posted) => checkDelivery(service, project, record, first, timeline, posted),
+    });
+    // An attempt whose ownership ran out records nothing; the current owner does.
+    if (outcome === 'saved' || outcome === 'replaced') {
+      const recorded = outcome === 'saved' ? store.complete(record.requestId, owner) : store.reject(record.requestId, owner);
+      if (!await recorded) outcome = 'unconfirmed';
+    } else if (outcome === 'unchanged' && first && await store.discard(record.requestId, owner)) {
+      // Nothing was written anywhere, so nothing stays saved.
+    } else {
+      // An earlier attempt may have written something, so this one cannot say nothing changed.
+      outcome = 'unconfirmed';
+      await store.release(record.requestId, owner);
+    }
   }
+  if (outcome === 'saved' || outcome === 'replaced') app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
   app.log.info({ projectId: project.id, verdict: record.verdict, outcome, attempts: record.attempts }, 'factory.test_verdict');
   return outcome;
 }
@@ -186,12 +249,13 @@ export async function recoverTestVerdicts(
   for (const record of pending) {
     const project = projects.find((candidate) => candidate.id === record.projectId && candidate.active);
     if (!project || record.attempts >= maxAttempts || now() - record.createdAt > maxPendingAgeMs) {
-      await store.reject(record.requestId);
-      app.log.warn({ projectId: record.projectId, verdict: record.verdict, outcome: 'rejected', attempts: record.attempts },
-        'factory.test_verdict');
+      if (await store.abandon(record.requestId)) {
+        app.log.warn({ projectId: record.projectId, verdict: record.verdict, outcome: 'rejected', attempts: record.attempts },
+          'factory.test_verdict');
+      }
       continue;
     }
-    await finish(app, { store, github, service }, project, record, false);
+    await finish(app, { store, github, service }, project, record);
   }
 }
 
@@ -246,18 +310,17 @@ export function registerTestVerdicts(
             if (existing.fingerprint !== submission.fingerprint) return conflict;
             if (existing.status === 'done') return receipt;
             if (!project) return unconfirmed;
-            return answerOf(await finish(app, { store, github, service }, project, existing, false, request.id));
+            return answerOf(await finish(app, { store, github, service }, project, existing, request.id));
           }
           if (!project) return [404, { error: 'Project not found' }];
 
           // Read together. The issue's answer still comes first, as a missing one has no comments to read.
-          const reading = Promise.all([service.checked(project), github.readComments(project.repo, number)]);
+          const reading = Promise.all([service.checked(project, number), github.readComments(project.repo, number)]);
           reading.catch(() => undefined);
           const issue = await github.readIssue(project.repo, number);
           if (!issue || issue.isPullRequest) return [404, { error: 'Issue not found' }];
           if (!awaitsDanTest(issue)) return stale;
-          const [overview, comments] = await reading;
-          const item = overview.items.find((entry) => entry.issue.number === number);
+          const [{ item, basis }, comments] = await reading;
           if (item?.stale) return unavailable;
           const note = parseTestNote(comments, project.repo.split('/')[0]!);
           if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
@@ -277,7 +340,9 @@ export function registerTestVerdicts(
           const stored = await store.get(record.requestId);
           if (!stored || stored.fingerprint !== record.fingerprint) return conflict;
           if (stored.status === 'done') return receipt;
-          return answerOf(await finish(app, { store, github, service }, project, stored, claimed === 'claimed', request.id));
+          return answerOf(await finish(
+            app, { store, github, service }, project, stored, request.id, claimed === 'claimed' ? basis : undefined,
+          ));
         } catch {
           request.log.warn({ reqId: request.id, route: request.routeOptions.url }, 'factory.test_verdict_failed');
           return mayBeSaved ? unconfirmed : unavailable;

@@ -84,6 +84,15 @@ export interface RefsDisplay {
   readonly merged?: (RefsPull & { readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string }) | undefined;
 }
 
+/** The newest delivery of an issue: the merge that closes it, or a later one that only refers to it. */
+export function deliveredMerge(
+  pull: IssueEvidence['pull'] | undefined, refs: RefsDisplay['merged'],
+): { readonly sha: string; readonly at: number | null } | null {
+  const closedAt = Date.parse(pull?.mergedAt ?? '');
+  if (refs && (!pull?.mergeSha || refs.mergedAt > closedAt)) return { sha: refs.mergeSha, at: refs.mergedAt };
+  return pull?.mergeSha ? { sha: pull.mergeSha, at: Number.isFinite(closedAt) ? closedAt : null } : null;
+}
+
 export interface CurrentVerdict {
   /** Null once a later test request replaced it. */
   readonly verdict: FactoryTestVerdict | null;
@@ -628,7 +637,6 @@ function detailItem(
   const approved = verdict === 'approved' && card.issue.state === 'open' && !activelyWorked(card.task);
   const coding = !base.awaitingTest && base.tone === 'working' && stageOf(base.steps) === 'coding';
   let item = base;
-  let merge = evidence?.pull?.mergeSha ?? null;
   let lookup: string | null = null;
   let needOf: DeployNeedLookup | null = null;
   const refs = !card.pr && !evidence?.pull ? display?.refs.get(number) : undefined;
@@ -654,7 +662,6 @@ function detailItem(
     });
     lookup = needsActionsLookup ? commit : null;
     needOf = needsDeployNeed ? { sha: commit, number: pr } : null;
-    merge = commit;
     item = { ...item, pr: { number: pr, url, draft, checks }, rollout };
     if (base.awaitingTest) {
       const live = rollout.status === 'verified' || rollout.status === 'not_required';
@@ -673,11 +680,13 @@ function detailItem(
   if (verdict) item = { ...item, testVerdict: verdict };
   const note = display?.notes.get(number);
   if (base.awaitingTest && note && verdicts !== null) {
+    // The revision names the newest delivery, also beside an open pull request or a later one that only refers to the issue.
+    const delivered = deliveredMerge(input.evidence.get(number)?.pull, display?.refs.get(number)?.merged);
     item = {
       ...item,
       test: {
         revision: testRevision({
-          repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge,
+          repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
           pr: item.pr?.number ?? null, note,
         }),
         ...note,

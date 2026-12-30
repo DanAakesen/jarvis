@@ -215,7 +215,7 @@ describe('Factory overview service', () => {
     // A merge anywhere makes every open issue's delivery due, more than one build reads.
     h.world.records = { ...emptyRecords, pullRequests: [mergeRecord(90)] };
     h.issuePullRequests.mockClear();
-    await h.service.checked(project, 1);
+    await h.service.checked(project, 1, []);
     expect(h.issuePullRequests).toHaveBeenCalledTimes(40);
     expect(h.issuePullRequests.mock.calls.map(([, , number]) => number)).toContain(1);
   });
