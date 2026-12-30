@@ -71,6 +71,8 @@ interface Built {
   readonly overview: FactoryOverview;
   /** For `verdicts=1`; see `OverviewBuild.detailed`. */
   readonly detailed: FactoryOverview;
+  /** See `OverviewBuild.byDevice`. */
+  readonly byDevice: FactoryOverview;
 }
 
 interface Snapshot extends Built {
@@ -82,7 +84,6 @@ interface Snapshot extends Built {
   readonly generation: number;
   readonly incomplete: boolean;
   readonly boardSignature: ReadonlyMap<number, string>;
-  readonly changeSignature: string;
 }
 
 interface Pending {
@@ -96,6 +97,11 @@ interface ProjectState {
   /** Events received since the last build started. A change with no event is a missed event. */
   events: number;
   snapshot: Snapshot | null;
+  /**
+   * The signature of what clients were last told: the first reading, one an event sent them to read, or a reconcile. An ordinary
+   * read leaves it, so a change that such a read finds first is still announced.
+   */
+  announced: string | null;
   pending: Pending | null;
   /** `weighed` are the merged pull requests the answer has taken into account, `referring` the ones that only mention it. */
   evidence: Map<string, {
@@ -113,8 +119,8 @@ interface ProjectState {
 
 export interface FactoryOverviewService {
   get(project: Project): Promise<FactoryOverview>;
-  /** The overview with test, verdict, stage and `Refs` detail. Holds no private note. */
-  detailed(project: Project): Promise<FactoryOverview>;
+  /** The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note. */
+  detailed(project: Project, perDevice?: boolean): Promise<FactoryOverview>;
   invalidate(projectId: string): void;
   reconcile(): Promise<void>;
 }
@@ -132,11 +138,14 @@ function boardSignature(board: FactoryBoard): Map<number, string> {
 }
 
 /** What a client would see change: used to announce a reconcile only when it found something new. */
-function changeSignature(overview: FactoryOverview): string {
-  return JSON.stringify(overview.items.map((item) => [
+function changeSignature({ detailed, byDevice }: Built): string {
+  // Totals are counted before the list is cut, so they can move when no listed item does.
+  const totals = [byDevice.counts, byDevice.testDevices, detailed.testDevices, byDevice.workingStages, byDevice.workingFailing];
+  return JSON.stringify([totals, byDevice.items.map((item) => [
     item.issue.number, item.tone, item.headline, item.steps.map((step) => step.state), item.rollout?.status ?? null, item.stale,
     item.test?.revision ?? null, item.testVerdict ?? null, item.pr?.number ?? null, item.pr?.checks ?? null,
-  ]));
+    item.testDeviceKeys ?? null,
+  ])]);
 }
 
 const checkStates = { passed: 'passing', failed: 'failing', pending: 'pending' } as const;
@@ -160,7 +169,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     let state = states.get(projectId);
     if (!state) {
       state = {
-        generation: 0, events: 0, snapshot: null, pending: null,
+        generation: 0, events: 0, snapshot: null, announced: null, pending: null,
         evidence: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
@@ -293,7 +302,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
    * The snapshot told again with what GitHub has confirmed since it was built, so no answer kept for later offers a test of work whose
    * deployment is known to be running or failed. Reads nothing; the snapshot's own overview is returned when nothing differs.
    */
-  async function retold(project: Project, { overview, detailed, input, weighed }: Snapshot): Promise<Built> {
+  async function retold(project: Project, { overview, detailed, byDevice, input, weighed }: Snapshot): Promise<Built> {
     // A pull request the snapshot saw open may have merged since.
     const merged = (card: BoardCard) =>
       card.pr !== null && awaitsDanTest(card.issue) && confirmed.mergedPull(project.repo, card.pr.number) !== undefined;
@@ -317,8 +326,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const evaluatedAt = deps.now();
     const actions = new Map([...input.actions, ...confirmed.actions(project.repo, evaluatedAt, true, input.now)]);
     const again = buildFactoryOverview({ ...input, board, evidence, actions, evaluatedAt });
-    const same = JSON.stringify([again.overview, again.detailed]) === JSON.stringify([overview, detailed]);
-    return same ? { overview, detailed } : { overview: again.overview, detailed: again.detailed };
+    const same = JSON.stringify([again.overview, again.byDevice]) === JSON.stringify([overview, byDevice]) &&
+      JSON.stringify(again.detailed) === JSON.stringify(detailed);
+    return same ? { overview, detailed, byDevice }
+      : { overview: again.overview, detailed: again.detailed, byDevice: again.byDevice };
   }
 
   /** Returns the commits GitHub did not answer for. */
@@ -574,19 +585,20 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         lookupsIncomplete = await readDeployNeeds(state, project, token, unread) || lookupsIncomplete;
         built = assemble();
       }
-      const { overview, detailed, input } = built;
-      if (!isFactoryOverview(overview) || !isFactoryOverview(detailed)) throw new Error('Factory overview is invalid');
+      const { overview, detailed, byDevice, input } = built;
+      if (![overview, detailed, byDevice].every((view) => isFactoryOverview(view))) throw new Error('Factory overview is invalid');
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
-        overview, detailed, input, weighed, builtAt: now, generation,
+        overview, detailed, byDevice, input, weighed, builtAt: now, generation,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null || !setAside,
-        boardSignature: signature, changeSignature: changeSignature(detailed),
+        boardSignature: signature,
       };
+      if (state.announced === null || (events > 0 && reason !== 'reconcile')) state.announced = changeSignature(built);
       deps.log?.info({
         projectId: project.id, reason, items: overview.counts.total, needsDan: overview.counts.needsDan,
         stale: overview.stale, drift: overview.drift.length, durationMs: Math.max(0, deps.now() - startedAt),
       }, 'factory.overview_built');
-      return { overview, detailed };
+      return { overview, detailed, byDevice };
     } catch (error) {
       state.events += events;
       deps.log?.warn({
@@ -598,7 +610,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         const last = await retold(project, previous);
         const aged = (overview: FactoryOverview): FactoryOverview =>
           ({ ...overview, stale: true, items: overview.items.map((item) => ({ ...item, stale: true })) });
-        return { overview: aged(last.overview), detailed: aged(last.detailed) };
+        return { overview: aged(last.overview), detailed: aged(last.detailed), byDevice: aged(last.byDevice) };
       }
       throw error;
     }
@@ -640,7 +652,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
 
   return {
     get: async (project) => (await current(project)).overview,
-    detailed: async (project) => (await current(project)).detailed,
+    detailed: async (project, perDevice = false) => {
+      const built = await current(project);
+      return perDevice ? built.byDevice : built.detailed;
+    },
     invalidate(projectId) {
       const state = stateOf(projectId);
       state.generation += 1;
@@ -650,14 +665,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const projects = (await deps.projects.list()).filter((project) => project.active);
       for (const project of projects) {
         const state = stateOf(project.id);
-        const before = state.snapshot?.changeSignature ?? null;
         try {
           // A reconcile is an unconditional rebuild that never counts as an event.
           while (state.pending) await state.pending.promise.catch(() => undefined);
+          const told = state.announced;
           state.generation += 1;
-          const { overview } = await start(project, 'reconcile').promise;
-          const after = state.snapshot?.changeSignature ?? null;
-          if (before !== null && after !== before && !overview.stale) deps.announce(project.id);
+          const built = await start(project, 'reconcile').promise;
+          // A failed or partial rebuild proves nothing, so the change stays owed to clients.
+          if (built.overview.stale) continue;
+          state.announced = changeSignature(built);
+          if (told !== null && state.announced !== told) deps.announce(project.id);
         } catch {
           // build() has already logged the failure; the next interval retries.
         }
@@ -753,7 +770,8 @@ export function registerFactoryOverview(
     try {
       let overview: FactoryOverview;
       if (verdicts) {
-        overview = await active.detailed(project);
+        // Installed readers check exact keys, so only a reader that asks gets every device of a test.
+        overview = await active.detailed(project, request.headers['x-jarvis-test-devices'] === '1');
         // Added to this response only: the shared snapshot never holds what Dan wrote.
         if (request.principal) overview = await withTestFeedback(app, project.id, overview);
       } else {

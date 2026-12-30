@@ -23,6 +23,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-30 · Live 1.2 alone sees and verifies Windows actions ([#2965](https://github.com/DanAakesen/jarvis/pull/2965))
+
+Dan requires continuous screen video throughout the conversation. Live 1.2 listens, identifies targets, observes the outcome and speaks it. Jev or MS Decision 1.1 chooses the action. Codex CLI Computer Use executes it. All contributors must follow the [Vision architecture](vision-architecture.md). Still images are excluded even when a provider or tool forwards them automatically. Leave Windows Vision unavailable if the required interfaces are missing.
+
 ### 2026-12-30 · Preserve newer Obsidian saves on retry ([#2933](https://github.com/DanAakesen/jarvis/pull/2933))
 
 After an upload loses confirmation, keep a newer Obsidian save even when its text matches the older version. A deliberate restore and an unchanged save can look identical. Git history retains the earlier edit. Pause uploads if sync could rewrite or remove a name, preserve both copies and continue downloads. The final check cannot prevent a concurrent edit during the upload itself.

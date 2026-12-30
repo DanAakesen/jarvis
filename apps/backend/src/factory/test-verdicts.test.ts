@@ -153,8 +153,10 @@ async function factory(repository = github()) {
   apps.push(app);
   await app.ready();
   const authorization = 'Bearer owner.signed.token';
-  const read = async (query = '&include=tests&verdicts=1') => {
-    const response = await app.inject({ method: 'GET', url: `/factory/overview?project=2${query}`, headers: { authorization } });
+  const read = async (query = '&include=tests&verdicts=1', headers: Record<string, string> = {}) => {
+    const response = await app.inject({
+      method: 'GET', url: `/factory/overview?project=2${query}`, headers: { ...headers, authorization },
+    });
     expect(response.statusCode).toBe(200);
     const overview = response.json() as FactoryOverview;
     expect(isFactoryOverview(overview)).toBe(true);
@@ -511,9 +513,52 @@ describe('Factory test verdict', () => {
     expect((await send(2858, body)).statusCode).toBe(200);
   });
 
+  it('counts a test on every device it needs, only for a reader that asks', async () => {
+    const repository = github();
+    repository.add(1, ['awaiting-test', 'area:iphone', 'area:watch', 'area:chat']);
+    repository.add(2, ['awaiting-test', 'area:watch', 'area:watchos']);
+    repository.add(3, ['awaiting-test', 'area:windows']);
+    repository.add(4, ['awaiting-test', 'area:chat']);
+    repository.add(5, ['awaiting-test'], 'Watch glance');
+    repository.add(6, ['CopilotLocal', 'area:iphone', 'area:watch']);
+    for (const number of [1, 2, 3, 4, 5]) repository.say(number, 'Try: Open it.');
+    const { app, read, send } = await factory(repository);
+    const asked = { 'x-jarvis-test-devices': '1' };
+
+    const legacy = await read();
+    const shared = await read(undefined, asked);
+    expect(legacy.testDevices).toEqual({ iphone: 1, windows: 1, watch: 2, backend: 0, other: 1 });
+    expect(shared.testDevices).toEqual({ iphone: 1, windows: 1, watch: 3, backend: 0, other: 1 });
+    expect(shared.counts).toEqual(legacy.counts);
+    expect(Object.fromEntries(shared.items.map((entry) => [entry.issue.number, entry.testDeviceKeys]))).toEqual({
+      1: ['iphone', 'watch'], 2: ['watch'], 3: ['windows'], 4: ['other'], 5: ['watch'], 6: undefined,
+    });
+    // Each issue is listed once, and nothing else differs, the verdict revision included.
+    expect(shared.items.map((entry) => ({ ...entry, testDeviceKeys: undefined }))).toEqual(legacy.items);
+    expect(legacy.items.some((entry) => 'testDeviceKeys' in entry)).toBe(false);
+
+    const older = await read('&include=tests', asked);
+    expect(older).not.toHaveProperty('testDevices');
+    expect(older.items.some((entry) => 'testDeviceKeys' in entry)).toBe(false);
+
+    // A copy of one variant never validates the other.
+    const url = '/factory/overview?project=2&include=tests&verdicts=1';
+    const headers = { authorization: 'Bearer owner.signed.token' };
+    const { etag } = (await app.inject({ method: 'GET', url, headers })).headers;
+    const revalidated = await app.inject({ method: 'GET', url, headers: { ...headers, 'if-none-match': String(etag) } });
+    const other = await app.inject({ method: 'GET', url, headers: { ...headers, ...asked, 'if-none-match': String(etag) } });
+    expect([revalidated.statusCode, other.statusCode]).toEqual([304, 200]);
+
+    const offered = shared.items.find((entry) => entry.issue.number === 1)!;
+    const approved = request(offered.test!.revision, { verdict: 'approved', reasons: [] });
+    expect((await send(1, approved)).statusCode).toBe(200);
+    expect((await read(undefined, asked)).testDevices).toEqual({ iphone: 0, windows: 1, watch: 2, backend: 0, other: 1 });
+    expect(repository.writes.filter((write) => write.startsWith('comment'))).toEqual(['comment #1']);
+  });
+
   it('counts tests, stages and failing work before the list is cut', async () => {
     const repository = github();
-    for (let number = 1; number <= 150; number += 1) repository.add(number, ['awaiting-test', 'area:windows']);
+    for (let number = 1; number <= 150; number += 1) repository.add(number, ['awaiting-test', 'area:windows', 'area:watch']);
     for (let number = 151; number <= 160; number += 1) repository.add(number, ['awaiting-test']);
     for (const [number, checks] of [[201, false], [202, false], [203, true]] as const) {
       repository.add(number, ['CopilotLocal']);
@@ -536,5 +581,8 @@ describe('Factory test verdict', () => {
     expect(overview.items.some((entry) => entry.issue.number === 204)).toBe(true);
     expect(overview.workingStages).toEqual({ coding: 0, checks: 3, review: 0, release: 0, other: 0 });
     expect(overview.workingFailing).toEqual({ coding: 0, checks: 0, review: 0, release: 0, other: 0 });
+    const shared = await read(undefined, { 'x-jarvis-test-devices': '1' });
+    expect(shared.items).toHaveLength(150);
+    expect(shared.testDevices).toEqual({ iphone: 1, windows: 150, watch: 151, backend: 0, other: 10 });
   });
 });
