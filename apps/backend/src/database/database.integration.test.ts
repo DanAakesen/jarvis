@@ -63,6 +63,71 @@ async function cleanupSoulStyleMigrationFixture() {
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
 
+/** Receipts are kept forever: reads load only those their refs can use, with the same answers as loading them all. */
+async function situationReceiptScenario() {
+  const signal = new AbortController().signal;
+  const owner = randomUUID();
+  let tick = Date.parse('2026-11-16T08:00:00.000Z');
+  const at = () => new Date(tick);
+  const proactive = createProactiveStore(pool, owner);
+  const store = createPiSituationStore(pool);
+  let listed = { Walk: 'Walk at 14', Dinner: 'Dinner at 18' } as Record<string, string>;
+  const calendar = () => ({ source: 'calendar' as const, state: 'ok' as const, reason: null, observedAt: at().toISOString(),
+    facts: Object.entries(listed).map(([name, text]) => ({ ref: `event:${name}`, kind: 'event' as const, label: name,
+      text, observedAt: at().toISOString() })) });
+  const service = createPiSituationService({ owner, store, proactive, now: at,
+    sources: [{ id: 'calendar', label: 'Calendar', read: async () => calendar() }] });
+  const observe = async (events: Record<string, string>) => {
+    listed = events;
+    tick += 60_000;
+    return service.observe('calendar', calendar(), signal);
+  };
+  const receiptsOf = async (identity: string) => (await pool.request().input('owner', sql.UniqueIdentifier, owner)
+    .input('identity', sql.NVarChar(240), identity).query<{ active: number; reason: string | null }>(`
+      SELECT CASE WHEN activated_at IS NOT NULL AND invalidated_at IS NULL THEN 1 ELSE 0 END AS active, stale_reason AS reason
+      FROM dbo.pi_situation_ref_authority WHERE owner_object_id = @owner AND provider_identity = @identity
+      ORDER BY verified_at, active`)).recordset;
+
+  expect(await observe(listed)).toMatchObject({ baseline: true });
+  await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`
+    INSERT dbo.pi_situation_ref_authority (receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+      observed_at, material_hash, verified_at, activated_at)
+    SELECT TOP (500) NEWID(), @owner, IIF(object_id % 2 = 0, N'calendar', N'mail'),
+      CONCAT(N'history:', ROW_NUMBER() OVER (ORDER BY (SELECT NULL))), N'history', N'History',
+      '2026-11-01', REPLICATE('a', 64), '2026-11-01', '2026-11-01'
+    FROM sys.all_objects`);
+
+  const held = (await store.read(owner, signal))!;
+  expect(held.authoritativeRefs.map(ref => ref.identity).sort()).toEqual(['event:Dinner', 'event:Walk']);
+  expect((await store.read(owner, signal, { view: true }))!.authoritativeRefs).toHaveLength(2);
+  // A source known only from receipts that left the state is still not observed for the first time.
+  await expect(service.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt: at().toISOString(),
+    facts: [] }, signal)).resolves.toMatchObject({ baseline: false });
+
+  // Walk leaves the state, then returns changed: its old receipt is still found and superseded.
+  await observe({ Dinner: 'Dinner at 18' });
+  expect((await store.read(owner, signal))!.state.refs.map(ref => ref.identity)).toEqual(['event:Dinner']);
+  await expect(observe({ Walk: 'Walk moved to 15', Dinner: 'Dinner at 18' })).resolves.toMatchObject({ changed: true });
+  expect(await receiptsOf('event:Walk')).toEqual([
+    { active: 0, reason: 'superseded_by_material_change' }, { active: 1, reason: null },
+  ]);
+  const view = await service.read(signal);
+  expect(view.state!.refs.map(ref => ref.identity).sort()).toEqual(['event:Dinner', 'event:Walk']);
+
+  // A looked-up record not yet in the state is patched in and activated.
+  listed = { Lake: 'Swim at 9' };
+  tick += 60_000;
+  const looked = await service.lookup({ source: 'calendar', ref: 'event:Lake' }, signal) as { verifiedRef: Record<string, unknown> };
+  const current = (await store.read(owner, signal))!;
+  const patched = await service.patch({
+    expectedRevision: current.revision, expectedHash: current.hash,
+    policyRevision: proactiveSettingsRevision(await proactive.settings.read()),
+    patch: { upsertRefs: [looked.verifiedRef] }, activation: { id: randomUUID(), type: 'event', source: 'test', at: at() },
+  }, signal);
+  expect(patched.record.state.refs.map(ref => ref.identity)).toContain('event:Lake');
+  expect(await receiptsOf('event:Lake')).toEqual([{ active: 1, reason: null }]);
+}
+
 /** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
 async function homeGenerationScenario() {
   const signal = new AbortController().signal;
@@ -2752,7 +2817,7 @@ describe('real SQL Server migration contract', () => {
             FROM dbo.pi_situation_ref_authority
             WHERE owner_object_id = @owner;`);
         expect(pending.recordset[0]).toEqual({ active: 0, pending: 1, statuses: 0 });
-        const pendingRead = await situations.read(owner, signal);
+        const pendingRead = await situations.read(owner, signal, { refs: followUpAuthority });
         expect(pendingRead?.authoritativeRefs).toEqual([
           expect.objectContaining({
             id: 'calendar-event:flight',
@@ -2992,7 +3057,7 @@ describe('real SQL Server migration contract', () => {
           lookupPolicy,
           signal,
         );
-        const beforeFirstPatch = await situations.read(lookupOwner, signal);
+        const beforeFirstPatch = await situations.read(lookupOwner, signal, { refs: [firstLookup] });
         expect(beforeFirstPatch?.authoritativeRefs).toEqual([
           expect.objectContaining({
             id: firstLookup.id,
@@ -3071,7 +3136,7 @@ describe('real SQL Server migration contract', () => {
           verifiedAt: secondLookup.verifiedAt,
           label: 'Second',
         });
-        const exactRead = await situations.read(lookupOwner, signal);
+        const exactRead = await situations.read(lookupOwner, signal, { refs: [firstRef] });
         expect(exactRead?.authoritativeRefs.find(({ materialHash }) =>
           materialHash === secondLookup.materialHash)).toMatchObject({
           activatedAt: expect.any(String),
@@ -3128,9 +3193,11 @@ describe('real SQL Server migration contract', () => {
         await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, outreachOnlyPolicy, signal))
           .rejects.toMatchObject({ code: 'conflict' });
         await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
-        expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
+        // A receipt for a ref the state does not hold is read by naming it.
+        expect((await situations.read(limitedOwner, signal, { refs: [limitedLookup] }))?.authoritativeRefs)
           .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
 
+        await situationReceiptScenario();
         await homeGenerationScenario();
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');

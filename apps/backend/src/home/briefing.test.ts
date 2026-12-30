@@ -108,6 +108,27 @@ it('answers by the deadline even when a dependency ignores it, and logs which pa
   await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'timeout', stage: 'settings' })));
 });
 
+it('reads the situation for the feed only while a stored card could still be shown', async () => {
+  const { create, situation, publish, set } = await fixture();
+  const card = await publish();
+  const read = vi.fn(situation.read);
+  const service = create({ read });
+  expect((await service.read(signal)).items).toHaveLength(1);
+  expect(read).toHaveBeenCalledTimes(1);
+  // A live card is never shown without the situation that vouches for it.
+  read.mockRejectedValue(new Error('situation down'));
+  await expect(service.read(signal)).rejects.toThrow('situation down');
+  read.mockClear();
+  read.mockImplementation(() => new Promise<never>(() => {}));
+  // Past its expiry, and once removed, the card needs no situation: a stalled one does not hold up the empty feed.
+  set('2026-07-14T19:00:00Z');
+  expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
+  set('2026-07-14T05:30:00Z');
+  await create(situation).feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
+  expect(await service.read(AbortSignal.timeout(2_000))).toMatchObject({ state: 'empty', items: [] });
+  expect(read).not.toHaveBeenCalled();
+});
+
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
   const { service, publish, create, provider, prepare, item } = await fixture();
   const app = buildApp(config, undefined, { modules: [],

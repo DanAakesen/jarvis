@@ -202,10 +202,20 @@ export type PiSituationFollowUpAction =
     };
   };
 
+export type PiSituationRefKey = Pick<PiSituationState['refs'][number], 'source' | 'id' | 'verifiedAt'>;
+
 export interface PiSituationStore {
   readonly atomicObservations: boolean;
-  /** `view` may leave out receipts a read-only view never uses; writers read them all. */
-  read(owner: string, signal: AbortSignal, options?: { readonly view?: boolean }): Promise<PiSituationRecord | null>;
+  /**
+   * Receipts are kept forever, so a record holds only what its refs and those named in `refs` can use: their exact
+   * generation and their active and pending ones. `observed` adds one activated receipt of that source, if it has any.
+   * A `view` holds only the active ones.
+   */
+  read(owner: string, signal: AbortSignal, options?: {
+    readonly view?: boolean;
+    readonly refs?: readonly PiSituationRefKey[];
+    readonly observed?: SourceId;
+  }): Promise<PiSituationRecord | null>;
   initialize(owner: string, state: PiSituationState, at: Date, signal: AbortSignal): Promise<PiSituationRecord>;
   commit(input: PiSituationCommit, signal: AbortSignal): Promise<PiSituationRecord>;
   recordLookupAuthority(
@@ -1206,6 +1216,8 @@ export function createPiSituationService(options: {
     const observedAt = Number.isFinite(Date.parse(result.observedAt))
       ? result.observedAt : now().toISOString();
     const verifiedAt = (directReadAt ?? now()).toISOString();
+    // The receipts this observation can match, besides the stored state's: the refs it may report.
+    const sampled = result.state === 'ok' ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt)) : [];
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const policy = await currentPolicy(signal);
       const status = policy.statuses.find((entry) => entry.id === source);
@@ -1217,7 +1229,7 @@ export function createPiSituationService(options: {
         status.invalidatedAt !== null &&
         Date.parse(verifiedAt) <= Date.parse(status.invalidatedAt);
       if (directReadAt && observationInvalidated) return { changed: false, baseline: false, admissible: false };
-      let current = await options.store.read(options.owner, signal);
+      let current = await options.store.read(options.owner, signal, { refs: sampled, observed: source });
       if (!current) {
         current = await options.store.initialize(
           options.owner,
@@ -1586,7 +1598,9 @@ export function createPiSituationService(options: {
       if (policy.revision !== input.policyRevision) {
         throw new PiSituationError('conflict', 'Proactive policy changed. Read the situation again before committing.');
       }
-      const current = await options.store.read(options.owner, signal);
+      const current = await options.store.read(options.owner, signal, {
+        refs: schema.safeParse(input.state).data?.refs ?? [],
+      });
       if ((current?.revision ?? 0) !== input.expectedRevision ||
           current !== null && current.hash !== input.expectedHash) {
         throw new PiSituationError('conflict', 'Situational state changed. Read the current revision before committing.');
@@ -1636,7 +1650,9 @@ export function createPiSituationService(options: {
       if (policy.revision !== input.policyRevision) {
         throw new PiSituationError('conflict', 'Proactive policy changed. Read the situation again before patching.');
       }
-      let current = await options.store.read(options.owner, signal);
+      let current = await options.store.read(options.owner, signal, {
+        refs: patchSchema.safeParse(input.patch).data?.upsertRefs ?? [],
+      });
       if (!current) {
         current = await options.store.initialize(
           options.owner,
