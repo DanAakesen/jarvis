@@ -1,5 +1,6 @@
-import { defaultTreeAdapter as tree, parse, type DefaultTreeAdapterMap } from 'parse5';
-import { declared, fixesWideWidth, safeMedia, sanitizeDeclarations, sanitizeStylesheet, pixels, widePixels } from './mail-css.js';
+import { defaultTreeAdapter as tree, type DefaultTreeAdapterMap } from 'parse5';
+import { declared, narrowCap, redeclare, safeMedia, sanitizeDeclarations, sanitizeStylesheet, pixels, wideWidth, widePixels } from './mail-css.js';
+import { parseMailDocument } from './mail-html.js';
 import { bytes, damage, decodeBodies, header, kindOf, parts, type Part, type RawMessage } from './mail-mime.js';
 import { boundedMap, check, fault, MiB, type Mailbox } from './mail-session.js';
 
@@ -43,12 +44,17 @@ const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;')
 type Element = DefaultTreeAdapterMap['element'];
 const attribute = (element: Element, name: string) => element.attrs.find(a => a.name === name && !a.prefix)?.value;
 
-const blocksWithWidth = new Set(['center', 'div', 'img', 'table', 'td', 'th']);
-/** A picture no taller than this is a spacer or a rule: a phone narrows it but keeps the height the sender gave it. */
-const spacerPixels = 32;
+// Pictures shrink by max-width and cells shrink by themselves; a min() width would collapse them.
+const unsized = new Set(['img', 'td', 'th', 'col', 'colgroup', 'tr', 'thead', 'tbody', 'tfoot']);
+/** A picture no taller than this is a spacer or a rule: it may narrow but keeps the height the sender gave it. */
+const spacerPixels = 8;
+const maxWidths = 32;
+/** The wide widths a message fixes on its elements, inline or by attribute. */
+interface Widths { inline: Set<number>; attribute: Set<string> }
 
-function attributes(element: Element) {
-  const own = elementAttributes[element.tagName] ?? [];
+function attributes(element: Element, widths: Widths) {
+  const tag = element.tagName;
+  const own = elementAttributes[tag] ?? [];
   const safeValues = new Map<string, string>();
   for (const { name, value, prefix } of element.attrs) {
     if (prefix) continue;
@@ -61,18 +67,40 @@ function attributes(element: Element) {
     else if ((globalAttributes.includes(name) || own.includes(name)) && attributeRules[name]?.test(value)) safe = value.trim();
     if (safe !== undefined) safeValues.set(name, safe);
   }
-  const style = safeValues.get('style') ?? '';
-  const attributeWidth = pixels(safeValues.get('width') ?? '');
-  const wide = blocksWithWidth.has(element.tagName) && (attributeWidth >= widePixels || fixesWideWidth(style));
-  let marks = wide ? ' data-jarvis-wide' : '';
-  // A taller wide picture keeps its declared shape when narrowed, whatever its file measures (often one pixel).
-  const width = pixels(declared(style, 'width') ?? '') || attributeWidth;
-  const height = pixels(declared(style, 'height') ?? safeValues.get('height') ?? '');
-  if (wide && element.tagName === 'img' && width && height > spacerPixels) {
-    safeValues.set('style', (style && style + ';') + 'aspect-ratio:' + width + '/' + height);
-    marks += ' data-jarvis-scale';
+  let style = safeValues.get('style') ?? '';
+  const attributeWidth = safeValues.get('width') ?? '';
+  let marks = '';
+  const inline = unsized.has(tag) ? undefined : wideWidth(style);
+  if (inline?.important) style = redeclare(style, 'width', 'min(' + inline.width + 'px,100%)');
+  else if (inline && widths.inline.size < maxWidths) {
+    widths.inline.add(inline.width);
+    marks += ' data-jarvis-width="' + inline.width + '"';
+  } else if (!declared(style, 'width') && (tag === 'table' || tag === 'hr') && pixels(attributeWidth) >= widePixels &&
+      widths.attribute.size < maxWidths) widths.attribute.add(attributeWidth);
+  if (tag === 'img') {
+    // A picture that has to shrink keeps its declared shape, whatever its file measures (often one pixel).
+    const width = pixels(declared(style, 'width') ?? '') || pixels(attributeWidth);
+    const height = pixels(declared(style, 'height') ?? safeValues.get('height') ?? '');
+    if (width && height > spacerPixels) {
+      style = (style && redeclare(style, 'height', 'auto') + ';') + 'aspect-ratio:' + width + '/' + height;
+      marks += ' data-jarvis-scale';
+    }
   }
+  if (style) safeValues.set('style', style);
   return [...safeValues].map(([name, value]) => ' ' + name + '="' + escape(value) + '"').join('') + marks;
+}
+
+/** The narrow-view caps for widths only the elements themselves give. A sender rule still wins over an attribute. */
+function caps(widths: Widths) {
+  const inline = [...widths.inline].map(width => {
+    const target = '[data-jarvis-width="' + width + '"]';
+    return narrowCap(width, ':where(' + target + ')', target, true);
+  });
+  const attribute = [...widths.attribute].map(value => {
+    const target = 'table[width="' + value + '"],hr[width="' + value + '"]';
+    return narrowCap(pixels(value), ':where(' + target + ')', target, false);
+  });
+  return [...inline, ...attribute].join('');
 }
 
 /** Only an absolute web, mail or phone address without credentials becomes a link. */
@@ -151,6 +179,7 @@ function contentId(src: string) {
 /** Styles come from the head and body, in document order, inside the size budget. */
 function stylesheet(document: DefaultTreeAdapterMap['document']) {
   const out: string[] = [];
+  const budget = { caps: 64 };
   let remaining = maxStyles;
   walk(document, element => {
     if (element.tagName !== 'style') return !dropped.has(element.tagName) || element.tagName === 'head';
@@ -159,25 +188,25 @@ function stylesheet(document: DefaultTreeAdapterMap['document']) {
     // A block that is too large costs only itself.
     if (source.length > remaining || (media && !safeMedia(media))) return false;
     remaining -= source.length;
-    const css = sanitizeStylesheet(source);
+    const css = sanitizeStylesheet(source, false, budget);
     if (css) out.push(media ? '@media ' + media + '{' + css + '}' : css);
     return false;
   });
   return out.join('\n');
 }
 
-// Written first and with no specificity, so any rule or !important style of the sender's wins. The narrow block keeps a
-// wide message from being cut off on a phone; it changes nothing on a wider view.
+// Written first and with no specificity, so every rule and style of the sender's wins. A picture that has to shrink keeps
+// its declared shape, and one with only a height is never stretched.
 const base = ':where(html){color-scheme:light}:where(body){margin:0;overflow-wrap:break-word}' +
-  ':where(img,table,div,td,th,center){max-width:100%}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}' +
-  ':where([data-jarvis-wide]){width:100%!important}:where(td[data-jarvis-wide],th[data-jarvis-wide]){width:auto!important}' +
-  ':where(img[data-jarvis-scale]){height:auto!important}}';
+  ':where(img,table,div,td,th,center){max-width:100%}:where(img[height]:not([width])){object-fit:contain}' +
+  ':where(img[data-jarvis-scale]){height:auto}@media (max-width:700px){:where(table,div,td,th){box-sizing:border-box}}';
 
 function render(document: DefaultTreeAdapterMap['document'], pictures: Map<string, string>) {
   const root = document.childNodes.find((n): n is Element => tree.isElementNode(n) && n.tagName === 'html');
   const body = root?.childNodes.find((n): n is Element => tree.isElementNode(n) && n.tagName === 'body');
   if (!root || !body) return null;
   const out: string[] = [];
+  const widths: Widths = { inline: new Set(), attribute: new Set() };
   let shown = false, inlined = 0, length = 0;
   const write = (value: string) => {
     check((length += value.length) <= maxOutput, 413, 'too_large');
@@ -215,7 +244,7 @@ function render(document: DefaultTreeAdapterMap['document'], pictures: Map<strin
       if (attribute(node, 'alt') === undefined) extra += ' alt=""';
       shown ||= extra.includes('src="') || !!attribute(node, 'alt')?.trim();
     }
-    write('<' + tag + attributes(node) + extra + '>');
+    write('<' + tag + attributes(node, widths) + extra + '>');
     if (voids.has(tag)) return;
     for (const child of node.childNodes) emit(child, depth + 1);
     write('</' + tag + '>');
@@ -223,9 +252,10 @@ function render(document: DefaultTreeAdapterMap['document'], pictures: Map<strin
   for (const child of body.childNodes) emit(child, 2);
   if (!shown) return null;
   const css = stylesheet(document);
-  return '<!doctype html><html' + attributes(root) + '><head><meta charset="utf-8">' +
+  const open = [attributes(root, widths), attributes(body, widths)];
+  return '<!doctype html><html' + open[0] + '><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">' +
-    '<style>' + base + '</style>' + (css ? '<style>' + css + '</style>' : '') + '</head><body' + attributes(body) + '>' +
+    '<style>' + base + caps(widths) + '</style>' + (css ? '<style>' + css + '</style>' : '') + '</head><body' + open[1] + '>' +
     out.join('') + '</body></html>';
 }
 
@@ -243,8 +273,8 @@ export async function presentationHtml(box: Mailbox, raw: RawMessage): Promise<s
     if (failed.length) return null;
     const source = html.map(part => decoded.get(part)!).join('\n');
     check(source.length <= 2 * MiB, 413, 'too_large');
-    const document = parse(source);
-    return render(document, await embedded(box, raw, document, files));
+    const document = parseMailDocument(source);
+    return document ? render(document, await embedded(box, raw, document, files)) : null;
   } catch (error) {
     if (!damage(error)) throw error;
     return null;

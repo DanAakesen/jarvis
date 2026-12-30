@@ -1,5 +1,6 @@
-import { defaultTreeAdapter, parse, type DefaultTreeAdapterMap } from 'parse5';
+import { defaultTreeAdapter, type DefaultTreeAdapterMap } from 'parse5';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
+import { linearText, parseMailDocument } from './mail-html.js';
 
 const maxBodyCharacters = 6000;
 const maxEncodedCharacters = 1_000_000;
@@ -14,21 +15,26 @@ function cleanText(text: string): string {
   return text.replace(/(?:\u00ad|\u034f|\u200b|\u2060|\ufeff)/gu, '').replace(/\s+/gu, ' ').trim();
 }
 
-function hiddenElement(node: DefaultTreeAdapterMap['element']): boolean {
+function hiddenElement(node: Pick<DefaultTreeAdapterMap['element'], 'attrs'>): boolean {
   return node.attrs.some(({ name, value }) => name === 'hidden' ||
     name === 'style' && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden|mso-hide\s*:\s*all)\s*(?:!important\s*)?(?:;|$)/iu.test(value));
 }
 
+/** An element whose content the sender does not show as text. */
+const unshown = (node: Pick<DefaultTreeAdapterMap['element'], 'tagName' | 'attrs'>) =>
+  ['head', 'script', 'style', 'template', 'noscript'].includes(node.tagName) || hiddenElement(node);
+
 /** Static text only: no script execution, browser, links, images or remote resources. */
 function htmlText(html: string): string {
-  const stack: DefaultTreeAdapterMap['node'][] = [parse(html)];
+  const document = parseMailDocument(html);
+  if (!document) return cleanText(linearText(html, unshown));
+  const stack: DefaultTreeAdapterMap['node'][] = [document];
   const text: string[] = [];
   while (stack.length) {
     const node = stack.pop()!;
-    if (defaultTreeAdapter.isElementNode(node) &&
-        (['head', 'script', 'style', 'template', 'noscript'].includes(node.tagName) || hiddenElement(node))) continue;
+    if (defaultTreeAdapter.isElementNode(node) && unshown(node)) continue;
     if (defaultTreeAdapter.isTextNode(node)) text.push(node.value);
-    if ('childNodes' in node) stack.push(...[...node.childNodes].reverse());
+    if ('childNodes' in node) for (let i = node.childNodes.length - 1; i >= 0; i--) stack.push(node.childNodes[i]!);
   }
   return cleanText(text.join(' '));
 }
