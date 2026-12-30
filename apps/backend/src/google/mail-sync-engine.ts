@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
 import type { GmailSession, GoogleApiClient } from './api-client.js';
 import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels } from './mail-read.js';
 import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
@@ -332,7 +332,7 @@ export function createMailSync(options: MailSyncOptions) {
 
   async function listDrafts(box: Mailbox, account: string) {
     const rows: { draftId: string; messageId: string; threadId: string }[] = [];
-    const schema = z.object({ id: mailIdSchema, message: z.object({ id: mailIdSchema, threadId: mailIdSchema }).optional() });
+    const schema = z.object({ id: mailDraftIdSchema, message: z.object({ id: mailIdSchema, threadId: mailIdSchema }).optional() });
     let token: string | null = null;
     for (let page = 0; page < 10; page++) {
       const params = new URLSearchParams({ maxResults: '100', fields: 'nextPageToken,drafts(id,message(id,threadId))' });
@@ -440,6 +440,8 @@ export function createMailSync(options: MailSyncOptions) {
       state = await step(box, account, state, name, ctx);
     }
     if (ctx.drafts && state.streams.drafts.done) state = await store.patch(account, { streams: { ...state.streams, drafts: stream() } });
+    // Read the draft list in this run: a saved draft is a new message, so the old list would hide it and could answer "no drafts".
+    if (state.recentReady && !state.pending.length && !state.streams.drafts.done && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
     if (!state.pending.length && !nextStream(state) && now() <= deadline) {
       if (state.recovering) await store.prune(account, state.sweep);
       if (state.stage !== 'idle' || !state.historyComplete || state.recovering) state = await store.patch(account, { stage: 'idle', historyComplete: true, recovering: false });

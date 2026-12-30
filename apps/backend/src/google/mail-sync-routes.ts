@@ -1,6 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSyncNotificationSchema, mailSyncRefreshSchema,
+import { mailDraftIdSchema, mailHomeQuerySchema, mailIdSchema, mailSyncChangesQuerySchema, mailSyncNotificationSchema, mailSyncRefreshSchema,
   mailThreadsQuerySchema, type MailDetail, type MailSyncChanges, type MailSyncDetail, type MailSyncLabels, type MailSyncPage } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
@@ -46,12 +46,12 @@ interface Snapshot { generation: number; seq: number }
 /** The page cursor carries the change position read before the first page, so every page of one listing reports the same list snapshot. */
 const encodePage = (account: string, scope: unknown, snapshot: Snapshot, next: NonNullable<ThreadPage['next']>) =>
   cursor(pageScope(account, scope), `${snapshot.generation}.${snapshot.seq}.${next.at}.${next.id}`);
-function decodePage(account: string, scope: unknown, value: string | undefined) {
+function decodePage(account: string, scope: unknown, value: string | undefined, idSchema: z.ZodType<string>) {
   if (!value) return undefined;
   const [generation, seq, at, ...rest] = resume(pageScope(account, scope), value).split('.');
   const id = rest.join('.');
   const numbers = [generation, seq, at].map(Number);
-  check(rest.length > 0 && numbers.every(Number.isSafeInteger) && mailIdSchema.safeParse(id).success, 409, 'stale_cursor');
+  check(rest.length > 0 && numbers.every(Number.isSafeInteger) && idSchema.safeParse(id).success, 409, 'stale_cursor');
   return { snapshot: { generation: numbers[0]!, seq: numbers[1]! }, at: numbers[2]!, id };
 }
 
@@ -64,7 +64,9 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
   };
   const readPage = async (sync: MailSync, account: string, q: z.infer<typeof mailThreadsQuerySchema>, scope: unknown): Promise<MailSyncPage> => {
     const current = await readState(sync, account);
-    const paged = decodePage(account, scope, q.cursor);
+    // Drafts are listed by draft id; a search over them reads the mirrored threads that carry a DRAFT label.
+    const byDraft = q.folder === 'drafts' && !q.q?.trim();
+    const paged = decodePage(account, scope, q.cursor, byDraft ? mailDraftIdSchema : mailIdSchema);
     const at = paged && { at: paged.at, id: paged.id };
     // The change position is read before the page. A change committed meanwhile is then in the page and again in `changes`, never missed.
     const stored = await store.state(account);
@@ -77,8 +79,7 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     // Exhaustive only when the mirror is whole and current, every term was applied and the mirror can answer each term.
     // Free text reads a bounded set of body words per thread, and an attachment filter needs the bodies, so neither is proof of "no more".
     let answerable = true;
-    // Drafts are listed by draft id; a search over them reads the mirrored threads that carry a DRAFT label.
-    if (q.folder === 'drafts' && !q.q?.trim()) {
+    if (byDraft) {
       page = await store.drafts(account, q.limit, at);
     } else {
       const parsed = folderQuery(q, at);

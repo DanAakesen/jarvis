@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
 import { matchesView, readThread, summarize, summaryMessage, message, unreadIn } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
@@ -9,6 +9,7 @@ import { aborted, bindMailbox, boundedMap, check, cursor, digest, MailFault, res
 
 const rowSchema = z.object({ id:mailIdSchema, historyId:z.unknown().optional(),
   message:z.object({ threadId:mailIdSchema, id:mailIdSchema }).optional() });
+const draftRowSchema = rowSchema.extend({ id:mailDraftIdSchema });
 type Row = z.infer<typeof rowSchema>;
 
 function listPath(box: Mailbox, q: MailThreadsQuery) {
@@ -167,7 +168,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       metrics.stage = 'list';
       const listStart = Date.now();
       const listing = await session.call(path).finally(() => { metrics.listMs += Date.now() - listStart; });
-      const rows = z.array(rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
+      const rows = z.array(drafts ? draftRowSchema : rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
       metrics.rows = rows.length;
       if (!drafts) for (const row of rows) if (typeof row.historyId === 'string') options.observe?.(box.accountId,row.id,row.historyId);
       metrics.stage = drafts ? 'draft' : 'thread';

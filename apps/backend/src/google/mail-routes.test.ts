@@ -44,7 +44,7 @@ function mail(id = 'm1',draft = false) {
     parts:[{mimeType:'text/html',body:encoded('<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
       {filename:'file.pdf',mimeType:'application/pdf',body:encoded('%PDF-1.0')}]}};
 }
-function fake() {
+function fake(draftId = 'correct') {
   let raw = mail('draft1',true);
   let replacement = 1;
   let to = 'friend@example.org';
@@ -63,8 +63,9 @@ function fake() {
     if (route === '/threads') return {threads:[{id:'t1'}],nextPageToken:'next'};
     if (route === '/drafts/send') return {id:'sent1'};
     if (route === '/drafts' && !options?.method) return {drafts:[
-      {id:'wrong',message:{id:'another',threadId:'t1'}},{id:'correct',message:{id:raw.id,threadId:'t1'}}]};
-    if (route === '/drafts' || route === '/drafts/correct') {
+      {id:'wrong',message:{id:'another',threadId:'t1'}},{id:draftId,message:{id:raw.id,threadId:'t1'}}]};
+    if (route === '/drafts' || route === '/drafts/' + encodeURIComponent(draftId)) {
+      if (options?.method === 'DELETE') return {};
       if (options?.method) {
         const mime = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString().replace(/\r\n /gu,' ');
         to = /^to: (.*)$/imu.exec(mime)?.[1] ?? '';
@@ -73,7 +74,7 @@ function fake() {
         raw.payload.headers = raw.payload.headers.filter(h => !['To','Cc'].includes(h.name));
         raw.payload.headers.push({name:'To',value:to},{name:'Cc',value:cc});
       }
-      return {id:'correct',message:path.includes('format=raw') ? {...raw,raw:'c25hcHNob3Q'} : raw};
+      return {id:draftId,message:path.includes('format=raw') ? {...raw,raw:'c25hcHNob3Q'} : raw};
     }
     throw new GoogleApiError('not-found');
   });
@@ -143,8 +144,8 @@ function memory() {
 
 const apps: ReturnType<typeof Fastify>[] = [];
 afterEach(async () => { vi.useRealTimers(); await Promise.all(apps.splice(0).map(app => app.close())); });
-async function setup(suggestions?: ReplySuggestionPorts, tuning?: NonNullable<Parameters<typeof createMailModule>[4]>) {
-  const service = fake();
+async function setup(suggestions?: ReplySuggestionPorts, tuning?: NonNullable<Parameters<typeof createMailModule>[4]>, draftId = 'correct') {
+  const service = fake(draftId);
   const store = memory();
   const app = Fastify();
   apps.push(app);
@@ -158,10 +159,11 @@ async function setup(suggestions?: ReplySuggestionPorts, tuning?: NonNullable<Pa
   await app.ready();
   await app.inject('/mail/status');
   const box = await openMailbox(service.google,owner,signal);
-  const draft = (await getDraft(box,store,'correct')).draft;
-  const send = (key = randomUUID(),revision = draft.revision) => app.inject({method:'POST',url:'/mail/drafts/correct/send',
+  const draft = (await getDraft(box,store,draftId)).draft;
+  const draftUrl = '/mail/drafts/' + encodeURIComponent(draftId);
+  const send = (key = randomUUID(),revision = draft.revision) => app.inject({method:'POST',url:draftUrl + '/send',
     headers:{...headers,'idempotency-key':key,'if-match':'"' + revision + '"'}});
-  return { app,store,...service,box,draft,send,publish };
+  return { app,store,...service,box,draft,draftUrl,send,publish };
 }
 
 describe('owner Mail', () => {
@@ -443,6 +445,33 @@ describe('owner Mail', () => {
     expect(result.json().results).toMatchObject([{status:'applied'}]);
     expect(afterWrite).toHaveBeenCalledTimes(1);
     expect(afterWrite).toHaveBeenCalledWith(account);
+  });
+
+  it('saves, sends and discards a draft whose Gmail id holds a colon, encoded in every Gmail path',async () => {
+    const id = 's:-1234567890123456789';
+    const path = '/drafts/' + encodeURIComponent(id);
+    const {app,call,send,store,google,draftUrl,draft} = await setup(undefined,undefined,id);
+    const write = (method: 'PATCH' | 'DELETE',revision: string,payload?: object) => app.inject({method,url:draftUrl,
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + revision + '"'},...(payload ? {payload} : {})});
+    const saved = await write('PATCH',draft.revision,{subject:'Changed'});
+    expect(saved.statusCode,saved.body).toBe(200);
+    const {revision} = saved.json();
+    const queued = (await send(randomUUID(),revision)).json();
+    expect(queued.status).toBe('queued');
+    expect((await app.inject({url:'/mail/sends?draftId=' + encodeURIComponent(id) + '&revision=' + revision,headers})).json())
+      .toEqual({receipt:queued});
+    vi.useFakeTimers({toFake:['Date']});
+    vi.setSystemTime(Date.parse(queued.cancelUntil));
+    await dispatch(store,google,owner,signal);
+    expect(call.mock.calls.find(([p]) => p === '/drafts/send')![1]!.body).toMatchObject({id});
+    expect((await store.find(account,queued.sendId))?.receipt?.status).toBe('sent');
+    vi.useRealTimers();
+    const other = await setup(undefined,undefined,id);
+    const deleted = await other.app.inject({method:'DELETE',url:other.draftUrl,
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + other.draft.revision + '"'}});
+    expect(deleted.json()).toEqual({id,deleted:true});
+    expect(other.call.mock.calls.filter(([,options]) => options?.method === 'DELETE').map(([p]) => p)).toEqual([path]);
+    expect(call.mock.calls.map(([p]) => p.split('?')[0]).filter(p => p!.startsWith('/drafts/s'))).toContain(path);
   });
 
   it('never dispatches a queued draft changed at Gmail during Undo',async () => {

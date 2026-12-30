@@ -23,12 +23,13 @@ const headers = { 'x-jarvis-mail-account': account };
 const apps: ReturnType<typeof Fastify>[] = [];
 afterEach(async () => { await Promise.all(apps.splice(0).map(app => app.close())); });
 
-async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
+async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true, live = false) {
   const gmail = fakeGmail(email);
   const store = memoryMailSyncStore();
   const sent: string[] = [];
   const owned = new Set([account]);
-  const accounts = { ownsAccount: async (id: string, a: string) => bound && id === owner && owned.has(a) } as unknown as MailStore;
+  const accounts = { ownsAccount: async (id: string, a: string) => bound && id === owner && owned.has(a),
+    source: async () => undefined, claim: async () => undefined } as unknown as MailStore;
   const mirror = createMailSyncModule({ google: gmail.google, store, accounts, quota: createQuota(1e9, 1e9, 1e9), cooldown: createCooldown(owner),
     engine: { autoDrive: false, gapMs: 0, recent: 30 }, ...over });
   const app = Fastify();
@@ -37,6 +38,7 @@ async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true) {
   app.addHook('onRequest', async req => { if (!req.headers.anonymous) req.principal = { objectId: req.headers.foreign ? randomUUID() : owner } as never; });
   mirror.module.registerServices!(app);
   app.register(mirror.module.registerRoutes);
+  if (live) app.register(createMailModule(gmail.google, accounts, false, undefined, { readGapMs: 0 }).registerRoutes);
   await app.ready();
   const refresh = () => app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'full' } });
   const settle = async () => {
@@ -553,6 +555,98 @@ describe('Mail mirror routes', () => {
     });
     expect(gmail.count('history')).toBeGreaterThan(0);
     expect(gmail.count('threads')).toBe(1);
+  });
+});
+
+describe('drafts changed in the provider app', () => {
+  // The shape Gmail gives drafts saved by some mail apps.
+  const reply = 's:1234567890123456789';
+  const solo = 's:-1234567890123456789';
+  async function mailbox(over: Partial<MailSyncModuleOptions> = {}) {
+    const world = await setup(over, true, true);
+    world.gmail.send('t1', { text: 'Question' });
+    world.gmail.draft(reply, 't1', { text: 'My answer' });
+    world.gmail.draft(solo, 'd2', { text: 'Standalone' });
+    await world.settle();
+    const get = (url: string) => world.app.inject({ url, headers });
+    const live = async () => mailPageSchema.parse((await get('/mail/threads?folder=drafts')).json());
+    const mirrored = async () => mailSyncPageSchema.parse((await get('/mail/sync/threads?folder=drafts')).json());
+    const change = () => world.app.inject({ method: 'POST', url: '/mail/sync/refresh', headers, payload: { scope: 'changes' } });
+    const open = (draftId: string) => get('/mail/drafts/' + encodeURIComponent(draftId));
+    return { ...world, get, live, mirrored, change, open };
+  }
+  const ids = (page: { items: { draftId?: string | undefined }[] }) => page.items.map(t => t.draftId);
+
+  it('lists, pages and opens drafts whose Gmail id holds a colon, for the owner only', async () => {
+    const { app, gmail, get, open } = await mailbox();
+    for (const path of ['/mail/threads', '/mail/sync/threads']) {
+      const first = await get(path + '?folder=drafts&limit=1');
+      expect(first.statusCode, path).toBe(200);
+      const second = await get(path + '?folder=drafts&limit=1&cursor=' + encodeURIComponent(first.json().nextCursor));
+      expect([...ids(first.json()), ...ids(second.json())], path).toEqual([solo, reply]);
+    }
+    for (const id of [reply, solo]) {
+      const opened = await open(id);
+      expect(opened.statusCode).toBe(200);
+      expect(opened.json().draftId).toBe(id);
+    }
+    expect(gmail.calls).toContain('drafts/' + encodeURIComponent(solo));
+    expect((await get('/mail/drafts/' + solo)).json().draftId).toBe(solo);
+    // Only draft ids may hold a colon.
+    for (const url of ['/mail/threads/s%3A1', '/mail/sync/threads/s%3A1', '/mail/drafts/a%2Fb']) {
+      expect((await get(url)).statusCode, url).toBe(400);
+    }
+    gmail.reset();
+    for (const url of ['/mail/threads?folder=drafts', '/mail/sync/threads?folder=drafts', '/mail/drafts/' + encodeURIComponent(solo)]) {
+      expect((await app.inject({ url, headers: { ...headers, foreign: '1' } })).statusCode, url).toBe(401);
+      expect((await app.inject({ url, headers: { 'x-jarvis-mail-account': digest('mail', owner, 'other@example.org') } })).statusCode, url).toBe(409);
+    }
+    expect(gmail.count('drafts')).toBe(0);
+  });
+
+  it('drops a discarded draft on refresh, keeps the survivor and confirms an empty folder after the last one', async () => {
+    const { gmail, get, live, mirrored, change, open } = await mailbox();
+    gmail.discard(reply);
+    await change();
+    expect(ids(await live())).toEqual([solo]);
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo }], complete: true, stale: false });
+    expect((await open(solo)).statusCode).toBe(200);
+    expect((await open(reply)).json()).toMatchObject({ error: 'missing' });
+    // The conversation that held the discarded reply stays, without a draft marker.
+    const thread = mailSyncDetailSchema.parse((await get('/mail/sync/threads/t1')).json());
+    expect(thread.thread).toMatchObject({ count: 1 });
+    expect(thread.thread.labelIds).not.toContain('DRAFT');
+    gmail.discard(solo);
+    await change();
+    expect((await live()).items).toEqual([]);
+    expect(await mirrored()).toMatchObject({ items: [], complete: true, stale: false });
+  });
+
+  it('shows a draft saved again in the provider after one refresh, never a confirmed empty folder', async () => {
+    const { gmail, mirrored, change } = await mailbox();
+    gmail.discard(reply);
+    const saved = gmail.draft(solo, 'd2', { text: 'Edited in Gmail' });
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo, messageId: saved.id }], complete: true });
+  });
+
+  it('never reports a provider outage as an empty folder, and recovers afterwards', async () => {
+    let now = 1_800_000_000_000;
+    const { gmail, get, mirrored, change } = await mailbox({ engine: { autoDrive: false, gapMs: 0, recent: 30, now: () => now, random: () => 0.5 } });
+    gmail.discard(reply);
+    gmail.discard(solo);
+    gmail.fail(() => new GoogleApiError('unavailable'));
+    await change();
+    const direct = await get('/mail/threads?folder=drafts');
+    expect(direct.statusCode).toBe(503);
+    expect(direct.json().error).toBe('unavailable');
+    const stale = await mirrored();
+    expect(stale.items).toHaveLength(2);
+    expect(stale).toMatchObject({ stale: true, complete: false });
+    gmail.fail(undefined);
+    now += 60_000;
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [], stale: false, complete: true });
   });
 });
 

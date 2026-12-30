@@ -2,6 +2,9 @@ import { z } from 'zod';
 
 export const mailIdSchema = z.string().regex(/^[\w-]{1,1024}$/u);
 const id = mailIdSchema;
+/** Gmail draft ids are opaque and some hold a colon (`s:-123`). Only draft ids may; encode them in a path. */
+export const mailDraftIdSchema = z.string().regex(/^[\w:-]{1,1024}$/u);
+const draftId = mailDraftIdSchema;
 const stamp = z.iso.datetime();
 const header = z.string().regex(/^[^\p{Cc}]*$/u);
 const name = header.trim().min(1).max(255);
@@ -33,7 +36,7 @@ export const mailAttachmentSchema = z.strictObject({ id, name, mimeType, size: z
 export const mailUploadSchema = z.strictObject({ name: name.regex(/^[^/\\]+$/u), mimeType, base64: z.base64() });
 const message = { ...identity, subject: z.string(), from: mailSenderSchema, at: stamp, labelIds: z.array(id) };
 export const mailThreadSchema = z.strictObject({ ...message, ...flags, snippet: z.string(),
-  hasAttachments: z.boolean(), count: z.int().positive(), draftId: id.optional() });
+  hasAttachments: z.boolean(), count: z.int().positive(), draftId: draftId.optional() });
 const content = { ...contacts, text: z.string(), html: z.string().optional(), attachments: z.array(mailAttachmentSchema) };
 /**
  * Present only when a body part of this message could not be proven complete. Absent means the text is whole.
@@ -74,13 +77,14 @@ export const mailDraftCreateSchema = z.strictObject({ ...source, ...editable })
   .refine(d => d.mode === 'compose' ? !d.threadId && !d.messageId : !!d.messageId);
 export const mailDraftPatchSchema = z.strictObject({ ...editable, html: editable.html.nullable() })
   .refine(d => Object.keys(d).length > 0);
-export const mailDraftSchema = z.strictObject({ ...source, ...content, draftId: id, revision: id, bcc: addresses,
+export const mailDraftSchema = z.strictObject({ ...source, ...content, draftId, revision: id, bcc: addresses,
   subject: header, recipientReviewRequired: z.literal(true).optional(), mailSelection: mailSelectionSchema.optional() });
 export const mailReceiptSchema = z.strictObject({ sendId: id, status: z.enum(['queued','cancelled','sending','sent','failed','uncertain']),
   cancelUntil: stamp, messageId: id.optional() });
 export const mailReplySuggestionRequestSchema = z.strictObject({ threadId: id, messageId: id, expectedRevision: id });
 export const mailReplySuggestionSchema = z.strictObject({ text: z.string().max(20000) });
-export const mailDeletedSchema = z.strictObject({ id, deleted: z.literal(true) });
+/** A deleted draft or label. */
+export const mailDeletedSchema = z.strictObject({ id: draftId, deleted: z.literal(true) });
 export const mailErrorSchema = z.strictObject({ error: z.string(), message: z.string(),
   retryAfterSeconds: z.int().nonnegative().optional(), outcomeUnknown: z.boolean().optional(),
   // false: the same request fails the same way (damaged or unreadable content). Never retry it.

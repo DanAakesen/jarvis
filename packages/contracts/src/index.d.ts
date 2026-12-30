@@ -2654,6 +2654,7 @@ export interface MailError {
   retryable?: false;
 }
 export const mailIdSchema: ZodType<string>;
+export const mailDraftIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
 export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
 export const mailSenderSchema: ZodType<MailSender>;
