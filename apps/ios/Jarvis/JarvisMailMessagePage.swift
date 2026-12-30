@@ -12,14 +12,13 @@ private enum JarvisMailMessageMetrics {
 }
 
 /// One conversation: earlier messages folded, the newest open, attachments, Reply with Jarvis and Summarize.
-/// An opened message shows the sender's layout and pictures when there is one.
+/// An opened message shows the sender's layout and pictures when there is one. Its parts are their own view types:
+/// one body type for the whole page is too large to build on the phone (#2454).
 struct JarvisMailMessagePage: View {
     let store: JarvisMailStore
     let conversation: JarvisMailConversation
     let onSummarize: (JarvisMailMessage) -> Void
 
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @State private var showsAddresses = false
     @State private var preview: URL?
     @State private var openingAttachment: String?
@@ -27,11 +26,17 @@ struct JarvisMailMessagePage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                heading
+                JarvisMailMessageHeading(store: store, conversation: conversation)
                 if let error = conversation.error {
                     JarvisFailureNotice(title: error, actionTitle: "Try again") { store.retryOpen() }
                 }
-                messages
+                JarvisMailMessageList(
+                    store: store, conversation: conversation, showsAddresses: $showsAddresses,
+                    attachments: JarvisMailAttachmentOpening(id: openingAttachment) { attachment, message in
+                        Task { await open(attachment, of: message) }
+                    },
+                    onSummarize: onSummarize
+                )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, JarvisMailMessageMetrics.top)
@@ -47,10 +52,48 @@ struct JarvisMailMessagePage: View {
         .accessibilityIdentifier("mail.message")
     }
 
-    private var heading: some View {
+    private func open(_ attachment: JarvisMailAttachment, of message: JarvisMailMessage) async {
+        openingAttachment = attachment.id
+        defer { openingAttachment = nil }
+        guard let data = await store.download(attachment, of: message.messageId) else { return }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mail-" + UUID().uuidString)
+        let name = (attachment.name as NSString).lastPathComponent
+        let url = folder.appendingPathComponent(name.isEmpty || name.hasPrefix(".") ? "attachment" : name)
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            preview = url
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+}
+
+/// The attachment being fetched and how to open one, handed down to each message's rows.
+struct JarvisMailAttachmentOpening {
+    let id: String?
+    let open: (JarvisMailAttachment, JarvisMailMessage) -> Void
+}
+
+private extension JarvisMailMessage {
+    var shownSender: String {
+        if labelIds.contains("SENT") { return "You" }
+        if from.isUnknown { return from.name ?? "Unknown sender" }
+        return from.name ?? from.email
+    }
+}
+
+struct JarvisMailMessageHeading: View {
+    let store: JarvisMailStore
+    let conversation: JarvisMailConversation
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         let count = conversation.messages.isEmpty ? conversation.row.count : conversation.messages.count
         let place = JarvisMailFormat.title(store.place, labels: store.labels)
-        return VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+        VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
             Text(conversation.row.subject.isEmpty ? "No subject" : conversation.row.subject)
                 .jarvisType(.title)
                 .foregroundStyle(design.palette.ink)
@@ -63,13 +106,25 @@ struct JarvisMailMessagePage: View {
         .padding(.horizontal, JarvisMailMessageMetrics.inset)
         .padding(.bottom, theme.spacing.small)
     }
+}
 
-    @ViewBuilder private var messages: some View {
+/// The messages in order with the newest open, or lines standing in while the conversation is read.
+struct JarvisMailMessageList: View {
+    let store: JarvisMailStore
+    let conversation: JarvisMailConversation
+    @Binding var showsAddresses: Bool
+    let attachments: JarvisMailAttachmentOpening
+    let onSummarize: (JarvisMailMessage) -> Void
+
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         let all = conversation.messages
         if let latest = conversation.latest, let index = all.firstIndex(where: { $0.messageId == latest.messageId }) {
             ForEach(all.prefix(index)) { earlier($0) }
-            divider
-            latestMessage(latest)
+            JarvisMailMessageDivider()
+            JarvisMailLatestMessage(store: store, message: latest, showsAddresses: $showsAddresses,
+                                    attachments: attachments, onSummarize: onSummarize)
             ForEach(all.suffix(from: index + 1)) { earlier($0) }
         } else if conversation.isLoading {
             VStack(alignment: .leading, spacing: theme.spacing.small) {
@@ -83,21 +138,35 @@ struct JarvisMailMessagePage: View {
         }
     }
 
-    private var divider: some View {
+    private func earlier(_ message: JarvisMailMessage) -> JarvisMailEarlierMessage {
+        JarvisMailEarlierMessage(store: store, message: message,
+                                 isExpanded: conversation.expanded.contains(message.messageId),
+                                 attachments: attachments)
+    }
+}
+
+struct JarvisMailMessageDivider: View {
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
         Rectangle().fill(design.palette.line).frame(height: JarvisMailMessageMetrics.divider)
     }
+}
 
-    private func senderName(_ message: JarvisMailMessage) -> String {
-        if message.labelIds.contains("SENT") { return "You" }
-        if message.from.isUnknown { return message.from.name ?? "Unknown sender" }
-        return message.from.name ?? message.from.email
-    }
+/// A folded message: its sender and first words, opening in place. A draft opens in compose instead.
+struct JarvisMailEarlierMessage: View {
+    let store: JarvisMailStore
+    let message: JarvisMailMessage
+    let isExpanded: Bool
+    let attachments: JarvisMailAttachmentOpening
 
-    private func earlier(_ message: JarvisMailMessage) -> some View {
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         let palette = design.palette
-        let isExpanded = conversation.expanded.contains(message.messageId)
-        return VStack(alignment: .leading, spacing: 0) {
-            divider
+        VStack(alignment: .leading, spacing: 0) {
+            JarvisMailMessageDivider()
             JarvisRowButton(identifier: "mail.earlier." + message.messageId, action: {
                 if message.isDraft {
                     Task { await store.openDraft(messageId: message.messageId) }
@@ -106,7 +175,7 @@ struct JarvisMailMessagePage: View {
                 }
             }) {
                 HStack(spacing: theme.spacing.small) {
-                    Text(message.isDraft ? "Draft" : senderName(message))
+                    Text(message.isDraft ? "Draft" : message.shownSender)
                         .font(JarvisFont.font(.caption, weight: .semibold))
                         .foregroundStyle(message.isDraft ? palette.critical : palette.ink)
                         .lineLimit(1)
@@ -124,20 +193,32 @@ struct JarvisMailMessagePage: View {
             }
             .accessibilityValue(message.isDraft ? "" : isExpanded ? "Expanded" : "Collapsed")
             if isExpanded {
-                content(message, tone: palette.inkMuted)
+                JarvisMailMessageContent(store: store, message: message, tone: palette.inkMuted,
+                                         attachments: attachments)
                     .padding(.bottom, theme.spacing.small)
             }
         }
         .jarvisMotion(.base, value: isExpanded)
     }
+}
 
-    private func latestMessage(_ message: JarvisMailMessage) -> some View {
+struct JarvisMailLatestMessage: View {
+    let store: JarvisMailStore
+    let message: JarvisMailMessage
+    @Binding var showsAddresses: Bool
+    let attachments: JarvisMailAttachmentOpening
+    let onSummarize: (JarvisMailMessage) -> Void
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         let palette = design.palette
         let isSent = message.labelIds.contains("SENT")
         let recipients = message.to.map { $0.name ?? $0.email }.joined(separator: ", ")
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
-                Text(senderName(message))
+                Text(message.shownSender)
                     .jarvisType(.subheading)
                     .foregroundStyle(palette.ink)
                     .lineLimit(1)
@@ -160,7 +241,7 @@ struct JarvisMailMessagePage: View {
             .padding(.horizontal, JarvisMailMessageMetrics.inset)
             if showsAddresses {
                 VStack(alignment: .leading, spacing: 0) {
-                    Text("From \(message.from.email.isEmpty ? senderName(message) : message.from.email)")
+                    Text("From \(message.from.email.isEmpty ? message.shownSender : message.from.email)")
                     Text("To \(message.to.map(\.email).joined(separator: ", "))")
                     if !message.cc.isEmpty { Text("Cc \(message.cc.map(\.email).joined(separator: ", "))") }
                 }
@@ -169,7 +250,7 @@ struct JarvisMailMessagePage: View {
                 .textSelection(.enabled)
                 .padding(.horizontal, JarvisMailMessageMetrics.inset)
             }
-            content(message, tone: palette.ink)
+            JarvisMailMessageContent(store: store, message: message, tone: palette.ink, attachments: attachments)
             if store.capabilities?.assist == true && !message.isDraft {
                 HStack(spacing: theme.spacing.small) {
                     JarvisChip(title: "Reply with Jarvis", systemImage: "sparkles", identifier: "mail.replyWithJarvis") {
@@ -184,8 +265,19 @@ struct JarvisMailMessagePage: View {
         }
         .padding(.bottom, theme.spacing.large)
     }
+}
 
-    @ViewBuilder private func content(_ message: JarvisMailMessage, tone: Color) -> some View {
+/// A message's own content: why it may be incomplete, its body and its attachments.
+struct JarvisMailMessageContent: View {
+    let store: JarvisMailStore
+    let message: JarvisMailMessage
+    let tone: Color
+    let attachments: JarvisMailAttachmentOpening
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         if message.bodyState == .pending {
             gap("Jarvis is still reading this message.")
         } else if message.bodyState == .unavailable || message.contentGap.map({ $0.status != .alternative }) == true {
@@ -207,7 +299,7 @@ struct JarvisMailMessagePage: View {
         // A newer message in the same place starts from its own text.
         .id(message.messageId)
         ForEach(message.attachments) { attachment in
-            attachmentRow(attachment, of: message)
+            JarvisMailAttachmentRow(attachment: attachment, message: message, opening: attachments)
         }
     }
 
@@ -218,11 +310,20 @@ struct JarvisMailMessagePage: View {
         .padding(.horizontal, JarvisMailMessageMetrics.inset)
         .padding(.top, theme.spacing.small)
     }
+}
 
-    private func attachmentRow(_ attachment: JarvisMailAttachment, of message: JarvisMailMessage) -> some View {
+struct JarvisMailAttachmentRow: View {
+    let attachment: JarvisMailAttachment
+    let message: JarvisMailMessage
+    let opening: JarvisMailAttachmentOpening
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         JarvisRowGroup {
             JarvisRowButton(identifier: "mail.attachment." + attachment.id, action: {
-                Task { await open(attachment, of: message) }
+                opening.open(attachment, message)
             }) {
                 HStack(spacing: theme.spacing.medium) {
                     JarvisIcon(.doc)
@@ -233,7 +334,7 @@ struct JarvisMailMessagePage: View {
                         .foregroundStyle(design.palette.ink)
                         .lineLimit(1)
                     Spacer(minLength: 0)
-                    if openingAttachment == attachment.id {
+                    if opening.id == attachment.id {
                         JarvisProgressIndicator(controlSize: .small)
                     } else {
                         Text(ByteCountFormatter.string(fromByteCount: Int64(attachment.size), countStyle: .file))
@@ -244,26 +345,10 @@ struct JarvisMailMessagePage: View {
                 .padding(.horizontal, theme.spacing.medium)
                 .padding(.vertical, JarvisMailMessageMetrics.rowVertical)
             }
-            .disabled(openingAttachment != nil)
+            .disabled(opening.id != nil)
         }
         .padding(.horizontal, JarvisMailMessageMetrics.inset)
         .padding(.top, theme.spacing.small)
-    }
-
-    private func open(_ attachment: JarvisMailAttachment, of message: JarvisMailMessage) async {
-        openingAttachment = attachment.id
-        defer { openingAttachment = nil }
-        guard let data = await store.download(attachment, of: message.messageId) else { return }
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("mail-" + UUID().uuidString)
-        let name = (attachment.name as NSString).lastPathComponent
-        let url = folder.appendingPathComponent(name.isEmpty || name.hasPrefix(".") ? "attachment" : name)
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic, .completeFileProtection])
-            preview = url
-        } catch {
-            try? FileManager.default.removeItem(at: folder)
-        }
     }
 }
 
