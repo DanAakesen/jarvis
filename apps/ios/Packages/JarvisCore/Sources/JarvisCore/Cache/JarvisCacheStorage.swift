@@ -96,7 +96,9 @@ public actor JarvisFileCacheStorage: JarvisCacheStorage {
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var options: Data.WritingOptions = .atomic
         #if os(iOS)
-        if key == "pinnedNotePaths" { options.insert(.completeFileProtectionUntilFirstUserAuthentication) }
+        if key == "pinnedNotePaths" || key == JarvisHomeBriefingStore.copyKey {
+            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+        }
         #endif
         do { try data.write(to: url, options: options) } catch { return }
         let old = file(account, key, legacy: true)

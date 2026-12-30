@@ -800,42 +800,83 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.id), ["a", "b"])
     }
 
-    func testARelaunchShowsTheLastAnswerWhileTheNewOneIsOnItsWay() async {
+    /// A cold start over the same preferences and saved copy, once the copy has been read.
+    private func coldStart(
+        _ defaults: UserDefaults, _ copies: any JarvisCacheStorage, _ reader: FakeBriefingReader = FakeBriefingReader()
+    ) async -> JarvisHomeBriefingStore {
+        let started = store(reader, defaults: defaults, copies: copies)
+        await started.settleCopies()
+        return started
+    }
+
+    /// An earlier run that read one answer and saved it.
+    private func earlierRun(
+        _ defaults: UserDefaults, _ copies: any JarvisCacheStorage
+    ) async -> JarvisHomeBriefingStore {
+        let earlier = store(FakeBriefingReader(reads: [pair(), .success(.olderServer)]), defaults: defaults, copies: copies)
+        await earlier.reload()
+        await earlier.settleCopies()
+        return earlier
+    }
+
+    func testAColdStartOverTheFileCacheShowsItsOwnLastAnswerThroughATimeoutAndBack() async {
         let (defaults, suite) = seenDefaults()
-        defer { defaults.removePersistentDomain(forName: suite) }
-        await store(FakeBriefingReader(reads: [pair()]), defaults: defaults).reload()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let copies = JarvisFileCacheStorage(root: root)
+        _ = await earlierRun(defaults, copies)
+        let preferences = defaults.persistentDomain(forName: suite) ?? [:]
+        XCTAssertFalse(preferences.isEmpty)
+        for value in preferences.values {
+            let text = (value as? Data).map { String(decoding: $0, as: UTF8.self) } ?? "\(value)"
+            XCTAssertFalse(text.contains("Traffic"), "no message text in the preferences, which are backed up")
+        }
         clock.advance(600)
 
-        let reader = FakeBriefingReader(reads: [pair(-10, ["c", "a"])], holdsReads: true)
-        let relaunched = store(reader, defaults: defaults)
-        XCTAssertEqual(relaunched.items.map(\.id), ["a", "b"], "every message, to swipe before the server answers")
-        XCTAssertEqual(relaunched.phase, .ready)
-        XCTAssertNil(relaunched.server, "not an answer of this start, so the opening does not tick it")
-        XCTAssertFalse(relaunched.isShowingOldItems, "quietly while the read runs")
-        XCTAssertFalse(relaunched.canFollowUp(relaunched.items[0]), "nothing is followed up before the server answers")
-        relaunched.step(1)
-        XCTAssertEqual(relaunched.selected?.id, "b")
-        XCTAssertEqual(relaunched.widgetSection().value?.generatedAt, start, "the copy keeps its own age")
+        let reader = FakeBriefingReader(
+            reads: [.failure(JarvisClientError.timedOut), pair(-10, ["c", "a"])], holdsReads: true)
+        let cold = store(reader, defaults: defaults, copies: copies)
+        cold.prefetch()
+        await cold.settleCopies()
+        XCTAssertEqual(cold.items.map(\.id), ["a", "b"], "every message, to swipe before the server answers")
+        XCTAssertEqual(cold.phase, .ready)
+        XCTAssertNil(cold.server, "not an answer of this start, so the opening does not tick it")
+        XCTAssertFalse(cold.isShowingOldItems, "quietly while the read runs")
+        XCTAssertFalse(cold.canFollowUp(cold.items[0]), "nothing is followed up before the server answers")
+        XCTAssertEqual(cold.widgetSection().value?.generatedAt, start, "the copy keeps its own age")
+        cold.step(1)
+        XCTAssertEqual(cold.selected?.id, "b")
 
         await reader.openReads()
-        await relaunched.reload()
-        XCTAssertEqual(relaunched.items.map(\.id), ["c", "a"])
-        XCTAssertTrue(relaunched.canFollowUp(relaunched.items[0]))
+        await settle { cold.failure != nil }
+        XCTAssertEqual(cold.items.map(\.id), ["a", "b"])
+        XCTAssertEqual(cold.failure, .offline)
+        XCTAssertTrue(cold.isShowingOldItems)
+        XCTAssertFalse(cold.canFollowUp(cold.items[1]))
 
-        // The next start shows what that answer said.
-        let again = FakeBriefingReader(holdsReads: true)
-        XCTAssertEqual(store(again, defaults: defaults).items.map(\.id), ["c", "a"])
-        await again.openReads()
+        clock.advance(JarvisHomeBriefingStore.freshAfterFailure + 1)
+        await cold.ensure()
+        XCTAssertEqual(cold.items.map(\.id), ["c", "a"])
+        XCTAssertNil(cold.failure)
+        XCTAssertTrue(cold.canFollowUp(cold.items[0]))
+        await cold.settleCopies()
+
+        let next = await coldStart(defaults, copies)
+        XCTAssertEqual(next.items.map(\.id), ["c", "a"], "the next start shows what that answer said")
     }
 
     func testAServiceThatKeepsFailingKeepsTheSavedMessagesMarkedAsOld() async {
         let (defaults, suite) = seenDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
-        await store(FakeBriefingReader(reads: [pair()]), defaults: defaults).reload()
+        let copies = JarvisInMemoryCacheStorage()
+        _ = await earlierRun(defaults, copies)
 
         for failure in [JarvisClientError.serviceUnavailable, .timedOut] {
             clock.advance(60)
-            let relaunched = store(FakeBriefingReader(reads: [.failure(failure)]), defaults: defaults)
+            let relaunched = await coldStart(defaults, copies, FakeBriefingReader(reads: [.failure(failure)]))
             await relaunched.reload()
             XCTAssertEqual(relaunched.items.map(\.id), ["a", "b"], "\(failure)")
             XCTAssertEqual(relaunched.phase, .ready)
@@ -845,9 +886,36 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         }
     }
 
+    func testASlowCopyReadDelaysNoServerReadAndNeverReplacesItsAnswerOrSurvivesSignOut() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let copies = JarvisInMemoryCacheStorage()
+        _ = await earlierRun(defaults, copies)
+
+        let slow = HeldCacheStorage(copies)
+        let cold = store(FakeBriefingReader(reads: [pair(-10, ["c"])]), defaults: defaults, copies: slow)
+        cold.prefetch()
+        await settle { cold.server != nil }
+        XCTAssertEqual(cold.items.map(\.id), ["c"], "the server's read did not wait for the copy")
+        await slow.release()
+        await cold.settleCopies()
+        XCTAssertEqual(cold.items.map(\.id), ["c"], "the late copy is history")
+
+        let again = HeldCacheStorage(copies)
+        let leaving = store(FakeBriefingReader(), defaults: defaults, copies: again)
+        let account = leaving.account ?? ""
+        leaving.signOut()
+        await again.release()
+        await leaving.settleCopies()
+        XCTAssertTrue(leaving.items.isEmpty, "a copy read after sign-out shows nothing")
+        let left = await copies.read(account: account, key: JarvisHomeBriefingStore.copyKey)
+        XCTAssertNil(left)
+    }
+
     func testTheSavedAnswerNeverBringsBackWhatEndedWasSeenOrTurnedOld() async {
         let (defaults, suite) = seenDefaults()
         defer { defaults.removePersistentDomain(forName: suite) }
+        let copies = JarvisInMemoryCacheStorage()
         let answer = briefing([
             item("ending", expires: 400), item("elsewhere", expires: 3_000, seen: true), item("marked", expires: 3_000),
             item("owed", expires: 3_000), item("live", expires: 3_000),
@@ -856,51 +924,51 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
             FakeBriefingReader(
                 reads: [.success(.briefing(answer))],
                 seeing: [.success(.recorded), .failure(JarvisClientError.networkFailure)]),
-            defaults: defaults)
+            defaults: defaults, copies: copies)
         await earlier.reload()
         earlier.markSeen(ref("marked"))
         await earlier.settleSeen()
         earlier.markSeen(ref("owed"))
         await earlier.settleSeen()
+        await earlier.settleCopies()
 
         clock.advance(500)
-        let soon = FakeBriefingReader(holdsReads: true)
-        XCTAssertEqual(store(soon, defaults: defaults).items.map(\.id), ["live"])
+        let soon = await coldStart(defaults, copies)
+        XCTAssertEqual(soon.items.map(\.id), ["live"])
         clock.advance(JarvisWidgetPolicy.staleAfter(.briefing) - 500)
-        let late = FakeBriefingReader(holdsReads: true)
-        let overdue = store(late, defaults: defaults)
+        let overdue = await coldStart(defaults, copies)
         XCTAssertTrue(overdue.items.isEmpty, "an answer this old is not shown again")
         XCTAssertEqual(overdue.phase, .loading)
-        await soon.openReads()
-        await late.openReads()
 
         let emptied = store(
             FakeBriefingReader(reads: [pair(), .success(.briefing(briefing([], state: .empty, generated: -10)))]),
-            defaults: defaults)
+            defaults: defaults, copies: copies)
         await emptied.reload()
         await emptied.reload()
-        let next = FakeBriefingReader(holdsReads: true)
-        XCTAssertTrue(store(next, defaults: defaults).items.isEmpty, "the server said there is nothing")
-        await next.openReads()
+        await emptied.settleCopies()
+        let next = await coldStart(defaults, copies)
+        XCTAssertTrue(next.items.isEmpty, "the server said there is nothing")
     }
 
     func testTheSavedAnswerBelongsToItsSignInOnly() async {
         for end in ["sign out", "lapse", "older server", "another sign-in"] {
             let (defaults, suite) = seenDefaults()
             defer { defaults.removePersistentDomain(forName: suite) }
-            let earlier = store(FakeBriefingReader(reads: [pair(), .success(.olderServer)]), defaults: defaults)
-            await earlier.reload()
+            let copies = JarvisInMemoryCacheStorage()
+            let earlier = await earlierRun(defaults, copies)
+            let account = earlier.account ?? ""
             switch end {
             case "sign out": earlier.signOut()
             case "lapse": earlier.disconnect()
             case "older server": await earlier.reload()
             default: defaults.removeObject(forKey: JarvisHomeBriefingStore.seenKey)
             }
-            let reader = FakeBriefingReader(holdsReads: true)
-            let next = store(reader, defaults: defaults)
+            await earlier.settleCopies()
+            let left = await copies.read(account: account, key: JarvisHomeBriefingStore.copyKey)
+            XCTAssertEqual(left == nil, end != "another sign-in", end)
+            let next = await coldStart(defaults, copies)
             XCTAssertTrue(next.items.isEmpty, end)
             XCTAssertEqual(next.phase, .loading, end)
-            await reader.openReads()
         }
     }
 
@@ -1066,14 +1134,17 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         return (UserDefaults(suiteName: suite)!, suite)
     }
 
-    private func store(_ reader: FakeBriefingReader, defaults: UserDefaults?, sleeper: ManualSleeper? = nil) -> JarvisHomeBriefingStore {
+    private func store(
+        _ reader: FakeBriefingReader, defaults: UserDefaults?, sleeper: ManualSleeper? = nil,
+        copies: (any JarvisCacheStorage)? = nil
+    ) -> JarvisHomeBriefingStore {
         let clock = clock
         let store = JarvisHomeBriefingStore(
             now: { clock.value },
             sleep: { seconds in
                 if let sleeper { try await sleeper.sleep(seconds) } else { try await Task.sleep(for: .seconds(3_600)) }
             },
-            defaults: defaults)
+            defaults: defaults, copies: copies)
         store.connect(reader)
         return store
     }
@@ -1823,6 +1894,36 @@ private actor FakeBriefingReader: JarvisHomeBriefingReading {
         guard !reads.isEmpty else { throw JarvisClientError.networkFailure }
         return try reads.removeFirst().get()
     }
+}
+
+/// Holds reads of the saved copy until released, like a slow disk.
+private actor HeldCacheStorage: JarvisCacheStorage {
+    private let inner: any JarvisCacheStorage
+    private var held = true
+    private var gate: [CheckedContinuation<Void, Never>] = []
+
+    init(_ inner: any JarvisCacheStorage) { self.inner = inner }
+
+    func release() {
+        held = false
+        gate.forEach { $0.resume() }
+        gate = []
+    }
+
+    func read(account: String, key: String) async -> JarvisCacheEntry? {
+        if held { await withCheckedContinuation { gate.append($0) } }
+        return await inner.read(account: account, key: key)
+    }
+
+    func write(_ entry: JarvisCacheEntry, account: String, key: String) async {
+        await inner.write(entry, account: account, key: key)
+    }
+
+    func remove(account: String, key: String) async { await inner.remove(account: account, key: key) }
+
+    func remove(account: String, keyPrefix: String) async { await inner.remove(account: account, keyPrefix: keyPrefix) }
+
+    func removeAll() async { await inner.removeAll() }
 }
 
 private actor RecordingTransport: HTTPTransport {
