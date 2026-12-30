@@ -15,12 +15,11 @@ private enum JarvisMailComposeMetrics {
 }
 
 /// The compose, reply and review sheet. Closing keeps the draft; Send is only on the review of the saved text.
+/// Its parts are their own view types: one body type for the whole sheet is too large to build on the phone (#2454).
 struct JarvisMailComposeSheet: View {
     let store: JarvisMailStore
     @Bindable var composer: JarvisMailComposer
 
-    @Environment(\.jarvisDesign) private var design
-    @Environment(\.jarvisTheme) private var theme
     @State private var showsPhotos = false
     @State private var showsFiles = false
     @State private var photo: PhotosPickerItem?
@@ -31,8 +30,13 @@ struct JarvisMailComposeSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            top
-            if composer.step == .review { review } else { editor }
+            JarvisMailComposeHeader(store: store, composer: composer)
+            if composer.step == .review {
+                JarvisMailComposeReview(store: store, composer: composer)
+            } else {
+                JarvisMailComposeEditor(store: store, composer: composer,
+                                        showsPhotos: $showsPhotos, showsFiles: $showsFiles)
+            }
         }
         .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
         .task(id: Typed(to: composer.to, cc: composer.cc, subject: composer.subject, body: composer.body)) {
@@ -50,6 +54,36 @@ struct JarvisMailComposeSheet: View {
         }
     }
 
+    private func attach(_ item: PhotosPickerItem) async {
+        let type = item.supportedContentTypes.first { $0.preferredMIMEType != nil } ?? .jpeg
+        guard let data = try? await item.loadTransferable(type: Data.self) else {
+            composer.error = "The photo could not be read. Nothing was attached."
+            return
+        }
+        let name = "Photo." + (type.preferredFilenameExtension ?? "jpg")
+        await composer.attach(name: name, mimeType: type.preferredMIMEType ?? "image/jpeg", data: data)
+    }
+
+    private func attach(_ url: URL) async {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            composer.error = "The file could not be read. Nothing was attached."
+            return
+        }
+        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
+        await composer.attach(name: url.lastPathComponent, mimeType: mime, data: data)
+    }
+}
+
+/// Close and keep the draft, the title, and whether the draft is saved.
+struct JarvisMailComposeHeader: View {
+    let store: JarvisMailStore
+    let composer: JarvisMailComposer
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
     private var savedText: String {
         switch composer.saveState {
         case .idle: ""
@@ -59,7 +93,7 @@ struct JarvisMailComposeSheet: View {
         }
     }
 
-    private var top: some View {
+    var body: some View {
         HStack(spacing: theme.spacing.small) {
             JarvisSheetCloseButton(title: "Close and keep the draft") { store.closeComposer() }
                 .frame(width: JarvisMailComposeMetrics.savedWidth, alignment: .leading)
@@ -77,8 +111,39 @@ struct JarvisMailComposeSheet: View {
         .padding(.horizontal, theme.spacing.medium)
         .padding(.top, theme.spacing.medium)
     }
+}
 
-    private func field(_ label: String, text: Binding<String>, isAddress: Bool) -> some View {
+/// The addresses, subject and message being written, with what can go wrong and the way on to review.
+struct JarvisMailComposeEditor: View {
+    let store: JarvisMailStore
+    @Bindable var composer: JarvisMailComposer
+    @Binding var showsPhotos: Bool
+    @Binding var showsFiles: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            JarvisMailComposeField(label: "To", text: $composer.to, isAddress: true)
+            if composer.mode == .replyAll || !composer.cc.isEmpty {
+                JarvisMailComposeField(label: "Cc", text: $composer.cc, isAddress: true)
+            }
+            JarvisMailComposeField(label: "Subject", text: $composer.subject, isAddress: false)
+            JarvisMailComposeMessage(composer: composer)
+            JarvisMailComposeProblem(composer: composer)
+            JarvisMailComposeEditFooter(store: store, composer: composer,
+                                        showsPhotos: $showsPhotos, showsFiles: $showsFiles)
+        }
+    }
+}
+
+struct JarvisMailComposeField: View {
+    let label: String
+    @Binding var text: String
+    let isAddress: Bool
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: theme.spacing.small) {
                 Text(label)
@@ -86,7 +151,7 @@ struct JarvisMailComposeSheet: View {
                     .foregroundStyle(design.palette.inkFaint)
                     .frame(width: JarvisMailComposeMetrics.fieldLabel, alignment: .leading)
                     .accessibilityHidden(true)
-                TextField(label, text: text, prompt: Text(""))
+                TextField(label, text: $text, prompt: Text(""))
                     .font(JarvisFont.font(.bodySmall))
                     .foregroundStyle(design.palette.ink)
                     .keyboardType(isAddress ? .emailAddress : .default)
@@ -100,47 +165,46 @@ struct JarvisMailComposeSheet: View {
         }
         .padding(.horizontal, JarvisMailComposeMetrics.inset)
     }
+}
 
-    private var editor: some View {
+/// The scrolling message: the text, Jarvis's suggestion, the attachments and the quoted original.
+struct JarvisMailComposeMessage: View {
+    @Bindable var composer: JarvisMailComposer
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         let palette = design.palette
-        return VStack(spacing: 0) {
-            field("To", text: $composer.to, isAddress: true)
-            if composer.mode == .replyAll || !composer.cc.isEmpty {
-                field("Cc", text: $composer.cc, isAddress: true)
-            }
-            field("Subject", text: $composer.subject, isAddress: false)
-            ScrollView {
-                VStack(alignment: .leading, spacing: theme.spacing.small) {
-                    TextField("Message", text: $composer.body, prompt: Text("Write your message")
-                        .foregroundStyle(palette.inkFaint), axis: .vertical)
-                        .font(JarvisFont.font(.body))
-                        .foregroundStyle(palette.ink)
-                        .frame(minHeight: JarvisMailComposeMetrics.bodyMinimum, alignment: .top)
-                        .accessibilityIdentifier("mail.compose.body")
-                    if composer.isSuggesting { writing }
-                    if composer.suggestion != nil {
-                        JarvisChip(title: "Use this instead", identifier: "mail.compose.useSuggestion") {
-                            composer.useSuggestion()
-                        }
-                        if let suggestion = composer.suggestion {
-                            Text(suggestion).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: theme.spacing.small) {
+                TextField("Message", text: $composer.body, prompt: Text("Write your message")
+                    .foregroundStyle(palette.inkFaint), axis: .vertical)
+                    .font(JarvisFont.font(.body))
+                    .foregroundStyle(palette.ink)
+                    .frame(minHeight: JarvisMailComposeMetrics.bodyMinimum, alignment: .top)
+                    .accessibilityIdentifier("mail.compose.body")
+                if composer.isSuggesting { writing }
+                if composer.suggestion != nil {
+                    JarvisChip(title: "Use this instead", identifier: "mail.compose.useSuggestion") {
+                        composer.useSuggestion()
                     }
-                    attachments(removable: true)
-                    if !composer.quote.isEmpty {
-                        JarvisDivider()
-                        Text(composer.quote)
-                            .jarvisType(.caption)
-                            .foregroundStyle(palette.inkFaint)
-                            .textSelection(.enabled)
-                            .accessibilityLabel("Original message. " + composer.quote)
+                    if let suggestion = composer.suggestion {
+                        Text(suggestion).jarvisType(.bodySmall).foregroundStyle(palette.inkMuted)
                     }
                 }
-                .padding(.horizontal, JarvisMailComposeMetrics.inset)
-                .padding(.vertical, theme.spacing.medium)
+                JarvisMailComposeAttachments(composer: composer, removable: true)
+                if !composer.quote.isEmpty {
+                    JarvisDivider()
+                    Text(composer.quote)
+                        .jarvisType(.caption)
+                        .foregroundStyle(palette.inkFaint)
+                        .textSelection(.enabled)
+                        .accessibilityLabel("Original message. " + composer.quote)
+                }
             }
-            problem
-            editFooter
+            .padding(.horizontal, JarvisMailComposeMetrics.inset)
+            .padding(.vertical, theme.spacing.medium)
         }
     }
 
@@ -155,8 +219,16 @@ struct JarvisMailComposeSheet: View {
         }
         .accessibilityElement(children: .combine)
     }
+}
 
-    @ViewBuilder private func attachments(removable: Bool) -> some View {
+struct JarvisMailComposeAttachments: View {
+    let composer: JarvisMailComposer
+    let removable: Bool
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         ForEach(composer.attachments) { attachment in
             HStack(spacing: theme.spacing.small) {
                 JarvisIcon(.paperclip).foregroundStyle(design.palette.inkMuted)
@@ -180,8 +252,22 @@ struct JarvisMailComposeSheet: View {
             }
         }
     }
+}
 
-    @ViewBuilder private var problem: some View {
+/// Why the draft cannot go on, shown above the footer.
+struct JarvisMailComposeProblem: View {
+    let composer: JarvisMailComposer
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    private var failure: String? {
+        if composer.needsRecipients { return "Choose who it goes to." }
+        if case .failed(let text) = composer.saveState { return text }
+        return nil
+    }
+
+    var body: some View {
         if let error = composer.error ?? failure {
             Text(error)
                 .jarvisType(.caption)
@@ -192,14 +278,17 @@ struct JarvisMailComposeSheet: View {
                 .accessibilityIdentifier("mail.compose.problem")
         }
     }
+}
 
-    private var failure: String? {
-        if composer.needsRecipients { return "Choose who it goes to." }
-        if case .failed(let text) = composer.saveState { return text }
-        return nil
-    }
+struct JarvisMailComposeEditFooter: View {
+    let store: JarvisMailStore
+    let composer: JarvisMailComposer
+    @Binding var showsPhotos: Bool
+    @Binding var showsFiles: Bool
 
-    private var editFooter: some View {
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         VStack(spacing: 0) {
             JarvisDivider()
             HStack(spacing: theme.spacing.small) {
@@ -223,27 +312,36 @@ struct JarvisMailComposeSheet: View {
             .padding(.vertical, JarvisMailComposeMetrics.footerVertical)
         }
     }
+}
 
-    private var review: some View {
-        let palette = design.palette
-        return VStack(spacing: 0) {
+/// The saved text as it will be sent, with Keep editing and Send.
+struct JarvisMailComposeReview: View {
+    let store: JarvisMailStore
+    let composer: JarvisMailComposer
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
+        VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: theme.spacing.small) {
-                    summary("To", composer.to)
-                    if !composer.cc.isEmpty { summary("Cc", composer.cc) }
-                    summary("Subject", composer.subject.isEmpty ? "(no subject)" : composer.subject)
+                    JarvisMailComposeSummaryRow(label: "To", value: composer.to)
+                    if !composer.cc.isEmpty { JarvisMailComposeSummaryRow(label: "Cc", value: composer.cc) }
+                    JarvisMailComposeSummaryRow(label: "Subject",
+                                                value: composer.subject.isEmpty ? "(no subject)" : composer.subject)
                     Text(composer.body)
                         .jarvisType(.body)
-                        .foregroundStyle(palette.ink)
+                        .foregroundStyle(design.palette.ink)
                         .textSelection(.enabled)
                         .padding(.top, theme.spacing.small)
-                    attachments(removable: false)
+                    JarvisMailComposeAttachments(composer: composer, removable: false)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, JarvisMailComposeMetrics.inset)
                 .padding(.vertical, theme.spacing.small)
             }
-            problem
+            JarvisMailComposeProblem(composer: composer)
             JarvisDivider()
             HStack(spacing: theme.spacing.small) {
                 JarvisLabelledButton(title: "Keep editing", identifier: "mail.compose.keepEditing") {
@@ -259,8 +357,16 @@ struct JarvisMailComposeSheet: View {
             .padding(.vertical, JarvisMailComposeMetrics.footerVertical)
         }
     }
+}
 
-    private func summary(_ label: String, _ value: String) -> some View {
+struct JarvisMailComposeSummaryRow: View {
+    let label: String
+    let value: String
+
+    @Environment(\.jarvisDesign) private var design
+    @Environment(\.jarvisTheme) private var theme
+
+    var body: some View {
         VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
                 Text(label)
@@ -275,26 +381,5 @@ struct JarvisMailComposeSheet: View {
             JarvisDivider()
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private func attach(_ item: PhotosPickerItem) async {
-        let type = item.supportedContentTypes.first { $0.preferredMIMEType != nil } ?? .jpeg
-        guard let data = try? await item.loadTransferable(type: Data.self) else {
-            composer.error = "The photo could not be read. Nothing was attached."
-            return
-        }
-        let name = "Photo." + (type.preferredFilenameExtension ?? "jpg")
-        await composer.attach(name: name, mimeType: type.preferredMIMEType ?? "image/jpeg", data: data)
-    }
-
-    private func attach(_ url: URL) async {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url) else {
-            composer.error = "The file could not be read. Nothing was attached."
-            return
-        }
-        let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        await composer.attach(name: url.lastPathComponent, mimeType: mime, data: data)
     }
 }
