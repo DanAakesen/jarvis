@@ -2808,6 +2808,14 @@ function isCountRecord(value, keys) {
 
 const sumOf = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
 
+/** A cut list may leave out rows of any kind, but never lists more of a kind than is counted. */
+function isOverviewWithinCounts({ items, counts }) {
+  const tests = counts.awaitingTest ?? 0;
+  const counted = { needs_dan: counts.needsDan - tests, working: counts.working, queued: counts.queued, done: counts.done };
+  return items.filter((item) => item.awaitingTest).length <= tests && factoryOverviewTones.every((tone) =>
+    items.filter((item) => item.tone === tone && !item.awaitingTest).length <= counted[tone]);
+}
+
 /** The device a single area stands for: where a test without `testDeviceKeys` is counted. */
 export function factoryTestDeviceOf(area) {
   if (area === 'iphone' || area === 'ios') return 'iphone';
@@ -2946,9 +2954,9 @@ export function isFactoryOverview(value) {
       factoryWorkingStageKeys.every((key) => value.workingFailing[key] <= value.workingStages[key])) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
+    isOverviewWithinCounts(value) &&
     isOverviewTestDevices(value) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
-    value.items.filter((item) => item.awaitingTest).length <= (counts.awaitingTest ?? 0) &&
     typeof value.truncated === 'boolean' &&
     (value.truncated || value.items.length === counts.total &&
       value.items.filter((item) => item.awaitingTest).length === (counts.awaitingTest ?? 0)) &&

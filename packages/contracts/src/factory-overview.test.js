@@ -157,6 +157,27 @@ test('a cut list never claims more for a device than its listed and unlisted tes
   assert.equal(cut(keyed, { iphone: 2, watch: 2 }), false);
 });
 
+test('a cut list never counts more than the rows it left out can hold', () => {
+  // 151 issues, 150 listed: one decision and 149 tests.
+  const rows = (testDeviceKeys) => [
+    item(1, { tone: 'needs_dan', action: 'Decide' }),
+    ...Array.from({ length: 149 }, (_, index) => item(index + 2, {
+      tone: 'needs_dan', action: 'Try it', awaitingTest: true, ...(testDeviceKeys && { testDeviceKeys }),
+    })),
+  ];
+  for (const keys of [undefined, ['iphone']]) {
+    const cut = (needsDan, awaitingTest, working = 0) => isFactoryOverview(overview(rows(keys), {
+      counts: { needsDan, awaitingTest, working, queued: 0, done: 0, total: needsDan + working }, truncated: true,
+      testDevices: { ...devices, iphone: awaitingTest }, workingStages: { ...stages, coding: working },
+    }));
+    assert.equal(cut(151, 150), true);
+    assert.equal(cut(151, 151), false, 'two tests cannot hide in one omitted row');
+    assert.equal(cut(150, 150, 1), false, 'the listed decision is not counted');
+  }
+  const counts = { needsDan: 0, working: 1, queued: 2, done: 0, total: 3 };
+  assert.equal(isFactoryOverview(overview([item(1), item(2)], { counts, truncated: true })), false);
+});
+
 test('a verdict names one tested revision; a failed one says why and an approved one says nothing more', () => {
   const body = {
     project: '1', revision: 'r'.repeat(32), requestId: '0f8e7d6c-5b4a-4938-a271-605f4e3d2c1b', verdict: 'failed', reasons: ['crashes'],

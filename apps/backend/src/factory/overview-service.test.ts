@@ -224,6 +224,55 @@ describe('Factory overview service', () => {
     expect(h.announce).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['beyond the cut', 150],
+    ['on the only test', 0],
+  ])('announces once a missed change that ordinary reads saw first, %s', async (_where, others) => {
+    const h = harness();
+    const listed = Array.from({ length: others }, (_, index) => issue(index + 1, { labels: ['awaiting-test', 'area:backend'] }));
+    const tested = (devices: string[]) => [...listed, issue(200, { labels: ['awaiting-test', 'priority:low', ...devices] })];
+    const poll = async () => {
+      for (let read = 0; read < 4; read += 1) {
+        h.advance(seconds(30));
+        await h.service.detailed(project, true);
+      }
+    };
+    h.world.issues = tested(['area:windows']);
+    await poll();
+    await h.service.reconcile();
+
+    h.world.issues = tested(['area:windows', 'area:watch']);
+    await poll();
+    expect((await h.service.detailed(project, true)).testDevices!.watch).toBe(1);
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    await poll();
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not announce again what an event sent clients to read, and keeps a change a failed reconcile could not prove', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    h.service.invalidate(project.id);
+    await h.service.get(project);
+    h.advance(minutes(2));
+    await h.service.get(project);
+    await h.service.reconcile();
+    expect(h.announce).not.toHaveBeenCalled();
+
+    h.world.issues = [issue(1, { labels: ['deferred'] })];
+    h.advance(minutes(2));
+    await h.service.get(project);
+    h.world.readFails = true;
+    await h.service.reconcile();
+    expect(h.announce).not.toHaveBeenCalled();
+    h.world.readFails = false;
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+  });
+
   it('does not call a change missed when an event arrived for it, and skips inactive projects', async () => {
     const h = harness();
     await h.service.get(project);

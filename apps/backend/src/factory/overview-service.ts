@@ -84,7 +84,6 @@ interface Snapshot extends Built {
   readonly generation: number;
   readonly incomplete: boolean;
   readonly boardSignature: ReadonlyMap<number, string>;
-  readonly changeSignature: string;
 }
 
 interface Pending {
@@ -98,6 +97,11 @@ interface ProjectState {
   /** Events received since the last build started. A change with no event is a missed event. */
   events: number;
   snapshot: Snapshot | null;
+  /**
+   * The signature of what clients were last told: the first reading, one an event sent them to read, or a reconcile. An ordinary
+   * read leaves it, so a change that such a read finds first is still announced.
+   */
+  announced: string | null;
   pending: Pending | null;
   /** `weighed` are the merged pull requests the answer has taken into account, `referring` the ones that only mention it. */
   evidence: Map<string, {
@@ -165,7 +169,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     let state = states.get(projectId);
     if (!state) {
       state = {
-        generation: 0, events: 0, snapshot: null, pending: null,
+        generation: 0, events: 0, snapshot: null, announced: null, pending: null,
         evidence: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(), missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
@@ -587,8 +591,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state.snapshot = {
         overview, detailed, byDevice, input, weighed, builtAt: now, generation,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || refsIncomplete || verdicts === null || !setAside,
-        boardSignature: signature, changeSignature: changeSignature(built),
+        boardSignature: signature,
       };
+      if (state.announced === null || (events > 0 && reason !== 'reconcile')) state.announced = changeSignature(built);
       deps.log?.info({
         projectId: project.id, reason, items: overview.counts.total, needsDan: overview.counts.needsDan,
         stale: overview.stale, drift: overview.drift.length, durationMs: Math.max(0, deps.now() - startedAt),
@@ -660,14 +665,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const projects = (await deps.projects.list()).filter((project) => project.active);
       for (const project of projects) {
         const state = stateOf(project.id);
-        const before = state.snapshot?.changeSignature ?? null;
         try {
           // A reconcile is an unconditional rebuild that never counts as an event.
           while (state.pending) await state.pending.promise.catch(() => undefined);
+          const told = state.announced;
           state.generation += 1;
-          const { overview } = await start(project, 'reconcile').promise;
-          const after = state.snapshot?.changeSignature ?? null;
-          if (before !== null && after !== before && !overview.stale) deps.announce(project.id);
+          const built = await start(project, 'reconcile').promise;
+          // A failed or partial rebuild proves nothing, so the change stays owed to clients.
+          if (built.overview.stale) continue;
+          state.announced = changeSignature(built);
+          if (told !== null && state.announced !== told) deps.announce(project.id);
         } catch {
           // build() has already logged the failure; the next interval retries.
         }
