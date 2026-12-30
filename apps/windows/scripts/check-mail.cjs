@@ -1619,13 +1619,13 @@ const check = async () => {
         assert.deepEqual(await run('fx.links'), ['https://shop.example.test/track/4821'], at + 'the link opened exactly its own target');
         assert.equal(await run('!!document.querySelector(".jv-mail-step .jv-sub")'), true, at + 'the review is still open');
         assert.equal(await run('fx.runtime().fixture.controls.delivered.length'), 0, at + 'opening a link sent nothing');
-        // Send: the Undo bar is on screen and Undo brings the draft back, with the link.
+        // Send: the Undo bar is on screen and Undo brings the draft back, the link's address written out.
         await toReply();
         await run('fx.click("Send")');
         await until('fx.bodyText().includes("Sending in")', 'the Undo bar');
         assert.equal(await buttonInView('Undo'), true, at + 'Undo is on screen after Send');
         await run('fx.click("Undo")');
-        await until('!!document.querySelector(".jv-mail-inline .jv-mail-editor") && document.querySelector(".jv-mail-editor").innerText.includes("Thanks for the update.")', 'Undo reopens the draft');
+        await until('!!document.querySelector(".jv-mail-inline .jv-mail-editor") && document.querySelector(".jv-mail-editor").innerText.includes("Thanks (https://example.test/offer) for the update.")', 'Undo reopens the draft with the link written out');
         assert.equal(await run('fx.runtime().fixture.controls.delivered.length'), 0, at + 'Undo sent nothing');
         if (width === 1180) {
             // A letter with an unsafe link and a safe one: only the safe one opens.

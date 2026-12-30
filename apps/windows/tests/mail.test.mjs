@@ -9,7 +9,7 @@ import { createHub } from "../src/mail/hub.ts";
 import { createComposer, draftUnreadable } from "../src/mail/compose.ts";
 import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
-import { parseAddresses, isEmail, size, decodeEntities, emptyWords } from "../src/mail/format.ts";
+import { parseAddresses, isEmail, size, decodeEntities, emptyWords, htmlToText, textToHtml, spellOutLinks } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
 import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
@@ -2427,6 +2427,147 @@ test("reply: Shorten only proposes whole pleasantry lines, applies exactly those
   c.undoRewrite();
   assert.equal(c.state.fields.text, long);
   assert.equal(c.state.rewritable, false);
+});
+
+const orderUrl = "https://example.test/A2";
+test("plain text of a formatted draft keeps every line and link boundary, as the service reads it", () => {
+  for (const [html, text] of [
+    ['<div><a href="' + orderUrl + '">' + orderUrl + "</a><p>Order 5</p></div>", orderUrl + "\nOrder 5"],
+    ["<div>" + orderUrl + "<h2>Order</h2></div>", orderUrl + "\nOrder"],
+    ["<table><tbody><tr><td>" + orderUrl + "</td><td>Order</td></tr></tbody></table>", orderUrl + "\nOrder"],
+    ["<ul><li>" + orderUrl + "<ul><li>Order</li></ul></li></ul>", orderUrl + "\nOrder"],
+    ['<div>Jar<b>vis</b> at <a href="x>y">https://example.test/<i>A2</i></a></div>', "Jarvis at " + orderUrl],
+    ["<div>a<br></div><div>b</div>", "a\nb"],
+    ["<div>Tom &amp; &quot;Jo&quot; &#39;x&#x27; &amp;lt;&nbsp;y</div><style>p{}</style><!-- note -->", "Tom & \"Jo\" 'x' &lt; y"],
+  ]) assert.equal(htmlToText(html), text, html);
+  const typed = "Hi <Anna> & \"Bo\",\n\n\nSee " + orderUrl + "\nOrder  2\n\n-- \nDan";
+  assert.equal(htmlToText(textToHtml(typed)), typed, "an ordinary draft reads back as typed");
+});
+
+// A reply made on a phone, as the service hands it over (it keeps tags and drops attributes): the attribution sits before the quote.
+const attribution = "On Thu, 30 Dec 2026 at 10:00, Anna &lt;anna@example.test&gt; wrote:";
+const phoneQuotes = {
+  Gmail: "<div><div>" + attribution + "<br></div><blockquote><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div></blockquote></div>",
+  "Gmail in Danish": "<div><div>Den tors. 30. dec. 2026 kl. 10.00 skrev Anna &lt;anna@example.test&gt;:<br></div><blockquote><div>Ordre " + orderUrl + "</div></blockquote></div>",
+  Outlook: "<hr><div><b>From:</b> Anna<br><b>Sent:</b> Thursday<br><b>To:</b> Dan</div><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div>",
+};
+async function phoneReply(quote) {
+  const r = rig(), sent = [];
+  const transport = async (operation, input) => { if (operation === "mailDraftPatch") sent.push(input); return r.fx.transport(operation, input); };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  const m = r.fx.thread("t03").messages.at(-1);
+  const source = { threadId: "t03", messageId: m.messageId, revision: m.revision };
+  const id = (await ready(composer, "reply", source)).draftId;
+  const html = "<div>My own words.</div><div>I hope this finds you well.</div><br>" + quote;
+  Object.assign(r.fx.state.drafts.get(id), { html, text: htmlToText(html) });
+  await composer.open(id);
+  const saved = async () => { await composer.flush(); assert.equal(composer.state.saveError, ""); return sent.at(-1); };
+  return { composer, source, html, saved };
+}
+for (const [app, quote] of Object.entries(phoneQuotes)) test("a phone reply from " + app + " keeps its attribution and quote through Use alternative, Shorten and Undo", async () => {
+  const { composer, source, html, saved } = await phoneReply(quote);
+  const whole = htmlToText(quote);
+  await composer.suggest(source);
+  assert.ok(composer.state.alternative, "Jarvis's suggestion waits beside the reply");
+  composer.useAlternative();
+  let patch = await saved();
+  assert.equal(patch.text, htmlToText(patch.html), "one reading in both alternatives");
+  assert.ok(patch.html.endsWith(quote), "the quoted history, attribution first, is untouched");
+  assert.ok(patch.text.endsWith(whole));
+  assert.ok(!patch.text.includes("My own words."));
+  composer.undoRewrite();
+  patch = await saved();
+  assert.deepEqual([patch.html, patch.text], [html, htmlToText(html)]);
+  composer.shorten();
+  assert.deepEqual(composer.state.shortening.lines, ["I hope this finds you well."], "only the written part is offered");
+  composer.applyShorten();
+  patch = await saved();
+  assert.ok(patch.html.endsWith(quote));
+  assert.equal(patch.text, htmlToText(patch.html));
+  composer.undoRewrite();
+  assert.deepEqual([(await saved()).html, composer.state.fields.text], [html, htmlToText(html)]);
+});
+
+test("a user-added link's address is written out, so the service never refuses it or loses it", () => {
+  for (const [html, text] of [
+    ['<div>Read the <a href="https://example.test/a-b">quote</a> today.</div>', "Read the quote (https://example.test/a-b) today."],
+    ['<div><a href="https://example.test/?a=1&amp;b=2"><b>here</b></a></div>', "here (https://example.test/?a=1&b=2)"],
+    ['<div>Jar<a href="https://example.test/x">vis</a>bar</div>', "Jarvis (https://example.test/x) bar"],
+    ['<div><a href="https://example.test/">https://example.test</a></div>', "https://example.test"],
+    ['<div>See <a href="https://example.test/">example.test</a>.</div>', "See https://example.test/."],
+    ['<div>see<a href="https://example.test/q">https://example.test/q</a>now</div>', "see https://example.test/q now"],
+    ['<div><a href="https://example.test/a-b">https://example.test/a-b2</a></div>', "https://example.test/a-b2 (https://example.test/a-b)"],
+    ['<div>Write <a href="mailto:anna@example.test">Anna</a> or <a href="mailto:bo@example.test">bo@example.test</a></div>', "Write Anna (anna@example.test) or bo@example.test"],
+    ['<div>the <a href="https://example.test/a/b">quote</a> (https://example.test/a/b)</div>', "the quote (https://example.test/a/b)"],
+    ["<div><a>no address</a></div>", "no address"],
+  ]) {
+    const saved = spellOutLinks(html);
+    assert.equal(htmlToText(saved), text, html);
+    assert.doesNotMatch(saved, /<a\b[^>]*href/i, html);
+  }
+});
+
+const readPatches = async () => {
+  const r = rig(), sent = [];
+  let refusal = null;
+  const transport = async (operation, input) => {
+    if (operation === "mailDraftPatch") {
+      sent.push(input);
+      if (refusal) return { status: 400, body: { error: refusal, message: refusal.replaceAll("_", " ") } };
+    }
+    return r.fx.transport(operation, input);
+  };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  return { r, composer, sent, refuse: reason => { refusal = reason; } };
+};
+
+test("Save as new draft sends one reading, though the removed draft's plain part differed from its formatting", async () => {
+  const { r, composer, sent } = await readPatches();
+  const old = (await ready(composer, "compose", {})).draftId;
+  Object.assign(r.fx.state.drafts.get(old), { html: '<ul><li>Refund -5 at /a-b</li></ul>', text: "* Refund 5 at /a/b" });
+  await composer.open(old);
+  r.fx.state.drafts.delete(old);
+  composer.edit({ subject: "Refund" });
+  await composer.flush();
+  assert.equal(composer.state.removed, true);
+  await composer.saveAsNew();
+  const patch = sent.at(-1);
+  assert.deepEqual([patch.text, patch.html], ["Refund -5 at /a-b", "<ul><li>Refund -5 at /a-b</li></ul>"]);
+});
+
+test("a save the service refuses keeps the draft and the words, and says what to do", async () => {
+  const { r, composer, sent, refuse } = await readPatches();
+  const id = (await ready(composer, "compose", {})).draftId;
+  refuse("plain_text_differs_from_formatted_text");
+  composer.edit({ html: "<div>Refund -5</div>" });
+  await composer.flush();
+  assert.match(composer.state.saveError, /nothing was changed/i);
+  assert.deepEqual([composer.state.final, composer.hasUnsaved(), r.fx.state.drafts.get(id).text], [false, true, ""]);
+  assert.equal(await composer.startReview(), false);
+  refuse(null);
+  composer.edit({ html: "<div>Refund -5 please</div>" });
+  await composer.flush();
+  assert.deepEqual([composer.state.saveError, r.fx.state.drafts.get(id).text], ["", "Refund -5 please"]);
+  for (const [reason, said] of [["write_the_link_address_in_the_text", /Write its address/], ["remove_pictures_or_custom_list_numbers", /pictures or lists/]]) {
+    refuse(reason);
+    composer.edit({ html: "<div>Refund -5 again</div>" });
+    await composer.flush();
+    assert.match(composer.state.saveError, said, reason);
+    assert.deepEqual([composer.state.final, composer.hasUnsaved(), r.fx.state.drafts.get(id).text], [false, true, "Refund -5 please"], reason);
+    refuse(null);
+    composer.edit({ html: "<div>Refund -5 please</div>" });
+    await composer.flush();
+  }
+  refuse("edit_in_gmail_to_keep_links_and_images");
+  composer.edit({ html: "<div>Changed here</div>" });
+  await composer.flush();
+  const count = sent.length;
+  assert.deepEqual([composer.state.final, composer.state.fields.text, r.fx.state.drafts.get(id).text], [true, "Changed here", "Refund -5 please"]);
+  assert.match(composer.state.saveError, /links or pictures.*Gmail/);
+  await composer.flush();
+  assert.equal(sent.length, count, "not sent again");
 });
 
 test("reply: Shorten refuses a line with a fact, is void when the text changed, and says so when nothing is safe", async () => {

@@ -317,6 +317,28 @@ test("Resume says a draft is gone only when the provider says it is missing", op
   assert.equal(!!button("Resume reply"), false);
 }));
 
+test("the rich editor saves links, headings and cells apart and formatting joined", options, () => withMailPage(async page => {
+  const { window, document, fx } = page;
+  const sent = [];
+  window.jarvisWindow = { mail: async (operation, input) => { if (operation === "mailDraftPatch") sent.push(input); return fx.transport(operation, input); } };
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim().startsWith(label));
+  const click = async element => { await act(async () => element.click()); await page.settle(); };
+  await page.mount(); await page.settle();
+  await click(button("Compose"));
+  const url = "https://example.test/A2";
+  await act(async () => {
+    const editor = document.querySelector(".jv-mail-editor");
+    editor.innerHTML = '<div><a href="' + url + '">' + url + "</a></div>Jar<b>vis</b><p>Order 1</p>" + url + "<h2>Order 2</h2>" +
+      "<table><tbody><tr><td>" + url + "</td><td>Order 3</td></tr></tbody></table><div>Read the <a href=\"https://example.test/a-b\">quote</a>.</div>";
+    editor.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await click(button("Close"));
+  const patch = sent.at(-1);
+  assert.equal(patch.text, [url, "Jarvis", "Order 1", url, "Order 2", url, "Order 3", "Read the quote (https://example.test/a-b)."].join("\n"));
+  assert.match(patch.html, /<td>https:\/\/example\.test\/A2<\/td><td>Order 3<\/td>/);
+  assert.match(patch.html, /<div>Read the quote \(https:\/\/example\.test\/a-b\)\.<\/div>/);
+}));
+
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
   for (const sync of [true, false]) await withMailPage(async page => {
     const { window, document, fx } = page;

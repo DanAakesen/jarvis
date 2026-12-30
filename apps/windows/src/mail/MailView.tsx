@@ -16,7 +16,7 @@ import { Slot } from "./Slot.tsx";
 import { dropAction, MailSidebar } from "./MailSidebar.tsx";
 import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMailIntent, setMailSelection, takeMailIntent } from "./assist.ts";
 import { adrift, remember, restore, type Spot } from "./focus.ts";
-import { draftNotOpened, draftSentOrRemoved, draftUnreadable, gmailDrafts, type Composer } from "./compose.ts";
+import { draftKeepsContent, draftNotOpened, draftSentOrRemoved, draftUnreadable, gmailDrafts, type Composer } from "./compose.ts";
 import { riskyFile, senderName } from "./format.ts";
 import { MailError, draftGone, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
@@ -199,11 +199,11 @@ export function MailView({ account }: { account: string | null }) {
     if (!w) return true;
     await w.composer.flush();
     if (w.composer.state.phase === "ready" && (w.composer.state.saveError || w.composer.hasUnsaved())) {
-      const { final, removed } = w.composer.state;
+      const { final, removed, saveError } = w.composer.state;
       const choice = await ask(removed
         ? { title: "This draft was removed elsewhere", body: "Leave and your unsaved text is lost. Keep editing to save it as a new draft.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
         : final
-        ? { title: "This draft can’t be saved", body: "Gmail can’t read all of this draft, so your edits can’t be saved. Leave and they are lost. Copy your text or open the draft in Gmail first.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
+        ? { title: "This draft can’t be saved", body: saveError === draftKeepsContent ? "Saving here would remove its links or pictures. Leave and your edits are lost. Copy your text or make the change in Gmail first." : "Gmail can’t read all of this draft, so your edits can’t be saved. Leave and they are lost. Copy your text or open the draft in Gmail first.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
         : { title: "This draft could not be saved", body: "Leave and the last changes are lost. Keep editing to try again.", confirm: "Leave anyway", cancel: "Keep editing", danger: true });
       if (choice === null) return false;
       writing.drop();

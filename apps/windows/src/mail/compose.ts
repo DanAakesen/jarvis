@@ -1,4 +1,4 @@
-import { htmlToText, textToHtml } from "./format.ts";
+import { htmlToText, quoteAt, quoteAtHtml, spellOutLinks, textToHtml } from "./format.ts";
 import { proposeShorter, type ShortenProposal } from "./shorten.ts";
 import { MailError, draftGone, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
 import type { Sends, Submitted } from "./sends.ts";
@@ -87,8 +87,15 @@ export const draftUnreadable = {
 };
 const draftRemoved = "This draft was removed in another app. Your text is still here: save it as a new draft to keep it.";
 export const draftNotOpened = "That draft could not be opened. It is still saved.";
+export const draftKeepsContent = "This draft has links or pictures that saving here would remove, so nothing was changed. Make the change in Gmail; your text is still here to copy.";
 /** Said only for a draft the provider confirmed is missing. */
 export const draftSentOrRemoved = "That draft was sent or removed. Check Sent.";
+/** Refusals that write nothing and that the person can put right in the editor, by the service's reason. */
+const saveRefusals: Record<string, string> = {
+  plain_text_differs_from_formatted_text: "Mail could not save this formatting and its words together, so nothing was changed. Your text is still here; change it and try again.",
+  write_the_link_address_in_the_text: "Mail can’t save a link hidden behind words, so nothing was changed. Write its address in the text, then try again.",
+  remove_pictures_or_custom_list_numbers: "Mail can’t save pictures or lists that start at another number, so nothing was changed. Remove or retype them, then try again.",
+};
 const printOf = (s: Pick<ComposeState, "fields" | "attachments">) => JSON.stringify([s.fields.to, s.fields.cc, s.fields.bcc, s.fields.subject, s.fields.text, s.fields.html, s.attachments.map(a => a.id)]);
 
 const held = (list: Attachment[]): Held[] => list.map(a => ({ ...a, ref: { attachmentId: a.id } }));
@@ -212,6 +219,16 @@ export function createComposer(options: {
           set({ saving: false, dirty: true, final: true, removed: true, saveError: draftRemoved });
           return;
         }
+        if (error instanceof MailError && error.reason === "edit_in_gmail_to_keep_links_and_images") {
+          // The stored draft stays as it is: the edits stay here, to copy or to make again in Gmail.
+          set({ saving: false, dirty: true, final: true, saveError: draftKeepsContent });
+          return;
+        }
+        const refusal = error instanceof MailError && error.reason ? saveRefusals[error.reason] : undefined;
+        if (refusal) {
+          set({ saving: false, dirty: true, saveError: refusal });
+          return;
+        }
         if (error instanceof MailError && error.outcomeUnknown) {
           // The change may have landed: read the real revision so the repeat starts from it.
           try { const latest = await adapter.getDraft(draftId); if (state.draft) set({ draft: { ...state.draft, revision: latest.revision, mailSelection: undefined } }); } catch { /* the next save retries */ }
@@ -314,7 +331,11 @@ export function createComposer(options: {
         (fields as Record<string, unknown>)[key] = next;
         (pending as Record<string, unknown>)[key] = next;
       }
-      if (typeof change.html === "string" && change.text === undefined) { fields.text = htmlToText(change.html); pending.text = fields.text; }
+      // With formatting, the plain text is always read from it, so the two alternatives can never say different things.
+      if (typeof change.html === "string") {
+        fields.html = pending.html = spellOutLinks(change.html);
+        fields.text = pending.text = htmlToText(fields.html);
+      }
       // New text with no new HTML: the old HTML no longer matches it. It is never sent (the service drops it and answers without it), here or from an earlier edit still waiting.
       else if (change.text !== undefined && change.html === undefined && change.text !== state.fields.text) { fields.html = null; delete pending.html; }
       if (!has()) return;
@@ -368,12 +389,17 @@ export function createComposer(options: {
       const before = { text: state.fields.text, html: state.fields.html };
       const clean = state.alternative;
       const existing = state.fields.text;
-      const quoted = existing.search(/^(>|On .+ wrote:\s*$)/m);
-      const tail = quoted < 0 ? "" : existing.slice(quoted);
       const html = state.fields.html;
-      const at = html ? html.search(/<(blockquote|div class="gmail_quote)/i) : -1;
       rewound = before;
-      api.edit(html ? { html: textToHtml(clean) + (at < 0 ? "" : html.slice(at)), text: clean + (tail ? "\n\n" + tail : "") } : { text: clean + (tail ? "\n\n" + tail : "") }, true);
+      // Only what was written is replaced: the quoted history, its attribution included, stays as it is.
+      if (html) {
+        const at = quoteAtHtml(html), quoted = quoteAt(existing);
+        const history = at >= 0 ? html.slice(at) : quoted >= 0 ? textToHtml(existing.slice(quoted)) : "";
+        api.edit({ html: textToHtml(clean) + (history ? "<div><br></div>" + history : "") }, true);
+      } else {
+        const quoted = quoteAt(existing);
+        api.edit({ text: clean + (quoted < 0 ? "" : "\n\n" + existing.slice(quoted)) }, true);
+      }
       written = true;
       set({ alternative: "", rewritable: true, suggested: state.suggested + 1 });
     },
@@ -440,8 +466,10 @@ export function createComposer(options: {
         if (disposed) return;
         recovery = null;
         const files = state.attachments.length > 0;
-        pending = { ...state.fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
-        set({ draft, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
+        // As any other save: with formatting, the plain text is read from it, not taken from what the old draft held.
+        const fields = state.fields.html === null ? state.fields : { ...state.fields, text: htmlToText(state.fields.html) };
+        pending = { ...fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
+        set({ draft, fields, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
         while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; }
       });
     },

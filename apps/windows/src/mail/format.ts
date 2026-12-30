@@ -124,5 +124,85 @@ export const longDate = (value: string) => Number.isNaN(+new Date(value)) ? "" :
 
 const escape = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 export const textToHtml = (text: string) => text.split(/\n/).map(line => "<div>" + (escape(line) || "<br>") + "</div>").join("");
-export const htmlToText = (html: string) => html.replace(/<\s*br\s*\/?>/gi, "\n").replace(/<\/(div|p|li|h[1-6]|blockquote|tr)>/gi, "\n").replace(/<[^>]*>/g, "")
-  .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&amp;/g, "&").replace(/\n{3,}/g, "\n\n").trim();
+
+// The blocks the service reads a draft's HTML by: each starts and ends a line, so neighbouring words and links never join.
+const blocks = new Set("address article aside blockquote br caption center dd details dialog dir div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main menu nav ol p pre section summary table tbody td tfoot th thead tr ul".split(" "));
+// A comment, an element whose content is never read, or one tag (a ">" inside a quoted attribute stays in it).
+const markup = /<!--[\s\S]*?(?:-->|$)|<(head|title|script|style|template|noscript|svg|math|object|iframe|audio|video|canvas|textarea|select|button)\b(?:"[^"]*"|'[^']*'|[^'">])*(?<!\/)>[\s\S]*?(?:<\/\1\s*>|$)|<(\/?)([a-z][^\s/>]*)(?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>/gi;
+
+/** The words of a draft's HTML, and each line of them with where its markup begins. */
+function reading(html: string) {
+  let text = "", line = "", at = -1, open = -1, last = 0;
+  const lines: { words: string; at: number }[] = [];
+  const write = (to: number) => {
+    const words = decodeEntities(html.slice(last, to)).replace(/\u00a0/g, " ");
+    if (at < 0 && words.trim()) at = open < 0 ? last : open;
+    text += words; line += words;
+  };
+  const end = () => {
+    if (!line.trim()) return;
+    lines.push({ words: line.replace(/\s+/g, " ").trim(), at });
+    line = ""; at = open = -1;
+  };
+  for (const match of html.matchAll(markup)) {
+    write(match.index);
+    last = match.index + match[0].length;
+    const tag = match[3]?.toLowerCase(), closing = match[2] === "/";
+    if (!tag) continue;
+    if (blocks.has(tag)) {
+      end();
+      if (tag === "br" || (text && !text.endsWith("\n"))) text += "\n";
+    }
+    if (closing) { if (!line.trim()) open = -1; }
+    else if (open < 0 && tag !== "br") open = match.index;
+  }
+  write(html.length); end();
+  return { text: text.trim(), lines };
+}
+export const htmlToText = (html: string) => reading(html).text;
+
+/** Whether writing `word` as plain text leads where `href` leads. */
+function leadsTo(href: string, word: string) {
+  const shown = word.replace(/^[(<[{"']+/, "").replace(/[)>\]}"'.,;:!?]+$/, "");
+  if (/^(?:mailto|tel):/i.test(href)) return shown.toLowerCase() === href.slice(href.indexOf(":") + 1).toLowerCase();
+  // An address written without a scheme is read as http.
+  try { return new URL(/^https?:\/\//i.test(shown) ? shown : "http://" + shown).href === new URL(href).href; } catch { return false; }
+}
+
+const inline = "(?:<\\/?(?:a|b|strong|i|em|u|s|strike|del|ins|span|font|small|sub|sup|code)\\b[^>]*>)*";
+const joinsBefore = new RegExp("[\\p{L}\\p{N}]" + inline + "$", "u"), joinsAfter = new RegExp("^" + inline + "[\\p{L}\\p{N}]", "u");
+
+/**
+ * The service saves a draft's words and tags, never a link's address, and refuses a link whose words are not its address. So each link
+ * is written as plain words with its destination readable beside or instead of them.
+ */
+export function spellOutLinks(html: string) {
+  return html.replace(/<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi, (link: string, attributes: string, inner: string, at: number) => {
+    const found = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attributes);
+    const href = found ? decodeEntities(found[1] ?? found[2]!).trim() : "";
+    if (!href || href.startsWith("#")) return link;
+    const address = /^(?:mailto:[^?#]*|tel:.*)$/i.test(href) ? href.slice(href.indexOf(":") + 1) : href;
+    const bare = (value: string) => value.replace(/^(?:https?:\/\/|mailto:|tel:)/i, "").replace(/\/$/, "").toLowerCase();
+    const before = html.slice(0, at), rest = html.slice(at + link.length);
+    const alone = (value: string) => (joinsBefore.test(before) ? " " : "") + value + (joinsAfter.test(rest) ? " " : "");
+    const words = htmlToText(inner);
+    if (!/\s/.test(words) && leadsTo(href, words)) return alone(inner);
+    if (words && bare(words) === bare(address)) return alone(escape(address));
+    const after = htmlToText(rest.slice(0, address.length * 2 + 200)).split(/\s+/)[0]!;
+    if (words.split(/\s+/).some(word => leadsTo(href, word)) || leadsTo(href, after)) return inner;
+    if (!words) return inner + alone(escape(address));
+    return inner + " (" + escape(address) + ")" + (joinsAfter.test(rest) ? " " : "");
+  });
+}
+
+// Where quoted history starts: a ">" mark, "On … wrote:" or "Den … skrev …:" (which may wrap once), a forwarded or Outlook header.
+const quoteLine = /^(?:>|On [^\n]{0,200}?(?:\n[^\n]{0,120}?)?\bwrote\s*:[ \t]*$|Den [^\n]{0,200}?(?:\n[^\n]{0,120}?)?\bskrev\b[^\n]*:[ \t]*$|-{2,}[ \t]*(?:Original|Forwarded|Videresendt|Oprindelig)|(?:From|Fra):[^\n]*\n(?:Sent|Sendt|Date|Dato):)/m;
+export const quoteAt = (text: string) => text.search(quoteLine);
+/** Where the quoted history starts in a draft's HTML, attribution included, or -1. */
+export function quoteAtHtml(html: string) {
+  const { lines } = reading(html);
+  const words = lines.map(l => l.words).join("\n"), found = quoteAt(words);
+  const line = found < 0 ? -1 : lines[words.slice(0, found).split("\n").length - 1]!.at;
+  const block = html.search(/<blockquote\b/i);
+  return line < 0 ? block : block < 0 ? line : Math.min(line, block);
+}
