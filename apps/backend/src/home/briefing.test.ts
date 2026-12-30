@@ -1245,6 +1245,32 @@ describe('observed source text', () => {
     expect(await older.publish(signal)).toBe('superseded');
   });
 
+  it.each(['before the publication', 'while it publishes'])(
+    'adds no answers the settings stopped permitting %s, and still withdraws', async when => {
+      const f = await overlapping();
+      const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+      expect(await f.publish(card)).toBe('published');
+      const [shown] = await f.items();
+      const before = f.stored()!.state.answers;
+      f.health.weekly = [];
+      const quiet = await f.stage();
+      const allowed = await f.proactive.settings.read();
+      let settings = allowed;
+      f.proactive.settings.read = async () => settings;
+      const narrow = () => { settings = { ...allowed, suggestionScope: 'work' }; };
+      if (when === 'while it publishes') {
+        const read = f.store.read;
+        // The settings are read before the stored document, so this narrows them in the middle of the attempt.
+        vi.spyOn(f.store, 'read').mockImplementationOnce(async signal => { narrow(); return read(signal); });
+      } else narrow();
+      expect(await quiet.publish(signal)).toBe('published');
+      expect(f.stored()!.state.answers).toEqual(before);
+      settings = allowed;
+      f.health.weekly = 'down';
+      expect(await f.items()).toEqual([]);
+      expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    });
+
   it.each([
     ['nutrition switched off', { sources: { nutrition: false } }, ['burn', 'sleep', 'steps', 'week:health', 'workouts']],
     ['a work-only scope', { suggestionScope: 'work' as const }, []],
@@ -1632,6 +1658,42 @@ describe('observed source text', () => {
     rows.fail = true;
     expect(await headlines()).toEqual([both_[1]]);
     expect(await service.resolve(dinner!, signal)).toBe('stale');
+  });
+
+  const withoutGoal: [string, 'steps' | 'calories', GoalStore, [string, number][]][] = [
+    ['steps fell below what Home shows', 'steps', 'training', [...both, ['step_count', 1_000]]],
+    ['steps moved on', 'steps', 'training', [...both, ['step_count', 8_500]]],
+    ['active energy disappeared', 'calories', 'nutrition', [['resting_energy', 1_043.4], ['step_count', 4_730]]],
+    ['active energy moved on', 'calories', 'nutrition', [['resting_energy', 1_043.4], ['active_energy', 900], ['step_count', 4_730]]],
+  ];
+  it.each(withoutGoal)('withdraws a card when %s, even while its goal cannot be read', async (_case, key, goal, later) => {
+    const rows = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, zeroGoals: true, fail: false,
+      unreadable: [] as GoalStore[] };
+    const f = await quietDay('');
+    const service = f.create(f.situation, sqlDay(rows).port(true));
+    let minute = 0;
+    const assess = async (...items: unknown[]) => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items })).toBe(true);
+      return plan.assessment;
+    };
+    const card = { headline: 'Worth a look today', body: 'A good day for it.', highlights: ['good day'],
+      expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal', refIds: [`home-health:2026-07-14:${key}`] };
+    expect(await (await assess(card)).publish(signal)).toBe('published');
+    const [shown] = (await service.read(signal)).items;
+    const older = await assess({ ...card, headline: 'Still worth a look' });
+    rows.unreadable = [goal];
+    rows.metrics = later;
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.fail = true;
+    expect((await service.read(signal)).items).toEqual([]);
+    expect(await service.resolve(shown!, signal)).toBe('stale');
+    expect(await service.seen(shown!.id, shown!.revision, signal)).toMatchObject({ error: 'stale_briefing' });
+    expect(await older.publish(signal)).toBe('superseded');
+    expect((await service.read(signal)).items).toEqual([]);
   });
 
   it('gives up on a goal that never answers and cancels it, leaving normal progress to wait', async () => {

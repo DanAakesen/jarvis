@@ -30,7 +30,12 @@ export type HomeHealth = {
    * comparison found none; null when it was not read or could not be.
    */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
-  /** Figures an unreadable goal left unknown or incomplete; they are neither gone nor changed. */
+  /**
+   * What each goal-dependent figure the data can support rests on apart from its goal, whether or not the goal could be
+   * read. A part missing here has no figure either way.
+   */
+  cores?: Partial<Record<HomeHealthComponent, string>> | null;
+  /** Figures whose goal could not be read while their data could still support them; they are not known to be gone. */
   unavailable?: readonly HomeHealthComponent[] | null;
 };
 
@@ -76,8 +81,11 @@ export type HomeHealthProgress = {
   today: string;
   days: readonly { date: string; mealsLogged: number; steps: number | null; sleepHours: number | null }[];
   todayBudget: {
-    kcal: { remainingKcal: number | null };
-    protein: { state: string; remainingGrams: number | null };
+    kcal: { remainingKcal: number | null; reasons?: readonly string[]; activeKcal?: number | null; eatenKcal?: number | null };
+    protein: {
+      state: string; remainingGrams: number | null; reasons?: readonly string[];
+      eatenKnownGrams?: number | null; unknownProteinMeals?: number;
+    };
   };
   todayBurn: BurnedKcal & { restingAsOf: string | null; activeAsOf: string | null };
   targets: { steps: number | null; sleepHours: number | null };
@@ -163,6 +171,27 @@ export type HomeHealthReader = {
   weeklyAssessment(signal: AbortSignal): Promise<HomeHealthWeek>;
 };
 
+const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
+const floor = (value: number, step: number) => Math.floor(value / step) * step;
+const whole = (value: number | null | undefined) => Math.max(0, Math.round(value ?? 0));
+// Steps are worth a line from here.
+const stepsShownFrom = 2_000;
+
+// What each goal-dependent figure rests on apart from its goal, only where the data would give a figure with its goal set.
+function homeHealthCores({ todayBudget: { kcal, protein } }: HomeHealthProgress, figures: HomeHealth) {
+  const meals = figures.mealsLogged ?? 0;
+  const onlyGoals = (reasons: readonly string[] = [], goals: readonly string[]) => reasons.every(r => goals.includes(r));
+  const steps = whole(figures.steps?.count);
+  return {
+    ...(meals > 0 && onlyGoals(kcal.reasons, ['resting_target_not_set', 'deficit_target_not_set'])
+      ? { calories: `${meals}|${nearest((kcal.activeKcal ?? 0) - (kcal.eatenKcal ?? 0), 50)}` } : {}),
+    ...(meals > 0 && onlyGoals(protein.reasons, ['protein_target_not_set'])
+      ? { protein: `${meals}|${nearest(protein.eatenKnownGrams ?? 0, 5)}|${(protein.unknownProteinMeals ?? 0) > 0}` } : {}),
+    ...(steps >= stepsShownFrom ? { steps: String(floor(steps, stepsShownFrom)) } : {}),
+    ...(figures.sleep ? { sleep: String(Math.round(figures.sleep.minutes)) } : {}),
+  } satisfies HomeHealth['cores'];
+}
+
 /**
  * Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read, which only
  * runs when a weekly change is needed.
@@ -177,13 +206,13 @@ export function homeHealthSource(reader: HomeHealthReader) {
       needs?.changes === false ? null : Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
     ]);
     const figures = homeHealthFromProgress(day);
-    // A figure whose goal could not be read is unknown or incomplete, unless its own data already says there is none.
-    const incomplete: Record<typeof failed[number], HomeHealthComponent[]> = {
-      nutrition: figures.mealsLogged ? ['calories', 'protein'] : [], training: figures.steps ? ['steps'] : [],
-      sleep: figures.sleep ? ['sleep'] : [],
+    const cores: NonNullable<HomeHealth['cores']> = homeHealthCores(day, figures);
+    const goalParts = { nutrition: ['calories', 'protein'], training: ['steps'], sleep: ['sleep'] } as const;
+    const unavailable = failed.flatMap(goal => goalParts[goal]).filter(part => cores[part] !== undefined);
+    return {
+      ...figures, changes: week ? changesFromWeek(week) : null, ...(Object.keys(cores).length ? { cores } : {}),
+      ...(unavailable.length ? { unavailable } : {}),
     };
-    const unavailable = failed.flatMap(goal => incomplete[goal]);
-    return { ...figures, changes: week ? changesFromWeek(week) : null, ...(unavailable.length ? { unavailable } : {}) };
   };
 }
 
@@ -217,7 +246,6 @@ const input = z.object({
 });
 
 // Display is exact. Only the `material` of a figure is rounded, so a slow drift does not retire the item about it.
-const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
 const count = (value: number) => value.toLocaleString('en-GB');
 
 /** The facts Home may offer and cite today, limited to what the source settings allow. */
@@ -253,8 +281,6 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
     data.proteinLeftGrams <= 0 ? 'reached' : `${nearest(data.proteinLeftGrams, 5)}|${meals}|${data.proteinPartial === true}`);
   }
   // Burned energy and steps climb all day, so their material is floored: only a large step forward retires an item.
-  const floor = (value: number, step: number) => Math.floor(value / step) * step;
-  const whole = (value: number | null | undefined) => Math.max(0, Math.round(value ?? 0));
   const total = whole(data.burn?.totalKcal);
   const active = whole(data.burn?.activeKcal);
   const resting = whole(data.burn?.restingKcal);
@@ -270,11 +296,11 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
     `${floor(active, 100)}|${floor(resting, 100)}`);
   }
   const steps = whole(data.steps?.count);
-  if (steps >= 2_000) {
+  if (steps >= stepsShownFrom) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
       `${count(steps)} steps recorded so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
-      `${floor(steps, 2_000)}|${target}`);
+      `${floor(steps, stepsShownFrom)}|${target}`);
   }
   if (data.sleep && data.sleep.date === today) {
     const hours = (minutes: number) => `${Math.floor(minutes / 60)} h ${minutes % 60} min`;

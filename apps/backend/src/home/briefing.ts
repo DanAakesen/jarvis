@@ -34,12 +34,15 @@ const stagedBatch = z.strictObject({ items: z.array(z.unknown()).max(20) });
 type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
   item: HomeBriefingItem; stamps: string[]; urgent?: true; found?: HomeFinding[];
-  /** When the Health figures it rests on were read. */
+  /** When the Health figures it rests on were read, and what each rested on apart from its goal. */
   readAt?: number;
+  cores?: Cores;
 };
+type Cores = Partial<Record<HomeHealthComponent, string>>;
 /** What a read settled about one part of a Health answer, as the stamps a card holds, and when that read started. */
 type Answer = { at: number; stamps: string[] };
-type Answers = Partial<Record<HomeHealthComponent, Answer>>;
+/** By part, and under `<part>:core` what a figure still rested on while only its goal could not be read. */
+type Answers = Partial<Record<HomeHealthComponent | `${HomeHealthComponent}:core`, Answer>>;
 /** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
   id: string; ref: string; headline: string; vote: 'down' | 'dismissed' | 'seen';
@@ -142,17 +145,26 @@ const figureStamps = (figures: readonly HomeHealthFact[]) =>
 function newestAnswers(...known: (Answers | undefined)[]): Answers {
   const newest: Answers = {};
   for (const answers of known) {
-    for (const [part, answer] of Object.entries(answers ?? {}) as [HomeHealthComponent, Answer][]) {
-      if (!newest[part] || answer.at > newest[part].at) newest[part] = answer;
+    for (const [key, answer] of Object.entries(answers ?? {}) as [keyof Answers, Answer][]) {
+      if (!newest[key] || answer.at > newest[key].at) newest[key] = answer;
     }
   }
   return newest;
 }
-// An answer newer than a card's evidence that no longer gives one of its figures confirms that figure is gone.
+// Settings decide what may be remembered, so they are applied to answers read under earlier ones too.
+const permittedAnswers = (answers: Answers, settings: ProactiveSettings | null) => Object.fromEntries(Object.entries(answers)
+  .filter(([key]) => settings && homeHealthPermitted(settings, key.replace(':core', '') as HomeHealthComponent))) as Answers;
+const citedCores = (refIds: readonly string[], cores: Cores): Cores => Object.fromEntries(refIds.flatMap(id => {
+  const core = id.startsWith(homeHealthRefPrefix) ? cores[homeHealthComponent(id)] : undefined;
+  return core ? [[homeHealthComponent(id), core]] : [];
+}));
+// An answer newer than a card's evidence that no longer supports one of its figures confirms that evidence is gone.
 const retired = (entry: Entry, known: Answers) => entry.refIds.some((id, i) => {
   if (!id.startsWith(homeHealthRefPrefix)) return false;
-  const answer = known[homeHealthComponent(id)];
-  return !!answer && answer.at > (entry.readAt ?? 0) && !answer.stamps.includes(entry.stamps[i]!);
+  const part = homeHealthComponent(id);
+  const gone = (answer: Answer | undefined, stamp: string | undefined) =>
+    !!answer && !!stamp && answer.at > (entry.readAt ?? 0) && !answer.stamps.includes(stamp);
+  return gone(known[part], entry.stamps[i]) || gone(known[`${part}:core`], entry.cores?.[part]);
 });
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
@@ -352,11 +364,12 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
 // X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
-// retire the copy. `kept` holds a published card's stamps and the parts of today's Health answer no read could settle.
+// retire the copy. `kept` holds a published card's stamps and the parts of today's Health answer no read could settle, each
+// with what it still rests on where only its goal is missing.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
   health: ReadonlyMap<string, HomeHealthFact>,
-  kept?: { readonly stamps: readonly string[]; readonly unread: ReadonlySet<HomeHealthComponent> },
+  kept?: { readonly stamps: readonly string[]; readonly unread: ReadonlyMap<HomeHealthComponent, string | undefined> },
 ) {
   const { item, category, scope, refIds } = entry;
   const found = new Map(entry.found?.map(f => [f.refId, f]));
@@ -384,9 +397,12 @@ function stampsFor(
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
   for (const [index, id] of refIds.entries()) {
-    // A part no read settled is not changed evidence: the published figure stays while its sources may be used.
-    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`) && kept.unread.has(homeHealthComponent(id))) {
-      if (!homeHealthPermitted(settings, homeHealthComponent(id))) return;
+    // A part no read settled is not changed evidence: the published figure stays while its sources may be used. An unreadable
+    // goal excuses only itself, so what the figure otherwise rests on must still hold.
+    const part = homeHealthComponent(id);
+    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`) && kept.unread.has(part)) {
+      const core = kept.unread.get(part);
+      if ((core && entry.cores?.[part] && core !== entry.cores[part]) || !homeHealthPermitted(settings, part)) return;
       stamps.push(kept.stamps[index]!);
       continue;
     }
@@ -450,7 +466,7 @@ export function createHomeBriefing(options: Options) {
    */
   async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
     if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) {
-      return { facts: [], unread: [], answered: [] };
+      return { facts: [], unread: [], answered: [], cores: {} as Cores };
     }
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
@@ -463,6 +479,7 @@ export function createHomeBriefing(options: Options) {
         facts: homeHealthFacts(figures, today, settings), unread,
         answered: figures?.date !== today ? [] : homeHealthComponents.filter(part => homeHealthPermitted(settings, part) &&
           !unread.includes(part) && (compared || !part.startsWith('week:'))),
+        cores: Object.fromEntries(Object.entries(figures?.cores ?? {}).map(([part, core]) => [part, digest(core)])) as Cores,
       };
     } catch {
       signal.throwIfAborted();
@@ -487,9 +504,9 @@ export function createHomeBriefing(options: Options) {
       entries.some(entry => entry.refIds.some(id => id.startsWith(`${todayFigures}change-`)));
     const health = new Map<string, HomeHealthFact>();
     let healthRead: 'day' | 'all' | undefined;
-    // Parts of today's Health answer no successful read settled.
-    let unread = new Set<HomeHealthComponent>();
-    const known = { at: 0, answers: {} as Answers };
+    // Parts of today's Health answer no successful read settled, with what each still rests on where only its goal is missing.
+    let unread = new Map<HomeHealthComponent, string | undefined>();
+    const known = { at: 0, answers: {} as Answers, cores: {} as Cores };
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const at = readOrder();
@@ -498,16 +515,21 @@ export function createHomeBriefing(options: Options) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
           for (const figure of read.facts) health.set(figure.refId, figure);
-          unread = new Set(read.unread);
+          unread = new Map(read.unread.map(part => [part, read.cores[part]]));
           known.at = at;
+          known.cores = read.cores;
           for (const part of read.answered) {
             const figures = read.facts.filter(figure => homeHealthComponent(figure.refId) === part);
             known.answers[part] = { at, stamps: figureStamps(figures) };
           }
+          // Remembered too, so a change in what a figure rests on retires its card even while its goal cannot be read.
+          for (const [part, core] of unread) {
+            if (core && homeHealthPermitted(settings, part)) known.answers[`${part}:core`] = { at, stamps: [core] };
+          }
         } else {
           // A failed reread keeps what the day read settled, including the figures it no longer gave.
           const lost = known.at ? homeHealthComponents.filter(part => part.startsWith('week:')) : homeHealthComponents;
-          lost.forEach(part => unread.add(part));
+          lost.forEach(part => unread.set(part, unread.get(part)));
         }
         healthRead = changes ? 'all' : 'day';
       }
@@ -707,7 +729,8 @@ export function createHomeBriefing(options: Options) {
       };
       const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
       if (!stamps) return;
-      const entry = { ...data, stamps, ...(citesHealth(data) ? { readAt: snap.known.at } : {}) };
+      const entry = { ...data, stamps,
+        ...(citesHealth(data) ? { readAt: snap.known.at, cores: citedCores(data.refIds, snap.known.cores) } : {}) };
       return suppressed(state, entry) || accepted.some(e => sameCard(e, entry)) ? undefined : entry;
     }
     return {
@@ -790,7 +813,11 @@ export function createHomeBriefing(options: Options) {
             const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
               .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && !retired(e, answers))
               .slice(-replacedHistory);
-            if (await latest.save({ ...kept, entries, replaced, answers, assessmentId, generatedAt,
+            // Only what the settings still permit is newly remembered, checked last; earlier publications' records stay.
+            const permission = await boundedRead(publicationSignal, () => options.settings(publicationSignal));
+            const remembered = newestAnswers(latest.state.answers,
+              permittedAnswers(newestAnswers(snap.known.answers, heard), permission));
+            if (await latest.save({ ...kept, entries, replaced, answers: remembered, assessmentId, generatedAt,
               basis: passed ? latest.state.basis! : basis, ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
