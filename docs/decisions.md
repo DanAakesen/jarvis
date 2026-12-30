@@ -21,6 +21,26 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-30 · Keep email pictures proportional and visible text available ([#2960](https://github.com/DanAakesen/jarvis/pull/2960))
+
+Keep pictures at the sender’s dimensions when they fit. Scale wide pictures to the available space. If the layout exceeds the reader’s processing limits, show the readable text and leave the original in Gmail untouched. Exclude hidden previews from the text used in Chat, Mail and forwards.
+
+### 2026-12-29 · Let PI prepare Home messages ([#2956](https://github.com/DanAakesen/jarvis/pull/2956))
+
+PI draws on recent context, relevant sources, interests and prior feedback. Scheduled Home checks can use paid web and X lookups within the existing budget. They can read sources and prepare Home cards only. They cannot take actions, contact people, write to the Inbox or access devices. They read the last grocery sync without waking the phone. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
+
+### 2026-12-29 · Link one shared grocery list ([#2955](https://github.com/DanAakesen/jarvis/pull/2955))
+
+Chat and Voice use one selected Apple Reminders list for groceries. Other tasks and reminders stay separate. Windows and PI can show the last sync and queue edits. The iPhone confirms each change by reading it back from Apple. A silent notification may wake the phone, but delivery can be delayed. Relinking retires the previous link. Remember answered request IDs for the life of each link so a retry cannot add the same item twice.
+
+### 2026-12-29 · Stop running work by voice ([#2923](https://github.com/DanAakesen/jarvis/pull/2923))
+
+One standalone spoken Stop cancels the owner’s running Jarvis work. Keep calls connected and accept the next request. Leave future schedules, queued sends and completed actions alone. Distinguish standalone English and Danish commands from dictation, questions, negation, quotes and requests to stop a specific thing.
+
+### 2026-12-29 · Count the full day of Watch tasks ([#2952](https://github.com/DanAakesen/jarvis/pull/2952))
+
+Compute progress from the owner’s complete Vault task set in the owner’s local day. A filtered page cannot establish the total. Use trailing task metadata for completion and reopening so dates inside links and code stay intact.
+
 ### 2026-12-29 · Keep each Factory verdict with its test request ([#2953](https://github.com/DanAakesen/jarvis/pull/2953))
 
 Each verdict belongs to one test request on one project and issue. Persist the request before GitHub writes and reconcile lost responses by request ID. Preserve later tests, feedback and new worker claims. Expose a saved result for Orchestrator pickup only when delivery is confirmed. Keep the issue open until the approved work meets its merge conditions.
