@@ -60,6 +60,14 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       thread.messages[0]!.draft = { ...thread.summary, draftId: undefined } as MailThread;
       await store.put(a, thread, 1);
       expect((await store.drafts(a, 10)).items.map(d => d.draftId)).toEqual(['s:-1']);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
+      await store.replaceDrafts(a, []);
+      expect(await store.unlistedDrafts(a, 10)).toEqual(['t1']);
+      // A binned draft is expected to be missing from Gmail's list.
+      thread.messages[0]!.message.labelIds = thread.messages[0]!.labelIds = ['DRAFT', 'TRASH'];
+      thread.messages[0]!.historyId = '99';
+      await store.put(a, thread, 1);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
     });
 
     it('lists newest first with a stable cursor across equal times, and filters by label, text and attachment', async () => {

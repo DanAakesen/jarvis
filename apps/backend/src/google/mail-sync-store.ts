@@ -275,6 +275,16 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
          WHERE d.account_id=@account AND m.draft_json IS NOT NULL ORDER BY m.at_ms DESC,d.draft_id DESC`);
       return pageOf(result.recordset.map(r => ({ at: Number(r.at_ms), id: r.draft_id, json: JSON.stringify({ ...JSON.parse(r.draft_json), draftId: r.draft_id }) })), limit);
     },
+    async unlistedDrafts(account, limit) {
+      // Starts from the threads labelled as holding a draft, so message bodies of the whole mailbox are never scanned.
+      const result = await req(account).input('top', sql.Int, limit).query<{ thread_id: string }>(
+        `SELECT DISTINCT TOP (@top) m.thread_id FROM dbo.mail_thread_labels t
+         JOIN dbo.mail_messages m ON m.account_id=t.account_id AND m.thread_id=t.thread_id
+         WHERE t.account_id=@account AND t.label_id='DRAFT' AND m.draft_json IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM dbo.mail_drafts d WHERE d.account_id=m.account_id AND d.message_id=m.message_id)
+         AND NOT EXISTS(SELECT 1 FROM OPENJSON(m.message_json,'$.labelIds') l WHERE l.value IN ('TRASH','SPAM'))`);
+      return result.recordset.map(r => r.thread_id);
+    },
     async thread(account, threadId): Promise<MirrorThread | undefined> {
       const found = await req(account).input('thread', id, threadId).query<{ history_id: string; at_ms: number | string; needs_reply: boolean; waiting: boolean; ask_message_id: string | null; asks: boolean; summary_json: string }>(
         'SELECT history_id,at_ms,needs_reply,waiting,ask_message_id,asks,summary_json FROM dbo.mail_threads WHERE account_id=@account AND thread_id=@thread');

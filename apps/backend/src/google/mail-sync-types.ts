@@ -147,6 +147,8 @@ export interface MailSyncStore {
   threads(account: string, query: ThreadQuery): Promise<ThreadPage>;
   /** The newest drafts whose message the mirror can show, up to `limit`. */
   drafts(account: string, limit: number): Promise<ThreadPage>;
+  /** Threads, up to `limit`, holding a mirrored draft outside Bin and Spam that the draft list does not name. */
+  unlistedDrafts(account: string, limit: number): Promise<string[]>;
   thread(account: string, id: string): Promise<MirrorThread | undefined>;
   threadOfMessage(account: string, messageId: string): Promise<string | undefined>;
   changes(account: string, generation: number, after: number, limit: number): Promise<ChangeRead>;

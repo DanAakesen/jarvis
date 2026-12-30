@@ -41,11 +41,26 @@ export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string)
     unread: labels.includes('UNREAD'), important: labels.includes('IMPORTANT'), starred: labels.includes('STARRED'),
     hasAttachments: entries.some(attached), count: entries.length, ...(draftId ? { draftId } : {}) };
 }
+/**
+ * A draft moved to Gmail's Bin was discarded. Like Gmail, a conversation that still has mail outside the Bin no longer
+ * shows it; a conversation entirely in the Bin keeps everything. `focus` is a message the reader asked for by id.
+ */
+export function withoutBinnedDrafts<T extends { labelIds: readonly string[] }>(messages: T[], focus?: (m: T) => boolean) {
+  if (messages.every(m => m.labelIds.includes('TRASH'))) return messages;
+  return messages.filter(m => focus?.(m) || !(m.labelIds.includes('DRAFT') && m.labelIds.includes('TRASH')));
+}
+/** The row without binned drafts. Its revision still covers every message, which is what actions compare. */
+export function conversationRow(box: Mailbox, entries: RawMessage[]): MailThread {
+  const shown = withoutBinnedDrafts(entries);
+  const row = summarize(box, shown);
+  return shown.length === entries.length ? row : { ...row, revision: threadRevision(box, row.threadId, entries) };
+}
 /** The thread detail and Gmail's history ID for the thread, which tells a later list when the detail is out of date. */
 export async function detailRead(box: Mailbox, id: string, focus?: string) {
   const { entries, history } = await readThread(box, id);
   check(!focus || entries.some(m => m.id === focus),404,'missing');
-  return { history, body: { thread: summarize(box, entries), messages: await boundedMap(entries, m => readMessage(box, m)) } };
+  const shown = withoutBinnedDrafts(entries, m => m.id === focus);
+  return { history, body: { thread: conversationRow(box, entries), messages: await boundedMap(shown, m => readMessage(box, m)) } };
 }
 export const detail = async (box: Mailbox, id: string, focus?: string) => (await detailRead(box, id, focus)).body;
 
@@ -282,7 +297,9 @@ export async function actions(box: Mailbox, input: MailActions, confirm: GmailSe
       const entries = messageId ? [await summaryMessage(box,messageId)] : await thread(box,threadId);
       const current = messageId ? envelope(entries[0]!,box) : summarize(box, entries);
       check(current.threadId === threadId && current.revision === expectedRevision);
-      check(!entries.some(m => m.labelIds.includes('DRAFT')),409,'draft_present');
+      // A binned draft has nothing left to lose; only an action that could bring it back is still refused.
+      const revives = ['restore','inbox','spam','unspam'].includes(action);
+      check(!entries.some(m => m.labelIds.includes('DRAFT') && (revives || !m.labelIds.includes('TRASH'))),409,'draft_present');
       if (entries.every(m => addLabelIds.every(l => m.labelIds.includes(l)) && removeLabelIds.every(l => !m.labelIds.includes(l)))) {
         results.push({ ...target, status:'unchanged', revision:expectedRevision });
         continue;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailDraftIdSchema, mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
 import type { GmailSession, GoogleApiClient } from './api-client.js';
-import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels } from './mail-read.js';
+import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels, withoutBinnedDrafts } from './mail-read.js';
 import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
@@ -190,7 +190,9 @@ export function createMailSync(options: MailSyncOptions) {
       return;
     }
     const historyId = history ?? entries.reduce((max, m) => newer(m.historyId, max) ? m.historyId : max, entries[0]!.historyId);
-    if (known && known.historyId === historyId && !ctx.revalidate) { await store.stamp(account, [id], sweep); return; }
+    // A deleted message may leave the thread's history position as it was, so the messages must match too.
+    const unchanged = known?.historyId === historyId && entries.length === known.messages.size && entries.every(m => known.messages.has(m.id));
+    if (unchanged && !ctx.revalidate) { await store.stamp(account, [id], sweep); return; }
     const stored = known ? await store.thread(account, id) : undefined;
     const storedBy = new Map(stored?.messages.map(m => [m.messageId, m]));
     // A revalidation re-reads only truncated bodies, whatever the revision; other damage is final for its revision.
@@ -240,7 +242,9 @@ export function createMailSync(options: MailSyncOptions) {
       asks = known?.askMessageId === candidate.id ? known.asks
         : await needsReply(box, entries, own, async mid => { const raw = raws.get(mid) ?? await message(box, mid); check(raw.threadId === id); return raw; });
     }
-    const thread: MirrorThread = { threadId: id, historyId, summary, at: Date.parse(summary.at), needsReply: asks, waiting: matchesView(box, entries, 'waiting'),
+    // A binned draft must not move its conversation to the top of a list.
+    const at = Date.parse(withoutBinnedDrafts(messages).at(-1)!.message.at);
+    const thread: MirrorThread = { threadId: id, historyId, summary, at, needsReply: asks, waiting: matchesView(box, entries, 'waiting'),
       askMessageId: candidate?.id ?? null, asks, messages, tokens: tokensFor(summary, messages.map(m => m.message)) };
     if (messages.some(m => m.draft) || stored?.messages.some(m => m.draft)) await store.invalidateDrafts(account);
     await store.put(account, thread, sweep);
@@ -376,7 +380,7 @@ export function createMailSync(options: MailSyncOptions) {
     await store.replaceDrafts(account, rows);
     const shown = new Set((await store.drafts(account, maxDrafts)).items.map(t => t.draftId));
     const missing = rows.filter(r => !shown.has(r.draftId));
-    return { requested, partial: cut || missing.length > 0, missing: [...new Set(missing.map(r => r.threadId))] };
+    return { requested, cut, partial: cut || missing.length > 0, missing: [...new Set(missing.map(r => r.threadId))] };
   }
 
   const nextStream = (s: SyncState): StreamName | undefined => {
@@ -390,10 +394,13 @@ export function createMailSync(options: MailSyncOptions) {
   async function step(box: Mailbox, account: string, state: SyncState, name: StreamName, ctx: Context): Promise<SyncState> {
     if (name === 'drafts') {
       let list = await reconcileDrafts(box, account);
-      // A draft not shown yet (saved after its thread was read) has its thread read whole, then the list once more.
-      const unshown = list.missing.filter(id => !ctx.skipped.has(id)).slice(0, batch);
-      if (unshown.length) {
-        try { await settledMap(unshown, id => syncThread(box, account, id, undefined, ctx, state.sweep)); }
+      // A draft not shown yet (saved after its thread was read) has its thread read whole. So is checked, against a whole
+      // list only, a mirrored draft Gmail no longer lists. Then the list once more.
+      const gone = list.cut ? [] : (await store.unlistedDrafts(account, batch)).filter(id => !list.missing.includes(id));
+      const known = await store.known(account, gone);
+      const reread = [...list.missing, ...gone].filter(id => !ctx.skipped.has(id)).slice(0, batch);
+      if (reread.length) {
+        try { await settledMap(reread, id => syncThread(box, account, id, known.get(id), ctx, state.sweep)); }
         finally { await flushSkips(account, ctx); }
         list = await reconcileDrafts(box, account);
       }

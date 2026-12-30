@@ -113,9 +113,11 @@ export function fakeGmail(initial = 'owner@example.org') {
           if (!message) throw new GoogleApiError('not-found');
           return { id: decodeURIComponent(id), message: render(message, full) };
         }
+        // Gmail leaves binned drafts out of the list unless it is asked for them.
         const rows = [...drafts].flatMap(([draftId, messageId]) => {
           const message = found(messageId);
-          return message ? [{ id: draftId, message: { id: message.id, threadId: message.threadId }, at: message.at }] : [];
+          return message && !message.labels.some(l => l === 'TRASH' || l === 'SPAM')
+            ? [{ id: draftId, message: { id: message.id, threadId: message.threadId }, at: message.at }] : [];
         }).sort((a, b) => b.at - a.at);
         const start = Number(url.searchParams.get('pageToken') ?? 0);
         const size = Number(url.searchParams.get('maxResults') ?? 100);

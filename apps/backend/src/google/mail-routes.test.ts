@@ -11,7 +11,7 @@ import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
 import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
 import { createQuota } from './mail-throttle.js';
-import { changes, matchesView, summarize } from './mail-read.js';
+import { actions, changes, matchesView, summarize } from './mail-read.js';
 import { gmailMessageContent } from './message-content.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
@@ -366,6 +366,79 @@ describe('owner Mail', () => {
       expect(result.headers['retry-after']).toBeUndefined();
     }
     expect(writes()).toHaveLength(before);
+  });
+  /** Gmail's format=full view of stored MIME: decoded bodies, and no `data` field for an empty one. */
+  function gmailPayload(mime: string): Record<string,unknown> {
+    const split = mime.indexOf('\r\n\r\n');
+    const fields = mime.slice(0,split).replace(/\r\n[ \t]+/gu,' ').split('\r\n')
+      .map(line => ({name:line.slice(0,line.indexOf(':')),value:line.slice(line.indexOf(':') + 1).trim()}));
+    const field = (name: string) => fields.find(h => h.name.toLowerCase() === name)?.value ?? '';
+    const mimeType = field('content-type').split(';')[0]!, body = mime.slice(split + 4);
+    const boundary = /boundary="([^"]+)"/u.exec(field('content-type'))?.[1];
+    if (boundary) return {mimeType,headers:fields,body:{size:0},
+      parts:body.split('--' + boundary).slice(1,-1).map(part => gmailPayload(part.replace(/^\r\n|\r\n$/gu,'')))};
+    const data = Buffer.from(body,field('content-transfer-encoding') === 'base64' ? 'base64' : 'utf8');
+    const filename = /filename\*=UTF-8''(.+)$/u.exec(field('content-disposition'))?.[1];
+    return {mimeType,headers:fields,...(filename ? {filename:decodeURIComponent(filename)} : {}),
+      body:{size:data.length,...(data.length ? {data:data.toString('base64url')} : {})}};
+  }
+  it('opens and saves a Jarvis draft after Gmail stored its empty body without data',async () => {
+    const {box,store,call} = await setup();
+    const original = call.getMockImplementation()!;
+    let saved: Record<string,unknown> | undefined, version = 0;
+    call.mockImplementation(async (path,options) => {
+      const route = path.split('?')[0];
+      if (options?.method && (route === '/drafts' || route === '/drafts/made')) {
+        const mime = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString();
+        saved = {id:'made-' + ++version,threadId:'t9',historyId:String(10 + version),labelIds:['DRAFT'],internalDate:'1000',
+          snippet:'',payload:gmailPayload(mime)};
+        return {id:'made',message:saved};
+      }
+      if (route === '/drafts/made') return {id:'made',message:saved};
+      return original(path,options);
+    });
+    const created = await saveDraft(box,store,{mode:'compose',subject:'Test'});
+    expect(created).toMatchObject({draftId:'made',subject:'Test',text:'',to:[]});
+    const rich = await saveDraft(box,store,{text:'',html:'<p><br></p>'},'made',created.revision);
+    expect(rich).toMatchObject({text:'',html:'<p><br></p>'});
+    const written = await saveDraft(box,store,{to:[{email:'friend@example.org'}],text:'Hello\nthere'},'made',rich.revision);
+    const reopened = (await getDraft(box,store,'made',written.revision)).draft;
+    expect(reopened).toMatchObject({text:'Hello\nthere',to:[{email:'friend@example.org'}],subject:'Test'});
+  });
+  it('opens drafts from a phone mail app with an empty body, no recipient or an empty alternative',async () => {
+    const {app,raw} = await setup();
+    const open = () => app.inject({url:'/mail/drafts/correct',headers});
+    const stored = (payload: Record<string,unknown>) => { raw().payload = {headers:[{name:'Subject',value:''}],...payload} as never; };
+    stored({mimeType:'text/plain',body:{size:0}});
+    expect((await open()).json()).toMatchObject({text:'',to:[],subject:'',attachments:[]});
+    stored({mimeType:'multipart/alternative',body:{size:0},parts:[{mimeType:'text/plain',body:{size:0}},
+      {mimeType:'text/html',body:encoded('<div dir="auto"><b>Signed</b></div>')}]});
+    expect((await open()).json()).toMatchObject({text:'Signed',html:'<div><b>Signed</b></div>'});
+    stored({mimeType:'multipart/mixed',parts:[{mimeType:'text/plain',body:encoded('\r\n\r\nSent from my iPhone')},
+      {filename:'empty.txt',mimeType:'text/plain',body:{size:0,attachmentId:'none'}}]});
+    const draft = (await open()).json();
+    expect(draft).toMatchObject({text:'\r\n\r\nSent from my iPhone',attachments:[{name:'empty.txt',size:0}]});
+    const edited = await app.inject({method:'PATCH',url:'/mail/drafts/correct',payload:{subject:'Kept'},
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + draft.revision + '"'}});
+    expect(edited.statusCode).toBe(200);
+    // Data Gmail says exists but did not send is still a damaged draft.
+    stored({mimeType:'text/plain',body:{size:4}});
+    expect((await open()).statusCode).toBe(422);
+  });
+  it('lets a conversation with a binned draft be archived or trashed, but never restores the draft with it',async () => {
+    const {box,call} = await setup();
+    const original = call.getMockImplementation()!;
+    const messages = [mail(),{...mail('binned',true),labelIds:['DRAFT','TRASH']}];
+    call.mockImplementation(async (path,options) => {
+      const route = path.split('?')[0];
+      if (route === '/threads/t1' && !options?.method) return {id:'t1',messages};
+      if (route === '/threads/t1/modify') return {id:'t1',messages:messages.map(m => ({id:m.id,threadId:'t1',historyId:'9',
+        labelIds:m.labelIds.filter(l => l !== 'INBOX')}))};
+      return original(path,options);
+    });
+    const run = (action: 'archive' | 'restore') => actions(box,{action,items:[{threadId:'t1',expectedRevision:threadRevision(box,'t1',messages)}]});
+    expect((await run('archive')).results).toMatchObject([{status:'applied'}]);
+    expect((await run('restore')).results).toMatchObject([{status:'conflict',error:'draft_present'}]);
   });
   it('sends the edited text of a saved draft, not its old HTML, and keeps untouched formatting and attachments',async () => {
     const {box,store,call,raw} = await setup();

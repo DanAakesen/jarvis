@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { mailDraftIdSchema, mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { matchesView, readThread, summarize, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
+import { matchesView, readThread, summarize, conversationRow, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
 import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
@@ -58,7 +58,9 @@ async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'
   const wanted = folder === 'needs_reply'
     ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; },needs)
     : matchesView(box,entries,folder);
-  return {item:wanted ? summarize(box,entries) : undefined, unread:unreadLabels(entries), historyId:history};
+  // The Bin and Spam show what was thrown there; every other view shows the living conversation.
+  const item = !wanted ? undefined : folder === 'trash' || folder === 'spam' ? summarize(box,entries) : conversationRow(box,entries);
+  return {item, unread:unreadLabels(entries), historyId:history};
 }
 
 type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
@@ -136,7 +138,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
     const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options),quotaUnits(path,options?.method) / 40)};
     const {scope,since,path} = listPath(box,q);
     const drafts = q.folder === 'drafts';
-    const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
+    const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : q.folder === 'trash' || q.folder === 'spam' ? 'bin' : 'all';
     const target = (row: Row) => drafts ? row.message?.id : row.id;
     const known = q.folder === 'needs_reply' ? await ownAddresses(box,active) : {addresses:new Set<string>(),complete:true};
     const aliases = known.addresses;

@@ -142,6 +142,8 @@ export async function bytes(box: Mailbox, raw: RawMessage, part: Part, max: numb
   const body = part.body;
   if (!body || body.size === undefined) throw new DamagedContent('invalid_content');
   check(body.size <= max, 413, 'too_large');
+  // Gmail leaves out the data of an empty part, such as the body of a draft saved without text.
+  if (body.size === 0 && !body.data) return Buffer.alloc(0);
   const data = body.attachmentId
     ? (await box.call(`/messages/${raw.id}/attachments/${opaque(body.attachmentId)}`, { maxResponseBytes: 2 * max + 1024 })).data
     : body.data;

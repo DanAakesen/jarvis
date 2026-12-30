@@ -80,6 +80,8 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   const value = await box.call(draftPath(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
   check(value.id === draftId);
   const raw = gmailMessage.parse(value.message);
+  // Another mail app discards a draft by moving it to the Bin. It is gone here too, and nothing may save over it or send it.
+  check(!raw.labelIds.includes('TRASH'),404,'missing');
   const mail = await readMessage(box,raw);
   // Saving would overwrite the Gmail draft with the part that could be read.
   if (mail.contentGap) throw new DamagedContent('incomplete_content');
