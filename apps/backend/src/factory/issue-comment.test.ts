@@ -199,8 +199,8 @@ describe('the issue timeline a test verdict is checked against', () => {
     } },
   });
   const entries = Array.from({ length: 100 }, () => ({ event: 'mentioned' })).concat([
-    { event: 'labeled', label: { name: 'awaiting-test' }, created_at: '2026-01-01T00:00:00Z' } as never,
-    { event: 'commented', user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
+    { event: 'labeled', id: 101, label: { name: 'awaiting-test' }, created_at: '2026-01-01T00:00:00Z' } as never,
+    { event: 'commented', id: 102, user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
     { event: 'unlabeled', label: { name: 'awaiting-test' } } as never,
     { event: 'commented', body: 'no author' } as never,
     mention(13, null) as never,
@@ -228,8 +228,8 @@ describe('the issue timeline a test verdict is checked against', () => {
     'keeps comments, label changes and pull request references in order, read %s', async (_how, oversized) => {
       const pull = (number: number) => `https://github.com/DanAakesen/jarvis/pull/${number}`;
       await expect(client(oversized).readTimeline!('DanAakesen/jarvis', 12)).resolves.toEqual([
-        { type: 'labeled', label: 'awaiting-test', at: '2026-01-01T00:00:00Z' },
-        { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
+        { type: 'labeled', label: 'awaiting-test', id: '101', at: '2026-01-01T00:00:00Z' },
+        { type: 'commented', author: 'DanAakesen', body: 'Try: Open it', id: '102' },
         { type: 'unlabeled', label: 'awaiting-test' },
         { type: 'pull', url: pull(13), text: 'Rework\nRefs #12', mergedAt: null },
         { type: 'pull', url: pull(14), text: 'Rework\nRefs #12', mergedAt: merged },

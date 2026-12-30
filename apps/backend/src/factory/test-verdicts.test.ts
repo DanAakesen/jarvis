@@ -33,12 +33,15 @@ function github() {
   const writes: string[] = [];
   const failures: Partial<Record<'createComment' | 'addLabels' | 'removeAwaiting' | 'removeClaim' | 'commentResponse', Error>> = {};
   const timeline = new Map<number, IssueTimelineEntry[]>();
+  let events = 0;
+  // Like GitHub: every event has its own ID, and a time of whole seconds.
+  const stamp = (time = Date.now()) => ({ id: String(++events), at: new Date(time).toISOString().replace(/\.\d{3}Z$/u, 'Z') });
   const touch = (number: number) => { const found = issues.get(number)!; found.updatedAt = Date.now(); };
   const label = (number: number, name: string) => {
     const found = issues.get(number)!;
     if (found.labels.includes(name)) return;
     found.labels.push(name);
-    timeline.get(number)!.push({ type: 'labeled', label: name, at: new Date().toISOString() });
+    timeline.get(number)!.push({ type: 'labeled', label: name, ...stamp() });
     touch(number);
   };
   const unlabel = (number: number, name: string) => {
@@ -52,11 +55,11 @@ function github() {
     clock += 10;
     issues.set(number, { title, labels: [...labels], state: 'open', updatedAt: clock });
     comments.set(number, []);
-    timeline.set(number, labels.map((name) => ({ type: 'labeled', label: name, at: new Date(clock).toISOString() })));
+    timeline.set(number, labels.map((name) => ({ type: 'labeled', label: name, ...stamp(clock) })));
   };
   const comment = (number: number, author: string, body: string) => {
     comments.get(number)!.push({ author, body });
-    timeline.get(number)!.push({ type: 'commented', author, body, at: new Date().toISOString() });
+    timeline.get(number)!.push({ type: 'commented', author, body, ...stamp() });
     touch(number);
   };
   const say = (number: number, body: string, author = 'Dan') => comment(number, author, body);
@@ -123,7 +126,10 @@ function github() {
     readDeployNeed: async () => 'not_needed',
   };
   const records: ReleaseViewRecords = { releases: [], pullRequests: [], workflowRuns: [], deployments: [] };
-  return { issues, comments, openPulls, mergedPulls, files, writes, failures, records, add, say, label, unlabel, client, reader };
+  return {
+    issues, comments, openPulls, mergedPulls, files, writes, failures, records, add, say, label, unlabel, client, reader,
+    deploys: { answered: false },
+  };
 }
 
 type App = ReturnType<typeof buildApp>;
@@ -136,9 +142,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function factory(repository = github()) {
+async function factory(repository = github(), verdicts = createMemoryTestVerdictStore(() => Date.now())) {
   // No test may reach GitHub: the overview's own Deploy lookup is the one client not injected here.
-  vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('no network in tests'); }));
+  vi.stubGlobal('fetch', vi.fn(async () => {
+    if (!repository.deploys.answered) throw new Error('no network in tests');
+    return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { headers: { 'content-type': 'application/json' } });
+  }));
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const config = loadConfig({});
   const logged: string[] = [];
@@ -147,7 +156,6 @@ async function factory(repository = github()) {
     flush: vi.fn(async () => {}), shutdown: vi.fn(async () => {}),
   };
   const output = new Writable({ write(chunk, _encoding, done) { logged.push(String(chunk)); done(); } });
-  const verdicts = createMemoryTestVerdictStore(() => Date.now());
   const app = buildApp(config, createLogger(config, sink, output), {
     auth: async (token: string) => {
       if (token !== 'owner.signed.token') throw new AuthenticationDenied(403);
@@ -156,7 +164,7 @@ async function factory(repository = github()) {
     projectStore: { list: async () => [project] } as never,
     taskStore: { list: async () => [] } as never,
     releaseViewStore: { read: async () => repository.records } as never,
-    githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token' } as never,
+    githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token', issueForActions: async () => 'token' } as never,
     githubIssueClient: repository.client,
     factoryBoardReader: repository.reader,
     testVerdictStore: verdicts.store,
@@ -243,6 +251,21 @@ const pastOwnership = 150_000;
 function mergeBesideTheDraft(repository: ReturnType<typeof github>) {
   repository.mergedPulls.set(2950, {
     number: 2950, url: 'https://github.com/dan/app/pull/2950', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
+    mergedAt: new Date().toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
+  });
+}
+
+/** GitHub says the pull request merged but not when, in the timeline and in its own answer. */
+function forgetMergeTime(repository: ReturnType<typeof github>, number: number) {
+  delete (repository.mergedPulls.get(number) as { mergedAt?: string }).mergedAt;
+}
+
+/** The open documentation pull request that refers to the issue gains code and merges. */
+function documentationGainsCode(repository: ReturnType<typeof github>) {
+  repository.files.set(2901, ['apps/ios/Synapse.swift']);
+  repository.openPulls.splice(1, 1);
+  repository.mergedPulls.set(2901, {
+    number: 2901, url: 'https://github.com/dan/app/pull/2901', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
     mergedAt: new Date().toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
   });
 }
@@ -695,7 +718,8 @@ describe('Factory test verdict', () => {
     const timelineRead = repository.client.readTimeline!.bind(repository.client);
     let timelines = 0;
     repository.client.readTimeline = async (...args) => {
-      if (++timelines === 2 && moment === 'timeline') deliverAgain(repository);
+      // The answer's own reading comes first, then the two around the second read of the test.
+      if (++timelines === 3 && moment === 'timeline') deliverAgain(repository);
       return timelineRead(...args);
     };
 
@@ -835,8 +859,8 @@ describe('Factory test verdict', () => {
   });
 
   it.each([
-    // Held on the second reading of the timeline, after it found nothing posted: the reproduced double comment.
-    ['before the first write', 'readTimeline', 2],
+    // Held on the attempt's second reading of the timeline, after it found nothing posted: the reproduced double comment.
+    ['before the first write', 'readTimeline', 3],
     // Held on a write that follows the comment.
     ['between two writes', 'ensureLabel', 1],
   ] as const)('lets recovery take over a slow attempt %s, which then writes and records nothing', async (_when, held, call) => {
@@ -890,10 +914,162 @@ describe('Factory test verdict', () => {
     expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected', 'done']);
   });
 
+  const paths = ['submission', 'identical retry', 'recovery'] as const;
+  /** Saves the answer and, for a retry or recovery, leaves it pending with nothing written. Returns how it is taken up. */
+  async function answerThrough(context: Awaited<ReturnType<typeof factory>>, how: typeof paths[number], change: () => void) {
+    const { repository, item, send, sweep } = context;
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    if (how !== 'submission') {
+      repository.failures.createComment = new Error('socket hang up');
+      expect((await send(2858, body)).statusCode).toBe(502);
+      delete repository.failures.createComment;
+    }
+    change();
+    if (how === 'recovery') await sweep();
+    return { body, status: how === 'recovery' ? null : (await send(2858, body)).statusCode };
+  }
+
+  it.each(paths)('approves nothing over a redelivery that GitHub times nowhere, on %s', async (how) => {
+    const context = await factory(synapse());
+    const { repository, verdicts } = context;
+    const { status } = await answerThrough(context, how, () => {
+      mergeBesideTheDraft(repository);
+      forgetMergeTime(repository, 2950);
+    });
+    if (status !== null) expect(status).toBe(502);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['pending']);
+  });
+
+  it.each(paths)('approves over documentation that GitHub times nowhere, on %s', async (how) => {
+    const context = await factory(synapse());
+    const { repository, verdicts } = context;
+    await answerThrough(context, how, () => {
+      documentationFollowUp(repository);
+      forgetMergeTime(repository, 2960);
+    });
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['done']);
+    expect(repository.issues.get(2858)!.labels).toContain('test-approved');
+  });
+
+  it('approves nothing over a closing merge that cannot be placed after an earlier one', async () => {
+    const repository = synapse();
+    mergeBesideTheDraft(repository);
+    const earlier = {
+      ...repository.mergedPulls.get(2950)!, linkedIssues: [2858], refsIssues: [],
+      mergedAt: new Date(Date.now() - 3_600_000).toISOString(),
+    };
+    repository.mergedPulls.set(2950, earlier);
+    repository.deploys.answered = true;
+    const { item, send } = await factory(repository);
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    repository.mergedPulls.set(2951, {
+      ...earlier, number: 2951, url: 'https://github.com/dan/app/pull/2951', mergeSha: 'e'.repeat(40),
+    });
+    forgetMergeTime(repository, 2951);
+
+    expect((await send(2858, body)).statusCode).toBe(502);
+    expect(repository.writes).toEqual([]);
+  });
+
+  it.each(paths)('approves nothing once an open documentation pull request gained code and merged, on %s', async (how) => {
+    const context = await factory(synapse());
+    const { repository, verdicts } = context;
+    const { status } = await answerThrough(context, how, () => documentationGainsCode(repository));
+    if (status !== null) expect(status).toBe(409);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+  });
+
+  it.each(Object.keys(contradictions))(
+    'writes nothing when %s shows in the same second, before the timeline is first read', async (change) => {
+      const { repository, item, send, verdicts } = await factory(synapse());
+      const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+      const claim = verdicts.store.claim.bind(verdicts.store);
+      verdicts.store.claim = async (record) => {
+        const outcome = await claim(record);
+        contradictions[change]!(repository);
+        return outcome;
+      };
+
+      expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
+      expect(repository.writes).toEqual([]);
+      expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+    });
+
+  it.each([
+    ['by the event it was accepted on', false],
+    ['by its second, on a row saved before events were kept', true],
+  ])('recovery tells a request made again in the same second %s', async (_how, legacy) => {
+    const context = await factory(synapse());
+    const { repository, verdicts } = context;
+    await answerThrough(context, 'recovery', () => {
+      if (legacy) for (const [id, row] of verdicts.rows) verdicts.rows.set(id, { ...row, asked: null });
+      contradictions['a new test request']!(repository);
+    });
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+  });
+
+  it('approves a test asked for again in the same second it was answered', async () => {
+    const { repository, item, send } = await factory(synapse());
+    contradictions['a new test request']!(repository);
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    expect((await send(2858, body)).statusCode).toBe(200);
+  });
+
+  it.each(['a new test request', 'another verdict'])(
+    'keeps refusing a request after %s showed during its second read, also after a restart', async (change) => {
+      const first = await factory(synapse());
+      const { repository, verdicts } = first;
+      const body = request((await first.item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+      documentationFollowUp(repository);
+      onBoardRead(repository, (read) => { if (read === 2) contradictions[change]!(repository); });
+      expect((await first.send(2858, body)).json()).toMatchObject({ code: 'stale' });
+      expect((await first.send(2858, body)).json()).toMatchObject({ code: 'stale' });
+
+      const restarted = await factory(repository, verdicts);
+      expect((await restarted.send(2858, body)).json()).toMatchObject({ code: 'stale' });
+      expect((await restarted.send(2858, { ...body, verdict: 'failed', reasons: ['crashes'] })).json())
+        .toMatchObject({ code: 'conflict' });
+      expect(repository.writes).toEqual([]);
+      expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
+
+      // The test as it now stands is answered with a new request.
+      const fresh = request((await restarted.item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+      expect((await restarted.send(2858, fresh)).statusCode).toBe(200);
+      expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected', 'done']);
+    });
+
+  it.each(['submission', 'recovery'] as const)(
+    'never records a %s once a newer answer was saved just before its completion', async (how) => {
+      const context = await factory(synapse());
+      const { repository, send, verdicts } = context;
+      const complete = verdicts.store.complete.bind(verdicts.store);
+      let newer: string | undefined;
+      verdicts.store.complete = async (requestId, owner) => {
+        if (!newer) {
+          newer = crypto.randomUUID();
+          await verdicts.store.claim({
+            ...verdicts.rows.get(requestId)!, requestId: newer, revision: 'n'.repeat(32), verdict: 'failed', reasons: ['crashes'],
+          });
+        }
+        return complete(requestId, owner);
+      };
+      const { body, status } = await answerThrough(context, how, () => {});
+      if (status !== null) expect(status).toBe(502);
+      expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['pending', 'pending']);
+      const writes = [...repository.writes];
+
+      expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
+      expect(repository.writes).toEqual(writes);
+      expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected', 'pending']);
+    });
+
   it('keeps the same ownership rules in memory as in SQL', async () => {
     await checkVerdictOwnership(createMemoryTestVerdictStore().store, (issue, change = {}) => ({
       requestId: crypto.randomUUID(), projectId: '2', issue, revision: 'r'.repeat(32), verdict: 'failed', reasons: ['crashes'],
-      note, build: '412', fingerprint: 'f'.repeat(64), ...change,
+      note, build: '412', fingerprint: 'f'.repeat(64), asked: '', ...change,
     }));
   });
 

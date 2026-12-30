@@ -43,7 +43,7 @@ afterAll(async () => {
 
 const record = (issue: number, change: Partial<TestVerdictRecord> = {}): TestVerdictRecord => ({
   requestId: randomUUID(), projectId, issue, revision: 'r'.repeat(32), verdict: 'failed', reasons: ['crashes'],
-  note: 'Æøå note — private', build: '412', fingerprint: 'f'.repeat(64), ...change,
+  note: 'Æøå note — private', build: '412', fingerprint: 'f'.repeat(64), asked: '123456789', ...change,
 });
 
 async function own(store: TestVerdictStore, requestId: string): Promise<string> {
@@ -71,7 +71,7 @@ it('keeps one verdict per revision and hands it to one worker at a time', async 
   expect(await store.current(projectId)).toEqual(new Map());
 
   expect(await store.complete(first.requestId, again)).toBe(true);
-  expect(await store.discard(first.requestId)).toBe(false);
+  expect(await store.discard(first.requestId, again)).toBe(false);
   expect(await store.get(first.requestId)).toMatchObject({ status: 'done' });
 });
 
@@ -79,7 +79,7 @@ it('lets only the current owner write or finish a verdict', async () => {
   await checkVerdictOwnership(createTestVerdictStore(pool), record);
 });
 
-it('adds the owner to verdicts saved without one and rolls back without losing them', async () => {
+it('adds the owner and event to verdicts saved without them and rolls back without losing them', async () => {
   const name = '0177_factory_test_verdict_owner.sql';
   const earlier = `jarvis_ci_${randomUUID().replaceAll('-', '')}`;
   await administrator.request().batch(`CREATE DATABASE [${earlier}];`);
@@ -92,26 +92,37 @@ it('adds the owner to verdicts saved without one and rolls back without losing t
     const after = migrations.slice(0, added + 1);
     await applyMigrations(upgraded, before);
     const project = await insertProject(upgraded);
-    const store = createTestVerdictStore(upgraded);
-    // As the release without owners saved them: one waiting, one it is still writing.
+    // As the release without these columns saved them: one waiting, one it is still writing.
     const waiting = record(5, { projectId: project });
     const writing = record(6, { projectId: project });
-    await store.claim(waiting);
-    await store.claim(writing);
-    await upgraded.request().input('request', sql.UniqueIdentifier, writing.requestId)
-      .query('UPDATE dbo.factory_test_verdicts SET lease_until=DATEADD(second, 60, SYSUTCDATETIME()) WHERE request_id=@request;');
+    for (const [saved, seconds] of [[waiting, null], [writing, 60]] as const) {
+      await upgraded.request()
+        .input('request', sql.UniqueIdentifier, saved.requestId)
+        .input('project', sql.BigInt, saved.projectId)
+        .input('issue', sql.Int, saved.issue)
+        .input('revision', sql.VarChar(64), saved.revision)
+        .input('note', sql.NVarChar(2000), saved.note)
+        .input('fingerprint', sql.Char(64), saved.fingerprint)
+        .input('seconds', sql.Int, seconds)
+        .query(`INSERT dbo.factory_test_verdicts
+            (request_id, project_id, issue_number, revision, verdict, reasons, note, fingerprint, lease_until)
+          VALUES (@request, @project, @issue, @revision, 'failed', N'["crashes"]', @note, @fingerprint,
+            DATEADD(second, @seconds, SYSUTCDATETIME()));`);
+    }
 
     expect(await applyMigrations(upgraded, after)).toEqual([name]);
+    const store = createTestVerdictStore(upgraded);
+    expect(await store.get(waiting.requestId)).toMatchObject({ status: 'pending', asked: null });
     expect(await store.lease(writing.requestId, 60)).toBe('busy');
     expect(await store.renew(writing.requestId, randomUUID(), 60)).toBe(false);
     expect(await store.complete(writing.requestId, randomUUID())).toBe(false);
     expect(await store.complete(waiting.requestId, await own(store, waiting.requestId))).toBe(true);
 
     await revertMigration(upgraded, after, await readDownMigration(name));
-    const { recordset } = await upgraded.request().query<{ length: number | null; status: string }>(`SELECT
-      COL_LENGTH(N'dbo.factory_test_verdicts', N'lease_owner') AS length, status
+    const { recordset } = await upgraded.request().query(`SELECT COL_LENGTH(N'dbo.factory_test_verdicts', N'lease_owner') AS owner,
+      COL_LENGTH(N'dbo.factory_test_verdicts', N'asked_event') AS asked, status
       FROM dbo.factory_test_verdicts ORDER BY issue_number;`);
-    expect(recordset).toEqual([{ length: null, status: 'done' }, { length: null, status: 'pending' }]);
+    expect(recordset).toEqual([{ owner: null, asked: null, status: 'done' }, { owner: null, asked: null, status: 'pending' }]);
 
     expect(await applyMigrations(upgraded, after)).toEqual([name]);
     expect(await store.get(writing.requestId)).toMatchObject({ status: 'pending', note: writing.note });

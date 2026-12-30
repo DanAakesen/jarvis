@@ -26,7 +26,6 @@ export async function checkVerdictOwnership(
   expect(await store.complete(first.requestId, stranger)).toBe(false);
   expect(await store.reject(first.requestId, stranger)).toBe(false);
   expect(await store.discard(first.requestId, stranger)).toBe(false);
-  expect(await store.discard(first.requestId)).toBe(false);
   await store.release(first.requestId, stranger);
   expect(await row(first.requestId)).toMatchObject({ status: 'pending', attempts: 0 });
   expect(await store.lease(first.requestId, 60)).toBe('busy');
@@ -78,16 +77,24 @@ export async function checkVerdictOwnership(
   expect(await row(older.requestId)).toMatchObject({ status: 'rejected' });
   expect(await store.complete(newer.requestId, current)).toBe(true);
 
-  // A rejected newer answer supersedes nothing, and a rejected verdict can be removed.
+  // A rejected newer answer supersedes nothing, and stays so its request is not taken again.
   const kept = record(103);
   await store.claim(kept);
   await later();
   const dropped = record(103, { revision: 'd'.repeat(32) });
   await store.claim(dropped);
   expect(await store.reject(dropped.requestId, await own(dropped.requestId))).toBe(true);
-  await own(kept.requestId);
-  expect(await store.discard(dropped.requestId)).toBe(true);
-  expect(await row(dropped.requestId)).toBeNull();
+  const standing = await own(kept.requestId);
+  expect(await store.claim(dropped)).toBe('duplicate');
+  expect(await row(dropped.requestId)).toMatchObject({ status: 'rejected' });
+
+  // A newer answer saved just before completion stops the older one being recorded.
+  await later();
+  await store.claim(record(103, { revision: 'e'.repeat(32) }));
+  expect(await store.complete(kept.requestId, standing)).toBe(false);
+  expect(await row(kept.requestId)).toMatchObject({ status: 'pending' });
+  await store.release(kept.requestId, standing);
+  expect(await store.lease(kept.requestId, 60)).toBe('superseded');
 
   // Nothing changed outside Jarvis: the owner removes what it saved.
   const unsent = record(104);

@@ -44,6 +44,22 @@ const testLabel = 'awaiting-test';
 const claimLabel = 'copilotlocal';
 
 /**
+ * The test requests and verdicts on an issue other than this verdict's own comment, in timeline order. Each is named by
+ * GitHub's event, as two can share a second.
+ */
+function asksAndAnswers(timeline: readonly IssueTimelineEntry[], marker: string) {
+  return timeline.flatMap((entry, index) => {
+    const found = entry.type === 'labeled' ? entry.label.toLowerCase() === testLabel
+      : entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix) &&
+        !entry.body.includes(marker);
+    return found && entry.type !== 'pull' ? [{ index, at: entry.at, name: entry.id ?? `${index}:${entry.at}` }] : [];
+  });
+}
+
+/** Names the newest of them, `''` when there is none. */
+const lastAsked = (timeline: readonly IssueTimelineEntry[], marker: string) => asksAndAnswers(timeline, marker).at(-1)?.name ?? '';
+
+/**
  * The pull requests behind which a later delivery could hide: they close or refer to the issue (or GitHub did not send their text),
  * may have merged, and the evidence neither read them as merged nor shows a later delivery. Fresh evidence only has to have read
  * one whose merge GitHub does not state.
@@ -90,8 +106,8 @@ export async function applyVerdict(
   let writing = false;
   let changed = false;
   let posted = false;
-  /** How often the test was asked for or answered by another verdict when this attempt first read it. */
-  let before: number | null = null;
+  /** The newest test request or verdict the answer stands against. */
+  let asked = record.asked;
   // Neither read depends on the other, and reading them together mints one token.
   const read = () => Promise.all([github.readTimeline!(repository, issue), github.readIssue(repository, issue)]);
   /** What one reading says; null when the answered test is gone. */
@@ -103,15 +119,14 @@ export async function applyVerdict(
       (last, entry, index) => entry.type === 'labeled' && entry.label.toLowerCase() === name ? index : last, -1);
     const comments = timeline.flatMap((entry) => entry.type === 'commented' ? [entry] : []);
     if (!record.revision.startsWith(noteTag(parseTestNote(comments, repository.split('/')[0]!)))) return null;
-    // Asked for again or answered anew: after our comment, or while we have none, since the verdict was saved. A change between
-    // two readings of one attempt counts whatever its time says.
-    const others = timeline.flatMap((entry, index) =>
-      (entry.type === 'labeled' && entry.label.toLowerCase() === testLabel) ||
-      (entry.type === 'commented' && entry.author.endsWith('[bot]') && entry.body.includes(verdictMarkerPrefix) &&
-        !entry.body.includes(marker)) ? [{ at: entry.at, index }] : []);
-    if (others.some((entry) => posted ? entry.index > at : Date.parse(entry.at ?? '') > record.createdAt)) return null;
-    if (!posted && before !== null && others.length !== before) return null;
-    before = others.length;
+    // Asked for again or answered anew: after our comment, or while we have none, since the answer was accepted. A row that
+    // does not name what it was accepted on is judged by its time, counting the same second as later.
+    const others = asksAndAnswers(timeline, marker);
+    const latest = others.at(-1)?.name ?? '';
+    if (posted ? others.some((entry) => entry.index > at)
+      : asked !== null ? latest !== asked
+        : others.some((entry) => Date.parse(entry.at ?? '') >= Math.floor(record.createdAt / 1000) * 1000)) return null;
+    if (!posted) asked = latest;
     const labels = new Set(found.labels.map((name) => name.toLowerCase()));
     const testing = labels.has(testLabel);
     if (!posted && (!testing || found.state !== 'open')) return null;
@@ -219,10 +234,13 @@ async function finish(
       held: () => store.renew(record.requestId, owner, leaseSeconds),
       delivery: (timeline, posted) => checkDelivery(service, project, record, first, timeline, posted),
     });
-    // An attempt whose ownership ran out records nothing; the current owner does.
+    // An attempt whose ownership ran out, or that a newer answer overtook, records nothing; a later one settles it.
     if (outcome === 'saved' || outcome === 'replaced') {
       const recorded = outcome === 'saved' ? store.complete(record.requestId, owner) : store.reject(record.requestId, owner);
-      if (!await recorded) outcome = 'unconfirmed';
+      if (!await recorded) {
+        outcome = 'unconfirmed';
+        await store.release(record.requestId, owner);
+      }
     } else if (outcome === 'unchanged' && first && await store.discard(record.requestId, owner)) {
       // Nothing was written anywhere, so nothing stays saved.
     } else {
@@ -302,45 +320,47 @@ export function registerTestVerdicts(
       const decide = async (): Promise<Answer> => {
         // Until the store says this request holds nothing, and again once it may, a failure cannot say nothing was saved.
         let mayBeSaved = true;
+        /** What one request ID already stands for. A refusal is final: a newer test is answered with a new request. */
+        const standing = (saved: StoredTestVerdict) => saved.fingerprint !== submission.fingerprint ? conflict
+          : saved.status === 'rejected' ? stale : saved.status === 'done' ? receipt : null;
         try {
           const existing = await store.get(submission.requestId);
           mayBeSaved = existing !== null && existing.status !== 'rejected';
           const project = (await projectStore.list()).find((candidate) => candidate.id === body.project && candidate.active);
-          if (existing && existing.status !== 'rejected') {
-            if (existing.fingerprint !== submission.fingerprint) return conflict;
-            if (existing.status === 'done') return receipt;
+          if (existing) {
+            const settled = standing(existing);
+            if (settled) return settled;
             if (!project) return unconfirmed;
             return answerOf(await finish(app, { store, github, service }, project, existing, request.id));
           }
           if (!project) return [404, { error: 'Project not found' }];
 
-          // Read together. The issue's answer still comes first, as a missing one has no comments to read.
-          const reading = Promise.all([service.checked(project, number), github.readComments(project.repo, number)]);
+          // Read together. The issue's answer still comes first, as a missing one has no timeline to read.
+          const reading = Promise.all([service.checked(project, number), github.readTimeline!(project.repo, number)]);
           reading.catch(() => undefined);
           const issue = await github.readIssue(project.repo, number);
           if (!issue || issue.isPullRequest) return [404, { error: 'Issue not found' }];
           if (!awaitsDanTest(issue)) return stale;
-          const [{ item, basis }, comments] = await reading;
+          const [{ item, basis }, timeline] = await reading;
           if (item?.stale) return unavailable;
+          const comments = timeline.flatMap((entry) => entry.type === 'commented' ? [entry] : []);
           const note = parseTestNote(comments, project.repo.split('/')[0]!);
           if (!item?.test || item.test.revision !== body.revision || !body.revision.startsWith(noteTag(note))) {
             service.invalidate(project.id);
             return stale;
           }
 
-          if (existing) await store.discard(existing.requestId);
           const record: TestVerdictRecord = {
             ...submission, projectId: project.id, issue: number, revision: body.revision, verdict: body.verdict,
-            build: note.build ?? null,
+            build: note.build ?? null, asked: lastAsked(timeline, verdictMarker(submission.requestId)),
           };
           // A claim whose answer is lost may still have been committed.
           mayBeSaved = true;
           const claimed = await store.claim(record);
           if (claimed === 'conflict') return conflict;
           const stored = await store.get(record.requestId);
-          if (!stored || stored.fingerprint !== record.fingerprint) return conflict;
-          if (stored.status === 'done') return receipt;
-          return answerOf(await finish(
+          if (!stored) return conflict;
+          return standing(stored) ?? answerOf(await finish(
             app, { store, github, service }, project, stored, request.id, claimed === 'claimed' ? basis : undefined,
           ));
         } catch {

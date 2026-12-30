@@ -12,10 +12,15 @@ export interface TestVerdictRecord {
   readonly note: string | null;
   readonly build: string | null;
   readonly fingerprint: string;
+  /**
+   * Names the newest test request or verdict on the issue when the answer was accepted, `''` when there was none; a later one
+   * replaces the test. Null on a row saved before this was kept.
+   */
+  readonly asked: string | null;
 }
 
 export interface StoredTestVerdict extends TestVerdictRecord {
-  /** `rejected` was given up on and no longer blocks the revision. */
+  /** `rejected` was given up on: its request is never written, and the revision is free for another. */
   readonly status: 'pending' | 'done' | 'rejected';
   readonly attempts: number;
   readonly createdAt: number;
@@ -40,11 +45,11 @@ export interface TestVerdictStore {
   renew(requestId: string, owner: string, seconds: number): Promise<boolean>;
   /** Gives the ownership back and counts the attempt. */
   release(requestId: string, owner: string): Promise<void>;
-  /** `complete` and `reject` need an ownership that has not run out. */
+  /** `complete` and `reject` need an ownership that has not run out, `complete` also no newer verdict of the issue. */
   complete(requestId: string, owner: string): Promise<boolean>;
   reject(requestId: string, owner: string): Promise<boolean>;
-  /** Removes a rejected verdict, or with `owner` one that changed nothing outside Jarvis. */
-  discard(requestId: string, owner?: string): Promise<boolean>;
+  /** Removes an owned verdict that changed nothing outside Jarvis. A rejected one is kept. */
+  discard(requestId: string, owner: string): Promise<boolean>;
   /** Gives up a pending verdict no attempt owns. */
   abandon(requestId: string): Promise<boolean>;
   /** Pending verdicts no worker holds, older than half a minute, oldest first. */

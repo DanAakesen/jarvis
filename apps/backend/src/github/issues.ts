@@ -22,10 +22,13 @@ export interface GitHubIssueComment {
   readonly body: string;
 }
 
-/** A comment or a label change, in the order GitHub records them, or a pull request that mentions the issue. */
+/**
+ * A comment or a label change, in the order GitHub records them, or a pull request that mentions the issue. `id` is GitHub's own
+ * name for the event; its `at` has whole seconds only.
+ */
 export type IssueTimelineEntry =
-  | { readonly type: 'commented'; readonly author: string; readonly body: string; readonly at?: string }
-  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly at?: string }
+  | { readonly type: 'commented'; readonly author: string; readonly body: string; readonly id?: string; readonly at?: string }
+  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly id?: string; readonly at?: string }
   /**
    * `text` is its title and body, null when GitHub did not send them. `mergedAt` is null when it is not merged and absent when
    * GitHub did not say.
@@ -213,10 +216,11 @@ function parsedIssue(value: unknown, repository: string, issue: number): GitHubI
 function timelineEntry(value: unknown): IssueTimelineEntry[] {
   if (!object(value)) return [];
   const at = typeof value.created_at === 'string' ? { at: value.created_at } : {};
+  const id = Number.isSafeInteger(value.id) ? { id: String(value.id) } : {};
   if (value.event === 'commented') {
     const author = object(value.user) ? value.user : value.actor;
     return object(author) && typeof author.login === 'string' && typeof value.body === 'string'
-      ? [{ type: 'commented', author: author.login, body: value.body, ...at }] : [];
+      ? [{ type: 'commented', author: author.login, body: value.body, ...id, ...at }] : [];
   }
   if (value.event === 'cross-referenced') {
     const source = object(value.source) && object(value.source.issue) ? value.source.issue : null;
@@ -232,7 +236,7 @@ function timelineEntry(value: unknown): IssueTimelineEntry[] {
     }];
   }
   return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
-    ? [{ type: value.event, label: value.label.name, ...at }] : [];
+    ? [{ type: value.event, label: value.label.name, ...id, ...at }] : [];
 }
 
 export function createGitHubIssueClient(

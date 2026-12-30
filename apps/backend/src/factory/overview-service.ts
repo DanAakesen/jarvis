@@ -79,6 +79,9 @@ export interface TestBasis {
 
 export const unreadBasis: TestBasis = { complete: false, deliveredAt: null, read: new Set(), merged: new Set() };
 
+/** What a read found a pull request to be; `untimed` merged without saying when. */
+type Sighting = 'open' | 'merged' | 'untimed';
+
 interface Built {
   readonly overview: FactoryOverview;
   /** For `verdicts=1`; see `OverviewBuild.detailed`. */
@@ -123,7 +126,7 @@ interface ProjectState {
   /** `weighed` are the merged pull requests the answer has taken into account, `referring` the ones that only mention it. */
   evidence: Map<string, {
     readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string; readonly weighed: ReadonlySet<number>;
-    readonly referring: readonly WorkPullRequest[]; readonly seen: ReadonlyMap<number, boolean>; readonly generation: number;
+    readonly referring: readonly WorkPullRequest[]; readonly seen: ReadonlyMap<number, Sighting>; readonly generation: number;
   }>;
   /** Issues a verdict check had read again: from a build of at least this generation, with these pull requests too. */
   recheck: Map<number, { readonly generation: number; readonly pulls: Set<number> }>;
@@ -214,12 +217,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     confirmedMerges(project, issue, task).some((pull) => !weighed?.has(pull.number));
 
   /**
-   * With no token nothing is read: only the merges already confirmed are weighed. `seen` collects each pull request read and
-   * whether it had merged, and `extra` names pull requests to read beyond the newest ones.
+   * With no token nothing is read: only the merges already confirmed are weighed. `seen` collects what each pull request read
+   * was found to be, and `extra` names pull requests to read beyond the newest ones.
    */
   async function readEvidence(
     project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number, weighed: Set<number>,
-    referring: WorkPullRequest[] = [], seen: Map<number, boolean> = new Map(), extra: Iterable<number> = [],
+    referring: WorkPullRequest[] = [], seen: Map<number, Sighting> = new Map(), extra: Iterable<number> = [],
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -253,8 +256,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       ? delivered(elsewhere && !notBefore(onDefault, elsewhere) ? elsewhere : onDefault) : null;
     // Any issue can be delivered again, closed ones included, so every candidate is weighed and the newest merge wins.
     const consider = (pull: Pull) => {
-      seen.set(pull.number, pull.state === 'merged');
-      if (pull.state !== 'merged') return;
+      const merged = pull.state === 'merged';
+      seen.set(pull.number, !merged ? 'open' : Number.isFinite(Date.parse(pull.mergedAt ?? '')) ? 'merged' : 'untimed');
+      if (!merged) return;
       weighed.add(pull.number);
       if (pull.baseBranch !== project.default_branch) {
         if (!elsewhere || notBefore(pull, elsewhere)) elsewhere = pull;
@@ -270,7 +274,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const candidates = token === null ? [] : new Set([...newest, ...[...extra].filter((number) => number !== hint)]);
     for (const number of candidates) {
       const pull = await attempt(readPull(number));
-      if (pull) seen.set(number, pull.state === 'merged');
+      if (pull) seen.set(number, pull.state === 'merged' ? 'merged' : 'open');
       if (pull?.linkedIssues.includes(issue)) consider(pull);
       else if (pull?.refsIssues?.includes(issue)) referring.push(pull);
     }
@@ -313,7 +317,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const weighed = new Set<number>();
       const referring: WorkPullRequest[] = [];
-      const seen = new Map<number, boolean>();
+      const seen = new Map<number, Sighting>();
       const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed, referring, seen,
         state.recheck.get(card.issue.number)?.pulls);
       // Only a closed issue's default-branch merge is final; everything else can still change.
@@ -491,12 +495,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return true;
   }
 
-  /** Whether a pull request only changes documentation; undefined when that has not been read. */
+  /**
+   * Whether a pull request only changes documentation; undefined when that has not been read. One that has merged is classified
+   * from its merged files, as it could gain code while it was open.
+   */
   async function documentation(
     state: ProjectState, project: Project, token: string, number: number, merged: boolean, budget: { reads: number },
   ): Promise<boolean | undefined> {
     const cached = state.documentation.get(number);
-    if (cached && (cached.expiresAt === null || cached.expiresAt > deps.now())) return cached.only;
+    if (cached && (cached.expiresAt === null || (!merged && cached.expiresAt > deps.now()))) return cached.only;
     if (budget.reads >= maxFileReads || !deps.reader.readPullFiles) return undefined;
     budget.reads += 1;
     try {
@@ -549,8 +556,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       if (pr && !awaitsDanTest(issue)) continue;
       const openPull = await firstDelivery(issue.number,
         [...openByIssue.get(issue.number) ?? []].sort((left, right) => right.number - left.number), false);
-      const merged = await firstDelivery(issue.number, (referring.get(issue.number) ?? []).filter((pull) => pull.state === 'merged' &&
-        pull.baseBranch === project.default_branch && pull.mergeSha && Number.isFinite(Date.parse(pull.mergedAt ?? '')))
+      // A merge that cannot be placed in time may be the newest delivery, unless it is documentation only.
+      const landed = (referring.get(issue.number) ?? []).filter((pull) => pull.state === 'merged' &&
+        (pull.baseBranch ?? project.default_branch) === project.default_branch);
+      const timed = (pull: WorkPullRequest) =>
+        Boolean(pull.baseBranch && pull.mergeSha && Number.isFinite(Date.parse(pull.mergedAt ?? '')));
+      for (const pull of landed.filter((pull) => !timed(pull))) {
+        if (await documentation(state, project, token, pull.number, true, budget) !== true) unread.add(issue.number);
+      }
+      const merged = await firstDelivery(issue.number, landed.filter(timed)
         .sort((left, right) => Date.parse(right.mergedAt!) - Date.parse(left.mergedAt!) || right.number - left.number), true);
       if (!openPull && !merged) continue;
       const checks = openPull ? records.pullRequests.find((record) => record.number === openPull.number)?.checks : undefined;
@@ -606,12 +620,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const basis = new Map(testing.map((card): [number, TestBasis] => {
         const { number } = card.issue;
         const entry = evidence.get(number);
-        const seen = state.evidence.get(`${number}:${card.issue.closedAt}`)?.seen ?? new Map<number, boolean>();
+        const seen = state.evidence.get(`${number}:${card.issue.closedAt}`)?.seen ?? new Map<number, Sighting>();
+        const merged = new Set([...seen].flatMap(([pull, sighting]) => sighting === 'open' ? [] : [pull]));
+        // A closing merge without a time cannot be ordered against another one.
+        const unordered = merged.size > 1 && [...seen.values()].includes('untimed');
         return [number, {
-          complete: entry?.failed === false && !unclassified.has(number),
+          complete: entry?.failed === false && !unclassified.has(number) && !unordered,
           deliveredAt: deliveredMerge(entry?.pull, refs.get(number)?.merged)?.at ?? null,
           read: new Set(seen.keys()),
-          merged: new Set([...seen].flatMap(([pull, merged]) => merged ? [pull] : [])),
+          merged,
         }];
       }));
       const display: DisplayEvidence = { notes: new Map([...state.notes].map(([number, { note }]) => [number, note])), refs };

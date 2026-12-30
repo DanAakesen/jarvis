@@ -17,7 +17,8 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
   const free = (row: Saved) => row.leasedUntil === 0 || row.leasedUntil < now();
   const sameIssue = (mine: Saved) => [...rows.values()]
     .filter((row) => row.projectId === mine.projectId && row.issue === mine.issue && row.status !== 'rejected');
-  const newer = (mine: Saved) => sameIssue(mine).some((row) => row.createdAt > mine.createdAt);
+  const newer = (mine: Saved) => sameIssue(mine)
+    .some((row) => row.requestId !== mine.requestId && row.createdAt >= mine.createdAt);
   const ended = { leasedUntil: 0, leaseOwner: null } as const;
   const latest = (projectId: string) => {
     const found = new Map<number, { row: Saved; rounds: number }>();
@@ -63,11 +64,12 @@ export function createMemoryTestVerdictStore(now: () => number = Date.now) {
     },
     async complete(requestId, owner) {
       const row = owned(requestId, owner);
-      if (row) rows.set(requestId, { ...row, ...ended, status: 'done', completedAt: now() });
-      return Boolean(row);
+      if (!row || newer(row)) return false;
+      rows.set(requestId, { ...row, ...ended, status: 'done', completedAt: now() });
+      return true;
     },
     async discard(requestId, owner) {
-      return (rows.get(requestId)?.status === 'rejected' || Boolean(owner && owned(requestId, owner))) && rows.delete(requestId);
+      return Boolean(owned(requestId, owner)) && rows.delete(requestId);
     },
     async reject(requestId, owner) {
       const row = owned(requestId, owner);
