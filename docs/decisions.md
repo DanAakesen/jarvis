@@ -23,6 +23,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-30 · Check Gmail draft membership and preserve the original message ([#2984](https://github.com/DanAakesen/jarvis/pull/2984))
+
+A draft in the Bin counts as discarded. Check Gmail draft membership even when the thread revision has not changed. Keep the existing missing-draft response on iPhone and Windows. A zero-byte body part can omit its data. A missing attachment or an incomplete message must still prevent an unsafe edit.
+
+Header edits preserve the original MIME body. Before rebuilding a formatted reply, check that its plain and formatted versions agree on amounts, punctuation, quotes, list markers and link destinations. Direct the user to Gmail when a rebuild would lose content. The reported failure combined a blank editor with a stale Inbox draft. Tests with simulated Gmail covered both cases and verified that mismatched content caused no write.
+
 ### 2026-12-30 · Read the Home feed and current evidence together ([#2980](https://github.com/DanAakesen/jarvis/pull/2980))
 
 Keep receipt history. Look up only the active receipt, named generation and one matching unused lookup per relevant reference. An unhealthy source can also require evidence of an earlier activation. Recheck under lock before committing. Read the stored feed and situation concurrently for Home, Seen and Chat. Include the settings and evidence fingerprints with the stored feed read. If a cited record or settings disagree with the situation, reread up to three attempts under the same deadline. Cancel unused reads, and allow an empty feed to return without waiting on the parallel situation request. No migration or response cache.
