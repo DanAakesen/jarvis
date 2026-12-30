@@ -1,4 +1,4 @@
-import { htmlToText, quoteAt, quoteAtHtml, spellOutLinks, textToHtml } from "./format.ts";
+import { htmlFrom, htmlToText, originalIn, originalInHtml, spellOutLinks, textToHtml } from "./format.ts";
 import { proposeShorter, type ShortenProposal } from "./shorten.ts";
 import { MailError, draftGone, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
 import type { Sends, Submitted } from "./sends.ts";
@@ -391,17 +391,24 @@ export function createComposer(options: {
       const existing = state.fields.text;
       const html = state.fields.html;
       rewound = before;
-      // Only what was written is replaced: the quoted history, its attribution included, stays as it is.
+      // Only what was written is replaced: the original conversation, its attribution included, stays as it is.
+      let kept = "", guessed = false;
       if (html) {
-        const at = quoteAtHtml(html), quoted = quoteAt(existing);
-        const history = at >= 0 ? html.slice(at) : quoted >= 0 ? textToHtml(existing.slice(quoted)) : "";
+        const rich = originalInHtml(html), plain = originalIn(existing);
+        const history = rich.at >= 0 ? htmlFrom(html, rich.at) : plain.at >= 0 ? textToHtml(existing.slice(plain.at)) : "";
+        kept = htmlToText(history);
+        guessed = rich.at >= 0 ? rich.guessed : plain.guessed;
         api.edit({ html: textToHtml(clean) + (history ? "<div><br></div>" + history : "") }, true);
       } else {
-        const quoted = quoteAt(existing);
-        api.edit({ text: clean + (quoted < 0 ? "" : "\n\n" + existing.slice(quoted)) }, true);
+        const found = originalIn(existing);
+        kept = found.at < 0 ? "" : existing.slice(found.at);
+        guessed = found.guessed;
+        api.edit({ text: clean + (kept ? "\n\n" + kept : "") }, true);
       }
       written = true;
-      set({ alternative: "", rewritable: true, suggested: state.suggested + 1 });
+      // Where only an attribution shows the start of the original, the person is told what was kept, to check it.
+      const notice = guessed && kept ? "Kept everything from “" + kept.split("\n", 1)[0]!.trim() + "” down as the original. Check it before sending, or use Undo rewrite." : "";
+      set({ alternative: "", rewritable: true, suggested: state.suggested + 1, notice });
     },
     dismissAlternative() { if (state.alternative) set({ alternative: "" }); },
     /** Looks for pleasantries Shorten can remove without touching a fact. Nothing changes until the person applies the exact lines shown. */

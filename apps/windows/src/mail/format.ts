@@ -137,15 +137,22 @@ type Line = { words: string; gap: boolean };
 function reading(html: string) {
   let text = "", line = "", at = -1, open = -1, last = 0, gap = false;
   const lines: (Line & { at: number })[] = [];
-  const write = (to: number) => {
-    const words = decodeEntities(html.slice(last, to)).replace(/\u00a0/g, " ");
-    if (at < 0 && words.trim()) at = open < 0 ? last : open;
-    text += words; line += words;
-  };
   const end = () => {
     if (!line.trim()) return;
     lines.push({ words: line.replace(/\s+/g, " ").trim(), at, gap });
     line = ""; at = open = -1; gap = false;
+  };
+  // A newline in the words starts a new line, as the service stores it and preformatted text shows it; an empty one starts a paragraph.
+  const write = (to: number) => {
+    let broken = false;
+    for (const part of html.slice(last, to).split(/(?<=\n)/)) {
+      const words = decodeEntities(part).replace(/\u00a0/g, " ");
+      if (at < 0 && words.trim()) at = open < 0 ? last : open;
+      text += words; line += words; last += part.length;
+      if (!part.endsWith("\n")) continue;
+      if (broken && !line.trim()) gap = true;
+      end(); broken = true;
+    }
   };
   for (const match of html.matchAll(markup)) {
     write(match.index);
@@ -219,28 +226,49 @@ export function spellOutLinks(html: string) {
 }
 
 // What opens a quoted original: "On … wrote:" or "Den … skrev …:", a forwarded mark or an Outlook header.
-const replyHeader = /^(?:On\b.*\bwrote\s*:|Den\b.*\bskrev\b.*:)$/;
 const forwardMark = /^-{2,}\s*(?:Original|Forwarded|Videresendt|Oprindelig)/;
+// "On <date> … wrote:" or "Den <date> … skrev <name>:".
+const attributions = [
+  /^On\s+(?:\d|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b).*\bwrote\s*:$/,
+  /^Den\s+(?:\d|(?:man|tirs?|ons|tors?|fre|lør|søn)(?:dag)?[\s.]).*\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*:$/u,
+];
+// The person's own words: outside an address an attribution never says "I", "we" or "my", nor "jeg" or "vi".
+const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(/<[^<>]*>|\S+@\S+/g, ""));
+const attributes = (words: string) => attributions.some(shape => shape.test(words)) && !ownVoice(words);
+// Another shape of attribution counts only directly above a marked quote.
+const introduces = (words: string) => /(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*|<[^<>\s]+@[^<>\s]+>)\s*:$/u.test(words) && !ownVoice(words);
 
-/** The line the quoted original starts on, its attribution included, or -1. `quoted` is the first line marked as quoted. */
-function quoteStart(lines: Line[], quoted: number) {
-  const headers: { from: number; to: number; own: boolean }[] = [];
-  lines.forEach(({ words }, from) => {
-    const next = lines[from + 1];
-    if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(next?.words ?? ""))) headers.push({ from, to: from, own: true });
-    else if (replyHeader.test(words)) headers.push({ from, to: from, own: false });
-    // A long attribution may wrap once. A new paragraph, a whole attribution on the next line or a finished sentence
-    // (not a name's initial, and not before the address or "wrote" alone) is no wrap.
-    else if (next && !next.gap && /^(?:On|Den) /.test(words) && (!/[.!?]$/.test(words) || /\s\p{Lu}\.$/u.test(words) || /^(?:<|wrote\b)/.test(next.words)) &&
-      !replyHeader.test(next.words) && replyHeader.test(words + " " + next.words))
-      headers.push({ from, to: from + 1, own: false });
-  });
-  // Above a marked quote only the attribution that ends at it belongs to it; other words are the person's, whatever they say.
-  const found = quoted < 0 ? headers : headers.filter(h => h.own ? h.from < quoted : h.to === quoted - 1);
-  return found[0]?.from ?? quoted;
+/** The line an attribution starting on line `from` ends on, or -1. A long one, which holds its time or year, may wrap twice. */
+function attributionEnd(lines: Line[], from: number) {
+  let { words } = lines[from]!;
+  if (attributes(words)) return from;
+  if (!/^(?:On|Den) /.test(words) || !/\b(?:19|20)\d\d\b|\b\d{1,2}[:.]\d\d\b/.test(words)) return -1;
+  for (let to = from + 1; to <= from + 2; to++) {
+    const next = lines[to];
+    if (!next || next.gap || attributes(next.words)) break;
+    words += " " + next.words;
+    if (attributes(words)) return to;
+  }
+  return -1;
 }
 
-export function quoteAt(text: string) {
+/**
+ * The line the original conversation starts on, or -1: the first sign of it, so none of it is ever cut off. `quoted` is the first
+ * line marked as quoted. `guessed` says that only an attribution above unmarked words shows where it starts.
+ */
+function quoteStart(lines: Line[], quoted: number) {
+  for (let from = 0; from < (quoted < 0 ? lines.length : quoted); from++) {
+    const { words } = lines[from]!;
+    if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(lines[from + 1]?.words ?? ""))) return { from, guessed: false };
+    const to = attributionEnd(lines, from);
+    if (to >= 0) return { from, guessed: to + 1 !== quoted };
+    if (from === quoted - 1 && introduces(words)) return { from, guessed: false };
+  }
+  return { from: quoted, guessed: false };
+}
+
+/** Where the original conversation starts in plain text, attribution included, or -1. */
+export function originalIn(text: string) {
   const lines: (Line & { at: number })[] = [];
   let at = 0, gap = false;
   for (const raw of text.split("\n")) {
@@ -249,12 +277,22 @@ export function quoteAt(text: string) {
     gap = !words;
     at += raw.length + 1;
   }
-  return lines[quoteStart(lines, lines.findIndex(l => l.words.startsWith(">")))]?.at ?? -1;
+  const { from, guessed } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">")));
+  return { at: lines[from]?.at ?? -1, guessed };
 }
+export const quoteAt = (text: string) => originalIn(text).at;
 
-/** Where the quoted history starts in a draft's HTML, attribution included, or -1. */
-export function quoteAtHtml(html: string) {
+/** Where the original conversation starts in a draft's HTML, attribution included, or -1. */
+export function originalInHtml(html: string) {
   const { lines } = reading(html), block = html.search(/<blockquote\b/i);
-  const line = lines[quoteStart(lines, lines.findIndex(l => l.words.startsWith(">") || (block >= 0 && l.at >= block)))];
-  return !line ? block : block < 0 ? line.at : Math.min(line.at, block);
+  const { from, guessed } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">") || (block >= 0 && l.at >= block)));
+  const line = lines[from];
+  return { at: !line ? block : block < 0 ? line.at : Math.min(line.at, block), guessed };
+}
+export const quoteAtHtml = (html: string) => originalInHtml(html).at;
+
+/** A draft's HTML from `at` on. A cut inside preformatted text keeps it preformatted. */
+export function htmlFrom(html: string, at: number) {
+  const before = html.slice(0, at).toLowerCase();
+  return (before.lastIndexOf("<pre") > before.lastIndexOf("</pre") ? "<pre>" : "") + html.slice(at);
 }

@@ -2511,8 +2511,38 @@ test("Use alternative and Shorten never keep an own \"On …\" or \"Den …\" li
   }
 });
 
+test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
+  const chain = "<div>On Tue, Anna wrote:</div><div>Can you confirm?</div><div>On Mon, Bo wrote:</div><blockquote><div>Hi</div></blockquote>";
+  const quoted = "<blockquote><div>Can you pay?</div></blockquote>";
+  for (const [written, quote, kept, noted] of [
+    ["<div>I will pay 500 kr.</div>", chain, chain, "On Tue, Anna wrote:"],
+    ["<div>Den aftale vi skrev om er på plads:</div><div>Jeg betaler 500 kr. på mandag.</div>", "", "", ""],
+    ["<pre>On Monday I can pay 500 kr.\n\nOn Tue, Anna wrote:</pre>", quoted, "<pre>On Tue, Anna wrote:</pre>" + quoted, ""],
+  ]) {
+    const { composer, source, html, saved } = await phoneReply(quote, written);
+    await composer.suggest(source);
+    const alternative = composer.state.alternative;
+    composer.useAlternative();
+    assert.equal((await saved()).html, textToHtml(alternative) + (kept && "<div><br></div>" + kept), written);
+    if (noted) assert.ok(composer.state.notice.includes("“" + noted + "”"), "says what was kept");
+    else assert.equal(composer.state.notice, "");
+    composer.undoRewrite();
+    assert.equal((await saved()).html, html);
+  }
+});
+
 test("the quoted original starts at its own attribution, wrapped or not, in plain and formatted text", () => {
+  for (const own of ["Den aftale vi skrev om er på plads:\nJeg betaler 500 kr. på mandag.", "Den 5. maj skrev vi om aftalen:\nJeg betaler.",
+    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks"]) {
+    assert.equal(quoteAt(own), -1, own);
+    assert.equal(quoteAtHtml(textToHtml(own)), -1, own);
+  }
   const cases = [
+    [["Fine.", "On Tue, Anna wrote:", "Can you confirm?", "", "On Mon, Bo wrote:", "> Hi"], 1],
+    [["Fint.", "Den 2. jun. skrev Anna:", "Kan du bekræfte?", "Den 1. jun. skrev Bo:", "> Hej"], 1],
+    [["Fine.", "On Tue, 30 Dec 2026 at 10:00, Anna", "Andersen", "<anna@example.test> wrote:", "> Hi"], 1],
+    [["Fine.", "On Tue Anna wrote:", "Can you confirm?", "On Mon, Bo wrote:", "> Hi"], 1],
+    [["Fine.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
     [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:", "> Can you pay?"], 2],
     [["On Monday I can pay 500 kr.", "On Tue, Anna wrote:", "> Can you pay?"], 1],
     [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:"], 2],
