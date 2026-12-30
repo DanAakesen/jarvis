@@ -8,8 +8,9 @@ extension JarvisMailStore {
     public func composeNew(_ link: JarvisMailLink? = nil) {
         guard let adapter, allowCompose() else { return }
         let key = link.map { "mailto:\($0.to.joined(separator: ",")):\($0.subject)" } ?? "new"
-        if let next = unsent(key) ?? (link == nil ? Self.keptSlots.lazy.compactMap(unsent).first : nil) {
-            return composer = next
+        if let next = unsent(key) ?? (link == nil ? removedWork() : nil) {
+            present(next)
+            return
         }
         composer = watched(JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
                                               to: link?.to.joined(separator: ", ") ?? "",
@@ -17,35 +18,54 @@ extension JarvisMailStore {
                                               subject: link?.subject ?? "", body: link?.body ?? ""))
     }
 
-    /// Where Compose finds text whose Gmail draft was removed, once no other new message waits there.
-    private static let keptSlots = (1...5).map { "kept:\($0)" }
+    /// The latest text whose Gmail draft was removed, offered once no other new message waits.
+    private func removedWork() -> JarvisMailComposer? {
+        guard let adapter else { return nil }
+        for (key, record) in drafts?.all() ?? [] where record.accountId == accountId && record.isRemoved == true {
+            if let kept = held(name(of: key)), kept.isDirty { return kept }
+            return watched(JarvisMailComposer(key: key, record: record, adapter: adapter, drafts: drafts))
+        }
+        return nil
+    }
 
-    private func unsent(_ key: String) -> JarvisMailComposer? {
-        if let held = heldComposers[key], held.isDirty { return held }
-        guard let adapter, let record = storedDraft(key), record.isUnsaved else { return nil }
-        return watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
+    /// Only this account's composes are ever handed back.
+    private func held(_ name: String) -> JarvisMailComposer? {
+        heldComposers[name].flatMap { $0.accountId == accountId ? $0 : nil }
+    }
+
+    private func unsent(_ name: String) -> JarvisMailComposer? {
+        if let kept = held(name), kept.isDirty { return kept }
+        guard let adapter, let record = storedDraft(name), record.isUnsaved else { return nil }
+        return watched(JarvisMailComposer(key: storageKey(name), record: record, adapter: adapter, drafts: drafts))
+    }
+
+    /// Shows a compose and reads its Gmail draft to catch up, which keeps text only the iPhone has.
+    @discardableResult
+    private func present(_ next: JarvisMailComposer) -> Task<Bool, Never>? {
+        next.isClosed = false
+        composer = next
+        guard next.draftId != nil, !isOffline || !next.hasContent else { return nil }
+        return Task { await next.load() }
     }
 
     private func watched(_ composer: JarvisMailComposer) -> JarvisMailComposer {
-        composer.onRemoved = { [weak self] removed, draftId in self?.draftRemoved(removed, draftId) }
+        let run = generation
+        composer.onRemoved = { [weak self] removed, draftId in self?.draftRemoved(removed, draftId, run: run) }
         return composer
     }
 
     /// Gmail no longer has a draft this iPhone had open. Typed text is kept here; nothing puts it back by itself.
-    private func draftRemoved(_ removed: JarvisMailComposer, _ draftId: String) {
+    private func draftRemoved(_ removed: JarvisMailComposer, _ draftId: String, run: UUID) {
+        // A late answer after the account changed or signed out touches nothing here: its text is already kept under
+        // the account it was written for.
+        guard run == generation, removed.accountId == accountId else { return }
         heldComposers = heldComposers.filter { $0.value !== removed }
         if !removed.isRemoved {
             if composer === removed { composer = nil }
-            show("That draft was removed in Gmail.")
-        } else if let slot = Self.keptSlots.first(where: {
-            heldComposers[$0]?.isDirty != true && storedDraft($0)?.isUnsaved != true
-        }) {
-            heldComposers[slot] = removed
-            removed.move(to: storageKey(slot))
-            if composer !== removed { show("Removed in Gmail. Your text is kept under Compose.", duration: 5) }
+            show("That draft was removed or sent in Gmail.")
         } else {
             heldComposers[heldKey(removed)] = removed
-            if composer == nil { composer = removed }
+            if composer !== removed { show("Removed or sent in Gmail. Your text is kept under Compose.", duration: 5) }
         }
         forgetDraft(draftId)
     }
@@ -55,8 +75,8 @@ extension JarvisMailStore {
         guard let adapter, allowCompose() else { return }
         let key = "\(mode.rawValue):\(message.messageId)"
         let next: JarvisMailComposer
-        if let held = heldComposers[key] {
-            next = held
+        if let kept = held(key) {
+            next = kept
         } else if let record = storedDraft(key) {
             next = watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
         } else {
@@ -74,15 +94,14 @@ extension JarvisMailStore {
             _ = watched(next)
         }
         heldComposers[key] = next
-        composer = next
-        next.isClosed = false
+        let read = present(next)
         // Reply all and Forward need the server's recipients and copied content before Dan can check them.
         if mode != .reply && next.draftId == nil { Task { await next.save(force: true) } }
         if suggest { Task { await next.suggest() } }
-        if next.draftId != nil && next.canReload {
+        if let read {
             let run = generation
             Task {
-                await next.load()
+                _ = await read.value
                 // Its draft was discarded in Gmail and nothing unsaved is left: Reply starts afresh.
                 if next.draftId == nil && !next.isRemoved && !next.isClosed && run == generation {
                     reply(mode, to: message)
@@ -110,8 +129,8 @@ extension JarvisMailStore {
         guard let adapter, allowCompose() else { return }
         let key = "draft:\(draftId)"
         let next: JarvisMailComposer
-        if let held = heldComposers[key] {
-            next = held
+        if let kept = held(key) {
+            next = kept
         } else if let record = storedDraft(key), record.isUnsaved {
             next = watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
         } else {
@@ -119,8 +138,7 @@ extension JarvisMailStore {
                                               draftId: draftId))
         }
         heldComposers[key] = next
-        composer = next
-        if next.canReload { Task { await next.load() } }
+        present(next)
     }
 
     /// Only Gmail's drafts list says which saved draft a message is.
@@ -162,10 +180,11 @@ extension JarvisMailStore {
         heldComposers[heldKey(current)] = current
         let wrote = current.isDirty
         let hadDraft = current.draftId != nil
+        let run = generation
         Task {
             let saved = await current.save()
-            // Removed elsewhere while saving: that already said what happened.
-            if hadDraft && current.draftId == nil { return }
+            // Another account since, or removed elsewhere while saving, which already said what happened.
+            if run != generation || hadDraft && current.draftId == nil { return }
             // A saved draft changes Drafts and its conversation.
             if current.draftId != nil { markListsStale() }
             if wrote { show(saved ? "Draft saved" : "Draft kept on this iPhone") }
@@ -174,8 +193,30 @@ extension JarvisMailStore {
 
     /// Saves what is only on this iPhone, after launch and reconnect.
     func flushDrafts() async {
-        for held in heldComposers.values where held !== composer && held.isDirty {
-            if await held.save() { markListsStale() }
+        let run = generation
+        for waiting in heldComposers.values where waiting !== composer && waiting.isDirty {
+            if await waiting.save() && run == generation { markListsStale() }
+        }
+        await findRemovedDrafts()
+    }
+
+    /// Text left unsaved before a restart can belong to a draft Gmail no longer has, which no list offers again.
+    private func findRemovedDrafts() async {
+        guard let adapter, !isOffline else { return }
+        let run = generation
+        for (key, record) in drafts?.all() ?? [] where record.accountId == accountId && record.isUnsaved {
+            let name = name(of: key)
+            guard let draftId = record.draftId, heldComposers[name] == nil, composer?.key != key else { continue }
+            do {
+                _ = try await adapter.getDraft(draftId)
+            } catch {
+                // Dan may have opened it while Gmail answered.
+                if run == generation, JarvisMailComposer.isGone(error), heldComposers[name] == nil,
+                   composer?.key != key, let latest = drafts?.load(key), latest.draftId == draftId {
+                    watched(JarvisMailComposer(key: key, record: latest, adapter: adapter, drafts: drafts)).loseDraft()
+                }
+            }
+            guard run == generation else { return }
         }
     }
 
@@ -191,8 +232,12 @@ extension JarvisMailStore {
         "\(accountId ?? "")/\(key)"
     }
 
+    private func name(of storageKey: String) -> String {
+        String(storageKey.drop { $0 != "/" }.dropFirst())
+    }
+
     private func heldKey(_ composer: JarvisMailComposer) -> String {
-        String(composer.key.drop { $0 != "/" }.dropFirst())
+        name(of: composer.key)
     }
 
     private func storedDraft(_ key: String) -> JarvisMailDraftRecord? {
@@ -221,7 +266,7 @@ extension JarvisMailStore {
                 current.error = "Choose who it goes to, then review again."
             } else if JarvisMailComposer.isGone(failure) {
                 current.loseDraft()
-                if !current.isRemoved { show("Not sent. That draft was removed in Gmail.", duration: 8) }
+                if !current.isRemoved { show("Not sent. That draft was removed or sent in Gmail.", duration: 8) }
             } else if failure.code == .conflict {
                 await current.load()
                 if current.draftId != nil { current.error = "The draft changed. Review it again." }

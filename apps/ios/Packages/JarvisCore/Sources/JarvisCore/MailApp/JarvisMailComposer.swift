@@ -11,7 +11,7 @@ import Observation
     }
 
     public nonisolated let id = UUID()
-    public private(set) var key: String
+    public let key: String
     public let mode: JarvisMailDraftMode
     public let threadId: String?
     public let messageId: String?
@@ -41,21 +41,31 @@ import Observation
     /// Dan put its sheet away, so nothing brings it back.
     @ObservationIgnored var isClosed = false
 
-    static let removedNote = "Removed in Gmail. Your text is kept on this iPhone."
+    static let changedNote = "Also changed in Gmail. Your text is kept on this iPhone."
+
+    private var removedNote: String {
+        let files = lostFiles.isEmpty ? "" : ", without \(lostFiles.joined(separator: ", "))"
+        return "Removed or sent in Gmail. Your text is kept on this iPhone\(files)."
+    }
 
     @ObservationIgnored private let adapter: any JarvisMailAdapter
     @ObservationIgnored private let drafts: (any JarvisMailDraftKeeping)?
-    /// What the Gmail draft holds.
+    /// What the Gmail draft holds, as read or written since this compose was opened.
     @ObservationIgnored private var saved: Fields?
+    /// What it held when this iPhone last read or wrote it, before a restart.
+    @ObservationIgnored private var restored: Fields?
     @ObservationIgnored private var touched: Set<String> = []
     @ObservationIgnored private var isApplying = false
+    /// The one read or write of the Gmail draft under way.
     @ObservationIgnored private var saving: Task<Bool, Never>?
     /// A create whose answer was lost is repeated with its own key before anything else.
     @ObservationIgnored private var pendingCreate: (key: String, input: JarvisMailDraftCreate, sent: Fields)?
     @ObservationIgnored private var reviewed: (draftId: String, revision: String, fields: Fields)?
     @ObservationIgnored private var isDiscarded = false
-    /// Restored with everything already in its Gmail draft, and not typed in since: Gmail's text wins.
-    @ObservationIgnored private var restoredSaved = false
+    @ObservationIgnored private var isConflicted = false
+    @ObservationIgnored private var lostFiles: [String] = []
+    /// Review has said what it would replace or leave behind.
+    @ObservationIgnored private var isWarned = false
 
     init(key: String, mode: JarvisMailDraftMode, adapter: any JarvisMailAdapter,
          drafts: (any JarvisMailDraftKeeping)?, threadId: String? = nil, messageId: String? = nil,
@@ -84,9 +94,13 @@ import Observation
                   to: record.to, cc: record.cc, subject: record.subject, body: record.body, draftId: record.draftId)
         revision = record.revision
         touched = record.touched
-        restoredSaved = !record.isUnsaved
+        // A record from before Gmail's text was kept says what it held only when nothing was unsaved.
+        restored = record.base ?? (record.isUnsaved || record.draftId == nil ? nil : JarvisMailDraftText(
+            to: record.to, cc: record.cc, subject: record.subject, body: record.body))
+        isConflicted = record.isConflicted == true
+        lostFiles = record.lostFiles ?? []
         isRemoved = record.isRemoved == true
-        if isRemoved { error = Self.removedNote }
+        error = holdNote
     }
 
     public var title: String {
@@ -103,16 +117,21 @@ import Observation
 
     public var hasContent: Bool {
         !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-            || ["to", "cc", "subject"].contains { touched.contains($0) && !value($0).isEmpty }
+            || ["to", "cc", "subject"].contains { touched.contains($0) && !fields[$0].isEmpty }
     }
-
-    /// Reading the Gmail draft again cannot touch unsaved typing: nothing was typed, or all of it is saved.
-    var canReload: Bool { touched.isEmpty || restoredSaved || !isDirty }
 
     public var isDirty: Bool {
         guard let saved else { return hasContent || draftId != nil }
         return !saved.matches(fields)
     }
+
+    /// Fields holding text the Gmail draft does not.
+    private var unsavedFields: Set<String> {
+        guard let base = saved ?? restored else { return touched }
+        return Set(Fields.names.filter { !fields.same($0, as: base) })
+    }
+
+    var accountId: String { adapter.accountId }
 
     public var canReview: Bool {
         guard uploading == 0, let recipients = JarvisMailFormat.addresses(to), !recipients.isEmpty,
@@ -120,8 +139,11 @@ import Observation
         return !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward). Autosave never puts
-    /// a removed draft back in Gmail; reviewing or attaching does.
+    /// Why typing is not written to Gmail by itself.
+    private var holdNote: String? { isRemoved ? removedNote : isConflicted ? Self.changedNote : nil }
+
+    /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward). Autosave never
+    /// writes over Gmail's newer text or brings a removed draft back; reviewing or attaching does.
     @discardableResult
     public func save(force: Bool = false) async -> Bool {
         await save(force: force, isExplicit: false)
@@ -131,32 +153,47 @@ import Observation
         while let running = saving { _ = await running.value }
         guard !isDiscarded else { return false }
         persist()
-        guard !isRemoved || isExplicit else { return false }
-        guard (force && draftId == nil) || isDirty || pendingCreate != nil else { return draftId != nil }
+        guard (force && draftId == nil) || isDirty || pendingCreate != nil else {
+            isConflicted = false
+            return draftId != nil
+        }
         if draftId != nil && saved == nil {
             guard await load() else { return false }
-            guard isDirty else { return true }
+            return await save(force: force, isExplicit: isExplicit)
         }
-        let task = Task { await performSave() }
+        if !isExplicit, let note = holdNote {
+            saveState = .failed(note)
+            return false
+        }
+        return await exclusively { await self.performSave() }
+    }
+
+    private func exclusively(_ work: @escaping @MainActor () async -> Bool) async -> Bool {
+        let task = Task {
+            defer { saving = nil }
+            return await work()
+        }
         saving = task
         return await task.value
     }
 
-    /// Reads the Gmail draft this compose was opened from.
+    /// Reads the Gmail draft, keeping what only this iPhone has.
     @discardableResult
     public func load() async -> Bool {
+        while let running = saving { _ = await running.value }
+        guard draftId != nil else { return false }
+        return await exclusively { await self.read() }
+    }
+
+    private func read() async -> Bool {
         guard let draftId else { return false }
+        let before = fields, unsaved = unsavedFields
         do {
             let draft = try await adapter.getDraft(draftId)
-            let local = fields
-            let keepsLocal = !touched.isEmpty && !restoredSaved
-            revision = draft.revision
-            saved = Fields(draft)
-            attachments = draft.attachments
-            needsRecipients = draft.recipientReviewRequired == true
-            apply(keepsLocal ? local : Fields(draft))
-            saveState = .saved
-            error = nil
+            merge(draft, unsaved: unsaved, before: before)
+            error = holdNote
+            saveState = holdNote.map { .failed($0) } ?? (isDirty ? .idle : .saved)
+            persist()
             return true
         } catch {
             if Self.isGone(error) {
@@ -169,6 +206,31 @@ import Observation
         }
     }
 
+    /// Takes Gmail's draft without giving up text only this iPhone has: a field keeps it when it was unsaved, or typed
+    /// while Gmail answered. Where Gmail's text moved too, nothing is written until Dan reviews.
+    private func merge(_ draft: JarvisMailDraft, unsaved: Set<String>, before: Fields) {
+        let base = saved ?? restored
+        let server = Fields(draft), local = fields
+        var next = server
+        var isBoth = false
+        for name in Fields.names where unsaved.contains(name) || !local.same(name, as: before) {
+            next[name] = local[name]
+            // A draft never read on this iPhone has nothing to lose where Gmail's field is empty.
+            let moved = base.map { !server.same(name, as: $0) }
+                ?? (revision == nil ? !server[name].isEmpty : draft.revision != revision)
+            if moved && !local.same(name, as: server) { isBoth = true }
+        }
+        if draft.revision != revision { step = .edit }
+        revision = draft.revision
+        apply(next)
+        saved = server
+        restored = nil
+        attachments = draft.attachments
+        needsRecipients = draft.recipientReviewRequired == true
+        if isBoth { isWarned = false }
+        isConflicted = isBoth || isConflicted && isDirty
+    }
+
     /// The service's answer for a draft Gmail no longer has; an outage is never this.
     static func isGone(_ error: any Error) -> Bool {
         guard let failure = error as? JarvisMailError else { return false }
@@ -179,8 +241,10 @@ import Observation
     /// with none, nothing is kept.
     func loseDraft() {
         guard let gone = draftId else { return }
-        let typed = !touched.isEmpty && !restoredSaved
-        let hasEdits = (saved.map { !$0.matches(fields) } ?? typed) && hasContent
+        let hasEdits = !unsavedFields.isEmpty && hasContent
+        let files = attachments.map(\.name)
+        restored = nil
+        isConflicted = false
         draftId = nil
         revision = nil
         saved = nil
@@ -191,9 +255,12 @@ import Observation
         saveState = .idle
         if hasEdits {
             isRemoved = true
+            lostFiles = files
+            isWarned = false
             // A draft made from this later must hold what is on screen.
-            touched.formUnion(["to", "cc", "subject", "body"])
-            error = Self.removedNote
+            touched.formUnion(Fields.names)
+            error = removedNote
+            saveState = .failed(removedNote)
             persist()
         } else {
             error = nil
@@ -202,15 +269,7 @@ import Observation
         onRemoved?(self, gone)
     }
 
-    /// Keeps the text under another key, so it can be opened again.
-    func move(to newKey: String) {
-        drafts?.remove(key)
-        key = newKey
-        persist()
-    }
-
     private func performSave() async -> Bool {
-        defer { saving = nil }
         saveState = .saving
         do {
             if draftId == nil {
@@ -235,15 +294,15 @@ import Observation
             loseDraft()
             return false
         } catch let failure as JarvisMailError where failure.code == .conflict && draftId != nil {
-            // Changed somewhere else: take its revision, keep what is typed here, and ask for a new review.
+            // Changed somewhere else: take what Gmail has, keep what is typed here, and ask for a new review.
+            let unsaved = unsavedFields, before = fields
             if let draftId, let latest = try? await adapter.getDraft(draftId) {
-                revision = latest.revision
-                saved = Fields(latest)
-                attachments = latest.attachments
+                merge(latest, unsaved: unsaved, before: before)
                 step = .edit
-                error = "This draft also changed somewhere else. Read it before sending."
+                error = isConflicted ? Self.changedNote
+                    : "This draft also changed somewhere else. Read it before sending."
             }
-            saveState = .failed("Changed elsewhere")
+            saveState = .failed(isConflicted ? Self.changedNote : "Changed elsewhere")
         } catch {
             if (error as? JarvisMailError)?.outcomeUnknown != true { pendingCreate = nil }
             saveState = .failed(JarvisMailStore.message(error))
@@ -259,14 +318,35 @@ import Observation
         }
         uploading += 1
         defer { uploading -= 1 }
-        guard await save(force: true, isExplicit: true) else { return }
-        do {
-            let attachment = try await adapter.upload(JarvisMailUpload(name: name, mimeType: mimeType, data: data),
-                                                      key: JarvisMailKey.new())
-            try await replaceAttachments { $0.map { .existing($0.id) } + [.upload(attachment.id)] }
-        } catch {
-            if Self.isGone(error) { loseDraft() } else { self.error = JarvisMailStore.message(error) }
+        let hadDraft = draftId != nil
+        if hadDraft && saved == nil { await load() }
+        if isConflicted {
+            error = "Also changed in Gmail. Review first, then attach."
+            return
         }
+        // Removed elsewhere just now: say so rather than bring the draft back.
+        if !(hadDraft && draftId == nil), await save(force: true, isExplicit: true) {
+            do {
+                let attachment = try await adapter.upload(
+                    JarvisMailUpload(name: name, mimeType: mimeType, data: data), key: JarvisMailKey.new())
+                try await replaceAttachments { $0.map { .existing($0.id) } + [.upload(attachment.id)] }
+                return
+            } catch {
+                guard Self.isGone(error) else { return self.error = JarvisMailStore.message(error) }
+                loseDraft()
+            }
+        }
+        if hadDraft && draftId == nil { leftBehind(name) }
+    }
+
+    /// A file that did not go along with a removed draft.
+    private func leftBehind(_ file: String) {
+        guard isRemoved, !lostFiles.contains(file) else { return }
+        lostFiles.append(file)
+        isWarned = false
+        error = removedNote
+        saveState = .failed(removedNote)
+        persist()
     }
 
     public func remove(_ attachment: JarvisMailAttachment) async {
@@ -284,23 +364,41 @@ import Observation
     ) async throws {
         while let running = saving { _ = await running.value }
         guard let draftId, let revision else { return }
-        let sent = fields
+        let sent = fields, unsaved = unsavedFields
         let draft = try await adapter.patchDraft(draftId, revision: revision,
                                                  JarvisMailDraftPatch(attachments: make(attachments)),
                                                  key: JarvisMailKey.new())
         step = .edit
-        adopt(draft, sent: sent, isNew: false)
+        // Only the files were written, so unsaved text stays.
+        merge(draft, unsaved: unsaved, before: sent)
         persist()
+    }
+
+    /// What the first Review must say before anything is written or shown as ready.
+    private var warning: String? {
+        if isConflicted { return "Press Review again to replace Gmail's newer text with this." }
+        let missing = lostFiles.filter { name in !attachments.contains { $0.name == name } }
+        return missing.isEmpty ? nil : "Press Review again to send without \(missing.joined(separator: ", "))."
     }
 
     @discardableResult
     public func review() async -> Bool {
         guard canReview else { return false }
+        if draftId != nil && saved == nil {
+            guard await load(), canReview else { return false }
+        }
+        if let warning, !isWarned {
+            isWarned = true
+            error = warning
+            return false
+        }
         guard await save(force: false, isExplicit: true), !isDirty, let draftId, let revision else { return false }
         guard !needsRecipients else {
             error = "Choose who it goes to, then review again."
             return false
         }
+        lostFiles = []
+        persist()
         reviewed = (draftId, revision, fields)
         step = .review
         return true
@@ -370,8 +468,10 @@ import Observation
         drafts.save(JarvisMailDraftRecord(
             accountId: adapter.accountId, mode: mode, threadId: threadId, messageId: messageId,
             sourceRevision: sourceRevision, quote: quote, to: to, cc: cc, subject: subject, body: body,
-            draftId: draftId, revision: revision, touched: touched, isUnsaved: isDirty,
-            isRemoved: isRemoved ? true : nil
+            draftId: draftId, revision: revision, touched: touched,
+            isUnsaved: draftId == nil ? isDirty : !unsavedFields.isEmpty,
+            isRemoved: isRemoved ? true : nil, base: saved ?? restored,
+            isConflicted: isConflicted ? true : nil, lostFiles: lostFiles.isEmpty ? nil : lostFiles
         ), key: key)
     }
 
@@ -383,22 +483,12 @@ import Observation
 
     private func edited(_ field: String, _ changed: Bool) {
         guard changed, !isApplying else { return }
-        restoredSaved = false
         touched.insert(field)
         error = nil
         if saveState == .saved { saveState = .idle }
     }
 
     private var fields: Fields { Fields(to: to, cc: cc, subject: subject, body: body) }
-
-    private func value(_ field: String) -> String {
-        switch field {
-        case "to": to
-        case "cc": cc
-        case "subject": subject
-        default: body
-        }
-    }
 
     private func createInput() throws -> JarvisMailDraftCreate {
         var input = JarvisMailDraftCreate(mode: mode, threadId: threadId, messageId: messageId)
@@ -426,6 +516,7 @@ import Observation
         draftId = draft.draftId
         revision = draft.revision
         isRemoved = false
+        isConflicted = false
         let server = Fields(draft)
         var next = fields
         if to == sent.to && !Fields.sameAddresses(to, server.to) { next.to = server.to }
@@ -438,6 +529,7 @@ import Observation
         }
         apply(next)
         saved = server
+        restored = nil
         attachments = draft.attachments
         needsRecipients = draft.recipientReviewRequired == true
     }
@@ -458,32 +550,47 @@ import Observation
 
     private struct InvalidAddress: Error {}
 
-    private struct Fields: Equatable {
-        var to: String
-        var cc: String
-        var subject: String
-        var body: String
+    private typealias Fields = JarvisMailDraftText
+}
 
-        init(to: String, cc: String, subject: String, body: String) {
-            self.to = to
-            self.cc = cc
-            self.subject = subject
-            self.body = body
-        }
+private extension JarvisMailDraftText {
+    static let names = ["to", "cc", "subject", "body"]
 
-        init(_ draft: JarvisMailDraft) {
-            self.init(to: JarvisMailFormat.addressText(draft.to), cc: JarvisMailFormat.addressText(draft.cc),
-                      subject: draft.subject, body: draft.text)
-        }
+    init(_ draft: JarvisMailDraft) {
+        self.init(to: JarvisMailFormat.addressText(draft.to), cc: JarvisMailFormat.addressText(draft.cc),
+                  subject: draft.subject, body: draft.text)
+    }
 
-        func matches(_ other: Fields) -> Bool {
-            Self.sameAddresses(to, other.to) && Self.sameAddresses(cc, other.cc)
-                && subject == other.subject && body == other.body
+    subscript(name: String) -> String {
+        get {
+            switch name {
+            case "to": to
+            case "cc": cc
+            case "subject": subject
+            default: body
+            }
         }
+        set {
+            switch name {
+            case "to": to = newValue
+            case "cc": cc = newValue
+            case "subject": subject = newValue
+            default: body = newValue
+            }
+        }
+    }
 
-        static func sameAddresses(_ first: String, _ second: String) -> Bool {
-            let parsed = { (text: String) in JarvisMailFormat.addresses(text)?.map { $0.email.lowercased() } }
-            return parsed(first).flatMap { one in parsed(second).map { one == $0 } } ?? (first == second)
-        }
+    /// Addresses compare as addresses: Gmail writes them its own way.
+    func same(_ name: String, as other: Self) -> Bool {
+        name == "to" || name == "cc" ? Self.sameAddresses(self[name], other[name]) : self[name] == other[name]
+    }
+
+    func matches(_ other: Self) -> Bool {
+        Self.names.allSatisfy { same($0, as: other) }
+    }
+
+    static func sameAddresses(_ first: String, _ second: String) -> Bool {
+        let parsed = { (text: String) in JarvisMailFormat.addresses(text)?.map { $0.email.lowercased() } }
+        return parsed(first).flatMap { one in parsed(second).map { one == $0 } } ?? (first == second)
     }
 }

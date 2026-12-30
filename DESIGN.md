@@ -81,7 +81,9 @@ A conversation opens over the list and follows a swipe from the left edge back. 
 
 Compose, reply and forward open a full sheet that saves to Gmail drafts. **Review and send** shows exactly what will be sent; Send shows a countdown with Undo. An unconfirmed send is named as unconfirmed, with Retry (same request, never a duplicate) or Check. Offline, saved mail stays readable and changes are refused with a short explanation.
 
-A draft discarded or sent in another mail app leaves Drafts and its conversation on return or sync; an open one says it was removed, and a failed read is an error, never an empty folder. Nothing puts it back by itself. Text typed on the iPhone but not yet in Gmail is kept and opens under Compose (after any unsent new message); it becomes a draft again only when Dan reviews it or attaches a file.
+A draft discarded or sent in another mail app leaves Drafts and its conversation on return or sync; an open one says so, and a failed read is an error, never an empty folder. Nothing puts it back by itself. Text typed on the iPhone but not yet in Gmail is kept, also across a restart, and opens under Compose (after any unsent new message); files that went with the draft are named, and Review asks once before going on without them. It becomes a draft again only when Dan reviews it or attaches a file. Kept text belongs to the mail account it was written in and never shows in another.
+
+Reopening a draft follows Gmail: only text typed on the iPhone and not yet saved there is kept. Where Gmail changed the same field, the iPhone keeps Dan's text, says so and writes nothing by itself; the second press of Review replaces Gmail's.
 
 ## Gate, first run and notifications (iPhone)
 
