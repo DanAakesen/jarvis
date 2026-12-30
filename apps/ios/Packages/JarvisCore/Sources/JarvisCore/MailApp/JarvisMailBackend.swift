@@ -86,6 +86,14 @@ public struct JarvisMailCacheSnapshots: JarvisMailSnapshotKeeping {
     }
 }
 
+/// The text of a compose, here or in its Gmail draft.
+public struct JarvisMailDraftText: Codable, Equatable, Sendable {
+    public var to: String
+    public var cc: String
+    public var subject: String
+    public var body: String
+}
+
 /// An unsent compose, kept on the phone until it is sent.
 public struct JarvisMailDraftRecord: Codable, Equatable, Sendable {
     public var accountId: String
@@ -106,12 +114,20 @@ public struct JarvisMailDraftRecord: Codable, Equatable, Sendable {
     public var isUnsaved: Bool
     /// Its Gmail draft was removed elsewhere: kept here only, until Dan reviews it to send.
     public var isRemoved: Bool?
+    /// What the Gmail draft held when this iPhone last read or wrote it.
+    public var base: JarvisMailDraftText?
+    /// Gmail's text moved where this iPhone's did too: nothing is written until Dan reviews.
+    public var isConflicted: Bool?
+    /// Files that went with a removed Gmail draft.
+    public var lostFiles: [String]?
 }
 
 public protocol JarvisMailDraftKeeping: Sendable {
     func load(_ key: String) -> JarvisMailDraftRecord?
     func save(_ record: JarvisMailDraftRecord, key: String)
     func remove(_ key: String)
+    /// Every kept compose with its key, the latest written first.
+    func all() -> [(key: String, record: JarvisMailDraftRecord)]
 }
 
 /// Unsent text in the app's protected, account-bound draft store.
@@ -134,5 +150,9 @@ public struct JarvisMailDraftFiles: JarvisMailDraftKeeping {
 
     public func remove(_ key: String) {
         store.remove(.mail, key: key)
+    }
+
+    public func all() -> [(key: String, record: JarvisMailDraftRecord)] {
+        store.all(.mail).compactMap { entry in entry.body(JarvisMailDraftRecord.self).map { (entry.key, $0) } }
     }
 }
