@@ -215,8 +215,9 @@ public struct JarvisOpeningRun: Equatable, Sendable {
     }
 
     /// A deep link or notification opens something other than Home; the opening ends once authentication has passed.
+    /// An opening already ending keeps its plan: the gate and the shell open the link, not this.
     public mutating func routeAway(at date: Date) {
-        if routedAt == nil { routedAt = date }
+        if ended == nil, routedAt == nil { routedAt = date }
     }
 
     public mutating func end(_ ending: Ending, at date: Date) {

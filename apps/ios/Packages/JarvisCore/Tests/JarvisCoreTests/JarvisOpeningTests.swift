@@ -239,6 +239,31 @@ final class JarvisOpeningTests: XCTestCase {
         XCTAssertEqual(routed.plan(motion).finish!, 1.2, accuracy: 0.001)
     }
 
+    func testARouteAndASkipNeverChangeEachOthersPlanInEitherOrder() {
+        for timing in [motion, JarvisOpeningTiming.make(motionScale: 1.1, reduceMotion: true)] {
+            // A skip just before the eight-second bound, and one during Ready, then the link.
+            var late = unlocked()
+            late.end(.skipped, at: at(8.45))
+            XCTAssertEqual(late.plan(timing).finish!, 8.5, accuracy: 0.001)
+            var ready = unlocked()
+            answer(&ready, at: 1, timing: timing)
+            let tap = ready.plan(timing).ready! + 0.3
+            ready.end(.skipped, at: at(tap))
+            for (skipped, link) in [(late, 8.475), (ready, tap + 0.05)] {
+                var run = skipped
+                run.routeAway(at: at(link))
+                XCTAssertEqual(run.plan(timing), skipped.plan(timing))
+                XCTAssertEqual(run.frame(at: at(link), timing: timing), skipped.frame(at: at(link), timing: timing))
+            }
+
+            var routed = unlocked()
+            routed.routeAway(at: at(8.45))
+            let plan = routed.plan(timing)
+            routed.end(.skipped, at: at(8.475))
+            XCTAssertEqual(routed.plan(timing), plan)
+        }
+    }
+
     func testMotionSettingScalesTheClockAndReduceMotionUsesStillTimings() {
         XCTAssertEqual(motion.factor, 1, accuracy: 0.001)
         XCTAssertGreaterThan(JarvisOpeningTiming.make(motionScale: 0.6, reduceMotion: false).factor, 1.4)
