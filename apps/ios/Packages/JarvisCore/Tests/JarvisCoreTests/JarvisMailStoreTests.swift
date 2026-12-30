@@ -1004,7 +1004,8 @@ final class JarvisMailStoreTests: XCTestCase {
         try await waits("still told") { composer.error?.hasPrefix("Also changed in Gmail") == true }
         saved = await composer.save()
         XCTAssertFalse(saved)
-        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8),
+                              choice: composer.attachChoice())
         XCTAssertEqual(composer.error, "Also changed in Gmail. Review first, then attach.")
         var text = await gmail.draftText(firstDraft)
         XCTAssertEqual(text, "Gmail body")
@@ -1157,7 +1158,8 @@ final class JarvisMailStoreTests: XCTestCase {
         let composer = try XCTUnwrap(store.composer)
         try await untilDraftCallWaits(gmail)
         let attaching = Task {
-            await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+            await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8),
+                                  choice: composer.attachChoice())
         }
         try await Task.sleep(for: .milliseconds(20))
         await gmail.releaseDrafts()
@@ -1196,10 +1198,45 @@ final class JarvisMailStoreTests: XCTestCase {
         await gmail.discardDraft(firstDraft)
         let saved = await composer.save()
         XCTAssertFalse(saved)
-        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8),
+                              choice: composer.attachChoice())
         let created = await gmail.createdDrafts
         XCTAssertEqual(created, 1)
         XCTAssertNotNil(composer.draftId)
+    }
+
+    /// A picker or a loading photo keeps what the editor showed when it opened (#2966).
+    func testAPickerOpenWhileTheDraftIsRemovedRecreatesNothing() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        let composer = try await loaded(store, firstDraft)
+        composer.body = "Mine"
+        let choice = composer.attachChoice()
+        await gmail.discardDraft(firstDraft)
+        let saved = await composer.save()
+        XCTAssertFalse(saved)
+        await composer.attach(name: "photo.jpg", mimeType: "image/jpeg", data: Data("x".utf8), choice: choice)
+        var created = await gmail.createdDrafts
+        XCTAssertEqual(created, 0)
+        XCTAssertEqual(composer.error,
+                       "Removed or sent in Gmail. Your text is kept on this iPhone, without photo.jpg.")
+        var reviewed = await composer.review()
+        XCTAssertFalse(reviewed)
+        reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        created = await gmail.createdDrafts
+        XCTAssertEqual(created, 1)
+    }
+
+    func testAPickedFileNeverGoesToAnotherCompose() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        let first = try await loaded(store, firstDraft)
+        let choice = first.attachChoice()
+        store.closeComposer()
+        let second = try await loaded(store, secondDraft)
+        await second.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8), choice: choice)
+        XCTAssertNil(second.error, "nothing was tried")
+        let created = await gmail.createdDrafts
+        XCTAssertEqual(created, 0)
     }
 
     func testAttachThatWaitsIntoARemovalRecreatesNothing() async throws {
@@ -1211,7 +1248,8 @@ final class JarvisMailStoreTests: XCTestCase {
         try await untilDraftCallWaits(gmail)
         await gmail.discardDraft(firstDraft)
         let attaching = Task {
-            await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+            await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8),
+                                  choice: composer.attachChoice())
         }
         try await Task.sleep(for: .milliseconds(20))
         await gmail.releaseDrafts()
@@ -1234,7 +1272,8 @@ final class JarvisMailStoreTests: XCTestCase {
         again.composeNew()
         let composer = try XCTUnwrap(again.composer)
         XCTAssertEqual(composer.error, "Removed or sent in Gmail. Your text is kept on this iPhone, without plan.pdf.")
-        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8),
+                              choice: composer.attachChoice())
         XCTAssertEqual(composer.error, "Removed or sent in Gmail. Review first, then attach.")
         var reviewed = await composer.review()
         XCTAssertFalse(reviewed)

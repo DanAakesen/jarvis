@@ -23,6 +23,7 @@ struct JarvisMailComposeSheet: View {
     @State private var showsPhotos = false
     @State private var showsFiles = false
     @State private var photo: PhotosPickerItem?
+    @State private var choice: JarvisMailAttachChoice?
 
     private struct Typed: Equatable {
         let to, cc, subject, body: String
@@ -35,7 +36,7 @@ struct JarvisMailComposeSheet: View {
                 JarvisMailComposeReview(store: store, composer: composer)
             } else {
                 JarvisMailComposeEditor(store: store, composer: composer,
-                                        showsPhotos: $showsPhotos, showsFiles: $showsFiles)
+                                        showsPhotos: opening($showsPhotos), showsFiles: opening($showsFiles))
             }
         }
         .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
@@ -45,26 +46,35 @@ struct JarvisMailComposeSheet: View {
         }
         .photosPicker(isPresented: $showsPhotos, selection: $photo, matching: .images)
         .onChange(of: photo) { _, item in
-            guard let item else { return }
+            guard let item, let choice else { return }
             photo = nil
-            Task { await attach(item) }
+            Task { await attach(item, choice: choice) }
         }
         .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.item]) { result in
-            if case .success(let url) = result { Task { await attach(url) } }
+            if case .success(let url) = result, let choice { Task { await attach(url, choice: choice) } }
         }
     }
 
-    private func attach(_ item: PhotosPickerItem) async {
+    /// Opening a picker notes what the editor shows: the picker, then a loading photo, can outlast the draft.
+    private func opening(_ picker: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { picker.wrappedValue }, set: { shows in
+            if shows { choice = composer.attachChoice() }
+            picker.wrappedValue = shows
+        })
+    }
+
+    private func attach(_ item: PhotosPickerItem, choice: JarvisMailAttachChoice) async {
         let type = item.supportedContentTypes.first { $0.preferredMIMEType != nil } ?? .jpeg
         guard let data = try? await item.loadTransferable(type: Data.self) else {
             composer.error = "The photo could not be read. Nothing was attached."
             return
         }
         let name = "Photo." + (type.preferredFilenameExtension ?? "jpg")
-        await composer.attach(name: name, mimeType: type.preferredMIMEType ?? "image/jpeg", data: data)
+        await composer.attach(name: name, mimeType: type.preferredMIMEType ?? "image/jpeg", data: data,
+                              choice: choice)
     }
 
-    private func attach(_ url: URL) async {
+    private func attach(_ url: URL, choice: JarvisMailAttachChoice) async {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         guard let data = try? Data(contentsOf: url) else {
@@ -72,7 +82,7 @@ struct JarvisMailComposeSheet: View {
             return
         }
         let mime = UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
-        await composer.attach(name: url.lastPathComponent, mimeType: mime, data: data)
+        await composer.attach(name: url.lastPathComponent, mimeType: mime, data: data, choice: choice)
     }
 }
 
