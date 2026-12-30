@@ -698,7 +698,7 @@ test("provider draft ids with a colon go out encoded on every draft route, and n
     assert.equal(mailRoute("mailSend", { account, draftId: draft, revision: "d1", key }).path, "/mail/drafts/" + sent + "/send");
     assert.equal(mailRoute("mailSendLookup", { account, draftId: draft, revision: "d1" }).path, "/mail/sends?draftId=" + sent + "&revision=d1");
   }
-  for (const bad of ["s:", "s:../x", "s:1/2", "s:1%2F2", "a:1", "..", "s:-"]) assert.throws(() => mailRoute("mailDraftGet", { account, id: bad }), undefined, bad);
+  for (const bad of ["s/1", "s:../x", "s:1%2F2", "a.1", "..", ""]) assert.throws(() => mailRoute("mailDraftGet", { account, id: bad }), undefined, bad);
   assert.throws(() => mailRoute("mailDetail", { account, threadId: "s:1" }));
 });
 

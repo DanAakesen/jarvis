@@ -13,8 +13,8 @@ export const mailDownloadLimit = 30 * 1024 * 1024;
 
 const bad = what => { throw new Error("Invalid Mail " + what + "."); };
 const need = (value, what) => (typeof value === "string" && id.test(value) ? value : bad(what));
-/** A draft id is the provider's own, and Gmail names some `s:<digits>` or `s:-<digits>`. No other id may carry a colon. */
-export const isDraftId = value => typeof value === "string" && (id.test(value) || /^s:-?\d{1,32}$/u.test(value));
+/** As the contract's `mailDraftIdSchema`: Gmail draft ids are opaque and some hold a colon (`s:-123`). Only draft ids may; paths encode them. */
+export const isDraftId = value => typeof value === "string" && /^[\w:-]{1,1024}$/u.test(value);
 const draftPath = (value, what = "draft") => "/mail/drafts/" + (isDraftId(value) ? encodeURIComponent(value) : bad(what));
 const maybe = (value, what) => (value == null || value === "" ? undefined : need(value, what));
 const key = value => (typeof value === "string" && uuid.test(value) ? value : bad("request key"));
