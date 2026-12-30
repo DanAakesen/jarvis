@@ -10,6 +10,8 @@ export interface StreamProgress {
   done: boolean;
   /** Threads read so far in this pass. */
   count: number;
+  /** Drafts only: Gmail's list was cut short or names a draft the mirror does not hold, so it is not the whole folder. */
+  partial?: boolean;
 }
 export type StreamName = 'all' | 'spam' | 'trash' | 'drafts';
 export type Stage = 'recent' | 'history' | 'idle';

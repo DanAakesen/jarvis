@@ -21,7 +21,7 @@ const account = digest('mail', owner, email);
 const headers = { 'x-jarvis-mail-account': account };
 
 const apps: ReturnType<typeof Fastify>[] = [];
-afterEach(async () => { await Promise.all(apps.splice(0).map(app => app.close())); });
+afterEach(async () => { vi.useRealTimers(); await Promise.all(apps.splice(0).map(app => app.close())); });
 
 async function setup(over: Partial<MailSyncModuleOptions> = {}, bound = true, live = false) {
   const gmail = fakeGmail(email);
@@ -592,8 +592,8 @@ describe('drafts changed in the provider app', () => {
     }
     expect(gmail.calls).toContain('drafts/' + encodeURIComponent(solo));
     expect((await get('/mail/drafts/' + solo)).json().draftId).toBe(solo);
-    // Only draft ids may hold a colon.
-    for (const url of ['/mail/threads/s%3A1', '/mail/sync/threads/s%3A1', '/mail/drafts/a%2Fb']) {
+    // Only draft ids may hold a colon, and only in Gmail's `s:` shape.
+    for (const url of ['/mail/threads/s%3A1', '/mail/sync/threads/s%3A1', '/mail/sync/threads?folder=label&labelId=s%3A1', '/mail/drafts/s%3Aabc', '/mail/drafts/a%2Fb']) {
       expect((await get(url)).statusCode, url).toBe(400);
     }
     gmail.reset();
@@ -647,6 +647,83 @@ describe('drafts changed in the provider app', () => {
     now += 60_000;
     await change();
     expect(await mirrored()).toMatchObject({ items: [], stale: false, complete: true });
+  });
+
+  /** Runs `before` ahead of every Gmail call and `after` on its answer; returns the undo. */
+  function intercept(gmail: ReturnType<typeof fakeGmail>, before: (path: string) => unknown, after = (_path: string, answer: Record<string, unknown>) => answer) {
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => { await before(path); return after(path, await original(path, options)); });
+    return () => { gmail.call.mockImplementation(original); };
+  }
+  const listing = (path: string) => path.startsWith('/drafts?');
+  /** Past any backoff, for the engine and the throttle pause alike. */
+  const later = () => vi.setSystemTime(Date.now() + 16 * 60_000);
+
+  it.each([
+    ['an unrelated thread of the same batch fails', (path: string) => { if (path.startsWith('/threads/t3')) throw new GoogleApiError('unavailable'); }],
+    ['the draft list is throttled', (path: string) => { if (listing(path)) throw new GoogleApiError('throttled'); }],
+  ])('never claims the folder is whole when %s, and recovers on a refresh after the wait', async (_name, failure) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { gmail, mirrored, change } = await mailbox();
+    gmail.discard(reply);
+    const saved = gmail.draft(solo, 'd2', { text: 'Saved on another device' });
+    gmail.send('t3');
+    const restore = intercept(gmail, failure);
+    await change();
+    expect(await mirrored()).toMatchObject({ complete: false, stale: true });
+    restore();
+    later();
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo, messageId: saved.id }], complete: true, stale: false });
+  });
+
+  it('says the folder is not whole while the draft list is being read', async () => {
+    const { gmail, mirrored, change } = await mailbox();
+    gmail.discard(reply);
+    gmail.draft(solo, 'd2', { text: 'Saved on another device' });
+    let release!: () => void, started!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    intercept(gmail, async path => { if (listing(path)) { started(); await held; } });
+    const running = change().then(response => response);
+    await reading;
+    expect(await mirrored()).toMatchObject({ complete: false, stale: true });
+    release();
+    await running;
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo }], complete: true, stale: false });
+  });
+
+  it('reads a draft saved again while the list was read, and stops after one retry', async () => {
+    const { gmail, mirrored, change } = await mailbox();
+    gmail.discard(reply);
+    gmail.draft(solo, 'd2', { text: 'Saved on another device' });
+    let again: { id: string } | undefined;
+    let restore = intercept(gmail, path => { if (listing(path)) again ??= gmail.draft(solo, 'd2', { text: 'And once more' }); });
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo, messageId: again!.id }], complete: true, stale: false });
+    restore();
+    // Saved again during every read: two list reads, then the folder stays unconfirmed until the next refresh.
+    restore = intercept(gmail, path => { if (listing(path)) gmail.draft(solo, 'd2', { text: 'Still typing' }); });
+    gmail.reset();
+    await change();
+    expect(gmail.calls.filter(call => call === 'drafts')).toHaveLength(2);
+    expect(await mirrored()).toMatchObject({ complete: false });
+    restore();
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo }], complete: true, stale: false });
+  });
+
+  it.each([
+    ['names a draft without its message', (answer: Record<string, unknown>) => ({ ...answer, drafts: [...answer.drafts as unknown[] ?? [], { id: 's:9' }] })],
+    ['has more pages than are read', (answer: Record<string, unknown>) => ({ ...answer, nextPageToken: '999' })],
+  ])('does not call the folder whole when Gmail\'s list %s', async (_name, cut) => {
+    const { gmail, mirrored, change } = await mailbox();
+    const restore = intercept(gmail, () => undefined, (path, answer) => listing(path) ? cut(answer) : answer);
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [{ draftId: solo }, { draftId: reply }], complete: false, stale: false });
+    restore();
+    await change();
+    expect(await mirrored()).toMatchObject({ complete: true, stale: false });
   });
 });
 

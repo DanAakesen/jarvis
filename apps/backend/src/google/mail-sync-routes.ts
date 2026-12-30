@@ -72,15 +72,20 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     const stored = await store.state(account);
     check(stored && (!paged || paged.snapshot.generation === stored.generation), 409, 'stale_cursor');
     const snapshot = paged?.snapshot ?? { generation: stored.generation, seq: stored.seq };
-    const stale = !current.recentReady || current.phase === 'recovering' || current.phase === 'error' || current.phase === 'reconnect';
+    const stale = !current.recentReady || ['recovering', 'paused', 'error', 'reconnect'].includes(current.phase);
     let page: ThreadPage;
     let unsupported: string[] = [];
     let unreadOnly = false;
     // Exhaustive only when the mirror is whole and current, every term was applied and the mirror can answer each term.
     // Free text reads a bounded set of body words per thread, and an attachment filter needs the bodies, so neither is proof of "no more".
-    let answerable = true;
+    let answerable: boolean;
+    let behind = false;
     if (byDraft) {
       page = await store.drafts(account, q.limit, at);
+      // The draft mapping must be reconciled before and after this read, with no thread changed in between.
+      const after = (await store.state(account))!;
+      behind = !stored.streams.drafts.done || !after.streams.drafts.done;
+      answerable = !stored.streams.drafts.partial && !after.streams.drafts.partial && after.seq === stored.seq;
     } else {
       const parsed = folderQuery(q, at);
       unsupported = parsed.unsupported;
@@ -95,8 +100,8 @@ export function createMailSyncModule(options: MailSyncModuleOptions): { module: 
     const items = page.items.map(t => t.unread ? { ...t, unread: unreadIn(unread.get(t.threadId) ?? [], q.folder, q.labelId) } : t)
       .filter(t => !unreadOnly || t.unread);
     return { items, nextCursor: page.next ? encodePage(account, scope, snapshot, page.next) : null,
-      syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
-      source: 'mirror', complete: current.historyComplete && !stale && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
+      syncCursor: syncCursor(account, snapshot.generation, snapshot.seq), stale: stale || behind, fetchedAt: current.lastSyncedAt ?? new Date().toISOString(),
+      source: 'mirror', complete: current.historyComplete && !stale && !behind && !unsupported.length && answerable && !stored.skipped.length && !stored.pending.length, unsupported };
   };
   const readDetail = async (sync: MailSync, account: string, id: string, focus?: string): Promise<MailSyncDetail> => {
     await sync.ensure(account);

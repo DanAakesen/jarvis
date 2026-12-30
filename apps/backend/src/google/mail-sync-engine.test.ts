@@ -101,6 +101,27 @@ describe('mail sync engine', () => {
     expect(feed.removed).toEqual(['t0003']);
   });
 
+  it('still re-reads the draft list by polling after a batch that failed once a draft was stored', async () => {
+    const { gmail, store, sync, settle, clock } = setup();
+    gmail.draft('s:-1234567890123456789', 'd1');
+    await sync.ensure(account);
+    await settle();
+    const saved = gmail.draft('s:-1234567890123456789', 'd1', { text: 'Saved on another device' });
+    gmail.send('t2');
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (path.startsWith('/threads/t2')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    clock.now += 6000;
+    expect(await sync.run(account)).toBe('wait');
+    expect((await store.state(account))!.streams.drafts.done).toBe(false);
+    gmail.call.mockImplementation(original);
+    clock.now += 60_000;
+    await settle();
+    expect((await store.drafts(account, 10)).items).toMatchObject([{ messageId: saved.id }]);
+  });
+
   it('answers a read with one history call and no thread reads when nothing changed', async () => {
     const { gmail, sync, settle } = setup();
     gmail.fill(10);

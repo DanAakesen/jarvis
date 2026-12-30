@@ -2679,6 +2679,7 @@ export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
 export const mailDraftSchema: ZodType<MailDraft>;
 export const mailReceiptSchema: ZodType<MailReceipt>;
 export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailDraftDeletedSchema: ZodType<MailDeleted>;
 export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
 export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;

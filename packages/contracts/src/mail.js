@@ -2,8 +2,8 @@ import { z } from 'zod';
 
 export const mailIdSchema = z.string().regex(/^[\w-]{1,1024}$/u);
 const id = mailIdSchema;
-/** Gmail draft ids are opaque and some hold a colon (`s:-123`). Only draft ids may; encode them in a path. */
-export const mailDraftIdSchema = z.string().regex(/^[\w:-]{1,1024}$/u);
+/** Gmail draft ids are opaque: most look like other ids, some are `s:<number>` or `s:-<number>`. Only draft ids may; encode them in a path. */
+export const mailDraftIdSchema = z.string().regex(/^(?:[\w-]{1,1024}|s:-?\d{1,40})$/u);
 const draftId = mailDraftIdSchema;
 const stamp = z.iso.datetime();
 const header = z.string().regex(/^[^\p{Cc}]*$/u);
@@ -83,8 +83,8 @@ export const mailReceiptSchema = z.strictObject({ sendId: id, status: z.enum(['q
   cancelUntil: stamp, messageId: id.optional() });
 export const mailReplySuggestionRequestSchema = z.strictObject({ threadId: id, messageId: id, expectedRevision: id });
 export const mailReplySuggestionSchema = z.strictObject({ text: z.string().max(20000) });
-/** A deleted draft or label. */
-export const mailDeletedSchema = z.strictObject({ id: draftId, deleted: z.literal(true) });
+export const mailDeletedSchema = z.strictObject({ id, deleted: z.literal(true) });
+export const mailDraftDeletedSchema = mailDeletedSchema.extend({ id: draftId });
 export const mailErrorSchema = z.strictObject({ error: z.string(), message: z.string(),
   retryAfterSeconds: z.int().nonnegative().optional(), outcomeUnknown: z.boolean().optional(),
   // false: the same request fails the same way (damaged or unreadable content). Never retry it.
