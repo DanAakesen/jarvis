@@ -9,7 +9,7 @@ import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Ma
 import { connectionOf } from './mail-active.js';
 import { quotaUnits, createLimiter, type createCooldown, type Quota } from './mail-throttle.js';
 import { isTruncated, tokensFor } from './mail-sync-query.js';
-import type { KnownThread, MailSyncStore, MirrorMessage, MirrorThread, StreamName, StreamProgress, SyncState } from './mail-sync-types.js';
+import type { DraftRow, KnownThread, MailSyncStore, MirrorMessage, MirrorThread, StreamName, StreamProgress, SyncState } from './mail-sync-types.js';
 
 type Cooldown = ReturnType<typeof createCooldown>;
 export type Outcome = 'more' | 'idle' | 'wait';
@@ -73,15 +73,19 @@ const attachmentBudget = 512 * 1024 * 1024;
 const historyTypes = ['messageAdded', 'messageDeleted', 'labelAdded', 'labelRemoved'];
 // Reasons readMessage and the thread reader use for mail that cannot be read, as opposed to a Gmail or network failure.
 const unreadable = new Set(['too_large', 'unsupported_encoding', 'incomplete_content', 'invalid_content']);
+/** The most drafts read from Gmail's list, ten pages; a longer list is reported partial. */
+export const maxDrafts = 1000;
 
 const stream = (): StreamProgress => ({ pageToken: null, done: false, count: 0 });
 export const freshState = (): SyncState => ({
   stage: 'recent', historyId: null, generation: 1, seq: 0, floorSeq: 0, sweep: 1,
-  streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, pending: [], skipped: [],
+  streams: { all: stream(), spam: stream(), trash: stream(), drafts: stream() }, draftsRequested: 0, pending: [], skipped: [],
   recentReady: false, historyComplete: false, recovering: false, lastSyncedAt: null, nextAttemptAt: null, failures: 0, error: null,
   labelsAt: null, notifyState: 'off', notifyExpiresAt: null,
 });
 export const attachmentLimit = attachmentBudget;
+/** Gmail's draft list was read after the last change or refresh that could have altered it. */
+export const draftsRead = (state: SyncState) => state.streams.drafts.done && state.streams.drafts.listed === state.draftsRequested;
 
 export const syncCursor = (account: string, generation: number, seq: number) => cursor(account + ':sync', `${generation}.${seq}`);
 export function readSyncCursor(account: string, value: string) {
@@ -125,18 +129,14 @@ export function createMailSync(options: MailSyncOptions) {
   const revalidateAfter = new Map<string, { at: number; id: string }>();
   const lastTargeted = new Map<string, number>();
   const targetedAt = new Map<string, number[]>();
+  /** Refreshes asked for during a run, each owed one more run after it. */
+  const again = new Map<string, RefreshScope>();
   const aliasCache = new Map<string, { set: Set<string>; expires: number }>();
   const counted = new Map<string, { at: number; value: Awaited<ReturnType<MailSyncStore['counts']>> }>();
   const stopper = new AbortController();
   const stamp = (ms: number) => new Date(ms).toISOString();
 
   interface Context { changed: number; recentOnly: boolean; revalidate?: boolean; skipped: Set<string>; skipDirty: boolean }
-
-  /** Persisted before a draft change is stored, so a failed or interrupted run still reads Gmail's draft list again. */
-  async function staleDrafts(account: string): Promise<SyncState> {
-    const state = (await store.state(account))!;
-    return state.streams.drafts.done ? store.patch(account, { streams: { ...state.streams, drafts: stream() } }) : state;
-  }
 
   /** Persists the skipped set. Called after each batch, also when the batch failed, so a skip is never lost once its thread left `pending`. */
   async function flushSkips(account: string, ctx: Context) {
@@ -184,7 +184,8 @@ export function createMailSync(options: MailSyncOptions) {
       ({ entries, history } = await readThread(box, id, known ? 'summary' : 'detail'));
     } catch (error) {
       if (fault(error).code !== 404) throw error;
-      if (known) await staleDrafts(account);
+      // Recorded before the change, so a failed or interrupted run still reads Gmail's draft list again.
+      await store.invalidateDrafts(account);
       if (await store.remove(account, id)) ctx.changed++;
       return;
     }
@@ -241,7 +242,7 @@ export function createMailSync(options: MailSyncOptions) {
     }
     const thread: MirrorThread = { threadId: id, historyId, summary, at: Date.parse(summary.at), needsReply: asks, waiting: matchesView(box, entries, 'waiting'),
       askMessageId: candidate?.id ?? null, asks, messages, tokens: tokensFor(summary, messages.map(m => m.message)) };
-    if (messages.some(m => m.draft) || stored?.messages.some(m => m.draft)) await staleDrafts(account);
+    if (messages.some(m => m.draft) || stored?.messages.some(m => m.draft)) await store.invalidateDrafts(account);
     await store.put(account, thread, sweep);
     ctx.changed++;
   }
@@ -337,27 +338,45 @@ export function createMailSync(options: MailSyncOptions) {
     return { next: typeof result.nextPageToken === 'string' ? result.nextPageToken : null, count: rows.length };
   }
 
-  /** Replaces the draft mapping from Gmail's list. `missing` names the threads of listed drafts the mirror does not hold. */
-  async function listDrafts(box: Mailbox, account: string) {
-    const rows: { draftId: string; messageId: string; threadId: string }[] = [];
-    let unmapped = false;
+  /**
+   * Gmail's draft list, up to `maxDrafts`. Each page is its own request, so a list of several pages is whole only when
+   * the mailbox did not change while they were read; one more read is tried.
+   */
+  async function readDraftList(box: Mailbox) {
     const schema = z.object({ id: mailDraftIdSchema, message: z.object({ id: mailIdSchema, threadId: mailIdSchema }).optional() });
-    let token: string | null = null;
-    for (let page = 0; page < 10; page++) {
-      const params = new URLSearchParams({ maxResults: '100', fields: 'nextPageToken,drafts(id,message(id,threadId))' });
-      if (token) params.set('pageToken', token);
-      const result = await box.call('/drafts?' + params);
-      for (const d of z.array(schema).default([]).parse(result.drafts)) {
-        if (d.message) rows.push({ draftId: d.id, messageId: d.message.id, threadId: d.message.threadId });
-        else unmapped = true;
+    const position = async () => String((await box.call('/profile?fields=historyId')).historyId);
+    let before = resume(box.accountId, box.syncCursor);
+    for (let attempt = 0; ; attempt++) {
+      const rows = new Map<string, DraftRow>();
+      let unmapped = false;
+      let token: string | null = null;
+      let page = 0;
+      for (; page < maxDrafts / 100; page++) {
+        const params = new URLSearchParams({ maxResults: '100', fields: 'nextPageToken,drafts(id,message(id,threadId))' });
+        if (token) params.set('pageToken', token);
+        const result = await box.call('/drafts?' + params);
+        for (const d of z.array(schema).default([]).parse(result.drafts)) {
+          if (d.message) rows.set(d.id, { draftId: d.id, messageId: d.message.id, threadId: d.message.threadId });
+          else unmapped = true;
+        }
+        token = typeof result.nextPageToken === 'string' ? result.nextPageToken : null;
+        if (!token) break;
       }
-      token = typeof result.nextPageToken === 'string' ? result.nextPageToken : null;
-      if (!token) break;
+      const shifted = page > 0 && await position() !== before;
+      if (!shifted || attempt) return { rows: [...rows.values()], cut: unmapped || token !== null || shifted };
+      before = await position();
     }
+  }
+
+  /** Replaces the draft mapping with Gmail's list. `missing` names the threads of listed drafts a reader would not see. */
+  async function reconcileDrafts(box: Mailbox, account: string) {
+    // Taken before the list is read: a change asked for during the read is not covered by it.
+    const requested = (await store.state(account))!.draftsRequested;
+    const { rows, cut } = await readDraftList(box);
     await store.replaceDrafts(account, rows);
-    const known = await store.known(account, [...new Set(rows.map(r => r.threadId))]);
-    const missing = [...new Set(rows.filter(r => !known.get(r.threadId)?.messages.has(r.messageId)).map(r => r.threadId))];
-    return { partial: unmapped || token !== null || missing.length > 0, missing };
+    const shown = new Set((await store.drafts(account, maxDrafts)).items.map(t => t.draftId));
+    const missing = rows.filter(r => !shown.has(r.draftId));
+    return { requested, partial: cut || missing.length > 0, missing: [...new Set(missing.map(r => r.threadId))] };
   }
 
   const nextStream = (s: SyncState): StreamName | undefined => {
@@ -366,28 +385,26 @@ export function createMailSync(options: MailSyncOptions) {
     for (const name of ['all', 'spam', 'trash'] as const) if (!s.streams[name].done) return name;
     return undefined;
   };
-  const hasWork = (s: SyncState) => s.pending.length > 0 || nextStream(s) !== undefined || s.recovering;
+  const hasWork = (s: SyncState) => s.pending.length > 0 || nextStream(s) !== undefined || s.recovering || (s.recentReady && !draftsRead(s));
 
   async function step(box: Mailbox, account: string, state: SyncState, name: StreamName, ctx: Context): Promise<SyncState> {
     if (name === 'drafts') {
-      let list = await listDrafts(box, account);
-      // A draft saved after its thread was read: read that thread and list once more, so one run usually settles it.
-      const unmirrored = list.missing.filter(id => !ctx.skipped.has(id)).slice(0, batch);
-      if (unmirrored.length) {
-        const known = await store.known(account, unmirrored);
-        try { await settledMap(unmirrored, id => syncThread(box, account, id, known.get(id), ctx, state.sweep)); }
+      let list = await reconcileDrafts(box, account);
+      // A draft not shown yet (saved after its thread was read) has its thread read whole, then the list once more.
+      const unshown = list.missing.filter(id => !ctx.skipped.has(id)).slice(0, batch);
+      if (unshown.length) {
+        try { await settledMap(unshown, id => syncThread(box, account, id, undefined, ctx, state.sweep)); }
         finally { await flushSkips(account, ctx); }
-        list = await listDrafts(box, account);
+        list = await reconcileDrafts(box, account);
       }
       const { streams } = (await store.state(account))!;
-      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: true, partial: list.partial } } });
+      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: true, partial: list.partial, listed: list.requested } } });
     }
     const progress = state.streams[name];
     const page = await list(box, account, state, name, progress.pageToken, ctx);
     const count = progress.count + page.count;
     const done = page.next === null;
-    // Read again: a thread on this page may have marked the draft list stale.
-    const streams = { ...(await store.state(account))!.streams, [name]: { pageToken: page.next, done, count } };
+    const streams = { ...state.streams, [name]: { pageToken: page.next, done, count } };
     if (name === 'all' && done) streams.drafts = stream();
     const ready = state.recentReady || (name === 'all' && (count >= recent || done));
     return store.patch(account, { streams, recentReady: ready, stage: ready ? 'history' : 'recent' });
@@ -440,8 +457,7 @@ export function createMailSync(options: MailSyncOptions) {
   }
 
   async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean, target?: BodyTarget): Promise<SyncState> {
-    // An explicit refresh always asks Gmail for its drafts again.
-    let state = scope === 'changes' || scope === 'recent' ? await staleDrafts(account) : start;
+    let state = start;
     const ctx: Context = { changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false };
     if (scope === 'full') state = await recover(box, account, state);
     else if (!state.historyId) state = await store.patch(account, { historyId: resume(box.accountId, box.syncCursor) });
@@ -466,8 +482,8 @@ export function createMailSync(options: MailSyncOptions) {
       state = await step(box, account, state, name, ctx);
     }
     state = (await store.state(account))!;
-    // A refresh stops after the changes, so a stale draft list is read here, in the same run.
-    if (state.recentReady && !state.pending.length && !state.streams.drafts.done && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
+    // A refresh stops after the changes, so an out of date draft list is read here, in the same run.
+    if (state.recentReady && !state.pending.length && !draftsRead(state) && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
     if (!state.pending.length && !nextStream(state) && now() <= deadline) {
       if (state.recovering) await store.prune(account, state.sweep);
       if (state.stage !== 'idle' || !state.historyComplete || state.recovering) state = await store.patch(account, { stage: 'idle', historyComplete: true, recovering: false });
@@ -525,10 +541,22 @@ export function createMailSync(options: MailSyncOptions) {
   }
 
   function run(account: string, opts: { scope?: RefreshScope | 'poll'; force?: boolean; only?: boolean; target?: BodyTarget } = {}): Promise<Outcome> {
+    const scope = opts.scope ?? 'poll';
     const flight = running.get(account);
-    if (flight) { wake.add(account); return flight; }
-    const task = runLocked(account, opts.scope ?? 'poll', opts.force ?? false, opts.only ?? false, opts.target)
-      .then(outcome => wake.delete(account) && outcome === 'idle' ? 'more' as const : outcome)
+    if (flight) {
+      // The run in progress may have read Gmail before this refresh was asked for, so one more follows it.
+      if (scope === 'changes' || scope === 'recent' || scope === 'full') again.set(account, again.get(account) === 'full' ? 'full' : scope);
+      else wake.add(account);
+      return flight;
+    }
+    const task = (async () => {
+      const first = await runLocked(account, scope, opts.force ?? false, opts.only ?? false, opts.target);
+      const next = again.get(account);
+      if (!next) return first;
+      again.delete(account);
+      return runLocked(account, next, true, next === 'changes');
+    })()
+      .then(outcome => (wake.delete(account) || again.has(account)) && outcome === 'idle' ? 'more' as const : outcome)
       .finally(() => running.delete(account));
     running.set(account, task);
     return task;
@@ -578,6 +606,8 @@ export function createMailSync(options: MailSyncOptions) {
     },
     async refresh(account: string, scope: RefreshScope, waitMs = 2000) {
       await this.ensure(account);
+      // Recorded now, so no draft list read before this refresh counts as covering it.
+      if (scope !== 'bodies') await store.invalidateDrafts(account);
       const task = (async () => {
         // A revalidation must not be swallowed by a poll that is already running.
         if (scope === 'bodies') await running.get(account)?.catch(() => undefined);
@@ -614,10 +644,13 @@ export function createMailSync(options: MailSyncOptions) {
     /** A write or a notification says Gmail changed: read the history soon, and never wait longer than `waitMs` for it. */
     async afterWrite(account: string, waitMs = 1500) {
       if (!ensured.has(account) && !await store.state(account)) return;
+      await store.invalidateDrafts(account);
       const task = run(account, { scope: 'changes', force: true, only: true }).catch(() => undefined);
       await Promise.race([task, new Promise(resolve => setTimeout(resolve, waitMs).unref())]);
     },
-    notify(account: string) { if (ensured.has(account)) { void run(account, { scope: 'changes', only: true }).catch(() => undefined); } },
+    notify(account: string) {
+      if (ensured.has(account)) void store.invalidateDrafts(account).then(() => run(account, { scope: 'changes', only: true })).catch(() => undefined);
+    },
     async notifications(account: string, notifyState: SyncState['notifyState'], expiresAt: number | null) {
       if (await store.state(account)) await store.patch(account, { notifyState, notifyExpiresAt: expiresAt === null ? null : stamp(expiresAt) });
     },

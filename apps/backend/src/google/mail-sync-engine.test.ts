@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GoogleApiError } from './api-client.js';
-import { createMailSync, freshState, type MailSyncOptions } from './mail-sync-engine.js';
+import { createMailSync, draftsRead, freshState, type MailSyncOptions } from './mail-sync-engine.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
 import { fakeGmail } from './mail-sync-testkit.js';
 import { digest } from './mail-session.js';
@@ -115,11 +115,26 @@ describe('mail sync engine', () => {
     });
     clock.now += 6000;
     expect(await sync.run(account)).toBe('wait');
-    expect((await store.state(account))!.streams.drafts.done).toBe(false);
+    expect(draftsRead((await store.state(account))!)).toBe(false);
     gmail.call.mockImplementation(original);
     clock.now += 60_000;
     await settle();
     expect((await store.drafts(account, 10)).items).toMatchObject([{ messageId: saved.id }]);
+  });
+
+  it('reads the draft list again for a mirror synced before drafts were reconciled, by polling after a restart', async () => {
+    const { gmail, store, sync, build, settle, clock } = setup();
+    gmail.draft('d1', 't1');
+    gmail.draft('s:-1234567890123456789', 't2');
+    await sync.ensure(account);
+    await settle();
+    const { streams } = (await store.state(account))!;
+    await store.patch(account, { streams: { ...streams, drafts: { pageToken: null, done: true, count: 0 } } });
+    await store.replaceDrafts(account, []);
+    sync.stop();
+    clock.now += 60_000;
+    await settle(build());
+    expect((await store.drafts(account, 10)).items).toHaveLength(2);
   });
 
   it('answers a read with one history call and no thread reads when nothing changed', async () => {
