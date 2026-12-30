@@ -824,8 +824,26 @@ describe('drafts changed in the provider app', () => {
       .toMatchObject({ items: [{ draftId: solo }], complete: true, stale: false });
   });
 
+  it.each([[30, 61], [1, 3]])('refuses a later live page after the earlier ones shifted (%i per page, %i drafts)', async (limit, count) => {
+    const { app, gmail } = await setup({}, true, true);
+    const names = Array.from({ length: count }, (_, i) => `r${i}`);
+    names.forEach((draftId, i) => gmail.draft(draftId, `n${i}`));
+    const get = (query: string) => app.inject({ url: '/mail/threads?folder=drafts&' + query, headers });
+    const first = (await get('limit=' + limit)).json();
+    const second = (await get(`limit=${limit}&cursor=${encodeURIComponent(first.nextCursor)}`)).json();
+    const third = () => get(`limit=${limit}&cursor=${encodeURIComponent(second.nextCursor)}`);
+    // Mail that leaves the drafts alone does not stop the paging.
+    gmail.send('incoming');
+    expect(ids((await third()).json())).toEqual(['r0']);
+    // The newest is discarded and the oldest saved again: page two stays the same, but the oldest is now first.
+    gmail.discard(names.at(-1)!);
+    gmail.draft('r0', 'n0', { text: 'Saved on another device' });
+    const moved = await third();
+    expect([moved.statusCode, moved.json().error ?? ids(moved.json())]).toEqual([409, 'stale_cursor']);
+    expect(ids((await get('limit=1')).json())).toEqual(['r0']);
+  });
+
   it.each([
-    ['a draft saved again moved to the top', (gmail: ReturnType<typeof fakeGmail>) => { gmail.draft(reply, 't1', { text: 'Now the newest' }); }, [reply, solo]],
     ['the first draft was discarded', (gmail: ReturnType<typeof fakeGmail>) => { gmail.discard(solo); }, [reply]],
   ])('refuses a live page cursor once %s, checking only on a following page', async (_name, change, expected) => {
     const { gmail, get } = await mailbox();
@@ -840,8 +858,8 @@ describe('drafts changed in the provider app', () => {
     change(gmail);
     const moved = await follow();
     expect([moved.statusCode, moved.json().error ?? ids(moved.json())]).toEqual([409, 'stale_cursor']);
-    // A following page reads its own page and the one before it; a first page reads once.
-    expect(followed).toBe(3);
+    // A first page reads the list once; a following page reads its own page and the history since the first.
+    expect([followed, gmail.calls.filter(call => call === 'history').length]).toEqual([2, 2]);
     expect(ids((await page('limit=10')).json())).toEqual(expected);
   });
 
