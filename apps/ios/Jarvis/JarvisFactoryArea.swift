@@ -516,9 +516,8 @@ struct JarvisFactoryArea: View {
                 onClearSearch: clearFilters,
                 onRetry: { store.require(project.id) }
             )
-        } else if let board = feed?.board.map({ shown in
-            shown.answering(verdicts.answered(project: project.id, listedAt: shown.fetchedAt))
-        }), let context = taskContext {
+        } else if let board = feed?.board?.answering(verdicts.answered(project: project.id, report: feed?.report)),
+                  let context = taskContext {
             if segment == .board {
                 FactoryBoardView(
                     board: board,

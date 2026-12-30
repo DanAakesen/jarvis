@@ -407,11 +407,10 @@ final class FactoryVerdictTests: XCTestCase {
             [item(1, tone: "queued", extra: ["testVerdict": "approved"])],
             extra: ["generatedAt": "2026-03-10T12:05:00Z"]))
         XCTAssertTrue(outbox.entries.isEmpty)
-        // A board read before that report still carries the label; one read after it speaks for itself.
-        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [1])
-        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:06:00Z"), [])
+        // A Board that still carries the label keeps it hidden, however new, until a newer test is named.
+        XCTAssertEqual(outbox.answered(project: "1", report: nil), [1])
         outbox.clear()
-        XCTAssertEqual(outbox.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [])
+        XCTAssertEqual(outbox.answered(project: "1", report: nil), [])
     }
 
     func testAnAnsweredTestStaysOutWhileItsRevisionCannotBeReadAlsoAfterARestart() async throws {
@@ -433,13 +432,13 @@ final class FactoryVerdictTests: XCTestCase {
         let restarted = store(FakeVerdictSender(), storage: storage)
         XCTAssertEqual(restarted.answering(value).count(of: .test), 0)
         XCTAssertEqual(restarted.answering(unreadable).count(of: .test), 0)
-        XCTAssertEqual(restarted.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [1])
+        XCTAssertEqual(restarted.answered(project: "1", report: unreadable), [1])
 
         // A named newer test is a new one, and stays offered when it cannot be read later.
         let newer = try report([item(1, revision: "r2")], extra: ["generatedAt": "2026-03-10T12:10:00Z"])
         XCTAssertEqual(restarted.answering(newer).count(of: .test), 1)
         restarted.reconcile(newer)
-        XCTAssertEqual(restarted.answered(project: "1", listedAt: "2026-03-10T12:00:00Z"), [])
+        XCTAssertEqual(restarted.answered(project: "1", report: newer), [])
         let later = try report([item(1, revision: nil)], extra: ["generatedAt": "2026-03-10T12:20:00Z"])
         XCTAssertEqual(restarted.answering(later).count(of: .test), 1)
         XCTAssertTrue(storage.loadSettled().isEmpty)
@@ -477,6 +476,107 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertTrue(outbox.undo(try XCTUnwrap(outbox.entry(project: "1", issue: 1)?.id)))
         XCTAssertEqual(outbox.entries.map(\.phase), [.unconfirmed])
         XCTAssertEqual(outbox.draft(project: "1", issue: 1), words)
+    }
+
+    func testBoardAndOverviewAgreeOnAnAnsweredTestUntilANewerOneIsNamed() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let outbox = store(FakeVerdictSender(), storage: storage)
+        let value = try report([item(1)])
+        await send(outbox, .approved, value.items[0])
+        await eventually { outbox.entries.first?.phase == .saved }
+        outbox.reconcile(try report(
+            [item(1, tone: "queued", extra: ["testVerdict": "approved"])],
+            extra: ["generatedAt": "2026-03-10T12:05:00Z"]))
+
+        // A Board read after the confirmation can still carry the label.
+        let board = try JSONDecoder().decode(FactoryBoard.self, from: Data(#"""
+        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T12:06:00Z","stale":false,"columns":[
+        {"id":"needs_dan","cards":[{"issue":{"number":1,"url":"https://github.com/example/example/issues/1",
+        "title":"Item 1","taskCode":null,"labels":["awaiting-test"],"worker":null,"state":"open",
+        "updatedAt":"2026-03-10T12:00:00Z","closedAt":null,"blockedBy":[]},"pr":null,"task":null}]}]}
+        """#.utf8))
+        /// The Overview's test count and the Board's, as the app builds them.
+        func counts(_ outbox: FactoryVerdictStore, _ report: FactoryOverview?) -> [Int] {
+            let shown = report.map { outbox.answering($0) }
+            let cards = board.answering(outbox.answered(project: "1", report: report))
+            let sections = FactoryFloor.sections(FactoryFloor.rows(from: cards, report: shown))
+            return [shown?.count(of: .test) ?? 0, sections.first { $0.id == .tests }?.rows.count ?? 0]
+        }
+        let unreadable = try report([item(1, revision: nil)], extra: ["generatedAt": "2026-03-10T12:06:00Z"])
+        let restarted = store(FakeVerdictSender(), storage: storage)
+        for outbox in [outbox, restarted] {
+            XCTAssertEqual(counts(outbox, unreadable), [0, 0])
+            XCTAssertEqual(counts(outbox, value), [0, 0], "Nor from a copy from before the answer")
+            XCTAssertEqual(counts(outbox, nil), [0, 0])
+        }
+        // A newer test shows on both, also from a cached report that was never reconciled.
+        let newer = try report([item(1, revision: "r2")], extra: ["generatedAt": "2026-03-10T12:10:00Z"])
+        XCTAssertEqual(counts(restarted, newer), [1, 1])
+    }
+
+    func testAReconnectDuringAPOSTThatThenTimesOutSendsTheSameRequestOnceMore() async throws {
+        let gate = ManualSleeper()
+        let id = UUID()
+        let request = FactoryVerdictRequest(project: "1", revision: "r1", requestID: id, verdict: .approved)
+        let transport = VerdictTransport(
+            [.failure(.timedOut), .response(receipt(request, issue: 1))], gate: gate)
+        let outbox = store(nil)
+        outbox.connect(try client(transport))
+        let value = try report([item(1)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true, requestID: id)
+        outbox.flush()
+        await gate.wait(for: 1)
+        // The stream drops and returns while the POST is still out.
+        outbox.reconnected()
+        outbox.reconnected()
+        var attempts = await transport.requests.count
+        XCTAssertEqual(attempts, 1, "Never two at once")
+        gate.fire()
+        await gate.wait(for: 2)
+        XCTAssertTrue(outbox.isChecking(request.requestId))
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { outbox.entries.first?.phase == .saved }
+        let sent = await transport.requests
+        attempts = sent.count
+        XCTAssertEqual(attempts, 2)
+        let bodies = try sent.map {
+            try JSONDecoder().decode(FactoryVerdictRequest.self, from: XCTUnwrap($0.body))
+        }
+        XCTAssertEqual(bodies, [request, request])
+    }
+
+    func testAReconnectAsksOncePerSignalAndNeverAfterTheAccountLeft() async throws {
+        let gate = ManualSleeper()
+        let sender = FakeVerdictSender([.unconfirmed, .unconfirmed], gate: gate)
+        let outbox = store(sender)
+        let value = try report([item(1), item(2)])
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 1)
+        outbox.reconnected()
+        gate.fire()
+        await gate.wait(for: 2)
+        gate.fire()
+        await outbox.waitForSends()
+        await eventually { !outbox.isChecking(outbox.entries[0].id) }
+        var sent = await sender.sent
+        XCTAssertEqual(sent.count, 2, "Still lost: not asked again without another signal")
+        XCTAssertEqual(sent.first?.request, sent.last?.request)
+
+        // Access lapses while a POST is out: its late reply changes nothing and nothing is sent for it.
+        outbox.record(.approved, on: value.items[1], project: "1", isOnline: true)
+        outbox.flush()
+        await gate.wait(for: 3)
+        outbox.reconnected()
+        outbox.disconnect()
+        gate.fire()
+        for _ in 0..<100 { await Task.yield() }
+        sent = await sender.sent
+        XCTAssertEqual(sent.filter { $0.issue == 2 }.count, 1)
+        XCTAssertEqual(outbox.entry(project: "1", issue: 2)?.phase, .sending)
+        outbox.clear()
+        XCTAssertTrue(outbox.entries.isEmpty)
     }
 
     // MARK: Outbox
@@ -768,8 +868,7 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(FactoryFileVerdictStorage(file: file).load(), [entry])
         storage.save([])
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
-        let settled = FactorySettledVerdict(
-            project: "1", issue: 1, revision: "r1", seenAt: nil, confirmedAt: "2026-03-10T12:00:00Z")
+        let settled = FactorySettledVerdict(project: "1", issue: 1, revision: "r1", seenAt: nil)
         storage.save(settled: [settled])
         XCTAssertEqual(FactoryFileVerdictStorage(file: file).loadSettled(), [settled])
         XCTAssertTrue(FactoryFileVerdictStorage(file: file).load().isEmpty)
@@ -835,12 +934,17 @@ private actor VerdictTransport: HTTPTransport {
     }
 
     private var stubs: [Stub]
+    private let gate: ManualSleeper?
     private(set) var requests: [HTTPRequest] = []
 
-    init(_ stubs: [Stub]) { self.stubs = stubs }
+    init(_ stubs: [Stub], gate: ManualSleeper? = nil) {
+        self.stubs = stubs
+        self.gate = gate
+    }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         requests.append(request)
+        try? await gate?.sleep()
         guard !stubs.isEmpty else { throw HTTPTransportFailure.network }
         switch stubs.removeFirst() {
         case .response(let response): return response

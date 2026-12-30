@@ -226,9 +226,8 @@ public struct FactorySettledVerdict: Codable, Equatable, Sendable {
     public let project: String
     public let issue: Int
     public let revision: String
-    /// When the report he answered from, and the one that confirmed it, were built.
+    /// When the report he answered from was built.
     public let seenAt: String?
-    public let confirmedAt: String
 }
 
 public protocol FactoryVerdictStorage: Sendable {
@@ -330,6 +329,8 @@ public final class FactoryVerdictStore {
     private static let maximumSettled = 200
     /// Lost answers being asked about again.
     private var checking: Set<String> = []
+    /// Sends a returning connection overtook.
+    @ObservationIgnored private var overtaken: Set<String> = []
     /// What happened while a newer verdict's Undo was up.
     @ObservationIgnored private var covered: (text: String, isProblem: Bool)?
     @ObservationIgnored private let storage: any FactoryVerdictStorage
@@ -373,6 +374,13 @@ public final class FactoryVerdictStore {
 
     public func isChecking(_ id: String) -> Bool { checking.contains(id) }
 
+    /// The event stream returned. Lost answers are asked about now. One still on its way may have lost its reply with
+    /// the old connection, so it is asked about once if it ends unconfirmed.
+    public func reconnected() {
+        overtaken.formUnion(sends.keys)
+        recover()
+    }
+
     /// Access lapsed: nothing is sent or applied until the owner is back.
     public func disconnect() {
         sender = nil
@@ -380,6 +388,7 @@ public final class FactoryVerdictStore {
         sends.values.forEach { $0.cancel() }
         sends = [:]
         checking = []
+        overtaken = []
     }
 
     /// Sign-out: nothing decided here is ever sent by a later session.
@@ -417,16 +426,16 @@ public final class FactoryVerdictStore {
             entries.filter { $0.issue != issue }, settled: settled.filter { $0.issue != issue })
     }
 
-    /// Issues Dan has answered and that are on their way or saved, for lists that are not the report. `listedAt` is
-    /// when such a list was built: one from before the report that confirmed an answer does not offer it again.
-    public func answered(project: String, listedAt: String? = nil) -> Set<Int> {
-        var issues = Set(entries.filter { $0.projectID == project && $0.hidesTest }.map(\.issue))
-        if let listed = listedAt.flatMap(FactoryOverviewTime.date) {
-            issues.formUnion(settled.filter {
-                $0.project == project && FactoryOverviewTime.date($0.confirmedAt).map { listed < $0 } == true
-            }.map(\.issue))
-        }
-        return issues
+    /// Issues Dan has answered that the Board and Tasks must not offer, by the same rule as `answering`: on their way,
+    /// saved or confirmed, until `report` names a different test. A newer copy of the board alone brings none back.
+    public func answered(project: String, report: FactoryOverview?) -> Set<Int> {
+        let answers = entries.filter { $0.projectID == project && $0.hidesTest }
+            .map { (issue: $0.issue, revision: $0.request.revision, seenAt: $0.seenAt) }
+            + settled.filter { $0.project == project }
+            .map { (issue: $0.issue, revision: $0.revision, seenAt: $0.seenAt) }
+        return Set(answers.filter {
+            report?.offersNewerTest($0.issue, than: $0.revision, since: $0.seenAt) != true
+        }.map(\.issue))
     }
 
     public func entry(project: String, issue: Int) -> FactoryVerdictEntry? {
@@ -541,11 +550,8 @@ public final class FactoryVerdictStore {
         let before = entries
         let settledBefore = settled
         // A newer test of the same work is a new one to answer.
-        settled.removeAll { record in
-            guard record.project == report.project.id, !report.isOlder(than: record.seenAt),
-                  let revision = report.items.first(where: { $0.issue.number == record.issue })?.test?.revision
-            else { return false }
-            return revision != record.revision
+        settled.removeAll {
+            $0.project == report.project.id && report.offersNewerTest($0.issue, than: $0.revision, since: $0.seenAt)
         }
         for entry in before where entry.projectID == report.project.id {
             let item = report.items.first { $0.issue.number == entry.issue }
@@ -559,14 +565,14 @@ public final class FactoryVerdictStore {
                 let unsent = entry.phase == .holding || entry.phase == .sending
                 let nothingToLose = !unsent && entry.unanswered == nil && entry.wordsRequest == nil
                 if !report.truncated && (entry.phase == .saved || nothingToLose) {
-                    if entry.phase == .saved { confirm(entry, revision: nil, in: report) }
+                    if entry.phase == .saved { confirm(entry, revision: nil) }
                     remove(entry.id)
                 }
                 continue
             }
             if let answered = item.verdict {
                 if entry.phase != .sending {
-                    confirm(entry, revision: item.test?.revision, in: report)
+                    confirm(entry, revision: item.test?.revision)
                     settle(entry, answered, item)
                 }
             } else if let revision = item.test?.revision, revision != entry.request.revision {
@@ -590,11 +596,11 @@ public final class FactoryVerdictStore {
         if entries != before || settled != settledBefore { persist() }
     }
 
-    private func confirm(_ entry: FactoryVerdictEntry, revision: String?, in report: FactoryOverview) {
+    private func confirm(_ entry: FactoryVerdictEntry, revision: String?) {
         settled.removeAll { $0.project == entry.projectID && $0.issue == entry.issue }
         settled.append(.init(
             project: entry.projectID, issue: entry.issue, revision: revision ?? entry.request.revision,
-            seenAt: entry.seenAt, confirmedAt: report.generatedAt))
+            seenAt: entry.seenAt))
         settled.removeFirst(max(settled.count - Self.maximumSettled, 0))
     }
 
@@ -677,6 +683,7 @@ public final class FactoryVerdictStore {
     ) {
         guard generation == self.generation else { return }
         sends[id] = nil
+        let askAgain = overtaken.remove(id) != nil
         let wasCheck = checking.remove(id) != nil
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else { return }
         switch entries[index].phase {
@@ -702,6 +709,11 @@ public final class FactoryVerdictStore {
         }
         let entry = entries[index]
         persist()
+        // The connection came back while this attempt was out, so its lost reply is asked about once, identically.
+        if askAgain && entry.isRecoverable {
+            checking.insert(id)
+            send(id)
+        }
         // Still unknown after asking again: the row already says so.
         if wasCheck && (phase == .unconfirmed || phase == .unavailable) { return }
         if phase == .saved {
@@ -764,6 +776,13 @@ public extension FactoryOverview {
         return built < other
     }
 
+    /// This report names a different test of the issue than the one an answer for `revision` covers.
+    func offersNewerTest(_ issue: Int, than revision: String, since seenAt: String?) -> Bool {
+        guard !isOlder(than: seenAt),
+              let named = items.first(where: { $0.issue.number == issue })?.test?.revision else { return false }
+        return named != revision
+    }
+
     /// Tests Dan has answered leave To test and its counts, also in a report from before his answer, and stay out while
     /// a report cannot name the test's revision. A different revision brings the test back. Where it goes is the
     /// server's to say.
@@ -776,8 +795,7 @@ public extension FactoryOverview {
         for answer in answers {
             guard let index = result.items.firstIndex(where: {
                 $0.issue.number == answer.issue && $0.tone == .test && $0.verdict == nil
-                    && ($0.test.map { $0.revision == answer.revision } != false || isOlder(than: answer.seenAt))
-            }) else { continue }
+            }), !offersNewerTest(answer.issue, than: answer.revision, since: answer.seenAt) else { continue }
             let item = result.items.remove(at: index)
             result.counts.tests = max((result.counts.tests ?? 0) - 1, 0)
             for device in item.devices {
