@@ -22,7 +22,6 @@ struct WatchSessionView: View {
     @State private var orbVisible = true
     @State private var endVisible = false
     @State private var composerHeight: CGFloat = CGFloat(WatchDesignMetrics.ringButton)
-    @State private var safeAreaBottom: CGFloat = 0
     @State private var safeAreaTop: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
     @FocusState private var editingDraft: Bool
@@ -36,7 +35,7 @@ struct WatchSessionView: View {
 
     /// Real content after the newest message, so scrolling to the end brings it fully above the composer.
     private var clearance: CGFloat {
-        CGFloat(WatchChatLayout.endClearance(composerHeight: Double(composerHeight), safeAreaBottom: Double(safeAreaBottom)))
+        CGFloat(WatchChatLayout.endClearance(composerHeight: Double(composerHeight), stackSpacing: WatchDesignMetrics.gap))
     }
     private var bubbleMaxWidth: CGFloat {
         let width = contentWidth - 2 * CGFloat(WatchDesignMetrics.pagePadding)
@@ -62,7 +61,6 @@ struct WatchSessionView: View {
                     composer
                 }
                 .overlay(alignment: .top) { topShield }
-                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { safeAreaBottom = $0 }
                 .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { safeAreaTop = $0 }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
@@ -95,7 +93,7 @@ struct WatchSessionView: View {
     private var topShield: some View {
         VStack(spacing: 0) {
             WatchColor.ground.frame(height: safeAreaTop)
-            WatchEdgeFade(edge: .top).frame(height: CGFloat(WatchDesignMetrics.topFade))
+            WatchEdgeFade(edge: .top).frame(height: CGFloat(WatchDesignMetrics.edgeFade))
         }
         .offset(y: -safeAreaTop)
         .allowsHitTesting(false)
@@ -301,12 +299,16 @@ struct WatchSessionView: View {
             if enclosed { WatchComposerLights(isWorking: model.busy, isAnimated: lightsAnimated) }
         }
         .padding(.horizontal, CGFloat(WatchDesignMetrics.pagePadding))
+        .padding(.bottom, CGFloat(WatchDesignMetrics.composerBottom - WatchDesignMetrics.rowPaddingVertical))
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         .background(alignment: .bottom) {
             if !orbVisible {
-                WatchEdgeFade(edge: .bottom).frame(height: composerHeight + 24).offset(y: 8)
+                WatchEdgeFade(edge: .bottom).frame(height: composerHeight + CGFloat(WatchDesignMetrics.edgeFade))
             }
         }
+        // Anchored to the screen's bottom edge, not to the safe area above it, as the approved view draws it.
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     private var lightsAnimated: Bool {
@@ -346,29 +348,31 @@ struct WatchSessionView: View {
         .handGestureShortcut(.primaryAction, isEnabled: canTalk)
         .accessibilityLabel("Talk to Jarvis")
         .accessibilityIdentifier("watch.session.mark")
+        // The bigger mark sits a little lower than the buttons beside it.
+        .padding(.bottom, CGFloat(WatchDesignMetrics.markBottom - WatchDesignMetrics.composerBottom))
     }
 
     @ViewBuilder
     private var draftContent: some View {
-        // The system field fills whatever height it is offered, so the words size the row (one line, up to three) and
-        // the field only takes the tap: it opens the input with this text, and Cancel there leaves it as it was.
+        // The system field fills whatever height it is offered, so the words size the row (one line, up to three). The
+        // field itself is the visible control: a tap opens its input with these words, Cancel keeps them and Done only
+        // saves them. It is off while a message is in flight; only Send sends.
         Text(model.draft)
             .watchType(.body)
-            .foregroundStyle(composerDisabled ? WatchColor.inkMuted : WatchColor.ink)
             .lineLimit(3)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, CGFloat(WatchDesignMetrics.rowPaddingHorizontal))
-            .padding(.vertical, CGFloat(WatchDesignMetrics.gap))
+            .padding(.horizontal, CGFloat(WatchDesignMetrics.fieldInset))
+            .padding(.vertical, CGFloat(WatchDesignMetrics.fieldInsetVertical))
             .frame(maxWidth: .infinity, minHeight: CGFloat(WatchDesignMetrics.ringButton), alignment: .leading)
-            .background(WatchColor.fillControl,
-                        in: RoundedRectangle(cornerRadius: CGFloat(WatchDesignMetrics.rowRadius)))
-            .privacySensitive()
-            .accessibilityHidden(true)
+            .hidden()
             .overlay {
                 TextField("Message", text: $model.draft, axis: .vertical)
+                    .lineLimit(1...3)
+                    .watchType(.body)
+                    .foregroundStyle(WatchColor.ink)
                     .focused($editingDraft)
                     .disabled(composerDisabled)
-                    .opacity(WatchDesignMetrics.tapOnlyOpacity)
+                    .privacySensitive()
                     .accessibilityLabel("Edit message")
                     .accessibilityIdentifier("watch.session.editDraft")
             }
