@@ -52,7 +52,7 @@ Start with `README.md` (what the repo is and how to run it) and `docs/README.md`
 
 ## Work and communication
 
-**Windows Vision is binding.** Before planning, delegating, cleaning up, changing or reviewing Windows Vision, read the [Windows Vision architecture](../docs/vision-architecture.md). Every contributor, including the Orchestrator and all subagents, must follow it. Include the document in every Vision brief. Verify that decisions use the continuously updated screen feed sent to Live 1.2 and that the subsequent view proves the outcome. Reject a divergent implementation. If blocked, report the gap to Dan. Only Dan can change this direction.
+**Windows Vision is binding.** Before planning, delegating, cleaning up, changing or reviewing Windows Vision, read the [Windows Vision architecture](../docs/vision-architecture.md). Include it in every Vision brief. Every contributor, including the Orchestrator, must verify all three roles. Live 1.2 sees the continuous screen feed and verifies the outcome. One fast Decision model chooses the action. Codex CLI Computer Use executes it. Reject still images at every stage, including automatic provider and tool inputs. If the three roles cannot work together over continuous video, stop and report the gap to Dan. Never build or ship a fallback. Only Dan can change this direction.
 
 Dan authorizes the Orchestrator to publish approved changes to repository working instructions and role guides promptly in a focused PR and merge into `main` as soon as required checks and reviews pass. Do not wait for a feature release or ask for separate publication approval. Changes to Jarvis runtime instructions remain subject to the Product Constitution.
 
