@@ -166,7 +166,7 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
       isDeepStrictEqual(patch.attachments ?? base.attachments,base.attachments)) {
       headersOnly = { ...(patch.subject !== undefined && patch.subject !== fields.subject ? {subject:patch.subject} : {}),
         ...(patch.to ? {to:patch.to} : {}), ...(patch.cc ? {cc:patch.cc} : {}), ...(patch.bcc ? {bcc:patch.bcc} : {}) };
-    } else check(!rebuildLoses(raw,current.html),400,'edit_in_gmail_to_keep_links_and_images');
+    } else check(!rebuildLoses(raw,current.html,fields.text,!!patch.html),400,'edit_in_gmail_to_keep_links_and_images');
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);

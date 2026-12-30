@@ -2,7 +2,7 @@ import { defaultTreeAdapter as tree, type DefaultTreeAdapterMap } from 'parse5';
 import { z } from 'zod';
 import { mailAddressSchema, mailAttachmentSchema, mailIdSchema, type MailAddress, type MailAttachment,
   type MailDraft, type MailMessage, type MailSender, type MailUnknownSender } from '@jarvis/contracts';
-import { linearText, parseMailFragment } from './mail-html.js';
+import { blockElements, linearText, parseMailDocument, parseMailFragment } from './mail-html.js';
 import { check, DamagedContent, digest, fault, MiB, opaque, type Mailbox } from './mail-session.js';
 
 const tags = new Set('p br div span b strong i em u s del sub sup pre code blockquote hr h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
@@ -12,30 +12,53 @@ const unshown = (element: { tagName: string; attrs: { name: string; value: strin
   element.attrs.some(a => a.name === 'hidden' || (a.name === 'style' && /display\s*:\s*none|visibility\s*:\s*hidden/iu.test(a.value)));
 const escapeText = (s: string) => s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 
-/** Rebuild from text and fixed tag names only. Never serialize attributes, CSS, references or foreign content. */
+/** Whether the words at `at` are not joined to neighbours that would become part of an address. */
+const standsAlone = (text: string, at: number, length: number) => /(?:^|\s)[(<[{"']*$/u.test(text.slice(Math.max(0, at - 32), at)) &&
+  /^[)>\]}"'.,;:!?]*(?:\s|$)/u.test(text.slice(at + length));
+
+/**
+ * Rebuild from text and fixed tag names only. Never serialize attributes, CSS, references or foreign content.
+ * This is the one reading of a draft's HTML: its words, its rebuilt markup and its links share the same line breaks.
+ */
 export function inertHtml(input: string) {
   check(input.length <= 2 * MiB, 413, 'too_large');
   const root = parseMailFragment(input);
   check(root, 413, 'too_large');
   const html: string[] = [];
-  const text: string[] = [];
+  let text = '';
+  const anchors: { href: string; start: number; end: number }[] = [];
+  const newLine = () => { if (text && !text.endsWith('\n')) text += '\n'; };
   function walk(node: DefaultTreeAdapterMap['node'], depth: number) {
     check(depth < 128, 413, 'too_large');
     if (tree.isTextNode(node)) {
-      text.push(node.value);
+      text += node.value;
       html.push(escapeText(node.value));
       return;
     }
     const element = tree.isElementNode(node) ? node : undefined;
     const tag = element?.tagName ?? '';
     if (element && unshown(element)) return;
-    if (tags.has(tag)) html.push('<' + tag + '>');
+    // A block the rebuild has no tag for stays a block, so neither the words nor the markup join its neighbours.
+    const styled = !!element?.attrs.some(a => a.name === 'style' && /display\s*:\s*(?:block|table|flex|grid|list-item)/iu.test(a.value));
+    const block = styled || blockElements.has(tag);
+    const kept = blockElements.has(tag) ? tags.has(tag) ? tag : 'div' : styled ? 'div' : tags.has(tag) ? tag : '';
+    if (tag === 'br') text += '\n';
+    else if (block) newLine();
+    if (kept) html.push('<' + kept + '>');
+    const start = text.length;
     if ('childNodes' in node) for (const child of node.childNodes) walk(child, depth + 1);
-    if (tags.has(tag) && tag !== 'br' && tag !== 'hr') html.push('</' + tag + '>');
-    if (['br','p','li','tr','div','hr','blockquote'].includes(tag)) text.push('\n');
+    if (kept && kept !== 'br' && kept !== 'hr') html.push('</' + kept + '>');
+    const href = tag === 'a' ? element!.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
+    if (href && !href.startsWith('#')) anchors.push({ href, start, end: text.length });
+    if (block && tag !== 'br') newLine();
   }
-  walk(root, 0);
-  return { html: html.join(''), text: text.join('').trim() };
+  for (const child of root.childNodes) walk(child, 1);
+  const links = anchors.map(({ href, start, end }) => {
+    const inner = text.slice(start, end);
+    const shown = inner.trim();
+    return { href, shown, alone: !!shown && standsAlone(text, start + inner.length - inner.trimStart().length, shown.length) };
+  });
+  return { html: html.join(''), text: text.trim(), links };
 }
 
 export interface Part {
@@ -278,15 +301,51 @@ export function withHeaders(stored: string, changed: { subject?: string; to?: Ma
   return Buffer.from(fields.join(newline) + mime.slice(end.index),'latin1').toString('base64url');
 }
 
-// Elements that show something plain formatting cannot carry.
-const embedded = new Set(['img','svg','math','video','audio','object','embed','iframe','canvas','input','textarea','select','button']);
+// Elements that draw or hold something of their own, and the attributes and CSS that load something into any element.
+const replaced = new Set(('applet area audio button canvas embed frame iframe img input map marquee math meter object picture ' +
+  'progress select svg textarea video').split(' '));
+const loading = new Set(['background','data','poster','src','srcset']);
+const cssLoads = /(?:url|image-set)\s*\(/iu;
 type Element = DefaultTreeAdapterMap['element'];
-const embeds = (element: Element) => embedded.has(element.tagName) ||
-  element.attrs.some(a => a.name === 'background' || (a.name === 'style' && /url\s*\(/iu.test(a.value)));
-// The kept elements that set their text apart from its surroundings.
-const separates = new Set('p br div hr blockquote pre h1 h2 h3 h4 h5 h6 ul ol li table thead tbody tfoot tr td th'.split(' '));
-function someElement(node: DefaultTreeAdapterMap['node'], test: (element: Element) => boolean): boolean {
-  return (tree.isElementNode(node) && test(node)) || ('childNodes' in node && node.childNodes.some(child => someElement(child,test)));
+const draws = (element: Element) => replaced.has(element.tagName) ||
+  element.attrs.some(a => loading.has(a.name) || (a.name === 'style' && cssLoads.test(a.value))) ||
+  (element.tagName === 'style' && element.childNodes.some(child => tree.isTextNode(child) && cssLoads.test(child.value)));
+function elementsIn(node: DefaultTreeAdapterMap['node'], found: Element[] = []): Element[] {
+  if (tree.isElementNode(node)) found.push(node);
+  if ('childNodes' in node) for (const child of node.childNodes) elementsIn(child,found);
+  return found;
+}
+/** Every element of the whole document, its wrappers included; undefined when it is too complex to inspect. */
+function documentElements(source: string) {
+  const document = parseMailDocument(source);
+  return document && elementsIn(document);
+}
+
+// Everything that says something: letters, digits, currency and emoji, in order. Punctuation, list and quote marks and
+// the invisible marks that steer line breaking do not.
+const wordsIn = (text: string) => text.replace(/[\u00ad\u200b-\u200d\u2060\ufeff\ufffc]/gu,'').normalize('NFC')
+  .match(/[^\s\p{P}\p{Sm}\p{Sk}\p{Cc}\p{Cf}]+/gu) ?? [];
+/** Whether `text` holds all these words in this order; it may hold more, such as list marks and quote marks. */
+function says(text: string, words: string[]) {
+  const have = wordsIn(text);
+  let at = 0;
+  return words.every(word => {
+    while (at < have.length && have[at] !== word) at++;
+    return at++ < have.length;
+  });
+}
+/** How often each address can be read on its own in a text. */
+function addressesIn(text: string) {
+  const found = new Map<string, number>();
+  for (const token of text.split(/\s+/u)) {
+    let word = token.replace(/^[(<[{"']+/u,'');
+    for (let trimmed = 0; word && trimmed < 8; trimmed++) {
+      found.set(word,(found.get(word) ?? 0) + 1);
+      if (!/[)>\]}"'.,;:!?]$/u.test(word)) break;
+      word = word.slice(0,-1);
+    }
+  }
+  return found;
 }
 
 /** Whether writing `shown` as plain text leads exactly where `href` leads. */
@@ -306,40 +365,30 @@ function sameDestination(href: string, shown: string) {
   try { return new URL(written).href === new URL(href).href; } catch { return false; }
 }
 
-/** Whether only the words of this HTML would lose an embedded element or where a link leads. */
-function losesContent(root: DefaultTreeAdapterMap['node']) {
-  if (someElement(root,embeds)) return true;
-  let text = '';
-  const links: { href: string; start: number; end: number }[] = [];
-  (function walk(node: DefaultTreeAdapterMap['node'], shown: boolean) {
-    if (tree.isTextNode(node)) { if (shown) text += node.value; return; }
-    const element = tree.isElementNode(node) ? node : undefined;
-    const separator = element && separates.has(element.tagName) ? '\n' : '';
-    text += separator;
-    const start = text.length;
-    if ('childNodes' in node) for (const child of node.childNodes) walk(child,shown && !(element && unshown(element)));
-    const href = element?.tagName === 'a' ? element.attrs.find(a => a.name === 'href')?.value.trim() : undefined;
-    if (href && !href.startsWith('#')) links.push({ href, start, end: text.length });
-    text += separator;
-  })(root,true);
-  return links.some(({ href, start, end }) => {
-    const inner = text.slice(start,end);
-    const shown = inner.trim();
-    const from = start + inner.length - inner.trimStart().length;
-    // The address must stand alone, or the words next to it would become part of it.
-    return !shown || !/(?:^|\s)[(<[{"']*$/u.test(text.slice(Math.max(0,from - 32),from)) ||
-      !/^[)>\]}"'.,;:!?]*(?:\s|$)/u.test(text.slice(from + shown.length)) || !sameDestination(href,shown);
-  });
-}
 /**
- * Whether writing this draft again from Jarvis's plain formatting and files would lose a link, an image or where an image
- * sits in the text. Fonts and colours are not counted. `html` is the source `readMessage` proved whole.
+ * Whether writing this draft again as the words being edited, with its files, would lose something: an element that draws
+ * or loads, words or a link destination `editable` does not carry, or where an inline picture sits. An editor that writes
+ * `formatted` text works from the HTML, so then the HTML must also say all of `editable`. Fonts and colours are not
+ * counted. `html` is the source `readMessage` proved whole.
  */
-export function rebuildLoses(raw: RawMessage, html: string[]) {
-  const inline = parts(raw).files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')));
-  return inline || html.some(source => {
-    const root = parseMailFragment(source);
-    return !root || losesContent(root);
+export function rebuildLoses(raw: RawMessage, html: string[], editable: string, formatted: boolean) {
+  if (parts(raw).files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')))) return true;
+  if (!html.length) return false;
+  let anchors = 0;
+  for (const source of html) {
+    const found = documentElements(source);
+    if (!found || found.some(draws)) return true;
+    anchors += found.filter(e => e.tagName === 'a' && e.attrs.some(a => a.name === 'href' && /^\s*[^#\s]/u.test(a.value))).length;
+  }
+  const { text, links } = inertHtml(html.join('\n'));
+  // A link that reading leaves out, such as a hidden one, cannot be shown to survive.
+  if (anchors > links.length || !says(editable,wordsIn(text)) || (formatted && !says(text,wordsIn(editable)))) return true;
+  const written = addressesIn(editable);
+  const needed = new Map<string, number>();
+  return links.some(({ href, shown, alone }) => {
+    const copies = (needed.get(shown) ?? 0) + 1;
+    needed.set(shown,copies);
+    return !alone || !sameDestination(href,shown) || (written.get(shown) ?? 0) < copies;
   });
 }
 /** Whether the HTML holds something that neither its words nor the file list show, such as a remote picture. */
@@ -347,11 +396,11 @@ export function holdsUnlistedContent(raw: RawMessage, html: string[]) {
   const listed = new Set(parts(raw).files.map(f => header(f.part,'content-id').replace(/^<|>$/gu,'')).filter(Boolean));
   const unlisted = (element: Element) => {
     const source = element.tagName === 'img' ? element.attrs.find(a => a.name === 'src')?.value ?? '' : '';
-    return embeds(element) && !(/^cid:/iu.test(source) && listed.has(source.slice(4)));
+    return draws(element) && !(/^cid:/iu.test(source) && listed.has(source.slice(4)));
   };
   return html.some(source => {
-    const root = parseMailFragment(source);
-    return !root || someElement(root,unlisted);
+    const found = documentElements(source);
+    return !found || found.some(unlisted);
   });
 }
 

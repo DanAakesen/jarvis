@@ -269,7 +269,7 @@ describe('owner Mail', () => {
     expect((await app.inject({url:'/mail/messages/m1/attachments/foreign',headers})).statusCode).toBe(404);
     expect((await app.inject({url:'/mail/threads/t1?messageId=other',headers})).statusCode).toBe(404);
     expect(inertHtml('<svg><script>alert()</script></svg><a href="javascript:x"><b>Safe</b></a><style>url(x)</style>'))
-      .toEqual({html:'<b>Safe</b>',text:'Safe'});
+      .toMatchObject({html:'<b>Safe</b>',text:'Safe'});
   });
   it('keeps hidden words out of Chat, reading and forwarding when a message is too complex to format',async () => {
     const {box,store,call,google} = await setup();
@@ -560,6 +560,85 @@ describe('owner Mail', () => {
       '<img src="cid:photo">','--r','Content-Type: image/png','Content-Disposition: inline; filename="photo.png"','Content-ID: <photo>',
       'Content-Transfer-Encoding: base64','','iVBORw0KGgo=','--r--',''].join('\r\n');
     expect(await (await storedDraft(picture)).open()).toMatchObject({text:'',attachments:[{name:'photo.png'}]});
+  });
+  const link = 'https://example.org/Offer/A2';
+  const anchor = '<a href="' + link + '">' + link + '</a>';
+  /** The plain text of the last draft Jarvis built. */
+  const plainWritten = (call: Parameters<typeof written>[0]) =>
+    Buffer.from(/base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/u.exec(written(call))![1]!,'base64').toString();
+  it.each([anchor + '<p>Order</p>',anchor + '<h2>Order</h2>',anchor + '<section>Order</section>','Order<div>' + anchor + '</div>Now',
+    '<table><tr><td>' + anchor + '</td><td>Order</td></tr></table>','<center>' + anchor + '</center><center>Order</center>',
+  ])('opens and saves a link apart from the block beside it: %s',async html => {
+    const {box,store,call,open} = await storedDraft(htmlDraft(html,''));
+    const draft = await open();
+    expect(draft.text.split(/\s+/u)).toEqual(expect.arrayContaining([link,'Order']));
+    await saveDraft(box,store,{text:draft.text + '\nThanks'},'correct',draft.revision);
+    expect(plainWritten(call).split(/\s+/u)).toEqual(expect.arrayContaining([link,'Order','Thanks']));
+  });
+  it.each([
+    ['words joined after a link',anchor + '<span>Order</span>',''],
+    ['words joined before a link','Order<b>' + anchor + '</b>',''],
+    ['a plain part without the link','<p>' + anchor + '</p>','See the offer'],
+    ['a plain part with a longer address','<p>' + anchor + '</p>',link + '/details'],
+    ['a plain part with the address in another case','<p>' + anchor + '</p>',link.toLowerCase()],
+    ['a plain part with one of two copies','<p>' + anchor + '</p><p>' + anchor + '</p>',link],
+    ['a plain part without some words','<p>Hi</p><p>Important</p>','Hi'],
+    ['a hidden link','Hi<div style="display:none">' + anchor + '</div>',''],
+    ['a background on the body','<body style="background-image:url(https://example.org/p.png)"><p>Hi</p></body>','Hi'],
+  ])('refuses a body edit over %s and keeps the stored body through a subject edit',async (_name,html,plain) => {
+    const mime = htmlDraft(html,plain);
+    const {box,store,call,open,puts} = await storedDraft(mime);
+    const draft = await open();
+    await expect(saveDraft(box,store,{text:draft.text + '\nThanks'},'correct',draft.revision)).rejects.toMatchObject({code:400});
+    expect(puts()).toBe(0);
+    await saveDraft(box,store,{subject:'Changed'},'correct',(await open()).revision);
+    expect(written(call).slice(written(call).indexOf('\r\n\r\n'))).toBe(mime.slice(mime.indexOf('\r\n\r\n')));
+  });
+  it.each([
+    '<body style="background-image:url(https://example.org/p.png)"></body>',
+    '<html><body background="https://example.org/p.png"><div><br></div></body></html>',
+    '<html style="background:URL(https://example.org/p.png)"><body></body></html>',
+    '<html><head><style>body { background: url(https://example.org/p.png) }</style></head><body></body></html>',
+    '<table background="https://example.org/p.png"><tr><td></td></tr></table>',
+    '<div style="background:image-set(\'p.png\' 1x)"></div>',
+    '<x-card src="https://example.org/p.png"></x-card>',
+  ])('never opens or rewrites a wordless draft whose document loads something: %s',async html => {
+    const {app,raw,puts} = await storedDraft(htmlDraft(html,''));
+    raw().payload = gmailPayload(htmlDraft(html,'')) as never;
+    const answers = [await app.inject({url:'/mail/drafts/correct',headers}),await app.inject({method:'PATCH',url:'/mail/drafts/correct',
+      payload:{text:'Thanks'},headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"seen"'}})];
+    for (const answer of answers) {
+      expect(answer.statusCode).toBe(422);
+      expect(answer.json().error).toBe('open_in_gmail');
+    }
+    expect(puts()).toBe(0);
+  });
+  it.each([
+    ['','<html><head><meta http-equiv="content-type" content="text/html; charset=us-ascii"></head><body dir="auto" style="overflow-wrap: break-word; line-break: after-white-space;"></body></html>'],
+    ['Hello *bold* words','<div>Hello <b>bold</b> words</div>'],
+    ['- one\n- two\n\nBest\nDan','<ul><li>one</li><li>two</li></ul><div><br></div><div>Best<br>Dan</div>'],
+    ['Hi\r\n> quoted words\r\n','Hi<blockquote type="cite">quoted words</blockquote>'],
+    ['Plan\n1. one\n' + link,'<style>p { color: black }</style><p>Plan</p><ol><li>one</li></ol><p>' + anchor + '</p>'],
+  ])('keeps a phone draft editable when its text says all its HTML says: %s',async (plain,html) => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html,plain));
+    await saveDraft(box,store,{text:plain + '\nThanks'},'correct',(await open()).revision);
+    expect(puts()).toBe(1);
+  });
+  it('keeps words that only one alternative has, whichever the editor writes from',async () => {
+    const mime = htmlDraft('<p>Hi 👍</p>','Hi 👍\nDeadline Friday');
+    const formatted = await storedDraft(mime);
+    // A rich editor writes from the HTML, so it would drop what only the plain part says.
+    await expect(saveDraft(formatted.box,formatted.store,{text:'Hi 👍 all',html:'<p>Hi 👍 all</p>'},'correct',(await formatted.open()).revision))
+      .rejects.toMatchObject({code:400});
+    expect(formatted.puts()).toBe(0);
+    await saveDraft(formatted.box,formatted.store,{text:'Hi 👍\nDeadline Friday\nThanks'},'correct',(await formatted.open()).revision);
+    expect(formatted.puts()).toBe(1);
+    const symbol = await storedDraft(htmlDraft('<p>Hi</p><p>👍</p>','Hi'));
+    await expect(saveDraft(symbol.box,symbol.store,{text:'Hi all'},'correct',(await symbol.open()).revision)).rejects.toMatchObject({code:400});
+  });
+  it('separates what the HTML shows as blocks by its styles',async () => {
+    const {open} = await storedDraft(htmlDraft('<span style="display:block">Hello</span><span style="display: block">World</span>',''));
+    expect(await open()).toMatchObject({text:'Hello\nWorld',html:'<div>Hello</div><div>World</div>'});
   });
   it('keeps links, images and styles byte for byte when only the subject or recipients change',async () => {
     const {box,store,call,open} = await storedDraft(richMime);
