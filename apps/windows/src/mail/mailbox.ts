@@ -231,6 +231,8 @@ export type Meta = {
   backfill: { folder: number; cursor: string | null; rows: number; done: boolean; complete: boolean; partial: boolean };
   /** The newest conversations were kept for offline reading (no mirror). */
   warmed: boolean;
+  /** Drafts that may be gone and have not been confirmed either way. Written with the change position, so it cannot outrun them. */
+  unsure?: string[];
 };
 export type Row = { t: Thread; /** The revision of the conversation kept in `d.<hash>`. */ d?: string; /** Something changed here that the kept conversation does not show yet. */ x?: true; /** A body in the kept conversation was not read yet by the mirror: a reopen asks again. */ p?: true;
   /** For the state `t.revision` names: what each folder's list said about unread, and the messages' label sets. */
@@ -270,6 +272,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
 
   const stored = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 3 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number");
   let meta = stored ?? blank(account);
+  if (meta.unsure !== undefined && !strings(meta.unsure)) delete meta.unsure;
   /** Meta is written with the first rows or lists, so a copy without one is not this format's. */
   let metaStored = !!stored;
   /** Everything but downloaded attachments goes, to be read again from the service. */
@@ -297,7 +300,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   const touched = new Map<string, number>();
   const names = new Map<string, string>();
   const kept = new Map<string, Detail>();
-  const saved = new Map<string, DraftRef>(), retired = new Map<string, number>();
+  const saved = new Map<string, DraftRef>(), retired = new Map<string, number>(), doubted = new Map<string, number>();
   let scanned: Promise<void> | null = null;
   const remember = (id: string, detail: Detail) => { kept.delete(id); kept.set(id, detail); while (kept.size > DETAILS_IN_MEMORY) kept.delete(kept.keys().next().value!); };
 
@@ -448,8 +451,16 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     },
     dropDraft(id: string) { return run(async () => { await io.remove(await names_("dr.", id)); saved.delete(id); }); },
     /** The provider said it is gone, or we deleted it: a read already under way cannot bring it back. */
-    retireDraft(id: string) { retired.set(id, ++seq); return box.dropDraft(id); },
+    retireDraft(id: string) { retired.set(id, ++seq); box.settle(id); return box.dropDraft(id); },
     retired: (id: string, since = -1): boolean => (retired.get(id) ?? -1) > since,
+    /** Confirmations still open. An answer to a read begun before the latest doubt does not close it. */
+    doubts: (): string[] => meta.unsure ?? [],
+    doubt(id: string) { doubted.set(id, ++seq); if (!box.doubts().includes(id)) { meta.unsure = [...box.doubts(), id]; box.save(); } },
+    settle(id: string, since = seq) {
+      if ((doubted.get(id) ?? 0) > since || !box.doubts().includes(id)) return;
+      meta.unsure = box.doubts().filter(x => x !== id);
+      box.save();
+    },
 
     async download(messageId: string, attachmentId: string, declared?: number): Promise<{ mimeType: string; bytes: ArrayBuffer } | null> {
       const bytes = await io.read(await names_("a.", messageId + "\n" + attachmentId));
@@ -480,7 +491,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     /** A new start: the service said the position is gone, or the feed it comes from changed. Everything but downloaded attachments is dropped and read again. */
     async reset(source: Meta["source"] = meta.source): Promise<void> {
       seq++;
-      meta = { ...blank(account), source, epoch: meta.epoch + 1 };
+      meta = { ...blank(account), source, epoch: meta.epoch + 1, ...(meta.unsure ? { unsure: meta.unsure } : {}) };
       rows.clear(); views.clear(); kept.clear(); touched.clear(); saved.clear(); scanned = null;
       dirty.shards.clear(); dirty.meta = false; dirty.views = false;
       await run(async () => {

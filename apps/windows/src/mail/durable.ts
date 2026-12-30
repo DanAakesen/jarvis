@@ -12,7 +12,7 @@
  * `step(account)` is one unit of background work for `sync.ts`: the change feed, then the older mail (mirror) or a warm copy of the newest (no mirror).
  */
 import { decodeEntities } from "./format.ts";
-import { MailError, draftGone, rowKey } from "./mail-types.ts";
+import { MailError, draftGone, isContentError, rowKey } from "./mail-types.ts";
 import type { ActionItem, ActionKind, BodiesResult, Changes, Detail, Draft, FolderId, Label, MailAdapter, Message, Page, Status, Thread, ThreadsQuery } from "./mail-types.ts";
 import { byRecent, createVault, derivable, folderKey, isDetail, isThread, localSearch, openBox, readStatus, scoped, shows, splitUnread, viewKey, writeStatus } from "./mailbox.ts";
 import type { Blobs, Box, DraftRef, Meta, View } from "./mailbox.ts";
@@ -209,15 +209,22 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   async function recheck(a: Acct, box: Box, suspects: (held: [string, DraftRef][]) => string[]) {
     const held = new Map<string, DraftRef>(options.pointers?.held(a.id).map(p => [p.draftId, { threadId: p.threadId }]));
     for (const [id, ref] of await attempt(() => box.heldDrafts()) ?? []) held.set(id, { threadId: ref.threadId ?? held.get(id)?.threadId, messageId: ref.messageId });
-    for (const id of suspects([...held])) {
+    const ids = suspects([...held]);
+    // Noted before asking and saved with the change position, so a failure here is asked again after that position has moved on.
+    for (const id of ids) box.doubt(id);
+    for (const id of ids) {
       const since = box.mark();
-      try { const draft = await ask(a, () => a.inner.getDraft(id)); await attempt(() => box.putDraft(draft, since)); }
+      try { const draft = await a.inner.getDraft(id); await attempt(() => box.putDraft(draft, since)); box.settle(id, since); }
       catch (error) {
         if (draftGone(error)) await retire(a, box, id);
-        else if (soft(error)) return;
+        // Unreadable is still there. An outage or any other answer leaves the question open for the next sync.
+        else if (isContentError(error)) box.settle(id, since);
+        else if (error instanceof MailError && (error.code === "network" || error.code === "throttled")) return;
       }
     }
   }
+  /** Confirmations a failure left open, asked once after each sync that reached the service. */
+  const recheckDoubts = async (a: Acct, box: Box) => { if (box.doubts().length) await recheck(a, box, () => [...box.doubts()]); };
   /**
    * Conversations as the service just described them (no drafts for one that is gone): a held draft whose own message is not in its conversation
    * was saved again or discarded, so it is asked about. One whose message is still there needs no request.
@@ -400,6 +407,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       if (!from) return;
       const c = await ask(a, () => mirror.changes(from, 500)).catch(error => { if (staleCursor(error)) return null; throw error; });
       if (!live(box, epoch)) return;
+      if (!pages) { await recheckDoubts(a, box); if (!live(box, epoch)) return; }
       if (!c || c.resetRequired) { await restart(a, box); return; }
       const done = await apply(a, box, epoch, c.changedThreadIds, c.removedThreadIds, id => mirrorDetail(a, mirror, id));
       if (!done) return;
@@ -416,6 +424,8 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const mirror = mirrorOf(a, box);
     if (mirror) return pollMirror(a, box, mirror, epoch);
     const c = await ask(a, () => a.inner.changes(from));
+    if (!live(box, epoch)) return;
+    await recheckDoubts(a, box);
     if (!live(box, epoch)) return;
     if (c.syncCursor === from && !c.resetRequired) return;
     if (c.resetRequired || c.changedThreadIds.length > tune.maxChanged) {
@@ -599,10 +609,12 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           // An answer that was already on its way when the draft was confirmed gone says nothing now.
           if (box.retired(id, since)) throw removed();
           await attempt(() => box.putDraft(d, since));
+          box.settle(id, since);
           return d;
         }
         catch (error) {
           if (draftGone(error)) await retire(a, box, id);
+          else if (isContentError(error)) box.settle(id, since);
           else if (soft(error) && box.retired(id)) throw removed();
           const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error;
         }
@@ -690,7 +702,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     }) };
   }
   async function stale(a: Acct) { invalidateLabels(a, await boxOf(a)); }
-  async function keep(a: Acct, d: Draft, since?: number) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d, since)); draftsOutdated(box); } }
+  async function keep(a: Acct, d: Draft, since?: number) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d, since)); if (since !== undefined) box.settle(d.draftId, since); draftsOutdated(box); } }
   async function gone(a: Acct, id: string, sent = false) {
     const box = await boxOf(a);
     if (!box) return;

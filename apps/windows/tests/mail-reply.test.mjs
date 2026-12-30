@@ -224,6 +224,38 @@ test("leaving Mail while a save is still out keeps the warning and brings the ed
   assert.equal(asks(), false);
 }));
 
+test("Resume says a draft is gone only when the provider says it is missing", options, () => withMailPage(async page => {
+  const { window, document, fx } = page;
+  let failure = null, at = 0, reads = 0;
+  window.jarvisWindow = { mail: async (operation, input) => operation === "mailDraftGet" && failure && ++reads === at ? failure : fx.transport(operation, input) };
+  const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim().startsWith(label));
+  const click = async element => { await act(async () => element.click()); await page.settle(); };
+  const editor = () => document.querySelector(".jv-mail-editor");
+  const said = () => page.notices.map(n => n.message).join(" | ");
+  await page.mount(); await page.settle();
+  await click(document.querySelector("#mail-row-t03 .jv-mail-main"));
+  await click(button("Reply"));
+  await act(async () => { editor().textContent = "Kept words"; editor().dispatchEvent(new window.Event("input", { bubbles: true })); });
+  await click(button("Close"));
+  const lost = { status: 404, body: { error: "not_found" } }, down = { status: 503, body: { error: "unavailable" } };
+  for (const [which, reply] of [[1, lost], [2, lost], [2, down]]) {
+    failure = reply; at = which; reads = 0;
+    await click(button("Resume reply"));
+    assert.equal(reads >= which, true, "read " + which + " was asked");
+    assert.doesNotMatch(said(), /sent or removed|no longer there/, "read " + which + " " + reply.status);
+    assert.match(said(), /could not be opened|unavailable/i);
+    assert.equal(editor(), null);
+  }
+  failure = null;
+  await click(button("Resume reply"));
+  assert.equal(editor()?.textContent, "Kept words", "the draft was there all along");
+  await click(button("Close"));
+  fx.state.drafts.clear();
+  await click(button("Resume reply"));
+  assert.match(said(), /sent or removed/);
+  assert.equal(button("Resume reply"), undefined);
+}));
+
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
   for (const sync of [true, false]) await withMailPage(async page => {
     const { window, document, fx } = page;

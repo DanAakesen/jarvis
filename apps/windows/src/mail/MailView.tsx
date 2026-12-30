@@ -16,7 +16,7 @@ import { Slot } from "./Slot.tsx";
 import { dropAction, MailSidebar } from "./MailSidebar.tsx";
 import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMailIntent, setMailSelection, takeMailIntent } from "./assist.ts";
 import { adrift, remember, restore, type Spot } from "./focus.ts";
-import { draftUnreadable, gmailDrafts } from "./compose.ts";
+import { draftNotOpened, draftUnreadable, gmailDrafts } from "./compose.ts";
 import { riskyFile, senderName } from "./format.ts";
 import { MailError, draftGone, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
@@ -322,14 +322,19 @@ export function MailView({ account }: { account: string | null }) {
         if (store.state.place.kind === "folder" && store.state.place.id === "drafts") { store.invalidate(); void store.load({ fresh: true }); }
       }
       else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
-      else notify(reason(error, "That draft could not be opened. It is still saved."), { error: true });
+      else notify(error instanceof MailError && error.code === "not-found" ? draftNotOpened : reason(error, draftNotOpened), { error: true });
       return false;
     }
     const { threadId, messageId } = draft;
+    /** The editor reads the draft once more: only a confirmed missing one is called gone. */
+    const failed = (state: { final: boolean; removed: boolean; error: string }) => {
+      if (state.removed) unpark(draftId);
+      notify(state.final ? draftUnreadable.open : state.removed ? gone : state.error, { error: true, ...(state.final ? { open: () => openLink(gmailDrafts) } : {}) });
+    };
     const alone = async (why?: string) => {
       store.closeDetail(); setGhost(null); setClosing(false); setReplyClosing(false); setActive("");
       const made = await writing.begin({ mode: "compose", draftId });
-      if (made?.state.phase === "failed") { if (!made.state.final) notify(gone, { error: true }); return false; }
+      if (made?.state.phase === "failed") { if (!made.state.final) failed(made.state); return false; }
       if (why) notify(why);
       return true;
     };
@@ -343,7 +348,7 @@ export function MailView({ account }: { account: string | null }) {
     const row = store.state.detail!.thread;
     if (!store.state.items.some(t => t.threadId === threadId)) setExtra(row);
     const made = await writing.begin({ mode: draft.mode, threadId, messageId, draftId, inline: true });
-    if (made?.state.phase === "failed") { void writing.leave(); notify(made.state.final ? draftUnreadable.open : gone, { error: true, ...(made.state.final ? { open: () => openLink(gmailDrafts) } : {}) }); return false; }
+    if (made?.state.phase === "failed") { void writing.leave(); failed(made.state); return false; }
     return true;
   }
 

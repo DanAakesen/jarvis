@@ -86,6 +86,7 @@ export const draftUnreadable = {
   discard: "Gmail can’t read all of this draft, so it can’t be discarded from here. Open it in Gmail to remove it.",
 };
 const draftRemoved = "This draft was removed in another app. Your text is still here: save it as a new draft to keep it.";
+export const draftNotOpened = "That draft could not be opened. It is still saved.";
 const printOf = (s: Pick<ComposeState, "fields" | "attachments">) => JSON.stringify([s.fields.to, s.fields.cc, s.fields.bcc, s.fields.subject, s.fields.text, s.fields.html, s.attachments.map(a => a.id)]);
 
 const held = (list: Attachment[]): Held[] => list.map(a => ({ ...a, ref: { attachmentId: a.id } }));
@@ -291,7 +292,11 @@ export function createComposer(options: {
         const draft = await adapter.getDraft(draftId);
         if (disposed) return;
         set({ phase: "ready", draft, fields: fieldsOf(draft), attachments: held(draft.attachments), recipientHint: draft.recipientReviewRequired === true });
-      } catch (error) { set(error instanceof MailError && error.code === "content" ? { phase: "failed", error: draftUnreadable.open, final: true } : { phase: "failed", error: message(error, "The draft could not be opened.") }); }
+      } catch (error) {
+        if (error instanceof MailError && error.code === "content") return set({ phase: "failed", error: draftUnreadable.open, final: true });
+        // Another not-found is not proof it is gone, so it never reads as if it were.
+        set({ phase: "failed", removed: draftGone(error), error: error instanceof MailError && error.code === "not-found" ? draftNotOpened : message(error, draftNotOpened) });
+      }
     },
 
     /** A change to the draft. A person's change is dirty, withdraws the assist selection and schedules an autosave; `internal` is Jarvis's own (signature, suggestion). */

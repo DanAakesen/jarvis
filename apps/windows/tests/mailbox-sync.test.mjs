@@ -1245,6 +1245,41 @@ test("drafts: a read that answers after the draft was confirmed gone restores no
   }
 });
 
+for(const sync of [true,false])test(`drafts: a confirmation that fails once is asked again after the change position moved on and a restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const park=pointers();park.park(replyDraft,"t08");
+    let fail=false;
+    const answer=op=>{if(fail&&op==="mailDraftGet"){fail=false;return {status:503,body:{error:"unavailable"}};}};
+    let durable=r.open({pointers:park,answer});
+    if(sync)await settleSync(r,durable);
+    await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50});
+    await durable.adapterFor("acct-a").getDraft(replyDraft);
+    r.fx.providerDiscard(replyDraft);
+    fail=true;
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.equal(fail,false,"the confirmation was asked and failed");
+    assert.deepEqual(park.ids(),[replyDraft],"an outage retires nothing");
+    r.fx.controls.offline=true;
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.equal((await durable.adapterFor("acct-a").getDraft(replyDraft)).draftId,replyDraft,"not yet confirmed, so it still opens");
+    await durable.release();
+    r.fx.controls.offline=false;
+    durable=r.open({pointers:park,answer});
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.deepEqual(park.ids(),[],"confirmed by the next sync, though nothing changed since");
+    const asked=r.calls("mailDraftGet");
+    for(let i=0;i<3;i++){r.clock.t+=60_000;await durable.step("acct-a");}
+    assert.equal(r.calls("mailDraftGet"),asked,"and not asked again");
+    await durable.release();
+    r.fx.controls.offline=true;
+    const again=r.open({pointers:park});
+    await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft));
+    await again.release();
+  }finally{await r.done();}
+});
+
 test("drafts: a 404 that does not say the draft is missing retires nothing",async()=>{
   const r=await rig({sync:false});
   try{
