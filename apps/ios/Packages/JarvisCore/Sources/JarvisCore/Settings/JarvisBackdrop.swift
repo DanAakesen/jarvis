@@ -36,10 +36,10 @@ public enum JarvisBackdropChoice: Equatable, Sendable {
     }
 
     /// What the cold-start opening draws behind Gravity: the choice Home draws, except that the private picture waits
-    /// for the unlocked owner and never reaches the app switcher. Nil is the plain page, so a picture is never
-    /// preceded by the default dots.
-    public func underOpening(isUnlocked: Bool, isCovered: Bool) -> JarvisBackdropChoice? {
-        if case .image = self, !isUnlocked || isCovered { return nil }
+    /// for the unlocked owner, never reaches the app switcher and is nil until the phone has it. Nil is the plain page,
+    /// so a picture is never preceded by the default dots.
+    public func underOpening(isUnlocked: Bool, isCovered: Bool, hasPicture: Bool) -> JarvisBackdropChoice? {
+        if case .image = self, !isUnlocked || isCovered || !hasPicture { return nil }
         return self
     }
 }
