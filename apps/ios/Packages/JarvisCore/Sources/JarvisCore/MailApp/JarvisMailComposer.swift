@@ -64,8 +64,13 @@ import Observation
     @ObservationIgnored private var isDiscarded = false
     @ObservationIgnored private var isConflicted = false
     @ObservationIgnored private var lostFiles: [String] = []
-    /// Review has said what it would replace or leave behind.
-    @ObservationIgnored private var isWarned = false
+    /// Names of the files in the Gmail draft, as last read or written.
+    @ObservationIgnored private var draftFiles: [String] = []
+    /// What Review last told Dan writing would do, and the Gmail revision it was about.
+    @ObservationIgnored private var acknowledged: (note: String, revision: String?)?
+    @ObservationIgnored private var isReviewing = false
+    /// Counts removals found, so a press never acts on one that arrived while it waited.
+    @ObservationIgnored private var removals = 0
 
     init(key: String, mode: JarvisMailDraftMode, adapter: any JarvisMailAdapter,
          drafts: (any JarvisMailDraftKeeping)?, threadId: String? = nil, messageId: String? = nil,
@@ -99,6 +104,7 @@ import Observation
             to: record.to, cc: record.cc, subject: record.subject, body: record.body))
         isConflicted = record.isConflicted == true
         lostFiles = record.lostFiles ?? []
+        draftFiles = record.files ?? []
         isRemoved = record.isRemoved == true
         error = holdNote
     }
@@ -143,13 +149,14 @@ import Observation
     private var holdNote: String? { isRemoved ? removedNote : isConflicted ? Self.changedNote : nil }
 
     /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward). Autosave never
-    /// writes over Gmail's newer text or brings a removed draft back; reviewing or attaching does.
+    /// writes over Gmail's newer text or brings a removed draft back; Review or Attach can.
     @discardableResult
     public func save(force: Bool = false) async -> Bool {
-        await save(force: force, isExplicit: false)
+        await save(force: force, press: nil)
     }
 
-    private func save(force: Bool, isExplicit: Bool) async -> Bool {
+    /// `press` is set for Review or Attach: the removals found when Dan pressed it.
+    private func save(force: Bool, press: Int?) async -> Bool {
         while let running = saving { _ = await running.value }
         guard !isDiscarded else { return false }
         persist()
@@ -159,12 +166,16 @@ import Observation
         }
         if draftId != nil && saved == nil {
             guard await load() else { return false }
-            return await save(force: force, isExplicit: isExplicit)
+            return await save(force: force, press: press)
         }
-        if !isExplicit, let note = holdNote {
+        if let press {
+            // A removal that arrived while this press waited is only shown; acting on it takes another press.
+            guard removals == press, isAcknowledged() else { return false }
+        } else if let note = holdNote {
             saveState = .failed(note)
             return false
         }
+        // Checked in the same turn that claims the lane, so no read or save can change it first.
         return await exclusively { await self.performSave() }
     }
 
@@ -227,7 +238,7 @@ import Observation
         restored = nil
         attachments = draft.attachments
         needsRecipients = draft.recipientReviewRequired == true
-        if isBoth { isWarned = false }
+        draftFiles = draft.attachments.map(\.name)
         isConflicted = isBoth || isConflicted && isDirty
     }
 
@@ -241,8 +252,8 @@ import Observation
     /// with none, nothing is kept.
     func loseDraft() {
         guard let gone = draftId else { return }
+        removals += 1
         let hasEdits = !unsavedFields.isEmpty && hasContent
-        let files = attachments.map(\.name)
         restored = nil
         isConflicted = false
         draftId = nil
@@ -255,8 +266,9 @@ import Observation
         saveState = .idle
         if hasEdits {
             isRemoved = true
-            lostFiles = files
-            isWarned = false
+            lostFiles = draftFiles
+            draftFiles = []
+            acknowledged = nil
             // A draft made from this later must hold what is on screen.
             touched.formUnion(Fields.names)
             error = removedNote
@@ -319,31 +331,33 @@ import Observation
         uploading += 1
         defer { uploading -= 1 }
         let hadDraft = draftId != nil
-        if hadDraft && saved == nil { await load() }
-        if isConflicted {
-            error = "Also changed in Gmail. Review first, then attach."
+        // A removal already on screen, with no files lost, is recreated by attaching, as by Review.
+        let press = isRemoved && lostFiles.isEmpty ? removals : nil
+        // Saving first waits for a read or save under way, so a conflict or removal is known before adding.
+        guard await save(force: true, press: press) else {
+            if hadDraft && draftId == nil { leftBehind(name) } else if press == nil && holdNote != nil { sayReviewFirst() }
             return
         }
-        // Removed elsewhere just now: say so rather than bring the draft back.
-        if !(hadDraft && draftId == nil), await save(force: true, isExplicit: true) {
-            do {
-                let attachment = try await adapter.upload(
-                    JarvisMailUpload(name: name, mimeType: mimeType, data: data), key: JarvisMailKey.new())
-                try await replaceAttachments { $0.map { .existing($0.id) } + [.upload(attachment.id)] }
-                return
-            } catch {
-                guard Self.isGone(error) else { return self.error = JarvisMailStore.message(error) }
-                loseDraft()
-            }
+        do {
+            let attachment = try await adapter.upload(
+                JarvisMailUpload(name: name, mimeType: mimeType, data: data), key: JarvisMailKey.new())
+            while let running = saving { _ = await running.value }
+            if isConflicted { return sayReviewFirst() }
+            if await replaceAttachments({ $0.map { .existing($0.id) } + [.upload(attachment.id)] }) { return }
+        } catch {
+            self.error = JarvisMailStore.message(error)
         }
-        if hadDraft && draftId == nil { leftBehind(name) }
+        if draftId == nil { leftBehind(name) }
+    }
+
+    private func sayReviewFirst() {
+        error = (isRemoved ? "Removed or sent in Gmail." : "Also changed in Gmail.") + " Review first, then attach."
     }
 
     /// A file that did not go along with a removed draft.
     private func leftBehind(_ file: String) {
         guard isRemoved, !lostFiles.contains(file) else { return }
         lostFiles.append(file)
-        isWarned = false
         error = removedNote
         saveState = .failed(removedNote)
         persist()
@@ -352,53 +366,62 @@ import Observation
     public func remove(_ attachment: JarvisMailAttachment) async {
         uploading += 1
         defer { uploading -= 1 }
-        do {
-            try await replaceAttachments { $0.filter { $0.id != attachment.id }.map { .existing($0.id) } }
-        } catch {
-            if Self.isGone(error) { loseDraft() } else { self.error = JarvisMailStore.message(error) }
+        _ = await replaceAttachments { $0.filter { $0.id != attachment.id }.map { .existing($0.id) } }
+    }
+
+    /// Writes only the files, in turn with reads and saves, so unsaved text stays.
+    private func replaceAttachments(
+        _ make: @escaping @MainActor ([JarvisMailAttachment]) -> [JarvisMailAttachmentRef]
+    ) async -> Bool {
+        while let running = saving { _ = await running.value }
+        return await exclusively {
+            guard let draftId = self.draftId, let revision = self.revision else { return false }
+            let sent = self.fields, unsaved = self.unsavedFields
+            do {
+                let patch = JarvisMailDraftPatch(attachments: make(self.attachments))
+                let draft = try await self.adapter.patchDraft(draftId, revision: revision, patch,
+                                                              key: JarvisMailKey.new())
+                self.step = .edit
+                self.merge(draft, unsaved: unsaved, before: sent)
+                self.persist()
+                return true
+            } catch {
+                if Self.isGone(error) { self.loseDraft() } else { self.error = JarvisMailStore.message(error) }
+                return false
+            }
         }
     }
 
-    private func replaceAttachments(
-        _ make: @escaping ([JarvisMailAttachment]) -> [JarvisMailAttachmentRef]
-    ) async throws {
-        while let running = saving { _ = await running.value }
-        guard let draftId, let revision else { return }
-        let sent = fields, unsaved = unsavedFields
-        let draft = try await adapter.patchDraft(draftId, revision: revision,
-                                                 JarvisMailDraftPatch(attachments: make(attachments)),
-                                                 key: JarvisMailKey.new())
-        step = .edit
-        // Only the files were written, so unsaved text stays.
-        merge(draft, unsaved: unsaved, before: sent)
-        persist()
-    }
-
-    /// What the first Review must say before anything is written or shown as ready.
+    /// What Review must say once before writing: what it would replace or leave behind.
     private var warning: String? {
         if isConflicted { return "Press Review again to replace Gmail's newer text with this." }
-        let missing = lostFiles.filter { name in !attachments.contains { $0.name == name } }
-        return missing.isEmpty ? nil : "Press Review again to send without \(missing.joined(separator: ", "))."
+        guard isRemoved, !lostFiles.isEmpty else { return nil }
+        return "Press Review again to make a new Gmail draft, without \(lostFiles.joined(separator: ", "))."
+    }
+
+    /// True once Dan has been told the current warning for this Gmail revision; otherwise tells him now.
+    private func isAcknowledged() -> Bool {
+        guard let note = warning else { return true }
+        if acknowledged?.note == note && acknowledged?.revision == revision { return true }
+        acknowledged = (note, revision)
+        error = note
+        return false
     }
 
     @discardableResult
     public func review() async -> Bool {
-        guard canReview else { return false }
-        if draftId != nil && saved == nil {
-            guard await load(), canReview else { return false }
-        }
-        if let warning, !isWarned {
-            isWarned = true
-            error = warning
+        guard canReview, !isReviewing else { return false }
+        isReviewing = true
+        defer { isReviewing = false }
+        guard await save(force: false, press: removals), !isDirty, canReview, let draftId, let revision else {
+            // A removal or conflict this press found is said now; only another press acts on it.
+            if saved != nil || isRemoved { _ = isAcknowledged() }
             return false
         }
-        guard await save(force: false, isExplicit: true), !isDirty, let draftId, let revision else { return false }
         guard !needsRecipients else {
             error = "Choose who it goes to, then review again."
             return false
         }
-        lostFiles = []
-        persist()
         reviewed = (draftId, revision, fields)
         step = .review
         return true
@@ -471,7 +494,8 @@ import Observation
             draftId: draftId, revision: revision, touched: touched,
             isUnsaved: draftId == nil ? isDirty : !unsavedFields.isEmpty,
             isRemoved: isRemoved ? true : nil, base: saved ?? restored,
-            isConflicted: isConflicted ? true : nil, lostFiles: lostFiles.isEmpty ? nil : lostFiles
+            isConflicted: isConflicted ? true : nil, lostFiles: lostFiles.isEmpty ? nil : lostFiles,
+            files: draftFiles.isEmpty ? nil : draftFiles
         ), key: key)
     }
 
@@ -531,6 +555,8 @@ import Observation
         saved = server
         restored = nil
         attachments = draft.attachments
+        draftFiles = draft.attachments.map(\.name)
+        lostFiles = []
         needsRecipients = draft.recipientReviewRequired == true
     }
 
