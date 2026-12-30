@@ -218,11 +218,19 @@ to Obsidian by a later run.
 
 A deletion is never repeated over Jarvis's write, and a deletion both sides made
 lists nothing. The server, not the CLI, says which device a deletion came from,
-and the CLI records what it is told. So after Jarvis deleted a note, a deletion
-under another device may be Jarvis's own or a later one in Obsidian: the save is
-not put back, and the note stays listed, holding the CLI's record of the save,
-until Obsidian saves that note again. This also lists a note that really was
-saved and then deleted again in Obsidian.
+and the CLI records what it is told. So while Jarvis's delete is unconfirmed, a
+deletion under another device may be Jarvis's own or a later one in Obsidian. A
+save made before such a deletion is never put back, even if the deletion arrives
+later: the note stays listed until Obsidian saves it again, also when it really
+was saved and then deleted there. The entry holds the CLI's record of the save,
+not its text. The text can be downloaded only while Obsidian's server still
+serves that revision (not verified live), and it is in Git only if Git already
+held it.
+
+The CLI takes any deletion of a note that arrives while Jarvis's delete of it is
+open for its own echo, and drops its record of an earlier save. A save and then
+a deletion at that point are listed only if the CLI's log reported the save, with
+nothing to download; without that line, nothing records them.
 
 Otherwise the note is only listed: after a confirmed upload the CLI no longer
 holds the save. Nothing at all is recorded when the connection drops before the

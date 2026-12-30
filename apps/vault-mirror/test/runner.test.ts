@@ -9,6 +9,7 @@ import { normalizeContent } from '../src/engine/normalize.js';
 import { validatePolicy } from '../src/engine/policy.js';
 import { preflight } from '../src/preflight.js';
 import { createGitHubMirrorClient } from '../src/runner/github.js';
+import { findLateSaves, type LateSave } from '../src/runner/late-saves.js';
 import { createMirrorWorkspace } from '../src/runner/production.js';
 import { createObsidianClient, DEVICE_NAME, ObCommandError, runOb } from '../src/runner/obsidian.js';
 import { runMirror } from '../src/runner/run.js';
@@ -106,6 +107,8 @@ class World {
   /** Every save the server has taken, by revision, and those the CLI heard of during an upload but never applied. */
   private readonly history = new Map<number, { path: string; text: string | null; device: string }>();
   private queued: number[] = [];
+  /** The CLI's state travels in the archive: a run that cannot save also loses what its CLI learnt. */
+  private cli?: { seen: Files; seenRevisions: Map<string, number>; queued: number[] };
 
   /** A server that keeps the previous writer's device on a deletion. */
   deleteKeepsDevice = false;
@@ -126,6 +129,10 @@ class World {
     return { path, uid, hash: text === null ? '' : sha256(text), deleted: text === null, device, record: String(uid) };
   }
 
+  private keepCli(): void {
+    this.cli = { seen: { ...this.seen }, seenRevisions: new Map(this.seenRevisions), queued: [...this.queued] };
+  }
+
   async seed(options: {
     disk: Files; git: Files; base: Files; server?: Files; pending?: Record<string, PendingWrite>;
     failures?: number; lastSuccessAt?: string;
@@ -136,6 +143,7 @@ class World {
     this.seen = { ...this.server };
     for (const [path, text] of Object.entries(this.server)) this.save(path, text);
     this.seenRevisions = new Map(this.revisions);
+    this.keepCli();
     this.git = new Map(Object.entries(options.git));
     this.treeChanges = [];
     this.archive = await encodeState({
@@ -147,6 +155,13 @@ class World {
       consecutiveFailures: options.failures ?? 0,
       lastSuccessAt: options.lastSuccessAt ?? null,
     }, workspace.workingCopy, workspace.configHome);
+  }
+
+  async lateSaves(): Promise<Record<string, unknown>> {
+    const workspace = await createMirrorWorkspace(join(this.root, 'late'));
+    await decodeState(this.archive!, workspace.workingCopy, workspace.configHome);
+    return (JSON.parse(await readFile(join(workspace.configHome, 'jarvis-uploads.json'), 'utf8')) as
+      { late: Record<string, unknown> }).late;
   }
 
   async saved() {
@@ -168,6 +183,7 @@ class World {
     await this.rewrite(state => { state.lastSuccessAt = '2026-12-29T10:00:00.000Z'; });
     this.seen = { ...this.server };
     this.seenRevisions = new Map(this.revisions);
+    this.keepCli();
   }
 
   run(config: Partial<RunOptions['config']> = {}) {
@@ -250,17 +266,26 @@ class World {
           }
           this.status = status;
         },
-        acquireLease: async () => this.busy ? { busy: true } : {
-          busy: false,
-          lease: {
-            archive: this.archive, etag: 'synthetic', checksum: null,
-            renew: async () => { if (this.loseLease) throw new Error('lease lost'); },
-            upload: async bytes => {
-              if (this.failUploads) throw new Error('upload failed');
-              this.archive = bytes;
+        acquireLease: async () => {
+          if (this.busy) return { busy: true as const };
+          if (this.cli) {
+            this.seen = { ...this.cli.seen };
+            this.seenRevisions = new Map(this.cli.seenRevisions);
+            this.queued = [...this.cli.queued];
+          }
+          return {
+            busy: false as const,
+            lease: {
+              archive: this.archive, etag: 'synthetic', checksum: null,
+              renew: async () => { if (this.loseLease) throw new Error('lease lost'); },
+              upload: async (bytes: Uint8Array) => {
+                if (this.failUploads) throw new Error('upload failed');
+                this.archive = bytes;
+                this.keepCli();
+              },
+              release: async () => {},
             },
-            release: async () => {},
-          },
+          };
         },
       },
       createWorkspace: () => createMirrorWorkspace(join(this.root, 'run')),
@@ -1497,6 +1522,49 @@ describe('a save under an unconfirmed upload is put back', () => {
     expect(both(vault, plan)).toEqual([both3, both3]);
   });
 
+  it.each([false, true])('keeps the save before a deletion listed and never puts it back (logged: %s)', async logged => {
+    const vault = await world();
+    await vault.seed({ disk: held, git: deleted(), base: held });
+    if (logged) vault.uploadLog = [`Push: ${gone} (updated)`, `Push: ${gone} (deleted)`];
+    vault.failUpload = 'lose-ack';
+    vault.onUpload = async () => { vault.save(gone, 'typed\n'); vault.save(gone, null); };
+    await vault.run();
+    delete vault.failUpload;
+    delete vault.onUpload;
+    vault.uploadLog = [];
+    for (let run = 0; run < 3; run++) {
+      expect((await vault.run()).status).toMatchObject({ outcome: 'needs-attention', conflictPaths: [gone] });
+      expect(both(vault, gone)).toEqual([undefined, undefined]);
+    }
+    expect((await vault.lateSaves())[gone]).toMatchObject({ deletedSince: true, save: { deleted: false } });
+    vault.save(gone, 'newest\n');
+    expect((await vault.run()).status).toMatchObject({ outcome: 'ok', conflictPaths: [] });
+    expect(vault.git.get(gone)).toBe('newest\n');
+  });
+
+  it('never revives a held save once a deletion was seen over it', async () => {
+    const vault = await under(deleted(), () => [[gone, 'typed\n']]);
+    // This deletion reaches the CLI only with the next pull.
+    vault.save(gone, null);
+    await vault.run();
+    vault.git.set(gone, 'again\n');
+    await vault.run();
+    vault.git.delete(gone);
+    await vault.run();
+    expect((await vault.run()).status).toMatchObject({ conflictPaths: [gone] });
+    expect(both(vault, gone)).toEqual([undefined, undefined]);
+  });
+
+  it('writes a put-off put-back after a run that could not save its state', async () => {
+    const vault = await under(deleted(), () => [[gone, 'keep\n']]);
+    vault.git.set('Notes/A.md', 'a\n');
+    vault.failUploads = true;
+    expect((await vault.run({ maxChanged: 1 })).status).toMatchObject({ outcome: 'failed' });
+    vault.failUploads = false;
+    for (let run = 0; run < 2; run++) await vault.run({ maxChanged: 1 });
+    expect(both(vault, gone)).toEqual(['keep\n', 'keep\n']);
+  });
+
   it('waits for the delete limit guard before putting anything back', async () => {
     const vault = await under({ ...held, [plan]: edit }, () => [[plan, common]]);
     vault.git.delete(gone);
@@ -1504,6 +1572,58 @@ describe('a save under an unconfirmed upload is put back', () => {
     expect(both(vault, plan)).toEqual([edit, edit]);
     await vault.run();
     expect(both(vault, plan)).toEqual([common, common]);
+  });
+});
+
+describe('saves read from the CLI state before a pull', () => {
+  const gone = 'Notes/Gone.md';
+  type Row = { uid: number; device?: string; deleted?: boolean };
+
+  /** What a pending delete finds in the pinned CLI's tables: one applied record per path, any number queued. */
+  async function read(server: Row, pending: Row[]) {
+    const root = await mkdtemp(join(tmpdir(), 'vault-mirror-test-'));
+    roots.push(root);
+    const workingCopy = join(root, 'working-copy');
+    const directory = join(root, 'state', 'headless', 'obsidian-headless', 'sync', 'vault');
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, 'config.json'), JSON.stringify({ vaultPath: workingCopy }));
+    const database = new DatabaseSync(join(directory, 'state.db'));
+    database.exec('CREATE TABLE server_files (path TEXT PRIMARY KEY, data TEXT NOT NULL);' +
+      'CREATE TABLE pending_files (uid INTEGER PRIMARY KEY, path TEXT, data TEXT NOT NULL)');
+    const row = ({ uid, device = 'phone', deleted = false }: Row) =>
+      JSON.stringify({ path: gone, uid, device, deleted, folder: false, hash: deleted ? '' : 'a'.repeat(64) });
+    database.prepare('INSERT INTO server_files VALUES (?, ?)').run(gone, row(server));
+    const queue = database.prepare('INSERT INTO pending_files VALUES (?, ?, ?)');
+    for (const change of pending) queue.run(change.uid, gone, row(change));
+    database.close();
+    const changes = await createObsidianClient({
+      configHome: join(root, 'state'), workingCopy, token: 'synthetic', timeoutMs: 1_000,
+      signal: new AbortController().signal,
+    }).serverChanges();
+    const late = new Map<string, LateSave>();
+    findLateSaves(
+      { ...emptyState(), base: { [gone]: stored('keep\n') }, pendingWriteBack: { [gone]: { kind: 'delete' } } },
+      new Map([[gone, { revision: 5, name: gone, heldBytes: null, heldText: null, change: null }]]),
+      changes, late,
+    );
+    const entry = late.get(gone);
+    return entry && [entry.save?.uid, entry.deletedSince ?? false];
+  }
+  const planned = { uid: 5 };
+  const save = { uid: 6 };
+  const removal = { uid: 7, deleted: true };
+
+  it.each([
+    ['save and deletion both queued', planned, [save, removal], [6, true]],
+    ['save applied, deletion queued', save, [removal], [6, true]],
+    ['deletion applied, save queued', removal, [save], [6, true]],
+    ['a newer save over a deletion', { uid: 6, deleted: true }, [{ uid: 7 }], [7, false]],
+    ['Jarvis\'s own deletion over a save', planned, [save, { ...removal, device: DEVICE_NAME }], [6, false]],
+    ['only a deletion', planned, [removal], undefined],
+    ['a deletion older than the change', { uid: 4, deleted: true }, [], undefined],
+    ['a save older than the change', { uid: 4 }, [removal], undefined],
+  ] as [string, Row, Row[], unknown][])('%s', async (_name, server, pending, expected) => {
+    expect(await read(server, pending)).toEqual(expected);
   });
 });
 

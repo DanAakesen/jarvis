@@ -12,8 +12,10 @@ export interface LateSave {
   readonly sent: string | null;
   /** The text Obsidian held when the change was planned, `null` for a new note. */
   readonly held: string | null;
-  /** The CLI's record of the other save, when the run after a failed upload could still read it. */
+  /** The CLI's record of the other save, when the run after a failed upload could still read it: not its text. */
   readonly save?: ServerChange;
+  /** A deletion that may be real came after the save, so the save is never put back. */
+  readonly deletedSince?: boolean;
 }
 
 /** The latest change the CLI has heard of for each note. */
@@ -34,27 +36,38 @@ export function findLateSaves(
   for (const [path, pending] of Object.entries(state.pendingWriteBack)) {
     const record = uploads.get(path);
     if (!record) continue;
-    const save = latestChanges(changes.filter(change =>
-      change.device !== DEVICE_NAME && change.uid > record.revision)).get(path);
-    // A deletion under Jarvis's deletion loses nothing.
-    if (!save || save.deleted && pending.kind === 'delete') continue;
+    const since = changes.filter(change => change.device !== DEVICE_NAME && change.uid > record.revision);
+    const last = latestChanges(since).get(path);
+    if (!last) continue;
+    // Under Jarvis's delete, a deletion may be its own or a later real one: the save before it is the one to keep.
+    // Deletions alone lose nothing.
+    const deletedSince = pending.kind === 'delete' && last.deleted;
+    const save = deletedSince ? latestChanges(since.filter(change => !change.deleted)).get(path) : last;
+    if (!save) continue;
     late.set(path, {
       sent: pending.kind === 'write' ? pending.file.text : null, held: state.base[path]?.text ?? null, save,
+      ...(deletedSince ? { deletedSince } : {}),
     });
   }
 }
 
-/** What became of a listed note: Obsidian saved it again, the other save can go back, or it stays listed. */
-export function judgeLateSave(entry: LateSave, now: ServerChange | undefined): 'settled' | 'restore' | 'listed' {
+/**
+ * What became of a listed note: Obsidian saved it again, the other save can go back, a deletion now lies over it, or
+ * it stays listed.
+ */
+export function judgeLateSave(
+  entry: LateSave,
+  now: ServerChange | undefined,
+): 'settled' | 'restore' | 'deleted-since' | 'listed' {
   if (!now) return 'listed';
   if (now.device !== DEVICE_NAME) {
     // A deletion's device does not show who made it: Jarvis's own may carry the previous writer's. So it settles
     // nothing about Jarvis's delete; only Obsidian saving the note again does.
-    return !now.deleted || entry.sent !== null ? 'settled' : 'listed';
+    return !now.deleted || entry.sent !== null ? 'settled' : 'deleted-since';
   }
   // A deletion is never repeated over Jarvis's write, and a deleted note returns only while Jarvis's delete stands.
-  return entry.save && !entry.save.deleted && now.uid > entry.save.uid && (entry.sent !== null || now.deleted)
-    ? 'restore' : 'listed';
+  return entry.save && !entry.save.deleted && !entry.deletedSince && now.uid > entry.save.uid &&
+    (entry.sent !== null || now.deleted) ? 'restore' : 'listed';
 }
 
 /** The other save's text; undefined while it cannot be read from the server. */

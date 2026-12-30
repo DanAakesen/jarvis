@@ -588,6 +588,7 @@ export async function runMirror(options: RunOptions): Promise<RunResult> {
     for (const [path, entry] of late) {
       const verdict = judgeLateSave(entry, changes.get(path));
       if (verdict === 'settled') late.delete(path);
+      else if (verdict === 'deleted-since') late.set(path, { ...entry, deletedSince: true });
       else if (verdict === 'restore' && !collisions.has(path)) {
         const text = await savedText(entry, obsidian, assertLease);
         if (text === undefined) continue;

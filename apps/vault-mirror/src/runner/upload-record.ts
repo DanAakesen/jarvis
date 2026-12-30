@@ -57,7 +57,8 @@ export async function readUploads(configHome: string, state: MirrorState): Promi
   const late = Object.entries(saved.late ?? {});
   if (records.some(([, record]) => !Number.isSafeInteger(record?.revision) || !hashOrNull(record.name) ||
     !hashOrNull(record.heldBytes) || !hashOrNull(record.heldText) || !hashOrNull(record.change)) ||
-    late.some(([, entry]) => !hashOrNull(entry?.sent) || !hashOrNull(entry.held) || !validSave(entry.save))) {
+    late.some(([, entry]) => !hashOrNull(entry?.sent) || !hashOrNull(entry.held) || !validSave(entry.save) ||
+      entry.deletedSince !== undefined && typeof entry.deletedSince !== 'boolean')) {
     throw new TypeError('Corrupt upload record');
   }
   return { records: new Map(records), late: new Map(late) };
