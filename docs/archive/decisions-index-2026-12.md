@@ -2,6 +2,9 @@
 
 [Current decisions](../decisions.md). Historical decisions record the context at the time. Current permissions may differ.
 
+- 15 December — [Keep routine acknowledgements brief (#2595)](https://github.com/DanAakesen/jarvis/blob/c3cbdf15743d29ccad18856bf3d2a6cc0de18739/docs/decisions.md?plain=1#L578-L580).
+- 15 December — [Bind native actions to verified results (#2593)](https://github.com/DanAakesen/jarvis/blob/c3cbdf15743d29ccad18856bf3d2a6cc0de18739/docs/decisions.md?plain=1#L582-L586).
+- 15 December — [Use recent context for greetings and alert replies (#2591)](https://github.com/DanAakesen/jarvis/blob/c3cbdf15743d29ccad18856bf3d2a6cc0de18739/docs/decisions.md?plain=1#L588-L592).
 - 14 December — [Alert feedback and meal portions in Chat and Voice (#2567)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L474-L480).
 - 14 December — [Jarvis interprets direct task requests once (#2565)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L482-L486).
 - 14 December — [Mid-call Windows Voice tab sharing, default selected-tab reuse, explicit new tabs and PI screen controls (#2553)](https://github.com/DanAakesen/jarvis/blob/b300d81ea40948a33b5c58d17276f460a83b4d94/docs/decisions.md?plain=1#L488-L492).
