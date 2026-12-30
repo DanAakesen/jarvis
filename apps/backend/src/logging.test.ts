@@ -33,6 +33,21 @@ describe('structured log export', () => {
     expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
+  it('exports only the failed format and reason of a refused draft', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({logLevel:'info'},sink,output);
+    const expected = {gap:'alternative',parts:['html:too_large','text:unsupported_encoding']};
+    const privateFields = {draftId:'private',accountId:'private',subject:'private',to:'private',err:'private'};
+    logger.warn({...privateFields,...expected},'mail.draft_unreadable');
+    logger.warn({gap:'private',parts:['text:private','private:incomplete','friend@example.org',{text:'private'}]},'mail.draft_unreadable');
+    logger.warn({parts:'private'},'mail.draft_unreadable');
+    expect(JSON.parse(records[0]!)).toEqual({...expected,msg:'mail.draft_unreadable',service:'jarvis-backend',time:expect.any(Number),level:40});
+    expect(JSON.parse(records[1]!)).toEqual({parts:[],msg:'mail.draft_unreadable',service:'jarvis-backend',time:expect.any(Number),level:40});
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|example\.org/u);
+    expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
+  });
   it.each(['mail.detail','mail.presentation'])('exports only the closed source, reason and bounded counters of a %s read', msg => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });

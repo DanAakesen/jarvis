@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { mailDraftIdSchema, mailIdSchema, type MailMessage, type MailSyncState } from '@jarvis/contracts';
 import type { GmailSession, GoogleApiClient } from './api-client.js';
-import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels } from './mail-read.js';
-import { bodyState, envelope, readMessage, type RawMessage } from './mail-mime.js';
+import { message, readThread, summarize, matchesView, labels as readLabels, touchedLabels, withoutBinnedDrafts } from './mail-read.js';
+import { bodyState, envelope, messageRevision, readMessage, type RawMessage } from './mail-mime.js';
 import { needsReply, replyCandidate } from './mail-needs-reply.js';
 import { bindMailbox, check, cursor, fault, MailFault, OwnLimit, resume, type Mailbox } from './mail-session.js';
 import { connectionOf } from './mail-active.js';
@@ -136,7 +136,9 @@ export function createMailSync(options: MailSyncOptions) {
   const stopper = new AbortController();
   const stamp = (ms: number) => new Date(ms).toISOString();
 
-  interface Context { changed: number; recentOnly: boolean; revalidate?: boolean; skipped: Set<string>; skipDirty: boolean }
+  interface Context { changed: number; recentOnly: boolean; revalidate?: boolean; skipped: Set<string>; skipDirty: boolean;
+    /** Threads already read this run because Gmail no longer lists a draft the mirror holds in them. */
+    checked: Set<string> }
 
   /** Persists the skipped set. Called after each batch, also when the batch failed, so a skip is never lost once its thread left `pending`. */
   async function flushSkips(account: string, ctx: Context) {
@@ -190,7 +192,10 @@ export function createMailSync(options: MailSyncOptions) {
       return;
     }
     const historyId = history ?? entries.reduce((max, m) => newer(m.historyId, max) ? m.historyId : max, entries[0]!.historyId);
-    if (known && known.historyId === historyId && !ctx.revalidate) { await store.stamp(account, [id], sweep); return; }
+    // A deleted message or a label change may leave the history position as it was, so each message's revision must match too.
+    const unchanged = known?.historyId === historyId && entries.length === known.messages.size &&
+      entries.every(m => known.messages.get(m.id)?.revision === messageRevision(box, m));
+    if (unchanged && !ctx.revalidate) { await store.stamp(account, [id], sweep); return; }
     const stored = known ? await store.thread(account, id) : undefined;
     const storedBy = new Map(stored?.messages.map(m => [m.messageId, m]));
     // A revalidation re-reads only truncated bodies, whatever the revision; other damage is final for its revision.
@@ -240,7 +245,9 @@ export function createMailSync(options: MailSyncOptions) {
       asks = known?.askMessageId === candidate.id ? known.asks
         : await needsReply(box, entries, own, async mid => { const raw = raws.get(mid) ?? await message(box, mid); check(raw.threadId === id); return raw; });
     }
-    const thread: MirrorThread = { threadId: id, historyId, summary, at: Date.parse(summary.at), needsReply: asks, waiting: matchesView(box, entries, 'waiting'),
+    // A binned draft must not move its conversation to the top of a list.
+    const at = Date.parse(withoutBinnedDrafts(messages).at(-1)!.message.at);
+    const thread: MirrorThread = { threadId: id, historyId, summary, at, needsReply: asks, waiting: matchesView(box, entries, 'waiting'),
       askMessageId: candidate?.id ?? null, asks, messages, tokens: tokensFor(summary, messages.map(m => m.message)) };
     if (messages.some(m => m.draft) || stored?.messages.some(m => m.draft)) await store.invalidateDrafts(account);
     await store.put(account, thread, sweep);
@@ -376,7 +383,7 @@ export function createMailSync(options: MailSyncOptions) {
     await store.replaceDrafts(account, rows);
     const shown = new Set((await store.drafts(account, maxDrafts)).items.map(t => t.draftId));
     const missing = rows.filter(r => !shown.has(r.draftId));
-    return { requested, partial: cut || missing.length > 0, missing: [...new Set(missing.map(r => r.threadId))] };
+    return { requested, cut, partial: cut || missing.length > 0, missing: [...new Set(missing.map(r => r.threadId))] };
   }
 
   const nextStream = (s: SyncState): StreamName | undefined => {
@@ -390,15 +397,23 @@ export function createMailSync(options: MailSyncOptions) {
   async function step(box: Mailbox, account: string, state: SyncState, name: StreamName, ctx: Context): Promise<SyncState> {
     if (name === 'drafts') {
       let list = await reconcileDrafts(box, account);
-      // A draft not shown yet (saved after its thread was read) has its thread read whole, then the list once more.
-      const unshown = list.missing.filter(id => !ctx.skipped.has(id)).slice(0, batch);
-      if (unshown.length) {
-        try { await settledMap(unshown, id => syncThread(box, account, id, undefined, ctx, state.sweep)); }
+      // A draft not shown yet (saved after its thread was read) has its thread read whole. So is checked, against a whole
+      // list only, a mirrored draft Gmail no longer lists. A batch per step, then the list once more.
+      const unlisted = async () => list.cut ? [] : store.unlistedDrafts(account, maxDrafts);
+      const unchecked = (ids: string[]) => ids.filter(id => !ctx.checked.has(id) && !ctx.skipped.has(id));
+      const reread = unchecked([...new Set([...await unlisted(), ...list.missing])]).slice(0, batch);
+      if (reread.length) {
+        const known = await store.known(account, reread.filter(id => !list.missing.includes(id)));
+        for (const id of reread) ctx.checked.add(id);
+        try { await settledMap(reread, id => syncThread(box, account, id, known.get(id), ctx, state.sweep)); }
         finally { await flushSkips(account, ctx); }
         list = await reconcileDrafts(box, account);
       }
+      // Not done while a draft Gmail dropped, or one it lists and the mirror cannot show, is still to be checked.
+      const left = await unlisted();
       const { streams } = (await store.state(account))!;
-      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: true, partial: list.partial, listed: list.requested } } });
+      return store.patch(account, { streams: { ...streams, drafts: { ...stream(), done: !unchecked([...left, ...list.missing]).length,
+        partial: list.partial || left.length > 0, listed: list.requested } } });
     }
     const progress = state.streams[name];
     const page = await list(box, account, state, name, progress.pageToken, ctx);
@@ -458,7 +473,7 @@ export function createMailSync(options: MailSyncOptions) {
 
   async function burst(box: Mailbox, account: string, start: SyncState, scope: RefreshScope | 'poll', only: boolean, target?: BodyTarget): Promise<SyncState> {
     let state = start;
-    const ctx: Context = { changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false };
+    const ctx: Context = { changed: 0, recentOnly: false, skipped: new Set(start.skipped), skipDirty: false, checked: new Set() };
     if (scope === 'full') state = await recover(box, account, state);
     else if (!state.historyId) state = await store.patch(account, { historyId: resume(box.accountId, box.syncCursor) });
     else if (scope !== 'poll' || now() - (lastChecked.get(account) ?? 0) >= 5000) state = await incremental(box, account, state);
@@ -483,7 +498,7 @@ export function createMailSync(options: MailSyncOptions) {
     }
     state = (await store.state(account))!;
     // A refresh stops after the changes, so an out of date draft list is read here, in the same run.
-    if (state.recentReady && !state.pending.length && !draftsRead(state) && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
+    while (state.recentReady && !state.pending.length && !draftsRead(state) && now() <= deadline) state = await step(box, account, state, 'drafts', ctx);
     if (!state.pending.length && !nextStream(state) && now() <= deadline) {
       if (state.recovering) {
         // Thread pages read while the mailbox changed can skip mail Gmail still has, so the drafts are checked again after pruning.

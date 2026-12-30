@@ -9,9 +9,9 @@ import { createMailModule } from './mail-routes.js';
 import { type Job, type MailStore, type Operation } from './mail-store.js';
 import { dispatch, getDraft, saveDraft } from './mail-drafts.js';
 import { digest, MiB, openMailbox } from './mail-session.js';
-import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, threadRevision } from './mail-mime.js';
+import { bodyState, buildMime, envelope, gmailMessage, inertHtml, messageRevision, readMessage, sameReading, threadRevision } from './mail-mime.js';
 import { createQuota } from './mail-throttle.js';
-import { changes, matchesView, summarize } from './mail-read.js';
+import { actions, changes, matchesView, summarize } from './mail-read.js';
 import { gmailMessageContent } from './message-content.js';
 import { selectedDraft, sendSelected, verifySelection } from './mail-selection.js';
 import type { ReplySuggestionPorts } from './mail-reply-suggestion.js';
@@ -34,6 +34,42 @@ const account = digest('mail',owner,profile.emailAddress);
 const headers = {'x-jarvis-mail-account':account};
 const signal = new AbortController().signal;
 const encoded = (data: string) => ({data:Buffer.from(data).toString('base64url'),size:Buffer.byteLength(data)});
+/** Gmail's format=full view of stored MIME: decoded bodies, and no `data` field for an empty one. */
+function gmailPayload(mime: string): Record<string,unknown> {
+  const split = mime.indexOf('\r\n\r\n');
+  const fields = mime.slice(0,split).replace(/\r\n[ \t]+/gu,' ').split('\r\n')
+    .map(line => ({name:line.slice(0,line.indexOf(':')),value:line.slice(line.indexOf(':') + 1).trim()}));
+  const field = (name: string) => fields.find(h => h.name.toLowerCase() === name)?.value ?? '';
+  const mimeType = field('content-type').split(';')[0]!, body = mime.slice(split + 4);
+  const boundary = /boundary="([^"]+)"/u.exec(field('content-type'))?.[1];
+  if (boundary) return {mimeType,headers:fields,body:{size:0},
+    parts:body.split('--' + boundary).slice(1,-1).map(part => gmailPayload(part.replace(/^\r\n|\r\n$/gu,'')))};
+  const data = Buffer.from(body,field('content-transfer-encoding') === 'base64' ? 'base64' : 'utf8');
+  const disposition = field('content-disposition');
+  const encodedName = /filename\*=UTF-8''(.+)$/u.exec(disposition)?.[1];
+  const filename = encodedName ? decodeURIComponent(encodedName) : /filename="([^"]+)"/u.exec(disposition)?.[1];
+  return {mimeType,headers:fields,...(filename ? {filename} : {}),
+    body:{size:data.length,...(data.length ? {data:data.toString('base64url')} : {})}};
+}
+interface Stored { mimeType?: string; filename?: string; headers?: {name:string;value:string}[];
+  body?: {data?: string}; parts?: Stored[] }
+/** The stored MIME behind a fake payload, as Gmail answers format=raw. */
+function mimeOf(part: Stored, depth = 0): string {
+  const boundary = 'b' + depth;
+  const headers = [...(part.headers ?? []).filter(h => !/^content-/iu.test(h.name)).map(h => h.name + ': ' + h.value),
+    'Content-Type: ' + part.mimeType + (part.parts ? '; boundary="' + boundary + '"' : '; charset=UTF-8'),
+    ...(part.filename ? ['Content-Disposition: attachment; filename="' + part.filename + '"'] : []),
+    ...(part.parts ? [] : ['Content-Transfer-Encoding: base64'])];
+  const body = part.parts ? part.parts.map(p => '--' + boundary + '\r\n' + mimeOf(p,depth + 1)).join('\r\n') + '\r\n--' + boundary + '--'
+    : Buffer.from(part.body?.data ?? '','base64url').toString('base64');
+  return headers.join('\r\n') + '\r\n\r\n' + body;
+}
+/** The MIME of the last draft write. */
+function written(call: { mock: { calls: unknown[][] } }) {
+  const sent = call.mock.calls.filter(([path,options]) => String(path).startsWith('/drafts') &&
+    ['POST','PUT'].includes((options as GoogleApiRequest | undefined)?.method ?? '')).at(-1)![1] as { body: {message:{raw:string}} };
+  return Buffer.from(sent.body.message.raw,'base64url').toString();
+}
 function mail(id = 'm1',draft = false) {
   return {id,threadId:'t1',historyId:'4',labelIds:draft ? ['DRAFT'] : ['INBOX'],internalDate:'1000',snippet:'Dinner?',
     payload:{mimeType:'multipart/mixed', headers:[
@@ -41,7 +77,8 @@ function mail(id = 'm1',draft = false) {
       {name:'To',value:draft ? 'friend@example.org' : 'Alias <alias@example.org>, owner@example.org, guest@example.org'},
       {name:'Cc',value:'Guest <guest@example.org>'},{name:'Subject',value:'Plans'},
       {name:'Message-Id',value:'<one@example.org>'}],
-    parts:[{mimeType:'text/html',body:encoded('<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
+    parts:[{mimeType:'text/html',body:encoded(draft ? '<p>Dinner?</p>'
+      : '<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
       {filename:'file.pdf',mimeType:'application/pdf',body:encoded('%PDF-1.0')}]}};
 }
 function fake(draftId = 'correct') {
@@ -74,7 +111,7 @@ function fake(draftId = 'correct') {
         raw.payload.headers = raw.payload.headers.filter(h => !['To','Cc'].includes(h.name));
         raw.payload.headers.push({name:'To',value:to},{name:'Cc',value:cc});
       }
-      return {id:draftId,message:path.includes('format=raw') ? {...raw,raw:'c25hcHNob3Q'} : raw};
+      return {id:draftId,message:path.includes('format=raw') ? {...raw,raw:Buffer.from(mimeOf(raw.payload)).toString('base64url')} : raw};
     }
     throw new GoogleApiError('not-found');
   });
@@ -232,7 +269,7 @@ describe('owner Mail', () => {
     expect((await app.inject({url:'/mail/messages/m1/attachments/foreign',headers})).statusCode).toBe(404);
     expect((await app.inject({url:'/mail/threads/t1?messageId=other',headers})).statusCode).toBe(404);
     expect(inertHtml('<svg><script>alert()</script></svg><a href="javascript:x"><b>Safe</b></a><style>url(x)</style>'))
-      .toEqual({html:'<b>Safe</b>',text:'Safe'});
+      .toMatchObject({html:'<b>Safe</b>',text:'Safe'});
   });
   it('keeps hidden words out of Chat, reading and forwarding when a message is too complex to format',async () => {
     const {box,store,call,google} = await setup();
@@ -366,6 +403,553 @@ describe('owner Mail', () => {
       expect(result.headers['retry-after']).toBeUndefined();
     }
     expect(writes()).toHaveLength(before);
+  });
+  it('opens and saves a Jarvis draft after Gmail stored its empty body without data',async () => {
+    const {box,store,call} = await setup();
+    const original = call.getMockImplementation()!;
+    let saved: Record<string,unknown> | undefined, version = 0;
+    call.mockImplementation(async (path,options) => {
+      const route = path.split('?')[0];
+      if (options?.method && (route === '/drafts' || route === '/drafts/made')) {
+        const mime = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString();
+        saved = {id:'made-' + ++version,threadId:'t9',historyId:String(10 + version),labelIds:['DRAFT'],internalDate:'1000',
+          snippet:'',payload:gmailPayload(mime)};
+        return {id:'made',message:saved};
+      }
+      if (route === '/drafts/made') return {id:'made',message:saved};
+      return original(path,options);
+    });
+    const created = await saveDraft(box,store,{mode:'compose',subject:'Test'});
+    expect(created).toMatchObject({draftId:'made',subject:'Test',text:'',to:[]});
+    const rich = await saveDraft(box,store,{text:'',html:'<p><br></p>'},'made',created.revision);
+    expect(rich).toMatchObject({text:'',html:'<p><br></p>'});
+    const written = await saveDraft(box,store,{to:[{email:'friend@example.org'}],text:'Hello\nthere'},'made',rich.revision);
+    const reopened = (await getDraft(box,store,'made',written.revision)).draft;
+    expect(reopened).toMatchObject({text:'Hello\nthere',to:[{email:'friend@example.org'}],subject:'Test'});
+  });
+  it('opens drafts from a phone mail app with an empty body, no recipient or an empty alternative',async () => {
+    const {app,raw,call} = await setup();
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => path.endsWith('/attachments/none') ? {size:0} : original(path,options));
+    const open = () => app.inject({url:'/mail/drafts/correct',headers});
+    const stored = (payload: Record<string,unknown>) => { raw().payload = {headers:[{name:'Subject',value:''}],...payload} as never; };
+    stored({mimeType:'text/plain',body:{size:0}});
+    expect((await open()).json()).toMatchObject({text:'',to:[],subject:'',attachments:[]});
+    stored({mimeType:'multipart/alternative',body:{size:0},parts:[{mimeType:'text/plain',body:{size:0}},
+      {mimeType:'text/html',body:encoded('<div dir="auto"><b>Signed</b></div>')}]});
+    expect((await open()).json()).toMatchObject({text:'Signed',html:'<div><b>Signed</b></div>'});
+    stored({mimeType:'multipart/mixed',parts:[{mimeType:'text/plain',body:encoded('\r\n\r\nSent from my iPhone')},
+      {filename:'empty.txt',mimeType:'text/plain',body:{size:0,attachmentId:'none'}}]});
+    const draft = (await open()).json();
+    expect(draft).toMatchObject({text:'\r\n\r\nSent from my iPhone',attachments:[{name:'empty.txt',size:0}]});
+    const edited = await app.inject({method:'PATCH',url:'/mail/drafts/correct',payload:{subject:'Kept'},
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + draft.revision + '"'}});
+    expect(edited.statusCode).toBe(200);
+    // Data Gmail says exists but did not send is still a damaged draft.
+    stored({mimeType:'text/plain',body:{size:4}});
+    expect((await open()).statusCode).toBe(422);
+  });
+  const richMime = ['MIME-Version: 1.0','From: owner@example.org','To: friend@example.org','Subject: Offer',
+    'Content-Type: multipart/alternative; boundary="alt"','',
+    '--alt','Content-Type: text/plain; charset=UTF-8','','',
+    '--alt','Content-Type: multipart/related; boundary="rel"','',
+    '--rel','Content-Type: text/html; charset=UTF-8','',
+    '<div style="color:red"><a href="https://example.org/offer">Read the offer</a><img src="cid:logo"></div>',
+    '--rel','Content-Type: image/png','Content-Disposition: inline; filename="logo.png"','Content-ID: <logo>',
+    'Content-Transfer-Encoding: base64','','iVBORw0KGgo=','--rel--','--alt--',''].join('\r\n');
+  /** A setup whose stored draft is exactly this MIME, in both of Gmail's formats. */
+  async function storedDraft(mime: string) {
+    const ctx = await setup();
+    const original = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (path,options) => path.includes('format=raw')
+      ? {id:'correct',message:{...ctx.raw(),raw:Buffer.from(mime).toString('base64url')}} : original(path,options));
+    // The fake replaces its draft after every save, so the same MIME is stored again before each edit.
+    const open = async () => {
+      ctx.raw().payload = gmailPayload(mime) as never;
+      return (await getDraft(ctx.box,ctx.store,'correct')).draft;
+    };
+    const puts = () => ctx.call.mock.calls.filter(([,options]) => options?.method === 'PUT').length;
+    return {...ctx,open,puts};
+  }
+  it('keeps refusing missing non-empty content and logs only which format failed and why',async () => {
+    const {app,raw} = await setup();
+    const warn = vi.spyOn(app.log,'warn');
+    const open = () => app.inject({url:'/mail/drafts/correct',headers});
+    // An empty plain alternative beside rich text that Gmail cut short, then text that says it exists and did not arrive.
+    for (const [payload,logged] of [
+      [{mimeType:'multipart/alternative',parts:[{mimeType:'text/plain',body:{size:0}},
+        {mimeType:'text/html',body:{...encoded('<b>Hi</b>'),size:40}}]},{gap:'unavailable',parts:['html:incomplete']}],
+      [{mimeType:'multipart/alternative',parts:[{mimeType:'text/plain',body:encoded('Hi')},
+        {mimeType:'text/html',body:{size:9}}]},{gap:'alternative',parts:['html:invalid']}],
+    ] as const) {
+      raw().payload = {headers:raw().payload.headers,...payload} as never;
+      warn.mockClear();
+      expect((await open()).statusCode).toBe(422);
+      expect(warn.mock.calls).toEqual([[logged,'mail.draft_unreadable']]);
+    }
+  });
+  const htmlDraft = (html: string, plain?: string) => plain === undefined
+    ? ['To: friend@example.org','Content-Type: text/html; charset=UTF-8','',html].join('\r\n')
+    : ['To: friend@example.org','Content-Type: multipart/alternative; boundary="a"','','--a','Content-Type: text/plain; charset=UTF-8','',plain,
+      '--a','Content-Type: text/html; charset=UTF-8','',html,'--a--',''].join('\r\n');
+  it('checks a rewrite against the HTML it already proved whole, never a second read',async () => {
+    const {box,store,call,raw} = await setup();
+    const original = call.getMockImplementation()!;
+    const html = '<p><a href="https://example.org/offer">Read the offer</a></p>';
+    let reads = 0;
+    // Only the first read of the body is whole.
+    call.mockImplementation(async (path,options) => path === '/messages/draft1/attachments/html'
+      ? {data:Buffer.from(++reads === 1 ? html : '<p>Read the offer</p>').toString('base64url')} : original(path,options));
+    raw().payload = {headers:raw().payload.headers,mimeType:'text/html',body:{size:html.length,attachmentId:'html'}} as never;
+    const draft = (await getDraft(box,store,'correct')).draft;
+    reads = 0;
+    await expect(saveDraft(box,store,{text:'Read the offer Thanks'},'correct',draft.revision))
+      .rejects.toMatchObject({code:400,reason:'edit_in_gmail_to_keep_links_and_images'});
+    expect(call.mock.calls.some(([,options]) => options?.method === 'PUT')).toBe(false);
+  });
+  it.each([
+    ['another letter case in the path','<a href="https://example.org/Offer/A2">https://example.org/offer/a2</a>'],
+    ['another letter case in the query','<a href="https://example.org/?q=A">https://example.org/?q=a</a>'],
+    ['a longer address than the link','<a href="https://example.org/order">https://example.org/order/details</a>'],
+    ['words joined to the address','<a href="https://example.org/order">https://example.org/order</a>/details'],
+    ['words around the address','<a href="https://example.org/a">see https://example.org/a</a>'],
+    ['a lost https','<a href="https://example.org/">example.org</a>'],
+    ['a lost mail subject','<a href="mailto:dan@example.org?subject=Hi">dan@example.org</a>'],
+    ['a relative address','<a href="/offer">/offer</a>'],
+  ])('refuses a body change that would leave %s',async (_name,html) => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html));
+    await expect(saveDraft(box,store,{text:'New words'},'correct',(await open()).revision)).rejects.toMatchObject({code:400});
+    expect(puts()).toBe(0);
+  });
+  it.each([
+    '<a href="HTTPS://Example.ORG/Path?q=A">https://example.org/Path?q=A</a>',
+    '(<a href="https://example.org/a">https://example.org/a</a>).<br>Next',
+    '<div><a href="http://example.org/">example.org</a></div><div>Bye</div>',
+    '&lt;<a href="mailto:dan@Example.org">dan@example.org</a>&gt; wrote:',
+  ])('lets the body change when the words lead to the same place: %s',async html => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html));
+    await saveDraft(box,store,{text:'New words'},'correct',(await open()).revision);
+    expect(puts()).toBe(1);
+  });
+  it.each([
+    ['a remote picture','<div><img src="https://example.org/p.png" alt="Price list"></div>',''],
+    ['an inline picture with no file behind it','<img src="data:image/png;base64,iVBORw0KGgo=" alt="Price list">',undefined],
+    ['a picture beside an object placeholder','<p><img src="cid:gone" alt="Price list"></p>','\ufffc\r\n'],
+    ['a drawing','<div><svg><title>Price list</title></svg>&nbsp;</div>',undefined],
+  ])('sends a draft that holds only %s to Gmail instead of opening it blank',async (_name,html,plain) => {
+    const {app,raw,puts} = await storedDraft(htmlDraft(html,plain));
+    raw().payload = gmailPayload(htmlDraft(html,plain)) as never;
+    const warn = vi.spyOn(app.log,'warn');
+    const answer = await app.inject({url:'/mail/drafts/correct',headers});
+    expect(answer.statusCode).toBe(422);
+    expect(answer.json()).toEqual({error:'open_in_gmail',retryable:false,
+      message:'Open this draft in Gmail. It holds a picture or other content that Jarvis cannot show.'});
+    expect(warn.mock.calls).toEqual([[{gap:'unrepresented',parts:[]},'mail.draft_unreadable']]);
+    expect(puts()).toBe(0);
+  });
+  it('keeps empty drafts editable, shows words a blank plain part leaves out and lists a picture as a file',async () => {
+    for (const [html,plain] of [['<div><br></div>',''],['<html><head><meta charset="utf-8"></head><body></body></html>',undefined]] as const) {
+      const {box,store,open,puts} = await storedDraft(htmlDraft(html,plain));
+      const draft = await open();
+      expect(draft.text.trim()).toBe('');
+      await saveDraft(box,store,{text:'New words'},'correct',draft.revision);
+      expect(puts()).toBe(1);
+    }
+    expect((await (await storedDraft(htmlDraft('<p>Real words</p>','\r\n'))).open()).text).toBe('Real words');
+    const picture = ['To: friend@example.org','Content-Type: multipart/related; boundary="r"','','--r','Content-Type: text/html; charset=UTF-8','',
+      '<img src="cid:photo">','--r','Content-Type: image/png','Content-Disposition: inline; filename="photo.png"','Content-ID: <photo>',
+      'Content-Transfer-Encoding: base64','','iVBORw0KGgo=','--r--',''].join('\r\n');
+    expect(await (await storedDraft(picture)).open()).toMatchObject({text:'',attachments:[{name:'photo.png'}]});
+  });
+  const link = 'https://example.org/Offer/A2';
+  const anchor = '<a href="' + link + '">' + link + '</a>';
+  /** The plain text of the last draft Jarvis built. */
+  const plainWritten = (call: Parameters<typeof written>[0]) =>
+    Buffer.from(/base64\r\n\r\n([A-Za-z0-9+/=\r\n]+)/u.exec(written(call))![1]!,'base64').toString();
+  it.each([anchor + '<p>Order</p>',anchor + '<h2>Order</h2>',anchor + '<section>Order</section>','Order<div>' + anchor + '</div>Now',
+    '<table><tr><td>' + anchor + '</td><td>Order</td></tr></table>','<center>' + anchor + '</center><center>Order</center>',
+  ])('opens and saves a link apart from the block beside it: %s',async html => {
+    const {box,store,call,open} = await storedDraft(htmlDraft(html,''));
+    const draft = await open();
+    expect(draft.text.split(/\s+/u)).toEqual(expect.arrayContaining([link,'Order']));
+    await saveDraft(box,store,{text:draft.text + '\nThanks'},'correct',draft.revision);
+    expect(plainWritten(call).split(/\s+/u)).toEqual(expect.arrayContaining([link,'Order','Thanks']));
+  });
+  it.each([
+    ['words joined after a link',anchor + '<span>Order</span>',''],
+    ['words joined before a link','Order<b>' + anchor + '</b>',''],
+    ['a plain part without the link','<p>' + anchor + '</p>','See the offer'],
+    ['a plain part with a longer address','<p>' + anchor + '</p>',link + '/details'],
+    ['a plain part with the address in another case','<p>' + anchor + '</p>',link.toLowerCase()],
+    ['a plain part with one of two copies','<p>' + anchor + '</p><p>' + anchor + '</p>',link],
+    ['a plain part without some words','<p>Hi</p><p>Important</p>','Hi'],
+    ['a hidden link','Hi<div style="display:none">' + anchor + '</div>',''],
+    ['a background on the body','<body style="background-image:url(https://example.org/p.png)"><p>Hi</p></body>','Hi'],
+    ['a list numbered with letters','<ol type="a"><li>Hi</li></ol>','Hi'],
+  ])('refuses a body edit over %s and keeps the stored body through a subject edit',async (_name,html,plain) => {
+    const mime = htmlDraft(html,plain);
+    const {box,store,call,open,puts} = await storedDraft(mime);
+    const draft = await open();
+    await expect(saveDraft(box,store,{text:draft.text + '\nThanks'},'correct',draft.revision)).rejects.toMatchObject({code:400});
+    expect(puts()).toBe(0);
+    await saveDraft(box,store,{subject:'Changed'},'correct',(await open()).revision);
+    expect(written(call).slice(written(call).indexOf('\r\n\r\n'))).toBe(mime.slice(mime.indexOf('\r\n\r\n')));
+  });
+  it.each([
+    '<body style="background-image:url(https://example.org/p.png)"></body>',
+    '<html><body background="https://example.org/p.png"><div><br></div></body></html>',
+    '<html style="background:URL(https://example.org/p.png)"><body></body></html>',
+    '<html><head><style>body { background: url(https://example.org/p.png) }</style></head><body></body></html>',
+    '<table background="https://example.org/p.png"><tr><td></td></tr></table>',
+    '<div style="background:image-set(\'p.png\' 1x)"></div>',
+    '<x-card src="https://example.org/p.png"></x-card>',
+  ])('never opens or rewrites a wordless draft whose document loads something: %s',async html => {
+    const {app,raw,puts} = await storedDraft(htmlDraft(html,''));
+    raw().payload = gmailPayload(htmlDraft(html,'')) as never;
+    const answers = [await app.inject({url:'/mail/drafts/correct',headers}),await app.inject({method:'PATCH',url:'/mail/drafts/correct',
+      payload:{text:'Thanks'},headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"seen"'}})];
+    for (const answer of answers) {
+      expect(answer.statusCode).toBe(422);
+      expect(answer.json().error).toBe('open_in_gmail');
+    }
+    expect(puts()).toBe(0);
+  });
+  it.each([
+    ['','<html><head><meta http-equiv="content-type" content="text/html; charset=us-ascii"></head><body dir="auto" style="overflow-wrap: break-word; line-break: after-white-space;"></body></html>'],
+    ['Hello *bold* words','<div>Hello <b>bold</b> words</div>'],
+    ['- one\n- two\n\nBest\nDan','<ul><li>one</li><li>two</li></ul><div><br></div><div>Best<br>Dan</div>'],
+    ['Hi\r\n> quoted words\r\n','Hi<blockquote type="cite">quoted words</blockquote>'],
+    ['Hi\n> said\n>> earlier\n* item','Hi<blockquote>said<blockquote>earlier</blockquote></blockquote><ul><li>item</li></ul>'],
+    ['Plan\n1. one\n' + link,'<style>p { color: black }</style><p>Plan</p><ol><li>one</li></ol><p>' + anchor + '</p>'],
+  ])('keeps a phone draft editable when its text says all its HTML says: %s',async (plain,html) => {
+    const {box,store,open,puts} = await storedDraft(htmlDraft(html,plain));
+    await saveDraft(box,store,{text:plain + '\nThanks'},'correct',(await open()).revision);
+    expect(puts()).toBe(1);
+  });
+  // The installed Windows client 3fcd819d0: its format.ts `textToHtml` and `htmlToText`, which make every rich patch.
+  const windowsHtml = (text: string) => text.split(/\n/).map(line => '<div>' + (line || '<br>') + '</div>').join('');
+  const windowsText = (html: string) => html.replace(/<\s*br\s*\/?>/gi,'\n').replace(/<\/(div|p|li|h[1-6]|blockquote|tr)>/gi,'\n').replace(/<[^>]*>/g,'')
+    .replace(/&nbsp;/g,' ').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&amp;/g,'&').replace(/\n{3,}/g,'\n\n').trim();
+  const windowsPatch = (html: string) => ({html,text:windowsText(html)});
+  /** A Gmail that keeps what is written, and a client that reads and saves through the routes. */
+  async function gmailKeeping(mime: string) {
+    const ctx = await setup();
+    const original = ctx.call.getMockImplementation()!;
+    let stored = mime, version = 0;
+    ctx.call.mockImplementation(async (path,options) => {
+      if (path.split('?')[0] !== '/drafts/correct') return original(path,options);
+      if (options?.method === 'PUT') { stored = Buffer.from((options.body as {message:{raw:string}}).message.raw,'base64url').toString(); version++; }
+      const message = {id:'kept' + version,threadId:'t1',historyId:String(20 + version),labelIds:['DRAFT'],internalDate:'1000',snippet:'',
+        payload:gmailPayload(stored)};
+      return {id:'correct',message:path.includes('format=raw') ? {...message,raw:Buffer.from(stored).toString('base64url')} : message};
+    });
+    const read = async () => (await ctx.app.inject({url:'/mail/drafts/correct',headers})).json();
+    const save = async (payload: object) => ctx.app.inject({method:'PATCH',url:'/mail/drafts/correct',payload,
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + (await read()).revision + '"'}});
+    /** The stored plain and HTML alternatives, as another mail app reads them. */
+    const alternatives = () => {
+      const found: Record<string,string> = {};
+      const walk = (part: Stored) => {
+        if (part.parts) part.parts.forEach(walk);
+        else found[part.mimeType!] = Buffer.from(part.body?.data ?? '','base64url').toString();
+      };
+      walk(gmailPayload(stored) as Stored);
+      return found;
+    };
+    return {...ctx,read,save,alternatives,stored:() => stored,puts:() => version};
+  }
+  it.each([anchor + '<p>Order</p>',anchor + '<h2>Order</h2>','<table><tr><td>' + anchor + '</td><td>Order</td></tr></table>',
+  ])('saves a Windows rich edit with one reading in both alternatives, again after reopening: %s',async html => {
+    const gmail = await gmailKeeping(htmlDraft(html,''));
+    const words = (text: string) => text.split(/\s+/u).filter(Boolean);
+    for (const added of ['Thanks','Again']) {
+      const opened = await gmail.read();
+      const saved = await gmail.save(windowsPatch(opened.html + '<div>' + added + '</div>'));
+      expect(saved.statusCode,saved.body).toBe(200);
+      const {'text/plain':plain,'text/html':rich} = gmail.alternatives();
+      expect(words(plain!)).toEqual(expect.arrayContaining([link,'Order',added]));
+      expect(rich).toContain(link);
+      expect((await gmail.read()).text).toBe(plain);
+      expect(saved.json().text).toBe(plain);
+    }
+    expect(words(gmail.alternatives()['text/plain']!)).toEqual([link,'Order','Thanks','Again']);
+    expect(gmail.puts()).toBe(2);
+  });
+  it('saves Windows edits of a plain draft, spacing and a removed link, and refuses plain words the HTML lacks',async () => {
+    const gmail = await gmailKeeping(['To: friend@example.org','Content-Type: text/plain; charset=UTF-8','','Hi & <all>\r\n\r\nSee ' + link].join('\r\n'));
+    // The editor shows a plain draft as one block a line, and keeps repeated spaces as non-breaking ones.
+    const typed = windowsHtml('Hi &amp; &lt;all&gt;\n\nSee ' + link) + '<div>Two&nbsp; spaces</div>';
+    expect((await gmail.save(windowsPatch(typed))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe('Hi & <all>\n\nSee ' + link + '\nTwo  spaces');
+    // Deleting the link is Dan's own edit.
+    expect((await gmail.save(windowsPatch('<div>Hi</div>'))).statusCode).toBe(200);
+    expect(gmail.alternatives()).toEqual({'text/plain':'Hi','text/html':'<div>Hi</div>'});
+    const refused = await gmail.save({text:'Hi\nDeadline Friday',html:'<div>Hi</div>'});
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json()).toMatchObject({error:'plain_text_differs_from_formatted_text'});
+    expect(gmail.puts()).toBe(2);
+  });
+  const plainDraft = ['To: friend@example.org','Content-Type: text/plain; charset=UTF-8','','Hi'].join('\r\n');
+  const bodyOf = (mime: string) => mime.slice(mime.indexOf('\r\n\r\n'));
+  it.each([
+    ['a lost minus sign','Balance -500 DKK','Balance 500 DKK'],
+    ['another path','See https://example.org/a-b','See https://example.org/a/b'],
+    ['another currency','Pay €500','Pay $500'],
+    ['another decimal mark','Pay 1,500','Pay 1.500'],
+    ['another letter case','Code AbC','Code abc'],
+    ['a space inside a number','Pay 1 500','Pay 1500'],
+    ['a list mark where there is no list','- 500','500'],
+    ['a bullet in place of a minus','• 500 DKK','- 500 DKK'],
+    ['a star in place of a minus','* 500 DKK','- 500 DKK'],
+  ])('writes nothing when the two readings differ by %s',async (_name,plain,shown) => {
+    const sent = await gmailKeeping(plainDraft);
+    const refused = await sent.save({text:plain,html:'<div>' + shown + '</div>'});
+    expect([refused.statusCode,refused.json().error]).toEqual([400,'plain_text_differs_from_formatted_text']);
+    // The same difference between the alternatives already stored, edited from either client.
+    const mime = htmlDraft('<div>' + shown + '</div>',plain);
+    const kept = await gmailKeeping(mime);
+    for (const patch of [{text:plain + '\nThanks'},windowsPatch('<div>' + shown + '</div><div>Thanks</div>')]) {
+      expect((await kept.save(patch)).json().error).toBe('edit_in_gmail_to_keep_links_and_images');
+    }
+    expect(sent.puts() + kept.puts()).toBe(0);
+    expect((await kept.save({subject:'Kept'})).statusCode).toBe(200);
+    expect(bodyOf(kept.stored())).toBe(bodyOf(mime));
+  });
+  it('tells a list mark in a list from the same sign elsewhere',async () => {
+    const list = await gmailKeeping(htmlDraft('<ul><li>one</li></ul><div>500</div>','- one\n- 500'));
+    expect((await list.save({text:'- one\n- 500\nThanks'})).statusCode).toBe(400);
+    expect(list.puts()).toBe(0);
+    const html = '<ul><li>one</li></ul><div>- 500 DKK</div>';
+    const other = await gmailKeeping(htmlDraft(html,'- one\n• 500 DKK'));
+    expect((await other.save({text:'- one\n• 500 DKK\nThanks'})).statusCode).toBe(400);
+    expect((await (await gmailKeeping(plainDraft)).save({text:'- one\n* 500 DKK',html})).statusCode).toBe(400);
+    expect(other.puts()).toBe(0);
+    expect((await (await gmailKeeping(htmlDraft(html,'• one\n- 500 DKK'))).save({text:'• one\n- 500 DKK\nThanks'})).statusCode).toBe(200);
+  });
+  // A reply as the Gmail app stores it: wrapped and blank quoted lines, a quoted list and a quote within the quote.
+  const replyHtml = ['<div dir="ltr">Sure, see you Friday.</div><br><div class="gmail_quote">',
+    '<div dir="ltr" class="gmail_attr">On Tue, 30 Dec 2026 at 22:00, Friend &lt;<a href="mailto:friend@example.org">friend@example.org</a>&gt; wrote:<br></div>',
+    '<blockquote class="gmail_quote" style="margin:0px 0px 0px 0.8ex;border-left:1px solid rgb(204,204,204);padding-left:1ex">',
+    '<div dir="ltr">Hi Dan, the balance is -500 DKK and it is due before the end of the week, so please do not wait.<div><br></div>',
+    '<div>Items:</div><ul><li>Rent</li><li>Power &gt; 5 kWh, see <a href="https://example.org/a-b">https://example.org/a-b</a></li></ul>',
+    '<ol><li>Pay</li></ol></div><blockquote class="gmail_quote"><div>Earlier: 12 500</div></blockquote></blockquote></div>'].join('');
+  const replyPlain = ['Sure, see you Friday.','','On Tue, 30 Dec 2026 at 22:00, Friend <friend@example.org>','wrote:','',
+    '> Hi Dan, the balance is -500 DKK and it is due before the end of the','> week, so please do not wait.','>','> Items:',
+    '>    - Rent','>    - Power > 5 kWh, see https://example.org/a-b','> 1. Pay','>',
+    '>> Earlier: 12 500','>',''].join('\r\n');
+  it('edits a quoted Gmail reply from either client and keeps its quote, list, amounts and links on reopening',async () => {
+    const phone = await gmailKeeping(htmlDraft(replyHtml,replyPlain));
+    const typed = replyPlain.replace('see you Friday','see you Saturday');
+    expect((await phone.save({text:typed})).statusCode).toBe(200);
+    expect((await phone.read()).text).toBe(typed);
+    const desk = await gmailKeeping(htmlDraft(replyHtml,replyPlain));
+    const opened = await desk.read();
+    const saved = await desk.save(windowsPatch(opened.html.replace('see you Friday','see you Saturday')));
+    expect(saved.statusCode,saved.body).toBe(200);
+    const written = ['Sure, see you Saturday.','','On Tue, 30 Dec 2026 at 22:00, Friend <friend@example.org> wrote:',
+      '> Hi Dan, the balance is -500 DKK and it is due before the end of the week, so please do not wait.','> ','> Items:',
+      '> - Rent','> - Power > 5 kWh, see https://example.org/a-b','> 1. Pay','> > Earlier: 12 500'].join('\n');
+    expect(desk.alternatives()['text/plain']).toBe(written);
+    expect((await desk.read()).text).toBe(written);
+    // The saved draft stays editable from both clients.
+    expect((await desk.save(windowsPatch((await desk.read()).html + '<div>Bye</div>'))).statusCode).toBe(200);
+    expect((await desk.save({text:(await desk.read()).text + '\nDan'})).statusCode).toBe(200);
+    expect(desk.alternatives()['text/plain']).toBe(written + '\nBye\nDan');
+  });
+  const withFile = (html: string, plain: string) => ['To: friend@example.org','Content-Type: multipart/mixed; boundary="m"','',
+    '--m','Content-Type: multipart/alternative; boundary="a"','','--a','Content-Type: text/plain; charset=UTF-8','',plain,
+    '--a','Content-Type: text/html; charset=UTF-8','',html,'--a--','--m','Content-Type: application/pdf',
+    'Content-Disposition: attachment; filename="file.pdf"','','%PDF-1.0','--m--',''].join('\r\n');
+  it.each([
+    ['a quoted amount before a full stop','<div>Hi</div><blockquote>Pay <b>500 DKK</b>.</blockquote>','Hi\n> Pay *500 DKK*.'],
+    ['a name before a comma','<div>Hello <b>Dan</b>,</div>','Hello *Dan*,'],
+    ['bold inside a word and in brackets','<div>un<b>believ</b>able (<strong>sure</strong>)!</div>','un*believ*able (*sure*)!'],
+    ['adjoining bold elements marked apart','<div><b>Pay</b><b>ment</b> due</div>','*Pay**ment* due'],
+    ['adjoining bold elements marked as one','<div><b>Pay</b><b>ment</b> due</div>','*Payment* due'],
+    ['nested bold','<div><b><strong>Now</strong></b>, please</div>','*Now*, please'],
+    ['a space inside the marks','<div><b>Total: </b>-500 DKK</div>','*Total: *-500 DKK'],
+    ['a space outside the marks','<div><b>Total: </b>-500 DKK</div>','*Total:* -500 DKK'],
+    ['a space inside the marks at a line end','<div><b>Thanks, </b></div><div>Dan</div>','*Thanks, *\nDan'],
+    ['a space inside the marks at a quote end','<div>Hi</div><blockquote><b>Thanks, </b></blockquote>','Hi\n> *Thanks, *'],
+    ['bold list items','<ul><li><b>Rent</b>: 500</li><li><b>5 * 3</b></li></ul>','* *Rent*: 500\n* *5 * 3*'],
+    ['literal stars beside bold','<div><b>*</b> 2*3 = <b>6</b>*</div>','*** 2*3 = *6**'],
+    ['bold left unmarked','<div>Pay <b>500 DKK</b>.</div>','Pay 500 DKK.'],
+  ])('keeps a formatted reply with %s editable and whole',async (_name,html,plain) => {
+    const phone = await gmailKeeping(withFile(html,plain));
+    expect((await phone.save({subject:'Re: Plans'})).statusCode).toBe(200);
+    expect(bodyOf(phone.stored())).toBe(bodyOf(withFile(html,plain)));
+    const typed = plain + '\nThanks';
+    const saved = await phone.save({text:typed});
+    expect(saved.statusCode,saved.body).toBe(200);
+    expect((await phone.read()).text).toBe(typed);
+    expect(phone.alternatives()).toMatchObject({'application/pdf':'%PDF-1.0'});
+    const desk = await gmailKeeping(withFile(html,plain));
+    for (const added of ['Thanks','Again']) {
+      const edited = await desk.save(windowsPatch((await desk.read()).html + '<div>' + added + '</div>'));
+      expect(edited.statusCode,edited.body).toBe(200);
+      expect((await desk.read()).text).toBe(desk.alternatives()['text/plain']);
+    }
+    expect(desk.alternatives()['text/html']).toBe(inertHtml(html + '<div>Thanks</div><div>Again</div>').html);
+    expect(desk.alternatives()['application/pdf']).toBe('%PDF-1.0');
+    const submitted = await (await gmailKeeping(plainDraft)).save({text:plain,html});
+    expect(submitted.statusCode,submitted.body).toBe(200);
+  });
+  it.each([
+    ['changed punctuation','<div>Pay <b>500 DKK</b>.</div>','Pay *500 DKK*,'],
+    ['a lost amount sign','<div><b>-500</b> DKK</div>','*500* DKK'],
+    ['a star only one reading has','<div>2<b>3</b></div>','2*3'],
+    ['a lost literal star','<div><b>x</b> 5*</div>','*x* 5'],
+    ['an unpaired mark','<div><b>500</b> DKK</div>','*500 DKK'],
+    ['marks around other words','<div><b>500</b> DKK</div>','500 *DKK*'],
+    ['marks where nothing is bold','<div>500</div>','*500*'],
+    ['a bullet for a bold minus','<div><b>- 500</b></div>','*• 500*'],
+    ['another number on a bold item','<ol><li><b>Pay</b></li></ol>','2. *Pay*'],
+    ['another link case','<div><b>See</b> <a href="https://example.org/a-b">https://example.org/a-b</a></div>','*See* https://example.org/A-b'],
+    ['another link path','<div><b>See</b> <a href="https://example.org/a-b">https://example.org/a-b</a></div>','*See* https://example.org/a/b'],
+  ])('writes nothing over a formatted reply with %s',async (_name,html,plain) => {
+    const gmail = await gmailKeeping(withFile(html,plain));
+    for (const patch of [{text:plain + '\nThanks'},windowsPatch(html + '<div>Thanks</div>')]) {
+      expect((await gmail.save(patch)).statusCode).toBe(400);
+    }
+    expect((await (await gmailKeeping(plainDraft)).save({text:plain,html})).statusCode).toBe(400);
+    expect(gmail.puts()).toBe(0);
+  });
+  it('marks the quotes and lists of a draft that has only HTML, so an edit does not unquote them',async () => {
+    const gmail = await gmailKeeping(htmlDraft('<div>Yes</div><blockquote><ol start="1"><li>Pay -500</li></ol></blockquote>',''));
+    expect((await gmail.read()).text).toBe('Yes\n> 1. Pay -500');
+    expect((await gmail.save({text:'Yes please\n> 1. Pay -500'})).statusCode).toBe(200);
+    expect((await gmail.read()).text).toBe('Yes please\n> 1. Pay -500');
+  });
+  it.each([
+    '<blockquote><br></blockquote><div>&gt; 500</div>',
+    '<blockquote><div>-500</div><br></blockquote><div>&gt; &gt;</div>',
+    '<ul><li>\u200b</li><li><b>*b*</b> <br></li></ul>',
+    '<ol><li><ul><li>\u200b</li></ul><b>500</b></li></ol>',
+  ])('reads back the plain text it writes for %s',(html) => {
+    const rich = inertHtml(html);
+    expect(sameReading(rich,rich.plain())).toBe(true);
+  });
+  it.each([
+    ['a changed amount',(plain: string) => plain.replace('-500','500')],
+    ['a dropped quoted line',(plain: string) => plain.replace('> week, so please do not wait.\r\n','')],
+    ['a dropped comparison sign',(plain: string) => plain.replace('Power > 5','Power 5')],
+    ['a quote mark on words that are not quoted',(plain: string) => plain.replace('Sure,','> Sure,')],
+    ['quoted words written as not quoted',(plain: string) => plain.replace('> week','week')],
+    ['a shallower nested quote',(plain: string) => plain.replace('>> Earlier','> Earlier')],
+    ['another list number',(plain: string) => plain.replace('> 1. Pay','> 2. Pay')],
+    ['another address',(plain: string) => plain.replace('/a-b','/a/b')],
+  ])('writes nothing over a quoted reply whose readings differ by %s',async (_name,change) => {
+    const gmail = await gmailKeeping(htmlDraft(replyHtml,change(replyPlain)));
+    for (const patch of [{text:change(replyPlain) + 'Thanks'},windowsPatch(replyHtml.replace('Friday','Saturday'))]) {
+      expect((await gmail.save(patch)).statusCode).toBe(400);
+    }
+    expect(gmail.puts()).toBe(0);
+  });
+  it.each([
+    ['<div>Balance -500 DKK, 1,5 % &amp; €20 (a/b)</div>','Balance -500 DKK, 1,5 % & €20 (a/b)'],
+    ['<div dir="auto" style="color:black">See https://example.org/a-b?x=1&amp;y=2</div>','See https://example.org/a-b?x=1&y=2'],
+    ['<div><a href="https://example.org/q" rel="noopener" title="https://example.org/q">https://example.org/q</a></div>','https://example.org/q'],
+    ['<div>Mail <a href="mailto:dan@example.org">dan@example.org</a> or <a href="https://example.org/">https://example.org</a></div>',
+      'Mail dan@example.org or https://example.org'],
+    ['<div><br></div>',''],
+  ])('saves exactly what the Windows editor shows and reads it back: %s',async (html,shown) => {
+    const gmail = await gmailKeeping(plainDraft);
+    expect((await gmail.save(windowsPatch(html))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe(shown);
+    const again = await gmail.read();
+    expect(again.text).toBe(shown);
+    expect((await gmail.save(windowsPatch(again.html + '<div>More</div>'))).statusCode).toBe(200);
+    expect(gmail.alternatives()['text/plain']).toBe(shown ? shown + '\nMore' : 'More');
+  });
+  it.each([
+    ['a link behind words','<div>Our <a href="https://example.org/q" title="https://example.org/q">quote</a></div>','write_the_link_address_in_the_text'],
+    ['a link behind another address','<div><a href="https://example.org/a">https://example.org/b</a></div>','write_the_link_address_in_the_text'],
+    ['a link joined to words','<div><a href="https://example.org/q">https://example.org/q</a>now</div>','write_the_link_address_in_the_text'],
+    ['a hidden link','<div>Hi</div><div hidden><a href="https://example.org/q">q</a></div>','write_the_link_address_in_the_text'],
+    ['a pasted picture','<div>Hi<img src="data:image/png;base64,iVBORw0KGgo=" alt="Chart"></div>','remove_pictures_or_custom_list_numbers'],
+    ['a list that starts at another number','<ol start="3"><li>Pay</li></ol>','remove_pictures_or_custom_list_numbers'],
+  ])('writes nothing when a rich save would drop %s',async (_name,html,error) => {
+    for (const mime of [plainDraft,htmlDraft('<div>Hi</div>','Hi')]) {
+      const gmail = await gmailKeeping(mime);
+      const refused = await gmail.save(windowsPatch(html));
+      expect([refused.statusCode,refused.json().error]).toEqual([400,error]);
+      expect(gmail.puts()).toBe(0);
+      expect((await gmail.read()).text).toBe('Hi');
+    }
+  });
+  it('keeps words that only one alternative has, whichever the editor writes from',async () => {
+    for (const [html,plain] of [['<p>Hi 👍</p>','Hi 👍\nDeadline Friday'],['<p>Hi</p><p>👍</p>','Hi']] as const) {
+      const gmail = await gmailKeeping(htmlDraft(html,plain));
+      expect((await gmail.save(windowsPatch('<p>Hi 👍 all</p>'))).statusCode).toBe(400);
+      expect((await gmail.save({text:plain + '\nThanks'})).statusCode).toBe(400);
+      expect(gmail.puts()).toBe(0);
+    }
+  });
+  it('separates what the HTML shows as blocks by its styles',async () => {
+    const {open} = await storedDraft(htmlDraft('<span style="display:block">Hello</span><span style="display: block">World</span>',''));
+    expect(await open()).toMatchObject({text:'Hello\nWorld',html:'<div>Hello</div><div>World</div>'});
+  });
+  it('keeps links, images and styles byte for byte when only the subject or recipients change',async () => {
+    const {box,store,call,open} = await storedDraft(richMime);
+    const body = richMime.slice(richMime.indexOf('\r\n\r\n'));
+    const draft = await open();
+    await saveDraft(box,store,{subject:'Tilbud æøå 🎉'},'correct',draft.revision);
+    let sent = written(call);
+    expect(sent.slice(sent.indexOf('\r\n\r\n'))).toBe(body);
+    expect(sent).toContain('Content-Type: multipart/alternative; boundary="alt"');
+    expect(sent).toContain('To: friend@example.org');
+    expect(sent).not.toContain('Subject: Offer');
+    const subject = /^Subject: ([\s\S]*?)\r\n(?! )/mu.exec(sent)![1]!;
+    expect([...subject.matchAll(/=\?UTF-8\?B\?([^?]*)\?=/gu)].map(m => Buffer.from(m[1]!,'base64').toString()).join(''))
+      .toBe('Tilbud æøå 🎉');
+    // Recipients, and the unchanged body and files a client may send back with its own line endings.
+    const again = await open();
+    await saveDraft(box,store,{to:[{email:'chosen@example.org'}],text:again.text.replaceAll('\r\n','\n'),
+      attachments:again.attachments.map(f => ({attachmentId:f.id}))},'correct',again.revision);
+    sent = written(call);
+    expect(sent.slice(sent.indexOf('\r\n\r\n'))).toBe(body);
+    expect(sent).toContain('To: chosen@example.org');
+    expect(sent).not.toContain('friend@example.org');
+  });
+  it('refuses a body or file change that would strip links or inline images, without writing',async () => {
+    const {box,store,open,puts} = await storedDraft(richMime);
+    for (const patch of [{text:'New words'},{text:'New words',html:'<p>New words</p>'},{html:null},{attachments:[]}]) {
+      await expect(saveDraft(box,store,patch,'correct',(await open()).revision))
+        .rejects.toMatchObject({code:400,reason:'edit_in_gmail_to_keep_links_and_images'});
+    }
+    expect(puts()).toBe(0);
+    // Styles and links that already show their address lose nothing that matters, so the text stays editable.
+    const plain = await storedDraft(['To: friend@example.org','Content-Type: text/html; charset=UTF-8','',
+      '<div dir="auto" style="color:black">See <a href="http://example.org/">example.org</a></div>'].join('\r\n'));
+    await saveDraft(plain.box,plain.store,{text:'New words'},'correct',(await plain.open()).revision);
+    expect(plain.puts()).toBe(1);
+  });
+  it('fetches and verifies an external file declared empty before a save can rewrite it',async () => {
+    const {app,call,raw,draft} = await setup();
+    const original = call.getMockImplementation()!;
+    let external: Record<string,unknown> = encoded('%PDF-1.0');
+    call.mockImplementation(async (path,options) => path === '/messages/draft1/attachments/ext' ? external : original(path,options));
+    raw().payload.parts[1]!.body = {size:0,attachmentId:'ext'} as never;
+    const save = () => app.inject({method:'PATCH',url:'/mail/drafts/correct',payload:{subject:'Changed'},
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + draft.revision + '"'}});
+    const refused = await save();
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toBe('incomplete_content');
+    expect(call.mock.calls.some(([,options]) => options?.method === 'PUT')).toBe(false);
+    external = {size:0};
+    expect((await save()).statusCode).toBe(200);
+  });
+  it('keeps refusing whole-conversation actions in both directions while a binned draft is in it',async () => {
+    const {box,call} = await setup();
+    const original = call.getMockImplementation()!;
+    const messages = [mail(),{...mail('binned',true),labelIds:['DRAFT','TRASH']}];
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/threads/t1' && !options?.method
+      ? {id:'t1',messages} : original(path,options));
+    for (const action of ['archive','trash','restore','inbox'] as const) {
+      expect((await actions(box,{action,items:[{threadId:'t1',expectedRevision:threadRevision(box,'t1',messages)}]})).results,action)
+        .toMatchObject([{status:'conflict',error:'draft_present'}]);
+    }
+    expect(call.mock.calls.some(([,options]) => options?.method === 'POST')).toBe(false);
   });
   it('sends the edited text of a saved draft, not its old HTML, and keeps untouched formatting and attachments',async () => {
     const {box,store,call,raw} = await setup();

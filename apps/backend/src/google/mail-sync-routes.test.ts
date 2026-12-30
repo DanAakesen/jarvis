@@ -630,6 +630,91 @@ describe('drafts changed in the provider app', () => {
     expect(await mirrored()).toMatchObject({ items: [{ draftId: solo, messageId: saved.id }], complete: true });
   });
 
+  it('takes a draft another mail app moved to the Bin out of Drafts, its Inbox conversation and reopening', async () => {
+    const { gmail, get, live, mirrored, change, open } = await mailbox();
+    const draft = gmail.threads.get('t1')!.find(m => m.labels.includes('DRAFT'))!;
+    gmail.relabel('t1', ['TRASH'], [], draft.id);
+    await change();
+    expect(ids(await live())).toEqual([solo]);
+    expect(ids(await mirrored())).toEqual([solo]);
+    for (const path of ['/mail/threads', '/mail/sync/threads']) {
+      const row = (await get(path + '?folder=inbox')).json().items.find((t: { threadId: string }) => t.threadId === 't1');
+      expect(row, path).toMatchObject({ count: 1, snippet: 'Question' });
+      expect(row.labelIds, path).not.toContain('DRAFT');
+      expect(row.labelIds, path).not.toContain('TRASH');
+    }
+    for (const path of ['/mail/threads/t1', '/mail/sync/threads/t1']) {
+      const detail = (await get(path)).json();
+      expect(detail.messages.map((m: { text: string }) => m.text), path).toEqual(['Question']);
+      expect(detail.thread.count, path).toBe(1);
+    }
+    expect((await open(reply)).json()).toMatchObject({ error: 'missing' });
+    // The Bin still lists both, and a conversation that is only the binned draft stays readable there.
+    gmail.relabel('d2', ['TRASH']);
+    await change();
+    expect((await get('/mail/sync/threads?folder=trash')).json().items.map((t: { threadId: string }) => t.threadId)).toEqual(['d2', 't1']);
+    expect((await get('/mail/sync/threads/d2')).json().messages).toHaveLength(1);
+    expect((await mirrored()).items).toEqual([]);
+  });
+
+  it('drops a discarded reply even when a later read of the conversation keeps its history position', async () => {
+    const { gmail, get, change } = await mailbox();
+    gmail.relabel('t1', [], ['UNREAD'], gmail.threads.get('t1')![0]!.id);
+    await change();
+    gmail.discard(reply);
+    await change();
+    const detail = mailSyncDetailSchema.parse((await get('/mail/sync/threads/t1')).json());
+    expect(detail.thread).toMatchObject({ count: 1 });
+    expect(detail.thread.labelIds).not.toContain('DRAFT');
+  });
+
+  it('drops a mirrored draft Gmail no longer lists, also when its history was already read', async () => {
+    const { gmail, get, mirrored, change } = await mailbox();
+    gmail.threads.set('t1', gmail.threads.get('t1')!.filter(m => !m.labels.includes('DRAFT')));
+    gmail.threads.delete('d2');
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [], complete: true });
+    const thread = mailSyncDetailSchema.parse((await get('/mail/sync/threads/t1')).json());
+    expect(thread.thread.labelIds).not.toContain('DRAFT');
+    expect((await get('/mail/sync/threads/d2')).statusCode).toBe(404);
+  });
+
+  it('serves no cached row or conversation with a draft that was discarded without moving the history position', async () => {
+    const { gmail, get } = await mailbox();
+    const row = async () => (await get('/mail/threads?folder=inbox')).json().items.find((t: { threadId: string }) => t.threadId === 't1');
+    const shown = async () => (await get('/mail/threads/t1')).json().messages.length;
+    expect(await row()).toMatchObject({ count: 2 });
+    expect(await shown()).toBe(2);
+    gmail.discardKeepingHistory(reply);
+    expect(await row()).toMatchObject({ count: 1 });
+    expect((await row()).labelIds).not.toContain('DRAFT');
+    expect(await shown()).toBe(1);
+  });
+
+  it('keeps repairing silently removed drafts past one batch before calling the folder whole', async () => {
+    const { gmail, store, get, mirrored, change, settle } = await mailbox();
+    for (let i = 0; i < 25; i++) { gmail.send(`s${i}`); gmail.draft(`d-${i}`, `s${i}`); }
+    await settle();
+    expect(await store.drafts(account, 100)).toMatchObject({ items: { length: 27 } });
+    for (const [id, messages] of gmail.threads) {
+      const left = messages.filter(m => !m.labels.includes('DRAFT'));
+      if (left.length) gmail.threads.set(id, left); else gmail.threads.delete(id);
+    }
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [], complete: true, stale: false });
+    for (const id of ['t1', 's0', 's24']) expect((await get('/mail/sync/threads/' + id)).json().thread.labelIds, id).not.toContain('DRAFT');
+  });
+
+  it('sees a draft binned without any history position moving', async () => {
+    const { gmail, get, mirrored, change } = await mailbox();
+    gmail.threads.get('t1')!.find(m => m.labels.includes('DRAFT'))!.labels = ['DRAFT', 'TRASH'];
+    await change();
+    expect(ids(await mirrored())).toEqual([solo]);
+    const detail = (await get('/mail/sync/threads/t1')).json();
+    expect(detail.thread).toMatchObject({ count: 1 });
+    expect(detail.thread.labelIds).not.toContain('DRAFT');
+  });
+
   it('never reports a provider outage as an empty folder, and recovers afterwards', async () => {
     let now = 1_800_000_000_000;
     const { gmail, get, mirrored, change } = await mailbox({ engine: { autoDrive: false, gapMs: 0, recent: 30, now: () => now, random: () => 0.5 } });
@@ -808,6 +893,30 @@ describe('drafts changed in the provider app', () => {
     expect(ids((await get('/mail/sync/threads?folder=drafts')).json())).toEqual([reply, solo]);
   });
 
+  it('refuses a live drafts page after a draft vanished from an earlier page without any history', async () => {
+    const { gmail, get } = await mailbox();
+    gmail.send('t3');
+    gmail.draft('d3', 't3');
+    const page = async (cursor?: string) => get('/mail/threads?folder=drafts&limit=1' + (cursor ? '&cursor=' + encodeURIComponent(cursor) : ''));
+    const first = (await page()).json();
+    expect(ids(first)).toEqual(['d3']);
+    expect(ids((await page(first.nextCursor)).json())).toEqual([solo]);
+    gmail.threads.delete('t3');
+    const stale = await page(first.nextCursor);
+    expect([stale.statusCode, stale.json().error]).toEqual([409, 'stale_cursor']);
+    expect(ids((await page()).json())).toEqual([solo]);
+  });
+
+  it('reads every listed draft the mirror lacks, past one batch, before calling the folder whole', async () => {
+    const { gmail, store, mirrored, change, settle } = await mailbox();
+    for (let i = 0; i < 25; i++) { gmail.send(`s${i}`); gmail.draft(`d-${i}`, `s${i}`); }
+    await settle();
+    for (let i = 0; i < 25; i++) await store.remove(account, `s${i}`);
+    await change();
+    expect(await store.drafts(account, 100)).toMatchObject({ items: { length: 27 } });
+    expect(await mirrored()).toMatchObject({ complete: true, stale: false });
+  });
+
   it('keeps a surviving draft that a full refresh skipped between thread pages', async () => {
     const { gmail, settle, refresh, get } = await setup({}, true, true).then(world =>
       ({ ...world, get: (url: string) => world.app.inject({ url, headers }) }));
@@ -858,8 +967,8 @@ describe('drafts changed in the provider app', () => {
     change(gmail);
     const moved = await follow();
     expect([moved.statusCode, moved.json().error ?? ids(moved.json())]).toEqual([409, 'stale_cursor']);
-    // A first page reads the list once; a following page reads its own page and the history since the first.
-    expect([followed, gmail.calls.filter(call => call === 'history').length]).toEqual([2, 2]);
+    // A first page reads the list once; a following page reads its own page, the page before it and the history since the first.
+    expect([followed, gmail.calls.filter(call => call === 'history').length]).toEqual([3, 2]);
     expect(ids((await page('limit=10')).json())).toEqual(expected);
   });
 
