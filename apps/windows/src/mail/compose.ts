@@ -87,6 +87,8 @@ export const draftUnreadable = {
 };
 const draftRemoved = "This draft was removed in another app. Your text is still here: save it as a new draft to keep it.";
 export const draftNotOpened = "That draft could not be opened. It is still saved.";
+/** Said only for a draft the provider confirmed is missing. */
+export const draftSentOrRemoved = "That draft was sent or removed. Check Sent.";
 const printOf = (s: Pick<ComposeState, "fields" | "attachments">) => JSON.stringify([s.fields.to, s.fields.cc, s.fields.bcc, s.fields.subject, s.fields.text, s.fields.html, s.attachments.map(a => a.id)]);
 
 const held = (list: Attachment[]): Held[] => list.map(a => ({ ...a, ref: { attachmentId: a.id } }));
@@ -294,8 +296,8 @@ export function createComposer(options: {
         set({ phase: "ready", draft, fields: fieldsOf(draft), attachments: held(draft.attachments), recipientHint: draft.recipientReviewRequired === true });
       } catch (error) {
         if (error instanceof MailError && error.code === "content") return set({ phase: "failed", error: draftUnreadable.open, final: true });
-        // Another not-found is not proof it is gone, so it never reads as if it were.
-        set({ phase: "failed", removed: draftGone(error), error: error instanceof MailError && error.code === "not-found" ? draftNotOpened : message(error, draftNotOpened) });
+        // Only a confirmed missing draft is gone; any other not-found never reads as if it were.
+        set({ phase: "failed", removed: draftGone(error), error: draftGone(error) ? draftSentOrRemoved : error instanceof MailError && error.code === "not-found" ? draftNotOpened : message(error, draftNotOpened) });
       }
     },
 

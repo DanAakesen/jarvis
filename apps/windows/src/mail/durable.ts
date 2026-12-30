@@ -216,7 +216,8 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       const since = box.mark();
       try { const draft = await a.inner.getDraft(id); await attempt(() => box.putDraft(draft, since)); box.settle(id, since); }
       catch (error) {
-        if (draftGone(error)) await retire(a, box, id);
+        // A save that landed meanwhile is newer than this answer, so the question stays for the next sync.
+        if (draftGone(error)) { if (!box.savedSince(id, since)) await retire(a, box, id); }
         // Unreadable is still there. An outage or any other answer leaves the question open for the next sync.
         else if (isContentError(error)) box.settle(id, since);
         else if (error instanceof MailError && (error.code === "network" || error.code === "throttled")) return;
@@ -604,16 +605,20 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         if (!box) return inner.getDraft(id);
         const since = box.mark();
         const removed = () => new MailError("not-found", "That draft was sent or removed.", { status: 404, reason: "missing" });
+        // A save that landed while this was in flight is newer than its answer, so the saved one is what the editor gets.
+        const newer = async () => box.savedSince(id, since) ? await attempt(() => box.draft(id)) : null;
         try {
           const d = await ask(a, () => inner.getDraft(id));
           // An answer that was already on its way when the draft was confirmed gone says nothing now.
           if (box.retired(id, since)) throw removed();
+          const saved = await newer();
+          if (saved) return saved;
           await attempt(() => box.putDraft(d, since));
           box.settle(id, since);
           return d;
         }
         catch (error) {
-          if (draftGone(error)) await retire(a, box, id);
+          if (draftGone(error)) { const saved = await newer(); if (saved) return saved; await retire(a, box, id); }
           else if (isContentError(error)) box.settle(id, since);
           else if (soft(error) && box.retired(id)) throw removed();
           const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error;
@@ -702,7 +707,16 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     }) };
   }
   async function stale(a: Acct) { invalidateLabels(a, await boxOf(a)); }
-  async function keep(a: Acct, d: Draft, since?: number) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d, since)); if (since !== undefined) box.settle(d.draftId, since); draftsOutdated(box); } }
+  async function keep(a: Acct, d: Draft, since?: number) {
+    const box = await boxOf(a);
+    if (!box) return;
+    if (since === undefined || !box.retired(d.draftId, since)) {
+      box.wroteDraft(d.draftId);
+      await attempt(() => box.putDraft(d, box.mark()));
+      box.settle(d.draftId, since);
+    }
+    draftsOutdated(box);
+  }
   async function gone(a: Acct, id: string, sent = false) {
     const box = await boxOf(a);
     if (!box) return;

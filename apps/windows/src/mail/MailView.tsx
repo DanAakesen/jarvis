@@ -16,7 +16,7 @@ import { Slot } from "./Slot.tsx";
 import { dropAction, MailSidebar } from "./MailSidebar.tsx";
 import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMailIntent, setMailSelection, takeMailIntent } from "./assist.ts";
 import { adrift, remember, restore, type Spot } from "./focus.ts";
-import { draftNotOpened, draftUnreadable, gmailDrafts } from "./compose.ts";
+import { draftNotOpened, draftSentOrRemoved, draftUnreadable, gmailDrafts, type Composer } from "./compose.ts";
 import { riskyFile, senderName } from "./format.ts";
 import { MailError, draftGone, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
@@ -306,7 +306,25 @@ export function MailView({ account }: { account: string | null }) {
     finally { finding.current = false; }
   }
 
-  const gone = "That draft was sent or removed. Check Sent.";
+  /** A draft the provider confirmed is missing: its own pointer goes, it is said once and Drafts is read again. Nothing else is touched. */
+  function saidGone(draftId: string) {
+    unpark(draftId); notify(draftSentOrRemoved, { error: true });
+    store.invalidate();
+    if (store.state.place.kind === "folder" && store.state.place.id === "drafts") void store.load({ fresh: true });
+  }
+  // Missing when the editor read it, on the first try or a Retry: there is nothing to write in, so it closes.
+  const dismissed = useRef<Composer | null>(null);
+  function closeGone(made: Composer, draftId: string) {
+    if (dismissed.current === made) return;
+    dismissed.current = made;
+    writing.close(made);
+    saidGone(draftId);
+  }
+  useEffect(() => {
+    const w = writing.writing;
+    if (w?.draftId && writing.state.phase === "failed" && writing.state.removed) closeGone(w.composer, w.draftId);
+  }, [writing.state]);
+
   /**
    * Opens a saved draft where it belongs: beside the exact original it answers, read from the draft's own source (`threadId`, `messageId`
    * and mode), the same way from the Drafts folder, Resume, Undo and a failed send. The service is the authority; the pointers kept on this PC
@@ -317,24 +335,21 @@ export function MailView({ account }: { account: string | null }) {
     let draft: Draft;
     try { draft = await store.adapter.getDraft(draftId); }
     catch (error) {
-      if (draftGone(error)) {
-        unpark(draftId); notify(gone, { error: true });
-        if (store.state.place.kind === "folder" && store.state.place.id === "drafts") { store.invalidate(); void store.load({ fresh: true }); }
-      }
+      if (draftGone(error)) saidGone(draftId);
       else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
       else notify(error instanceof MailError && error.code === "not-found" ? draftNotOpened : reason(error, draftNotOpened), { error: true });
       return false;
     }
     const { threadId, messageId } = draft;
-    /** The editor reads the draft once more: only a confirmed missing one is called gone. */
-    const failed = (state: { final: boolean; removed: boolean; error: string }) => {
-      if (state.removed) unpark(draftId);
-      notify(state.final ? draftUnreadable.open : state.removed ? gone : state.error, { error: true, ...(state.final ? { open: () => openLink(gmailDrafts) } : {}) });
+    /** The editor reads the draft once more, so it can fail too. */
+    const failed = (made: Composer) => {
+      if (made.state.removed) return closeGone(made, draftId);
+      notify(made.state.error, { error: true });
     };
     const alone = async (why?: string) => {
       store.closeDetail(); setGhost(null); setClosing(false); setReplyClosing(false); setActive("");
       const made = await writing.begin({ mode: "compose", draftId });
-      if (made?.state.phase === "failed") { if (!made.state.final) failed(made.state); return false; }
+      if (made?.state.phase === "failed") { if (!made.state.final) failed(made); return false; }
       if (why) notify(why);
       return true;
     };
@@ -348,7 +363,13 @@ export function MailView({ account }: { account: string | null }) {
     const row = store.state.detail!.thread;
     if (!store.state.items.some(t => t.threadId === threadId)) setExtra(row);
     const made = await writing.begin({ mode: draft.mode, threadId, messageId, draftId, inline: true });
-    if (made?.state.phase === "failed") { void writing.leave(); failed(made.state); return false; }
+    if (made?.state.phase === "failed") {
+      // A removed draft's editor is closed by `failed`.
+      if (!made.state.removed) void writing.leave();
+      if (made.state.final) notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
+      else failed(made);
+      return false;
+    }
     return true;
   }
 

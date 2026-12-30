@@ -1280,6 +1280,45 @@ for(const sync of [true,false])test(`drafts: a confirmation that fails once is a
   }finally{await r.done();}
 });
 
+for(const sync of [true,false])test(`drafts: a slow background retry or editor read never overwrites a newer save, on disk or for the editor (${sync?"mirror":"direct"})`,async()=>{
+  for(const reader of ["background retry","editor read"]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Other reply"});
+      let fail=false,armed=false,held=false,release;
+      const gate=new Promise(done=>{release=done;});
+      const durable=r.open({
+        answer:op=>{if(fail&&op==="mailDraftGet"){fail=false;return {status:503,body:{error:"unavailable"}};}},
+        late:async op=>{if(armed&&op==="mailDraftGet"){armed=false;held=true;await gate;}}});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.getDraft(replyDraft);await mail.getDraft(keptReply);
+      let reading;
+      if(reader==="background retry"){
+        // Saved again elsewhere, and the first check of it fails: the next sync asks again, slowly.
+        r.fx.providerDiscard(replyDraft);r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text:"Saved elsewhere"});
+        fail=true;r.clock.t+=60_000;await durable.step("acct-a");
+        assert.equal(fail,false,"the check failed once");
+        armed=true;r.clock.t+=60_000;reading=durable.step("acct-a");
+      }else{armed=true;reading=mail.getDraft(replyDraft);}
+      for(let i=0;i<50&&!held;i++)await wait();
+      assert.ok(held,reader);
+      const d=r.fx.state.drafts.get(replyDraft);
+      await mail.patchDraft(replyDraft,"d"+d.revision,{text:"Newer words"},"00000000-0000-4000-8000-0000000000aa");
+      release();
+      const got=await reading;
+      if(reader==="editor read")assert.equal(got.text,"Newer words","the editor gets the saved text");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open().adapterFor("acct-a");
+      assert.equal((await again.getDraft(replyDraft)).text,"Newer words",reader+" offline after a restart");
+      assert.equal((await again.getDraft(keptReply)).text,"Other reply","the other reply is untouched");
+    }finally{await r.done();}
+  }
+});
+
 test("drafts: a 404 that does not say the draft is missing retires nothing",async()=>{
   const r=await rig({sync:false});
   try{

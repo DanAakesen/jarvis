@@ -387,6 +387,17 @@ export function createFixture(options: FixtureOptions = {}) {
     mailSelection: { accountId, threadId: d.threadId ?? d.row ?? "", messageId: d.gmailId, revision: "g" + d.messageRev },
   });
   const rowFor = (d: Dr) => {
+    // A draft made in the provider's app is replaced where it is, as Gmail does.
+    const home = [...state.threads.values()].find(x => x.messages.some(m => m.messageId === d.gmailId));
+    if (home && state.provider.delete(d.gmailId)) {
+      const old = d.gmailId;
+      d.gmailId = next("gm");
+      d.messageRev = ++counter;
+      home.messages = home.messages.map(m => m.messageId === old ? { ...m, messageId: d.gmailId, revision: "g" + d.messageRev, to: d.to, cc: d.cc, subject: d.subject, text: d.text, html: d.html, attachments: d.attachments } : m);
+      state.provider.set(d.gmailId, d.draftId);
+      bump(home);
+      return;
+    }
     let t = d.row ? state.threads.get(d.row) : undefined;
     if (!t) {
       d.row = "dr-" + d.draftId;
@@ -697,7 +708,8 @@ export function createFixture(options: FixtureOptions = {}) {
     providerDraft(draftId: string, threadId: string, spec: { subject: string; text: string }) {
       let t = state.threads.get(threadId);
       const d: Dr = { draftId, revision: ++counter, messageRev: ++counter, gmailId: next("gm"), mode: t ? "reply" : "compose", ...(t ? { threadId, messageId: newest(t).messageId } : {}), to: [people.anna], cc: [], bcc: [], subject: spec.subject, text: spec.text, attachments: [] };
-      if (!t) { t = { threadId, revision: 0, labelIds: new Set(), unread: false, starred: false, important: false, messages: [] }; state.threads.set(threadId, t); }
+      // A new message sits in a conversation of its own, which the draft names as Gmail's would.
+      if (!t) { d.row = threadId; t = { threadId, revision: 0, labelIds: new Set(), unread: false, starred: false, important: false, messages: [] }; state.threads.set(threadId, t); }
       t.messages.push({ messageId: d.gmailId, revision: "g" + d.messageRev, from: people.owner, to: d.to, cc: [], replyTo: [], at: iso(now()), subject: spec.subject, text: spec.text, attachments: [], labelIds: ["DRAFT"] });
       t.labelIds.add("DRAFT");
       state.drafts.set(draftId, d);

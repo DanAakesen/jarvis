@@ -158,7 +158,7 @@ test("a draft discarded in the provider app leaves Drafts when clicked, and the 
       fx.providerDiscard("s:-1234567890123456789"); fx.state.log.pop();
       await open("t-own");
       assert.ok(page.notices.some(n => JSON.stringify(n).includes("sent or removed")), "says it is gone");
-      assert.equal(document.querySelector("#mail-row-t-own"), null, "and the list no longer shows it");
+      assert.equal(!!document.querySelector("#mail-row-t-own"), false, "and the list no longer shows it");
       assert.ok(document.querySelector("#mail-row-t08"), "the other draft stays");
       await open("t08");
       assert.equal(document.querySelector(".jv-mail-editor")?.textContent, "A reply in progress");
@@ -190,7 +190,7 @@ test("a reply discarded elsewhere keeps what was typed through leaving Mail, and
     assert.equal(fx.state.drafts.size, 0, "nothing created by itself");
     await click(button("Save as new draft"));
     assert.deepEqual([...fx.state.drafts.values()].map(d => d.text), ["My own words"]);
-    assert.equal(document.querySelector(".jv-mail-alt"), null);
+    assert.equal(!!document.querySelector(".jv-mail-alt"), false);
     await (await page.load("/src/mail/runtime.ts")).mailRuntime().durable.release();
   } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
 }));
@@ -224,6 +224,57 @@ test("leaving Mail while a save is still out keeps the warning and brings the ed
   assert.equal(asks(), false);
 }));
 
+test("a standalone draft found missing on its second read is said once, leaves Drafts and keeps the other pointers", options, async () => {
+  for (const sync of [true, false]) await withMailPage(async page => {
+    const { window, document, fx } = page;
+    fx.controls.sync = sync;
+    fx.providerDraft("s:-1111111111111111111", "t-a", { subject: "Draft A", text: "First" });
+    fx.providerDraft("s:-2222222222222222222", "t-b", { subject: "Draft B", text: "Second" });
+    fx.providerDraft("s:-3333333333333333333", "t-c", { subject: "Draft C", text: "Third" });
+    const dir = await mkdtemp(join(tmpdir(), "jarvis-mail-page-"));
+    let reads = 0, second = null;
+    window.jarvisWindow = { mail: async (operation, input) => operation === "mailDraftGet" && ++reads === 2 && second ? second(input) : fx.transport(operation, input), mailbox: savedCopy(dir) };
+    const pointers = "jarvis.windows.mail.replies.acct-a";
+    window.localStorage.setItem(pointers, JSON.stringify({ "s:-1111111111111111111": { threadId: "t-a", mode: "compose" }, "s:-3333333333333333333": { threadId: "t-c", mode: "compose" } }));
+    const button = (scope, label) => [...document.querySelectorAll(scope + " button")].find(b => b.textContent.trim().startsWith(label));
+    const click = async element => { await act(async () => element.click()); await page.settle(); };
+    const open = async id => { reads = 0; await click(document.querySelector("#mail-row-" + id + " .jv-mail-main")); };
+    const announced = new Set();
+    const told = () => { for (const n of page.notices) if (/sent or removed/.test(n.message)) announced.add(n.id); return announced.size; };
+    const lost = () => ({ status: 404, body: { error: "not_found" } });
+    const gone = id => input => { fx.providerDiscard(id); return fx.transport("mailDraftGet", input); };
+    const closed = (id, times) => {
+      assert.equal(told(), times, "said once");
+      assert.equal(!!document.querySelector(".jv-mail-write"), false, "nothing left to write in");
+      assert.doesNotMatch(document.body.textContent, /still saved/);
+      assert.equal(!!document.querySelector("#mail-row-" + id), false, "and Drafts no longer lists it");
+    };
+    try {
+      await page.mount(); await page.settle();
+      if (!document.querySelector(".jv-mail-side")) await click(document.querySelector("[aria-label='Folders'], [aria-label='Show folders']"));
+      await click(button(".jv-mail-side", "Drafts"));
+      second = gone("s:-1111111111111111111");
+      await open("t-a");
+      closed("t-a", 1);
+      assert.deepEqual(Object.keys(JSON.parse(window.localStorage.getItem(pointers) ?? "{}")), ["s:-3333333333333333333"], "only its pointer");
+      // A 404 that says nothing about the draft leaves it, with Retry.
+      second = lost;
+      await open("t-b");
+      assert.match(document.querySelector(".jv-mail-write").textContent, /could not be opened\. It is still saved/);
+      await click(button(".jv-mail-write", "Retry"));
+      assert.equal(document.querySelector(".jv-mail-editor")?.textContent, "Second", "and Retry opens it");
+      await click(button(".jv-mail-write", "Close"));
+      await open("t-b");
+      assert.match(document.querySelector(".jv-mail-write").textContent, /still saved/);
+      second = null;
+      fx.providerDiscard("s:-2222222222222222222");
+      await click(button(".jv-mail-write", "Retry"));
+      closed("t-b", 2);
+      await (await page.load("/src/mail/runtime.ts")).mailRuntime().durable.release();
+    } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+});
+
 test("Resume says a draft is gone only when the provider says it is missing", options, () => withMailPage(async page => {
   const { window, document, fx } = page;
   let failure = null, at = 0, reads = 0;
@@ -244,7 +295,7 @@ test("Resume says a draft is gone only when the provider says it is missing", op
     assert.equal(reads >= which, true, "read " + which + " was asked");
     assert.doesNotMatch(said(), /sent or removed|no longer there/, "read " + which + " " + reply.status);
     assert.match(said(), /could not be opened|unavailable/i);
-    assert.equal(editor(), null);
+    assert.equal(!!editor(), false);
   }
   failure = null;
   await click(button("Resume reply"));
@@ -253,7 +304,7 @@ test("Resume says a draft is gone only when the provider says it is missing", op
   fx.state.drafts.clear();
   await click(button("Resume reply"));
   assert.match(said(), /sent or removed/);
-  assert.equal(button("Resume reply"), undefined);
+  assert.equal(!!button("Resume reply"), false);
 }));
 
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
