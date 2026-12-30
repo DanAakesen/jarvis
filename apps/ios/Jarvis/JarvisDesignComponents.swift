@@ -2145,7 +2145,7 @@ struct JarvisGateText: View {
 
     private var isHeading: Bool { role == .display || role == .title || role == .heading }
 
-    private var weight: Font.Weight {
+    private var weight: JarvisFontWeight {
         isHeading ? .semibold : role == .lead ? .medium : .regular
     }
 
