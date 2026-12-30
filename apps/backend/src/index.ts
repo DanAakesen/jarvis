@@ -1552,11 +1552,16 @@ try {
     brainComms && piArea && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
       situation: piSituationService,
-      settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
-        ? proactiveStore.settings.read() : null,
+      settings: async signal => {
+        const [brain, settings] = await Promise.all([
+          piStore.readBrainSwitch(config.auth.ownerObjectId, signal), proactiveStore.settings.read(signal),
+        ]);
+        return brain.enabled ? settings : null;
+      },
       instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
       aboutMe: async () => (await readSettings(settingsStore)).aboutMe.text,
       now: () => new Date(),
+      log: fields => logger.warn(fields, 'home.briefing_read'),
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),

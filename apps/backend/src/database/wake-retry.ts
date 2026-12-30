@@ -37,6 +37,20 @@ type AcquiringPool = sql.ConnectionPool & {
 
 const readRetries = new WeakMap<sql.ConnectionPool, <T>(request: sql.Request, operation: () => Promise<T>) => Promise<T>>();
 
+/**
+ * Runs a read that stops when `signal` aborts: a running query is cancelled on the server and a queued one is never sent.
+ * The driver cannot withdraw a queued acquisition, so it keeps its place until a connection reaches it or it times out.
+ */
+export async function cancellable<T>(request: sql.Request, signal: AbortSignal | undefined,
+  run: (request: sql.Request) => Promise<T>): Promise<T> {
+  if (!signal) return run(request);
+  signal.throwIfAborted();
+  const cancel = () => { request.cancel(); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try { return await run(request); }
+  finally { signal.removeEventListener('abort', cancel); }
+}
+
 // Only explicitly reviewed, nontransactional, nonstreaming reads use this helper.
 export function databaseReadRequest(pool: sql.ConnectionPool): sql.Request {
   const request = pool.request();

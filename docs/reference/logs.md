@@ -99,6 +99,8 @@ For event priorities, `GET /proactive/events/explain` includes the source import
 
 `health.home_goal_unavailable` warns that Home left a Health goal out, with `goal` (`nutrition`, `training` or `sleep`) and `reason` (`failed`, or `timeout` after 1.5 seconds). It holds no goal value or owner.
 
+`home.briefing_read` warns about a `GET /home/briefing` read that was `slow` (2 seconds or more), `failed` or ran to its `timeout`, with `durationMs`, `settingsMs`, `briefingMs`, `situationMs` and `healthMs` for the parts that finished and `stage` naming those that did not (`settings`, `briefing`, `situation`, `health`). Requests sharing one read log one line. It holds no settings, card or source content.
+
 For a PI wake, follow the full run ID from the private SQL decision record to `proactive_events.batch_id` and `pi_message.run_id`. Scheduled wakes can have zero source events. A decision to stay quiet can have zero Chat messages. For outreach, join `pi_message` to `reply_notification_deliveries` by owner, session and message ID to inspect each delivery attempt. Provider acceptance and confirmation from the device are separate observations. Keep decision text and message content out of console logs.
 
 The reader queries retained Container Apps console rows in the configured Log Analytics workspace, not Application Insights, live console streams or other apps. It serves one query at a time per backend process; a throttled or denied read is unavailable, not an empty observation. The [metadata preflight](../../.github/scripts/backend_log_sources.py) inventories named resources and candidate tables without reading rows or granting access.

@@ -149,26 +149,31 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
       authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason
     FROM dbo.pi_situation_ref_authority AS authority WITH (UPDLOCK, HOLDLOCK)
     WHERE authority.owner_object_id = @owner`;
+  const viewAuthoritySelect = `${authoritySelect.replace(' WITH (UPDLOCK, HOLDLOCK)', '')}
+      AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL
+      AND authority.ref_id IN (SELECT JSON_VALUE(item.[value], '$.id') COLLATE Latin1_General_100_BIN2
+        FROM dbo.pi_situational_state AS current_state CROSS APPLY OPENJSON(current_state.state_json, '$.refs') AS item
+        WHERE current_state.owner_object_id = @owner)`;
 
   return {
     atomicObservations: true,
-    async read(owner, signal) {
-      const { recordset } = await query<SituationRow>(
+    async read(owner, signal, options) {
+      // A view uses only the active receipts of the refs in the state. It reads them with the state in one round trip and
+      // without update locks, so it neither queues behind a commit nor loads every receipt ever written.
+      const view = options?.view === true;
+      const result = await query<SituationRow>(
         databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
-        `${select} WHERE owner_object_id=@owner;`,
+        view ? `${select} WHERE owner_object_id=@owner; ${viewAuthoritySelect};` : `${select} WHERE owner_object_id=@owner;`,
         signal,
       );
-      const row = recordset[0];
+      const row = result.recordset[0];
       if (!row) return null;
-      const initialAuthority = await query<AuthorityRow>(
+      const authority = view ? (result.recordsets as unknown as sql.IRecordSet<AuthorityRow>[])[1]! : (await query<AuthorityRow>(
         databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
         `${authoritySelect};`,
         signal,
-      );
-      const decoded = decodeRow(
-        row,
-        safeAuthorityRefs(initialAuthority.recordset.map(authorityRef)),
-      );
+      )).recordset;
+      const decoded = decodeRow(row, safeAuthorityRefs(authority.map(authorityRef)));
       if (!decoded.changed) return decoded.record;
 
       signal.throwIfAborted();

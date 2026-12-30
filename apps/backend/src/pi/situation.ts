@@ -204,7 +204,8 @@ export type PiSituationFollowUpAction =
 
 export interface PiSituationStore {
   readonly atomicObservations: boolean;
-  read(owner: string, signal: AbortSignal): Promise<PiSituationRecord | null>;
+  /** `view` may leave out receipts a read-only view never uses; writers read them all. */
+  read(owner: string, signal: AbortSignal, options?: { readonly view?: boolean }): Promise<PiSituationRecord | null>;
   initialize(owner: string, state: PiSituationState, at: Date, signal: AbortSignal): Promise<PiSituationRecord>;
   commit(input: PiSituationCommit, signal: AbortSignal): Promise<PiSituationRecord>;
   recordLookupAuthority(
@@ -255,7 +256,8 @@ export interface PiSituationView {
 }
 
 export interface PiSituationService {
-  read(signal: AbortSignal): Promise<PiSituationView>;
+  /** `settings` is the Proactive settings the caller has just read, so the view does not read them again. */
+  read(signal: AbortSignal, settings?: ProactiveSettings): Promise<PiSituationView>;
   policy(signal: AbortSignal): Promise<{
     readonly revision: string;
     readonly disabledSources: readonly SourceId[];
@@ -719,15 +721,15 @@ export function createPiSituationService(options: {
     return { ...policy, statuses: [...statuses.values()] };
   }
 
-  async function currentPolicy(signal: AbortSignal): Promise<{
+  async function currentPolicy(signal: AbortSignal, known?: ProactiveSettings): Promise<{
     readonly settings: ProactiveSettings;
     readonly revision: string;
     readonly statuses: readonly SourceStatus[];
   }> {
     signal.throwIfAborted();
     const [settings, storedStatuses] = await Promise.all([
-      options.proactive.settings.read(),
-      options.proactive.sources.list(),
+      known ?? options.proactive.settings.read(signal),
+      options.proactive.sources.list(signal),
     ]);
     return { settings, revision: proactiveSettingsRevision(settings), statuses: storedStatuses };
   }
@@ -819,9 +821,9 @@ export function createPiSituationService(options: {
     };
   }
 
-  async function read(signal: AbortSignal): Promise<PiSituationView> {
-    const policy = await currentPolicy(signal);
-    let record = await options.store.read(options.owner, signal);
+  async function read(signal: AbortSignal, settings?: ProactiveSettings): Promise<PiSituationView> {
+    const policy = await currentPolicy(signal, settings);
+    let record = await options.store.read(options.owner, signal, { view: true });
     if (!record) {
       record = await options.store.initialize(
         options.owner,

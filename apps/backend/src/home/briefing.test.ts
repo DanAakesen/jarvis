@@ -60,9 +60,11 @@ async function fixture() {
   };
   const budget = vi.fn(async (): Promise<'ok' | 'budget'> => 'ok');
   let saved = 'Use short sentences.';
-  const create = (source: Pick<PiSituationService, 'read'> = situation, health?: () => Promise<HomeHealth | null>,
-    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read()) => createHomeBriefing({ store, situation: source,
-    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}) });
+  const create = (source: Pick<PiSituationService, 'read'> = situation,
+    health?: (signal: AbortSignal, needs: { readonly changes: boolean }) => Promise<HomeHealth | null>,
+    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read(),
+    log?: (fields: Record<string, unknown>) => void) => createHomeBriefing({ store, situation: source,
+    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}), ...(log ? { log } : {}) });
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -71,9 +73,40 @@ async function fixture() {
     await assessment!.publish(signal);
     return (await service.read(signal)).items[0]!;
   };
-  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive,
+  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive, store,
     stored: () => row, set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
 }
+
+it('shares one read between requests that arrive together, and never one that started before the request', async () => {
+  const { service, publish, store } = await fixture();
+  const card = await publish();
+  const read = store.read;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  // The first read holds the row as it was before the removal, as a slow database answer would.
+  const reads = vi.spyOn(store, 'read').mockImplementationOnce(async signal => {
+    const before = await read(signal);
+    await held;
+    return before;
+  });
+  const early = service.read(signal);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+  await service.feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
+  reads.mockClear();
+  const later = Array.from({ length: 5 }, () => service.read(signal));
+  release();
+  expect((await early).items).toHaveLength(1);
+  for (const feed of await Promise.all(later)) expect(feed.items).toEqual([]);
+  expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it('answers by the deadline even when a dependency ignores it, and logs which part was slow', async () => {
+  const { create, situation } = await fixture();
+  const log = vi.fn();
+  const stalled = create(situation, undefined, () => new Promise<never>(() => {}), log);
+  await expect(stalled.read(AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'TimeoutError' });
+  await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'timeout', stage: 'settings' })));
+});
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
   const { service, publish, create, provider, prepare, item } = await fixture();
@@ -976,6 +1009,27 @@ describe('observed source text', () => {
     expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
   });
 
+  it('reads settings once, and Health only for a live card citing today\'s figures, without the weekly read', async () => {
+    const f = await quietDay('');
+    const health = vi.fn(async () => today);
+    const service = f.create(f.situation, health);
+    const plan = await service.plan(signal);
+    if (plan.kind !== 'run') throw new Error('expected a run');
+    expect(plan.assessment.stage({ items: [{ headline: 'Room for a solid dinner', body: '662 calories are left.',
+      highlights: ['dinner'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+      refIds: [healthRef('calories')] }] })).toBe(true);
+    await plan.assessment.publish(signal);
+    health.mockClear();
+    const settings = vi.spyOn(f.proactive.settings, 'read');
+    const [card] = (await service.read(signal)).items;
+    expect(settings).toHaveBeenCalledTimes(1);
+    expect(health.mock.calls).toEqual([[expect.anything(), { changes: false }]]);
+    await service.feedback(card!.id, { expectedRevision: card!.revision, action: 'dismiss' }, signal);
+    health.mockClear();
+    expect((await service.read(signal)).items).toEqual([]);
+    expect(health).not.toHaveBeenCalled();
+  });
+
   it('keeps a published figure card while Health cannot be read, but not once Health may not be used', async () => {
     const f = await quietDay('');
     let read = async (): Promise<HomeHealth | null> => today;
@@ -994,6 +1048,348 @@ describe('observed source text', () => {
     settings = { ...settings, sources: { ...settings.sources, nutrition: false } };
     expect((await service.read(signal)).items).toEqual([]);
     expect(await service.resolve(card!, signal)).toBe('stale');
+  });
+
+  const figureCard = (headline: string, body: string, highlight: string, key: string) => ({ headline, body,
+    highlights: [highlight], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+    refIds: [healthRef(key)] });
+
+  it('lets a Health reread replace the earlier figures, so a removed one cannot support a card', async () => {
+    const f = await quietDay('');
+    let removed = false;
+    // A card about today's figures makes publication read them twice: the day first, then with the weekly changes.
+    const service = f.create(f.situation,
+      async (_signal, { changes }) => removed && changes ? { ...today, mealsLogged: 0 } : today);
+    const first = await service.plan(signal);
+    if (first.kind !== 'run') throw new Error('expected a run');
+    expect(first.assessment.stage({ items: [figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps')] }))
+      .toBe(true);
+    await first.assessment.publish(signal);
+    await service.refresh(signal);
+    const second = await service.plan(signal);
+    if (second.kind !== 'run') throw new Error('expected a run');
+    expect(second.assessment.stage({ items: [figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories')] }))
+      .toBe(true);
+    removed = true;
+    expect(await second.assessment.publish(signal)).toBe('superseded');
+    expect((await service.read(signal)).items.map(i => i.headline)).toEqual(['A walk would help']);
+  });
+
+  it('keeps what the day read confirmed when the weekly reread then fails', async () => {
+    const f = await quietDay('');
+    const week: HomeHealth = { ...today,
+      changes: [{ key: 'sleep', source: 'health', text: 'Sleep averaged more this week.' }] };
+    let figures = week;
+    let weeklyFails = false;
+    const service = f.create(f.situation, async (_signal, { changes }) => {
+      if (weeklyFails && changes) throw new Error('fixture');
+      return figures;
+    });
+    const stage = async (card: ReturnType<typeof figureCard>) => {
+      weeklyFails = false;
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items: [card] })).toBe(true);
+      weeklyFails = true;
+      return plan.assessment;
+    };
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    expect(await (await stage(figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps'))).publish(signal))
+      .toBe('published');
+    await service.refresh(signal);
+    const calories = await stage(figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories'));
+    figures = { ...week, mealsLogged: 0 };
+    // The day read no longer gives calories, and the failed weekly reread must not bring them back.
+    expect(await calories.publish(signal)).toBe('superseded');
+    expect(await headlines()).toEqual(['A walk would help']);
+    weeklyFails = false;
+    figures = week;
+    expect(await headlines()).toEqual(['A walk would help']);
+    // A weekly change the failed reread could not check is not thereby removed.
+    const change = await stage(figureCard('Sleep is improving', 'You slept more this week.', 'slept', 'change-sleep'));
+    expect(await change.publish(signal)).toBe('published');
+    weeklyFails = false;
+    expect(await headlines()).toEqual(['Sleep is improving']);
+  });
+
+  it('keeps weekly cards while the real weekly comparison is down, and retires them when it finds no change', async () => {
+    const f = await quietDay('');
+    let meals = 2;
+    const slept: HomeHealthWeek = { facts: [{ key: 'sleep', comparison: 'down', current: 6.4, previous: 7.1,
+      currentDays: 6, previousDays: 6, change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h from the week before.' }] };
+    const up = async () => slept;
+    const rejected = async (): Promise<HomeHealthWeek> => { throw new Error('fixture'); };
+    const stalled = () => new Promise<never>(() => {});
+    let weekly = up;
+    const source = homeHealthSource({
+      read: async () => ({
+        today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: meals, steps: 4_730, sleepHours: 6 }],
+        todayBudget: { kcal: { remainingKcal: 662 }, protein: { state: 'known', remainingGrams: 58 } },
+        todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
+        targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
+      }),
+      weeklyAssessment: () => weekly(),
+    });
+    const allowed = await f.proactive.settings.read();
+    let settings = allowed;
+    const service = f.create(f.situation, source, async () => settings);
+    let minute = 0;
+    const plan = async () => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const next = await service.plan(signal);
+      if (next.kind !== 'run') throw new Error(`expected a run, got ${next.kind}`);
+      return next.assessment;
+    };
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    const sleep = { ...figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep') };
+    const dinner = figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories');
+
+    const healthy = await plan();
+    expect(healthy.stage({ items: [sleep, dinner] })).toBe(true);
+    expect(await healthy.publish(signal)).toBe('published');
+    const [card] = (await service.read(signal)).items;
+
+    // The day read still answers and confirms that no meal is logged, while the comparison is down.
+    weekly = rejected;
+    meals = 0;
+    expect(await headlines()).toEqual([sleep.headline]);
+    expect(await service.seen(card!.id, card!.revision, signal)).toBe('seen');
+    expect(await service.resolve(card!, signal)).toMatchObject({ headline: sleep.headline, body: sleep.body });
+    const quiet = await plan();
+    expect(JSON.parse(quiet.prompt).health.map((h: { refId: string }) => h.refId)).not.toContain(healthRef('change-sleep'));
+    expect(quiet.stage({ items: [sleep] })).toBe(false);
+    expect(quiet.stage({ items: [] })).toBe(true);
+    expect(await quiet.publish(signal)).toBe('published');
+    weekly = up;
+    expect((await service.read(signal, true)).items).toEqual([{ ...card, seen: true }]);
+
+    const shorter = { ...sleep, headline: 'Sleep was shorter this week' };
+    const staged = await plan();
+    expect(staged.stage({ items: [shorter] })).toBe(true);
+    weekly = stalled;
+    expect(await staged.publish(signal)).toBe('published');
+    weekly = rejected;
+    expect(await headlines()).toEqual([shorter.headline]);
+    settings = { ...allowed, sources: { ...allowed.sources, nutrition: false } };
+    expect(await headlines()).toEqual([shorter.headline]);
+    settings = { ...allowed, sources: { ...allowed.sources, health: false } };
+    expect(await headlines()).toEqual([]);
+    settings = allowed;
+    weekly = async () => ({ facts: [] });
+    expect(await headlines()).toEqual([]);
+    weekly = rejected;
+    expect(await headlines()).toEqual([shorter.headline]);
+    f.set('2026-07-14T19:00:01Z');
+    expect(await headlines()).toEqual([]);
+  }, 15_000);
+
+  const sleepFact: HomeHealthWeek['facts'][number] = { key: 'sleep', comparison: 'down', current: 6.4, previous: 7.1,
+    currentDays: 6, previousDays: 6, change: -0.7, text: 'Sleep 6.4 h per night, down 0.7 h from the week before.' };
+  // The real adapter over a reader whose meals and weekly comparison can change or fail under a running plan.
+  const overlapping = async () => {
+    const f = await quietDay('');
+    const health = { meals: 2, weekly: [sleepFact] as HomeHealthWeek['facts'] | 'down', day: 'up' as 'up' | 'down' };
+    const source = homeHealthSource({
+      read: async () => {
+        if (health.day === 'down') throw new Error('fixture');
+        return {
+          today: '2026-07-14', days: [{ date: '2026-07-14', mealsLogged: health.meals, steps: 4_730, sleepHours: 6 }],
+          todayBudget: { kcal: { remainingKcal: 662 }, protein: { state: 'known', remainingGrams: 58 } },
+          todayBurn: { restingKcal: null, activeKcal: null, totalKcal: null, restingAsOf: null, activeAsOf: null },
+          targets: { steps: null, sleepHours: null }, training: { current: { sessions: [] } },
+        };
+      },
+      weeklyAssessment: async () => {
+        if (health.weekly === 'down') throw new Error('fixture');
+        return { facts: health.weekly };
+      },
+    });
+    const service = f.create(f.situation, source);
+    let minute = 0;
+    const plan = async () => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const next = await service.plan(signal);
+      if (next.kind !== 'run') throw new Error(`expected a run, got ${next.kind}`);
+      return next.assessment;
+    };
+    const stage = async (...items: ReturnType<typeof figureCard>[]) => {
+      const assessment = await plan();
+      expect(assessment.stage({ items })).toBe(true);
+      return assessment;
+    };
+    const publish = async (...items: ReturnType<typeof figureCard>[]) => (await stage(...items)).publish(signal);
+    const items = async () => (await service.read(signal)).items;
+    return { health, service, stage, publish, items, store: f.store, stored: f.stored, proactive: f.proactive };
+  };
+
+  it('keeps an empty comparison it read when a concurrent read forces the publication to retry during an outage', async () => {
+    const f = await overlapping();
+    const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+    expect(await f.publish(card)).toBe('published');
+    const [shown] = await f.items();
+    const older = await f.stage(card);
+    // The quiet assessment planned while the change still held; only its first publication attempt reads it gone.
+    const quiet = await f.stage();
+    f.health.weekly = [];
+    const save = f.store.save;
+    vi.spyOn(f.store, 'save').mockImplementationOnce(async (expected, state) => {
+      f.health.weekly = 'down';
+      expect(await f.service.seen(shown!.id, shown!.revision, signal)).toBe('seen');
+      return save(expected, state);
+    });
+    expect(await quiet.publish(signal)).toBe('published');
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+  });
+
+  it.each(['before the publication', 'while it publishes'])(
+    'adds no answers the settings stopped permitting %s, and still withdraws', async when => {
+      const f = await overlapping();
+      const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+      expect(await f.publish(card)).toBe('published');
+      const [shown] = await f.items();
+      const before = f.stored()!.state.answers;
+      f.health.weekly = [];
+      const quiet = await f.stage();
+      const allowed = await f.proactive.settings.read();
+      let settings = allowed;
+      f.proactive.settings.read = async () => settings;
+      const narrow = () => { settings = { ...allowed, suggestionScope: 'work' }; };
+      if (when === 'while it publishes') {
+        const read = f.store.read;
+        // The settings are read before the stored document, so this narrows them in the middle of the attempt.
+        vi.spyOn(f.store, 'read').mockImplementationOnce(async signal => { narrow(); return read(signal); });
+      } else narrow();
+      expect(await quiet.publish(signal)).toBe('published');
+      expect(f.stored()!.state.answers).toEqual(before);
+      settings = allowed;
+      f.health.weekly = 'down';
+      expect(await f.items()).toEqual([]);
+      expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    });
+
+  // Settings change in the middle of the publication: after its settings are read, while it reads the stored document.
+  it.each([
+    ['narrow to work', { suggestionScope: 'work' as const }, 'superseded', []],
+    ['switch nutrition off', { sources: { nutrition: false } }, 'published', ['A walk would help']],
+    ['become unavailable', null, 'skipped', []],
+  ] as const)('judges the whole publication by the final settings when they %s', async (_case, change, outcome, written) => {
+    const f = await overlapping();
+    const assessment = await f.stage(figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps'),
+      figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories'));
+    const allowed = await f.proactive.settings.read();
+    let settings: ProactiveSettings | null = allowed;
+    f.proactive.settings.read = async () => settings!;
+    const read = f.store.read;
+    vi.spyOn(f.store, 'read').mockImplementationOnce(async signal => {
+      settings = change && { ...allowed, ...change,
+        sources: { ...allowed.sources, ...('sources' in change ? change.sources : {}) } };
+      return read(signal);
+    });
+    expect(await assessment.publish(signal)).toBe(outcome);
+    expect(f.stored()!.state.entries.map(e => e.item.headline)).toEqual(written);
+    expect(JSON.stringify(f.stored()!.state)).not.toContain('calories');
+    settings = allowed;
+    f.health.day = 'down';
+    expect((await f.items()).map(i => i.headline)).toEqual(written);
+  });
+
+  it.each([
+    ['nutrition switched off', { sources: { nutrition: false } }, ['burn', 'sleep', 'steps', 'week:health', 'workouts']],
+    ['a work-only scope', { suggestionScope: 'work' as const }, []],
+    ['status findings switched off', { categories: { status: false } }, []],
+  ])('remembers only what the settings permit, with %s', async (_case, change, parts) => {
+    const f = await overlapping();
+    const allowed = await f.proactive.settings.read();
+    f.proactive.settings.read = async () => ({ ...allowed, ...change,
+      sources: { ...allowed.sources, ...('sources' in change ? change.sources : {}) },
+      categories: { ...allowed.categories, ...('categories' in change ? change.categories : {}) } });
+    expect(await f.publish()).toBe('published');
+    expect(Object.keys(f.stored()!.state.answers ?? {}).sort()).toEqual(parts);
+  });
+
+  it.each([
+    ['finds no notable change', [], false],
+    ['finds no notable change and fails before the publication', [], true],
+    ['reports a different change', [{ ...sleepFact, current: 5.9, change: -1.2,
+      text: 'Sleep 5.9 h per night, down 1.2 h from the week before.' }], false],
+  ] as const)('keeps a weekly card retired once a publication knows the comparison %s', async (_case, next, fails) => {
+    const f = await overlapping();
+    const card = figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night', 'change-sleep');
+    const reworded = { ...card, headline: 'Sleep was shorter this week' };
+    expect(await f.publish(card)).toBe('published');
+    const [first] = await f.items();
+    expect(await f.publish(reworded)).toBe('published');
+    const [second] = await f.items();
+    const older = await f.stage(card);
+    // Merely replaced by a rewording: the exact version still answers through an outage.
+    f.health.weekly = 'down';
+    expect(await f.service.resolve(first!, signal)).toMatchObject({ headline: card.headline });
+
+    f.health.weekly = [...next];
+    const quiet = await f.stage();
+    if (fails) f.health.weekly = 'down';
+    expect(await quiet.publish(signal)).toBe('published');
+
+    f.health.weekly = 'down';
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(first!, signal)).toBe('stale');
+    expect(await f.service.resolve(second!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+
+    // A plan that read the comparison afterwards is current, and publishes through an outage.
+    f.health.weekly = [sleepFact];
+    const later = await f.stage(card);
+    f.health.weekly = 'down';
+    expect(await later.publish(signal)).toBe('published');
+    expect((await f.items()).map(i => i.headline)).toEqual([card.headline]);
+  });
+
+  it('retires a card that was only ever staged, once a quiet publication knows its comparison is gone', async () => {
+    const f = await overlapping();
+    const older = await f.stage(figureCard('Sleep slipped this week', 'An earlier night would help.', 'earlier night',
+      'change-sleep'));
+    f.health.weekly = [];
+    expect(await f.publish()).toBe('published');
+    f.health.weekly = 'down';
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+  });
+
+  it('keeps a day figure retired once a publication saw it gone, even when Health cannot be read at all', async () => {
+    const f = await overlapping();
+    const card = figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories');
+    expect(await f.publish(card)).toBe('published');
+    const [shown] = await f.items();
+    const older = await f.stage(card);
+    f.health.meals = 0;
+    expect(await f.publish()).toBe('published');
+    f.health.day = 'down';
+    expect(await f.items()).toEqual([]);
+    expect(await f.service.resolve(shown!, signal)).toBe('stale');
+    expect(await older.publish(signal)).toBe('superseded');
+    expect(await f.items()).toEqual([]);
+  });
+
+  it('does not show a card that expires while Health is being read', async () => {
+    const f = await quietDay('');
+    let delayed = false;
+    const service = f.create(f.situation, async () => {
+      if (delayed) f.set('2026-07-14T19:00:01Z');
+      return today;
+    });
+    const plan = await service.plan(signal);
+    if (plan.kind !== 'run') throw new Error('expected a run');
+    expect(plan.assessment.stage({ items: [figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories')] }))
+      .toBe(true);
+    await plan.assessment.publish(signal);
+    expect((await service.read(signal)).items).toHaveLength(1);
+    delayed = true;
+    expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
   });
 
   it('takes today\'s figures from the Health progress day read, leaving missing ones out', () => {
@@ -1059,6 +1455,9 @@ describe('observed source text', () => {
       expect(await homeHealthSource({ read, weeklyAssessment })(signal))
         .toEqual({ ...homeHealthFromProgress(progress), changes: null });
     }
+    const weekly = vi.fn(async () => ({ facts }));
+    await homeHealthSource({ read, weeklyAssessment: weekly })(signal, { changes: false });
+    expect(weekly).not.toHaveBeenCalled();
   });
 
   it('follows changed Settings goals on the next read and names none once they are cleared', async () => {
@@ -1230,15 +1629,97 @@ describe('observed source text', () => {
     const all = await day([]);
     expect(all).toMatchObject({ steps: { count: 4_730, target: 0 }, sleep: { minutes: 450, targetMinutes: 0 } });
 
-    expect(await day(['sleep'])).toEqual({ ...all, sleep: { ...all.sleep, targetMinutes: null } });
-    expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null } });
-    expect(await day(['nutrition'])).toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null });
+    expect(await day(['sleep'])).toEqual({ ...all, sleep: { ...all.sleep, targetMinutes: null }, unavailable: ['sleep'] });
+    expect(await day(['training'])).toEqual({ ...all, steps: { count: 4_730, target: null }, unavailable: ['steps'] });
+    expect(await day(['nutrition']))
+      .toEqual({ ...all, caloriesLeft: null, proteinLeftGrams: null, unavailable: ['calories', 'protein'] });
 
     expect(await offeredBy(sqlDay({ ...stored, unreadable: ['sleep', 'training', 'nutrition'] }).port(true))).toEqual({
       burn: '1,509 calories burned so far today (as of 07:00), workouts included.',
       sleep: 'Slept 7 h 30 min last night.', steps: '4,730 steps recorded so far today.',
     });
     await expect(sqlDay({ fail: true }).port(true)!(signal)).rejects.toThrow('Health progress is unavailable.');
+  });
+
+  it('keeps goal-dependent cards while their goals cannot be read, and retires them only for data that is gone', async () => {
+    const rows = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, zeroGoals: true, fail: false,
+      unreadable: [] as GoalStore[] };
+    const f = await quietDay('');
+    const service = f.create(f.situation, sqlDay(rows).port(true));
+    let minute = 0;
+    const assess = async (...items: unknown[]) => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items })).toBe(true);
+      return plan.assessment;
+    };
+    const card = (headline: string, highlight: string, key: string) => ({ headline, body: 'Worth a look today.',
+      highlights: [highlight], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+      refIds: [`home-health:2026-07-14:${key}`] });
+    const headlines = async () => (await service.read(signal)).items.map(i => i.headline);
+    const both_ = ['Room for a solid dinner', 'A walk would help'];
+    expect(await (await assess(card(both_[0]!, 'dinner', 'calories'), card(both_[1]!, 'walk', 'steps'))).publish(signal))
+      .toBe('published');
+    const [dinner] = (await service.read(signal)).items;
+
+    // Goals fail while PI plans, then Health fails at publication.
+    rows.unreadable = ['nutrition', 'training'];
+    const quiet = await assess();
+    expect(await headlines()).toEqual(both_);
+    rows.fail = true;
+    expect(await quiet.publish(signal)).toBe('published');
+    rows.fail = false;
+    // Goals fail at publication itself.
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.unreadable = [];
+    expect(await headlines()).toEqual(both_);
+    expect(await service.resolve(dinner!, signal)).toMatchObject({ headline: both_[0] });
+
+    // No logged meal is confirmed without any goal, so the calorie card goes and stays gone.
+    rows.unreadable = ['nutrition'];
+    rows.meal = false;
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.fail = true;
+    expect(await headlines()).toEqual([both_[1]]);
+    expect(await service.resolve(dinner!, signal)).toBe('stale');
+  });
+
+  const withoutGoal: [string, 'steps' | 'calories', GoalStore, [string, number][]][] = [
+    ['steps fell below what Home shows', 'steps', 'training', [...both, ['step_count', 1_000]]],
+    ['steps moved on', 'steps', 'training', [...both, ['step_count', 8_500]]],
+    ['active energy disappeared', 'calories', 'nutrition', [['resting_energy', 1_043.4], ['step_count', 4_730]]],
+    ['active energy moved on', 'calories', 'nutrition', [['resting_energy', 1_043.4], ['active_energy', 900], ['step_count', 4_730]]],
+  ];
+  it.each(withoutGoal)('withdraws a card when %s, even while its goal cannot be read', async (_case, key, goal, later) => {
+    const rows = { metrics: [...both, ['step_count', 4_730] as [string, number]], meal: true, zeroGoals: true, fail: false,
+      unreadable: [] as GoalStore[] };
+    const f = await quietDay('');
+    const service = f.create(f.situation, sqlDay(rows).port(true));
+    let minute = 0;
+    const assess = async (...items: unknown[]) => {
+      f.set(new Date(Date.UTC(2026, 6, 14, 6, minute += 20)).toISOString());
+      await service.refresh(signal);
+      const plan = await service.plan(signal);
+      if (plan.kind !== 'run') throw new Error(`expected a run, got ${plan.kind}`);
+      expect(plan.assessment.stage({ items })).toBe(true);
+      return plan.assessment;
+    };
+    const card = { headline: 'Worth a look today', body: 'A good day for it.', highlights: ['good day'],
+      expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal', refIds: [`home-health:2026-07-14:${key}`] };
+    expect(await (await assess(card)).publish(signal)).toBe('published');
+    const [shown] = (await service.read(signal)).items;
+    const older = await assess({ ...card, headline: 'Still worth a look' });
+    rows.unreadable = [goal];
+    rows.metrics = later;
+    expect(await (await assess()).publish(signal)).toBe('published');
+    rows.fail = true;
+    expect((await service.read(signal)).items).toEqual([]);
+    expect(await service.resolve(shown!, signal)).toBe('stale');
+    expect(await service.seen(shown!.id, shown!.revision, signal)).toMatchObject({ error: 'stale_briefing' });
+    expect(await older.publish(signal)).toBe('superseded');
+    expect((await service.read(signal)).items).toEqual([]);
   });
 
   it('gives up on a goal that never answers and cancels it, leaving normal progress to wait', async () => {

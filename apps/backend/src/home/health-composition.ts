@@ -10,5 +10,8 @@ export function composeHomeHealth(
   if (config.healthEnabled !== true) return {};
   const progress = createHealthProgress(pool, config.auth.ownerObjectId, now,
     unavailable => log.warn(unavailable, 'health.home_goal_unavailable'));
-  return { health: homeHealthSource({ read: progress.readWithReadableGoals, weeklyAssessment: progress.weeklyAssessment }) };
+  return { health: homeHealthSource({
+    read: (query, signal, onUnavailable) => progress.readWithReadableGoals(query, signal, 'readable', onUnavailable),
+    weeklyAssessment: progress.weeklyAssessment,
+  }) };
 }

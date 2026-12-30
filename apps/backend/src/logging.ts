@@ -170,7 +170,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
-  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation',
+  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation', 'home.briefing_read',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -1012,6 +1012,19 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.elapsedMs = input.elapsedMs;
     }
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
+    return fields;
+  }
+  if (input.msg === 'home.briefing_read') {
+    // Fixed words and timings of a slow or failed Home feed read, never what it read.
+    const fields: Record<string, unknown> = {};
+    if (input.outcome === 'slow' || input.outcome === 'failed' || input.outcome === 'timeout') fields.outcome = input.outcome;
+    if (typeof input.stage === 'string' && /^(?:settings|briefing|situation|health)(?:\+(?:settings|briefing|situation|health))*$/u.test(input.stage)) {
+      fields.stage = input.stage;
+    }
+    for (const key of ['durationMs', 'settingsMs', 'briefingMs', 'situationMs', 'healthMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
     return fields;
   }
   if (input.msg === 'home.generation') {
