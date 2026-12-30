@@ -150,6 +150,8 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case panelBriefing = "today.briefing.panel"
     case briefingEmpty = "today.briefing.empty"
     case briefingEmptyMessage = "today.briefing.empty.message"
+    case briefingCaughtUp = "today.briefing.caughtUp"
+    case briefingCaughtUpMessage = "today.briefing.caughtUp.message"
     case briefingUnconfirmed = "today.briefing.unconfirmed"
     case briefingUnconfirmedMessage = "today.briefing.unconfirmed.message"
     case briefingWait = "today.briefing.wait"

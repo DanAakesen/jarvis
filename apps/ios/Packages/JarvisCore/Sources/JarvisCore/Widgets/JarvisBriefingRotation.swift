@@ -73,7 +73,7 @@ public struct JarvisBriefingSlide: Equatable, Sendable {
         let ids = live.map(\.id)
         guard let id = rotation?.shownID(at: date, liveIDs: ids) ?? ids.first,
               let index = ids.firstIndex(of: id) else {
-            let confirmed = value.state == .empty && !overdue
+            let confirmed = (value.state == .empty || value.isCaughtUp(at: date)) && !overdue
             return .init(date: date, content: confirmed ? .empty : .unavailable, asOf: nil)
         }
         return .init(date: date, content: .message(live[index], position: index + 1, count: live.count), asOf: asOf)

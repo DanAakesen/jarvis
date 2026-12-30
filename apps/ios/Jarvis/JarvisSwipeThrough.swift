@@ -188,7 +188,8 @@ private struct JarvisSwipeThrough: ViewModifier {
 }
 
 /// Only clearly horizontal pans away from the screen edges start, so the list still scrolls and edge swipes work.
-private struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
+/// Swipe rows and the Home briefing card page with it.
+struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
     let isEnabled: Bool
     let onMove: (CGFloat) -> Void
     let onEnd: (CGFloat, CGFloat) -> Void

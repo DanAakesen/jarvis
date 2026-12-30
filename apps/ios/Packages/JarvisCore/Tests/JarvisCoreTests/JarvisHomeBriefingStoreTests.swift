@@ -253,10 +253,8 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         let store = store(reader, defaults: nil)
         await store.beginVisit()
         XCTAssertEqual(store.selected?.id, "a")
-        store.pageShown("b", byReader: true)
+        store.select(id: "b")
         await store.reload()
-        // The pager reporting what a reorder put under it is not Dan turning the page.
-        store.pageShown("c", byReader: false)
         XCTAssertEqual(store.items.map(\.id), ["c", "a", "b"])
         XCTAssertEqual(store.selected?.id, "b")
         XCTAssertEqual(store.selectedIndex, 2)
@@ -273,15 +271,16 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(seen, [ref("b")])
         XCTAssertEqual(store.seenState(of: ref("b")), .seen)
         XCTAssertEqual(store.seenState(of: ref("a")), .unseen)
-        XCTAssertEqual(store.selected?.id, "b", "marking moves nothing")
-        XCTAssertEqual(store.items.map(\.id), ["c", "a", "b"])
+        XCTAssertEqual(store.selected?.id, "a", "the last one leaves for the one before it")
+        XCTAssertEqual(store.pages.map(\.id), ["c", "a"])
+        XCTAssertEqual(store.items.map(\.id), ["c", "a", "b"], "the server's list itself is untouched")
     }
 
     func testNothingButTheEyeMarksAMessageSeen() async {
         let reader = FakeBriefingReader(reads: [pair(), pair(), pair()])
         let store = store(reader, defaults: nil)
         await store.beginVisit()
-        store.pageShown("b", byReader: true)
+        store.select(id: "b")
         store.step(1)
         await store.focus(ref("b"))
         clock.advance(60)
@@ -364,17 +363,114 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(back.seenState(of: ref("a")), .unseen)
     }
 
-    func testANewVisitMovesOffASeenMessageAndSeenStaysBrowsable() async {
-        let reader = FakeBriefingReader(reads: [pair(), pair()])
+    func testTheLastSeenLeavesACaughtUpCardThatNeverRepeatsItThroughReopening() async throws {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let one = briefing([item("a", expires: 3_000, seen: false)])
+        let read = Result<JarvisHomeBriefingClient.Reading, Error>.success(.briefing(one))
+        let reader = FakeBriefingReader(reads: [read, read, read])
+        let first = store(reader, defaults: defaults)
+        await first.beginVisit()
+        first.markSeen(ref("a"))
+        await first.settleSeen()
+        XCTAssertEqual(first.phase, .caughtUp)
+        XCTAssertNil(first.selected, "nothing to eye, continue or speak about")
+        await first.beginVisit()
+        await first.reload()
+        XCTAssertEqual(first.phase, .caughtUp)
+
+        let section = first.widgetSection()
+        XCTAssertEqual(JarvisHomeBriefingWidgetData.resolve(section, now: start), .empty)
+        XCTAssertEqual(JarvisBriefingSlide.at(start, section: section, rotation: nil).content, .empty)
+        let watch = first.watchBriefing(sentAt: start)
+        XCTAssertEqual(watch.messages(at: start), [])
+        XCTAssertEqual(watch.page(opened: nil, now: start), .allSeen)
+        guard case .current(let opened) = watch.page(opened: ref("a"), now: start) else {
+            return XCTFail("A page opened on it is never told it is gone")
+        }
+        XCTAssertTrue(opened.isSeen)
+
+        // Reopening the app: the server still sends it, now flagged.
+        let again = FakeBriefingReader(reads: [.success(.briefing(briefing([item("a", expires: 3_000, seen: true)])))])
+        let second = store(again, defaults: defaults)
+        await second.reload()
+        XCTAssertEqual(second.phase, .caughtUp)
+    }
+
+    func testAMessagePIRevisesIsUnreadAgain() async {
+        let revised = briefing([item("a", revision: "r2", expires: 3_000, seen: false)], generated: -20)
+        let reader = FakeBriefingReader(reads: [pair(-60, ["a"]), .success(.briefing(revised))])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        XCTAssertEqual(store.phase, .caughtUp)
+        await store.reload()
+        XCTAssertEqual(store.phase, .ready)
+        XCTAssertEqual(store.selected?.ref, ref("a", "r2"))
+        XCTAssertEqual(store.seenState(of: ref("a", "r2")), .unseen)
+    }
+
+    func testAFailedWriteKeepsTheMessageAndAReceiptAfterASwipeKeepsHisPlace() async {
+        let reader = FakeBriefingReader(
+            reads: [pair(-60, ["a", "b", "c"])], seeing: [.failure(JarvisClientError.networkFailure)])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        XCTAssertEqual(store.selected?.id, "a")
+        XCTAssertEqual(store.pages.map(\.id), ["a", "b", "c"])
+        XCTAssertEqual(store.seenState(of: ref("a")), .failed)
+
+        // He swipes on while the retry is on its way.
+        await reader.beforeNextAnswer { store.select(id: "c") }
+        store.markSeen(ref("a"))
+        await store.settleSeen()
+        XCTAssertEqual(store.selected?.id, "c")
+        XCTAssertEqual(store.pages.map(\.id), ["b", "c"])
+    }
+
+    func testATapOnASeenMessageOpensThatExactOneUntilItsEyeOrLeaving() async {
+        let marked = briefing([item("a", expires: 3_000, seen: true), item("b", expires: 3_000, seen: false)])
+        let read = Result<JarvisHomeBriefingClient.Reading, Error>.success(.briefing(marked))
+        let reader = FakeBriefingReader(reads: [read, read, read, read])
+        let store = store(reader, defaults: nil)
+        await store.reload()
+        XCTAssertEqual(store.pages.map(\.id), ["b"])
+
+        await store.focus(ref("a"))
+        XCTAssertEqual(store.selected?.ref, ref("a"))
+        XCTAssertNil(store.notice, "never reported gone")
+        XCTAssertEqual(store.seenState(of: ref("a")), .seen)
+        XCTAssertTrue(store.selected.map(store.canFollowUp) ?? false)
+        store.markSeen(ref("a"))
+        XCTAssertEqual(store.selected?.id, "b")
+        XCTAssertEqual(store.pages.map(\.id), ["b"])
+
+        await store.focus(ref("a"))
+        store.endVisit()
+        XCTAssertEqual(store.pages.map(\.id), ["b"])
+        await store.focus(ref("dismissed"))
+        XCTAssertEqual(store.selected?.id, "b", "a message that is gone never opens a seen one")
+        XCTAssertEqual(store.notice, .gone)
+        await store.settleSeen()
+        let seen = await reader.seen
+        XCTAssertEqual(seen, [], "opening and leaving send nothing")
+    }
+
+    /// A recorded Seen moves every surface on to what Dan has not seen.
+    func testTheEyeMovesHomeTheWidgetAndTheWatchOnToTheNextUnread() async {
+        let reader = FakeBriefingReader(reads: [pair()])
         let store = store(reader, defaults: nil)
         await store.beginVisit()
         store.markSeen(ref("a"))
         await store.settleSeen()
-        XCTAssertEqual(store.selected?.id, "a", "the current view stays")
-        await store.beginVisit()
         XCTAssertEqual(store.selected?.id, "b")
-        store.pageShown("a", byReader: true)
-        XCTAssertEqual(store.selected?.id, "a")
+        guard case .content(let widget, _) = JarvisHomeBriefingWidgetData.resolve(store.widgetSection(), now: start) else {
+            return XCTFail("Expected the unread message")
+        }
+        XCTAssertEqual(widget.entries.map(\.id), ["b"])
+        XCTAssertEqual(store.watchBriefing(sentAt: start).messages(at: start).map(\.ref.id), ["b"])
     }
 
     // MARK: Expiry and selection
@@ -1368,7 +1464,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         _ wrist: Wrist, _ phone: JarvisHomeBriefingStore
     ) throws -> (state: WatchSeenState, receipt: JarvisHomeSeenReceipt) {
         let watch = phone.watchBriefing(sentAt: start)
-        let message = try XCTUnwrap(watch.messages(at: start).last)
+        let message = try XCTUnwrap(shownMessage(watch, ref("b")))
         let receipt = try XCTUnwrap(watch.receipt(for: message.ref))
         return (wrist.marks.state(of: message, receipt: receipt), receipt)
     }
@@ -1490,18 +1586,25 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(seen, [ref("b")])
     }
 
+    /// What a Watch page opened on `ref` draws, seen or not.
+    private func shownMessage(_ watch: WatchHomeBriefing, _ ref: JarvisHomeBriefingRef) -> WatchHomeMessage? {
+        if case .current(let message) = watch.page(opened: ref, now: start) { message } else { nil }
+    }
+
     /// What the Watch is handed at every change the store publishes, as the bridge does. `pressed` are the eyes pressed
     /// on that Watch.
     private func watchCopies(
         of store: JarvisHomeBriefingStore, pressed: [JarvisHomeBriefingRef] = []
     ) -> () -> [[WatchSeenState]] {
         var copies: [[WatchSeenState]] = []
-        store.onChange = { [unowned store, start] in
+        store.onChange = { [unowned self, unowned store, start] in
             let watch = store.watchBriefing(sentAt: start)
             var marks = WatchSeenMarks()
             for receipt in pressed.compactMap({ watch.receipt(for: $0) }) { marks.press(receipt) }
-            copies.append(watch.messages(at: start).compactMap { message in
-                watch.receipt(for: message.ref).map { marks.state(of: message, receipt: $0) }
+            // Every message the Watch holds, seen ones too, as a page opened on each draws it.
+            copies.append((watch.section.value?.entries ?? []).compactMap { entry in
+                guard let message = shownMessage(watch, entry.ref) else { return nil }
+                return watch.receipt(for: message.ref).map { marks.state(of: message, receipt: $0) }
             })
         }
         return { copies }
