@@ -251,25 +251,29 @@ export function spellOutLinks(html: string) {
 
 // What opens a quoted original: "On … wrote:" or "Den … skrev …:", a forwarded mark or an Outlook header.
 const forwardMark = /^-{2,}\s*(?:Original|Forwarded|Videresendt|Oprindelig)/;
-// "On <date> … wrote:" or "Den <date> … skrev <name>:".
-const attributions = [
-  /^On\s+(?:\d|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b).*\bwrote\s*:$/,
-  /^Den\s+(?:\d|(?:man|tirs?|ons|tors?|fre|lør|søn)(?:dag)?[\s.]).*\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*:$/u,
-];
+// How a dated attribution opens ("On <date>", "Den <date>") and how one ends ("… wrote:", "… skrev <name>:").
+const opening = /^(?:On\s+(?:\d|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b)|Den\s+(?:\d|(?:man|tirs?|ons|tors?|fre|lør|søn)(?:dag)?[\s.]))/;
+const ending = /(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*)\s*:$/u;
+const addresses = /<[^<>]*>|\S+@\S+/g, clock = /\b\d{1,2}[:.]\d\d\b/;
 // The person's own words: outside an address an attribution never says "I", "we" or "my", nor "jeg" or "vi".
-const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(/<[^<>]*>|\S+@\S+/g, ""));
-const attributes = (words: string) => attributions.some(shape => shape.test(words)) && !ownVoice(words);
+const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(addresses, ""));
+const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words);
 // Another shape of attribution counts only directly above a marked quote.
-const introduces = (words: string) => /(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*|<[^<>\s]+@[^<>\s]+>)\s*:$/u.test(words) && !ownVoice(words);
+const introduces = (words: string) => (ending.test(words) || /<[^<>\s]+@[^<>\s]+>\s*:$/.test(words)) && !ownVoice(words);
 
-/** The line an attribution starting on line `from` ends on, or -1. A long one, which holds its time or year, may wrap twice. */
+/** The line an attribution starting on line `from` ends on, or -1. A long one may wrap twice. */
 function attributionEnd(lines: Line[], from: number) {
   let { words } = lines[from]!;
   if (attributes(words)) return from;
-  if (!/^(?:On|Den) /.test(words) || !/\b(?:19|20)\d\d\b|\b\d{1,2}[:.]\d\d\b/.test(words)) return -1;
+  if (!opening.test(words)) return -1;
+  const timed = clock.test(words);
   for (let to = from + 1; to <= from + 2; to++) {
-    const next = lines[to];
-    if (!next || next.gap || attributes(next.words)) break;
+    const next = lines[to], above = lines[to - 1]!.words;
+    // A wrapped attribution holds its time or breaks at its address. A finished sentence, or a line with a date or time of its
+    // own, is never the start of the next line's attribution.
+    if (!next || next.gap || !(timed || above.endsWith("<") || next.words.startsWith("<")) ||
+      (/[.!?]$/.test(above) && !/\s\p{Lu}\.$/u.test(above) && !/^(?:<|wrote\b|skrev\b)/.test(next.words)) ||
+      opening.test(next.words) || clock.test(next.words.replace(addresses, ""))) break;
     words += " " + next.words;
     if (attributes(words)) return to;
   }
@@ -278,14 +282,14 @@ function attributionEnd(lines: Line[], from: number) {
 
 /**
  * The line the original conversation starts on, or -1: the first sign of it, so none of it is ever cut off. `quoted` is the first
- * line marked as quoted. `guessed` says that only an attribution above unmarked words shows where it starts.
+ * line marked as quoted. `guessed` says that an attribution joined from wrapped lines, or with unmarked words under it, shows where it starts.
  */
 function quoteStart(lines: Line[], quoted: number) {
   for (let from = 0; from < (quoted < 0 ? lines.length : quoted); from++) {
     const { words } = lines[from]!;
     if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(lines[from + 1]?.words ?? ""))) return { from, guessed: false };
     const to = attributionEnd(lines, from);
-    if (to >= 0) return { from, guessed: to + 1 !== quoted };
+    if (to >= 0) return { from, guessed: to > from || to + 1 !== quoted };
     if (from === quoted - 1 && introduces(words)) return { from, guessed: false };
   }
   return { from: quoted, guessed: false };

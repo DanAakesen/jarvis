@@ -2451,7 +2451,7 @@ const phoneQuotes = {
   "Gmail in Danish": "<div><div>Den tors. 30. dec. 2026 kl. 10.00 skrev Anna &lt;anna@example.test&gt;:<br></div><blockquote><div>Ordre " + orderUrl + "</div></blockquote></div>",
   Outlook: "<hr><div><b>From:</b> Anna<br><b>Sent:</b> Thursday<br><b>To:</b> Dan</div><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div>",
 };
-async function phoneReply(quote, written = "<div>My own words.</div><div>I hope this finds you well.</div><br>") {
+async function phoneReply(quote, written = "<div>My own words.</div><div>I hope this finds you well.</div><br>", plain = false) {
   const r = rig(), sent = [];
   const transport = async (operation, input) => { if (operation === "mailDraftPatch") sent.push(input); return r.fx.transport(operation, input); };
   const adapter = createAdapter(transport, () => r.fx.accountId);
@@ -2460,7 +2460,7 @@ async function phoneReply(quote, written = "<div>My own words.</div><div>I hope 
   const source = { threadId: "t03", messageId: m.messageId, revision: m.revision };
   const id = (await ready(composer, "reply", source)).draftId;
   const html = written + quote;
-  Object.assign(r.fx.state.drafts.get(id), { html, text: htmlToText(html) });
+  Object.assign(r.fx.state.drafts.get(id), { html: plain ? undefined : html, text: htmlToText(html) });
   await composer.open(id);
   const saved = async () => { await composer.flush(); assert.equal(composer.state.saveError, ""); return sent.at(-1); };
   return { composer, source, html, saved };
@@ -2511,6 +2511,28 @@ test("Use alternative and Shorten never keep an own \"On …\" or \"Den …\" li
   }
 });
 
+test("a dated commitment above a wrapped attribution is replaced, twice, through review and reopening", async () => {
+  for (const [commitment, first, second] of [
+    ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen &lt;", "anna@example.test&gt;:"],
+    ["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen &lt;", "anna@example.test&gt; wrote:"],
+  ]) for (const plain of [false, true]) {
+    const quote = "<div>" + first + "</div><div>" + second + "</div><blockquote><div>Kan du betale?</div></blockquote>";
+    const original = htmlToText("<div>" + first + "</div><div>" + second + "</div><div>Kan du betale?</div>");
+    const { composer, source, saved } = await phoneReply(quote, "<div>" + commitment + "</div>", plain);
+    for (const alternative of ["first", "second"]) {
+      await composer.suggest(source);
+      composer.useAlternative();
+      const patch = await saved();
+      assert.ok(!patch.text.includes("500") && !(patch.html ?? "").includes("500"), alternative + " " + commitment);
+      assert.ok(patch.text.endsWith(original), patch.text);
+    }
+    assert.equal(await composer.startReview(), true);
+    await composer.open(composer.state.draft.draftId);
+    const { text, html } = composer.state.fields;
+    assert.ok(!text.includes("500") && !(html ?? "").includes("500") && text.endsWith(original), text);
+  }
+});
+
 test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
   const chain = "<div>On Tue, Anna wrote:</div><div>Can you confirm?</div><div>On Mon, Bo wrote:</div><blockquote><div>Hi</div></blockquote>";
   const quoted = "<blockquote><div>Can you pay?</div></blockquote>";
@@ -2541,6 +2563,11 @@ test("the quoted original starts at its own attribution, wrapped or not, in plai
     [["Fine.", "On Tue, Anna wrote:", "Can you confirm?", "", "On Mon, Bo wrote:", "> Hi"], 1],
     [["Fint.", "Den 2. jun. skrev Anna:", "Kan du bekræfte?", "Den 1. jun. skrev Bo:", "> Hej"], 1],
     [["Fine.", "On Tue, 30 Dec 2026 at 10:00, Anna", "Andersen", "<anna@example.test> wrote:", "> Hi"], 1],
+    [["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:", "> Hej"], 1],
+    [["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["On Monday 4 January 2027 at 12:00 the 500 kr. go out", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["Fine.", "On Tue, 30 Dec 2026, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["Fint.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna", "Andersen <anna@example.test>:", "> Hej"], 1],
     [["Fine.", "On Tue Anna wrote:", "Can you confirm?", "On Mon, Bo wrote:", "> Hi"], 1],
     [["Fine.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
     [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:", "> Can you pay?"], 2],
