@@ -22,10 +22,12 @@ export interface GitHubIssueComment {
   readonly body: string;
 }
 
-/** A comment or a label change, in the order GitHub records them. */
+/** A comment or a label change, in the order GitHub records them, or a merged pull request that mentions the issue. */
 export type IssueTimelineEntry =
   | { readonly type: 'commented'; readonly author: string; readonly body: string }
-  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string };
+  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly at?: string }
+  /** `text` is its title and body; `at` is when it merged, not where it sits in the timeline. */
+  | { readonly type: 'merged'; readonly url: string; readonly text: string; readonly at: string };
 
 export interface GitHubIssueReference {
   readonly number: number;
@@ -212,8 +214,16 @@ function timelineEntry(value: unknown): IssueTimelineEntry[] {
     return object(author) && typeof author.login === 'string' && typeof value.body === 'string'
       ? [{ type: 'commented', author: author.login, body: value.body }] : [];
   }
+  if (value.event === 'cross-referenced') {
+    const source = object(value.source) && object(value.source.issue) ? value.source.issue : null;
+    const merged = source && object(source.pull_request) ? source.pull_request.merged_at : null;
+    return source && typeof merged === 'string' && typeof source.html_url === 'string' && typeof source.title === 'string'
+      ? [{ type: 'merged', url: source.html_url, text: `${source.title}\n${typeof source.body === 'string' ? source.body : ''}`,
+        at: merged }] : [];
+  }
   return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
-    ? [{ type: value.event, label: value.label.name }] : [];
+    ? [{ type: value.event, label: value.label.name, ...(typeof value.created_at === 'string' ? { at: value.created_at } : {}) }]
+    : [];
 }
 
 export function createGitHubIssueClient(

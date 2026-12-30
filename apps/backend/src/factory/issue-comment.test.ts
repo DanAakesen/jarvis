@@ -191,11 +191,21 @@ describe('issue_comment at the 4,000-character limit', () => {
 });
 
 describe('the issue timeline a test verdict is checked against', () => {
+  const merged = '2026-01-02T00:00:00Z';
+  const mention = (number: number, mergedAt: string | null) => ({
+    event: 'cross-referenced', source: { issue: {
+      number, title: 'Rework', body: 'Refs #12', html_url: `https://github.com/DanAakesen/jarvis/pull/${number}`,
+      pull_request: { merged_at: mergedAt },
+    } },
+  });
   const entries = Array.from({ length: 100 }, () => ({ event: 'mentioned' })).concat([
-    { event: 'labeled', label: { name: 'awaiting-test' } } as never,
+    { event: 'labeled', label: { name: 'awaiting-test' }, created_at: '2026-01-01T00:00:00Z' } as never,
     { event: 'commented', user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
     { event: 'unlabeled', label: { name: 'awaiting-test' } } as never,
     { event: 'commented', body: 'no author' } as never,
+    mention(13, null) as never,
+    mention(14, merged) as never,
+    { event: 'cross-referenced', source: { issue: { number: 15, title: 'An issue', html_url: 'https://github.com/x/y/issues/15' } } } as never,
   ]);
   const client = (oversized: boolean) => {
     const read = (async (input: string | URL | Request) => {
@@ -211,10 +221,12 @@ describe('the issue timeline a test verdict is checked against', () => {
   };
 
   it.each([['in full pages', false], ['in smaller pages when one is too large', true]])(
-    'keeps comments and label changes in order, read %s', async (_how, oversized) => {
+    'keeps comments, label changes and merged pull requests in order, read %s', async (_how, oversized) => {
       await expect(client(oversized).readTimeline!('DanAakesen/jarvis', 12)).resolves.toEqual([
-        { type: 'labeled', label: 'awaiting-test' }, { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
+        { type: 'labeled', label: 'awaiting-test', at: '2026-01-01T00:00:00Z' },
+        { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
         { type: 'unlabeled', label: 'awaiting-test' },
+        { type: 'merged', url: 'https://github.com/DanAakesen/jarvis/pull/14', text: 'Rework\nRefs #12', at: merged },
       ]);
     });
 });

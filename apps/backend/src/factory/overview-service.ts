@@ -109,8 +109,10 @@ interface ProjectState {
   /** `weighed` are the merged pull requests the answer has taken into account, `referring` the ones that only mention it. */
   evidence: Map<string, {
     readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string; readonly weighed: ReadonlySet<number>;
-    readonly referring: readonly WorkPullRequest[];
+    readonly referring: readonly WorkPullRequest[]; readonly generation: number;
   }>;
+  /** Issues whose delivery evidence must come from a build of at least this generation. */
+  recheck: Map<number, number>;
   /** A positive answer about a commit never changes; "unknown" ages out and is read again. */
   deployNeeds: Map<string, { readonly need: DeployNeed; readonly expiresAt: number | null }>;
   notes: Map<number, { readonly note: TestNote; readonly updatedAt: string; readonly expiresAt: number }>;
@@ -125,10 +127,10 @@ export interface FactoryOverviewService {
   /** The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note. */
   detailed(project: Project, perDevice?: boolean): Promise<FactoryOverview>;
   /**
-   * `detailed` from reads that begin after this call, to check an answer against. When an event arrives during them, the answer
-   * comes from reads that include it; a further event is not waited out, or nothing could be checked while webhooks keep coming.
+   * `detailed` from reads that begin after this call, to check an answer against. `afresh` also has that issue's delivery read
+   * again instead of taken from what is kept.
    */
-  checked(project: Project): Promise<FactoryOverview>;
+  checked(project: Project, afresh?: number): Promise<FactoryOverview>;
   invalidate(projectId: string): void;
   reconcile(): Promise<void>;
 }
@@ -178,7 +180,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     if (!state) {
       state = {
         generation: 0, changes: 0, events: 0, snapshot: null, announced: null, pending: null,
-        evidence: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(), missed: [], reconciledAt: null,
+        evidence: new Map(), recheck: new Map(), deployNeeds: new Map(), notes: new Map(), documentation: new Map(),
+        missed: [], reconciledAt: null,
       };
       states.set(projectId, state);
     }
@@ -258,7 +261,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   /** Returns true when some closed issue could not be read yet, so the snapshot should be retried soon. */
   async function refreshEvidence(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
-    tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number,
+    tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number, generation: number,
   ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlySet<number>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
@@ -274,13 +277,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     // Chat/Voice has failed to read the issue in full since this answer was read, so it may lack a newer merge and is not final.
     const doubted = (card: BoardCard, entry: IssueEvidence) =>
       confirmed.completeSince(project.repo, card.issue.number, entry.readAt) === false;
+    // A verdict check asked for this issue's delivery to be read again.
+    const rechecked = (card: BoardCard) =>
+      (state.evidence.get(keyOf(card))?.generation ?? 0) < (state.recheck.get(card.issue.number) ?? 0);
     const missing = cards.filter((card) => {
       const cached = state.evidence.get(keyOf(card));
-      return !cached || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
+      return !cached || rechecked(card) || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
         (cached.expiresAt !== null && cached.expiresAt <= now) || doubted(card, cached.entry) ||
         // Chat/Voice may have confirmed a merge since: an answer that never weighed it is out of date.
         unweighed(project, card.issue.number, taskOf(card), cached.weighed);
-    }).sort((left, right) => readAt(left) - readAt(right));
+    }).sort((left, right) => Number(rechecked(right)) - Number(rechecked(left)) || readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const weighed = new Set<number>();
@@ -289,7 +295,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
-      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed, referring });
+      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed, referring, generation });
     });
     const evidence = new Map<number, IssueEvidence>();
     const weighed = new Map<number, ReadonlySet<number>>();
@@ -552,6 +558,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const verdicts = await readVerdicts(project);
       const { evidence, weighed, incomplete: evidenceIncomplete } = await refreshEvidence(
         state, project, token, issuesNeedingEvidence(board, taskMap, now, verdicts), taskMap, records, reason === 'reconcile', now,
+        generation,
       );
       const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile');
       const setAside = verdicts === null || await setAsideReplaced(state, project, testing, verdicts);
@@ -645,9 +652,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
 
   /**
    * Answers from reads that began no earlier than the last change known when asked, waiting for at most one older build and one
-   * new one. `overtaken`: an event arrived after those reads began, so the report is marked stale.
+   * new one. The report is marked stale when an event arrived after those reads began.
    */
-  async function current(project: Project): Promise<{ built: Built; overtaken: boolean }> {
+  async function current(project: Project): Promise<Built> {
     const state = stateOf(project.id);
     const asked = state.generation;
     const older = state.pending;
@@ -666,8 +673,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       changes = reading.changes;
       built = await reading.promise;
     }
-    const overtaken = state.changes !== changes;
-    return { built: overtaken ? behind(built) : built, overtaken };
+    return state.changes === changes ? built : behind(built);
   }
 
   /** Makes the next read start over, and counts as an event so that what it finds is not called missed. */
@@ -679,17 +685,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   };
 
   return {
-    get: async (project) => (await current(project)).built.overview,
+    get: async (project) => (await current(project)).overview,
     detailed: async (project, perDevice = false) => {
-      const { built } = await current(project);
+      const built = await current(project);
       return perDevice ? built.byDevice : built.detailed;
     },
-    async checked(project) {
-      expire(project.id);
-      const first = await current(project);
-      // A second look shares any read that already includes the event.
-      const { built } = first.overtaken ? await current(project) : first;
-      return built.detailed;
+    async checked(project, afresh) {
+      const state = expire(project.id);
+      if (afresh !== undefined) state.recheck.set(afresh, state.generation);
+      return (await current(project)).detailed;
     },
     invalidate(projectId) {
       expire(projectId).changes += 1;

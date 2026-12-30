@@ -8,8 +8,8 @@ import type { FastifyInstance } from 'fastify';
 import {
   factoryTestReasons, isFactoryTestVerdictRequest, type FactoryTestVerdictReceipt, type FactoryTestVerdictRequest,
 } from '@jarvis/contracts';
-import { GitHubIssueRequestError, type GitHubIssueClient } from '../github/issues.js';
-import { awaitsDanTest } from './board.js';
+import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
+import { awaitsDanTest, linkedIssueNumbers, refsIssueNumbers } from './board.js';
 import type { FactoryOverviewService } from './overview-service.js';
 import type { Project } from './projects.js';
 import {
@@ -26,8 +26,25 @@ export const testVerdictSweepMs = 60_000;
 /** `replaced`: the test is no longer the one Dan answered, so nothing more is written and the verdict is given up. */
 export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 
+/** Whether the test now offered is the one answered. `unknown`: that could not be established. */
+export type OfferedTest = 'same' | 'other' | 'unknown';
+
 const testLabel = 'awaiting-test';
 const claimLabel = 'copilotlocal';
+
+/**
+ * The pull requests that close or refer to the issue and merged since its test was last asked for, so any may be a newer build than
+ * the one tried. Both times are GitHub's own.
+ */
+function mergedSinceAsked(timeline: readonly IssueTimelineEntry[], repository: string, issue: number): string[] {
+  const asked = timeline.reduce((last, entry) =>
+    entry.type === 'labeled' && entry.label.toLowerCase() === testLabel && entry.at ? Date.parse(entry.at) : last, 0);
+  const pulls = `https://github.com/${repository}/pull/`.toLowerCase();
+  return timeline.flatMap((entry) => entry.type === 'merged' && !(Date.parse(entry.at) < asked) &&
+    entry.url.toLowerCase().startsWith(pulls) &&
+    (linkedIssueNumbers(entry.text, repository).has(issue) || refsIssueNumbers(entry.text, repository).has(issue))
+    ? [entry.url] : []);
+}
 
 type Answer = readonly [status: number, body: object];
 const conflict: Answer = [409, { error: 'Refresh before sending a verdict', code: 'conflict' }];
@@ -40,12 +57,13 @@ const unavailable: Answer = [503, { error: 'Nothing was saved. Try again.', code
  * timeline orders comments and label changes, so no clock or updated time is needed:
  * - another test note, a later test request or a later verdict means the test was replaced;
  * - a claim is released only before anything is posted, and only when it is older than the test request;
- * - a test still labelled is answered only while `offered` finds it to be the same one.
+ * - a test still labelled is answered only while `offered` finds it to be the same one; another one found before anything is
+ *   posted gives the verdict up.
  * `unchanged` means this call left nothing on GitHub.
  */
 export async function applyVerdict(
   github: GitHubIssueClient, repository: string, record: TestVerdictRecord,
-  offered: (posted: boolean) => Promise<boolean>,
+  offered: (posted: boolean, timeline: readonly IssueTimelineEntry[]) => Promise<OfferedTest>,
 ): Promise<ApplyOutcome> {
   const { issue, verdict } = record;
   const own = testVerdictLabels[verdict];
@@ -73,8 +91,11 @@ export async function applyVerdict(
     const labels = new Set(found.labels.map((name) => name.toLowerCase()));
     const testing = labels.has(testLabel);
     if (!posted && (!testing || found.state !== 'open')) return 'replaced';
-    // A test that cannot be shown to be the same one is left alone and tried again.
-    if (testing && found.state === 'open' && !await offered(posted)) return posted ? 'unconfirmed' : 'unchanged';
+    // A test that cannot be shown to be the same one is left alone and tried again. Asked right before the first write.
+    if (testing && found.state === 'open') {
+      const test = await offered(posted, timeline);
+      if (test !== 'same') return test === 'other' && !posted ? 'replaced' : 'unconfirmed';
+    }
 
     if (verdict === 'failed' && !posted && labels.has(claimLabel) && lastLabeled(claimLabel) <= lastLabeled(testLabel)) {
       writing = true;
@@ -118,14 +139,24 @@ async function finish(
   first: boolean, reqId?: string,
 ): Promise<ApplyOutcome> {
   if (!await store.lease(record.requestId, leaseSeconds)) return 'unconfirmed';
-  const offered = async (posted: boolean) => {
-    // The first request has just checked. Anything later reads GitHub again, so a build delivered since is seen.
-    if (first) return true;
-    const item = (await service.checked(project)).items.find((entry) => entry.issue.number === record.issue);
-    const revision = item && !item.stale ? item.test?.revision : undefined;
-    // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
-    return revision !== undefined &&
-      (posted ? testBuildOf(revision) === testBuildOf(record.revision) : revision === record.revision);
+  // Events elsewhere say nothing about this test; a merge for its issue may, and only that has the first request read it again.
+  const offered = async (posted: boolean, timeline: readonly IssueTimelineEntry[]): Promise<OfferedTest> => {
+    const merged = new Set(mergedSinceAsked(timeline, project.repo, record.issue));
+    // The first request has just read the test.
+    if (first && merged.size === 0) return 'same';
+    try {
+      // Read afresh, so a build delivered since is seen.
+      const item = (await service.checked(project, record.issue)).items.find((entry) => entry.issue.number === record.issue);
+      const revision = item && !item.stale ? item.test?.revision : undefined;
+      if (revision === undefined) return 'unknown';
+      // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
+      if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return 'other';
+      // That reading may not hold what merged while it was made.
+      const since = mergedSinceAsked(await github.readTimeline!(project.repo, record.issue), project.repo, record.issue);
+      return since.every((url) => merged.has(url)) ? 'same' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
   };
   let outcome = await applyVerdict(github, project.repo, record, offered);
   if (outcome === 'saved' || outcome === 'replaced') {

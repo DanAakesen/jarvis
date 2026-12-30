@@ -36,7 +36,7 @@ function github() {
     const found = issues.get(number)!;
     if (found.labels.includes(name)) return;
     found.labels.push(name);
-    timeline.get(number)!.push({ type: 'labeled', label: name });
+    timeline.get(number)!.push({ type: 'labeled', label: name, at: new Date().toISOString() });
     touch(number);
   };
   const unlabel = (number: number, name: string) => {
@@ -50,7 +50,7 @@ function github() {
     clock += 10;
     issues.set(number, { title, labels: [...labels], state: 'open', updatedAt: clock });
     comments.set(number, []);
-    timeline.set(number, labels.map((name) => ({ type: 'labeled', label: name })));
+    timeline.set(number, labels.map((name) => ({ type: 'labeled', label: name, at: new Date(clock).toISOString() })));
   };
   const comment = (number: number, author: string, body: string) => {
     comments.get(number)!.push({ author, body });
@@ -68,7 +68,14 @@ function github() {
       } : null;
     },
     readComments: async (_repository, number) => [...comments.get(number) ?? []],
-    readTimeline: async (_repository, number) => [...timeline.get(number) ?? []],
+    readTimeline: async (_repository, number) => [
+      ...timeline.get(number) ?? [],
+      ...[...mergedPulls.values()].flatMap((pull) => pull.linkedIssues.includes(number) || pull.refsIssues?.includes(number)
+        ? [{
+          type: 'merged' as const, url: pull.url, at: pull.mergedAt!,
+          text: `${pull.linkedIssues.includes(number) ? 'Fixes' : 'Refs'} #${number}`,
+        }] : []),
+    ],
     async createComment(_repository, number, body, _signal, receipt) {
       fail('createComment');
       writes.push(`comment #${number}`);
@@ -101,7 +108,7 @@ function github() {
           worker: null, state: found.state, updatedAt: new Date(found.updatedAt).toISOString(), closedAt: null,
           blockedBy: [], blockedByCount: 0, body: null,
         })),
-        pullRequests: openPulls,
+        pullRequests: [...openPulls],
       };
     },
     issuePullRequests: async (_repository, _token, number) =>
@@ -214,6 +221,26 @@ function deliverAgain(repository: ReturnType<typeof github>) {
     mergedAt: new Date(Date.now() - 1000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
   });
   repository.issues.get(2858)!.updatedAt = Date.now() + 1;
+}
+
+/** A follow-up that changes documentation only merges for #2858: no new build. */
+function documentationFollowUp(repository: ReturnType<typeof github>) {
+  repository.files.set(2960, ['docs/decisions.md']);
+  repository.mergedPulls.set(2960, {
+    number: 2960, url: 'https://github.com/dan/app/pull/2960', state: 'merged', draft: false, checks: 'passed',
+    mergeSha: 'd'.repeat(40), mergedAt: new Date().toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
+  });
+}
+
+/** Runs `during` with the number of the board read, after it has read and before it answers. */
+function onBoardRead(repository: ReturnType<typeof github>, during: (read: number) => void) {
+  const boardRead = repository.reader.read.bind(repository.reader);
+  let reads = 0;
+  repository.reader.read = async (...args) => {
+    const found = await boardRead(...args);
+    during(++reads);
+    return found;
+  };
 }
 
 describe('Factory test verdict', () => {
@@ -577,8 +604,8 @@ describe('Factory test verdict', () => {
     const answers = await Promise.all([send(2858, first), send(1, second)]);
     expect(answers.map((answer) => [answer.statusCode, answer.json().issue, answer.json().requestId])).toEqual(
       [[200, 2858, first.requestId], [200, 1, second.requestId]]);
-    // At most two reads for each approval, however many events arrive.
-    expect(reads.mock.calls.length).toBeLessThanOrEqual(4);
+    // One read for each approval, however many events arrive.
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(2);
     for (const number of [1, 2858]) {
       expect(repository.issues.get(number)!.labels).toContain('test-approved');
       expect(repository.issues.get(number)!.labels).not.toContain('awaiting-test');
@@ -624,29 +651,81 @@ describe('Factory test verdict', () => {
     release!();
     expect((await answer).json()).toMatchObject({ code: 'stale' });
     expect(repository.writes).toEqual([]);
-    expect(verdicts.rows.size).toBe(0);
+    expect([...verdicts.rows.values()].map((saved) => saved.status)).toEqual(['rejected']);
     expect((await item(2858)).test!.revision).not.toBe(body.revision);
   });
 
   it.each([
-    ['the first read', 1],
-    ['the second read, after an event,', 2],
-  ])('saves nothing when %s of the test fails, and the retry succeeds', async (_case, failing) => {
+    ['during the second read', 'read', 409, 'rejected'],
+    ['just after the second read', 'timeline', 502, 'pending'],
+  ])('never approves a build delivered %s', async (_when, moment, status, saved) => {
+    const { repository, item, send, sweep, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { note });
+    // Something merged since the test was asked for, so it is read a second time, while CI keeps reporting.
+    documentationFollowUp(repository);
+    onBoardRead(repository, (read) => {
+      if (read === 1) apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+      if (read === 2 && moment === 'read') deliverAgain(repository);
+    });
+    const timelineRead = repository.client.readTimeline!.bind(repository.client);
+    let timelines = 0;
+    repository.client.readTimeline = async (...args) => {
+      if (++timelines === 2 && moment === 'timeline') deliverAgain(repository);
+      return timelineRead(...args);
+    };
+
+    expect((await send(2858, body)).statusCode).toBe(status);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => [row.status, row.note])).toEqual([[saved, note]]);
+    if (saved === 'pending') await sweep();
+    expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
+    expect(repository.writes).toEqual([]);
+    expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
+  });
+
+  it('still approves when only documentation merged since the test was asked for, reading it once more', async () => {
+    const { repository, item, send } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    documentationFollowUp(repository);
+    const reads = vi.spyOn(repository.reader, 'read');
+    expect((await send(2858, body)).statusCode).toBe(200);
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(repository.issues.get(2858)!.labels).toContain('test-approved');
+  });
+
+  it('never finishes an unconfirmed approval on a build delivered while it is checked again', async () => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    repository.failures.commentResponse = new Error('socket hang up');
+    expect((await send(2858, body)).statusCode).toBe(502);
+    delete repository.failures.commentResponse;
+    const labels = [...repository.issues.get(2858)!.labels];
+    // The redelivery lands after the check has read the delivery, while it reads the note, before any webhook.
+    const commentsRead = repository.client.readComments.bind(repository.client);
+    let delivered = false;
+    repository.client.readComments = async (...args) => {
+      if (!delivered) {
+        delivered = true;
+        deliverAgain(repository);
+      }
+      return commentsRead(...args);
+    };
+    for (let attempt = 0; attempt < 2; attempt += 1) expect((await send(2858, body)).statusCode).toBe(502);
+    expect(repository.issues.get(2858)!.labels).toEqual(labels);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['pending']);
+  });
+
+  it.each([
+    ['first', 1, 503, []],
+    ['second', 2, 502, ['pending']],
+  ])('approves nothing when the %s read of the test fails, and finishes later', async (_which, failing, status, rows) => {
     const { repository, item, send, verdicts } = await factory(synapse());
     const body = request((await item(2858)).test!.revision);
-    const boardRead = repository.reader.read.bind(repository.reader);
-    let reads = 0;
-    repository.reader.read = async (...args) => {
-      if (++reads === failing) throw new Error('GitHub is down');
-      const found = await boardRead(...args);
-      if (reads === 1) apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
-      return found;
-    };
-    const refused = await send(2858, body);
-    expect(refused.statusCode).toBe(503);
-    expect(refused.json()).toMatchObject({ code: 'unavailable' });
+    documentationFollowUp(repository);
+    onBoardRead(repository, (read) => { if (read === failing) throw new Error('GitHub is down'); });
+    expect((await send(2858, body)).statusCode).toBe(status);
     expect(repository.writes).toEqual([]);
-    expect(verdicts.rows.size).toBe(0);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(rows);
     expect((await send(2858, body)).statusCode).toBe(200);
     expect(repository.writes.filter((write) => write.startsWith('comment'))).toHaveLength(1);
   });

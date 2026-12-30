@@ -206,28 +206,18 @@ describe('Factory overview service', () => {
     expect((await h.service.get(project)).stale).toBe(true);
   });
 
-  it('lets the second look at a test share a read that already includes the event', async () => {
+  it('reads a checked issue\'s delivery afresh, ahead of everything else waiting to be read', async () => {
     const h = harness();
+    h.world.issues = Array.from({ length: 45 }, (_, index) => issue(index + 1, { labels: ['awaiting-test'] }));
     await h.service.get(project);
-    let release!: () => void;
-    const hold = () => { h.world.readGate = new Promise<void>((resolve) => { release = resolve; }); };
-    hold();
-    const checked = h.service.checked(project);
-    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
-    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
-    h.service.invalidate(project.id);
-    // The phone reads again on the event, before the check comes back for its second look.
-    const phone = h.service.get(project);
-    const first = release;
-    hold();
-    first();
-    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(3));
-    release();
-    for (const answer of await Promise.all([checked, phone])) {
-      expect(answer.stale).toBe(false);
-      expect(h.item(answer, 1).tone).toBe('needs_dan');
-    }
-    expect(h.read).toHaveBeenCalledTimes(3);
+    h.advance(seconds(11));
+    await h.service.get(project);
+    // A merge anywhere makes every open issue's delivery due, more than one build reads.
+    h.world.records = { ...emptyRecords, pullRequests: [mergeRecord(90)] };
+    h.issuePullRequests.mockClear();
+    await h.service.checked(project, 1);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(40);
+    expect(h.issuePullRequests.mock.calls.map(([, , number]) => number)).toContain(1);
   });
 
   it('reconciles without an LLM or GitHub event, announces only a real change and names what the events missed', async () => {
