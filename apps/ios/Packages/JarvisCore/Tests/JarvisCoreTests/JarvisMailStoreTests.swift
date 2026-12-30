@@ -738,14 +738,11 @@ final class JarvisMailStoreTests: XCTestCase {
         var created = await gmail.createdDrafts
         XCTAssertEqual(created, 0)
 
-        // Reviewing it to send is Dan's own choice to make a draft of it, asked once more.
+        // Reviewing it to send is Dan's own choice to make a draft of it.
         again.composeNew()
         composer = try XCTUnwrap(again.composer)
         XCTAssertEqual(composer.body, "Changed again")
-        var reviewed = await composer.review()
-        XCTAssertFalse(reviewed)
-        XCTAssertEqual(composer.error, "Press Review again to make a new Gmail draft.")
-        reviewed = await composer.review()
+        let reviewed = await composer.review()
         XCTAssertTrue(reviewed)
         created = await gmail.createdDrafts
         XCTAssertEqual(created, 1)
@@ -1170,6 +1167,62 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertEqual(text, "Newer Gmail body")
     }
 
+    func testARemovalFoundWhileReviewWaitsIsOnlyShownAndTheNextReviewRecovers() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        try await editOffline(gmail, store, firstDraft, body: "Offline body")
+        await gmail.holdDrafts()
+        store.openDraft(firstDraft)
+        let composer = try XCTUnwrap(store.composer)
+        try await untilDraftCallWaits(gmail)
+        let reviewing = Task { await composer.review() }
+        try await Task.sleep(for: .milliseconds(20))
+        await gmail.discardDraft(firstDraft)
+        await gmail.releaseDrafts()
+        var reviewed = await reviewing.value
+        XCTAssertFalse(reviewed)
+        XCTAssertEqual(composer.error, "Removed or sent in Gmail. Your text is kept on this iPhone.")
+        var created = await gmail.createdDrafts
+        XCTAssertEqual(created, 0)
+        reviewed = await composer.review()
+        XCTAssertTrue(reviewed)
+        created = await gmail.createdDrafts
+        XCTAssertEqual(created, 1)
+    }
+
+    func testAttachOnAShownRemovalWithNothingLostMakesANewDraft() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        let composer = try await loaded(store, firstDraft)
+        composer.body = "Mine"
+        await gmail.discardDraft(firstDraft)
+        let saved = await composer.save()
+        XCTAssertFalse(saved)
+        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        let created = await gmail.createdDrafts
+        XCTAssertEqual(created, 1)
+        XCTAssertNotNil(composer.draftId)
+    }
+
+    func testAttachThatWaitsIntoARemovalRecreatesNothing() async throws {
+        let (gmail, store) = await withTwoDrafts()
+        let composer = try await loaded(store, firstDraft)
+        composer.body = "Mine"
+        await gmail.holdDrafts()
+        let autosave = Task { await composer.save() }
+        try await untilDraftCallWaits(gmail)
+        await gmail.discardDraft(firstDraft)
+        let attaching = Task {
+            await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        await gmail.releaseDrafts()
+        _ = await autosave.value
+        await attaching.value
+        let created = await gmail.createdDrafts
+        XCTAssertEqual(created, 0)
+        XCTAssertEqual(composer.error,
+                       "Removed or sent in Gmail. Your text is kept on this iPhone, without a.txt.")
+    }
+
     func testFilesOfADraftRemovedWhileTheAppWasClosedAreStillNamed() async throws {
         let drafts = MemoryDrafts()
         let (gmail, store) = await withTwoDrafts(drafts)
@@ -1181,6 +1234,8 @@ final class JarvisMailStoreTests: XCTestCase {
         again.composeNew()
         let composer = try XCTUnwrap(again.composer)
         XCTAssertEqual(composer.error, "Removed or sent in Gmail. Your text is kept on this iPhone, without plan.pdf.")
+        await composer.attach(name: "a.txt", mimeType: "text/plain", data: Data("x".utf8))
+        XCTAssertEqual(composer.error, "Removed or sent in Gmail. Review first, then attach.")
         var reviewed = await composer.review()
         XCTAssertFalse(reviewed)
         XCTAssertEqual(composer.error, "Press Review again to make a new Gmail draft, without plan.pdf.")

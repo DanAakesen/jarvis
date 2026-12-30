@@ -69,6 +69,8 @@ import Observation
     /// What Review last told Dan writing would do, and the Gmail revision it was about.
     @ObservationIgnored private var acknowledged: (note: String, revision: String?)?
     @ObservationIgnored private var isReviewing = false
+    /// Counts removals found, so a press never acts on one that arrived while it waited.
+    @ObservationIgnored private var removals = 0
 
     init(key: String, mode: JarvisMailDraftMode, adapter: any JarvisMailAdapter,
          drafts: (any JarvisMailDraftKeeping)?, threadId: String? = nil, messageId: String? = nil,
@@ -147,13 +149,14 @@ import Observation
     private var holdNote: String? { isRemoved ? removedNote : isConflicted ? Self.changedNote : nil }
 
     /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward). Autosave never
-    /// writes over Gmail's newer text or brings a removed draft back; reviewing or attaching does.
+    /// writes over Gmail's newer text or brings a removed draft back; Review or Attach can.
     @discardableResult
     public func save(force: Bool = false) async -> Bool {
-        await save(force: force, isExplicit: false)
+        await save(force: force, press: nil)
     }
 
-    private func save(force: Bool, isExplicit: Bool) async -> Bool {
+    /// `press` is set for Review or Attach: the removals found when Dan pressed it.
+    private func save(force: Bool, press: Int?) async -> Bool {
         while let running = saving { _ = await running.value }
         guard !isDiscarded else { return false }
         persist()
@@ -163,10 +166,11 @@ import Observation
         }
         if draftId != nil && saved == nil {
             guard await load() else { return false }
-            return await save(force: force, isExplicit: isExplicit)
+            return await save(force: force, press: press)
         }
-        if isExplicit {
-            guard isAcknowledged() else { return false }
+        if let press {
+            // A removal that arrived while this press waited is only shown; acting on it takes another press.
+            guard removals == press, isAcknowledged() else { return false }
         } else if let note = holdNote {
             saveState = .failed(note)
             return false
@@ -248,6 +252,7 @@ import Observation
     /// with none, nothing is kept.
     func loseDraft() {
         guard let gone = draftId else { return }
+        removals += 1
         let hasEdits = !unsavedFields.isEmpty && hasContent
         restored = nil
         isConflicted = false
@@ -326,9 +331,11 @@ import Observation
         uploading += 1
         defer { uploading -= 1 }
         let hadDraft = draftId != nil
+        // A removal already on screen, with no files lost, is recreated by attaching, as by Review.
+        let press = isRemoved && lostFiles.isEmpty ? removals : nil
         // Saving first waits for a read or save under way, so a conflict or removal is known before adding.
-        guard await save(force: true) else {
-            if hadDraft && draftId == nil { leftBehind(name) } else if holdNote != nil { sayReviewFirst() }
+        guard await save(force: true, press: press) else {
+            if hadDraft && draftId == nil { leftBehind(name) } else if press == nil && holdNote != nil { sayReviewFirst() }
             return
         }
         do {
@@ -385,12 +392,11 @@ import Observation
         }
     }
 
-    /// What Review must say once before writing: what it would replace, or recreate and leave behind.
+    /// What Review must say once before writing: what it would replace or leave behind.
     private var warning: String? {
         if isConflicted { return "Press Review again to replace Gmail's newer text with this." }
-        guard isRemoved else { return nil }
-        let files = lostFiles.isEmpty ? "" : ", without \(lostFiles.joined(separator: ", "))"
-        return "Press Review again to make a new Gmail draft\(files)."
+        guard isRemoved, !lostFiles.isEmpty else { return nil }
+        return "Press Review again to make a new Gmail draft, without \(lostFiles.joined(separator: ", "))."
     }
 
     /// True once Dan has been told the current warning for this Gmail revision; otherwise tells him now.
@@ -407,7 +413,7 @@ import Observation
         guard canReview, !isReviewing else { return false }
         isReviewing = true
         defer { isReviewing = false }
-        guard await save(force: false, isExplicit: true), !isDirty, canReview, let draftId, let revision else {
+        guard await save(force: false, press: removals), !isDirty, canReview, let draftId, let revision else {
             // A removal or conflict this press found is said now; only another press acts on it.
             if saved != nil || isRemoved { _ = isAcknowledged() }
             return false
