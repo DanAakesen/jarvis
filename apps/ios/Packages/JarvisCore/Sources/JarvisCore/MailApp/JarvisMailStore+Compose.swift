@@ -8,14 +8,46 @@ extension JarvisMailStore {
     public func composeNew(_ link: JarvisMailLink? = nil) {
         guard let adapter, allowCompose() else { return }
         let key = link.map { "mailto:\($0.to.joined(separator: ",")):\($0.subject)" } ?? "new"
-        if let held = heldComposers[key], held.isDirty { return composer = held }
-        if let record = storedDraft(key), record.isUnsaved {
-            return composer = JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts)
+        if let next = unsent(key) ?? (link == nil ? Self.keptSlots.lazy.compactMap(unsent).first : nil) {
+            return composer = next
         }
-        composer = JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
-                                      to: link?.to.joined(separator: ", ") ?? "",
-                                      cc: link?.cc.joined(separator: ", ") ?? "",
-                                      subject: link?.subject ?? "", body: link?.body ?? "")
+        composer = watched(JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
+                                              to: link?.to.joined(separator: ", ") ?? "",
+                                              cc: link?.cc.joined(separator: ", ") ?? "",
+                                              subject: link?.subject ?? "", body: link?.body ?? ""))
+    }
+
+    /// Where Compose finds text whose Gmail draft was removed, once no other new message waits there.
+    private static let keptSlots = (1...5).map { "kept:\($0)" }
+
+    private func unsent(_ key: String) -> JarvisMailComposer? {
+        if let held = heldComposers[key], held.isDirty { return held }
+        guard let adapter, let record = storedDraft(key), record.isUnsaved else { return nil }
+        return watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
+    }
+
+    private func watched(_ composer: JarvisMailComposer) -> JarvisMailComposer {
+        composer.onRemoved = { [weak self] removed, draftId in self?.draftRemoved(removed, draftId) }
+        return composer
+    }
+
+    /// Gmail no longer has a draft this iPhone had open. Typed text is kept here; nothing puts it back by itself.
+    private func draftRemoved(_ removed: JarvisMailComposer, _ draftId: String) {
+        heldComposers = heldComposers.filter { $0.value !== removed }
+        if !removed.isRemoved {
+            if composer === removed { composer = nil }
+            show("That draft was removed in Gmail.")
+        } else if let slot = Self.keptSlots.first(where: {
+            heldComposers[$0]?.isDirty != true && storedDraft($0)?.isUnsaved != true
+        }) {
+            heldComposers[slot] = removed
+            removed.move(to: storageKey(slot))
+            if composer !== removed { show("Removed in Gmail. Your text is kept under Compose.", duration: 5) }
+        } else {
+            heldComposers[heldKey(removed)] = removed
+            if composer == nil { composer = removed }
+        }
+        forgetDraft(draftId)
     }
 
     /// Reply, Reply all or Forward of one exact message. Reply with Jarvis asks for a suggestion.
@@ -26,7 +58,7 @@ extension JarvisMailStore {
         if let held = heldComposers[key] {
             next = held
         } else if let record = storedDraft(key) {
-            next = JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts)
+            next = watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
         } else {
             let sender = message.from.isUnknown ? "Unknown sender" : (message.from.name ?? message.from.email)
             let recipients = message.replyTo.isEmpty ? message.from.address.map { [$0] } ?? [] : message.replyTo
@@ -39,12 +71,24 @@ extension JarvisMailStore {
                 to: mode == .reply ? JarvisMailFormat.addressText(recipients) : "",
                 subject: subject
             )
+            _ = watched(next)
         }
         heldComposers[key] = next
         composer = next
+        next.isClosed = false
         // Reply all and Forward need the server's recipients and copied content before Dan can check them.
         if mode != .reply && next.draftId == nil { Task { await next.save(force: true) } }
         if suggest { Task { await next.suggest() } }
+        if next.draftId != nil && next.canReload {
+            let run = generation
+            Task {
+                await next.load()
+                // Its draft was discarded in Gmail and nothing unsaved is left: Reply starts afresh.
+                if next.draftId == nil && !next.isRemoved && !next.isClosed && run == generation {
+                    reply(mode, to: message)
+                }
+            }
+        }
     }
 
     /// A reply or forward from a row's menu. Reading it here is not opening it, so it stays unread.
@@ -69,24 +113,31 @@ extension JarvisMailStore {
         if let held = heldComposers[key] {
             next = held
         } else if let record = storedDraft(key), record.isUnsaved {
-            next = JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts)
+            next = watched(JarvisMailComposer(key: storageKey(key), record: record, adapter: adapter, drafts: drafts))
         } else {
-            next = JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
-                                      draftId: draftId)
+            next = watched(JarvisMailComposer(key: storageKey(key), mode: .compose, adapter: adapter, drafts: drafts,
+                                              draftId: draftId))
         }
         heldComposers[key] = next
         composer = next
-        if !next.isDirty { Task { await next.load() } }
+        if next.canReload { Task { await next.load() } }
     }
 
     /// Only Gmail's drafts list says which saved draft a message is.
     public func openDraft(messageId: String) async {
         guard let adapter, allowCompose() else { return }
+        let run = generation
         var cursor: String?
         for _ in 0..<5 {
-            guard let page = try? await adapter.threads(
-                JarvisMailThreadsQuery(place: .folder(.drafts), cursor: cursor, limit: 50)
-            ) else { break }
+            let page: JarvisMailPage
+            do {
+                page = try await adapter.threads(
+                    JarvisMailThreadsQuery(place: .folder(.drafts), cursor: cursor, limit: 50))
+            } catch {
+                if run == generation { show(Self.message(error)) }
+                return
+            }
+            guard run == generation else { return }
             if let draftId = page.items.first(where: { $0.messageId == messageId })?.draftId {
                 return openDraft(draftId)
             }
@@ -94,12 +145,14 @@ extension JarvisMailStore {
             cursor = next
         }
         show("That draft changed or was sent. Open Drafts to find it.")
+        await checkDrafts()
     }
 
     /// Closing keeps the draft.
     public func closeComposer() {
         guard let current = composer else { return }
         composer = nil
+        current.isClosed = true
         guard current.hasContent || current.draftId != nil else {
             current.persist()
             heldComposers = heldComposers.filter { $0.value !== current }
@@ -108,8 +161,11 @@ extension JarvisMailStore {
         current.persist()
         heldComposers[heldKey(current)] = current
         let wrote = current.isDirty
+        let hadDraft = current.draftId != nil
         Task {
             let saved = await current.save()
+            // Removed elsewhere while saving: that already said what happened.
+            if hadDraft && current.draftId == nil { return }
             // A saved draft changes Drafts and its conversation.
             if current.draftId != nil { markListsStale() }
             if wrote { show(saved ? "Draft saved" : "Draft kept on this iPhone") }
@@ -163,9 +219,12 @@ extension JarvisMailStore {
             current.keepEditing()
             if failure.reason == "recipient_review" {
                 current.error = "Choose who it goes to, then review again."
+            } else if JarvisMailComposer.isGone(failure) {
+                current.loseDraft()
+                if !current.isRemoved { show("Not sent. That draft was removed in Gmail.", duration: 8) }
             } else if failure.code == .conflict {
                 await current.load()
-                current.error = "The draft changed. Review it again."
+                if current.draftId != nil { current.error = "The draft changed. Review it again." }
             } else {
                 current.error = failure.message
                 handle(failure)

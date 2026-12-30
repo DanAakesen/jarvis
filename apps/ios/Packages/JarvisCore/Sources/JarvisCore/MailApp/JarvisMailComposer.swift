@@ -11,7 +11,7 @@ import Observation
     }
 
     public nonisolated let id = UUID()
-    public let key: String
+    public private(set) var key: String
     public let mode: JarvisMailDraftMode
     public let threadId: String?
     public let messageId: String?
@@ -34,6 +34,14 @@ import Observation
     public var error: String?
     public private(set) var isSending = false
     public private(set) var needsRecipients = false
+    /// Gmail no longer has the draft this was; what is typed stays on this iPhone.
+    public private(set) var isRemoved = false
+    /// Told the draft ID Gmail no longer has, once.
+    @ObservationIgnored var onRemoved: ((JarvisMailComposer, String) -> Void)?
+    /// Dan put its sheet away, so nothing brings it back.
+    @ObservationIgnored var isClosed = false
+
+    static let removedNote = "Removed in Gmail. Your text is kept on this iPhone."
 
     @ObservationIgnored private let adapter: any JarvisMailAdapter
     @ObservationIgnored private let drafts: (any JarvisMailDraftKeeping)?
@@ -46,6 +54,8 @@ import Observation
     @ObservationIgnored private var pendingCreate: (key: String, input: JarvisMailDraftCreate, sent: Fields)?
     @ObservationIgnored private var reviewed: (draftId: String, revision: String, fields: Fields)?
     @ObservationIgnored private var isDiscarded = false
+    /// Restored with everything already in its Gmail draft, and not typed in since: Gmail's text wins.
+    @ObservationIgnored private var restoredSaved = false
 
     init(key: String, mode: JarvisMailDraftMode, adapter: any JarvisMailAdapter,
          drafts: (any JarvisMailDraftKeeping)?, threadId: String? = nil, messageId: String? = nil,
@@ -74,6 +84,9 @@ import Observation
                   to: record.to, cc: record.cc, subject: record.subject, body: record.body, draftId: record.draftId)
         revision = record.revision
         touched = record.touched
+        restoredSaved = !record.isUnsaved
+        isRemoved = record.isRemoved == true
+        if isRemoved { error = Self.removedNote }
     }
 
     public var title: String {
@@ -93,6 +106,9 @@ import Observation
             || ["to", "cc", "subject"].contains { touched.contains($0) && !value($0).isEmpty }
     }
 
+    /// Reading the Gmail draft again cannot touch unsaved typing: nothing was typed, or all of it is saved.
+    var canReload: Bool { touched.isEmpty || restoredSaved || !isDirty }
+
     public var isDirty: Bool {
         guard let saved else { return hasContent || draftId != nil }
         return !saved.matches(fields)
@@ -104,12 +120,18 @@ import Observation
         return !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward).
+    /// Saves the draft; `force` creates it even when nothing is typed yet (Reply all and Forward). Autosave never puts
+    /// a removed draft back in Gmail; reviewing or attaching does.
     @discardableResult
     public func save(force: Bool = false) async -> Bool {
+        await save(force: force, isExplicit: false)
+    }
+
+    private func save(force: Bool, isExplicit: Bool) async -> Bool {
         while let running = saving { _ = await running.value }
         guard !isDiscarded else { return false }
         persist()
+        guard !isRemoved || isExplicit else { return false }
         guard (force && draftId == nil) || isDirty || pendingCreate != nil else { return draftId != nil }
         if draftId != nil && saved == nil {
             guard await load() else { return false }
@@ -127,7 +149,7 @@ import Observation
         do {
             let draft = try await adapter.getDraft(draftId)
             let local = fields
-            let keepsLocal = !touched.isEmpty
+            let keepsLocal = !touched.isEmpty && !restoredSaved
             revision = draft.revision
             saved = Fields(draft)
             attachments = draft.attachments
@@ -137,10 +159,54 @@ import Observation
             error = nil
             return true
         } catch {
-            saveState = .failed(JarvisMailStore.message(error))
-            self.error = JarvisMailStore.message(error)
+            if Self.isGone(error) {
+                loseDraft()
+            } else {
+                saveState = .failed(JarvisMailStore.message(error))
+                self.error = JarvisMailStore.message(error)
+            }
             return false
         }
+    }
+
+    /// The service's answer for a draft Gmail no longer has; an outage is never this.
+    static func isGone(_ error: any Error) -> Bool {
+        guard let failure = error as? JarvisMailError else { return false }
+        return failure.code == .notFound && failure.reason == "missing"
+    }
+
+    /// Gmail no longer has the draft. Text typed but not saved there stays on this iPhone as its own unsent compose;
+    /// with none, nothing is kept.
+    func loseDraft() {
+        guard let gone = draftId else { return }
+        let typed = !touched.isEmpty && !restoredSaved
+        let hasEdits = (saved.map { !$0.matches(fields) } ?? typed) && hasContent
+        draftId = nil
+        revision = nil
+        saved = nil
+        reviewed = nil
+        attachments = []
+        needsRecipients = false
+        step = .edit
+        saveState = .idle
+        if hasEdits {
+            isRemoved = true
+            // A draft made from this later must hold what is on screen.
+            touched.formUnion(["to", "cc", "subject", "body"])
+            error = Self.removedNote
+            persist()
+        } else {
+            error = nil
+            discard()
+        }
+        onRemoved?(self, gone)
+    }
+
+    /// Keeps the text under another key, so it can be opened again.
+    func move(to newKey: String) {
+        drafts?.remove(key)
+        key = newKey
+        persist()
     }
 
     private func performSave() async -> Bool {
@@ -165,6 +231,9 @@ import Observation
             return true
         } catch is InvalidAddress {
             saveState = .failed("Check the address")
+        } catch where Self.isGone(error) && draftId != nil {
+            loseDraft()
+            return false
         } catch let failure as JarvisMailError where failure.code == .conflict && draftId != nil {
             // Changed somewhere else: take its revision, keep what is typed here, and ask for a new review.
             if let draftId, let latest = try? await adapter.getDraft(draftId) {
@@ -190,13 +259,13 @@ import Observation
         }
         uploading += 1
         defer { uploading -= 1 }
-        guard await save(force: true) else { return }
+        guard await save(force: true, isExplicit: true) else { return }
         do {
             let attachment = try await adapter.upload(JarvisMailUpload(name: name, mimeType: mimeType, data: data),
                                                       key: JarvisMailKey.new())
             try await replaceAttachments { $0.map { .existing($0.id) } + [.upload(attachment.id)] }
         } catch {
-            self.error = JarvisMailStore.message(error)
+            if Self.isGone(error) { loseDraft() } else { self.error = JarvisMailStore.message(error) }
         }
     }
 
@@ -206,7 +275,7 @@ import Observation
         do {
             try await replaceAttachments { $0.filter { $0.id != attachment.id }.map { .existing($0.id) } }
         } catch {
-            self.error = JarvisMailStore.message(error)
+            if Self.isGone(error) { loseDraft() } else { self.error = JarvisMailStore.message(error) }
         }
     }
 
@@ -227,7 +296,7 @@ import Observation
     @discardableResult
     public func review() async -> Bool {
         guard canReview else { return false }
-        guard await save(), !isDirty, let draftId, let revision else { return false }
+        guard await save(force: false, isExplicit: true), !isDirty, let draftId, let revision else { return false }
         guard !needsRecipients else {
             error = "Choose who it goes to, then review again."
             return false
@@ -301,7 +370,8 @@ import Observation
         drafts.save(JarvisMailDraftRecord(
             accountId: adapter.accountId, mode: mode, threadId: threadId, messageId: messageId,
             sourceRevision: sourceRevision, quote: quote, to: to, cc: cc, subject: subject, body: body,
-            draftId: draftId, revision: revision, touched: touched, isUnsaved: isDirty
+            draftId: draftId, revision: revision, touched: touched, isUnsaved: isDirty,
+            isRemoved: isRemoved ? true : nil
         ), key: key)
     }
 
@@ -313,6 +383,7 @@ import Observation
 
     private func edited(_ field: String, _ changed: Bool) {
         guard changed, !isApplying else { return }
+        restoredSaved = false
         touched.insert(field)
         error = nil
         if saveState == .saved { saveState = .idle }
@@ -354,6 +425,7 @@ import Observation
     private func adopt(_ draft: JarvisMailDraft, sent: Fields, isNew: Bool) {
         draftId = draft.draftId
         revision = draft.revision
+        isRemoved = false
         let server = Fields(draft)
         var next = fields
         if to == sent.to && !Fields.sameAddresses(to, server.to) { next.to = server.to }

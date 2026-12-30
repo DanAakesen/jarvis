@@ -141,6 +141,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     /// Changed without a new revision: read it again before the next change.
     @ObservationIgnored private var outdated: Set<String> = []
     @ObservationIgnored private var seenMessages: [String: Set<String>] = [:]
+    /// Draft messages Gmail no longer has, so a saved copy cannot bring them back.
+    @ObservationIgnored private var goneDraftMessages: Set<String> = []
     @ObservationIgnored private var chains: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var undos: [UUID: Undo] = [:]
     @ObservationIgnored private var details: [String: JarvisMailDetail] = [:]
@@ -222,6 +224,8 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         await restoreSnapshot()
         if adapter == nil, await !establish() { return }
         let key = currentKey
+        // Drafts are written and discarded wherever Dan reads mail, so a return asks Gmail again.
+        if key.place == .folder(.drafts) { pages[key]?.readAt = nil }
         switch await freshen(key) {
         case nil: await loadLabelsIfStale()
         case .landed: await loadLabels()
@@ -232,6 +236,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             inboxOutdated = false
             await freshenInbox()
         }
+        await checkDrafts()
         await recoverSends()
         await flushDrafts()
     }
@@ -1031,7 +1036,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     public func open(_ row: JarvisMailRow) -> Task<Void, Never> {
         let opening = UUID()
         if filter == .unread { keep.insert(row.id) }
-        let saved = details[row.threadId]?.messages ?? []
+        let saved = withoutGoneDrafts(details[row.threadId]?.messages ?? [])
         var next = JarvisMailConversation(id: opening, threadId: row.threadId, place: place, row: row, messages: saved,
                                           isLoading: true, error: nil, expanded: [])
         if let latest = next.latest { next.expanded = [latest.messageId] }
@@ -1095,7 +1100,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             guard conversation?.id == opening else { return }
             cache(detail)
             seenMessages[id] = Set(detail.messages.filter { !$0.isDraft }.map(\.messageId))
-            conversation?.messages = detail.messages
+            conversation?.messages = authoritative ? detail.messages : withoutGoneDrafts(detail.messages)
             conversation?.isLoading = false
             conversation?.error = nil
             if conversation?.expanded.isEmpty == true, let latest = conversation?.latest {
@@ -1112,6 +1117,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 markedOpening = opening
                 await markRead(detail, in: current.place, authoritative: authoritative, adapter: adapter)
             }
+            if !authoritative { await checkDrafts() }
         } catch {
             guard conversation?.id == opening else { return }
             conversation?.isLoading = false
@@ -1127,6 +1133,68 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 conversation?.error = Self.message(error)
             }
         }
+    }
+
+    // MARK: Drafts changed elsewhere
+
+    /// A saved copy can still show a draft that was removed or rewritten elsewhere. Gmail itself says which drafts are
+    /// left; the received mail on screen stays and nothing is marked.
+    func checkDrafts() async {
+        guard let adapter, !isOffline, let current = conversation,
+              current.messages.contains(where: \.isDraft) else { return }
+        let run = generation
+        let id = current.threadId
+        let detail: JarvisMailDetail?
+        do {
+            detail = try await adapter.detail(threadId: id, messageId: nil)
+        } catch {
+            guard (error as? JarvisMailError)?.code == .notFound else { return }
+            detail = nil
+        }
+        guard run == generation, let shown = conversation, shown.id == current.id else { return }
+        let had = shown.messages.filter(\.isDraft).map(\.messageId)
+        let drafts = detail?.messages.filter(\.isDraft) ?? []
+        guard detail == nil || had != drafts.map(\.messageId) else { return }
+        conversation?.messages = shown.messages.filter { !$0.isDraft } + drafts
+        if let detail { cache(detail) } else { details[id] = nil }
+        // Its revision moved; the next change reads it again and refuses mail Dan has not seen.
+        outdated.insert(id)
+        draftsWentElsewhere(Set(had).subtracting(drafts.map(\.messageId)))
+        markListsStale()
+        if detail == nil {
+            conversation?.error = "This conversation was moved or removed."
+            await reload()
+        } else {
+            _ = await freshen(currentKey)
+        }
+    }
+
+    /// Gmail no longer has this draft: its row goes now, not when the list is next read.
+    func forgetDraft(_ draftId: String) {
+        var messages: Set<String> = []
+        for key in pages.keys where key.place == .folder(.drafts) {
+            messages.formUnion((pages[key]?.rows ?? []).filter { $0.draftId == draftId }.map(\.messageId))
+            pages[key]?.rows.removeAll { $0.draftId == draftId }
+        }
+        draftsWentElsewhere(messages)
+        markListsStale()
+        Task {
+            await checkDrafts()
+            _ = await freshen(currentKey)
+        }
+    }
+
+    private func draftsWentElsewhere(_ messageIds: Set<String>) {
+        goneDraftMessages.formUnion(messageIds)
+        // Read into a local first: assigning through `conversation?` while reading it is an access conflict.
+        let messages = withoutGoneDrafts(conversation?.messages ?? [])
+        conversation?.messages = messages
+        // A saved copy may still hold them, so lists come from Gmail for a while.
+        directUntil = now().addingTimeInterval(Self.freshSeconds)
+    }
+
+    private func withoutGoneDrafts(_ messages: [JarvisMailMessage]) -> [JarvisMailMessage] {
+        messages.filter { !$0.isDraft || !goneDraftMessages.contains($0.messageId) }
     }
 
     /// The quiet read mark of an opening. A failure leaves the row unread and is never tried again later.
@@ -1367,6 +1435,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         known = [:]
         outdated = []
         seenMessages = [:]
+        goneDraftMessages = []
         chains = [:]
         undos = [:]
         details = [:]
@@ -1505,7 +1574,14 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         } else if key.filter == .unread {
             next.removeAll { !$0.isUnread }
         }
-        let changedElsewhere = held.isAnswered && Self.differs(held.rows, next)
+        // Only a whole Drafts list says a draft is gone.
+        var removed: [JarvisMailRow] = []
+        if key.place == .folder(.drafts), key.filter == .all, key.search == nil, page.nextCursor == nil {
+            let kept = Set(page.items.compactMap(\.draftId))
+            removed = held.rows.filter { row in row.draftId.map { !kept.contains($0) } ?? false }
+            if !removed.isEmpty { draftsWentElsewhere(Set(removed.map(\.messageId))) }
+        }
+        let changedElsewhere = !removed.isEmpty || held.isAnswered && Self.differs(held.rows, next)
         let readAt = now()
         pages[key] = ListPage(rows: next, nextCursor: page.nextCursor, request: request,
                               isPartialSearch: key.search != nil && page.isPartial, savedAt: readAt,

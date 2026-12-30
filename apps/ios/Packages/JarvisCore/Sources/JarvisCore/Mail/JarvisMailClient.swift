@@ -72,7 +72,7 @@ public final class JarvisMailClient: JarvisMailAdapter {
     }
 
     public func getDraft(_ draftId: String) async throws -> JarvisMailDraft {
-        try Self.require(Self.validID(draftId))
+        try Self.require(Self.validDraftID(draftId))
         let draft = try owned(await get(JarvisMailDraft.self, ["drafts", draftId]))
         guard draft.draftId == draftId else { throw Self.unexpected() }
         return draft
@@ -80,7 +80,7 @@ public final class JarvisMailClient: JarvisMailAdapter {
 
     public func patchDraft(_ draftId: String, revision: String, _ patch: JarvisMailDraftPatch,
                            key: String) async throws -> JarvisMailDraft {
-        try Self.require(Self.validID(draftId) && Self.validID(revision) && !patch.isEmpty)
+        try Self.require(Self.validDraftID(draftId) && Self.validID(revision) && !patch.isEmpty)
         let draft = try owned(await write(JarvisMailDraft.self, .patch, ["drafts", draftId], body: patch,
                                           key: key, revision: revision))
         guard draft.draftId == draftId else { throw Self.unexpected(write: true) }
@@ -119,7 +119,7 @@ public final class JarvisMailClient: JarvisMailAdapter {
     }
 
     public func send(draftId: String, revision: String, key: String) async throws -> JarvisMailReceipt {
-        try Self.require(Self.validID(draftId) && Self.validID(revision))
+        try Self.require(Self.validDraftID(draftId) && Self.validID(revision))
         let data = try await call(.post, ["drafts", draftId, "send"],
                                   headers: try Self.writeHeaders(key: key, revision: revision), write: true)
         return try Self.receipt(data, sendId: key, write: true)
@@ -149,7 +149,7 @@ public final class JarvisMailClient: JarvisMailAdapter {
     }
 
     public func sendLookup(draftId: String, revision: String) async throws -> JarvisMailReceipt? {
-        try Self.require(Self.validID(draftId) && Self.validID(revision))
+        try Self.require(Self.validDraftID(draftId) && Self.validID(revision))
         struct Lookup: Decodable {
             let receipt: JarvisMailReceipt?
             private enum CodingKeys: String, CodingKey { case receipt }
@@ -353,6 +353,11 @@ public final class JarvisMailClient: JarvisMailAdapter {
 
     private static func validID(_ value: String) -> Bool {
         value.range(of: "^[A-Za-z0-9_-]{1,1024}$", options: .regularExpression) != nil
+    }
+
+    /// Gmail also names drafts `s:` and a signed number.
+    private static func validDraftID(_ value: String) -> Bool {
+        validID(value) || value.range(of: "^s:-?[0-9]{1,40}$", options: .regularExpression) != nil
     }
 
     private static func isPlain(_ value: String) -> Bool {
