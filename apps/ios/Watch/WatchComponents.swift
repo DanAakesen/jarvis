@@ -55,6 +55,24 @@ struct WatchRingButton: View {
     }
 }
 
+/// A button in the system toolbar. The app's accent tint would fill its glass and hide a symbol of the same colour,
+/// so the glass is the neutral control fill and the symbol ink.
+struct WatchToolbarButton: View {
+    let icon: JarvisIconName
+    let label: String
+    var identifier = ""
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            JarvisIcon(icon).foregroundStyle(WatchColor.ink)
+        }
+        .tint(WatchColor.fillControl)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
 /// A capsule button with a label and an optional symbol. `go` is the accent fill, `plain` the control fill and
 /// `stop` the critical tint. `small` is the 32 pt form Voice uses while Jarvis is speaking.
 struct WatchPill: View {

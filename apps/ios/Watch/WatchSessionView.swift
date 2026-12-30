@@ -23,6 +23,7 @@ struct WatchSessionView: View {
     @State private var endVisible = false
     @State private var composerHeight: CGFloat = CGFloat(WatchDesignMetrics.ringButton)
     @State private var safeAreaBottom: CGFloat = 0
+    @State private var safeAreaTop: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
     @FocusState private var editingDraft: Bool
 
@@ -60,12 +61,13 @@ struct WatchSessionView: View {
                     conversation
                     composer
                 }
+                .overlay(alignment: .top) { topShield }
                 .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { safeAreaBottom = $0 }
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { safeAreaTop = $0 }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button(action: openMenu) { JarvisIcon(.squareGrid2x2) }
-                            .accessibilityLabel("Menu")
-                            .accessibilityIdentifier("watch.session.menu")
+                        WatchToolbarButton(icon: .squareGrid2x2, label: "Menu",
+                                           identifier: "watch.session.menu", action: openMenu)
                     }
                 }
             }
@@ -87,6 +89,17 @@ struct WatchSessionView: View {
             model.leaveReplyDeepLink()
         }
         .onChange(of: connection.reachable) { _, reachable in if reachable && !model.busy { Task { await loadHistory() } } }
+    }
+
+    /// Black behind Menu and the clock, so scrolled words are never read through them.
+    private var topShield: some View {
+        VStack(spacing: 0) {
+            WatchColor.ground.frame(height: safeAreaTop)
+            WatchEdgeFade(edge: .top).frame(height: CGFloat(WatchDesignMetrics.topFade))
+        }
+        .offset(y: -safeAreaTop)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func loadHistory() async {
@@ -337,15 +350,28 @@ struct WatchSessionView: View {
 
     @ViewBuilder
     private var draftContent: some View {
-        // The system field: tapping it opens the input with this text, and Cancel there leaves it as it was.
-        TextField("Message", text: $model.draft, axis: .vertical)
-            .lineLimit(1...3)
+        // The system field fills whatever height it is offered, so the words size the row (one line, up to three) and
+        // the field only takes the tap: it opens the input with this text, and Cancel there leaves it as it was.
+        Text(model.draft)
             .watchType(.body)
-            .foregroundStyle(WatchColor.ink)
-            .focused($editingDraft)
-            .disabled(composerDisabled)
-            .accessibilityLabel("Edit message")
-            .accessibilityIdentifier("watch.session.editDraft")
+            .foregroundStyle(composerDisabled ? WatchColor.inkMuted : WatchColor.ink)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, CGFloat(WatchDesignMetrics.rowPaddingHorizontal))
+            .padding(.vertical, CGFloat(WatchDesignMetrics.gap))
+            .frame(maxWidth: .infinity, minHeight: CGFloat(WatchDesignMetrics.ringButton), alignment: .leading)
+            .background(WatchColor.fillControl,
+                        in: RoundedRectangle(cornerRadius: CGFloat(WatchDesignMetrics.rowRadius)))
+            .privacySensitive()
+            .accessibilityHidden(true)
+            .overlay {
+                TextField("Message", text: $model.draft, axis: .vertical)
+                    .focused($editingDraft)
+                    .disabled(composerDisabled)
+                    .opacity(WatchDesignMetrics.tapOnlyOpacity)
+                    .accessibilityLabel("Edit message")
+                    .accessibilityIdentifier("watch.session.editDraft")
+            }
         WatchRingButton(icon: .arrowUp, label: "Send message", isEnabled: !composerDisabled,
                         identifier: "watch.session.send") {
             sends += 1

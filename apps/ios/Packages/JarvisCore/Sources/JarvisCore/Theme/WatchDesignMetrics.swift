@@ -22,6 +22,8 @@ public enum WatchDesignMetrics {
     public static let bubbleCornerTail = 4.0
     /// The widest a chat bubble gets, as a share of the screen.
     public static let bubbleMaxShare = 0.86
+    /// Scrolled text fades out over this height below Menu and the clock.
+    public static let topFade = 12.0
 
     // MARK: Controls
 
@@ -34,6 +36,8 @@ public enum WatchDesignMetrics {
     /// A ring button that cannot be used is drawn at this strength.
     public static let disabledOpacity = 0.4
     public static let pressedOpacity = 0.7
+    /// A system field kept only to take a tap: unseen, yet above the strength at which touches pass through.
+    public static let tapOnlyOpacity = 0.02
     public static let tickCircle = 20.0
     public static let tickLine = 2.0
     public static let iconSmall = 12.0

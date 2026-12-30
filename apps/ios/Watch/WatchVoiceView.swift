@@ -112,8 +112,7 @@ struct WatchVoiceView: View {
         .ignoresSafeArea(.container, edges: .bottom)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
-                Button { model.dismissAudioFailure() } label: { JarvisIcon(.xmark) }
-                    .accessibilityLabel("Back to the conversation")
+                WatchToolbarButton(icon: .xmark, label: "Back to the conversation") { model.dismissAudioFailure() }
             }
         }
     }
