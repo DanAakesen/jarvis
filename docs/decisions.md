@@ -6,6 +6,7 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-29 — Dan ([#2956](https://github.com/DanAakesen/jarvis/pull/2956)) | Dan approved read-only checks for scheduled Home briefings only. Ordinary PI runs keep their existing permissions. |
 | 2026-12-13 — Owner ([#2296](https://github.com/DanAakesen/jarvis/issues/2296)) | Notification sound is out of scope for good. The owner controls sound on his phone; nothing in Jarvis chooses, changes or offers a setting for it, no design draws it, and nobody asks him about it. |
 | 2026-12-13 — Owner ([#2527](https://github.com/DanAakesen/jarvis/issues/2527)) | A fix to something that should reach the owner counts only when a real event has reached the owner's phone. Tests alone do not close such an issue. |
 | 2026-12-12 — [#2471](https://github.com/DanAakesen/jarvis/issues/2471) | Work in area rounds (one round issue and one `round/<area>-<round issue number>` branch per area; no PR per fix). Fast iPhone CI lane on every PR push (app compile, `JarvisCore`, design guard, view-type catalogue `--check`, icon checks and single-Simulator view-type size guard); full tap-through and Pro/Pro Max pictures only on demand (`gh workflow run ios-ci.yml --ref <branch> -f full=true`) and nightly on `main`. Cut TestFlight from the round branch before merge (`gh workflow run ios-testflight.yml --ref round/<name> -f branch=round/<name>`); `ios-testflight` allows only `main` and `round/*`, and developers never change `ios-testflight.yml` or its scripts on a round branch. Fixes stay unproven until tested on the owner's phone. Independent review only for data, sign-in, deploy, money and PI-critical changes, running alongside checks. |
@@ -27,7 +28,7 @@ Keep pictures at the sender’s dimensions when they fit. Scale wide pictures to
 
 ### 2026-12-29 · Let PI prepare Home messages ([#2956](https://github.com/DanAakesen/jarvis/pull/2956))
 
-PI draws on recent context, relevant sources, interests and prior feedback. Scheduled Home checks can use paid web and X lookups within the existing budget. They can read sources and prepare Home cards only. They cannot take actions, contact people, write to the Inbox or access devices. They read the last grocery sync without waking the phone. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
+PI draws on recent context, relevant sources, interests and prior feedback. Dan approved scheduled Home checks that read relevant sources and prepare Home cards. PI may use paid web and X lookups within the existing budget. It reads the last grocery sync without waking the phone. During these checks it cannot take actions, contact people, write to the Inbox or access devices. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
 
 ### 2026-12-29 · Link one shared grocery list ([#2955](https://github.com/DanAakesen/jarvis/pull/2955))
 
