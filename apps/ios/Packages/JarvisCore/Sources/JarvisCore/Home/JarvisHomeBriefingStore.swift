@@ -86,8 +86,9 @@ public struct JarvisHomeBriefingRefusal {
 
 /// The one iPhone holder of the Home briefing. The Home card, the Lock Screen widget and the tap from the widget all
 /// read and change this store; nothing else asks the backend for the briefing. It reads `GET /home/briefing` only
-/// when its copy is old, records that Dan saw a message only when he says so with the eye, and never asks for a new
-/// briefing or calls a model.
+/// when its copy is old (the app also sends the first read as the account connects), records that Dan saw a message
+/// only when he says so with the eye, and never asks for a new briefing or calls a model. The last answer is kept for
+/// that sign-in, so a cold start shows it while the first read runs.
 @MainActor @Observable
 public final class JarvisHomeBriefingStore {
     public enum Failure: Equatable, Sendable {
@@ -232,6 +233,15 @@ public final class JarvisHomeBriefingStore {
         var confirmed: [[String]]?
     }
 
+    // MARK: Saved copy
+
+    static let copyKey = "home.briefing.copy.v1"
+    private struct SavedCopy: Codable {
+        var account: String
+        var readAt: Date
+        var items: [JarvisHomeBriefingItem]
+    }
+
     // MARK: Visit
 
     /// A new visit reads again when the copy is older than this, or a receipt may have changed the server's order.
@@ -302,12 +312,40 @@ public final class JarvisHomeBriefingStore {
         unsentSeen = Self.refs(saved?.unsent)
         confirmedSeen = Self.refs(saved?.confirmed)
         saveSeen()
+        restoreCopy()
         if let deferred = deferredFocus {
             deferredFocus = nil
             if now().timeIntervalSince(deferred.at) <= Self.deferredFocusWindow {
                 Task { [weak self] in await self?.focus(deferred.ref) }
             }
         }
+    }
+
+    /// Shows this sign-in's last answer while the first read runs: only a recent one, and only messages that are still
+    /// true and not marked seen. `server` stays unknown and no follow-up is offered until the server answers.
+    private func restoreCopy() {
+        guard let data = defaults?.data(forKey: Self.copyKey),
+              let saved = try? JSONDecoder().decode(SavedCopy.self, from: data), saved.account == account else { return }
+        let age = now().timeIntervalSince(saved.readAt)
+        guard age >= 0, age < JarvisWidgetPolicy.staleAfter(.briefing) else { return }
+        let live = saved.items.filter {
+            $0.expiresAt > now() && $0.seen != true && !confirmedSeen.contains($0.ref) && !unsentSeen.contains($0.ref)
+        }
+        guard !live.isEmpty else { return }
+        items = live
+        readAt = saved.readAt
+        selectedID = live.first?.id
+        isOutdated = true
+        scheduleExpiry()
+    }
+
+    private func keepCopy() {
+        guard let account, let readAt, !items.isEmpty,
+              let data = try? JSONEncoder().encode(SavedCopy(account: account, readAt: readAt, items: items)) else {
+            defaults?.removeObject(forKey: Self.copyKey)
+            return
+        }
+        defaults?.set(data, forKey: Self.copyKey)
     }
 
     /// Dan signed out on this iPhone, or its session was revoked: nothing owed survives, also after a lapse. This is
@@ -317,9 +355,10 @@ public final class JarvisHomeBriefingStore {
         defaults?.removeObject(forKey: Self.lapsedSeenKey)
     }
 
-    /// The sign-in lapsed or is not there: everything shown goes, and the widget copy is cleared through `onChange`.
-    /// What the owner marked seen waits out of sight for him to sign in again.
+    /// The sign-in lapsed or is not there: everything shown goes, the saved copy with it, and the widget copy is
+    /// cleared through `onChange`. What the owner marked seen waits out of sight for him to sign in again.
     public func disconnect() {
+        defaults?.removeObject(forKey: Self.copyKey)
         if let owed = defaults?.data(forKey: Self.seenKey) {
             defaults?.set(owed, forKey: Self.lapsedSeenKey)
             defaults?.removeObject(forKey: Self.seenKey)
@@ -388,13 +427,22 @@ public final class JarvisHomeBriefingStore {
         return now() < holdUntil
     }
 
+    /// Sends the first read without waiting for a surface to ask. The app calls it as soon as the account connects, so
+    /// the briefing is not behind other reads.
+    public func prefetch() {
+        startRead()
+    }
+
     /// Reads now, unless the server named a wait. Reads that overlap share one request.
     public func reload() async {
-        guard isConnected, let reader, !isHeld else { return }
-        if let inflight {
-            await inflight.value
-            return
-        }
+        await startRead()?.value
+    }
+
+    /// Sends that read, or hands back the one in flight. Nil when nothing may be sent.
+    @discardableResult
+    private func startRead() -> Task<Void, Never>? {
+        guard isConnected, let reader, !isHeld else { return nil }
+        if let inflight { return inflight }
         let current = session
         let started = epoch
         let seenBefore = recordedSeen
@@ -405,7 +453,7 @@ public final class JarvisHomeBriefingStore {
             self?.finishRead(result, session: current, epoch: started, seenBefore: seenBefore)
         }
         inflight = task
-        await task.value
+        return task
     }
 
     /// The one read after Proactive saw that Jarvis looked again. A read already in flight may predate the look, so it
@@ -473,6 +521,7 @@ public final class JarvisHomeBriefingStore {
             // The server answered, so receipts kept while it could not be reached go now.
             sendSeen()
         case .success(.olderServer):
+            defaults?.removeObject(forKey: Self.copyKey)
             items = []
             server = nil
             generatedAt = nil
@@ -869,6 +918,7 @@ public final class JarvisHomeBriefingStore {
             failure = nil
             isOutdated = false
             generatedAt = briefing.generatedAt ?? generatedAt
+            keepCopy()
         }
         // An answer of the server that leaves nothing to show (empty, or all dismissed) is a confirmation; messages
         // that merely ran out here are not, and `expire()` leaves this false.

@@ -183,9 +183,10 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
         let targets = try? await dependencies.healthClient?.trainingTargets()
         if !Task.isCancelled { trainingTargets = targets }
-        _ = await (loadedTasks, loadedSteps, loadedWorkouts, loadedSleep, loadedEnergy,
-                   loadedBriefing, loadedSleepGoal)
+        _ = await (loadedTasks, loadedSteps, loadedWorkouts, loadedSleep, loadedEnergy, loadedSleepGoal)
+        // The briefing card says its own freshness, so a slow or failing briefing read does not hold back the time.
         if !Task.isCancelled { lastLoadedAt = dependencies.now() }
+        await loadedBriefing
     }
 
     private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?, account: String) async {

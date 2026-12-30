@@ -782,6 +782,128 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual((runs.headline + runs.body).map(\.text).joined(), value.headline + value.body)
     }
 
+    // MARK: Start (#2690)
+
+    func testTheFirstReadSentAsTheAccountConnectsIsTheOneLaterAsksShare() async {
+        let reader = FakeBriefingReader(reads: [pair()], holdsReads: true)
+        let store = makeStore(reader)
+        store.prefetch()
+        XCTAssertTrue(store.isLoading, "on its way before any surface asks")
+        let first = Task { await store.ensure() }
+        let second = Task { await store.reload() }
+        for _ in 0..<50 { await Task.yield() }
+        await reader.openReads()
+        await first.value
+        await second.value
+        let reads = await reader.readCount
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"])
+    }
+
+    func testARelaunchShowsTheLastAnswerWhileTheNewOneIsOnItsWay() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        await store(FakeBriefingReader(reads: [pair()]), defaults: defaults).reload()
+        clock.advance(600)
+
+        let reader = FakeBriefingReader(reads: [pair(-10, ["c", "a"])], holdsReads: true)
+        let relaunched = store(reader, defaults: defaults)
+        XCTAssertEqual(relaunched.items.map(\.id), ["a", "b"], "every message, to swipe before the server answers")
+        XCTAssertEqual(relaunched.phase, .ready)
+        XCTAssertNil(relaunched.server, "not an answer of this start, so the opening does not tick it")
+        XCTAssertFalse(relaunched.isShowingOldItems, "quietly while the read runs")
+        XCTAssertFalse(relaunched.canFollowUp(relaunched.items[0]), "nothing is followed up before the server answers")
+        relaunched.step(1)
+        XCTAssertEqual(relaunched.selected?.id, "b")
+        XCTAssertEqual(relaunched.widgetSection().value?.generatedAt, start, "the copy keeps its own age")
+
+        await reader.openReads()
+        await relaunched.reload()
+        XCTAssertEqual(relaunched.items.map(\.id), ["c", "a"])
+        XCTAssertTrue(relaunched.canFollowUp(relaunched.items[0]))
+
+        // The next start shows what that answer said.
+        let again = FakeBriefingReader(holdsReads: true)
+        XCTAssertEqual(store(again, defaults: defaults).items.map(\.id), ["c", "a"])
+        await again.openReads()
+    }
+
+    func testAServiceThatKeepsFailingKeepsTheSavedMessagesMarkedAsOld() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        await store(FakeBriefingReader(reads: [pair()]), defaults: defaults).reload()
+
+        for failure in [JarvisClientError.serviceUnavailable, .timedOut] {
+            clock.advance(60)
+            let relaunched = store(FakeBriefingReader(reads: [.failure(failure)]), defaults: defaults)
+            await relaunched.reload()
+            XCTAssertEqual(relaunched.items.map(\.id), ["a", "b"], "\(failure)")
+            XCTAssertEqual(relaunched.phase, .ready)
+            XCTAssertTrue(relaunched.isShowingOldItems)
+            XCTAssertEqual(relaunched.failure, failure == .timedOut ? .offline : .error)
+            XCTAssertFalse(relaunched.canFollowUp(relaunched.items[0]))
+        }
+    }
+
+    func testTheSavedAnswerNeverBringsBackWhatEndedWasSeenOrTurnedOld() async {
+        let (defaults, suite) = seenDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let answer = briefing([
+            item("ending", expires: 400), item("elsewhere", expires: 3_000, seen: true), item("marked", expires: 3_000),
+            item("owed", expires: 3_000), item("live", expires: 3_000),
+        ])
+        let earlier = store(
+            FakeBriefingReader(
+                reads: [.success(.briefing(answer))],
+                seeing: [.success(.recorded), .failure(JarvisClientError.networkFailure)]),
+            defaults: defaults)
+        await earlier.reload()
+        earlier.markSeen(ref("marked"))
+        await earlier.settleSeen()
+        earlier.markSeen(ref("owed"))
+        await earlier.settleSeen()
+
+        clock.advance(500)
+        let soon = FakeBriefingReader(holdsReads: true)
+        XCTAssertEqual(store(soon, defaults: defaults).items.map(\.id), ["live"])
+        clock.advance(JarvisWidgetPolicy.staleAfter(.briefing) - 500)
+        let late = FakeBriefingReader(holdsReads: true)
+        let overdue = store(late, defaults: defaults)
+        XCTAssertTrue(overdue.items.isEmpty, "an answer this old is not shown again")
+        XCTAssertEqual(overdue.phase, .loading)
+        await soon.openReads()
+        await late.openReads()
+
+        let emptied = store(
+            FakeBriefingReader(reads: [pair(), .success(.briefing(briefing([], state: .empty, generated: -10)))]),
+            defaults: defaults)
+        await emptied.reload()
+        await emptied.reload()
+        let next = FakeBriefingReader(holdsReads: true)
+        XCTAssertTrue(store(next, defaults: defaults).items.isEmpty, "the server said there is nothing")
+        await next.openReads()
+    }
+
+    func testTheSavedAnswerBelongsToItsSignInOnly() async {
+        for end in ["sign out", "lapse", "older server", "another sign-in"] {
+            let (defaults, suite) = seenDefaults()
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let earlier = store(FakeBriefingReader(reads: [pair(), .success(.olderServer)]), defaults: defaults)
+            await earlier.reload()
+            switch end {
+            case "sign out": earlier.signOut()
+            case "lapse": earlier.disconnect()
+            case "older server": await earlier.reload()
+            default: defaults.removeObject(forKey: JarvisHomeBriefingStore.seenKey)
+            }
+            let reader = FakeBriefingReader(holdsReads: true)
+            let next = store(reader, defaults: defaults)
+            XCTAssertTrue(next.items.isEmpty, end)
+            XCTAssertEqual(next.phase, .loading, end)
+            await reader.openReads()
+        }
+    }
+
     // MARK: Lock Screen tap
 
     func testFocusSelectsExactlyTheMessageTheWidgetDrew() async {

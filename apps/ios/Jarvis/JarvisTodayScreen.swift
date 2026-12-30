@@ -67,10 +67,6 @@ private struct HomeOpeningUpdates: ViewModifier {
             server: model.briefing.server, failure: model.briefing.failure, isShown: showsBriefing)
         content
             .onChange(of: status, initial: true) { _, status in opening?.step(.briefing, status) }
-            // The gate connects the shared briefing after unlock; read it then rather than at the next poll.
-            .onChange(of: model.briefing.isConnected) { _, connected in
-                if connected, opening != nil { Task { await model.briefing.ensure() } }
-            }
             // Only a current report: a failed or saved copy is not evidence that GitHub is connected.
             .onChange(of: delivery.state.provesGitHub(at: Date()), initial: true) { _, proven in
                 if proven {
