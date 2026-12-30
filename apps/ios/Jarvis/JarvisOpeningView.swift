@@ -162,8 +162,7 @@ struct JarvisOpeningView: View {
 
     private func drawCards(_ context: inout GraphicsContext, _ frame: JarvisOpeningFrame,
                            _ layout: JarvisGravityLayout) {
-        let burst = frame.burst ?? .infinity
-        let leaving = 1 - JarvisGravityField.phase(frame.time, burst - 0.1, burst + 0.15)
+        let leaving = frame.cardsOpacity
         for (index, card) in field.cards.enumerated() {
             guard leaving > 0, let resting = context.resolveSymbol(id: index * 2),
                   let lit = context.resolveSymbol(id: index * 2 + 1),
@@ -196,8 +195,7 @@ struct JarvisOpeningView: View {
 
     /// A still orb and a still list of sources; only opacity changes.
     private func stillField(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
-        let t = frame.time, burst = frame.burst ?? .infinity
-        let leaving = 1 - JarvisGravityField.phase(t, burst, burst + 0.3)
+        let t = frame.time, leaving = frame.stillOpacity
         let shown = isUnlocked ? field.cards : []
         let rows = [shown.prefix(4), shown.dropFirst(4).prefix(3), shown.dropFirst(7)]
         return ZStack {
@@ -221,15 +219,9 @@ struct JarvisOpeningView: View {
 
     @ViewBuilder
     private func status(_ frame: JarvisOpeningFrame, _ layout: JarvisGravityLayout) -> some View {
-        let t = frame.time, burst = frame.burst ?? .infinity, ready = frame.ready ?? .infinity
-        let visible = JarvisGravityField.phase(t, 0.15, 0.4)
-            * (1 - JarvisGravityField.phase(t, burst - 0.1, burst + 0.15))
+        let t = frame.time, visible = frame.statusOpacity
         let x = JarvisGravityField.centreX
-        if t < ready || !isUnlocked {
-            JarvisStepTicks(statuses: statuses)
-                .position(layout.point(x, 657.5))
-                .opacity(visible * (1 - JarvisGravityField.phase(t, ready - 0.2, ready)))
-        } else {
+        if let ready = frame.ready, isUnlocked, t >= ready {
             let k = JarvisGravityField.easeOut(JarvisGravityField.phase(t, ready, ready + 0.35))
             let rise = timing.isStill ? 0 : (1 - k) * 14
             JarvisGateText(run.summary.title(language: .default), .display)

@@ -220,7 +220,8 @@ public struct JarvisOpeningRun: Equatable, Sendable {
     }
 
     public mutating func end(_ ending: Ending, at date: Date) {
-        guard ended == nil, ending != .skipped || unlockedAt != nil else { return }
+        // A tap skips only a seen opening that a route is not already ending.
+        guard ended == nil, ending != .skipped || (unlockedAt != nil && routedAt == nil) else { return }
         ended = (ending, date)
     }
 
@@ -235,13 +236,27 @@ public struct JarvisOpeningRun: Equatable, Sendable {
         let fade = { (ending: Ending) in
             (ending == .attention ? Self.attentionFade : Self.skipFade) * timing.factor
         }
-        if let ended {
-            return .init(finish: relative(ended.at) + fade(ended.ending), ending: ended.ending)
+        guard let ended else { return scheduledPlan(timing) }
+        let at = relative(ended.at)
+        var plan = JarvisOpeningPlan(finish: at + fade(ended.ending), ending: ended.ending)
+        // A tap only shortens the opening: it never outlasts the finish already set, and whatever has begun to show
+        // or fade carries on instead of jumping back.
+        if ended.ending == .skipped {
+            let scheduled = scheduledPlan(timing)
+            plan.finish = min(at + fade(.skipped), scheduled.finish ?? .infinity)
+            plan.ready = scheduled.ready.flatMap { $0 - JarvisOpeningFrame.readyLead * timing.factor <= at ? $0 : nil }
+            plan.burst = scheduled.burst.flatMap { $0 - JarvisOpeningFrame.burstLead * timing.factor <= at ? $0 : nil }
         }
-        guard let unlockedAt else { return .waiting }
+        return plan
+    }
+
+    /// The plan while nothing has ended the opening early.
+    private func scheduledPlan(_ timing: JarvisOpeningTiming) -> JarvisOpeningPlan {
+        guard let start = startedAt, let unlockedAt else { return .waiting }
+        let relative = { (date: Date) in max(0, date.timeIntervalSince(start)) }
         let unlocked = relative(unlockedAt)
         if let routedAt {
-            return .init(finish: max(unlocked, relative(routedAt)) + fade(.routed), ending: .routed)
+            return .init(finish: max(unlocked, relative(routedAt)) + Self.skipFade * timing.factor, ending: .routed)
         }
         if let committed { return committed }
         let latestBurst = max(unlocked, unlocked + JarvisOpeningTiming.dataWait - timing.burst * timing.factor)
@@ -274,13 +289,34 @@ public struct JarvisOpeningFrame: Equatable, Sendable {
     public var zoom: Double
 }
 
+/// The layers' opacities. A milestone that is not scheduled fades nothing.
+public extension JarvisOpeningFrame {
+    /// How long before Ready and the burst the layers start to change.
+    static let readyLead = 0.2, burstLead = 0.1
+
+    private func progress(_ milestone: Double?, from: Double, to: Double) -> Double {
+        milestone.map { JarvisGravityField.phase(time, $0 + from, $0 + to) } ?? 0
+    }
+
+    /// The source cards leave as the burst starts.
+    var cardsOpacity: Double { 1 - progress(burst, from: -Self.burstLead, to: 0.15) }
+    /// Reduce Motion's orb and chips fade through the burst.
+    var stillOpacity: Double { 1 - progress(burst, from: 0, to: 0.3) }
+    /// The progress ticks or the Ready line.
+    var statusOpacity: Double { JarvisGravityField.phase(time, 0.15, 0.4) * cardsOpacity }
+    /// The ticks make way for Ready.
+    var ticksOpacity: Double { statusOpacity * (1 - progress(ready, from: -Self.readyLead, to: 0)) }
+}
+
 public extension JarvisOpeningRun {
     func frame(at date: Date, timing: JarvisOpeningTiming) -> JarvisOpeningFrame {
         let plan = plan(timing), elapsed = elapsed(at: date), factor = timing.factor
         var fade = 0.0
         if let ending = plan.ending, let finish = plan.finish {
-            let length = (ending == .attention ? Self.attentionFade : Self.skipFade) * factor
-            fade = JarvisGravityField.phase(elapsed, finish - length, finish)
+            // A skip fades from the tap over what is left, so a shortened fade still starts full.
+            let tapped = ending == .skipped ? ended.map { self.elapsed(at: $0.at) } : nil
+            let from = tapped ?? finish - (ending == .attention ? Self.attentionFade : Self.skipFade) * factor
+            fade = finish > from ? JarvisGravityField.phase(elapsed, from, finish) : 1
         }
         return JarvisOpeningFrame(
             time: elapsed / factor, ready: plan.ready.map { $0 / factor }, burst: plan.burst.map { $0 / factor },

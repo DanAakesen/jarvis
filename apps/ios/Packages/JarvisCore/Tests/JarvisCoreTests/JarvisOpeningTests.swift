@@ -178,6 +178,67 @@ final class JarvisOpeningTests: XCTestCase {
         XCTAssertGreaterThan(refused.frame(at: at(1.4), timing: motion).zoom, 1, "disperses to the gate")
     }
 
+    // MARK: Layers
+
+    /// The opacities the view draws, from the production frame: whole layer, cards, still orb, status and ticks.
+    private func layers(_ run: JarvisOpeningRun, at time: Double) -> [Double] {
+        let frame = run.frame(at: at(time), timing: motion)
+        return [frame.opacity, frame.cardsOpacity, frame.stillOpacity, frame.statusOpacity, frame.ticksOpacity]
+    }
+
+    private func assertLayers(_ run: JarvisOpeningRun, at time: Double, _ expected: [Double],
+                              file: StaticString = #filePath, line: UInt = #line) {
+        for (value, wanted) in zip(layers(run, at: time), expected) {
+            XCTAssertEqual(value, wanted, accuracy: 0.001, "at \(time)", file: file, line: line)
+        }
+    }
+
+    func testNothingFadesBeforeItIsScheduled() {
+        var waiting = JarvisOpeningRun()
+        waiting.begin(at: start)
+        answer(&waiting, at: 0.5)
+        var covered = waiting
+        covered.unlock(at: at(1), isCovered: true)
+        var failed = unlocked()
+        answer(&failed, at: 1, health: .failed)
+        for run in [waiting, covered, failed] {
+            assertLayers(run, at: 1.5, [1, 1, 1, 1, 1])
+        }
+    }
+
+    func testScheduledFadesKeepTheirTimings() {
+        var run = unlocked()
+        answer(&run, at: 1)
+        assertLayers(run, at: 3.05, [1, 1, 1, 1, 0.5])
+        assertLayers(run, at: 3.875, [1, 0.5, 0.9167, 0.5, 0])
+    }
+
+    func testASkipKeepsWhatIsOnScreenAndNeverOutlastsTheFinish() {
+        // Gathering, the ticks handing over to Ready, Ready, and the burst.
+        for tap in [1.0, 3.05, 3.5, 3.9, 4.65] {
+            var run = unlocked()
+            answer(&run, at: 1)
+            let before = layers(run, at: tap)
+            run.end(.skipped, at: at(tap))
+            assertLayers(run, at: tap, before)
+            XCTAssertLessThanOrEqual(run.plan(motion).finish!, 4.7 + 0.001, "at \(tap)")
+        }
+
+        // A tap 7.95 s after unlock ends on the eight-second bound, still fading from full.
+        var late = unlocked()
+        late.end(.skipped, at: at(8.45))
+        XCTAssertEqual(late.plan(motion).finish!, 8.5, accuracy: 0.001)
+        XCTAssertEqual(late.frame(at: at(8.45), timing: motion).opacity, 1, accuracy: 0.001)
+        XCTAssertEqual(late.frame(at: at(8.475), timing: motion).opacity, 0.5, accuracy: 0.001)
+        XCTAssertEqual(late.frame(at: at(8.5), timing: motion).opacity, 0, accuracy: 0.001)
+
+        var routed = unlocked()
+        routed.routeAway(at: at(1))
+        routed.end(.skipped, at: at(1.1))
+        XCTAssertEqual(routed.plan(motion).ending, .routed, "a route is already ending it")
+        XCTAssertEqual(routed.plan(motion).finish!, 1.2, accuracy: 0.001)
+    }
+
     func testMotionSettingScalesTheClockAndReduceMotionUsesStillTimings() {
         XCTAssertEqual(motion.factor, 1, accuracy: 0.001)
         XCTAssertGreaterThan(JarvisOpeningTiming.make(motionScale: 0.6, reduceMotion: false).factor, 1.4)
