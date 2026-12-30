@@ -224,6 +224,18 @@ describe('the issue timeline a test verdict is checked against', () => {
     return createGitHubIssueClient(tokens, read);
   };
 
+  it('reads a timeline with a token that may see the pull requests it refers to', async () => {
+    const asked: unknown[] = [];
+    const tokens = {
+      issueWithPermissions: async (_repository: string, permissions: object) => {
+        asked.push(permissions);
+        return 'read-token';
+      },
+    } as unknown as GitHubAppTokenIssuer;
+    await createGitHubIssueClient(tokens, (async () => json([])) as typeof fetch).readTimeline!('DanAakesen/jarvis', 12);
+    expect(asked).toEqual([{ issues: 'read', pull_requests: 'read' }]);
+  });
+
   it.each([['in full pages', false], ['in smaller pages when one is too large', true]])(
     'keeps comments, label changes and pull request references in order, read %s', async (_how, oversized) => {
       const pull = (number: number) => `https://github.com/DanAakesen/jarvis/pull/${number}`;

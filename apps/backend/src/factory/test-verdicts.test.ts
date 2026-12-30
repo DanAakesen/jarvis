@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Writable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isFactoryOverview, isFactoryTestVerdictReceipt, type FactoryOverview } from '@jarvis/contracts';
@@ -6,7 +7,10 @@ import { AuthenticationDenied } from '../auth/verify.js';
 import { loadConfig } from '../config.js';
 import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
 import { createLogger } from '../logging.js';
-import type { FactoryBoardIssue, FactoryBoardPullRequestSource, FactoryBoardReader, WorkPullRequest } from './board.js';
+import {
+  linkedIssueNumbers, refsIssueNumbers, type FactoryBoardIssue, type FactoryBoardPullRequestSource, type FactoryBoardReader,
+  type WorkPullRequest,
+} from './board.js';
 import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import { createMemoryTestVerdictStore } from './test-verdict-store.testkit.js';
@@ -121,7 +125,16 @@ function github() {
     issuePullRequests: async (_repository, _token, number) =>
       [...mergedPulls.values()].filter((pull) => pull.refsIssues?.includes(number) || pull.linkedIssues.includes(number))
         .map((pull) => pull.number),
-    readPullRequest: async (_repository, _token, number) => mergedPulls.get(number)!,
+    readPullRequest: async (_repository, _token, number) => {
+      const merged = mergedPulls.get(number);
+      if (merged) return merged;
+      const open = openPulls.find((pull) => pull.number === number)!;
+      const text = `${open.title}\n${open.body ?? ''}`;
+      return {
+        number, url: open.url, state: 'open', draft: open.draft, checks: 'pending', mergeSha: null, baseBranch: 'main',
+        linkedIssues: [...linkedIssueNumbers(open.body ?? '', 'dan/app')], refsIssues: [...refsIssueNumbers(text, 'dan/app')],
+      };
+    },
     readPullFiles: async (_repository, _token, number) => files.get(number) ?? ['apps/ios/Chat.swift'],
     readDeployNeed: async () => 'not_needed',
   };
@@ -275,6 +288,23 @@ const previousRevision = () => testRevision({
   repository: 'dan/app', issue: 2858, round: 0, merge: null, pr: 2900,
   note: { try: 'Ask one question in Chat.', expect: 'The sources show in the same conversation.' },
 });
+
+/** A failed answer as the release before this one saved it: no request named, its revision built without one. */
+async function savedByThePreviousRelease(verdicts: ReturnType<typeof createMemoryTestVerdictStore>) {
+  const body = request(previousRevision(), { note });
+  await verdicts.store.claim({
+    requestId: body.requestId, projectId: '2', issue: 2858, revision: body.revision, verdict: 'failed', reasons: ['not_there'], note,
+    build: null, asked: null,
+    fingerprint: createHash('sha256')
+      .update(JSON.stringify([2858, '2', body.revision, 'failed', ['not_there'], note])).digest('hex'),
+  });
+  return body;
+}
+
+/** Another draft pull request takes over the test under the same note. */
+function replacePullRequest(repository: ReturnType<typeof github>) {
+  repository.openPulls[0] = { ...repository.openPulls[0]!, number: 2995, url: 'https://github.com/dan/app/pull/2995' };
+}
 
 /** A new developer takes #2858 and puts it up for testing again, under the same note and build. */
 function putUpAgain(repository: ReturnType<typeof github>) {
@@ -1229,15 +1259,92 @@ describe('Factory test verdict', () => {
   it.each([
     ['finishes', () => {}, 'done'],
     ['gives up on a build delivered since', deliverAgain, 'rejected'],
-  ])('%s an answer the previous release left pending', async (_what, change, status) => {
-    const context = await factory(synapse());
-    const { repository, verdicts } = context;
-    await answerThrough(context, 'recovery', () => {
-      // As that release saved it: no request named, and a revision built without one.
-      for (const [id, row] of verdicts.rows) verdicts.rows.set(id, { ...row, asked: null, revision: previousRevision() });
-      change(repository);
+    ['gives up once another pull request carries the test', replacePullRequest, 'rejected'],
+  ].flatMap(([what, change, status]) => ['identical retry', 'recovery'].map((how) => [what, how, change, status] as const)))(
+    '%s an answer the previous release left pending, on %s', async (_what, how, change, status) => {
+      const { repository, item, send, sweep, verdicts } = await factory(synapse());
+      const body = await savedByThePreviousRelease(verdicts);
+      (change as typeof replacePullRequest)(repository);
+      if (how === 'recovery') await sweep();
+      else expect((await send(2858, body)).statusCode).toBe(status === 'done' ? 200 : 409);
+
+      expect([...verdicts.rows.values()].map((row) => [row.status, row.note])).toEqual([[status, note]]);
+      if (status === 'done') {
+        expect(repository.writes.filter((write) => write.startsWith('comment'))).toEqual(['comment #2858']);
+        return;
+      }
+      expect(repository.writes).toEqual([]);
+      // Nothing of the old answer shows on the test that replaced it.
+      const offered = await item(2858);
+      expect(offered).toMatchObject({ awaitingTest: true });
+      expect(offered).not.toHaveProperty('testVerdict');
+      expect(offered).not.toHaveProperty('testFeedback');
     });
-    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual([status]);
+
+  it.each([['before the comment', 'createComment'], ['after the comment', 'commentResponse']] as const)(
+    'finishes an answer of the previous release that stopped %s', async (_when, failure) => {
+      const { repository, send, sweep, verdicts } = await factory(synapse());
+      const body = await savedByThePreviousRelease(verdicts);
+      repository.failures[failure] = new Error('socket hang up');
+      expect((await send(2858, body)).statusCode).toBe(502);
+      delete repository.failures[failure];
+      await sweep();
+
+      expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['done']);
+      expect(repository.writes.filter((write) => write.startsWith('comment'))).toEqual(['comment #2858']);
+      expect(repository.issues.get(2858)!.labels).toContain('test-failed');
+      expect(repository.issues.get(2858)!.labels).not.toContain('CopilotLocal');
+    });
+
+  it('reads each test timeline once for a cold overview, and only what changed after', async () => {
+    const repository = github();
+    for (let number = 1; number <= 16; number += 1) {
+      repository.add(number, ['awaiting-test']);
+      repository.say(number, 'Try: Open it.');
+    }
+    const timelines = vi.spyOn(repository.client, 'readTimeline');
+    const searches = vi.spyOn(repository.reader, 'issuePullRequests');
+    const { read } = await factory(repository);
+
+    await Promise.all([read(), read(), read()]);
+    expect([timelines.mock.calls.length, searches.mock.calls.length]).toEqual([16, 0]);
+    await read();
+    expect(timelines).toHaveBeenCalledTimes(16);
+    repository.say(3, 'Another look.');
+    apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
+    await read();
+    expect([timelines.mock.calls.length, searches.mock.calls.length]).toEqual([17, 0]);
+  });
+
+  it('marks a test it cannot read as stale, and returns it with its delivery once it can', async () => {
+    const repository = synapse();
+    repository.deploys.answered = true;
+    merge(repository, 2950, 'referring');
+    const timelineRead = repository.client.readTimeline!.bind(repository.client);
+    let down = true;
+    const reads = vi.fn(async (...args: Parameters<typeof timelineRead>) => {
+      if (down) throw new Error('rate limited');
+      return timelineRead(...args);
+    });
+    repository.client.readTimeline = reads;
+    // Installed before the service is built, which keeps the clock it is given.
+    let later = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + later);
+    const { item } = await factory(repository);
+
+    const unread = await item(2858);
+    expect(unread).toMatchObject({ awaitingTest: true, stale: true });
+    expect(unread).not.toHaveProperty('test');
+    await item(2858);
+    expect(reads).toHaveBeenCalledTimes(1);
+
+    down = false;
+    later = 11_000;
+    const recovered = await item(2858);
+    expect(recovered.stale).toBe(false);
+    expect(reads).toHaveBeenCalledTimes(2);
+    // The same test as a service that never failed to read it offers.
+    expect(recovered.test!.revision).toBe((await (await factory(repository)).item(2858)).test!.revision);
   });
 
   it('keeps the same ownership rules in memory as in SQL', async () => {

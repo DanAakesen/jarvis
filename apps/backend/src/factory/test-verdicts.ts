@@ -13,7 +13,7 @@ import { awaitingTestLabel as testLabel, awaitsDanTest, linkedIssueNumbers, refs
 import type { FactoryOverviewService, TestBasis } from './overview-service.js';
 import type { Project } from './projects.js';
 import {
-  noteTag, parseTestNote, testBuildOf, testEvents, testVerdictLabels, verdictComment, verdictMarker,
+  noteTag, parseTestNote, pullNumberOf, testBuildOf, testEvents, testVerdictLabels, verdictComment, verdictMarker,
 } from './test-handoff.js';
 import type { StoredTestVerdict, TestVerdictRecord, TestVerdictStore } from './test-verdict-store.js';
 
@@ -50,13 +50,12 @@ const claimLabel = 'copilotlocal';
 function unaccounted(
   timeline: readonly IssueTimelineEntry[], repository: string, issue: number, basis: TestBasis, fresh: boolean,
 ): number[] {
-  const pulls = `https://github.com/${repository}/pull/`.toLowerCase();
   return timeline.flatMap((entry) => {
-    if (entry.type !== 'pull' || entry.mergedAt === null || !entry.url.toLowerCase().startsWith(pulls)) return [];
+    if (entry.type !== 'pull' || entry.mergedAt === null) return [];
     if (entry.text !== null && !linkedIssueNumbers(entry.text, repository).has(issue) &&
         !refsIssueNumbers(entry.text, repository).has(issue)) return [];
-    const number = Number(entry.url.slice(pulls.length));
-    if (!Number.isSafeInteger(number) || number < 1) return [];
+    const number = pullNumberOf(entry.url, repository);
+    if (number === null) return [];
     const known = entry.mergedAt === undefined ? fresh && basis.read.has(number)
       : basis.merged.has(number) || (basis.deliveredAt !== null && Date.parse(entry.mergedAt) < basis.deliveredAt);
     return known ? [] : [number];
@@ -189,13 +188,12 @@ async function checkDelivery(
     const beyond = read.item?.stale === false && read.basis.complete ? missing(read.basis, timeline, true) : [];
     if (beyond.length > 0) read = await service.checked(project, record.issue, beyond);
     const { item, basis } = read;
-    const revision = item && !item.stale && basis.complete ? item.test?.revision : undefined;
+    const offered = item && !item.stale && basis.complete ? item.test?.revision : undefined;
+    // A row that names no request holds a revision built without one; its timeline is judged by time for that instead.
+    const revision = offered !== undefined && record.asked === null ? basis.legacyRevision ?? undefined : offered;
     if (revision === undefined) return { test: 'unknown' };
-    // Once posted only the build has to match: a draft pull request opened for the rework is not another build. A row that
-    // names no request holds a revision built without one, and its timeline is judged by time instead.
-    if (posted || record.asked === null ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) {
-      return { test: 'other' };
-    }
+    // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
+    if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return { test: 'other' };
     const covers = (latest: readonly IssueTimelineEntry[]) => missing(basis, latest, true).length === 0;
     return covers(timeline) ? { test: 'same', covers } : { test: 'unknown' };
   } catch {

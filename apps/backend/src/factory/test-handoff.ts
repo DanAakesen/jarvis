@@ -79,6 +79,13 @@ export function testRevision(test: {
   ], 32);
 }
 
+/** The number of this repository's pull request a timeline points to, or null when it is another one. */
+export function pullNumberOf(url: string, repository: string): number | null {
+  const prefix = `https://github.com/${repository}/pull/`;
+  const number = url.toLowerCase().startsWith(prefix.toLowerCase()) ? Number(url.slice(prefix.length)) : NaN;
+  return Number.isSafeInteger(number) && number > 0 ? number : null;
+}
+
 /**
  * The times the issue was put up for testing and, `withVerdicts`, the verdicts posted since, except the comment carrying `own`.
  * In timeline order, each named by GitHub's event, as two can share a second.

@@ -118,6 +118,8 @@ export interface DisplayEvidence {
   /** Test notes of the open test issues whose timeline could be read, each with the test request that stands. */
   readonly notes: ReadonlyMap<number, TestNote & { readonly request: string }>;
   readonly refs: ReadonlyMap<number, RefsDisplay>;
+  /** Open test issues whose timeline could not be read, so their test is withheld. */
+  readonly unread: ReadonlySet<number>;
 }
 
 export interface OverviewBuild {
@@ -130,6 +132,8 @@ export interface OverviewBuild {
   readonly actionsLookups: readonly string[];
   /** Commits with no Deploy run whose changed files still have to be read. */
   readonly deployNeedLookups: readonly DeployNeedLookup[];
+  /** Each offered test's revision as releases before the test request was part of it built it. */
+  readonly legacyRevisions: ReadonlyMap<number, string>;
 }
 
 export interface DeployNeedLookup {
@@ -507,6 +511,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const items: FactoryOverviewItem[] = [];
   const detailed: FactoryOverviewItem[] = [];
   const testDevices = new Map<number, (keyof FactoryTestDeviceCounts)[]>();
+  const legacyRevisions = new Map<number, string>();
   let anyStale = board.stale || now - boardFetchedAt > overviewStaleAfterMs;
   for (const column of board.columns) {
     for (const card of column.cards) {
@@ -551,6 +556,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       if (detail.lookup) lookups.add(detail.lookup);
       if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
       detailed.push(detail.item);
+      if (detail.legacyRevision) legacyRevisions.set(card.issue.number, detail.legacyRevision);
       if (detail.item.awaitingTest) {
         testDevices.set(card.issue.number, testDeviceKeysOf(card.issue.labels, detail.item.area?.name));
       }
@@ -600,6 +606,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
     },
     actionsLookups: [...lookups],
     deployNeedLookups: [...needs.values()],
+    legacyRevisions,
   };
 }
 
@@ -640,7 +647,7 @@ function totalsOf(items: readonly FactoryOverviewItem[]) {
  */
 function detailItem(
   card: BoardCard, base: FactoryOverviewItem, evidence: IssueEvidence | undefined, input: OverviewInput,
-): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null } {
+): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null; legacyRevision: string | null } {
   const { display, verdicts } = input;
   const { number } = card.issue;
   const current = verdicts?.get(number);
@@ -689,21 +696,20 @@ function detailItem(
     }
   }
   if (verdict) item = { ...item, testVerdict: verdict };
+  // Its test is withheld until the timeline can be read, so the item is not current.
+  if (base.awaitingTest && display?.unread.has(number)) item = { ...item, stale: true };
   const note = display?.notes.get(number);
+  let legacyRevision: string | null = null;
   if (base.awaitingTest && note && verdicts !== null) {
     // The revision names the newest delivery, also beside an open pull request or a later one that only refers to the issue.
     const delivered = deliveredMerge(input.evidence.get(number)?.pull, display?.refs.get(number)?.merged);
     const { request, ...words } = note;
-    item = {
-      ...item,
-      test: {
-        revision: testRevision({
-          repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
-          pr: item.pr?.number ?? null, note: words, request,
-        }),
-        ...words,
-      },
+    const test = {
+      repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
+      pr: item.pr?.number ?? null, note: words,
     };
+    legacyRevision = testRevision(test);
+    item = { ...item, test: { revision: testRevision({ ...test, request }), ...words } };
   }
-  return { item, lookup, needOf };
+  return { item, lookup, needOf, legacyRevision };
 }

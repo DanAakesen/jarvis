@@ -19,7 +19,9 @@ import {
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
 import type { TaskRecord, TaskStore } from './task-store.js';
-import { documentationOnly, noteTag, parseTestNote, testEvents, type TestNote } from './test-handoff.js';
+import {
+  documentationOnly, noteTag, parseTestNote, pullNumberOf, testEvents, type TestNote,
+} from './test-handoff.js';
 import type { TestVerdictStore } from './test-verdict-store.js';
 
 /** A snapshot younger than this is served as is; events and the reconcile pass refresh it sooner. */
@@ -82,10 +84,12 @@ export interface TestBasis {
   /** The test note, null when the timeline could not be read, and the newest test request or verdict read with it. */
   readonly note: TestNote | null;
   readonly asked: string;
+  /** The offered test's revision without its test request, which rows of the previous release hold. */
+  readonly legacyRevision: string | null;
 }
 
 export const unreadBasis: TestBasis = {
-  complete: false, deliveredAt: null, read: new Set(), merged: new Set(), note: null, asked: '',
+  complete: false, deliveredAt: null, read: new Set(), merged: new Set(), note: null, asked: '', legacyRevision: null,
 };
 
 interface Built {
@@ -231,12 +235,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
 
   /**
    * With no token nothing is read: only the merges already confirmed are weighed. `weighed` collects the merged pull requests
-   * that close the issue, `seen` whether each one read had merged, and `extra` names pull requests to read beyond the newest ones.
+   * that close the issue, `seen` whether each one read had merged, `extra` names pull requests to read beyond the newest ones,
+   * and `linkedPulls` stands in for the search for them when the issue's timeline is read anyway.
    */
   async function readEvidence(
     project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number,
     weighed: Map<number, WorkPullRequest>, referring: WorkPullRequest[] = [], seen: Map<number, boolean> = new Map(),
-    extra: Iterable<number> = [],
+    extra: Iterable<number> = [], linkedPulls?: () => Promise<readonly number[]>,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -289,7 +294,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const pull = await attempt(readPull(hint));
       if (pull) consider(pull);
     }
-    const linked = token === null ? [] : await attempt(reader.issuePullRequests(project.repo, token, issue)) ?? [];
+    const linked = token === null ? []
+      : await attempt(linkedPulls ? linkedPulls() : reader.issuePullRequests(project.repo, token, issue)) ?? [];
     const newest = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
     const candidates = token === null ? [] : new Set([...newest, ...[...extra].filter((number) => number !== hint)]);
     for (const number of candidates) {
@@ -308,6 +314,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   async function refreshEvidence(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
     tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number, generation: number,
+    linkedPulls: (issue: number) => (() => Promise<readonly number[]>) | undefined, noteDue: ReadonlySet<number>,
   ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlyMap<number, WorkPullRequest>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
@@ -330,6 +337,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const cached = state.evidence.get(keyOf(card));
       return !cached || rechecked(card) || cached.marker !== markerOf(card) || (reconciling && card.issue.state === 'open') ||
         (cached.expiresAt !== null && cached.expiresAt <= now) || doubted(card, cached.entry) ||
+        // A failed read is made again with the timeline that is read anyway, so a test does not return without its delivery.
+        (cached.entry.failed && noteDue.has(card.issue.number)) ||
         // Chat/Voice may have confirmed a merge since: an answer that never weighed it is out of date.
         unweighed(project, card.issue.number, taskOf(card), cached.weighed);
     }).sort((left, right) => Number(rechecked(right)) - Number(rechecked(left)) || readAt(left) - readAt(right));
@@ -339,7 +348,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const referring: WorkPullRequest[] = [];
       const seen = new Map<number, boolean>();
       const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed, referring, seen,
-        state.recheck.get(card.issue.number)?.pulls);
+        state.recheck.get(card.issue.number)?.pulls, linkedPulls(card.issue.number));
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
@@ -390,8 +399,11 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const again = buildFactoryOverview({ ...input, board, evidence, actions, evaluatedAt });
     const same = JSON.stringify([again.overview, again.byDevice]) === JSON.stringify([overview, byDevice]) &&
       JSON.stringify(again.detailed) === JSON.stringify(detailed);
-    return same ? { overview, detailed, byDevice, basis }
-      : { overview: again.overview, detailed: again.detailed, byDevice: again.byDevice, basis };
+    return same ? { overview, detailed, byDevice, basis } : {
+      overview: again.overview, detailed: again.detailed, byDevice: again.byDevice,
+      basis: new Map([...basis].map(([number, read]) =>
+        [number, { ...read, legacyRevision: again.legacyRevisions.get(number) ?? null }])),
+    };
   }
 
   /** Returns the commits GitHub did not answer for. */
@@ -458,28 +470,34 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }
   }
 
+  /** Whether a test issue's timeline is due to be read again for its note. */
+  const noteDue = (state: ProjectState, card: BoardCard, reconciling: boolean): boolean => {
+    const cached = state.notes.get(card.issue.number);
+    return reconciling || !cached || cached.updatedAt !== card.issue.updatedAt || cached.expiresAt <= deps.now() ||
+      // A verdict check asked for it.
+      cached.generation < (state.reread.get(card.issue.number) ?? 0);
+  };
+
   /**
    * Reads the test note and the standing test request of the open test issues from their timelines; an unchanged one is kept for
    * a while. Returns true when some are still unread.
    */
   async function refreshNotes(
     state: ProjectState, project: Project, cards: readonly BoardCard[], reconciling: boolean, generation: number,
+    timeline: ((issue: number) => Promise<readonly IssueTimelineEntry[]>) | undefined,
   ): Promise<boolean> {
-    const { timeline } = deps;
     for (const number of state.notes.keys()) if (!cards.some((card) => card.issue.number === number)) state.notes.delete(number);
     if (!timeline) return false;
     const owner = project.repo.split('/')[0]!;
-    // A verdict check asked for this issue's to be read again.
-    const reread = (card: BoardCard) =>
+    // What a verdict check waits for comes first.
+    const asked = (card: BoardCard) =>
       (state.notes.get(card.issue.number)?.generation ?? 0) < (state.reread.get(card.issue.number) ?? 0);
-    const stale = cards.filter((card) => {
-      const cached = state.notes.get(card.issue.number);
-      return reconciling || !cached || reread(card) || cached.updatedAt !== card.issue.updatedAt || cached.expiresAt <= deps.now();
-    }).sort((left, right) => Number(reread(right)) - Number(reread(left)));
+    const stale = cards.filter((card) => noteDue(state, card, reconciling))
+      .sort((left, right) => Number(asked(right)) - Number(asked(left)));
     let unread = stale.length > maxNoteReads;
     await mapLimited(stale.slice(0, maxNoteReads), evidenceConcurrency, async ({ issue }) => {
       try {
-        const entries = await timeline(project.repo, issue.number);
+        const entries = await timeline(issue.number);
         const note = parseTestNote(entries.flatMap((entry) => entry.type === 'commented' ? [entry] : []), owner);
         state.notes.set(issue.number, {
           note, request: testEvents(entries, false).at(-1)?.name ?? '', asked: testEvents(entries, true).at(-1)?.name ?? '',
@@ -646,45 +664,35 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
       const verdicts = await readVerdicts(project);
+      // One reading of a test issue's timeline serves both its note and the search for its delivery.
+      const timelines = new Map<number, Promise<readonly IssueTimelineEntry[]>>();
+      const timelineOf = deps.timeline && ((issue: number) => {
+        const read = timelines.get(issue) ?? deps.timeline!(project.repo, issue);
+        timelines.set(issue, read);
+        return read;
+      });
+      const testNumbers = new Set(testing.map((card) => card.issue.number));
+      const linkedPulls = (issue: number) => timelineOf && testNumbers.has(issue)
+        ? async () => [...new Set((await timelineOf(issue)).flatMap((entry) =>
+          entry.type === 'pull' ? pullNumberOf(entry.url, project.repo) ?? [] : []))]
+        : undefined;
       // A test's revision names its delivery, so that is read also while the issue has an open pull request.
       const needed = issuesNeedingEvidence(board, taskMap, now, verdicts);
       const { evidence, weighed, incomplete: evidenceIncomplete } = await refreshEvidence(
         state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
-        reason === 'reconcile', now, generation,
+        reason === 'reconcile', now, generation, linkedPulls,
+        new Set(timelineOf ? testing.filter((card) => noteDue(state, card, reason === 'reconcile')).map((card) => card.issue.number) : []),
       );
-      const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile', generation);
+      const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile', generation, timelineOf);
       const setAside = verdicts === null || await setAsideReplaced(state, project, testing, verdicts);
       const referring = new Map(cards.flatMap((card) => {
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
         return found?.length ? [[card.issue.number, found] as const] : [];
       }));
       const { refs, unread: unclassified } = await readRefs(state, project, token, cards, source.pullRequests, referring, records);
-      const basis = new Map(testing.map((card): [number, TestBasis] => {
-        const { number } = card.issue;
-        const entry = evidence.get(number);
-        const kept = state.evidence.get(`${number}:${card.issue.closedAt}`);
-        const seen = kept?.seen ?? new Map<number, boolean>();
-        const merged = new Set([...seen].flatMap(([pull, landed]) => landed ? [pull] : []));
-        const delivery = deliveredMerge(entry?.pull, refs.get(number)?.merged);
-        // A closing merge that cannot be named, or put in order against the others, may be the delivery.
-        const doubtful = [...kept?.weighed.values() ?? []].some((pull) => {
-          const at = Date.parse(pull.mergedAt ?? '');
-          const named = Boolean(pull.mergeSha && pull.baseBranch);
-          if (!Number.isFinite(at)) return !named || merged.size > 1;
-          return !named && !(delivery?.at != null && at < delivery.at);
-        });
-        const note = state.notes.get(number);
-        return [number, {
-          complete: entry?.failed === false && !unclassified.has(number) && !doubtful,
-          deliveredAt: delivery?.at ?? null,
-          read: new Set(seen.keys()),
-          merged,
-          note: note?.note ?? null,
-          asked: note?.asked ?? '',
-        }];
-      }));
       const display: DisplayEvidence = {
         notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs,
+        unread: new Set(timelineOf ? testing.flatMap(({ issue }) => state.notes.has(issue.number) ? [] : [issue.number]) : []),
       };
       const previous = state.snapshot;
       const signature = boardSignature(board);
@@ -719,8 +727,33 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         lookupsIncomplete = await readDeployNeeds(state, project, token, unread) || lookupsIncomplete;
         built = assemble();
       }
-      const { overview, detailed, byDevice, input } = built;
+      const { overview, detailed, byDevice, input, legacyRevisions } = built;
       if (![overview, detailed, byDevice].every((view) => isFactoryOverview(view))) throw new Error('Factory overview is invalid');
+      const basis = new Map(testing.map((card): [number, TestBasis] => {
+        const { number } = card.issue;
+        const entry = evidence.get(number);
+        const kept = state.evidence.get(`${number}:${card.issue.closedAt}`);
+        const seen = kept?.seen ?? new Map<number, boolean>();
+        const merged = new Set([...seen].flatMap(([pull, landed]) => landed ? [pull] : []));
+        const delivery = deliveredMerge(entry?.pull, refs.get(number)?.merged);
+        // A closing merge that cannot be named, or put in order against the others, may be the delivery.
+        const doubtful = [...kept?.weighed.values() ?? []].some((pull) => {
+          const at = Date.parse(pull.mergedAt ?? '');
+          const named = Boolean(pull.mergeSha && pull.baseBranch);
+          if (!Number.isFinite(at)) return !named || merged.size > 1;
+          return !named && !(delivery?.at != null && at < delivery.at);
+        });
+        const note = state.notes.get(number);
+        return [number, {
+          complete: entry?.failed === false && !unclassified.has(number) && !doubtful,
+          deliveredAt: delivery?.at ?? null,
+          read: new Set(seen.keys()),
+          merged,
+          note: note?.note ?? null,
+          asked: note?.asked ?? '',
+          legacyRevision: legacyRevisions.get(number) ?? null,
+        }];
+      }));
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
         overview, detailed, byDevice, basis, input, weighed, builtAt: now, generation, changes,
