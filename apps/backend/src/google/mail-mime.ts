@@ -142,11 +142,13 @@ export async function bytes(box: Mailbox, raw: RawMessage, part: Part, max: numb
   const body = part.body;
   if (!body || body.size === undefined) throw new DamagedContent('invalid_content');
   check(body.size <= max, 413, 'too_large');
-  // Gmail leaves out the data of an empty part, such as the body of a draft saved without text.
-  if (body.size === 0 && !body.data) return Buffer.alloc(0);
-  const data = body.attachmentId
-    ? (await box.call(`/messages/${raw.id}/attachments/${opaque(body.attachmentId)}`, { maxResponseBytes: 2 * max + 1024 })).data
-    : body.data;
+  // Gmail leaves out the data of an empty part, such as the body of a draft saved without text. Bytes Gmail keeps
+  // apart are fetched and checked whatever size it declares.
+  if (body.size === 0 && !body.data && !body.attachmentId) return Buffer.alloc(0);
+  const external = body.attachmentId
+    ? await box.call(`/messages/${raw.id}/attachments/${opaque(body.attachmentId)}`, { maxResponseBytes: 2 * max + 1024 })
+    : undefined;
+  const data = external ? external.data ?? (external.size === 0 ? '' : undefined) : body.data;
   if (typeof data !== 'string' || !/^[\w-]*={0,2}$/u.test(data)) throw new DamagedContent('invalid_content');
   const buffer = Buffer.from(data,'base64url');
   if (buffer.length !== body.size) throw new DamagedContent('incomplete_content');
@@ -257,6 +259,52 @@ function addressList(list: MailAddress[]) {
   return list.map(a => a.name ? encoded(a.name) + ' <' + a.email + '>' : a.email).join(',\r\n ');
 }
 export interface DraftFile { attachment: MailAttachment; data: Buffer }
+/** The stored MIME with only these headers replaced: every body byte, part and encoding stays as Gmail holds it. */
+export function withHeaders(stored: string, changed: { subject?: string; to?: MailAddress[]; cc?: MailAddress[]; bcc?: MailAddress[] }) {
+  const mime = Buffer.from(stored,'base64url').toString('latin1');
+  const end = /\r?\n\r?\n/u.exec(mime);
+  check(end,503,'unavailable');
+  const newline = mime.includes('\r\n') ? '\r\n' : '\n';
+  const replaced = new Set(Object.keys(changed));
+  // A folded line starts with space or tab and stays with its field.
+  const fields = mime.slice(0,end.index).split(/\r?\n(?![ \t])/u)
+    .filter(field => !replaced.has(field.slice(0,field.indexOf(':')).trim().toLowerCase()));
+  if (changed.subject !== undefined) fields.push('Subject: ' + encoded(changed.subject));
+  for (const [key,name] of [['to','To'],['cc','Cc'],['bcc','Bcc']] as const) {
+    if (changed[key]?.length) fields.push(name + ': ' + addressList(changed[key]));
+  }
+  return Buffer.from(fields.join(newline) + mime.slice(end.index),'latin1').toString('base64url');
+}
+
+// Elements a rebuilt draft cannot carry.
+const embedded = new Set(['img','svg','video','audio','object','embed','iframe']);
+const linkTarget = (value: string) => value.trim().toLowerCase().replace(/^(?:mailto:|tel:|https?:\/\/)/u,'').replace(/\/$/u,'');
+const words = (node: DefaultTreeAdapterMap['node']): string => tree.isTextNode(node) ? node.value
+  : 'childNodes' in node ? node.childNodes.map(words).join('') : '';
+function holdsLinkOrImage(node: DefaultTreeAdapterMap['node']): boolean {
+  if (tree.isElementNode(node)) {
+    if (embedded.has(node.tagName)) return true;
+    const href = node.tagName === 'a' ? node.attrs.find(a => a.name === 'href')?.value : undefined;
+    // A link that shows its own address is still usable as plain text.
+    if (href && !href.startsWith('#') && !words(node).toLowerCase().includes(linkTarget(href))) return true;
+  }
+  return 'childNodes' in node && node.childNodes.some(holdsLinkOrImage);
+}
+/**
+ * Whether writing this draft again from Jarvis's plain formatting and files would lose a link, an image or where an image
+ * sits in the text. Fonts and colours are not counted.
+ */
+export async function rebuildLoses(box: Mailbox, raw: RawMessage) {
+  const { files, bodies } = parts(raw);
+  if (files.some(f => f.attachment.mimeType.startsWith('image/') && /^inline/iu.test(header(f.part,'content-disposition')))) return true;
+  const html = bodies.filter(p => kindOf(p) === 'html');
+  const { decoded } = await decodeBodies(box,raw,html);
+  return html.some(part => {
+    const root = parseMailFragment(decoded.get(part) ?? '');
+    return !root || holdsLinkOrImage(root);
+  });
+}
+
 export function buildMime(draft: MailDraft, files: DraftFile[], refs: string[], nonce: string) {
   const mixed = 'mixed_' + nonce, alt = 'alt_' + nonce;
   const lines = ['MIME-Version: 1.0', 'Subject: ' + encoded(draft.subject)];

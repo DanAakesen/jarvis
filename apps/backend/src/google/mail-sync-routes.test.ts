@@ -679,6 +679,42 @@ describe('drafts changed in the provider app', () => {
     expect((await get('/mail/sync/threads/d2')).statusCode).toBe(404);
   });
 
+  it('serves no cached row or conversation with a draft that was discarded without moving the history position', async () => {
+    const { gmail, get } = await mailbox();
+    const row = async () => (await get('/mail/threads?folder=inbox')).json().items.find((t: { threadId: string }) => t.threadId === 't1');
+    const shown = async () => (await get('/mail/threads/t1')).json().messages.length;
+    expect(await row()).toMatchObject({ count: 2 });
+    expect(await shown()).toBe(2);
+    gmail.discardKeepingHistory(reply);
+    expect(await row()).toMatchObject({ count: 1 });
+    expect((await row()).labelIds).not.toContain('DRAFT');
+    expect(await shown()).toBe(1);
+  });
+
+  it('keeps repairing silently removed drafts past one batch before calling the folder whole', async () => {
+    const { gmail, store, get, mirrored, change, settle } = await mailbox();
+    for (let i = 0; i < 25; i++) { gmail.send(`s${i}`); gmail.draft(`d-${i}`, `s${i}`); }
+    await settle();
+    expect(await store.drafts(account, 100)).toMatchObject({ items: { length: 27 } });
+    for (const [id, messages] of gmail.threads) {
+      const left = messages.filter(m => !m.labels.includes('DRAFT'));
+      if (left.length) gmail.threads.set(id, left); else gmail.threads.delete(id);
+    }
+    await change();
+    expect(await mirrored()).toMatchObject({ items: [], complete: true, stale: false });
+    for (const id of ['t1', 's0', 's24']) expect((await get('/mail/sync/threads/' + id)).json().thread.labelIds, id).not.toContain('DRAFT');
+  });
+
+  it('sees a draft binned without any history position moving', async () => {
+    const { gmail, get, mirrored, change } = await mailbox();
+    gmail.threads.get('t1')!.find(m => m.labels.includes('DRAFT'))!.labels = ['DRAFT', 'TRASH'];
+    await change();
+    expect(ids(await mirrored())).toEqual([solo]);
+    const detail = (await get('/mail/sync/threads/t1')).json();
+    expect(detail.thread).toMatchObject({ count: 1 });
+    expect(detail.thread.labelIds).not.toContain('DRAFT');
+  });
+
   it('never reports a provider outage as an empty folder, and recovers afterwards', async () => {
     let now = 1_800_000_000_000;
     const { gmail, get, mirrored, change } = await mailbox({ engine: { autoDrive: false, gapMs: 0, recent: 30, now: () => now, random: () => 0.5 } });

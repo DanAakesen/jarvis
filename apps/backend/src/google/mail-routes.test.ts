@@ -34,6 +34,42 @@ const account = digest('mail',owner,profile.emailAddress);
 const headers = {'x-jarvis-mail-account':account};
 const signal = new AbortController().signal;
 const encoded = (data: string) => ({data:Buffer.from(data).toString('base64url'),size:Buffer.byteLength(data)});
+/** Gmail's format=full view of stored MIME: decoded bodies, and no `data` field for an empty one. */
+function gmailPayload(mime: string): Record<string,unknown> {
+  const split = mime.indexOf('\r\n\r\n');
+  const fields = mime.slice(0,split).replace(/\r\n[ \t]+/gu,' ').split('\r\n')
+    .map(line => ({name:line.slice(0,line.indexOf(':')),value:line.slice(line.indexOf(':') + 1).trim()}));
+  const field = (name: string) => fields.find(h => h.name.toLowerCase() === name)?.value ?? '';
+  const mimeType = field('content-type').split(';')[0]!, body = mime.slice(split + 4);
+  const boundary = /boundary="([^"]+)"/u.exec(field('content-type'))?.[1];
+  if (boundary) return {mimeType,headers:fields,body:{size:0},
+    parts:body.split('--' + boundary).slice(1,-1).map(part => gmailPayload(part.replace(/^\r\n|\r\n$/gu,'')))};
+  const data = Buffer.from(body,field('content-transfer-encoding') === 'base64' ? 'base64' : 'utf8');
+  const disposition = field('content-disposition');
+  const encodedName = /filename\*=UTF-8''(.+)$/u.exec(disposition)?.[1];
+  const filename = encodedName ? decodeURIComponent(encodedName) : /filename="([^"]+)"/u.exec(disposition)?.[1];
+  return {mimeType,headers:fields,...(filename ? {filename} : {}),
+    body:{size:data.length,...(data.length ? {data:data.toString('base64url')} : {})}};
+}
+interface Stored { mimeType?: string; filename?: string; headers?: {name:string;value:string}[];
+  body?: {data?: string}; parts?: Stored[] }
+/** The stored MIME behind a fake payload, as Gmail answers format=raw. */
+function mimeOf(part: Stored, depth = 0): string {
+  const boundary = 'b' + depth;
+  const headers = [...(part.headers ?? []).filter(h => !/^content-/iu.test(h.name)).map(h => h.name + ': ' + h.value),
+    'Content-Type: ' + part.mimeType + (part.parts ? '; boundary="' + boundary + '"' : '; charset=UTF-8'),
+    ...(part.filename ? ['Content-Disposition: attachment; filename="' + part.filename + '"'] : []),
+    ...(part.parts ? [] : ['Content-Transfer-Encoding: base64'])];
+  const body = part.parts ? part.parts.map(p => '--' + boundary + '\r\n' + mimeOf(p,depth + 1)).join('\r\n') + '\r\n--' + boundary + '--'
+    : Buffer.from(part.body?.data ?? '','base64url').toString('base64');
+  return headers.join('\r\n') + '\r\n\r\n' + body;
+}
+/** The MIME of the last draft write. */
+function written(call: { mock: { calls: unknown[][] } }) {
+  const sent = call.mock.calls.filter(([path,options]) => String(path).startsWith('/drafts') &&
+    ['POST','PUT'].includes((options as GoogleApiRequest | undefined)?.method ?? '')).at(-1)![1] as { body: {message:{raw:string}} };
+  return Buffer.from(sent.body.message.raw,'base64url').toString();
+}
 function mail(id = 'm1',draft = false) {
   return {id,threadId:'t1',historyId:'4',labelIds:draft ? ['DRAFT'] : ['INBOX'],internalDate:'1000',snippet:'Dinner?',
     payload:{mimeType:'multipart/mixed', headers:[
@@ -41,7 +77,8 @@ function mail(id = 'm1',draft = false) {
       {name:'To',value:draft ? 'friend@example.org' : 'Alias <alias@example.org>, owner@example.org, guest@example.org'},
       {name:'Cc',value:'Guest <guest@example.org>'},{name:'Subject',value:'Plans'},
       {name:'Message-Id',value:'<one@example.org>'}],
-    parts:[{mimeType:'text/html',body:encoded('<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
+    parts:[{mimeType:'text/html',body:encoded(draft ? '<p>Dinner?</p>'
+      : '<p onclick="go()">Dinner?</p><img src="https://invalid/track"><script>steal()</script>')},
       {filename:'file.pdf',mimeType:'application/pdf',body:encoded('%PDF-1.0')}]}};
 }
 function fake(draftId = 'correct') {
@@ -74,7 +111,7 @@ function fake(draftId = 'correct') {
         raw.payload.headers = raw.payload.headers.filter(h => !['To','Cc'].includes(h.name));
         raw.payload.headers.push({name:'To',value:to},{name:'Cc',value:cc});
       }
-      return {id:draftId,message:path.includes('format=raw') ? {...raw,raw:'c25hcHNob3Q'} : raw};
+      return {id:draftId,message:path.includes('format=raw') ? {...raw,raw:Buffer.from(mimeOf(raw.payload)).toString('base64url')} : raw};
     }
     throw new GoogleApiError('not-found');
   });
@@ -367,21 +404,6 @@ describe('owner Mail', () => {
     }
     expect(writes()).toHaveLength(before);
   });
-  /** Gmail's format=full view of stored MIME: decoded bodies, and no `data` field for an empty one. */
-  function gmailPayload(mime: string): Record<string,unknown> {
-    const split = mime.indexOf('\r\n\r\n');
-    const fields = mime.slice(0,split).replace(/\r\n[ \t]+/gu,' ').split('\r\n')
-      .map(line => ({name:line.slice(0,line.indexOf(':')),value:line.slice(line.indexOf(':') + 1).trim()}));
-    const field = (name: string) => fields.find(h => h.name.toLowerCase() === name)?.value ?? '';
-    const mimeType = field('content-type').split(';')[0]!, body = mime.slice(split + 4);
-    const boundary = /boundary="([^"]+)"/u.exec(field('content-type'))?.[1];
-    if (boundary) return {mimeType,headers:fields,body:{size:0},
-      parts:body.split('--' + boundary).slice(1,-1).map(part => gmailPayload(part.replace(/^\r\n|\r\n$/gu,'')))};
-    const data = Buffer.from(body,field('content-transfer-encoding') === 'base64' ? 'base64' : 'utf8');
-    const filename = /filename\*=UTF-8''(.+)$/u.exec(field('content-disposition'))?.[1];
-    return {mimeType,headers:fields,...(filename ? {filename:decodeURIComponent(filename)} : {}),
-      body:{size:data.length,...(data.length ? {data:data.toString('base64url')} : {})}};
-  }
   it('opens and saves a Jarvis draft after Gmail stored its empty body without data',async () => {
     const {box,store,call} = await setup();
     const original = call.getMockImplementation()!;
@@ -406,7 +428,9 @@ describe('owner Mail', () => {
     expect(reopened).toMatchObject({text:'Hello\nthere',to:[{email:'friend@example.org'}],subject:'Test'});
   });
   it('opens drafts from a phone mail app with an empty body, no recipient or an empty alternative',async () => {
-    const {app,raw} = await setup();
+    const {app,raw,call} = await setup();
+    const original = call.getMockImplementation()!;
+    call.mockImplementation(async (path,options) => path.endsWith('/attachments/none') ? {size:0} : original(path,options));
     const open = () => app.inject({url:'/mail/drafts/correct',headers});
     const stored = (payload: Record<string,unknown>) => { raw().payload = {headers:[{name:'Subject',value:''}],...payload} as never; };
     stored({mimeType:'text/plain',body:{size:0}});
@@ -425,20 +449,106 @@ describe('owner Mail', () => {
     stored({mimeType:'text/plain',body:{size:4}});
     expect((await open()).statusCode).toBe(422);
   });
-  it('lets a conversation with a binned draft be archived or trashed, but never restores the draft with it',async () => {
+  const richMime = ['MIME-Version: 1.0','From: owner@example.org','To: friend@example.org','Subject: Offer',
+    'Content-Type: multipart/alternative; boundary="alt"','',
+    '--alt','Content-Type: text/plain; charset=UTF-8','','',
+    '--alt','Content-Type: multipart/related; boundary="rel"','',
+    '--rel','Content-Type: text/html; charset=UTF-8','',
+    '<div style="color:red"><a href="https://example.org/offer">Read the offer</a><img src="cid:logo"></div>',
+    '--rel','Content-Type: image/png','Content-Disposition: inline; filename="logo.png"','Content-ID: <logo>',
+    'Content-Transfer-Encoding: base64','','iVBORw0KGgo=','--rel--','--alt--',''].join('\r\n');
+  /** A setup whose stored draft is exactly this MIME, in both of Gmail's formats. */
+  async function storedDraft(mime: string) {
+    const ctx = await setup();
+    const original = ctx.call.getMockImplementation()!;
+    ctx.call.mockImplementation(async (path,options) => path.includes('format=raw')
+      ? {id:'correct',message:{...ctx.raw(),raw:Buffer.from(mime).toString('base64url')}} : original(path,options));
+    // The fake replaces its draft after every save, so the same MIME is stored again before each edit.
+    const open = async () => {
+      ctx.raw().payload = gmailPayload(mime) as never;
+      return (await getDraft(ctx.box,ctx.store,'correct')).draft;
+    };
+    const puts = () => ctx.call.mock.calls.filter(([,options]) => options?.method === 'PUT').length;
+    return {...ctx,open,puts};
+  }
+  it('keeps refusing missing non-empty content and logs only which format failed and why',async () => {
+    const {app,raw} = await setup();
+    const warn = vi.spyOn(app.log,'warn');
+    const open = () => app.inject({url:'/mail/drafts/correct',headers});
+    // An empty plain alternative beside rich text that Gmail cut short, then text that says it exists and did not arrive.
+    for (const [payload,logged] of [
+      [{mimeType:'multipart/alternative',parts:[{mimeType:'text/plain',body:{size:0}},
+        {mimeType:'text/html',body:{...encoded('<b>Hi</b>'),size:40}}]},{gap:'unavailable',parts:['html:incomplete']}],
+      [{mimeType:'multipart/alternative',parts:[{mimeType:'text/plain',body:encoded('Hi')},
+        {mimeType:'text/html',body:{size:9}}]},{gap:'alternative',parts:['html:invalid']}],
+    ] as const) {
+      raw().payload = {headers:raw().payload.headers,...payload} as never;
+      warn.mockClear();
+      expect((await open()).statusCode).toBe(422);
+      expect(warn.mock.calls).toEqual([[logged,'mail.draft_unreadable']]);
+    }
+  });
+  it('keeps links, images and styles byte for byte when only the subject or recipients change',async () => {
+    const {box,store,call,open} = await storedDraft(richMime);
+    const body = richMime.slice(richMime.indexOf('\r\n\r\n'));
+    const draft = await open();
+    await saveDraft(box,store,{subject:'Tilbud æøå 🎉'},'correct',draft.revision);
+    let sent = written(call);
+    expect(sent.slice(sent.indexOf('\r\n\r\n'))).toBe(body);
+    expect(sent).toContain('Content-Type: multipart/alternative; boundary="alt"');
+    expect(sent).toContain('To: friend@example.org');
+    expect(sent).not.toContain('Subject: Offer');
+    const subject = /^Subject: ([\s\S]*?)\r\n(?! )/mu.exec(sent)![1]!;
+    expect([...subject.matchAll(/=\?UTF-8\?B\?([^?]*)\?=/gu)].map(m => Buffer.from(m[1]!,'base64').toString()).join(''))
+      .toBe('Tilbud æøå 🎉');
+    // Recipients, and the unchanged body and files a client may send back with its own line endings.
+    const again = await open();
+    await saveDraft(box,store,{to:[{email:'chosen@example.org'}],text:again.text.replaceAll('\r\n','\n'),
+      attachments:again.attachments.map(f => ({attachmentId:f.id}))},'correct',again.revision);
+    sent = written(call);
+    expect(sent.slice(sent.indexOf('\r\n\r\n'))).toBe(body);
+    expect(sent).toContain('To: chosen@example.org');
+    expect(sent).not.toContain('friend@example.org');
+  });
+  it('refuses a body or file change that would strip links or inline images, without writing',async () => {
+    const {box,store,open,puts} = await storedDraft(richMime);
+    for (const patch of [{text:'New words'},{text:'New words',html:'<p>New words</p>'},{html:null},{attachments:[]}]) {
+      await expect(saveDraft(box,store,patch,'correct',(await open()).revision))
+        .rejects.toMatchObject({code:400,reason:'edit_in_gmail_to_keep_links_and_images'});
+    }
+    expect(puts()).toBe(0);
+    // Styles and links that already show their address lose nothing that matters, so the text stays editable.
+    const plain = await storedDraft(['To: friend@example.org','Content-Type: text/html; charset=UTF-8','',
+      '<div dir="auto" style="color:black">See <a href="http://example.org/">example.org</a></div>'].join('\r\n'));
+    await saveDraft(plain.box,plain.store,{text:'New words'},'correct',(await plain.open()).revision);
+    expect(plain.puts()).toBe(1);
+  });
+  it('fetches and verifies an external file declared empty before a save can rewrite it',async () => {
+    const {app,call,raw,draft} = await setup();
+    const original = call.getMockImplementation()!;
+    let external: Record<string,unknown> = encoded('%PDF-1.0');
+    call.mockImplementation(async (path,options) => path === '/messages/draft1/attachments/ext' ? external : original(path,options));
+    raw().payload.parts[1]!.body = {size:0,attachmentId:'ext'} as never;
+    const save = () => app.inject({method:'PATCH',url:'/mail/drafts/correct',payload:{subject:'Changed'},
+      headers:{...headers,'idempotency-key':randomUUID(),'if-match':'"' + draft.revision + '"'}});
+    const refused = await save();
+    expect(refused.statusCode).toBe(422);
+    expect(refused.json().error).toBe('incomplete_content');
+    expect(call.mock.calls.some(([,options]) => options?.method === 'PUT')).toBe(false);
+    external = {size:0};
+    expect((await save()).statusCode).toBe(200);
+  });
+  it('keeps refusing whole-conversation actions in both directions while a binned draft is in it',async () => {
     const {box,call} = await setup();
     const original = call.getMockImplementation()!;
     const messages = [mail(),{...mail('binned',true),labelIds:['DRAFT','TRASH']}];
-    call.mockImplementation(async (path,options) => {
-      const route = path.split('?')[0];
-      if (route === '/threads/t1' && !options?.method) return {id:'t1',messages};
-      if (route === '/threads/t1/modify') return {id:'t1',messages:messages.map(m => ({id:m.id,threadId:'t1',historyId:'9',
-        labelIds:m.labelIds.filter(l => l !== 'INBOX')}))};
-      return original(path,options);
-    });
-    const run = (action: 'archive' | 'restore') => actions(box,{action,items:[{threadId:'t1',expectedRevision:threadRevision(box,'t1',messages)}]});
-    expect((await run('archive')).results).toMatchObject([{status:'applied'}]);
-    expect((await run('restore')).results).toMatchObject([{status:'conflict',error:'draft_present'}]);
+    call.mockImplementation(async (path,options) => path.split('?')[0] === '/threads/t1' && !options?.method
+      ? {id:'t1',messages} : original(path,options));
+    for (const action of ['archive','trash','restore','inbox'] as const) {
+      expect((await actions(box,{action,items:[{threadId:'t1',expectedRevision:threadRevision(box,'t1',messages)}]})).results,action)
+        .toMatchObject([{status:'conflict',error:'draft_present'}]);
+    }
+    expect(call.mock.calls.some(([,options]) => options?.method === 'POST')).toBe(false);
   });
   it('sends the edited text of a saved draft, not its old HTML, and keeps untouched formatting and attachments',async () => {
     const {box,store,call,raw} = await setup();

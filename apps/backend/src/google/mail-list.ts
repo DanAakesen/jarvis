@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { mailDraftIdSchema, mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { matchesView, readThread, summarize, conversationRow, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
+import { matchesView, readThread, summarize, conversationRow, hasDraft, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
 import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
@@ -60,7 +60,7 @@ async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'
     : matchesView(box,entries,folder);
   // The Bin and Spam show what was thrown there; every other view shows the living conversation.
   const item = !wanted ? undefined : folder === 'trash' || folder === 'spam' ? summarize(box,entries) : conversationRow(box,entries);
-  return {item, unread:unreadLabels(entries), historyId:history};
+  return {item, unread:unreadLabels(entries), historyId:history, drafted:hasDraft(entries)};
 }
 
 type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
@@ -166,8 +166,9 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
         return undefined;
       }
       active.throwIfAborted();
-      // A summary decided without the aliases is never kept: the next request asks for the aliases again.
-      if (key && known.complete && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
+      // A summary decided without the aliases is never kept: the next request asks for the aliases again. Nor is one of a
+      // conversation with a draft, which can be discarded without moving the history ID.
+      if (key && known.complete && !result.drafted && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
         if (summaries.size >= 512) summaries.delete(summaries.keys().next().value!);
         summaries.set(key,{item:result.item,unread:result.unread,expires:Date.now()+summaryTtl});
         if (!expiry) pruneSummaries();

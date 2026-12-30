@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { mailDraftSchema, mailAttachmentSchema, type MailDraft, type MailDraftCreate, type MailDraftPatch,
-  type MailAddress, type MailAttachmentRef } from '@jarvis/contracts';
+  type MailAddress, type MailAttachmentRef, type MailContentGap } from '@jarvis/contracts';
 import { check, DamagedContent, digest, draftPath, fault, MailFault, MiB, opaque, opaqueDraft, openMailbox, type Mailbox } from './mail-session.js';
-import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, verified,
+import { addresses, buildMime, bytes, envelope, gmailMessage, header, inertHtml, parts, readMessage, rebuildLoses, verified, withHeaders,
   type DraftFile, type RawMessage } from './mail-mime.js';
 import { message } from './mail-read.js';
 import type { DraftSource, MailStore } from './mail-store.js';
@@ -76,6 +77,11 @@ async function filesFor(box: Mailbox, store: MailStore, source: RawMessage | und
   return loaded;
 }
 
+/** A stored draft refused because its body cannot be proven whole. `gap` says only which format failed and why. */
+export class UnreadableDraft extends DamagedContent {
+  constructor(readonly gap: MailContentGap) { super('incomplete_content'); }
+}
+
 export async function getDraft(box: Mailbox, store: MailStore, draftId: string, expected?: string) {
   const value = await box.call(draftPath(draftId) + '?format=full',{maxResponseBytes:32 * MiB});
   check(value.id === draftId);
@@ -84,7 +90,7 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   check(!raw.labelIds.includes('TRASH'),404,'missing');
   const mail = await readMessage(box,raw);
   // Saving would overwrite the Gmail draft with the part that could be read.
-  if (mail.contentGap) throw new DamagedContent('incomplete_content');
+  if (mail.contentGap) throw new UnreadableDraft(mail.contentGap);
   const revision = digest('draft',draftId,mail.revision);
   check(expected === undefined || revision === expected);
   const source: DraftSource = await store.source(box.accountId,draftId) ?? { mode:'compose', refs:references(raw,false) };
@@ -97,8 +103,19 @@ export async function getDraft(box: Mailbox, store: MailStore, draftId: string, 
   return { draft, raw, refs };
 }
 
+/** The draft's stored MIME, proven to be the message that was just checked. */
+async function storedMime(box: Mailbox, draftId: string, checked: RawMessage) {
+  const snapshot = await box.call(draftPath(draftId) + '?format=raw',{maxResponseBytes:40 * MiB});
+  const current = z.object({id:z.string(),threadId:z.string(),raw:z.string().min(1)}).parse(snapshot.message);
+  check(snapshot.id === draftId && current.id === checked.id && current.threadId === checked.threadId);
+  return current;
+}
+const sameText = (a: string | undefined, b: string | undefined) => a?.replaceAll('\r\n','\n') === b?.replaceAll('\r\n','\n');
+
 export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraftPatch | MailDraftCreate, draftId?: string, expected?: string) {
   let source: DraftSource, base: MailDraftPatch, raw: RawMessage | undefined;
+  /** Set when text, formatting and files stay as stored, so only these header fields are written into the stored MIME. */
+  let headersOnly: Parameters<typeof withHeaders>[1] | undefined;
   if ('mode' in patch) {
     const {mode,messageId} = patch;
     source = { mode, refs:[] };
@@ -129,17 +146,27 @@ export async function saveDraft(box: Mailbox, store: MailStore, patch: MailDraft
     for (const key of ['to','cc','bcc'] as const) {
       check(patch[key] !== undefined || !header(raw.payload,key) || fields[key].length,409,'recipient_review');
     }
+    if (sameText(patch.text ?? fields.text,fields.text) &&
+      sameText(patch.html === undefined ? fields.html : patch.html ?? undefined,fields.html) &&
+      isDeepStrictEqual(patch.attachments ?? base.attachments,base.attachments)) {
+      headersOnly = { ...(patch.subject !== undefined && patch.subject !== fields.subject ? {subject:patch.subject} : {}),
+        ...(patch.to ? {to:patch.to} : {}), ...(patch.cc ? {cc:patch.cc} : {}), ...(patch.bcc ? {bcc:patch.bcc} : {}) };
+    } else check(!await rebuildLoses(box,raw),400,'edit_in_gmail_to_keep_links_and_images');
   }
   const edit = { ...base, ...patch };
   const files = await filesFor(box,store,raw,edit.attachments ?? []);
-  // New text without new HTML would leave the old HTML alternative, which recipients' clients show first.
-  const html = patch.text !== undefined && patch.html === undefined && patch.text !== base.text ? undefined : edit.html;
-  const rich = html ? inertHtml(html) : undefined;
-  const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
-    to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
-    text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });
   const threadId = source.mode === 'forward' ? undefined : source.threadId ?? (source.refs.length ? raw?.threadId : undefined);
-  const mime = buildMime(draft,files,source.refs,randomUUID());
+  let mime: string;
+  if (headersOnly) mime = withHeaders((await storedMime(box,draftId!,raw!)).raw,headersOnly);
+  else {
+    // New text without new HTML would leave the old HTML alternative, which recipients' clients show first.
+    const html = patch.text !== undefined && patch.html === undefined && patch.text !== base.text ? undefined : edit.html;
+    const rich = html ? inertHtml(html) : undefined;
+    const draft = mailDraftSchema.parse({ draftId:draftId ?? 'new', revision:'pending', mode:source.mode,
+      to:edit.to ?? [], cc:edit.cc ?? [], bcc:edit.bcc ?? [], subject:edit.subject ?? '',
+      text:patch.text ?? (patch.html ? rich?.text : base.text) ?? '', html:rich?.html, attachments:files.map(f => f.attachment) });
+    mime = buildMime(draft,files,source.refs,randomUUID());
+  }
   const result = await box.call(draftId ? draftPath(draftId) : '/drafts',
     { method:draftId ? 'PUT' : 'POST', body:{ message:{raw:mime,...(threadId ? {threadId} : {})} } });
   try {
@@ -167,9 +194,7 @@ export async function dispatch(store: MailStore, google: GoogleApiClient, owner:
     const {draft,raw} = await getDraft(box,store,job.draftId,job.revision);
     canSend(draft);
     // Pin the exact MIME bytes even if another Gmail client edits the draft during dispatch.
-    const snapshot = await box.call(draftPath(job.draftId) + '?format=raw',{maxResponseBytes:40 * MiB});
-    const current = z.object({id:z.string(),threadId:z.string(),raw:z.string().min(1)}).parse(snapshot.message);
-    check(snapshot.id === job.draftId && current.id === raw.id && current.threadId === raw.threadId);
+    const current = await storedMime(box,job.draftId,raw);
     attempted = true;
     const result = await box.call('/drafts/send',{method:'POST',body:{id:job.draftId,
       message:{raw:current.raw,threadId:current.threadId}}});

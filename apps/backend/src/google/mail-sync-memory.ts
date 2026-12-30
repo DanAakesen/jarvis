@@ -72,7 +72,7 @@ export function memoryMailSyncStore(): MailSyncStore {
       for (const threadId of ids) {
         const t = a.threads.get(threadId);
         if (t) out.set(threadId, { historyId: t.historyId, askMessageId: t.askMessageId, asks: t.asks,
-          messages: new Map(t.messages.map(m => [m.messageId, { historyId: m.historyId, state: m.state }])) });
+          messages: new Map(t.messages.map(m => [m.messageId, { historyId: m.historyId, state: m.state, revision: m.message.revision }])) });
       }
       return out;
     },

@@ -75,7 +75,7 @@ export interface MirrorThread {
   messages: MirrorMessage[];
   tokens: Token[];
 }
-export interface KnownMessage { historyId: string; state: 'ready' | 'unavailable' }
+export interface KnownMessage { historyId: string; state: 'ready' | 'unavailable'; revision: string }
 export interface KnownThread {
   historyId: string;
   askMessageId: string | null;

@@ -156,7 +156,7 @@ const events = new Set([
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
   'database.ready', 'database.not_configured',
   'telemetry.stdout_only', 'telemetry.export_failed',
-  'mail.list', 'mail.detail', 'mail.presentation',
+  'mail.list', 'mail.detail', 'mail.presentation', 'mail.draft_unreadable',
   'sandbox_heartbeat.decision', 'task_reconciliation.decision', 'voice.reflex_metrics',
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
@@ -416,6 +416,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     return safeMailFields(input, ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished','calls','units']);
   }
   if (input.msg === 'mail.detail' || input.msg === 'mail.presentation') return safeMailFields(input, ['durationMs','calls','units']);
+  // Which body format of a refused draft failed and why: closed words only, never an id, address or content.
+  if (input.msg === 'mail.draft_unreadable') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.gap === 'string' && ['alternative','partial','unavailable'].includes(input.gap)) fields.gap = input.gap;
+    if (Array.isArray(input.parts)) {
+      fields.parts = input.parts.slice(0,8).filter(part => typeof part === 'string' &&
+        /^(?:text|html):(?:incomplete|invalid|unsupported_encoding|too_large|missing)$/u.test(part));
+    }
+    return fields;
+  }
   // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
   if (input.msg === 'windows.control_refused') {
     const fields: Record<string, unknown> = {};
