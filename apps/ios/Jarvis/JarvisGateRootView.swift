@@ -163,9 +163,10 @@ private final class JarvisGateModel: ObservableObject {
         didSet { linkAccessMayHaveChanged() }
     }
     @Published private(set) var isAskingForNotifications = false
-    @Published private var isPrivacyCoverVisible = true {
+    @Published private var cover = JarvisPrivacyCover() {
         didSet { linkAccessMayHaveChanged() }
     }
+    private var isPrivacyCoverVisible: Bool { cover.isVisible }
     /// The link the gate has let through; ContentView opens it.
     @Published private(set) var openedLink: JarvisOpenedURL?
     /// The tapped notification the gate has let through; ContentView opens it.
@@ -182,7 +183,6 @@ private final class JarvisGateModel: ObservableObject {
     private let provider: MicrosoftAccessTokenProvider?
     private let client: JarvisClient?
     private let overlay = JarvisGateOverlay()
-    private var backgroundedAt: Date?
     private var isSigningOut = false
 
     private static var isNavigationFixture: Bool {
@@ -344,7 +344,7 @@ private final class JarvisGateModel: ObservableObject {
             provider = nil
             client = nil
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
             connectOpening()
             return
         }
@@ -392,7 +392,7 @@ private final class JarvisGateModel: ObservableObject {
             case "first-run":
                 firstRunStep = .notifications
                 presentation = .unlocked
-                isPrivacyCoverVisible = false
+                cover = JarvisPrivacyCover(isVisible: false)
             default: break
             }
             if presentation != .loading { return }
@@ -405,12 +405,12 @@ private final class JarvisGateModel: ObservableObject {
             ProcessInfo.processInfo.arguments.contains("--screenshot-settings-fixture") ||
             ProcessInfo.processInfo.arguments.contains("--screenshot-voice-connection-lost") {
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
             return
         }
         if ProcessInfo.processInfo.arguments.contains("--screenshot-lockscreen-task-fixture") {
             presentation = .unlocked
-            isPrivacyCoverVisible = false
+            cover = JarvisPrivacyCover(isVisible: false)
             return
         }
 #endif
@@ -442,8 +442,12 @@ private final class JarvisGateModel: ObservableObject {
                     JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
                 }
                 await decideFirstRun()
+                if cover.unlockFinished(now: Date(), policy: policy) {
+                    presentation = .lock(.waiting)
+                    await authenticate()
+                    return
+                }
                 presentation = .unlocked
-                isPrivacyCoverVisible = false
                 await registerForNotificationsUnlessFirstRun()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 Task { await JarvisGroceryCoordinator.shared.resume() }
@@ -453,15 +457,19 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
 
+    /// The phase at first appearance, which `scenePhaseChanged` never sees.
+    func observeScene(_ phase: ScenePhase) {
+        cover.observe(isSceneActive: phase == .active)
+    }
+
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .inactive:
-            isPrivacyCoverVisible = true
+            cover.left()
         case .background:
             // Coming back is a warm resume, so the opening ends here.
             if openingState == .visible { finishOpening() }
-            backgroundedAt = Date()
-            isPrivacyCoverVisible = true
+            cover.left(backgroundedAt: Date())
             apply(heldLink.movedToBackground())
             JarvisTaskActivityBackgroundRefresh.shared.schedule()
         case .active:
@@ -470,26 +478,21 @@ private final class JarvisGateModel: ObservableObject {
                 Task { await JarvisWatchBridge.shared.refreshDictationCredential() }
                 JarvisNativeAppearance.shared.restorePrimaryIconIfNeeded()
             }
-            let requiresLock = policy.shouldLock(lastBackgroundedAt: backgroundedAt, now: Date())
-            backgroundedAt = nil
-            if requiresLock, presentation == .unlocked {
+            if cover.returned(isUnlocked: presentation == .unlocked, now: Date(), policy: policy) {
                 presentation = .lock(.waiting)
                 Task { await authenticate() }
-            } else {
-                isPrivacyCoverVisible = false
-                if presentation == .unlocked, !Self.isNavigationFixture {
-                    Task {
-                        if firstRunStep == nil {
-                            await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
-                        }
-                        await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
+            } else if presentation == .unlocked, !Self.isNavigationFixture {
+                Task {
+                    if firstRunStep == nil {
+                        await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfTokenMissing()
                     }
-                    Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
-                    Task { await JarvisGroceryCoordinator.shared.resume() }
+                    await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 }
+                Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
+                Task { await JarvisGroceryCoordinator.shared.resume() }
             }
         @unknown default:
-            isPrivacyCoverVisible = true
+            cover.left()
         }
         refreshOverlay()
     }
@@ -775,6 +778,7 @@ private final class JarvisGateModel: ObservableObject {
 
     private func authenticate(usingPasscode: Bool = false) async {
         guard case .lock = presentation else { return }
+        cover.authenticationStarted()
 
         let context = LAContext()
         var availabilityError: NSError?
@@ -805,8 +809,12 @@ private final class JarvisGateModel: ObservableObject {
                 }
             }
             await decideFirstRun()
+            if cover.unlockFinished(now: Date(), policy: policy) {
+                presentation = .lock(.waiting)
+                await authenticate()
+                return
+            }
             presentation = .unlocked
-            isPrivacyCoverVisible = false
             if let client {
                 JarvisWidgetSnapshotPublisher.shared.configure(client: client)
                 JarvisFactoryVerdicts.shared.connect(JarvisFactoryClient(client: client))
@@ -943,6 +951,9 @@ struct JarvisGateRootView: View {
         }
         .onOpenURL { url in
             model.receive(url)
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            model.observeScene(phase)
         }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)
