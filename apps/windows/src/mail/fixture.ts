@@ -35,7 +35,9 @@ export function createFixture(options: FixtureOptions = {}) {
   let counter = 0;
   const next = (p: string) => p + String(++counter);
   const iso = (ms: number) => new Date(ms).toISOString();
-  const state = { threads: new Map<string, Thr>(), drafts: new Map<string, Dr>(), uploads: new Map<string, Att>(), sends: new Map<string, Send>(), idem: new Map<string, { hash: string; reply: Reply }>(), log: [] as { n: number; id: string; gone?: boolean }[], labels: new Map<string, { id: string; name: string; revision: number }>() };
+  const state = { threads: new Map<string, Thr>(), drafts: new Map<string, Dr>(), uploads: new Map<string, Att>(), sends: new Map<string, Send>(), idem: new Map<string, { hash: string; reply: Reply }>(), log: [] as { n: number; id: string; gone?: boolean }[], labels: new Map<string, { id: string; name: string; revision: number }>(),
+    /** Drafts saved in the provider's own app: draft message id → draft id. */
+    provider: new Map<string, string>() };
   const listeners = new Set<(event: SendEvent) => void>();
   const controls = {
     latency: options.latency ?? 0,
@@ -198,6 +200,9 @@ export function createFixture(options: FixtureOptions = {}) {
   };
   const rev = (t: Thr) => "t" + t.revision;
   const row = (t: Thr, folder?: string, labelId?: string) => {
+    // As the service lists a provider draft: under its conversation's id, describing only the draft message.
+    const draft = folder === "drafts" ? t.messages.find(m => state.provider.has(m.messageId)) : undefined;
+    if (draft) return { threadId: t.threadId, messageId: draft.messageId, revision: rev(t) + "-" + draft.messageId, subject: draft.subject, snippet: draft.text.replace(/\s+/g, " ").slice(0, 120), from: draft.from, at: draft.at, labelIds: [...draft.labelIds], unread: false, starred: false, important: false, hasAttachments: draft.attachments.length > 0, count: 1, draftId: state.provider.get(draft.messageId)! };
     const m = newest(t), unread = folder ? unreadHere(t, folder, labelId) : t.unread;
     return { threadId: t.threadId, messageId: m.messageId, revision: rev(t), subject: m.subject, snippet: m.text.replace(/\s+/g, " ").slice(0, 120), from: m.from, at: m.at, labelIds: [...t.labelIds, ...(unread ? ["UNREAD"] : [])], unread, starred: t.starred, important: t.important, hasAttachments: t.messages.some(x => x.attachments.length > 0), count: t.messages.length, ...(t.draftId ? { draftId: t.draftId } : {}) };
   };
@@ -435,7 +440,7 @@ export function createFixture(options: FixtureOptions = {}) {
     const body = (route.body ?? {}) as Body;
     const [pure, search = ""] = path.split("?");
     const q = Object.fromEntries(new URLSearchParams(search));
-    const [res, id, sub, extra] = pure.split("/").filter(Boolean).slice(1);
+    const [res, rawId, sub, extra] = pure.split("/").filter(Boolean).slice(1), id = rawId && decodeURIComponent(rawId);
     const key = headers["Idempotency-Key"];
     const match = headers["If-Match"]?.replace(/^"|"$/g, "");
     if (pure === "/mail/status") return { status: 200, body: { accountId: controls.state === "not_connected" ? null : accountId, state: controls.state, capabilities: { read: true, modify: true, labels: true, drafts: true, send: true, attachments: true, assist: controls.assist }, undoSeconds: controls.undoSeconds, syncCursor: cursorNow() } };
@@ -678,6 +683,29 @@ export function createFixture(options: FixtureOptions = {}) {
       state.threads.set(id, made);
       bump(made);
       return made;
+    },
+    /** A draft saved in the provider's own app, inside conversation `threadId` or, for a new one, in a conversation of its own. */
+    providerDraft(draftId: string, threadId: string, spec: { subject: string; text: string }) {
+      let t = state.threads.get(threadId);
+      const d: Dr = { draftId, revision: ++counter, messageRev: ++counter, gmailId: next("gm"), mode: t ? "reply" : "compose", ...(t ? { threadId, messageId: newest(t).messageId } : {}), to: [people.anna], cc: [], bcc: [], subject: spec.subject, text: spec.text, attachments: [] };
+      if (!t) { t = { threadId, revision: 0, labelIds: new Set(), unread: false, starred: false, important: false, messages: [] }; state.threads.set(threadId, t); }
+      t.messages.push({ messageId: d.gmailId, revision: "g" + d.messageRev, from: people.owner, to: d.to, cc: [], replyTo: [], at: iso(now()), subject: spec.subject, text: spec.text, attachments: [], labelIds: ["DRAFT"] });
+      t.labelIds.add("DRAFT");
+      state.drafts.set(draftId, d);
+      state.provider.set(d.gmailId, draftId);
+      bump(t);
+    },
+    /** The provider's app discards it: the draft message goes, and the conversation with it when nothing else is left. */
+    providerDiscard(draftId: string) {
+      const d = state.drafts.get(draftId);
+      const t = d && [...state.threads.values()].find(x => x.messages.some(m => m.messageId === d.gmailId));
+      if (!d || !t) throw new Error("no draft");
+      t.messages = t.messages.filter(m => m.messageId !== d.gmailId);
+      state.drafts.delete(draftId);
+      state.provider.delete(d.gmailId);
+      if (!t.messages.length) { state.threads.delete(t.threadId); state.log.push({ n: logNext(), id: t.threadId, gone: true }); return; }
+      if (!t.messages.some(m => m.labelIds.includes("DRAFT"))) t.labelIds.delete("DRAFT");
+      bump(t);
     },
     /** Something changes a draft behind the editor's back. */
     touchDraft(draftId: string, patch: { subject?: string; text?: string }) {

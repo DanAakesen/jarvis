@@ -314,7 +314,7 @@ export function MailView({ account }: { account: string | null }) {
       if (store.state.openId !== message.threadId) return;
       if (draftId) return void await resume(draftId);
       notify("That draft is no longer in Drafts. It may have been changed or sent.", { error: true });
-      void store.open(message.threadId, undefined, { fresh: true });
+      void store.open(message.threadId, undefined, { fresh: true, current: true });
     } catch (error) { notify(reason(error, "Drafts could not be read. Try again."), { error: true }); }
     finally { finding.current = false; }
   }
@@ -330,7 +330,10 @@ export function MailView({ account }: { account: string | null }) {
     let draft: Draft;
     try { draft = await store.adapter.getDraft(draftId); }
     catch (error) {
-      if (error instanceof MailError && error.code === "not-found") { unpark(draftId); notify(gone, { error: true }); }
+      if (error instanceof MailError && error.code === "not-found") {
+        unpark(draftId); notify(gone, { error: true });
+        if (store.state.place.kind === "folder" && store.state.place.id === "drafts") { store.invalidate(); void store.load({ fresh: true }); }
+      }
       else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
       else notify(reason(error, "That draft could not be opened. It is still saved."), { error: true });
       return false;

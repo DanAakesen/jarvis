@@ -13,6 +13,9 @@ export const mailDownloadLimit = 30 * 1024 * 1024;
 
 const bad = what => { throw new Error("Invalid Mail " + what + "."); };
 const need = (value, what) => (typeof value === "string" && id.test(value) ? value : bad(what));
+/** A draft id is the provider's own, and Gmail names some `s:<digits>` or `s:-<digits>`. No other id may carry a colon. */
+export const isDraftId = value => typeof value === "string" && (id.test(value) || /^s:-?\d{1,32}$/u.test(value));
+const draftPath = (value, what = "draft") => "/mail/drafts/" + (isDraftId(value) ? encodeURIComponent(value) : bad(what));
 const maybe = (value, what) => (value == null || value === "" ? undefined : need(value, what));
 const key = value => (typeof value === "string" && uuid.test(value) ? value : bad("request key"));
 const record = value => (value && typeof value === "object" && !Array.isArray(value) ? value : bad("body"));
@@ -99,12 +102,12 @@ export function mailRoute(operation, input = {}) {
       if (mode === "compose" ? threadId || messageId : !messageId) bad("draft source");
       return send("POST", "/mail/drafts", { mode, ...(threadId ? { threadId } : {}), ...(messageId ? { messageId } : {}), ...draftFields(input, false) }, write());
     }
-    case "mailDraftGet": return get("/mail/drafts/" + need(input.id, "draft"));
+    case "mailDraftGet": return get(draftPath(input.id));
     case "mailDraftPatch": {
       const body = draftFields(input, true);
-      return Object.keys(body).length ? send("PATCH", "/mail/drafts/" + need(input.id, "draft"), body, write({ "If-Match": strong(input.revision) })) : bad("draft change");
+      return Object.keys(body).length ? send("PATCH", draftPath(input.id), body, write({ "If-Match": strong(input.revision) })) : bad("draft change");
     }
-    case "mailDraftDelete": return send("DELETE", "/mail/drafts/" + need(input.id, "draft"), undefined, write({ "If-Match": strong(input.revision) }));
+    case "mailDraftDelete": return send("DELETE", draftPath(input.id), undefined, write({ "If-Match": strong(input.revision) }));
     case "mailUpload": {
       const mimeType = typeof input.mimeType === "string" && input.mimeType.length <= 127 && /^[\w.+-]+\/[\w.+-]+$/u.test(input.mimeType) ? input.mimeType : bad("attachment type");
       const base64 = typeof input.base64 === "string" && input.base64.length <= Math.ceil(mailUploadLimit * 4 / 3) + 8 && /^[A-Za-z0-9+/]*={0,2}$/u.test(input.base64) ? input.base64 : bad("attachment");
@@ -113,13 +116,13 @@ export function mailRoute(operation, input = {}) {
       return send("POST", "/mail/attachments", { name, mimeType, base64 }, write());
     }
     case "mailAttachment": return get("/mail/messages/" + need(input.messageId, "message") + "/attachments/" + need(input.attachmentId, "attachment"), true);
-    case "mailSend": return send("POST", "/mail/drafts/" + need(input.draftId, "draft") + "/send", undefined, write({ "If-Match": strong(input.revision) }));
+    case "mailSend": return send("POST", draftPath(input.draftId) + "/send", undefined, write({ "If-Match": strong(input.revision) }));
     case "mailReceipt": return get("/mail/sends/" + need(input.sendId, "send"));
     case "mailCancel": return send("POST", "/mail/sends/" + need(input.sendId, "send") + "/cancel", undefined, write());
     case "mailReceiptByKey": return get("/mail/sends/by-key/" + key(input.key));
     // The cancellable sends on startup or reconnect, and the one send of a draft revision a Chat or Voice turn captured.
     case "mailQueued": return get("/mail/sends?status=queued");
-    case "mailSendLookup": return get(query("/mail/sends", { draftId: need(input.draftId, "draft"), revision: need(input.revision, "revision") }));
+    case "mailSendLookup": return get(query("/mail/sends", { draftId: isDraftId(input.draftId) ? input.draftId : bad("draft"), revision: need(input.revision, "revision") }));
     // The suggested body for one exact message. The service has no Chat turn or history here, and nothing is sent or saved by it.
     case "mailReplySuggestion": return send("POST", "/mail/reply-suggestion", { threadId: need(input.threadId, "thread"), messageId: need(input.messageId, "message"), expectedRevision: need(input.expectedRevision, "revision") }, write());
     default: return bad("operation");

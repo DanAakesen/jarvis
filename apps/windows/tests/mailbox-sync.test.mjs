@@ -1059,6 +1059,88 @@ for(const sync of [true,false])test(`opening: a read Inbox row with an unread ar
   }finally{await r.done();}
 });
 
+// #2966: the provider's Drafts list names a reply draft under its conversation's id, and its own draft ids carry a colon.
+const replyDraft="s:1234567890123456789",ownDraft="s:-1234567890123456789";
+const providerDrafts=r=>{
+  const t=r.fx.thread("t08");t.messages[0].labelIds=["INBOX","UNREAD"];t.unread=true;
+  r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text:"A reply in progress"});
+  r.fx.providerDraft(ownDraft,"t-own",{subject:"Own note",text:"A new message"});
+};
+const draftIds=async mail=>(await mail.threads({folder:"drafts",limit:50})).items.map(x=>x.draftId).sort();
+const mailbox=async(r,sync)=>{
+  const durable=r.open();
+  if(sync)await settleSync(r,durable);
+  const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+  const go=async id=>{await store.setPlace({kind:"folder",id});await flush();};
+  return {durable,store,flush,go};
+};
+for(const sync of [true,false])test(`drafts: the provider's Drafts list leaves the conversation as it was, and its drafts open by their own ids, after a restart too (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const inbox=async mail=>{const x=(await mail.threads({folder:"inbox",limit:50})).items.find(x=>x.threadId==="t08");return x&&[x.count,x.unread,x.draftId,x.subject];};
+    let mail=durable.adapterFor("acct-a");
+    const conversation=await inbox(mail);
+    assert.deepEqual(conversation.slice(0,3),[3,true,undefined]);
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+    assert.deepEqual(await inbox(mail),conversation);
+    assert.equal((await mail.getDraft(ownDraft)).subject,"Own note");
+    await durable.release();
+    durable=r.open();mail=durable.adapterFor("acct-a");
+    assert.deepEqual(await inbox(mail),conversation,"after a restart");
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`drafts: discards made in the provider app leave the Drafts page and the conversation, down to a confirmed empty list (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const {durable,store,flush,go}=await mailbox(r,sync);
+    const listed=()=>store.state.items.map(x=>x.draftId).sort();
+    const discard=async id=>{r.fx.providerDiscard(id);r.clock.t+=60_000;await store.sync();await flush();};
+    const conversation=()=>{const x=store.state.items.find(x=>x.threadId==="t08");return [x.count,x.unread,x.labelIds.includes("DRAFT"),x.draftId];};
+    await store.init();await flush();
+    await go("drafts");
+    assert.deepEqual(listed(),[ownDraft,replyDraft]);
+    await discard(ownDraft);
+    assert.deepEqual(listed(),[replyDraft]);
+    await go("inbox");
+    assert.deepEqual(conversation(),[3,true,true,undefined],"the conversation still holds its draft");
+    await go("drafts");
+    await discard(replyDraft);
+    assert.deepEqual([listed(),store.state.list,store.state.listError,store.state.stale],[[],"idle","",false]);
+    await go("inbox");
+    assert.deepEqual(conversation(),[2,true,false,undefined],"no draft left, and still unread");
+    assert.ok(!(await durable.adapterFor("acct-a").detail("t08")).messages.some(m=>m.labelIds.includes("DRAFT")));
+    await durable.release();
+    const again=r.open();
+    assert.deepEqual(await draftIds(again.adapterFor("acct-a")),[],"after a restart");
+    await again.release();
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`drafts: a discard the change feed never reported is gone once the saved list is a few minutes old, and offline the saved list is marked saved (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+    r.fx.providerDiscard(ownDraft);r.fx.state.log.pop();
+    r.clock.t+=4*60_000;
+    assert.deepEqual(await draftIds(mail),[replyDraft]);
+    r.fx.controls.offline=true;r.clock.t+=4*60_000;
+    const saved=await mail.threads({folder:"drafts",limit:50});
+    assert.deepEqual([saved.items.map(x=>x.draftId),saved.stale],[[replyDraft],true]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
 // The release before this kept one row per conversation with no status per folder, so its unread was whatever list came last.
 for(const sync of [true,false])test(`update: a row the previous release saved from the Sent list is rebuilt, so the Inbox stays unread after update, refresh and restart (${sync?"mirror":"direct"})`,async()=>{
   const r=await rig({sync});

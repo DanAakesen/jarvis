@@ -118,8 +118,8 @@ export function splitUnread(q?: string) {
   const unread = /(?:^|\s)is:unread(?=\s|$)/i.test(q ?? "");
   return { unread, rest: (q ?? "").replace(/(?:^|\s)is:unread(?=\s|$)/gi, " ").trim() };
 }
-/** The Needs reply and Waiting lists are the service's own suggestions; no rule here can work them out. */
-export const derivable = (q: Pick<ThreadsQuery, "folder" | "q">) => q.folder !== "needs_reply" && q.folder !== "waiting" && !splitUnread(q.q).rest;
+/** The Needs reply and Waiting lists are the service's own suggestions and Drafts is the provider's own list; no rule here can work them out. */
+export const derivable = (q: Pick<ThreadsQuery, "folder" | "q">) => q.folder !== "needs_reply" && q.folder !== "waiting" && q.folder !== "drafts" && !splitUnread(q.q).rest;
 export function inView(t: Thread, q: Pick<ThreadsQuery, "folder" | "labelId" | "q">): boolean {
   if (splitUnread(q.q).unread && !t.unread) return false;
   switch (q.folder) {
@@ -218,7 +218,7 @@ export function applyAction(t: Thread, action: string, labelId?: string): Thread
 // ---- The box of one account.
 
 export type Meta = {
-  v: 2; account: string; epoch: number;
+  v: 3; account: string; epoch: number;
   /** The last position of the service's change feed that is applied here. Only `changes` and a first list move it. It is opaque and belongs to `source`. */
   syncCursor: string | null;
   /** Which feed the rows and the cursor come from: Gmail through the direct routes, or the service's Mail mirror. A switch starts the box over. */
@@ -236,13 +236,15 @@ export type Row = { t: Thread; /** The revision of the conversation kept in `d.<
   /** For the state `t.revision` names: what each folder's list said about unread, and the messages' label sets. */
   f?: Record<string, boolean>; m?: string[][] };
 export type View = { query: Pick<ThreadsQuery, "folder" | "labelId" | "q">; ids: string[]; next: string | null; at: number; dirty?: true;
+  /** The Drafts list's own rows, one per draft in the order of `ids`. They speak for the draft, never for its conversation, so they are not kept in `rows`. */
+  own?: Thread[];
   /** What the mirror said of this list: whether it holds the whole history, the search terms it did not apply, and that it was behind. A list built here says its own. */
   complete?: boolean; unsupported?: string[]; behind?: true };
 
 const SHARDS = 128, VIEWS = 24, PERSISTED_IDS = 2000, DETAILS_IN_MEMORY = 30;
 const shardOf = (id: string) => { let h = 2166136261; for (let i = 0; i < id.length; i++) h = Math.imul(h ^ id.charCodeAt(i), 16777619) >>> 0; return h % SHARDS; };
 const shardName = (n: number) => "t." + n.toString(16).padStart(2, "0");
-const blank = (account: string): Meta => ({ v: 2, account, epoch: 1, syncCursor: null, source: "gmail", labels: null, backfill: { folder: 0, cursor: null, rows: 0, done: false, complete: false, partial: false }, warmed: false });
+const blank = (account: string): Meta => ({ v: 3, account, epoch: 1, syncCursor: null, source: "gmail", labels: null, backfill: { folder: 0, cursor: null, rows: 0, done: false, complete: false, partial: false }, warmed: false });
 
 export type BoxOptions = { defer?: (run: () => void) => void; now?: () => number };
 export async function openBox(vault: Vault, blobs: Blobs, account: string, options: BoxOptions = {}) {
@@ -262,7 +264,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     catch { await io.remove(name); return null; }
   };
 
-  const stored = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 2 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number");
+  const stored = await readJson<Meta>("meta", v => !!v && (v as Meta).v === 3 && (v as Meta).account === account && ((v as Meta).source === "gmail" || (v as Meta).source === "mirror") && !!(v as Meta).backfill && typeof (v as Meta).backfill.folder === "number");
   let meta = stored ?? blank(account);
   /** Meta is written with the first rows or lists, so a copy without one is not this format's. */
   let metaStored = !!stored;
@@ -271,7 +273,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
     const files = await vault.use(gen, lease => blobs.list(lease, account, ""));
     await Promise.all(files.filter(f => !f.name.startsWith("a.")).map(f => io.remove(f.name)));
   };
-  // A row saved in an earlier format may hold another folder's unread, so such a copy is rebuilt.
+  // A row saved in an earlier format may hold another folder's unread or a Drafts row in place of its conversation, so such a copy is rebuilt.
   if (!stored) await clear();
   const rows = new Map<string, Row>();
   const shardLoad = await Promise.all(Array.from({ length: SHARDS }, (_, n) => readJson<Record<string, Row>>(shardName(n), v => !!v && typeof v === "object")));
@@ -284,7 +286,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
   const views = new Map<string, View & { used: number }>();
   let useCounter = 0;
   const storedViews = await readJson<{ items: [string, View][] }>("views", v => !!v && Array.isArray((v as { items?: unknown }).items));
-  for (const [key, view] of storedViews?.items ?? []) if (view && Array.isArray(view.ids)) views.set(key, { ...view, used: ++useCounter });
+  for (const [key, view] of storedViews?.items ?? []) if (view && Array.isArray(view.ids) && (view.own === undefined || (Array.isArray(view.own) && view.own.every(isThread)))) views.set(key, { ...view, used: ++useCounter });
 
   const dirty = { shards: new Set<number>(), meta: false, views: false };
   let tail: Promise<unknown> = Promise.resolve(), armed = false;
@@ -309,7 +311,7 @@ export async function openBox(vault: Vault, blobs: Blobs, account: string, optio
           await io.write(shardName(n), encode(shard));
         }
         if (writeViews) {
-          const items = [...views].sort((a, b) => b[1].used - a[1].used).slice(0, VIEWS).map(([key, { used: _used, ...view }]) => [key, view.ids.length > PERSISTED_IDS ? { ...view, ids: view.ids.slice(0, PERSISTED_IDS), dirty: true as const } : view] as [string, View]);
+          const items = [...views].sort((a, b) => b[1].used - a[1].used).slice(0, VIEWS).map(([key, { used: _used, ...view }]) => [key, view.ids.length > PERSISTED_IDS ? { ...view, ids: view.ids.slice(0, PERSISTED_IDS), ...(view.own ? { own: view.own.slice(0, PERSISTED_IDS) } : {}), dirty: true as const } : view] as [string, View]);
           await io.write("views", encode({ items }));
         }
         if (writeMeta) { await io.write("meta", encode(meta)); metaStored = true; }

@@ -129,6 +129,42 @@ test("Dan's own opening marks an unread conversation read once; a restored view,
   assert.equal(fx.thread("drafted").unread, true);
 }));
 
+// The app's own saved copy, over the owner service's encrypted store with a reversible fake seal.
+function savedCopy(dir) {
+  const session = { ownerKey: "owner-1", token: "t1" };
+  const files = mailboxStore(dir, { isEncryptionAvailable: () => true, encryptString: s => Buffer.from("sealed:" + s), decryptString: b => b.toString().slice(7) }, () => session);
+  return (op, i = {}) => op === "begin" ? files.begin() : op === "write" ? files.write(i.lease, i.account, i.name, i.data) : op === "list" ? files.list(i.lease, i.account, i.prefix) : op === "purge" ? files.purge(i.lease, i.account) : files[op](i.lease, i.account, i.name);
+}
+
+test("a draft discarded in the provider app leaves Drafts when clicked, and the one left opens by its own id", options, async () => {
+  for (const sync of [true, false]) await withMailPage(async page => {
+    const { window, document, fx } = page;
+    fx.controls.sync = sync;
+    fx.providerDraft("s:1234567890123456789", "t08", { subject: "Re: Contract draft", text: "A reply in progress" });
+    fx.providerDraft("s:-1234567890123456789", "t-own", { subject: "Own note", text: "A new message" });
+    const dir = await mkdtemp(join(tmpdir(), "jarvis-mail-page-"));
+    window.jarvisWindow = { mail: fx.transport, mailbox: savedCopy(dir) };
+    const button = (scope, label) => [...document.querySelectorAll(scope + " button")].find(b => b.textContent.trim().startsWith(label));
+    const click = async element => { await act(async () => element.click()); await page.settle(); };
+    const open = id => click(document.querySelector("#mail-row-" + id + " .jv-mail-main"));
+    try {
+      await page.mount(); await page.settle();
+      if (!document.querySelector(".jv-mail-side")) await click(document.querySelector("[aria-label='Folders'], [aria-label='Show folders']"));
+      await click(button(".jv-mail-side", "Drafts"));
+      assert.ok(document.querySelector("#mail-row-t08") && document.querySelector("#mail-row-t-own"), "both drafts are listed");
+      // Gone on the provider's side, and no change has said so yet.
+      fx.providerDiscard("s:-1234567890123456789"); fx.state.log.pop();
+      await open("t-own");
+      assert.ok(page.notices.some(n => JSON.stringify(n).includes("sent or removed")), "says it is gone");
+      assert.equal(document.querySelector("#mail-row-t-own"), null, "and the list no longer shows it");
+      assert.ok(document.querySelector("#mail-row-t08"), "the other draft stays");
+      await open("t08");
+      assert.equal(document.querySelector(".jv-mail-editor")?.textContent, "A reply in progress");
+      await (await page.load("/src/mail/runtime.ts")).mailRuntime().durable.release();
+    } finally { await rm(dir, { recursive: true, force: true, maxRetries: 5 }); }
+  });
+});
+
 test("an unread message beside Dan's read reply stays unread through Inbox, Sent, Inbox, the background copy and a restart", options, async () => {
   for (const sync of [true, false]) await withMailPage(async page => {
     const { window, document, fx } = page;
@@ -137,11 +173,7 @@ test("an unread message beside Dan's read reply stays unread through Inbox, Sent
     thread.messages[0].labelIds = ["INBOX", "UNREAD"]; thread.messages[1].labelIds = ["SENT"]; thread.labelIds.add("SENT"); thread.unread = true;
     fx.controls.sync = sync;
     const dir = await mkdtemp(join(tmpdir(), "jarvis-mail-page-"));
-    // The app's own saved copy, over the owner service's encrypted store with a reversible fake seal.
-    const session = { ownerKey: "owner-1", token: "t1" };
-    const files = mailboxStore(dir, { isEncryptionAvailable: () => true, encryptString: s => Buffer.from("sealed:" + s), decryptString: b => b.toString().slice(7) }, () => session);
-    const mailbox = (op, i = {}) => op === "begin" ? files.begin() : op === "write" ? files.write(i.lease, i.account, i.name, i.data) : op === "list" ? files.list(i.lease, i.account, i.prefix) : op === "purge" ? files.purge(i.lease, i.account) : files[op](i.lease, i.account, i.name);
-    window.jarvisWindow = { mail: fx.transport, mailbox };
+    window.jarvisWindow = { mail: fx.transport, mailbox: savedCopy(dir) };
     const button = (scope, label) => [...document.querySelectorAll(scope + " button")].find(b => b.textContent.trim().startsWith(label));
     const click = async element => { await act(async () => element.click()); await page.settle(); };
     // A narrow page keeps the folders behind a button.

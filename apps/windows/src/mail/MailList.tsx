@@ -69,7 +69,8 @@ export function MailList({ state, name, cursor, bulk, boxRef, slotFor, onOpen, o
           const open = state.openId === thread.threadId;
           const title = plain(thread.subject) || "(no subject)";
           const tab = stop === thread.threadId ? 0 : -1;
-          return <div key={thread.threadId} className="jv-mail-item" role="listitem">
+          // Two drafts can answer one conversation, so a Drafts row is told apart by its draft.
+          return <div key={thread.draftId ?? thread.threadId} className="jv-mail-item" role="listitem">
             <div id={"mail-row-" + thread.threadId}
               className={"jv-mail-row" + (open ? " is-open" : "") + (thread.unread ? " is-unread" : "") + (cursor === thread.threadId ? " is-cursor" : "")}
               draggable onDragStart={event => { const ids = onDrag(thread); event.dataTransfer.setData(dragType, JSON.stringify(ids)); event.dataTransfer.effectAllowed = "move"; event.currentTarget.setAttribute("data-dragging", ""); }}

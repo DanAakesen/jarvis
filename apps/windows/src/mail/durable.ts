@@ -166,6 +166,14 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const row = box.row(id);
     box.eachView(v => {
       const at = v.ids.indexOf(id);
+      // The Drafts list is asked again; only a conversation with no draft left is taken out here.
+      if (v.query.folder === "drafts") {
+        const drafted = !!row && row.t.labelIds.includes("DRAFT");
+        if (!drafted && at < 0) return;
+        if (!drafted) dropOwn(v, t => t.threadId === id);
+        v.dirty = true;
+        return;
+      }
       if (!row) { if (at >= 0) v.ids.splice(at, 1); return; }
       if (!derivable(v.query)) { if (at >= 0) v.dirty = true; return; }
       if (at >= 0) v.ids.splice(at, 1);
@@ -177,6 +185,12 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     box.viewsChanged();
   }
   const markViews = (box: Box, id: string) => { box.eachView(v => { if (v.ids.includes(id)) v.dirty = true; }); box.viewsChanged(); };
+  const dropOwn = (v: View, gone: (t: Thread) => boolean) => { if (!v.own) return; v.own = v.own.filter(t => !gone(t)); v.ids = v.own.map(t => t.threadId); };
+  /** A draft was written, sent or removed: the Drafts list is asked again, and a draft known to be gone leaves it at once. */
+  function draftsOutdated(box: Box, gone?: string) {
+    box.eachView(v => { if (v.query.folder !== "drafts") return; if (gone) dropOwn(v, t => t.draftId === gone); v.dirty = true; });
+    box.viewsChanged();
+  }
 
   /** A rule list built from every conversation kept: complete once the full sync is done. */
   function build(box: Box, q: ThreadsQuery): View {
@@ -195,9 +209,15 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           const since = box.mark(), epoch = box.meta.epoch, cursor = v.next!;
           const p = await ask(a, () => rThreads(a, box, { ...v.query, cursor, limit }));
           if (!live(box, epoch)) throw unavailable();
-          if (p.items.every(isThread)) for (const t of p.items) box.put(t, since, searching(v.query) ? undefined : folderKey(v.query));
-          const seen = new Set(v.ids);
-          for (const t of p.items) if (box.row(t.threadId) && !seen.has(t.threadId)) v.ids.push(t.threadId);
+          if (v.own) {
+            const held = new Set(v.own.map(t => t.draftId));
+            if (p.items.every(isThread)) v.own.push(...p.items.filter(t => !held.has(t.draftId)));
+            v.ids = v.own.map(t => t.threadId);
+          } else {
+            if (p.items.every(isThread)) for (const t of p.items) box.put(t, since, searching(v.query) ? undefined : folderKey(v.query));
+            const seen = new Set(v.ids);
+            for (const t of p.items) if (box.row(t.threadId) && !seen.has(t.threadId)) v.ids.push(t.threadId);
+          }
           v.next = p.nextCursor === cursor ? null : p.nextCursor;
           if (p.complete === false) v.complete = false;
           if (p.stale) v.behind = true;
@@ -215,7 +235,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       catch (error) { if (offset >= v.ids.length || !soft(error)) throw error; }
     }
     const ids = v.ids.slice(offset, offset + limit);
-    const items = ids.map(id => { const row = box.row(id); return row && scoped(row, v.query); }).filter((t): t is Thread => !!t);
+    const items = v.own ? v.own.slice(offset, offset + limit) : ids.map(id => { const row = box.row(id); return row && scoped(row, v.query); }).filter((t): t is Thread => !!t);
     const end = offset + ids.length;
     // Only a list the mirror (or a local search) vouched for says how complete it is; the direct service says nothing and neither do we.
     const says = box.meta.source === "mirror" || v.complete !== undefined;
@@ -232,11 +252,13 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const p = await ask(a, () => rThreads(a, box, { ...key(q), limit: Math.max(limit, 30) }));
     if (!p.items.every(isThread)) return p;
     if (!live(box, epoch)) throw unavailable();
-    for (const t of p.items) box.put(t, since, searching(q) ? undefined : folderKey(q));
-    const ids = p.items.map(t => t.threadId).filter(id => box.row(id));
+    // The provider's drafts name their conversation's id, so they are the list's own rows and leave the conversation's as it is.
+    const own = q.folder === "drafts" ? p.items : null;
+    if (!own) for (const t of p.items) box.put(t, since, searching(q) ? undefined : folderKey(q));
+    const ids = p.items.map(t => t.threadId).filter(id => own || box.row(id));
     // The position comes from a list snapshot only, so it never runs ahead of the rows kept.
     if (!box.meta.syncCursor && p.syncCursor && !searching(q)) { box.meta.syncCursor = p.syncCursor; a.lost = false; box.save(); }
-    const view: View = { query: key(q), ids, next: p.nextCursor, at: now() };
+    const view: View = { query: key(q), ids, next: p.nextCursor, at: now(), ...(own ? { own } : {}) };
     if (box.meta.source === "mirror") { view.complete = p.complete === true; view.unsupported = p.unsupported ?? []; if (p.stale) view.behind = true; }
     box.setView(viewKey(q), view);
     a.hot.delete(q.folder);
@@ -279,10 +301,11 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   /** The service cannot be asked: the words are looked for in what is kept (subject, sender, snippet). It never claims to be exhaustive. */
   function search(box: Box, q: ThreadsQuery): View {
     const { unread, rest } = splitUnread(q.q);
-    const within = box.rows().filter(r => (q.folder === "trash" || q.folder === "spam" || /\bin:anywhere\b/.test(rest) || shows(r, { ...q, q: undefined })) && (!unread || scoped(r, q).unread)).map(r => scoped(r, q));
+    const drafts = q.folder === "drafts" ? box.view(viewKey({ folder: "drafts" }))?.own ?? [] : null;
+    const within = drafts ?? box.rows().filter(r => (q.folder === "trash" || q.folder === "spam" || /\bin:anywhere\b/.test(rest) || shows(r, { ...q, q: undefined })) && (!unread || scoped(r, q).unread)).map(r => scoped(r, q));
     const found = localSearch(within, rest.replace(/\bin:anywhere\b/g, "").trim());
     const ids = found.threads.sort(byRecent).map(t => t.threadId);
-    return { query: key(q), ids, next: null, at: now(), complete: false, unsupported: found.unsupported };
+    return { query: key(q), ids, ...(drafts ? { own: found.threads } : {}), next: null, at: now(), complete: false, unsupported: found.unsupported };
   }
 
   // ---- Changes
@@ -506,7 +529,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         const refresh: string[] = [], later: string[] = [];
         for (const r of results) {
           if ((r.status === "applied" || r.status === "unchanged") && !r.messageId) {
-            if (box.acted(r.threadId, action, labelId, r.revision)) follow(box, r.threadId);
+            if (box.acted(r.threadId, action, labelId, r.revision)) follow(box, r.threadId); else markViews(box, r.threadId);
             // Today's service says nothing of the new revision; the next action on this conversation needs it.
             if (!r.revision) later.push(r.threadId);
           } else {
@@ -524,7 +547,10 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         const box = await mine();
         if (!box) return inner.getDraft(id);
         try { const d = await ask(a, () => inner.getDraft(id)); await attempt(() => box.putDraft(d)); return d; }
-        catch (error) { const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error; }
+        catch (error) {
+          if (error instanceof MailError && error.code === "not-found") { await attempt(() => box.dropDraft(id)); draftsOutdated(box, id); }
+          const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error;
+        }
       },
       async createDraft(input, k, options) {
         const d = await inner.createDraft(input, k);
@@ -604,12 +630,12 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     }) };
   }
   async function stale(a: Acct) { invalidateLabels(a, await boxOf(a)); }
-  async function keep(a: Acct, d: Draft) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d)); a.hot.add("drafts"); } }
+  async function keep(a: Acct, d: Draft) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d)); draftsOutdated(box); } }
   async function gone(a: Acct, id: string, sent = false) {
     const box = await boxOf(a);
     if (!box) return;
     await attempt(() => box.dropDraft(id));
-    a.hot.add("drafts"); if (sent) a.hot.add("sent");
+    draftsOutdated(box, id); if (sent) a.hot.add("sent");
   }
 
   // ---- Status: the account the copy belongs to
@@ -715,8 +741,10 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     // A page position the service cannot resume from: this folder is read again from its newest page.
     if (!p) { box.meta.backfill = { ...b, cursor: null, rows: 0 }; box.save(); return { more: true, wait: 1_500 }; }
     if (!p.items.every(isThread)) return { more: false, wait: 60_000 };
-    for (const t of p.items) box.put(t, since, folderKey({ folder: FOLDERS[b.folder] }));
-    const need = p.items.map(t => t.threadId).filter(id => { const r = box.row(id); return !!r && (!r.d || r.d !== r.t.revision || !!r.x); });
+    // A draft row is not its conversation: from this list only conversations nothing else has listed are read.
+    const drafts = FOLDERS[b.folder] === "drafts";
+    if (!drafts) for (const t of p.items) box.put(t, since, folderKey({ folder: FOLDERS[b.folder] }));
+    const need = p.items.map(t => t.threadId).filter(id => { const r = box.row(id); return drafts ? !r : !!r && (!r.d || r.d !== r.t.revision || !!r.x); });
     for (let i = 0; i < need.length; i += tune.concurrency) {
       await Promise.all(need.slice(i, i + tune.concurrency).map(async id => {
         try {

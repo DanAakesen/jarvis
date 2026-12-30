@@ -672,6 +672,19 @@ test("open: a conversation that moved before the mark is checked again, so a mes
   }
 });
 
+test("provider draft ids with a colon go out encoded on every draft route, and no other id may carry one", () => {
+  const account = "a", key = "11111111-2222-4333-8444-555555555555";
+  for (const [draft, sent] of [["s:1234567890123456789", "s%3A1234567890123456789"], ["s:-1234567890123456789", "s%3A-1234567890123456789"]]) {
+    assert.equal(mailRoute("mailDraftGet", { account, id: draft }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailDraftPatch", { account, id: draft, revision: "d1", subject: "x", key }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailDraftDelete", { account, id: draft, revision: "d1", key }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailSend", { account, draftId: draft, revision: "d1", key }).path, "/mail/drafts/" + sent + "/send");
+    assert.equal(mailRoute("mailSendLookup", { account, draftId: draft, revision: "d1" }).path, "/mail/sends?draftId=" + sent + "&revision=d1");
+  }
+  for (const bad of ["s:", "s:../x", "s:1/2", "s:1%2F2", "a:1", "..", "s:-"]) assert.throws(() => mailRoute("mailDraftGet", { account, id: bad }), undefined, bad);
+  assert.throws(() => mailRoute("mailDetail", { account, threadId: "s:1" }));
+});
+
 test("open: from Archive, an unread Sent or Draft message beside a read archived one writes nothing; an unread archived one is marked once", async () => {
   for (const [first, sibling, marks] of [[[], ["SENT", "UNREAD"], false], [[], ["DRAFT", "UNREAD"], false], [["UNREAD"], ["SENT", "UNREAD"], true]]) {
     const r = openRig(), { fx, store, sent } = r;
