@@ -5,7 +5,7 @@ import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { readWakeLog } from './proactive-wake-log.js';
-import { databaseReadRequest } from './wake-retry.js';
+import { cancellable, databaseReadRequest } from './wake-retry.js';
 import {
   briefingSlotAliases,
   copenhagenDayStart,
@@ -312,17 +312,6 @@ export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard):
     AND (feedback = @expectedFeedback OR (feedback IS NULL AND @expectedFeedback IS NULL))
     AND title = @expectedTitle AND body = @expectedBody AND urgency = @expectedUrgency
     AND (due_at = @expectedDue OR (due_at IS NULL AND @expectedDue IS NULL))`;
-}
-
-/** A read that leaves the queue for a connection, or the server, once `signal` aborts. */
-async function cancellable<T>(request: sql.Request, signal: AbortSignal | undefined,
-  run: (request: sql.Request) => Promise<T>): Promise<T> {
-  if (!signal) return run(request);
-  signal.throwIfAborted();
-  const cancel = () => { request.cancel(); };
-  signal.addEventListener('abort', cancel, { once: true });
-  try { return await run(request); }
-  finally { signal.removeEventListener('abort', cancel); }
 }
 
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {

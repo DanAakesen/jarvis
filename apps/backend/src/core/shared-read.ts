@@ -15,7 +15,8 @@ function settledWithin(earlier: Promise<void>, ms: number, signal: AbortSignal):
 /**
  * Concurrent callers share a read, but only one that starts after they asked, so nothing written before a call is missed and
  * nothing is kept once the read settles. While a read runs, later callers wait together for the next one; a read slower than
- * `patienceMs` is not waited for. A read is cancelled once every caller waiting for it has given up.
+ * `patienceMs` is not waited for. A read's signal aborts once every caller waiting for it has given up, and when it settles,
+ * so work it started side by side and left behind, as after one part failed, is cancelled too.
  */
 export function sharedRead<T>(read: (signal: AbortSignal) => Promise<T>, patienceMs: number) {
   type Batch = { result: Promise<T>; readonly stop: AbortController; callers: number };
@@ -42,7 +43,9 @@ export function sharedRead<T>(read: (signal: AbortSignal) => Promise<T>, patienc
       batch = { stop: new AbortController(), callers: 0 } as Batch;
       next = batch;
       batch.result = start(batch, running);
-      batch.result.catch(() => undefined);
+      const { stop } = batch;
+      // No caller keeps a deadline for leftover work once it has this answer or error.
+      batch.result.then(() => stop.abort(), error => stop.abort(error));
     }
     batch.callers += 1;
     if (!signal) return structuredClone(await batch.result);

@@ -4,41 +4,31 @@ import { createMemoryPiSituationStore, createPiSituationService, PI_SITUATION_SC
 import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createNowFeedStore } from './now-feed-store.js';
 import { createPiSituationStore } from './pi-situation-store.js';
-import { createProactiveStore } from './proactive-store.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
 type Row = Record<string, unknown>;
 
-/** A pool that answers each query when the test says so; a cancelled request leaves the queue. */
+/** A pool that answers each query when the test says so. Queueing and cancellation are covered in `saturated-pool.test.ts`. */
 function fakePool() {
   const queue: { statement: string; answer(recordsets: Row[][]): void }[] = [];
   const statements: string[] = [];
-  let cancelled = 0;
   const pool = {
     request() {
-      let fail: (error: Error) => void = () => {};
-      let entry: (typeof queue)[number] | undefined;
       const request = {
         input: () => request,
-        query: (statement: string) => new Promise((resolve, reject) => {
+        query: (statement: string) => new Promise(resolve => {
           statements.push(statement);
-          fail = reject;
-          entry = { statement, answer: recordsets => {
-            queue.splice(queue.indexOf(entry!), 1);
+          const entry = { statement, answer: (recordsets: Row[][]) => {
+            queue.splice(queue.indexOf(entry), 1);
             resolve({ recordset: recordsets[0] ?? [], recordsets });
           } };
           queue.push(entry);
         }),
-        cancel: () => {
-          cancelled += 1;
-          if (entry) queue.splice(queue.indexOf(entry), 1);
-          fail(new Error('Canceled.'));
-        },
       };
       return request;
     },
   } as unknown as sql.ConnectionPool;
-  return { pool, queue, statements, cancelled: () => cancelled };
+  return { pool, queue, statements };
 }
 
 describe('reads that share the database pool', () => {
@@ -63,18 +53,6 @@ describe('reads that share the database pool', () => {
     for (const feed of feeds) expect(feed.items.map(i => i.id)).toEqual(['2']);
     expect(feeds[0]).not.toBe(feeds[1]);
     expect(db.statements).toHaveLength(4);
-  });
-
-  it('takes a settings or source read out of the queue once its caller has given up', async () => {
-    const db = fakePool();
-    const store = createProactiveStore(db.pool, owner);
-    const caller = new AbortController();
-    const reads = [store.settings.read(caller.signal), store.sources.list(caller.signal)];
-    await vi.waitFor(() => expect(db.queue).toHaveLength(2));
-    caller.abort();
-    await Promise.all(reads.map(read => expect(read).rejects.toThrow('Canceled.')));
-    expect(db.queue).toEqual([]);
-    expect(db.cancelled()).toBe(2);
   });
 
   it('reads a PI view in one query without update locks', async () => {

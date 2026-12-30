@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { deploymentFailureTitle } from '../alerts.js';
 import { pcOfflineAlertTitle } from './pc-status-store.js';
-import { databaseReadRequest } from './wake-retry.js';
+import { cancellable, databaseReadRequest } from './wake-retry.js';
 import { sharedRead } from '../core/shared-read.js';
 import { admitNotification, notificationExpiryDays, type RecentNotification } from '../core/notification-policy.js';
 import type { NowFeedSnapshot, NowFeedStore, NowRunningTask, NowActivityItem } from '../core/now.js';
@@ -59,21 +59,26 @@ const visibleActivityCte = `WITH attention AS (
               (kind <> N'success' AND at > DATEADD(day, -${notificationExpiryDays}, SYSUTCDATETIME())))
         )`;
 
-export function createNowFeedStore(pool: sql.ConnectionPool, onNotificationCreated: () => void = () => {}): NowFeedStore {
+// Above the slowest polls seen under load and below the 25 s the Windows app waits.
+const readDeadlineMs = 20_000;
+
+export function createNowFeedStore(pool: sql.ConnectionPool, onNotificationCreated: () => void = () => {},
+  deadlineMs = readDeadlineMs): NowFeedStore {
   // Every surface polls the feed, often at once. Concurrent reads share one that starts after each of them asked, so a
-  // dismissal or new item written before a request is in its answer. A read still running after 5 s is not waited for.
-  const readFeed = sharedRead(async (): Promise<NowFeedSnapshot> => {
-    const running = await databaseReadRequest(pool).query<RunningTaskRow>(`SELECT TOP (100)
+  // dismissal or new item written before a request is in its answer. A read still running after 5 s is not waited for,
+  // and one nobody waits for any more is cancelled.
+  const readFeed = sharedRead(async (signal): Promise<NowFeedSnapshot> => {
+    const running = await cancellable(databaseReadRequest(pool), signal, request => request.query<RunningTaskRow>(`SELECT TOP (100)
       CAST(t.id AS varchar(19)) AS id, t.title, p.name AS project, t.agent,
       COALESCE(NULLIF(t.activity, N''), N'Running') AS activity,
       COALESCE(t.started_at, t.created_at) AS startedAt
       FROM dbo.tasks AS t
       INNER JOIN dbo.projects AS p ON p.id = t.project_id
       WHERE t.state = N'Running'
-      ORDER BY COALESCE(t.started_at, t.created_at) DESC, t.id DESC;`);
-    const items = await databaseReadRequest(pool).query<ActivityRow>(`${visibleActivityCte}
+      ORDER BY COALESCE(t.started_at, t.created_at) DESC, t.id DESC;`));
+    const items = await cancellable(databaseReadRequest(pool), signal, request => request.query<ActivityRow>(`${visibleActivityCte}
       SELECT TOP (100) CAST(id AS varchar(19)) AS id, category, title, link, at
-      FROM visible ORDER BY visible.at DESC, visible.id DESC;`);
+      FROM visible ORDER BY visible.at DESC, visible.id DESC;`));
 
     return {
       running: running.recordset.map((task) => ({ ...task, startedAt: iso(task.startedAt) })),
@@ -82,7 +87,7 @@ export function createNowFeedStore(pool: sql.ConnectionPool, onNotificationCreat
     };
   }, 5_000);
   return {
-    read: () => readFeed(),
+    read: () => readFeed(AbortSignal.timeout(deadlineMs)),
 
     async dismiss(id: string): Promise<boolean> {
       const { recordset } = await pool.request()

@@ -1050,6 +1050,48 @@ describe('observed source text', () => {
     expect(await service.resolve(card!, signal)).toBe('stale');
   });
 
+  const figureCard = (headline: string, body: string, highlight: string, key: string) => ({ headline, body,
+    highlights: [highlight], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+    refIds: [healthRef(key)] });
+
+  it('lets a Health reread replace the earlier figures, so a removed one cannot support a card', async () => {
+    const f = await quietDay('');
+    let removed = false;
+    // A card about today's figures makes publication read them twice: the day first, then with the weekly changes.
+    const service = f.create(f.situation,
+      async (_signal, { changes }) => removed && changes ? { ...today, mealsLogged: 0 } : today);
+    const first = await service.plan(signal);
+    if (first.kind !== 'run') throw new Error('expected a run');
+    expect(first.assessment.stage({ items: [figureCard('A walk would help', 'Steps are behind today.', 'walk', 'steps')] }))
+      .toBe(true);
+    await first.assessment.publish(signal);
+    await service.refresh(signal);
+    const second = await service.plan(signal);
+    if (second.kind !== 'run') throw new Error('expected a run');
+    expect(second.assessment.stage({ items: [figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories')] }))
+      .toBe(true);
+    removed = true;
+    expect(await second.assessment.publish(signal)).toBe('superseded');
+    expect((await service.read(signal)).items.map(i => i.headline)).toEqual(['A walk would help']);
+  });
+
+  it('does not show a card that expires while Health is being read', async () => {
+    const f = await quietDay('');
+    let delayed = false;
+    const service = f.create(f.situation, async () => {
+      if (delayed) f.set('2026-07-14T19:00:01Z');
+      return today;
+    });
+    const plan = await service.plan(signal);
+    if (plan.kind !== 'run') throw new Error('expected a run');
+    expect(plan.assessment.stage({ items: [figureCard('Room for a solid dinner', '662 calories are left.', 'dinner', 'calories')] }))
+      .toBe(true);
+    await plan.assessment.publish(signal);
+    expect((await service.read(signal)).items).toHaveLength(1);
+    delayed = true;
+    expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
+  });
+
   it('takes today\'s figures from the Health progress day read, leaving missing ones out', () => {
     const progress: HomeHealthProgress = {
       today: '2026-07-14',

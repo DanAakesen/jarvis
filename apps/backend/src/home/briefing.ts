@@ -448,6 +448,8 @@ export function createHomeBriefing(options: Options) {
       if (!healthRead || (changes && healthRead === 'day')) {
         const figures = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
         healthFailed = figures === null;
+        // A reread replaces the earlier figures, so one it no longer gives supports nothing.
+        health.clear();
         for (const figure of figures ?? []) health.set(figure.refId, figure);
         healthRead = changes ? 'all' : 'day';
       }
@@ -456,7 +458,8 @@ export function createHomeBriefing(options: Options) {
     const citing = state.entries.filter(citesToday);
     if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
-      const stamps = stampsFor(view, settings, entry, at, health, healthFailed ? entry.stamps : undefined);
+      // Judged at the time of use: a Health read or a wait can outlast a card.
+      const stamps = stampsFor(view, settings, entry, now().getTime(), health, healthFailed ? entry.stamps : undefined);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -691,9 +694,11 @@ export function createHomeBriefing(options: Options) {
           if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
           if (cards.length && !cards.some(latest.valid)) return 'superseded';
+          // Judged again after every read, so a card that expired or lost its figure meanwhile is not carried over.
+          const shown = latest.entries.filter(latest.valid);
           const replacements = slots.map(({ entry }) => {
             if (!entry || !latest.valid(entry)) return undefined;
-            const prior = latest.entries.find(e => identity(e) === identity(entry));
+            const prior = shown.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
             const same = prior.item.headline === entry.item.headline && unmarked(prior.item.body) === unmarked(entry.item.body) &&
               digest(prior.item.highlights) === digest(entry.item.highlights);
@@ -704,10 +709,10 @@ export function createHomeBriefing(options: Options) {
           const fresh = replacements.flatMap(entry => entry ?? []);
           // A failed replacement keeps the current card for its subject, in the same place in the ranking, unless that card
           // quotes what was read since.
-          const ranked = slots.flatMap(({ ref }, i) => replacements[i] ?? latest.entries.filter(old => old.refIds[0] === ref &&
+          const ranked = slots.flatMap(({ ref }, i) => replacements[i] ?? shown.filter(old => old.refIds[0] === ref &&
             !quoted(old) && !fresh.some(e => e.item.id === old.item.id || e.refIds[0] === ref || sameCard(e, old))));
           // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
-          const entries = !slots.length ? latest.entries : [...new Set(ranked)].slice(0, 7);
+          const entries = !slots.length ? shown : [...new Set(ranked)].slice(0, 7);
           try {
             const kept: Document = { ...latest.state };
             delete kept.closed;
@@ -820,12 +825,12 @@ export function createHomeBriefing(options: Options) {
   /** Read-only state for the status endpoint. Never calls a model. */
   async function inspect(signal: AbortSignal): Promise<BriefingInspection> {
     const settings = await options.settings(signal);
-    const at = now().getTime();
     const row = await store.read(signal);
     const state = row?.state;
     const blocked = !settings || !Object.values(settings.sources).some(Boolean) ? 'unavailable' as const
       : settings.paused ? 'paused' as const : undefined;
     const snap = blocked ? undefined : await snapshot(signal);
+    const at = now().getTime();
     const live = snap ? snap.entries.length : (state?.entries.filter(e => Date.parse(e.item.expiresAt) > at).length ?? 0);
     const assessment = !state || state.generatedAt === null ? 'never' as const
       : live ? 'ready' as const
