@@ -9,7 +9,7 @@ import { createHub } from "../src/mail/hub.ts";
 import { createComposer, draftUnreadable } from "../src/mail/compose.ts";
 import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
-import { parseAddresses, isEmail, size, decodeEntities, emptyWords, htmlToText, textToHtml, spellOutLinks } from "../src/mail/format.ts";
+import { parseAddresses, isEmail, size, decodeEntities, emptyWords, htmlToText, textToHtml, spellOutLinks, quoteAt, quoteAtHtml } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
 import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
@@ -2451,7 +2451,7 @@ const phoneQuotes = {
   "Gmail in Danish": "<div><div>Den tors. 30. dec. 2026 kl. 10.00 skrev Anna &lt;anna@example.test&gt;:<br></div><blockquote><div>Ordre " + orderUrl + "</div></blockquote></div>",
   Outlook: "<hr><div><b>From:</b> Anna<br><b>Sent:</b> Thursday<br><b>To:</b> Dan</div><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div>",
 };
-async function phoneReply(quote) {
+async function phoneReply(quote, written = "<div>My own words.</div><div>I hope this finds you well.</div><br>") {
   const r = rig(), sent = [];
   const transport = async (operation, input) => { if (operation === "mailDraftPatch") sent.push(input); return r.fx.transport(operation, input); };
   const adapter = createAdapter(transport, () => r.fx.accountId);
@@ -2459,7 +2459,7 @@ async function phoneReply(quote) {
   const m = r.fx.thread("t03").messages.at(-1);
   const source = { threadId: "t03", messageId: m.messageId, revision: m.revision };
   const id = (await ready(composer, "reply", source)).draftId;
-  const html = "<div>My own words.</div><div>I hope this finds you well.</div><br>" + quote;
+  const html = written + quote;
   Object.assign(r.fx.state.drafts.get(id), { html, text: htmlToText(html) });
   await composer.open(id);
   const saved = async () => { await composer.flush(); assert.equal(composer.state.saveError, ""); return sent.at(-1); };
@@ -2489,8 +2489,71 @@ for (const [app, quote] of Object.entries(phoneQuotes)) test("a phone reply from
   assert.deepEqual([(await saved()).html, composer.state.fields.text], [html, htmlToText(html)]);
 });
 
+test("Use alternative and Shorten never keep an own \"On …\" or \"Den …\" line that sits above the real attribution", async () => {
+  for (const [mine, theirs] of [["On Monday I can pay 500 kr.", "On Tue, Anna wrote:"], ["Den mandag kan jeg betale 500 kr.", "Den 2. jun. skrev Anna:"]]) {
+    for (const gap of ["<div><br></div>", ""]) {
+      const quote = "<div>" + theirs + "</div><blockquote><div>Can you pay?</div></blockquote>";
+      const { composer, source, html, saved } = await phoneReply(quote, "<div>I hope this finds you well.</div><div>" + mine + "</div>" + gap);
+      await composer.suggest(source);
+      composer.useAlternative();
+      let patch = await saved();
+      assert.ok(!patch.html.includes(mine) && !patch.text.includes(mine), "the old commitment is replaced: " + mine + gap);
+      assert.ok(patch.html.endsWith(quote) && patch.text.endsWith(htmlToText(quote)), theirs + gap);
+      composer.undoRewrite();
+      assert.equal((await saved()).html, html);
+      composer.shorten();
+      composer.applyShorten();
+      patch = await saved();
+      assert.ok(patch.html.includes(mine) && patch.html.endsWith(quote), "Shorten keeps what carries a fact");
+      composer.undoRewrite();
+      assert.equal((await saved()).html, html);
+    }
+  }
+});
+
+test("the quoted original starts at its own attribution, wrapped or not, in plain and formatted text", () => {
+  const cases = [
+    [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:", "> Can you pay?"], 2],
+    [["On Monday I can pay 500 kr.", "On Tue, Anna wrote:", "> Can you pay?"], 1],
+    [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:"], 2],
+    [["Den mandag kan jeg betale 500 kr.", "Den 2. jun. skrev Anna:", "> Kan du betale?"], 1],
+    [["On Monday I wrote:", "I will pay 500 kr.", "", "On Tue, Anna wrote:", "> Hi"], 3],
+    [["Fine.", "", "On Mon, Jun 1, 2026 at 10:00 AM Anna Andersen <", "anna@example.test> wrote:", "", "> Hi"], 2],
+    [["Fine.", "On Mon, 1 Jun 2026 at 10:00, Anna Andersen", "wrote:", "> Hi"], 1],
+    [["Fine.", "", "On Mon, 1 Jun 2026 at 10:00, Anna M.", "Andersen <anna@example.test> wrote:", "> Hi"], 2],
+    [["Fint.", "", "Den man. 1. jun. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:", "> Hej"], 2],
+    [["OK.", "", "On Tue, Anna wrote:", "> On Mon, Dan wrote:", "> > Hi"], 2],
+    [["OK.", "", "> On Tue, Anna wrote:", "> Hi"], 2],
+  ];
+  for (const [lines, start] of cases) {
+    const text = lines.join("\n");
+    assert.equal(quoteAt(text), lines.slice(0, start).join("\n").length + 1, text);
+    const rich = lines.map(line => textToHtml(line.replace(/^(> )+/, "")));
+    const marked = lines.findIndex(line => line.startsWith(">"));
+    if (marked >= 0) rich.splice(marked, rich.length - marked, "<blockquote>" + rich.slice(marked).join("") + "</blockquote>");
+    const html = rich.join("");
+    assert.equal(htmlToText(html.slice(quoteAtHtml(html))), htmlToText(rich.slice(start).join("")), html);
+    const flat = textToHtml(text);
+    assert.equal(htmlToText(flat.slice(quoteAtHtml(flat))), lines.slice(start).join("\n"), flat);
+  }
+});
+
 test("a user-added link's address is written out, so the service never refuses it or loses it", () => {
+  const url = "https://example.test/A2", link = '<a href="' + url + '">' + url + "</a>";
   for (const [html, text] of [
+    ['<div><a href="https://example.test/?code=a2">https://example.test/?code=A2</a></div>', "https://example.test/?code=A2 (https://example.test/?code=a2)"],
+    ['<div><a href="https://example.test/a2">example.test/A2</a></div>', "example.test/A2 (https://example.test/a2)"],
+    ['<div><a href="https://example.test/#a">https://example.test/#A</a></div>', "https://example.test/#A (https://example.test/#a)"],
+    ['<div><a href="mailto:Anna@example.test">anna@example.test</a></div>', "anna@example.test (Anna@example.test)"],
+    ["<div>" + link + "-old</div>", url + " -old"],
+    ["<div>" + link + "<b>?x=1</b></div>", url + " ?x=1"],
+    ["<div>ref=" + link + ".</div>", "ref= " + url + "."],
+    ["<div>(" + link + ").</div>", "(" + url + ")."],
+    ["<div>" + link + link + "</div>", url + " " + url],
+    ["<div>x" + link + "</div><div>-old</div>", "x " + url + "\n-old"],
+    ['<div><a href="' + url + '">see ' + url + "</a>-old</div>", "see " + url + " -old"],
+    ['<div><a href="' + url + '">Read</a>' + url + "</div>", "Read " + url],
+    ['<div><a href="' + url + '">here</a>-old</div>', "here (" + url + ") -old"],
     ['<div>Read the <a href="https://example.test/a-b">quote</a> today.</div>', "Read the quote (https://example.test/a-b) today."],
     ['<div><a href="https://example.test/?a=1&amp;b=2"><b>here</b></a></div>', "here (https://example.test/?a=1&b=2)"],
     ['<div>Jar<a href="https://example.test/x">vis</a>bar</div>', "Jarvis (https://example.test/x) bar"],

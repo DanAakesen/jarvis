@@ -130,10 +130,13 @@ const blocks = new Set("address article aside blockquote br caption center dd de
 // A comment, an element whose content is never read, or one tag (a ">" inside a quoted attribute stays in it).
 const markup = /<!--[\s\S]*?(?:-->|$)|<(head|title|script|style|template|noscript|svg|math|object|iframe|audio|video|canvas|textarea|select|button)\b(?:"[^"]*"|'[^']*'|[^'">])*(?<!\/)>[\s\S]*?(?:<\/\1\s*>|$)|<(\/?)([a-z][^\s/>]*)(?:"[^"]*"|'[^']*'|[^'">])*>|<![^>]*>/gi;
 
+/** A line of words, and whether a paragraph starts with it. */
+type Line = { words: string; gap: boolean };
+
 /** The words of a draft's HTML, and each line of them with where its markup begins. */
 function reading(html: string) {
-  let text = "", line = "", at = -1, open = -1, last = 0;
-  const lines: { words: string; at: number }[] = [];
+  let text = "", line = "", at = -1, open = -1, last = 0, gap = false;
+  const lines: (Line & { at: number })[] = [];
   const write = (to: number) => {
     const words = decodeEntities(html.slice(last, to)).replace(/\u00a0/g, " ");
     if (at < 0 && words.trim()) at = open < 0 ? last : open;
@@ -141,8 +144,8 @@ function reading(html: string) {
   };
   const end = () => {
     if (!line.trim()) return;
-    lines.push({ words: line.replace(/\s+/g, " ").trim(), at });
-    line = ""; at = open = -1;
+    lines.push({ words: line.replace(/\s+/g, " ").trim(), at, gap });
+    line = ""; at = open = -1; gap = false;
   };
   for (const match of html.matchAll(markup)) {
     write(match.index);
@@ -150,59 +153,108 @@ function reading(html: string) {
     const tag = match[3]?.toLowerCase(), closing = match[2] === "/";
     if (!tag) continue;
     if (blocks.has(tag)) {
+      const blank = !line.trim();
       end();
+      // A single break or a new div may wrap a line; an empty line or another block starts a paragraph.
+      if (tag === "br" ? blank : tag !== "div") gap = true;
       if (tag === "br" || (text && !text.endsWith("\n"))) text += "\n";
     }
     if (closing) { if (!line.trim()) open = -1; }
     else if (open < 0 && tag !== "br") open = match.index;
   }
   write(html.length); end();
-  return { text: text.trim(), lines };
+  return { raw: text, text: text.trim(), lines };
 }
 export const htmlToText = (html: string) => reading(html).text;
 
 /** Whether writing `word` as plain text leads where `href` leads. */
 function leadsTo(href: string, word: string) {
   const shown = word.replace(/^[(<[{"']+/, "").replace(/[)>\]}"'.,;:!?]+$/, "");
-  if (/^(?:mailto|tel):/i.test(href)) return shown.toLowerCase() === href.slice(href.indexOf(":") + 1).toLowerCase();
+  // Of an email address only the domain may differ in case.
+  const folded = (value: string) => value.replace(/@[^@]*$/, domain => domain.toLowerCase());
+  if (/^(?:mailto|tel):/i.test(href)) return folded(shown) === folded(href.slice(href.indexOf(":") + 1));
   // An address written without a scheme is read as http.
   try { return new URL(/^https?:\/\//i.test(shown) ? shown : "http://" + shown).href === new URL(href).href; } catch { return false; }
 }
 
-const inline = "(?:<\\/?(?:a|b|strong|i|em|u|s|strike|del|ins|span|font|small|sub|sup|code)\\b[^>]*>)*";
-const joinsBefore = new RegExp("[\\p{L}\\p{N}]" + inline + "$", "u"), joinsAfter = new RegExp("^" + inline + "[\\p{L}\\p{N}]", "u");
+/** Whether `words` are a web address with only its scheme left out. */
+function abbreviates(href: string, words: string) {
+  const scheme = /^https?:/i.exec(href)?.[0];
+  try { return !!scheme && new URL(scheme + "//" + words).href === new URL(href).href; } catch { return false; }
+}
+
+// As the service reads it: an address stands alone only after a space or opening bracket, and before closing punctuation and a space.
+const openBefore = /(?:^|\s)[(<[{"']*$/, closedAfter = /^[)>\]}"'.,;:!?]*(?:\s|$)/;
+
+/** One link as plain words, its destination readable in or beside them, with nothing run into the address. */
+function spelled(link: string, attributes: string, inner: string, before: string, rest: string) {
+  const found = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attributes);
+  const href = found ? decodeEntities(found[1] ?? found[2]!).trim() : "";
+  if (!href || href.startsWith("#")) return link;
+  const address = /^(?:mailto:[^?#]*|tel:.*)$/i.test(href) ? href.slice(href.indexOf(":") + 1) : href;
+  // The words around, as they read. The "x" stands for the link, so a block's edge beside it still breaks the line.
+  const left = reading(before + "x").raw.slice(0, -1), right = reading("x" + rest).raw.slice(1);
+  const open = openBefore.test(left) ? "" : " ", close = closedAfter.test(right) ? "" : " ";
+  const words = htmlToText(inner), parts = words.split(/\s+/);
+  if (parts.length === 1 && leadsTo(href, words)) return open + inner + close;
+  if (abbreviates(href, words)) return open + escape(address) + close;
+  if (parts.some(part => leadsTo(href, part))) return (leadsTo(href, parts[0]!) ? open : "") + inner + (leadsTo(href, parts.at(-1)!) ? close : "");
+  if (leadsTo(href, right.trim().split(/\s+/)[0]!)) return inner + (/^\s/.test(right) ? "" : " ");
+  if (!words) return inner + open + escape(address) + close;
+  // The brackets hold the address; only something run on after them needs a space.
+  return inner + " (" + escape(address) + ")" + (/^(?:[\s)\]}>"'.,;:!?]|$)/.test(right) ? "" : " ");
+}
 
 /**
  * The service saves a draft's words and tags, never a link's address, and refuses a link whose words are not its address. So each link
- * is written as plain words with its destination readable beside or instead of them.
+ * is written as plain words that still say exactly where it led.
  */
 export function spellOutLinks(html: string) {
-  return html.replace(/<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi, (link: string, attributes: string, inner: string, at: number) => {
-    const found = /\shref\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attributes);
-    const href = found ? decodeEntities(found[1] ?? found[2]!).trim() : "";
-    if (!href || href.startsWith("#")) return link;
-    const address = /^(?:mailto:[^?#]*|tel:.*)$/i.test(href) ? href.slice(href.indexOf(":") + 1) : href;
-    const bare = (value: string) => value.replace(/^(?:https?:\/\/|mailto:|tel:)/i, "").replace(/\/$/, "").toLowerCase();
-    const before = html.slice(0, at), rest = html.slice(at + link.length);
-    const alone = (value: string) => (joinsBefore.test(before) ? " " : "") + value + (joinsAfter.test(rest) ? " " : "");
-    const words = htmlToText(inner);
-    if (!/\s/.test(words) && leadsTo(href, words)) return alone(inner);
-    if (words && bare(words) === bare(address)) return alone(escape(address));
-    const after = htmlToText(rest.slice(0, address.length * 2 + 200)).split(/\s+/)[0]!;
-    if (words.split(/\s+/).some(word => leadsTo(href, word)) || leadsTo(href, after)) return inner;
-    if (!words) return inner + alone(escape(address));
-    return inner + " (" + escape(address) + ")" + (joinsAfter.test(rest) ? " " : "");
-  });
+  let out = "", last = 0;
+  for (const match of html.matchAll(/<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>([\s\S]*?)<\/a>/gi)) {
+    out += html.slice(last, match.index);
+    out += spelled(match[0], match[1]!, match[2]!, out, html.slice(last = match.index + match[0].length));
+  }
+  return out + html.slice(last);
 }
 
-// Where quoted history starts: a ">" mark, "On … wrote:" or "Den … skrev …:" (which may wrap once), a forwarded or Outlook header.
-const quoteLine = /^(?:>|On [^\n]{0,200}?(?:\n[^\n]{0,120}?)?\bwrote\s*:[ \t]*$|Den [^\n]{0,200}?(?:\n[^\n]{0,120}?)?\bskrev\b[^\n]*:[ \t]*$|-{2,}[ \t]*(?:Original|Forwarded|Videresendt|Oprindelig)|(?:From|Fra):[^\n]*\n(?:Sent|Sendt|Date|Dato):)/m;
-export const quoteAt = (text: string) => text.search(quoteLine);
+// What opens a quoted original: "On … wrote:" or "Den … skrev …:", a forwarded mark or an Outlook header.
+const replyHeader = /^(?:On\b.*\bwrote\s*:|Den\b.*\bskrev\b.*:)$/;
+const forwardMark = /^-{2,}\s*(?:Original|Forwarded|Videresendt|Oprindelig)/;
+
+/** The line the quoted original starts on, its attribution included, or -1. `quoted` is the first line marked as quoted. */
+function quoteStart(lines: Line[], quoted: number) {
+  const headers: { from: number; to: number; own: boolean }[] = [];
+  lines.forEach(({ words }, from) => {
+    const next = lines[from + 1];
+    if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(next?.words ?? ""))) headers.push({ from, to: from, own: true });
+    else if (replyHeader.test(words)) headers.push({ from, to: from, own: false });
+    // A long attribution may wrap once. A new paragraph, a whole attribution on the next line or a finished sentence
+    // (not a name's initial, and not before the address or "wrote" alone) is no wrap.
+    else if (next && !next.gap && /^(?:On|Den) /.test(words) && (!/[.!?]$/.test(words) || /\s\p{Lu}\.$/u.test(words) || /^(?:<|wrote\b)/.test(next.words)) &&
+      !replyHeader.test(next.words) && replyHeader.test(words + " " + next.words))
+      headers.push({ from, to: from + 1, own: false });
+  });
+  // Above a marked quote only the attribution that ends at it belongs to it; other words are the person's, whatever they say.
+  const found = quoted < 0 ? headers : headers.filter(h => h.own ? h.from < quoted : h.to === quoted - 1);
+  return found[0]?.from ?? quoted;
+}
+
+export function quoteAt(text: string) {
+  const lines: (Line & { at: number })[] = [];
+  let at = 0, gap = false;
+  for (const raw of text.split("\n")) {
+    const words = raw.trim();
+    if (words) lines.push({ words, gap, at });
+    gap = !words;
+    at += raw.length + 1;
+  }
+  return lines[quoteStart(lines, lines.findIndex(l => l.words.startsWith(">")))]?.at ?? -1;
+}
+
 /** Where the quoted history starts in a draft's HTML, attribution included, or -1. */
 export function quoteAtHtml(html: string) {
-  const { lines } = reading(html);
-  const words = lines.map(l => l.words).join("\n"), found = quoteAt(words);
-  const line = found < 0 ? -1 : lines[words.slice(0, found).split("\n").length - 1]!.at;
-  const block = html.search(/<blockquote\b/i);
-  return line < 0 ? block : block < 0 ? line : Math.min(line, block);
+  const { lines } = reading(html), block = html.search(/<blockquote\b/i);
+  const line = lines[quoteStart(lines, lines.findIndex(l => l.words.startsWith(">") || (block >= 0 && l.at >= block)))];
+  return !line ? block : block < 0 ? line.at : Math.min(line.at, block);
 }
