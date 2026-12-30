@@ -2533,6 +2533,52 @@ test("a dated commitment above a wrapped attribution is replaced, twice, through
   }
 });
 
+// Attributions a mail app wrapped at its address, inside the name, before the time or inside the date.
+const wrappedHeaders = [
+  ["Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:"],
+  ["Den tirs. 29. dec. 2026 skrev Anna", "Andersen <anna@example.test>:"],
+  ["Den tirs. 29. dec. 2026", "kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["Den tirs. 29. dec.", "2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026, Anna", "Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026", "at 10:00 Anna Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Anna M.", "Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Dr.", "Anna Andersen <anna@example.test> wrote:"],
+];
+
+test("a wrapped attribution keeps its history, quoted or not, and the commitment above it goes", async () => {
+  const question = "Kan du betale på mandag? https://example.test/A2";
+  for (const [first, second] of wrappedHeaders) {
+    const commitment = first.startsWith("Den") ? "Den 4. januar 2027 overføres 500 kr. som aftalt." : "On Monday 4 January 2027 the 500 kr. will be transferred as agreed.";
+    const header = textToHtml(first + "\n" + second), asked = textToHtml(question);
+    // Marked history straight under the commitment, and unmarked history straight under it or after a blank line.
+    for (const [quote, gap] of [["<blockquote>" + asked + "</blockquote>", ""], [asked, ""], [asked, "<div><br></div>"]]) {
+      for (const plain of [false, true]) {
+        const original = htmlToText(header + asked), at = [first, plain, gap, quote === asked].join(" ");
+        const { composer, source, html, saved } = await phoneReply(header + quote, textToHtml(commitment) + gap, plain);
+        const before = composer.state.fields.text;
+        const replace = async () => {
+          await composer.suggest(source);
+          composer.useAlternative();
+          const patch = await saved();
+          assert.ok(!patch.text.includes("500") && !(patch.html ?? "").includes("500"), "commitment kept: " + at);
+          assert.ok(patch.text.endsWith(original), "history lost: " + at + "\n" + patch.text);
+        };
+        await replace();
+        composer.undoRewrite();
+        const restored = await saved();
+        assert.deepEqual([restored.text, plain ? undefined : restored.html], [before, plain ? undefined : html], at);
+        await replace();
+        await replace();
+        assert.equal(await composer.startReview(), true);
+        await composer.open(composer.state.draft.draftId);
+        const { text, html: stored } = composer.state.fields;
+        assert.ok(!text.includes("500") && !(stored ?? "").includes("500") && text.endsWith(original), at);
+      }
+    }
+  }
+});
+
 test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
   const chain = "<div>On Tue, Anna wrote:</div><div>Can you confirm?</div><div>On Mon, Bo wrote:</div><blockquote><div>Hi</div></blockquote>";
   const quoted = "<blockquote><div>Can you pay?</div></blockquote>";

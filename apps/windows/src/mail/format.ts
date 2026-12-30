@@ -254,26 +254,25 @@ const forwardMark = /^-{2,}\s*(?:Original|Forwarded|Videresendt|Oprindelig)/;
 // How a dated attribution opens ("On <date>", "Den <date>") and how one ends ("… wrote:", "… skrev <name>:").
 const opening = /^(?:On\s+(?:\d|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b)|Den\s+(?:\d|(?:man|tirs?|ons|tors?|fre|lør|søn)(?:dag)?[\s.]))/;
 const ending = /(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*)\s*:$/u;
-const addresses = /<[^<>]*>|\S+@\S+/g, clock = /\b\d{1,2}[:.]\d\d\b/;
+const addresses = /<[^<>]*>|\S+@\S+/g;
 // The person's own words: outside an address an attribution never says "I", "we" or "my", nor "jeg" or "vi".
 const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(addresses, ""));
 const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words);
 // Another shape of attribution counts only directly above a marked quote.
 const introduces = (words: string) => (ending.test(words) || /<[^<>\s]+@[^<>\s]+>\s*:$/.test(words)) && !ownVoice(words);
+// A wrapped attribution goes on in the middle of its words: after a finished sentence only its address, a numbered or lower-case
+// piece of its date, or the rest of a name after an initial or title.
+const goesOn = (above: string, next: string) => !/[.!?]$/.test(above) || /\s\p{Lu}\p{Ll}{0,3}\.$/u.test(above) || /^[<\d\p{Ll}]/u.test(next);
 
 /** The line an attribution starting on line `from` ends on, or -1. A long one may wrap twice. */
 function attributionEnd(lines: Line[], from: number) {
   let { words } = lines[from]!;
   if (attributes(words)) return from;
   if (!opening.test(words)) return -1;
-  const timed = clock.test(words);
   for (let to = from + 1; to <= from + 2; to++) {
-    const next = lines[to], above = lines[to - 1]!.words;
-    // A wrapped attribution holds its time or breaks at its address. A finished sentence, or a line with a date or time of its
-    // own, is never the start of the next line's attribution.
-    if (!next || next.gap || !(timed || above.endsWith("<") || next.words.startsWith("<")) ||
-      (/[.!?]$/.test(above) && !/\s\p{Lu}\.$/u.test(above) && !/^(?:<|wrote\b|skrev\b)/.test(next.words)) ||
-      opening.test(next.words) || clock.test(next.words.replace(addresses, ""))) break;
+    const next = lines[to];
+    // Lines belong to the nearest date opening above them in their paragraph, so words above it are never drawn in.
+    if (!next || next.gap || opening.test(next.words) || !goesOn(lines[to - 1]!.words, next.words)) break;
     words += " " + next.words;
     if (attributes(words)) return to;
   }
