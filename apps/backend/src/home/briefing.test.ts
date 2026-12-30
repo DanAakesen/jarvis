@@ -60,9 +60,11 @@ async function fixture() {
   };
   const budget = vi.fn(async (): Promise<'ok' | 'budget'> => 'ok');
   let saved = 'Use short sentences.';
-  const create = (source: Pick<PiSituationService, 'read'> = situation, health?: () => Promise<HomeHealth | null>,
-    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read()) => createHomeBriefing({ store, situation: source,
-    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}) });
+  const create = (source: Pick<PiSituationService, 'read'> = situation,
+    health?: (signal: AbortSignal, needs: { readonly changes: boolean }) => Promise<HomeHealth | null>,
+    settings: () => Promise<ProactiveSettings> = () => proactive.settings.read(),
+    log?: (fields: Record<string, unknown>) => void) => createHomeBriefing({ store, situation: source,
+    settings, instruction: async () => saved, budget, now, ...(health ? { health } : {}), ...(log ? { log } : {}) });
   const service = create();
   const prepare = async (changed = false) => service.prepare(await situation.read(signal), changed, signal);
   const publish = async () => {
@@ -71,9 +73,40 @@ async function fixture() {
     await assessment!.publish(signal);
     return (await service.read(signal)).items[0]!;
   };
-  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive,
+  return { create, situation, service, budget, observe, prepare, publish, provider, item, proactive, store,
     stored: () => row, set: (iso: string) => { at = new Date(iso); }, setInstruction: (text: string) => { saved = text; } };
 }
+
+it('shares one read between requests that arrive together, and never one that started before the request', async () => {
+  const { service, publish, store } = await fixture();
+  const card = await publish();
+  const read = store.read;
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  // The first read holds the row as it was before the removal, as a slow database answer would.
+  const reads = vi.spyOn(store, 'read').mockImplementationOnce(async signal => {
+    const before = await read(signal);
+    await held;
+    return before;
+  });
+  const early = service.read(signal);
+  await vi.waitFor(() => expect(reads).toHaveBeenCalledTimes(1));
+  await service.feedback(card.id, { expectedRevision: card.revision, action: 'dismiss' }, signal);
+  reads.mockClear();
+  const later = Array.from({ length: 5 }, () => service.read(signal));
+  release();
+  expect((await early).items).toHaveLength(1);
+  for (const feed of await Promise.all(later)) expect(feed.items).toEqual([]);
+  expect(reads).toHaveBeenCalledTimes(1);
+});
+
+it('answers by the deadline even when a dependency ignores it, and logs which part was slow', async () => {
+  const { create, situation } = await fixture();
+  const log = vi.fn();
+  const stalled = create(situation, undefined, () => new Promise<never>(() => {}), log);
+  await expect(stalled.read(AbortSignal.timeout(20))).rejects.toMatchObject({ name: 'TimeoutError' });
+  await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'timeout', stage: 'settings' })));
+});
 
 it('serves only owner data, rejects private fields, serializes competing feedback and queues one refresh without reading providers', async () => {
   const { service, publish, create, provider, prepare, item } = await fixture();
@@ -976,6 +1009,27 @@ describe('observed source text', () => {
     expect(await service.read(signal)).toMatchObject({ state: 'empty', items: [] });
   });
 
+  it('reads settings once, and Health only for a live card citing today\'s figures, without the weekly read', async () => {
+    const f = await quietDay('');
+    const health = vi.fn(async () => today);
+    const service = f.create(f.situation, health);
+    const plan = await service.plan(signal);
+    if (plan.kind !== 'run') throw new Error('expected a run');
+    expect(plan.assessment.stage({ items: [{ headline: 'Room for a solid dinner', body: '662 calories are left.',
+      highlights: ['dinner'], expiresAt: '2026-07-14T19:00:00Z', category: 'status', scope: 'personal',
+      refIds: [healthRef('calories')] }] })).toBe(true);
+    await plan.assessment.publish(signal);
+    health.mockClear();
+    const settings = vi.spyOn(f.proactive.settings, 'read');
+    const [card] = (await service.read(signal)).items;
+    expect(settings).toHaveBeenCalledTimes(1);
+    expect(health.mock.calls).toEqual([[expect.anything(), { changes: false }]]);
+    await service.feedback(card!.id, { expectedRevision: card!.revision, action: 'dismiss' }, signal);
+    health.mockClear();
+    expect((await service.read(signal)).items).toEqual([]);
+    expect(health).not.toHaveBeenCalled();
+  });
+
   it('keeps a published figure card while Health cannot be read, but not once Health may not be used', async () => {
     const f = await quietDay('');
     let read = async (): Promise<HomeHealth | null> => today;
@@ -1059,6 +1113,9 @@ describe('observed source text', () => {
       expect(await homeHealthSource({ read, weeklyAssessment })(signal))
         .toEqual({ ...homeHealthFromProgress(progress), changes: null });
     }
+    const weekly = vi.fn(async () => ({ facts }));
+    await homeHealthSource({ read, weeklyAssessment: weekly })(signal, { changes: false });
+    expect(weekly).not.toHaveBeenCalled();
   });
 
   it('follows changed Settings goals on the next read and names none once they are cleared', async () => {

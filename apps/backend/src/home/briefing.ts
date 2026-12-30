@@ -12,6 +12,7 @@ import {
 } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
+import { sharedRead } from '../core/shared-read.js';
 import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
@@ -98,13 +99,22 @@ type Options = {
   /** About me, so a change in who Dan is counts as new context. */
   aboutMe?(): Promise<string>;
   now(): Date;
-  /** Today's figures from the Health service. A failure or a slow answer leaves health out and keeps the rest of Home. */
-  health?(signal: AbortSignal): Promise<HomeHealth | null>;
+  /**
+   * Today's figures from the Health service; `changes` asks for the weekly changes too. A failure or a slow answer leaves
+   * health out and keeps the rest of Home.
+   */
+  health?(signal: AbortSignal, needs: { readonly changes: boolean }): Promise<HomeHealth | null>;
   /** Called after a manual request is saved so the Home scheduler can act at once. It must not throw or block. */
   onRequested?(): void;
   /** True while a look made only for Home runs; another wake is then not invited to write it a second time. */
   invitationHeld?(): boolean;
+  /** Reports a feed read that was slow or failed, with how long each part took and never what it read. */
+  log?(fields: Record<string, unknown>): void;
 };
+
+const slowReadMs = 2_000;
+type ReadStage = 'settings' | 'briefing' | 'situation' | 'health';
+type ReadTrace = { readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>> };
 
 const minute = 60_000;
 const maxAge = 24 * 60 * minute;
@@ -391,40 +401,60 @@ async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Prom
   finally { signal.removeEventListener('abort', stop); }
 }
 
+// Every dependency answers by the caller's deadline, whether or not it honours the signal. A failed part stays pending.
+async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: AbortSignal, read: () => Promise<T>) {
+  if (!trace) return boundedRead(signal, read);
+  const started = performance.now();
+  trace.pending.add(stage);
+  const result = await boundedRead(signal, read);
+  trace.pending.delete(stage);
+  trace.ms[`${stage}Ms`] = Math.round(performance.now() - started);
+  return result;
+}
+
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
   /** Null when the Health service could not be read, which is not the same as having no figures. */
-  async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number) {
+  async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
     if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
-      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded)), dayKey(now()), settings);
+      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded, { changes })), dayKey(now()), settings);
     } catch {
       signal.throwIfAborted();
       return null;
     }
   }
-  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000) {
-    const settings = await options.settings(signal);
+  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, trace?: ReadTrace) {
+    const settings = await step(trace, 'settings', signal, () => options.settings(signal));
     if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    const [row, view] = await Promise.all([store.read(signal), activation ?? options.situation.read(signal)]);
+    const [row, view] = await Promise.all([
+      step(trace, 'briefing', signal, () => store.read(signal)),
+      activation ?? step(trace, 'situation', signal, () => options.situation.read(signal, settings)),
+    ]);
     signal.throwIfAborted();
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
-    // Read only when something needs it: a stored item that cites a figure, or an assessment about to be made.
+    // Read only when something needs it: a live item that cites today's figures, or an assessment about to be made.
+    const todayFigures = `${homeHealthRefPrefix}${dayKey(new Date(at))}:`;
+    const citesToday = (entry: Entry) => Date.parse(entry.item.expiresAt) > at && !suppressed(state, entry) &&
+      entry.refIds.some(id => id.startsWith(todayFigures));
+    const citesChange = (entries: readonly Entry[]) =>
+      entries.some(entry => entry.refIds.some(id => id.startsWith(`${todayFigures}change-`)));
     const health = new Map<string, HomeHealthFact>();
-    let healthRead = false;
+    let healthRead: 'day' | 'all' | undefined;
     let healthFailed = false;
-    const loadHealth = async () => {
-      if (!healthRead) {
-        const figures = await readHealth(settings, signal, healthMs);
+    const loadHealth = async (changes = true) => {
+      if (!healthRead || (changes && healthRead === 'day')) {
+        const figures = await step(trace, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
         healthFailed = figures === null;
         for (const figure of figures ?? []) health.set(figure.refId, figure);
+        healthRead = changes ? 'all' : 'day';
       }
-      healthRead = true;
       return [...health.values()];
     };
-    if (state.entries.some(citesHealth)) await loadHealth();
+    const citing = state.entries.filter(citesToday);
+    if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
       const stamps = stampsFor(view, settings, entry, at, health, healthFailed ? entry.stamps : undefined);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
@@ -440,7 +470,7 @@ export function createHomeBriefing(options: Options) {
       const named = (entry: Entry) => entry.item.id === id && entry.item.revision === revision;
       const shown = entries.find(named);
       const earlier = shown ? undefined : state.replaced?.find(named);
-      if (earlier && citesHealth(earlier)) await loadHealth();
+      if (earlier && citesToday(earlier)) await loadHealth(citesChange([earlier]));
       return shown ?? (earlier && valid(earlier) ? earlier : undefined);
     };
     return { current, state, entries, settings, valid, find, view, health, loadHealth, save: (next: Document) => {
@@ -448,12 +478,28 @@ export function createHomeBriefing(options: Options) {
       return store.save(row?.revision ?? null, fitted(next), signal);
     } };
   }
+  // One GET read for everyone asking at once: the feed and which of its cards were read, from the same moment.
+  const feedRead = sharedRead(async signal => {
+    const trace: ReadTrace = { pending: new Set(), ms: {} };
+    const started = performance.now();
+    const report = (outcome: 'slow' | 'failed' | 'timeout') => options.log?.({ outcome,
+      durationMs: Math.round(performance.now() - started), ...trace.ms,
+      ...(trace.pending.size ? { stage: [...trace.pending].join('+') } : {}) });
+    try {
+      const snap = await snapshot(signal, undefined, 3_000, trace);
+      if (performance.now() - started >= slowReadMs) report('slow');
+      return snap && { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
+    } catch (error) {
+      report(signal.aborted ? 'timeout' : 'failed');
+      throw error;
+    }
+  }, 1_000);
   async function read(signal: AbortSignal, includeSeen = false): Promise<HomeBriefingWithSeen> {
-    const snap = await snapshot(signal);
-    if (!snap) return unavailableBriefing;
-    if (!includeSeen) return snap.current;
-    const seen = new Set(snap.entries.filter(entry => isSeen(snap.state, entry)).map(entry => entry.item.id));
-    return { ...snap.current, items: snap.current.items.map(item => ({ ...item, seen: seen.has(item.id) })) };
+    const result = await feedRead(signal);
+    if (!result) return unavailableBriefing;
+    if (!includeSeen) return result.current;
+    const seen = new Set(result.seen);
+    return { ...result.current, items: result.current.items.map(item => ({ ...item, seen: seen.has(item.id) })) };
   }
   // The records a selected card rests on, rechecked now, so "tell me more" or "yes, do that" can find the exact one.
   function groundingOf(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, entry: Entry): BriefingGrounding[] {
@@ -701,7 +747,7 @@ export function createHomeBriefing(options: Options) {
     const settings = await options.settings(signal);
     if (!settings || !Object.values(settings.sources).some(Boolean)) return { kind: 'skip', reason: 'unavailable' };
     if (settings.paused) return { kind: 'skip', reason: 'paused' };
-    const view = await options.situation.read(signal);
+    const view = await options.situation.read(signal, settings);
     const snap = await snapshot(signal, view);
     if (!snap) return { kind: 'skip', reason: 'unavailable' };
     const { state } = snap;

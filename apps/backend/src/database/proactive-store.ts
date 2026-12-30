@@ -314,18 +314,29 @@ export function feedbackGuardSql(request: sql.Request, expected: FeedbackGuard):
     AND (due_at = @expectedDue OR (due_at IS NULL AND @expectedDue IS NULL))`;
 }
 
+/** A read that leaves the queue for a connection, or the server, once `signal` aborts. */
+async function cancellable<T>(request: sql.Request, signal: AbortSignal | undefined,
+  run: (request: sql.Request) => Promise<T>): Promise<T> {
+  if (!signal) return run(request);
+  signal.throwIfAborted();
+  const cancel = () => { request.cancel(); };
+  signal.addEventListener('abort', cancel, { once: true });
+  try { return await run(request); }
+  finally { signal.removeEventListener('abort', cancel); }
+}
+
 export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: string, announceChat?: () => void): ProactiveStore {
   const owner = ownerObjectId.toLowerCase();
   const { reserveSpend, releaseSpend, recoverSpend, settle, rehearsalTotals } = standaloneSpend(pool, owner);
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
-  const readSettings = async (): Promise<ProactiveSettings> => {
-    const { recordset } = await databaseReadRequest(pool)
-      .input('owner', sql.UniqueIdentifier, owner)
+  const readSettings = async (signal?: AbortSignal): Promise<ProactiveSettings> => {
+    const { recordset } = await cancellable(databaseReadRequest(pool)
+      .input('owner', sql.UniqueIdentifier, owner), signal, request => request
       .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
           daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
           news_feeds_json, brain_instructions, schedule_json
-        FROM dbo.proactive_settings WHERE owner_object_id = @owner;`);
+        FROM dbo.proactive_settings WHERE owner_object_id = @owner;`));
     return recordset[0] ? proactiveSettingsFromRow(recordset[0], defaults) : {
       ...defaults,
       sources: { ...defaults.sources },
@@ -986,10 +997,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     sources: {
-      async list() {
-        const { recordset } = await databaseReadRequest(pool)
-          .input('owner', sql.UniqueIdentifier, owner)
-          .query<{
+      async list(signal) {
+        const { recordset } = await cancellable(databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner), signal, request => request.query<{
             source_id: SourceId;
             state: SourceStatus['state'];
             reason: string | null;
@@ -998,7 +1008,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             invalidated_at: Date | string | null;
           }>(
             `SELECT source_id, state, reason, observed_at, verified_at, invalidated_at
-              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`);
+              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`));
         return recordset.map((row) => ({
           id: row.source_id,
           label: sourceLabels[row.source_id],

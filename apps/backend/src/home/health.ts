@@ -140,14 +140,17 @@ export type HomeHealthReader = {
   weeklyAssessment(signal: AbortSignal): Promise<HomeHealthWeek>;
 };
 
-/** Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read. */
+/**
+ * Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read, which only
+ * runs when a weekly change is needed.
+ */
 export function homeHealthSource(reader: HomeHealthReader) {
-  return async (signal: AbortSignal): Promise<HomeHealth> => {
+  return async (signal: AbortSignal, needs?: { readonly changes: boolean }): Promise<HomeHealth> => {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
     const late = new Promise<null>(resolve => bounded.addEventListener('abort', () => resolve(null), { once: true }));
     const [day, week] = await Promise.all([
       reader.read({ period: 'day' }, signal),
-      Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
+      needs?.changes === false ? null : Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
     ]);
     return { ...homeHealthFromProgress(day), changes: week ? changesFromWeek(week) : null };
   };
