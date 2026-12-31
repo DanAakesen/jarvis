@@ -273,7 +273,7 @@ public struct WatchReply: Codable, Sendable {
     public var voicePipeline: Bool?
     /// The data leaves something out: for Workouts, the iPhone could not read Apple Health.
     public var partial: Bool?
-    /// Ephemeral identity of the paired phone session that answered a live dashboard read.
+    /// Opaque sign-in scope of the paired phone that answered a live dashboard read.
     public var reminderSession: UUID?
     public init(id: UUID, data: Data? = nil, failure: WatchFailure? = nil, taskError: WatchTaskMutationFailure? = nil, voicePipeline: Bool? = nil, partial: Bool? = nil) {
         self.id = id; self.data = data; self.failure = failure; self.taskError = taskError; self.voicePipeline = voicePipeline

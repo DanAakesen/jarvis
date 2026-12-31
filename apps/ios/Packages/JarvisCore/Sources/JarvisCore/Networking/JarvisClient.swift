@@ -250,7 +250,8 @@ public final class JarvisClient: Sendable {
         accept: String = "application/json",
         contentType: String? = "application/json",
         timeout: Duration? = nil,
-        limitToConfiguredTimeout: Bool = true
+        limitToConfiguredTimeout: Bool = true,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPResponse {
         let request = try await makeRequest(
             method: method,
@@ -266,6 +267,7 @@ public final class JarvisClient: Sendable {
                 : (timeout ?? configuration.requestTimeout)
         )
 
+        try await beforeSend?()
         return try await sendPrepared(request, idempotent: idempotent, additionalSuccessStatuses: additionalSuccessStatuses)
     }
 
@@ -362,7 +364,8 @@ public final class JarvisClient: Sendable {
         additionalSuccessStatuses: Set<Int> = [],
         accept: String = "application/json",
         timeout: Duration? = nil,
-        limitToConfiguredTimeout: Bool = true
+        limitToConfiguredTimeout: Bool = true,
+        beforeSend: (@Sendable () async throws -> Void)? = nil
     ) async throws -> HTTPResponse {
         try await send(
             method: method,
@@ -376,7 +379,8 @@ public final class JarvisClient: Sendable {
             accept: accept,
             contentType: contentType,
             timeout: timeout,
-            limitToConfiguredTimeout: limitToConfiguredTimeout
+            limitToConfiguredTimeout: limitToConfiguredTimeout,
+            beforeSend: beforeSend
         )
     }
 

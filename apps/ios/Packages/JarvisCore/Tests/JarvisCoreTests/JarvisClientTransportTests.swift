@@ -96,21 +96,39 @@ final class JarvisClientTransportTests: XCTestCase {
         let transport = FakeHTTPTransport([
             .response(jsonResponse(status: 200, body: ["status": "ready", "task": "Check the invoice"])),
             .response(jsonResponse(status: 409, body: ["status": "changed"])),
+            .response(jsonResponse(status: 503, body: ["status": "retry"])),
             .response(jsonResponse(status: 200, body: ["status": "undone"]))
         ])
         let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
         let preview = try await api.respond(to: undo)
         let changed = try await api.respond(to: undo, confirmDelete: true)
+        let retry = try await api.respond(to: undo, confirmDelete: true)
         let confirmed = try await api.respond(to: undo, confirmDelete: true)
         XCTAssertEqual(preview, .undoPreview("Check the invoice"))
         XCTAssertEqual(changed, .unavailable)
+        XCTAssertEqual(retry, .busy)
         XCTAssertEqual(confirmed, .undone)
         let requests = await transport.recordedRequests()
-        for (request, operation) in zip(requests, ["preview", "delete", "delete"]) {
+        for (request, operation) in zip(requests, ["preview", "delete", "delete", "delete"]) {
             XCTAssertEqual(request.url.path, "/api/now/actions/" + id + "/undo")
             XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
                            ["sessionId": "7", "messageId": "31", "operation": operation])
         }
+    }
+
+    func testNotificationActionChecksTheAccountAgainAfterTokenReadBeforeSendingReminder() async throws {
+        let transport = FakeHTTPTransport([])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let stale = try WatchRequest.answerReminder(tap, session: UUID())
+        do {
+            _ = try await api.answerReminder(tap) {
+                try stale.checkNotificationSession(UUID(), suspended: false)
+            }
+            XCTFail("New owner must not send an earlier owner's tap")
+        } catch { XCTAssertEqual(error as? WatchFailure, .failed) }
+        let writes = await transport.recordedRequests()
+        XCTAssertTrue(writes.isEmpty)
     }
 
     func testNotificationActionMirroredOnWatchRequiresTheSamePhoneSessionAndReturnsTheWinningReceipt() async throws {

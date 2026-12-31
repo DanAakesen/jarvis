@@ -113,7 +113,7 @@ extension JarvisApprovalsClient {
             let response = try await client.performAuthenticatedRequest(
                 method: .post, path: ["now", "confirmations", id],
                 body: try JSONEncoder().encode(["decision": "change", "text": change]),
-                idempotent: false, additionalSuccessStatuses: [404]
+                idempotent: false, additionalSuccessStatuses: [404], beforeSend: beforeAnswer
             )
             if response.statusCode == 404 { return .unavailable }
             return response.statusCode == 204 ? .correctionSent : .unverified
@@ -156,7 +156,7 @@ extension JarvisApprovalsClient {
                     "sessionId": target.sessionID, "messageId": target.messageID,
                     "operation": confirmDelete ? "delete" : "preview"
                 ]),
-                idempotent: false, additionalSuccessStatuses: [404, 409, 502, 503]
+                idempotent: false, additionalSuccessStatuses: [404, 409, 502, 503], beforeSend: beforeAnswer
             )
             guard response.body.count < 64 * 1024, let reply = try? JSONDecoder().decode(UndoReply.self, from: response.body)
             else { return .unverified }
@@ -166,7 +166,7 @@ extension JarvisApprovalsClient {
                 return .undoPreview(task)
             case (200, "undone"): return .undone
             case (404, "gone"), (409, "changed"): return .unavailable
-            case (503, "running"): return .busy
+            case (503, "running"), (503, "retry"): return .busy
             default: return .unverified
             }
         }

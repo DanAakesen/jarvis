@@ -87,13 +87,14 @@ public final class JarvisApprovalsClient: Sendable {
         }
     }
 
-    public func answerReminder(_ action: JarvisReminderAction) async throws -> JarvisReminderOutcome {
+    public func answerReminder(_ action: JarvisReminderAction,
+                               beforeSend: (@Sendable () async throws -> Void)? = nil) async throws -> JarvisReminderOutcome {
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["now", "reminders", action.id],
             body: try JSONEncoder().encode(["decision": action.decision.rawValue]),
             idempotent: false,
-            additionalSuccessStatuses: [404, 409, 502, 503, 504]
+            additionalSuccessStatuses: [404, 409, 502, 503, 504], beforeSend: beforeSend
         )
         return try JarvisReminderOutcome(response: response, decision: action.decision)
     }

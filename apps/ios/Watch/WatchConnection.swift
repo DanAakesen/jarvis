@@ -46,7 +46,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             switch self {
             case .reminder(let tap): return try .answerReminder(tap, session: session)
             case .respond(let action, let approved):
-                guard approved == nil || approved == session else { throw WatchFailure.signInRequired }
+                guard approved == nil || approved == session else { throw WatchFailure.failed }
                 return try .respond(to: action, session: session, confirmDelete: approved != nil)
             }
         }
@@ -64,17 +64,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         }
     }
 
-    struct NotificationReceipt: Identifiable {
-        let id = UUID()
-        let message: String
-        var retry: NotificationTap?
-        var confirmDelete: NotificationTap?
-        var showTasks = false
-    }
-    @Published var notificationReceipt: NotificationReceipt?
+    typealias NotificationReceipt = WatchNotificationQueue<NotificationTap>.Receipt
+    @Published private(set) var notificationReceipt: NotificationReceipt?
+    private var notifications = WatchNotificationQueue<NotificationTap>()
     private var reminderSession: UUID?
-    private var pendingNotification: (action: NotificationTap, receivedAt: Date)?
-    private var sendingNotifications = Set<String>()
     private var foreground = UUID()
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
@@ -149,6 +142,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         guard pending[request.id] == nil else { throw WatchFailure.busy }
         let epoch = cacheGeneration
         let data = try WatchCodec.encode(WatchWire.request(request))
+        try Task.checkCancellation()
         try leaving?()
         let reply: WatchReply = try await withTaskCancellationHandler {
             try Task.checkCancellation()
@@ -380,68 +374,86 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             healthError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
-    /// Mirrored foreground actions run on the Watch. Only the paired phone can use the owner's Jarvis session.
-    func receiveNotification(_ tap: NotificationTap, receivedAt: Date = Date()) {
-        guard !isSignedOut else {
-            notificationReceipt = NotificationReceipt(message: WatchFailure.signInRequired.message)
-            return
-        }
-        guard !sendingNotifications.contains(tap.id), pendingNotification?.action.id != tap.id else { return }
-        notificationReceipt = nil
-        pendingNotification = (tap, receivedAt)
-        if sessionConfirmed { deliverNotification() }
+    /// One live check can serve several taps. A Watch previously told to sign out must check again.
+    private var confirmedAccount: UUID? { !isSignedOut && sessionConfirmed ? reminderSession : nil }
+
+    func receiveNotification(_ tap: NotificationTap, receivedAt: Date = Date(), label: String? = nil,
+                             session: UUID? = nil) {
+        guard notifications.enqueue(tap, key: tap.id, retry: tap.retry, receivedAt: receivedAt,
+                                    session: session ?? reminderSession, label: label) else { return }
+        if confirmedAccount != nil { deliverNotification() }
         else { Task { await refreshDashboard() } }
     }
 
+    private func showNotification() {
+        guard notificationReceipt == nil, let next = notifications.receipts.first else { return }
+        notificationReceipt = next
+    }
+
+    func dismissNotification(_ id: UUID) {
+        guard notificationReceipt?.id == id else { return }
+        notifications.dismiss(id)
+        notificationReceipt = nil
+        // Let SwiftUI dismiss the previous alert before presenting the next one.
+        Task { await Task.yield(); showNotification() }
+    }
+
+    func notificationTitle(_ receipt: NotificationReceipt?) -> String {
+        receipt?.title(confirmed: confirmedAccount) ?? "Notification"
+    }
+
     private func deliverNotification() {
-        guard let (tap, receivedAt) = pendingNotification else { return }
-        pendingNotification = nil
-        guard !isSignedOut, sessionConfirmed, let session = reminderSession,
-              Date().timeIntervalSince(receivedAt) <= JarvisHeldLink<JarvisGateItem>.lifetime else {
-            notificationReceipt = NotificationReceipt(message: "Not sent. Check Jarvis on your iPhone.", retry: isSignedOut ? nil : tap.retry)
+        let session = confirmedAccount
+        guard let item = notifications.next(confirmed: session, now: Date()), let session else {
+            showNotification()
             return
         }
+        let tap = item.tap
         let epoch = cacheGeneration
         let wake = foreground
-        sendingNotifications.insert(tap.id)
         Task {
-            defer { if epoch == cacheGeneration { sendingNotifications.remove(tap.id) } }
-            let receipt: NotificationReceipt
+            let dispatched: Bool
             do {
                 let reply = try await request(tap.request(for: session), leaving: {
-                    guard self.foreground == wake, self.cacheGeneration == epoch, self.sessionConfirmed,
-                          self.reminderSession == session, !self.isSignedOut,
-                          Date().timeIntervalSince(receivedAt) <= JarvisHeldLink<JarvisGateItem>.lifetime
-                    else { throw CancellationError() }
+                    guard self.cacheGeneration == epoch, self.foreground == wake else { throw CancellationError() }
+                    try self.notifications.leaving(item, confirmed: self.confirmedAccount, now: Date())
                 })
-                guard let data = reply.data else { throw WatchFailure.failed }
+                guard let data = reply.data, epoch == cacheGeneration, reminderSession == session else {
+                    throw WatchFailure.failed
+                }
                 switch tap {
                 case .reminder:
                     let result = try JSONDecoder().decode(JarvisReminderOutcome.self, from: data)
-                    receipt = NotificationReceipt(message: result.message,
-                        retry: result.canRetry ? tap : nil, showTasks: result.shouldOpenTasks)
+                    dispatched = notifications.finish(item, message: result.message, retry: result.canRetry,
+                                                     showTasks: result.shouldOpenTasks)
                 case .respond(let action, let approved):
                     let result = try JSONDecoder().decode(JarvisNotificationResult.self, from: data)
                     if case .undoPreview(let title) = result, case .undo = action, approved == nil {
-                        guard wake == foreground else { return }
-                        receipt = NotificationReceipt(message: "Delete this task to undo its creation?\n" + title,
-                                                      confirmDelete: .respond(action, deleteFor: session))
-                    } else {
-                        receipt = NotificationReceipt(message: result.message, retry: result == .busy ? tap.retry : nil)
+                        if wake == foreground, confirmedAccount == session {
+                            _ = notifications.finish(item, message: "Delete this task to undo its creation?\n" + title,
+                                                     confirmDelete: .respond(action, deleteFor: session))
+                        } else {
+                            _ = notifications.finish(item, message: "Task not deleted.", retry: true)
+                        }
+                        showNotification()
+                        deliverNotification()
+                        return
                     }
+                    dispatched = notifications.finish(item, message: result.message, retry: result == .busy)
                 }
             } catch {
                 guard epoch == cacheGeneration else { return }
-                receipt = NotificationReceipt(message: "Couldn’t confirm the result. Check Jarvis on your iPhone.", retry: tap.retry)
+                dispatched = notifications.finish(item, message: "Couldn’t confirm the result. Check Jarvis on your iPhone.",
+                                                 retry: session == reminderSession)
             }
-            guard epoch == cacheGeneration, !isSignedOut else { return }
-            notificationReceipt = receipt
-            if wake != foreground { notificationReceipt?.retry = nil }
-            guard tap.affectsTasks, receipt.confirmDelete == nil else { return }
-            // A lost response can also mean the task changed. Invalidate rows before asking for a new preview.
-            WatchTaskDoneQueue.appGroup()?.invalidateTaskRows()
-            publishTaskQueue()
-            await refreshDashboard()
+            showNotification()
+            if dispatched, tap.affectsTasks {
+                // A lost response can also mean the task changed. Invalidate rows before asking for a new preview.
+                WatchTaskDoneQueue.appGroup()?.invalidateTaskRows()
+                publishTaskQueue()
+                await refreshDashboard()
+            }
+            deliverNotification()
         }
     }
 
@@ -457,6 +469,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             let value = try JSONDecoder().decode(WatchDashboardSnapshot.self, from: data)
             guard epoch == cacheGeneration else { return }
             reminderSession = reply.reminderSession
+            notifications.confirmed(reminderSession)
+            notificationReceipt = notifications.receipts.first
             // Only a preview asked for after the last send may offer Done again.
             if value.todayTasks != nil { WatchTaskDoneQueue.appGroup()?.previewRead(at: revision) }
             saveDashboard(value)
@@ -481,9 +495,8 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     func sessionNeedsRecheck() {
         sessionConfirmed = false
         foreground = UUID()
-        pendingNotification = nil
-        notificationReceipt?.retry = nil
-        if notificationReceipt?.confirmDelete != nil { notificationReceipt = nil }
+        notifications.background()
+        notificationReceipt = notifications.receipts.first
     }
     func loadAgenda(offset: Int = 0) async throws -> WatchAgendaPage {
         try await page(.agenda, options: .init(offset: offset))
@@ -580,11 +593,9 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     /// cached value, the drafts on disk and the shared snapshots, and publishes `isSignedOut`. Drafts are also refused
     /// by their writers while signed out, because a failed request resumes after this returns.
     func signOut() {
-        notificationReceipt = pendingNotification != nil || !sendingNotifications.isEmpty
-            ? NotificationReceipt(message: "Couldn’t confirm the result. Sign in on your iPhone and check Jarvis.") : nil
+        notifications.signOut()
+        notificationReceipt = notifications.receipts.first
         reminderSession = nil
-        pendingNotification = nil
-        sendingNotifications.removeAll()
         cacheGeneration = UUID()
         isSignedOut = true
         sessionConfirmed = false

@@ -92,7 +92,7 @@ public enum JarvisReminderOutcome: Equatable, Codable, Sendable {
         case .changed: "This task or reminder changed. Check Tasks."
         case .tooLate: "That time is too late for this reminder. Check Tasks."
         case .busy: "Jarvis is still checking this reminder. Try again shortly."
-        case .unavailable: "Couldn’t confirm the change. Retry checks the same reminder."
+        case .unavailable: "Couldn’t confirm the reminder change. Check Tasks."
         case .unverified: "Couldn’t confirm the change. Check Tasks."
         }
     }

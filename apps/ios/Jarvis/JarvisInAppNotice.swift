@@ -29,8 +29,15 @@ final class JarvisNotificationResponses {
     private var latestID: String?
     private var awaitingReminder = Set<String>()
     // Nothing identifying the item, owner or requested action crosses a lost session.
-    private var lostResult = false
-    private var lostResponse = false
+    // Keep only the generic uncertainty through a process exit while sign-in is required.
+    private var lostResult: Bool {
+        get { UserDefaults.standard.bool(forKey: "jarvis.notification.unconfirmedReminder") }
+        set { UserDefaults.standard.set(newValue, forKey: "jarvis.notification.unconfirmedReminder") }
+    }
+    private var lostResponse: Bool {
+        get { UserDefaults.standard.bool(forKey: "jarvis.notification.unconfirmedAction") }
+        set { UserDefaults.standard.set(newValue, forKey: "jarvis.notification.unconfirmedAction") }
+    }
 
     func sessionExpired() {
         if !awaitingReminder.isEmpty { lostResult = true }
