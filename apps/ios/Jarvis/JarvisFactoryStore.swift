@@ -16,6 +16,19 @@ enum JarvisFactoryVerdicts {
     }
 }
 
+/// The task Dan asked to see, until the page has scrolled to its row or it is not coming.
+struct FactoryTaskReveal: Equatable {
+    let taskID: String
+    let projectID: String
+    /// Only a read made from this moment on can say the task is not there.
+    let since: Date
+}
+
+struct FactoryRevealStatus: Equatable {
+    let reveal: FactoryTaskReveal
+    let row: FactoryTaskRowState
+}
+
 /// The Factory's reads and where Dan is in it, kept for the session so a return shows what he left at once. A copy
 /// asked for within `FactoryReadPolicy.freshFor` is not read again; an older one is read behind what is shown. One
 /// read per project runs at a time; a new reason during it is met by one more read. Server events are paced and read
@@ -28,6 +41,9 @@ final class JarvisFactoryStore: ObservableObject {
             guard context != oldValue else { return }
             placeRevision += 1
             unresolvedTaskID = nil
+            // Going elsewhere or picking another task drops the row he was waiting for.
+            if let reveal, context.projectID != reveal.projectID || context.segment != .tasks
+                || context.expandedTaskID != reveal.taskID { self.reveal = nil }
             if context.projectID != oldValue.projectID || context.segment != oldValue.segment { placeChanged() }
         }
     }
@@ -40,6 +56,7 @@ final class JarvisFactoryStore: ObservableObject {
     @Published private(set) var isOffline = false
     /// A task link whose project could not be found.
     @Published private(set) var unresolvedTaskID: String?
+    @Published private(set) var reveal: FactoryTaskReveal?
     /// Bumped when a paced event asks an open releases page to read again.
     @Published private(set) var releaseChanges: [String: Int] = [:]
     /// Releases by project, kept so a return shows them at once.
@@ -339,8 +356,8 @@ final class JarvisFactoryStore: ObservableObject {
     }
 
     /// A task link opens the project that holds the task. A slow lookup never moves Dan after he went elsewhere or the
-    /// account changed, and an unknown project is said, never guessed. True when the task was opened.
-    func showTask(_ taskID: String, client: JarvisFactoryClient?) async -> Bool {
+    /// account changed, and an unknown project is said, never guessed.
+    func showTask(_ taskID: String, client: JarvisFactoryClient?) async {
         unresolvedTaskID = nil
         let generation = generation
         let place = placeRevision
@@ -348,21 +365,41 @@ final class JarvisFactoryStore: ObservableObject {
         if projectID == nil, let client {
             projectID = try? await client.task(id: taskID, eventLimit: 1).task.projectId
         }
-        guard !Task.isCancelled, generation == self.generation, place == placeRevision else { return false }
+        guard !Task.isCancelled, generation == self.generation, place == placeRevision else { return }
         guard let projectID else {
             unresolvedTaskID = taskID
-            return false
+            return
         }
         revealTask(taskID, projectID: projectID)
-        return true
     }
 
-    /// Opens a task Dan asked for on Tasks. A kept Board without it is read now rather than left to a later look.
+    /// Opens a task Dan asked for on Tasks. A kept Board without it is read now rather than left to a later look, and
+    /// `reveal` waits for its row however long the reads take.
     func revealTask(_ taskID: String, projectID: String? = nil) {
         context.showTask(taskID, projectID: projectID)
-        guard let open = context.projectID else { return }
-        if feeds[open]?.board?.holds(taskID: taskID) == true { show(open) } else { require(open, quiet: true) }
+        guard let open = context.projectID, client != nil else { return }
+        let since = Date()
+        if feeds[open]?.board?.holds(taskID: taskID) == true { show(open) } else {
+            require(open, since: since, quiet: true)
+        }
+        reveal = FactoryTaskReveal(taskID: taskID, projectID: open, since: since)
     }
+
+    var revealStatus: FactoryRevealStatus? {
+        reveal.map { reveal in
+            FactoryRevealStatus(
+                reveal: reveal,
+                row: feeds[reveal.projectID]?.taskRow(reveal.taskID, since: reveal.since) ?? .waiting)
+        }
+    }
+
+    /// The page scrolled to it, or it is not coming; a later request is left alone.
+    func endReveal(_ ended: FactoryTaskReveal) {
+        if reveal == ended { reveal = nil }
+    }
+
+    /// He started doing something else.
+    func cancelReveal() { reveal = nil }
 
     /// A saved choice shows at once. The kept list is dropped first, so no earlier read can bring the old one back.
     func update(_ project: FactoryProject) async {
