@@ -23,6 +23,26 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-31 · Carry earlier Outreach corrections into each decision ([#3001](https://github.com/DanAakesen/jarvis/pull/3001))
+
+A newer, unrelated rating could displace repeated corrections. Scheduled and event-driven checks now read up to 1,000 recent rated messages, counting each message once and preferring its Outreach rating and note over a duplicate Chat vote. Match subjects before senders. Within 2,400 UTF-8 bytes, reserve space for repeated corrections and contrasting examples. Jarvis still judges new evidence. Source priorities, spending limits and direct server alerts are unchanged.
+
+Exclude ratings from disabled sources. When any source is off, also exclude ratings with incomplete or unsupported source records. Withhold text if intake removed the subject or sender or if the message indicates a code or sign-in link. Omit mail notes naming codes. Wording can miss sensitive text or hide a harmless note. Report unavailable feedback separately from an empty history and log counts without notes.
+
+Independent tests reproduced the earlier failures and passed on both paths after correction. Use real decisions and delivery records to assess the outcome. A quiet run alone cannot establish that feedback changed the decision.
+
+### 2026-12-31 · Show Factory status before optional history ([#3000](https://github.com/DanAakesen/jarvis/pull/3000))
+
+A slow GitHub read could leave a returning user waiting on placeholders. After 1.5 seconds, Overview can show a snapshot younger than 30 minutes and announce the refresh when it finishes. First reads, older snapshots, verdict checks and the next read after an HTTP write wait for fresh data. Count Ready and Backlog before limiting rows. Releases reads status from SQL and lets clients defer commit history with `history=defer`. Fetch pending history on demand. Ignore late replies to superseded reads.
+
+If feedback changes during a read, retry once and withhold stale test controls if it changes again. Share one refresh notification across readers. Recheck merged pull request references before writing a verdict. A changed reference returns 409 and the next read shows the updated test. GitHub can still change between the final check and the write.
+
+Two hosted runs ran out of time during backend tests. Allow 45 minutes for the whole backend job and retain individual test limits and release checks. [All 314 backend test files passed](https://github.com/DanAakesen/jarvis/actions/runs/53013122095) on the reviewed revision.
+
+### 2026-12-31 · Check a finding’s linked rating with push on or off ([#2998](https://github.com/DanAakesen/jarvis/pull/2998))
+
+A missing rating reference stopped the phone before it could submit feedback. Use one private, uncached detail route for both push settings. Return the current revision for a linked message, explicit null for confirmed absence and a separate unavailable flag for a failed lookup. Keep ownership and revision checks on writes. Without an Outreach store, return the existing item unchanged.
+
 ### 2026-12-31 · Verify Chrome tab creation and focus separately ([#2989](https://github.com/DanAakesen/jarvis/pull/2989))
 
 Chrome can create a tab and then fail to bring its window forward. Keep the creation result and check the tab, foreground window, full address and current page before sending input. After a confirmed or uncertain dispatch, suppress a second open for the same owner message and normalized URL. This protection is limited to the running backend process.
