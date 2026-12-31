@@ -56,6 +56,12 @@ public struct FactoryOverview: Codable, Equatable, Sendable {
     public let workingStages: StageCounts?
     /// Working items with failing checks per stage, each item once.
     public let workingFailing: StageCounts?
+    /// Queued work the Board files under Ready and Backlog, counted before the list is cut (`verdicts=1`, #2999).
+    public struct QueueCounts: Codable, Equatable, Sendable {
+        public let ready: Int
+        public let backlog: Int
+    }
+    public let queueCounts: QueueCounts?
 
     public let project: Project
     public let generatedAt: String

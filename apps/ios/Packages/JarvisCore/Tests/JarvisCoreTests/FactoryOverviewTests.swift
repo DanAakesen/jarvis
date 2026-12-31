@@ -121,10 +121,11 @@ final class FactoryOverviewTests: XCTestCase {
         let split = try XCTUnwrap(value.queueSplit)
         XCTAssertEqual(split.map(\.id), [.ready, .backlog])
         XCTAssertEqual(split.map { $0.items.map(\.id) }, [[1, 3], [2]])
+        XCTAssertEqual(split.map(\.count), [2, 1])
         // The kept copy keeps them.
         let kept = try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(value))
-        XCTAssertEqual(kept.queueSplit?.map { $0.items.count }, [2, 1])
-        // A queued issue without a known section, or left out of the list, keeps the single Queued group.
+        XCTAssertEqual(kept.queueSplit?.map(\.count), [2, 1])
+        // Without the server's counts, a queued issue without a section or left out keeps the single group.
         for unplaced in [item(5, tone: "queued"), item(5, tone: "queued", section: "later")] {
             let partial = try parse(overview(items: queued + [unplaced], counts: (0, 0, 4, 0), awaitingTest: 0))
             XCTAssertNil(partial.queueSplit)
@@ -132,15 +133,34 @@ final class FactoryOverviewTests: XCTestCase {
         let cut = try parse(overview(items: queued, counts: (0, 0, 70, 0), awaitingTest: 0, truncated: true))
         XCTAssertNil(cut.queueSplit)
 
+        // With them, totals cover what a cut list leaves out, and the rest (a failed test) is its own part.
+        func counted(_ items: [String], queued: Int, ready: Int, backlog: Int) throws -> FactoryOverview {
+            let body = String(
+                decoding: overview(items: items, counts: (0, 0, queued, 0), awaitingTest: 0, truncated: true),
+                as: UTF8.self)
+            return try parse(Data(body.replacingOccurrences(
+                of: "\"items\":", with: "\"queueCounts\":{\"ready\":\(ready),\"backlog\":\(backlog)},\"items\":").utf8))
+        }
+        let all = try counted(queued + [item(5, tone: "queued")], queued: 70, ready: 43, backlog: 26)
+        let groups = try XCTUnwrap(all.queueSplit)
+        XCTAssertEqual(groups.map(\.id), [.ready, .backlog, .other])
+        XCTAssertEqual(groups.map(\.count), [43, 26, 1])
+        XCTAssertEqual(groups.map { $0.items.map(\.id) }, [[1, 3], [2], [5]])
+        XCTAssertEqual(
+            try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(all)).queueSplit, groups)
+        // Figures that contradict the list are not shown as totals.
+        XCTAssertNil(try counted(queued, queued: 70, ready: 1, backlog: 26).queueSplit)
+        XCTAssertNil(try counted(queued, queued: 60, ready: 43, backlog: 26).queueSplit)
+
         var context = FactoryViewContext()
         context.apply(FactoryWorkFocus(projectID: "1", tone: .queued), listed: ["1"])
-        XCTAssertEqual(context.expandedQueue, [.ready, .backlog])
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog, .other])
         context.toggleQueue(.ready)
-        XCTAssertEqual(context.expandedQueue, [.backlog])
+        XCTAssertEqual(context.expandedQueue, [.backlog, .other])
         context.toggleQueue(nil)
         XCTAssertEqual(context.expandedQueue, [])
         context.toggleQueue(nil)
-        XCTAssertEqual(context.expandedQueue, [.ready, .backlog])
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog, .other])
         context.apply(FactoryWorkFocus(projectID: "1", tone: .test), listed: ["1"])
         XCTAssertEqual(context.expandedQueue, [])
     }

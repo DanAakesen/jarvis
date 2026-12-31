@@ -401,28 +401,42 @@ struct FactoryOverviewView: View {
         }
     }
 
-    /// Queued as two adjacent groups, Ready and Backlog; a search hides the one without a match.
+    /// Queued as adjacent groups, Ready, Backlog and the rest; a search hides a group without a match.
     @ViewBuilder
-    private func queue(
-        _ sections: [(id: FactoryQueueSection, items: [FactoryOverviewItem])], report: FactoryOverview
-    ) -> some View {
-        let listed = sections.map { (id: $0.id, items: $0.items.filter { $0.matches(searchText) }) }
-            .filter { !$0.items.isEmpty }
+    private func queue(_ groups: [FactoryQueueGroup], report: FactoryOverview) -> some View {
+        let listed = groups.map { group in (group: group, items: group.items.filter { $0.matches(searchText) }) }
+            .filter { !isSearching || !$0.items.isEmpty }
         if !listed.isEmpty {
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-                ForEach(listed, id: \.id) { section in
-                    let isExpanded = isSearching || context.expandedQueue.contains(section.id)
+                ForEach(listed, id: \.group.id) { entry in
+                    let isExpanded = isSearching || context.expandedQueue.contains(entry.group.id)
                     JarvisListGroupHeader(
-                        title: copy.column(section.id == .ready ? .ready : .backlog), count: section.items.count,
+                        title: title(entry.group.id), count: isSearching ? entry.items.count : entry.group.count,
                         tone: dot(.queued), isExpanded: isExpanded, isDisabled: isSearching,
-                        identifier: "factory.group.\(section.id.rawValue)"
-                    ) { context.toggleQueue(section.id) }
-                    if isExpanded { panel(section.items) }
+                        identifier: "factory.group.\(entry.group.id.rawValue)"
+                    ) { context.toggleQueue(entry.group.id) }
+                    if isExpanded {
+                        if !entry.items.isEmpty { panel(entry.items) }
+                        if !isSearching && entry.group.count > entry.group.items.count {
+                            FactoryQuietLine(
+                                text: counted(.focusUnlisted, entry.group.count - entry.group.items.count))
+                        }
+                    }
                 }
-                if !isSearching && !context.expandedQueue.isEmpty { notes(.queued, report: report) }
+                if let focus, focus.tone == .queued, focus.elsewhere > 0, !context.expandedQueue.isEmpty {
+                    FactoryQuietLine(text: counted(.focusElsewhere, focus.elsewhere))
+                }
             }
             .id(Self.anchor(.queued))
             .jarvisMotion(.fast, value: context.expandedQueue)
+        }
+    }
+
+    private func title(_ section: FactoryQueueSection) -> String {
+        switch section {
+        case .ready: copy.column(.ready)
+        case .backlog: copy.column(.backlog)
+        case .other: "Other queued"
         }
     }
 

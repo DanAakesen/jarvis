@@ -162,19 +162,41 @@ public extension FactoryOverviewItem {
     }
 }
 
-/// Where queued work waits, as the Board files it.
-public enum FactoryQueueSection: String, CaseIterable, Sendable { case ready, backlog }
+/// Where queued work waits: as the Board files it, then what it files under neither, such as a failed test.
+public enum FactoryQueueSection: String, CaseIterable, Sendable { case ready, backlog, other }
+
+/// One part of Queued with the server's count and the issues the list holds for it.
+public struct FactoryQueueGroup: Equatable, Sendable, Identifiable {
+    public let id: FactoryQueueSection
+    public let count: Int
+    public let items: [FactoryOverviewItem]
+}
 
 public extension FactoryOverview {
-    /// Queued told apart into Ready and Backlog, empty ones left out. Nil unless every queued issue is listed and says
-    /// which, so a count is never guessed and Queued stays one group (an older server, a cut list).
-    var queueSplit: [(id: FactoryQueueSection, items: [FactoryOverviewItem])]? {
-        let queued = items(in: .queued)
-        let placed = queued.compactMap { item in item.queueSection.flatMap(FactoryQueueSection.init(rawValue:)) }
-        guard !queued.isEmpty, queued.count == count(of: .queued), placed.count == queued.count else { return nil }
+    /// Queued told apart, empty parts left out. With the server's `queueCounts` the totals cover issues a cut list
+    /// leaves out; without them every queued issue must be listed and say where it is. Otherwise nil, and Queued stays
+    /// one group, so no partial count is shown as a total.
+    var queueSplit: [FactoryQueueGroup]? {
+        let listed = Dictionary(grouping: items(in: .queued)) {
+            $0.queueSection.flatMap(FactoryQueueSection.init(rawValue:)) ?? .other
+        }
+        let total = count(of: .queued)
+        let counts: [FactoryQueueSection: Int]
+        if let queueCounts {
+            counts = [
+                .ready: queueCounts.ready, .backlog: queueCounts.backlog,
+                .other: total - queueCounts.ready - queueCounts.backlog,
+            ]
+        } else {
+            guard items(in: .queued).count == total, listed[.other] == nil else { return nil }
+            counts = listed.mapValues(\.count)
+        }
+        guard total > 0, FactoryQueueSection.allCases.allSatisfy({ section in
+            (counts[section] ?? 0) >= (listed[section]?.count ?? 0)
+        }) else { return nil }
         return FactoryQueueSection.allCases.compactMap { section in
-            let items = queued.filter { $0.queueSection == section.rawValue }
-            return items.isEmpty ? nil : (section, items)
+            let count = counts[section] ?? 0
+            return count > 0 ? FactoryQueueGroup(id: section, count: count, items: listed[section] ?? []) : nil
         }
     }
 
