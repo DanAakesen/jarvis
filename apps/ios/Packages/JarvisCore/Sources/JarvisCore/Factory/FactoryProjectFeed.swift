@@ -16,6 +16,14 @@ public enum FactoryReadState: Equatable, Sendable {
     case lastAvailable
 }
 
+/// Where the row of a task Dan asked to see stands.
+public enum FactoryTaskRowState: Equatable, Sendable {
+    case waiting
+    case ready
+    /// The read made for it answered without it, or failed.
+    case gone
+}
+
 /// One project's delivery report and board, the newest reasons to read them and which copy is on screen. One read
 /// runs at a time, an older answer never replaces a newer one, and only a reason Dan gave (opening, returning, pulling)
 /// shows as updating; event-driven reads happen quietly behind what is shown.
@@ -107,6 +115,12 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     /// The read covering a reason given at `date` has finished, whatever later changes still have to be read.
     public func hasAnswered(since date: Date) -> Bool { finishedFor.map { $0 >= date } ?? false }
+
+    /// A read already running when he asked at `since` says nothing about the row; only one made for that moment does.
+    public func taskRow(_ taskID: String, since: Date) -> FactoryTaskRowState {
+        if board?.holds(taskID: taskID) == true { return .ready }
+        return hasAnswered(since: since) ? .gone : .waiting
+    }
 
     /// Whether the running read failing is worth saying: Dan asked for it, or the one before failed too.
     public var failureWouldShow: Bool { isOwed || failures > 0 }

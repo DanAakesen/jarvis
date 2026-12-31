@@ -148,6 +148,8 @@ struct JarvisFactoryArea: View {
         return "\(projectID)-\(releases?.askedAt?.timeIntervalSince1970 ?? 0)"
     }
     private var canWrite: Bool { client != nil && !store.projects.isEmpty }
+    /// What Dan typed or picked to narrow the page.
+    private var choices: [String] { [searchText, selectedAgent, selectedState] }
 
     private var taskContext: FactoryTaskContext? {
         guard let client else { return nil }
@@ -256,7 +258,8 @@ struct JarvisFactoryArea: View {
         .task(id: navigation.requestedFactoryTaskID) {
             guard let taskID = navigation.requestedFactoryTaskID else { return }
             clearFilters()
-            if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
+            scrollTarget = nil
+            await store.showTask(taskID, client: client)
             guard !Task.isCancelled else { return }
             navigation.consumeFactoryTaskRequest(taskID)
         }
@@ -285,8 +288,13 @@ struct JarvisFactoryArea: View {
             store.releasesChanged()
         }
         .task(id: previewKey) { applyPreviewState() }
+        // Searching or filtering while a task link loads means he moved on.
+        .onChange(of: choices) { _, values in
+            if values.contains(where: { !$0.isEmpty }) { store.cancelReveal() }
+        }
         .onDisappear {
             sendPendingVerdicts()
+            store.cancelReveal()
         }
         .onChange(of: store.context.projectID) { _, _ in
             expandedReleaseID = nil
@@ -480,32 +488,28 @@ struct JarvisFactoryArea: View {
             }
             .task(id: scrollTarget) {
                 guard let target = scrollTarget else { return }
-                let place = "\(projectID ?? "")-\(segment.rawValue)"
-                // A row exists only once its report or Board is read. A slow read is waited for, up to its timeout,
-                // and never past where Dan went.
-                for attempt in 0..<240 {
+                // A row may only exist once its report has been read.
+                for _ in 0..<20 {
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    guard place == "\(projectID ?? "")-\(segment.rawValue)" else {
-                        scrollTarget = nil
-                        return
-                    }
-                    if isDrawn(target) || (attempt >= 20 && feed?.isReading != true) { break }
+                    if feed?.report != nil || feed?.board != nil { break }
                     try? await Task.sleep(for: .milliseconds(250))
                 }
-                // One beat so a row that just arrived is laid out.
-                try? await Task.sleep(for: .milliseconds(50))
-                guard !Task.isCancelled else { return }
                 proxy.scrollTo(target, anchor: .top)
                 scrollTarget = nil
             }
+            // A task link's row can take several reads to arrive; the page scrolls when it does.
+            .task(id: store.revealStatus) {
+                guard let status = store.revealStatus, status.row != .waiting else { return }
+                if status.row == .ready {
+                    // One beat so a row that just arrived is laid out.
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    proxy.scrollTo("task-\(status.reveal.taskID)", anchor: .top)
+                }
+                store.endReveal(status.reveal)
+            }
         }
-    }
-
-    /// A task's row comes from the Board; the other targets from the report.
-    private func isDrawn(_ target: String) -> Bool {
-        if target.hasPrefix("task-") { return feed?.board?.holds(taskID: String(target.dropFirst(5))) == true }
-        return feed?.report != nil || feed?.board != nil
     }
 
     private func scrollToNewTaskFailure(_ proxy: ScrollViewProxy) {
@@ -624,7 +628,8 @@ struct JarvisFactoryArea: View {
             ) {
                 Task {
                     clearFilters()
-                    if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
+                    scrollTarget = nil
+                    await store.showTask(taskID, client: client)
                 }
             }
             .padding(.horizontal, theme.spacing.large)
@@ -720,6 +725,7 @@ struct JarvisFactoryArea: View {
 
     private func openNewTask() {
         guard canWrite else { return }
+        store.cancelReveal()
         draft.begin(projects: store.projects, preferred: projectID ?? store.projects.first?.id ?? "")
         if isReleases { store.context.segment = .floor }
         searching = false
@@ -743,8 +749,8 @@ struct JarvisFactoryArea: View {
     /// Opens a task in place on Tasks, where every card with a task is listed.
     private func showTask(_ taskID: String) {
         clearFilters()
+        scrollTarget = nil
         store.revealTask(taskID)
-        scrollTarget = "task-\(taskID)"
     }
 
     /// Opens the decisions, tests or item Home or a widget asked for, in their project.

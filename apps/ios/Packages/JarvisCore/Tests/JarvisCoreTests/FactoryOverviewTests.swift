@@ -1516,6 +1516,25 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertNil(feed.beginRead())
     }
 
+    /// A read already running when a task was asked for says nothing about its row; the one made for it does.
+    func testATaskRowWaitsForTheReadMadeForItThenIsThereOrGone() throws {
+        let empty = try JSONDecoder().decode(FactoryBoard.self, from: Data(
+            #"{"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T12:00:00Z","stale":false,"columns":[]}"#.utf8))
+        let asked = Date(timeIntervalSince1970: 1_800_000_000)
+        var feed = FactoryProjectFeed()
+        feed.require(since: asked.addingTimeInterval(-30), board: true)
+        XCTAssertNotNil(feed.beginRead())
+        feed.require(since: asked, board: true, quiet: true)
+        XCTAssertEqual(feed.taskRow("21", since: asked), .waiting)
+        feed.accept(empty)
+        feed.finishRead(succeeded: true)
+        XCTAssertEqual(feed.taskRow("21", since: asked), .waiting, "That read began before he asked")
+        XCTAssertNotNil(feed.beginRead())
+        XCTAssertEqual(feed.taskRow("21", since: asked), .waiting)
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.taskRow("21", since: asked), .gone)
+    }
+
     func testASlowAnswerIsNotOfflineAndAnAnsweredTestLeavesTheBoardAndHome() async throws {
         XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(JarvisClientError.timedOut))
         XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(URLError(.timedOut)))
