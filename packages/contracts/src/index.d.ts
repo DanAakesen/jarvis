@@ -2016,6 +2016,8 @@ export interface FactoryOverviewItem {
   testFeedback?: { reasons: FactoryTestReason[]; note?: string };
   /** Every device this test has to be tried on; only on a test item, sent with `X-Jarvis-Test-Devices: 1`. */
   testDeviceKeys?: FactoryTestDeviceKey[];
+  /** The board column of unanswered queued work in Ready or Backlog, with `verdicts=1`. */
+  queueSection?: 'ready' | 'backlog';
 }
 export const factoryTestVerdicts: readonly ['approved', 'failed'];
 export const factoryTestReasons: readonly ['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow'];
@@ -2066,6 +2068,8 @@ export interface FactoryOverview {
   workingStages?: FactoryWorkingStageCounts;
   /** Working items with failing checks by stage, each item once; with `verdicts=1`. */
   workingFailing?: FactoryWorkingStageCounts;
+  /** Queued items per board queue section, counted before truncation; with `verdicts=1`. */
+  queueCounts?: { ready: number; backlog: number };
   items: FactoryOverviewItem[];
   truncated: boolean;
   drift: FactoryOverviewDrift[];

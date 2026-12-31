@@ -226,6 +226,28 @@ describe('Factory overview tones and Dan actions', () => {
     expect(itemFor(overview, 3).area).toBeNull();
     expect(itemFor(overview, 4)).toMatchObject({ area: { name: 'windows', source: 'branch' }, priority: 'high' });
   });
+
+  it('names the board queue of unanswered queued work for verdicts=1 only, counted before the list is cut', () => {
+    const { detailed, overview } = overviewOf({
+      issues: [
+        issue(1),
+        issue(2, { labels: ['deferred'] }),
+        issue(3, { labels: ['test-failed'] }),
+        issue(4, { labels: ['awaiting-test', 'deferred'] }),
+      ],
+    });
+    expect(Object.fromEntries(detailed.items.map((item) => [item.issue.number, item.queueSection ?? null])))
+      .toEqual({ 1: 'ready', 2: 'backlog', 3: null, 4: null });
+    expect(detailed.queueCounts).toEqual({ ready: 1, backlog: 1 });
+    expect(overview).not.toHaveProperty('queueCounts');
+    expect(overview.items.filter((item) => 'queueSection' in item)).toEqual([]);
+    expect([isFactoryOverview(detailed), isFactoryOverview(overview)]).toEqual([true, true]);
+
+    const long = overviewOf({ issues: Array.from({ length: 151 }, (_, index) => issue(index + 1)) }).detailed;
+    expect(long).toMatchObject({ truncated: true, queueCounts: { ready: 151, backlog: 0 } });
+    expect(long.items).toHaveLength(150);
+    expect(isFactoryOverview(long)).toBe(true);
+  });
 });
 
 describe('Factory overview tests that wait for Dan', () => {

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { AuthenticationDenied } from '../auth/verify.js';
+import { installConditionalGet } from '../conditional-get.js';
 import { loadConfig } from '../config.js';
 import { createEventHub } from '../core/event-hub.js';
 import { createLogger } from '../logging.js';
@@ -82,7 +83,10 @@ function mergedTask(number: number, pull: number): TaskRecord {
   };
 }
 
-function harness() {
+function harness(
+  answerWithinMs?: number, timeline?: FactoryOverviewDeps['timeline'],
+  readPullFiles?: FactoryOverviewDeps['reader']['readPullFiles'],
+) {
   let now = start;
   const world = {
     issues: [issue(1)] as FactoryBoardIssue[],
@@ -124,17 +128,31 @@ function harness() {
     projects: { list: async () => [project, { ...project, id: '3', active: false }] },
     tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
-    reader: { read, issuePullRequests, readPullRequest, readDeployNeed },
+    reader: {
+      read, issuePullRequests, readPullRequest, readPullNaming: readPullRequest, readDeployNeed,
+      ...(readPullFiles ? { readPullFiles } : {}),
+    },
     tokens: { issueForRepositoryRead: async () => { world.onBuild?.(); return 'token'; } },
     deployments: { latestDeployment },
     announce,
+    ...(answerWithinMs === undefined ? {} : { answerWithinMs }),
+    ...(timeline ? { timeline } : {}),
   });
   return {
     service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
     advance: (ms: number) => { now += ms; },
+    /** Keeps the next GitHub reads waiting until the returned release is called. */
+    hold: () => {
+      let release!: () => void;
+      world.readGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { world.readGate = null; release(); };
+    },
     item: (overview: FactoryOverview, number: number) => overview.items.find((candidate) => candidate.issue.number === number)!,
   };
 }
+
+/** Lets every already released read finish. */
+const settle = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 describe('Factory overview service', () => {
   it('serves one build to concurrent requests and keeps it for a minute', async () => {
@@ -148,6 +166,228 @@ describe('Factory overview service', () => {
     h.advance(seconds(2));
     await h.service.get(project);
     expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers a slow rebuild with the last reading and says once when a changed or cleared one is in', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    let release = h.hold();
+    h.advance(seconds(61));
+    // Nothing is known to have changed: the reading of a minute ago is given as it is, and unchanged news is not announced.
+    expect((await h.service.get(project)).stale).toBe(false);
+    release();
+    await settle();
+    expect(h.announce).not.toHaveBeenCalled();
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.read).toHaveBeenCalledTimes(2);
+
+    release = h.hold();
+    h.advance(minutes(5));
+    const old = await h.service.get(project);
+    expect(old.stale).toBe(true);
+    expect(old.items.map((item) => item.stale)).toEqual([false]);
+    release();
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, false]]);
+    // The reread that announcement prompts is current and starts nothing, so it cannot announce again.
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.read).toHaveBeenCalledTimes(3);
+
+    // A stale mark is cleared once a minute at most; changed news is sent at once.
+    release = h.hold();
+    h.service.invalidate(project.id);
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    release = h.hold();
+    h.service.invalidate(project.id);
+    expect(h.item(await h.service.get(project), 1).tone).toBe('queued');
+    release();
+    await settle();
+    expect(h.announce.mock.calls[1]).toEqual([project.id, true]);
+    expect(h.item(await h.service.get(project), 1).tone).toBe('needs_dan');
+  });
+
+  it('never announces a failed refresh, marks its items stale while retrying and announces the recovery', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.world.readFails = true;
+    h.advance(seconds(61));
+    expect((await h.service.get(project)).items.map((item) => item.stale)).toEqual([true]);
+    let release = h.hold();
+    const retrying = await h.service.get(project);
+    expect(retrying.items.map((item) => item.stale)).toEqual([true]);
+    release();
+    await settle();
+    expect(h.announce).not.toHaveBeenCalled();
+
+    h.world.readFails = false;
+    release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    expect((await h.service.get(project)).stale).toBe(false);
+  });
+
+  it.each([
+    ['after what Dan did', (h: ReturnType<typeof harness>) => { h.service.acted(); return h.service.get(project); }],
+    ['for a verdict check', async (h: ReturnType<typeof harness>) => (await h.service.checked(project, 1)).item],
+  ])('waits for new reads %s', async (_case, ask) => {
+    const h = harness(5);
+    await h.service.get(project);
+    const release = h.hold();
+    let answered = false;
+    const reading = Promise.resolve(ask(h)).then(() => { answered = true; });
+    await new Promise((resolve) => { setTimeout(resolve, 30); });
+    expect(answered).toBe(false);
+    release();
+    await reading;
+    expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not make a current reader wait for a reconcile', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    const release = h.hold();
+    const pass = h.service.reconcile();
+    await settle();
+    expect(h.read).toHaveBeenCalledTimes(2);
+    expect((await h.service.get(project)).stale).toBe(false);
+    release();
+    await pass;
+  });
+
+  it('reads a merged pull request that several issues refer to once, until a verdict check asks again', async () => {
+    const h = harness();
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] }), issue(2, { labels: ['awaiting-test'] })];
+    const referring = { ...merged(90, 99), linkedIssues: [], refsIssues: [1, 2], mergedAt: new Date(start - minutes(5)).toISOString() };
+    h.world.pulls.set(1, referring);
+    h.world.pulls.set(2, referring);
+    await h.service.get(project);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(1);
+    // Another merge reads both issues again, but not the merged pull request they refer to.
+    h.world.records = { ...emptyRecords, pullRequests: [mergeRecord(91)] };
+    h.advance(seconds(61));
+    await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(4);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(1);
+    await h.service.checked(project, 1, [90]);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['the slow read is not waited for', 200],
+    ['the slow read finishes in time', 5_000],
+  ])('never offers a test from before an action that overtook it, when %s', async (_case, wait) => {
+    const h = harness(wait, async () => []);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    expect(h.item(await h.service.detailed(project), 1).test).toBeDefined();
+    h.advance(seconds(61));
+    const release = h.hold();
+    const reading = h.service.detailed(project);
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    // Dan approves on another device while that read, which saw the test, is still under way.
+    h.world.issues = [issue(1, { labels: ['test-approved'] })];
+    h.service.acted();
+    setTimeout(release, 300);
+    const item = h.item(await reading, 1);
+    expect(item.testVerdict).toBe('approved');
+    expect(item).not.toHaveProperty('awaitingTest');
+  });
+
+  it('offers no test when the read after an action fails', async () => {
+    const h = harness(5, async () => []);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    await h.service.detailed(project);
+    h.world.readFails = true;
+    h.service.acted();
+    const answer = await h.service.detailed(project);
+    expect(answer.stale).toBe(true);
+    expect(h.item(answer, 1)).toMatchObject({ awaitingTest: true, stale: true });
+    expect(h.item(answer, 1)).not.toHaveProperty('test');
+    expect(isFactoryOverview(answer)).toBe(true);
+  });
+
+  it.each([
+    ['at reconciliation', async (h: ReturnType<typeof harness>) => {
+      await h.service.reconcile();
+      return h.item(await h.service.detailed(project), 1);
+    }],
+    ['at a verdict check', async (h: ReturnType<typeof harness>) => (await h.service.checked(project, 1)).item!],
+  ])('drops a merged pull request edited to no longer refer to the issue %s', async (_when, read) => {
+    const h = harness(undefined, undefined, async () => ['src/app.ts']);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    const referring = { ...merged(90, 99), linkedIssues: [], refsIssues: [1], mergedAt: new Date(start - minutes(5)).toISOString() };
+    h.world.pulls.set(1, referring);
+    expect(h.item(await h.service.detailed(project), 1).pr).toMatchObject({ number: 90 });
+    h.world.pulls.set(1, { ...referring, refsIssues: [] });
+    expect(await read(h)).toMatchObject({ pr: null, rollout: null });
+  });
+
+  it('says once that a refresh behind a current-looking answer failed, and once that it recovered', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.advance(seconds(61));
+    let release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(false);
+    h.world.readFails = true;
+    release();
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, false]]);
+    // The reread it prompts is answered as old, and its own failure prompts nothing.
+    release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    h.world.readFails = false;
+    await h.service.get(project);
+    expect(h.announce).toHaveBeenCalledTimes(2);
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.announce).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not present the snapshot as current after a reconcile that failed', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.world.readFails = true;
+    await h.service.reconcile();
+    expect((await h.service.get(project)).items.map((item) => item.stale)).toEqual([true]);
+    h.world.readFails = false;
+    expect((await h.service.get(project)).stale).toBe(false);
+  });
+
+  it('sends one event for what one reconcile found, however many readers joined it', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.advance(seconds(61));
+    h.world.issues = [issue(1, { title: 'Renamed' })];
+    const release = h.hold();
+    const pass = h.service.reconcile();
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    await Promise.all([h.service.get(project), h.service.detailed(project)]);
+    release();
+    await pass;
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, true]]);
+  });
+
+  it.each([
+    ['title', issue(1, { title: 'Renamed' })],
+    ['phase', issue(1, { labels: ['P1'] })],
+  ])('announces a missed %s change, but not times that only moved', async (_name, changed) => {
+    const h = harness();
+    await h.service.reconcile();
+    h.advance(minutes(15));
+    h.world.issues = [issue(1, { updatedAt: new Date(start).toISOString() })];
+    await h.service.reconcile();
+    expect(h.announce).not.toHaveBeenCalled();
+    h.world.issues = [changed];
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
   });
 
   it('rebuilds after an event, including one that arrives while a build is running', async () => {
@@ -234,7 +474,7 @@ describe('Factory overview service', () => {
     h.world.issues = [issue(1, { labels: ['needs-decision'] })];
     await h.service.reconcile();
     expect(h.announce).toHaveBeenCalledTimes(1);
-    expect(h.announce).toHaveBeenCalledWith(project.id);
+    expect(h.announce).toHaveBeenCalledWith(project.id, true);
     const changed = await h.service.get(project);
     expect(h.item(changed, 1)).toMatchObject({ tone: 'needs_dan' });
     expect(changed.drift).toEqual([{
@@ -474,7 +714,7 @@ describe('Factory overview service', () => {
     } as never;
     await h.service.reconcile();
     expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'working' });
-    expect(h.announce).toHaveBeenCalledWith(project.id);
+    expect(h.announce).toHaveBeenCalledWith(project.id, true);
   });
 
   it.each([
@@ -589,8 +829,15 @@ describe('GET /factory/overview', () => {
   const apps: ReturnType<typeof Fastify>[] = [];
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[] } = {}) {
+  async function route(options: {
+    stores?: boolean; readFails?: boolean; labels?: string[]; owner?: boolean; extra?: Record<string, unknown>;
+  } = {}) {
     const app = Fastify();
+    installConditionalGet(app);
+    if (options.owner) {
+      app.decorateRequest('principal', null);
+      app.addHook('onRequest', async (request) => { request.principal = { objectId: 'owner' } as never; });
+    }
     const hub = createEventHub<{ type: 'board'; projectId: string; version: number }>();
     const read = vi.fn(async () => {
       if (options.readFails) throw new Error('GitHub is down');
@@ -605,12 +852,71 @@ describe('GET /factory/overview', () => {
       nowEventHub: hub,
       publishFactoryBoardChange: vi.fn(),
       isStopping: false,
+      ...options.extra,
     });
     registerFactoryOverview(app, 60_000);
+    app.post('/factory/action', async () => ({ done: true }));
     await app.ready();
     apps.push(app);
     return { app, read, hub };
   }
+
+  it.each([
+    ['he approves on another device', 'action', 1, 'test-approved'],
+    ['he acts during the next read too', 'action', 2, 'awaiting-test'],
+    ['a GitHub event changes the test', 'event', 1, 'test-approved'],
+  ])('checks again after adding his private feedback, when %s', async (_case, kind, times, after) => {
+    let label = 'awaiting-test';
+    let left = 0;
+    let act = async (): Promise<unknown> => undefined;
+    const { app, hub } = await route({
+      owner: true,
+      extra: {
+        factoryBoardReader: {
+          read: async () => ({
+            issues: [issue(1, { labels: [label] }), issue(2, { labels: ['test-failed'] })], pullRequests: [],
+          }),
+          issuePullRequests: async () => [], readPullRequest: vi.fn(),
+        },
+        githubIssueClient: { readTimeline: async () => [] },
+        testVerdictStore: {
+          current: async () => new Map(), supersede: async () => undefined,
+          feedback: async () => { await act(); return new Map(); },
+        },
+      },
+    });
+    const url = '/factory/overview?project=2&include=tests&verdicts=1';
+    const offered = await app.inject({ method: 'GET', url });
+    const itemOf = (response: typeof offered) =>
+      (response.json() as FactoryOverview).items.find((candidate) => candidate.issue.number === 1)!;
+    expect(itemOf(offered).test).toBeDefined();
+    // It happens while the next read is still adding what he wrote.
+    left = times;
+    act = async () => {
+      if (left === 0) return;
+      left -= 1;
+      label = after;
+      if (kind === 'event') hub.publish({ type: 'board', projectId: '2', version: 2 });
+      else await app.inject({ method: 'POST', url: '/factory/action' });
+    };
+    const answer = await app.inject({ method: 'GET', url, headers: { 'if-none-match': String(offered.headers.etag) } });
+    // Not a 304 for the report he had, which would leave the old test on screen.
+    expect(answer.statusCode).toBe(200);
+    expect(left).toBe(0);
+    expect(itemOf(answer)).not.toHaveProperty('test');
+    expect(itemOf(answer)).toMatchObject(times === 1 ? { testVerdict: 'approved' } : { awaitingTest: true, stale: true });
+    expect(isFactoryOverview(answer.json())).toBe(true);
+  });
+
+  it('reads again for the next answer after Dan does something on a Factory route', async () => {
+    const { app, read } = await route({ owner: true });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(1);
+    await app.inject({ method: 'POST', url: '/factory/action' });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 
   it('refuses a caller who is not the owner before reading any project or GitHub data', async () => {
     const config = loadConfig({});

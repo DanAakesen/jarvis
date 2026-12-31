@@ -26,11 +26,14 @@ export const testVerdictSweepMs = 60_000;
 /** `replaced`: the test is no longer the one Dan answered, so nothing more is written and the verdict is given up. */
 export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 
-/** Whether the delivery answered still stands. `covers` comes when it had to be read again, so GitHub is read again too. */
-export interface DeliveryAnswer {
-  readonly test: 'same' | 'other' | 'unknown';
-  readonly covers?: (timeline: readonly IssueTimelineEntry[]) => boolean;
-}
+/** Whether the delivery answered still stands. */
+export type DeliveryAnswer = { readonly test: 'other' | 'unknown' } | {
+  readonly test: 'same';
+  /** Whether a later reading of the timeline still shows no delivery the answer lacks. */
+  readonly covers: (timeline: readonly IssueTimelineEntry[]) => boolean;
+  /** False once a merged pull request it was judged on closes or refers to the issue differently. Reads only those. */
+  readonly stands: () => Promise<boolean>;
+};
 
 export interface VerdictCheck {
   delivery(timeline: readonly IssueTimelineEntry[], posted: boolean): Promise<DeliveryAnswer>;
@@ -124,13 +127,16 @@ export async function applyVerdict(
     if (!seen) return 'replaced';
     // A test that cannot be shown to be the same one is left alone and tried again.
     if (seen.testing && seen.open) {
-      const { test, covers } = await check.delivery(seen.timeline, posted);
-      if (test !== 'same') return test === 'other' && !posted ? 'replaced' : 'unconfirmed';
-      if (covers) {
-        // Reading it again took a while, so what GitHub shows now decides.
-        seen = judge(await read());
-        if (!seen) return 'replaced';
-        if (seen.testing && seen.open && !covers(seen.timeline)) return 'unconfirmed';
+      const delivery = await check.delivery(seen.timeline, posted);
+      if (delivery.test !== 'same') return delivery.test === 'other' && !posted ? 'replaced' : 'unconfirmed';
+      // Judging the delivery took a while, so what a write depends on is read once more, together and last: the issue, its
+      // timeline and what the delivering pull requests name. Only the renewal of ownership comes between this and the write.
+      const [latest, standing] = await Promise.all([read(), delivery.stands()]);
+      seen = judge(latest);
+      if (!seen) return 'replaced';
+      if (seen.testing && seen.open) {
+        if (!standing) return posted ? 'unconfirmed' : 'replaced';
+        if (!delivery.covers(seen.timeline)) return 'unconfirmed';
       }
     }
     const { at, lastLabeled, labels, testing } = seen;
@@ -181,7 +187,12 @@ async function checkDelivery(
 ): Promise<DeliveryAnswer> {
   const missing = (basis: TestBasis, latest: readonly IssueTimelineEntry[], fresh: boolean) =>
     unaccounted(latest, project.repo, record.issue, basis, fresh);
-  if (first?.complete && missing(first, timeline, false).length === 0) return { test: 'same' };
+  const same = (basis: TestBasis, fresh: boolean): DeliveryAnswer => ({
+    test: 'same',
+    covers: (latest) => missing(basis, latest, fresh).length === 0,
+    stands: async () => !await service.edited(project, record.issue, basis),
+  });
+  if (first?.complete && missing(first, timeline, false).length === 0) return same(first, false);
   try {
     let read = await service.checked(project, record.issue, first ? missing(first, timeline, false) : []);
     // A delivery beyond the newest pull requests is read by name, once the test itself could be read.
@@ -194,8 +205,7 @@ async function checkDelivery(
     if (revision === undefined) return { test: 'unknown' };
     // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
     if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return { test: 'other' };
-    const covers = (latest: readonly IssueTimelineEntry[]) => missing(basis, latest, true).length === 0;
-    return covers(timeline) ? { test: 'same', covers } : { test: 'unknown' };
+    return missing(basis, timeline, true).length === 0 ? same(basis, true) : { test: 'unknown' };
   } catch {
     return { test: 'unknown' };
   }
@@ -233,7 +243,11 @@ async function finish(
       await store.release(record.requestId, owner);
     }
   }
-  if (outcome === 'saved' || outcome === 'replaced') app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
+  if (outcome === 'saved' || outcome === 'replaced') {
+    // Also for a verdict finished by the sweep, which no request of Dan's marks.
+    service.acted();
+    app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
+  }
   app.log.info({ projectId: project.id, verdict: record.verdict, outcome, attempts: record.attempts }, 'factory.test_verdict');
   return outcome;
 }

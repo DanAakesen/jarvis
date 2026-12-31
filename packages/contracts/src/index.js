@@ -2775,6 +2775,7 @@ export const factoryTestVerdicts = Object.freeze(['approved', 'failed']);
 export const factoryTestReasons = Object.freeze(['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow']);
 export const factoryTestDeviceKeys = Object.freeze(['iphone', 'windows', 'watch', 'backend', 'other']);
 export const factoryWorkingStageKeys = Object.freeze(['coding', 'checks', 'review', 'release', 'other']);
+const overviewQueueSections = Object.freeze(['ready', 'backlog']);
 const testRevisionPattern = /^[A-Za-z0-9_-]{8,64}$/;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -2850,6 +2851,16 @@ function isTestDeviceKeys(value) {
     new Set(value).size === value.length;
 }
 
+/** Board queue totals, counted before the list is cut; queued work in neither section is only in `counts.queued`. */
+function isOverviewQueue({ queueCounts, items, counts, truncated }) {
+  if (queueCounts === undefined) return items.every((item) => item.queueSection === undefined);
+  return isCountRecord(queueCounts, overviewQueueSections) && sumOf(queueCounts) <= counts.queued &&
+    overviewQueueSections.every((section) => {
+      const shown = items.filter((item) => item.queueSection === section).length;
+      return truncated ? shown <= queueCounts[section] : shown === queueCounts[section];
+    });
+}
+
 /** A verdict on one tested revision. Failed needs a reason or a note; approved takes neither. */
 export function isFactoryTestVerdictRequest(value) {
   if (!hasExactKeys(value, ['project', 'revision', 'requestId', 'verdict', 'reasons'], ['note'])) return false;
@@ -2888,7 +2899,10 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback', 'testDeviceKeys'])) return false;
+  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback', 'testDeviceKeys', 'queueSection'])) return false;
+  // Only unanswered queued work is in a board queue section.
+  if (value.queueSection !== undefined && (value.tone !== 'queued' || value.testVerdict !== undefined ||
+      !overviewQueueSections.includes(value.queueSection))) return false;
   // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
   if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
   if (value.test !== undefined && (value.awaitingTest !== true || !isOverviewTest(value.test))) return false;
@@ -2929,7 +2943,7 @@ export function isFactoryOverview(value) {
   if (!hasExactKeys(value, [
     'project', 'generatedAt', 'reconciledAt', 'reason', 'stale', 'doneWindowHours', 'counts', 'items',
     'truncated', 'drift',
-  ], ['testDevices', 'workingStages', 'workingFailing'])) return false;
+  ], ['testDevices', 'workingStages', 'workingFailing', 'queueCounts'])) return false;
   const { project, counts } = value;
   return hasExactKeys(project, ['id', 'repo']) &&
     isTaskEventId(project.id) &&
@@ -2956,6 +2970,7 @@ export function isFactoryOverview(value) {
     value.items.every(isOverviewItem) &&
     isOverviewWithinCounts(value) &&
     isOverviewTestDevices(value) &&
+    isOverviewQueue(value) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
     typeof value.truncated === 'boolean' &&
     (value.truncated || value.items.length === counts.total &&

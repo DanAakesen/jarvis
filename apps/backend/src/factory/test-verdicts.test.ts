@@ -8,8 +8,8 @@ import { loadConfig } from '../config.js';
 import { GitHubIssueRequestError, type GitHubIssueClient, type IssueTimelineEntry } from '../github/issues.js';
 import { createLogger } from '../logging.js';
 import {
-  linkedIssueNumbers, refsIssueNumbers, type FactoryBoardIssue, type FactoryBoardPullRequestSource, type FactoryBoardReader,
-  type WorkPullRequest,
+  createGitHubFactoryBoardReader, linkedIssueNumbers, refsIssueNumbers, type FactoryBoardIssue, type FactoryBoardPullRequestSource,
+  type FactoryBoardReader, type WorkPullRequest,
 } from './board.js';
 import type { Project } from './projects.js';
 import type { ReleaseViewRecords } from './release-view.js';
@@ -134,6 +134,10 @@ function github() {
         number, url: open.url, state: 'open', draft: open.draft, checks: 'pending', mergeSha: null, baseBranch: 'main',
         linkedIssues: [...linkedIssueNumbers(open.body ?? '', 'dan/app')], refsIssues: [...refsIssueNumbers(text, 'dan/app')],
       };
+    },
+    readPullNaming: async (_repository, _token, number) => {
+      const found = mergedPulls.get(number)!;
+      return { number, linkedIssues: found.linkedIssues, refsIssues: found.refsIssues ?? [] };
     },
     readPullFiles: async (_repository, _token, number) => files.get(number) ?? ['apps/ios/Chat.swift'],
     readDeployNeed: async () => 'not_needed',
@@ -281,6 +285,54 @@ function documentationGainsCode(repository: ReturnType<typeof github>) {
     number: 2901, url: 'https://github.com/dan/app/pull/2901', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
     mergedAt: new Date().toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2858],
   });
+}
+
+/**
+ * The production reader's pull request reads over a mocked GitHub that answers from the repository. Returns the paths asked for;
+ * `during` runs as each arrives, before it is answered, and may answer instead.
+ */
+function productionPullReads(repository: ReturnType<typeof github>, during: (path: string) => Response | void = () => {}) {
+  const requests: string[] = [];
+  const real = createGitHubFactoryBoardReader(async (input) => {
+    const path = new URL(String(input)).pathname.replace('/repos/dan/app', '');
+    requests.push(path);
+    const instead = during(path);
+    if (instead) return instead;
+    const number = Number(/^\/pulls\/(\d+)$/u.exec(path)?.[1]);
+    if (number) {
+      const merged = repository.mergedPulls.get(number);
+      const open = repository.openPulls.find((pull) => pull.number === number);
+      return Response.json({
+        number, title: merged ? 'Change' : open!.title,
+        body: merged ? (merged.refsIssues ?? []).map((issue) => `Refs #${issue}`).join('\n') : open!.body,
+        html_url: `https://github.com/dan/app/pull/${number}`, draft: open?.draft ?? false,
+        state: merged ? 'closed' : 'open', merged: Boolean(merged), merge_commit_sha: merged?.mergeSha ?? null,
+        ...(merged ? { merged_at: merged.mergedAt } : {}),
+        head: { sha: merged?.mergeSha ?? 'e'.repeat(40), ref: 'change' }, base: { ref: 'main' },
+      });
+    }
+    if (path.endsWith('/check-runs')) {
+      return Response.json({ total_count: 1, check_runs: [{ name: 'ci', status: 'completed', conclusion: 'success' }] });
+    }
+    if (path.endsWith('/status')) return Response.json({ state: 'success', total_count: 0, statuses: [] });
+    if (path.startsWith('/rules/')) return Response.json([]);
+    return Response.json({ data: { repository: { pullRequest: null } } });
+  });
+  repository.reader.readPullRequest = real.readPullRequest;
+  repository.reader.readPullNaming = real.readPullNaming;
+  return requests;
+}
+
+/** A store that tells when a verdict has been saved: everything asked of GitHub after that leads up to the first write. */
+function tellingStore(saved: () => void) {
+  const verdicts = createMemoryTestVerdictStore(() => Date.now());
+  const claim = verdicts.store.claim.bind(verdicts.store);
+  verdicts.store.claim = async (record) => {
+    const held = await claim(record);
+    saved();
+    return held;
+  };
+  return verdicts;
 }
 
 /** The revision the release before this one built for #2858 as `synapse` sets it up. */
@@ -785,6 +837,101 @@ describe('Factory test verdict', () => {
     expect((await send(2858, body)).json()).toMatchObject({ code: 'stale' });
     expect(repository.writes).toEqual([]);
     expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
+  });
+
+  it.each([
+    ['while the test is first read', 'board'],
+    ['after that check, before anything is written', 'timeline'],
+  ])('writes nothing when the delivering pull request is edited to no longer refer to the issue %s', async (_when, moment) => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    deliverAgain(repository);
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    const unrefer = () => repository.mergedPulls.set(2950, { ...repository.mergedPulls.get(2950)!, refsIssues: [] });
+    if (moment === 'board') onBoardRead(repository, unrefer);
+    else {
+      const timelineRead = repository.client.readTimeline!.bind(repository.client);
+      let timelines = 0;
+      repository.client.readTimeline = async (...args) => {
+        const found = await timelineRead(...args);
+        // The answer's own reading of the test, then the attempt's before it writes.
+        if (++timelines === 2) unrefer();
+        return found;
+      };
+    }
+    const answer = await send(2858, body);
+    expect([answer.statusCode, answer.json()]).toEqual([409, expect.objectContaining({ code: 'stale' })]);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+    expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
+    // What is offered next is the test without that delivery, so it can be answered.
+    const offered = (await item(2858)).test!.revision;
+    expect(offered).not.toBe(body.revision);
+    expect((await send(2858, request(offered, { verdict: 'approved', reasons: [] }))).statusCode).toBe(200);
+  });
+
+  it('asks only for the delivering pull request itself before it writes', async () => {
+    const repository = synapse();
+    deliverAgain(repository);
+    const requests = productionPullReads(repository);
+    const { item, send } = await factory(repository, tellingStore(() => { requests.length = 0; }));
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    expect((await send(2858, body)).statusCode).toBe(200);
+    // No checks, commit status, branch rules or reviews: nothing to wait for between the reading and the write.
+    expect(requests).toEqual(['/pulls/2950']);
+  });
+
+  it.each([
+    ['the delivery stops referring to the issue', 'approved', (repository: ReturnType<typeof github>) => {
+      repository.mergedPulls.set(2950, { ...repository.mergedPulls.get(2950)!, refsIssues: [] });
+    }],
+    ['the test is asked for again', 'approved', contradictions['a new test request']!],
+    ['the test note is replaced', 'approved', contradictions['a new test note']!],
+    ['the test is asked for again under a failed verdict', 'failed', contradictions['a new test request']!],
+  ])('writes nothing when %s while the last reads are under way', async (_what, verdict, change) => {
+    const repository = synapse();
+    deliverAgain(repository);
+    let saved = false;
+    productionPullReads(repository, (path) => {
+      if (!saved || path !== '/pulls/2950') return;
+      saved = false;
+      change(repository);
+    });
+    // A timeline is the longer read, so it answers after the pull request was asked for.
+    const timelineRead = repository.client.readTimeline!.bind(repository.client);
+    repository.client.readTimeline = async (...args) => {
+      await new Promise((resolve) => { setTimeout(resolve, 20); });
+      return timelineRead(...args);
+    };
+    const { item, send, verdicts } = await factory(repository, tellingStore(() => { saved = true; }));
+    const body = request((await item(2858)).test!.revision, verdict === 'approved' ? { verdict, reasons: [] } : {});
+    const answer = await send(2858, body);
+    expect([answer.statusCode, answer.json()]).toEqual([409, expect.objectContaining({ code: 'stale' })]);
+    expect(repository.writes).toEqual([]);
+    expect(repository.issues.get(2858)!.labels).toEqual(expect.arrayContaining(['awaiting-test', 'CopilotLocal']));
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+  });
+
+  it.each([
+    ['GitHub fails', () => new Response('{}', { status: 500 })],
+    ['GitHub answers with another pull request', () => Response.json({
+      number: 1, body: null, draft: false, html_url: 'https://github.com/dan/app/pull/1',
+    })],
+  ])('saves nothing and asks once when %s on the last read, and approves the next send', async (_what, broken) => {
+    const repository = synapse();
+    deliverAgain(repository);
+    let failing = false;
+    let saved = false;
+    const requests = productionPullReads(repository, () => failing && saved ? broken() : undefined);
+    const { item, send, verdicts } = await factory(repository, tellingStore(() => { saved = true; requests.length = 0; }));
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    failing = true;
+    expect((await send(2858, body)).statusCode).toBe(503);
+    expect(requests).toEqual(['/pulls/2950']);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()]).toEqual([]);
+    failing = false;
+    saved = false;
+    expect((await send(2858, body)).statusCode).toBe(200);
   });
 
   it('still approves when only documentation merged since the test was asked for, reading it once more', async () => {
