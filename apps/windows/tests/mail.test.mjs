@@ -2599,20 +2599,29 @@ test("an attribution keeps its history, quoted or not, and never takes the commi
 });
 
 test("an unclear start of the original changes nothing and says why", async () => {
-  for (const written of [
-    "<div>Den 4. januar 2027 overføres 500 kr. som aftalt.</div><div>Anna Andersen &lt;anna@example.test&gt; wrote:</div>",
-    "<div>Den 4. januar kl. 10.00 overføres 500 kr</div><div>Anna Andersen &lt;anna@example.test&gt; wrote:</div>",
-    "<div>On Monday 4 January 2027 the 500 kr. go out</div><div>Anna wrote:</div>",
-    "<div>I will pay 500 kr.</div><div>2026 skrev anna:</div>",
-    "<div>4. januar 2027 overføres 500 kr som Anna wrote:</div>",
-  ]) for (const plain of [false, true]) {
-    const { composer, source } = await phoneReply("<div>Kan du betale?</div>", written, plain);
+  const address = "&lt;anna@example.test&gt;";
+  for (const [own, header] of [
+    ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Anna Andersen " + address + " wrote:"],
+    ["Den 4. januar kl. 10.00 overføres 500 kr", "skrev Anna Andersen " + address + ":"],
+    ["Den 4. januar 2027 overføres 500 kr kl. 10.00", "Anna " + address + " wrote:"],
+    ["On 4 January the payment of 500 kr goes through at 10:00", "Anna " + address + " wrote:"],
+    ["DEN 4. JANUAR KL. 10.00 OVERFØRES 500 KR!", "skrev anna andersen " + address + ":"],
+    ["On Friday, 1 January 2027 the 500 kr goes out,", "Anna wrote:"],
+    ["Den 4. januar 2027 overføres 500 kr, desværre", "wrote:"],
+    ["I will pay 500 kr.", "2026 skrev anna:"],
+    ["4. januar 2027 overføres 500 kr som Anna wrote:", ""],
+  ]) for (const marked of [false, true]) for (const plain of [false, true]) {
+    // A marked quote straight under a line that is no attribution of its own settles the start.
+    if (marked && (own.startsWith("I will") || !header)) continue;
+    const asked = "<div>Kan du betale?</div>";
+    const { composer, source } = await phoneReply(marked ? "<blockquote>" + asked + "</blockquote>" : asked,
+      "<div>" + own + "</div>" + (header && "<div>" + header + "</div>"), plain);
     const before = composer.state.fields;
     await composer.suggest(source);
     composer.useAlternative();
-    await composer.flush();
-    assert.deepEqual([composer.state.fields.text, composer.state.fields.html], [before.text, before.html], written);
-    assert.ok(composer.state.alternative && composer.state.notice.includes("nothing was changed"), composer.state.notice);
+    assert.equal(composer.hasUnsaved(), false, "nothing is written: " + own);
+    assert.deepEqual([composer.state.fields.text, composer.state.fields.html], [before.text, before.html], own);
+    assert.ok(composer.state.alternative && composer.state.notice.includes("nothing was changed"), own + " | " + composer.state.notice);
   }
 });
 

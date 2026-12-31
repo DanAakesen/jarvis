@@ -271,27 +271,45 @@ const introduces = (words: string) => ending.test(words) && !ownVoice(words);
 const attributionLike = (words: string) => /(?:\bwrote\b|\bskrev\b|@[^<>\s]*>).*:$/u.test(words) && !ownVoice(words);
 // A full stop after a year, a time or a whole weekday or month ends a sentence, not a wrapped line of an attribution.
 const sentenceEnd = /(?:\d{4}|\d[.:]\d\d|dag|day|januar|februar|marts|april|maj|juni|juli|august|september|oktober|november|december|january|february|march|may|june|july|october)\.$/i;
-// A full stop that is not a name's initial, a title or an abbreviation such as "a.m." may end the person's own sentence.
-const finished = (words: string) => /[.!?]$/.test(words) && !/(?:\s\p{Lu}\p{Ll}{0,3}|\p{L}\.\p{L})\.$/u.test(words);
-// Where a mail app breaks an attribution off: at its verb, "<", a comma, a name after a comma or its time.
-const brokenOff = /\bskrev\b|[<,]$|,\s*\p{Lu}[\p{L}'’.-]*(?:\s+\p{Lu}[\p{L}'’.-]*)*$|\d[.:]\d\d(?:\s*[APap]\.?[Mm]\.?)?$/u;
+// What a dated head holds: "On"/"Den", weekday, date, year, time and their connectors, and no other words or numbers.
+const dateMaterial = new RegExp(`(?<![\\p{L}\\d])(?:on|den|at|kl|klokken|[ap]\\.?m|cet|cest|(?:gmt|utc)(?:[+-]\\d{1,2}(?::?\\d\\d)?)?|[+-]\\d{4}|${weekday}|${date}|(?:19|20)\\d\\d|\\d{1,2}(?:[.:]\\d\\d)+)(?![\\p{L}\\d])`, "giu");
+const dateOnly = (words: string) => !/[\p{L}\d]/u.test(words.replace(dateMaterial, ""));
+const weekdayIn = new RegExp(`(?<!\\p{L})${weekday}`, "iu"), year = /\b(?:19|20)\d\d\b/, time = /\d[.:]\d\d/;
+// A dated head and then the sender's name: "… 2026 at 10:00, anna" or "… 10:00 AM Anna Andersen <a@b>".
+const namedHead = /^(.*(?:(?:19|20)\d\d|\d[.:]\d\d(?:\s*[APap]\.?[Mm]\.?)?))(?:,\s*\p{L}|,?\s+\p{Lu})[\p{L}'’.-]*(?:\s+\p{Lu}[\p{L}'’.-]*)*(?:\s+<[^<>]*>)?$/u;
 
 /**
- * The line an attribution starting on line `from` ends on, or null. A long one may wrap twice. `doubtful` says that a line in it
- * could also start the original by itself, below words of the person's own.
+ * Whether the first of several joined lines surely begins an attribution and is not the person's own sentence, which only the
+ * line itself can show: whatever stands below it may be a whole attribution of its own.
+ */
+function beginsAttribution(first: string, rest: string) {
+  // It breaks off inside the sender's address.
+  if (first.endsWith("<")) return true;
+  // It is only a date: a full one as mail apps write it, or one whose time follows.
+  if (dateOnly(first)) return weekdayIn.test(first) && year.test(first) || !time.test(first) && time.test(rest);
+  const head = namedHead.exec(first)?.[1];
+  if (head && year.test(head) && dateOnly(head)) return true;
+  // The Danish verb precedes a name that goes on; or the address ends it and only the verb follows.
+  return /\bskrev\s+[\p{L}'’.-]+(?:\s+\p{Lu}[\p{L}'’.-]*)*$/u.test(first) && !/\b(?:wrote|skrev)\b/.test(rest) ||
+    /@[^<>\s]*>$/.test(first) && /^(?:wrote|skrev)\s*:$/.test(rest);
+}
+
+/**
+ * The line an attribution starting on line `from` ends on, or null. A long one may wrap twice. `doubtful` says that the lines
+ * above its end may be words of the person's own.
  */
 function attributionEnd(lines: Line[], from: number) {
-  let { words } = lines[from]!;
-  if (attributes(words)) return { to: from, doubtful: false };
-  if (!opening.test(words)) return null;
-  let doubtful = false;
+  const first = lines[from]!.words;
+  if (attributes(first)) return { to: from, doubtful: false };
+  if (!opening.test(first)) return null;
+  let rest = "";
   for (let to = from + 1; to <= from + 2; to++) {
-    const next = lines[to], above = lines[to - 1]?.words ?? "";
+    const next = lines[to];
     // A line opening with "On"/"Den", or with a date below words that already hold one, starts an attribution of its own.
-    if (!next || next.gap || sentenceEnd.test(above) || opening.test(next.words) && (/^(?:On|Den)\s/.test(next.words) || wholeDate.test(words))) break;
-    doubtful ||= /^\p{Lu}/u.test(next.words) && (finished(above) || ending.test(next.words) && !brokenOff.test(above));
-    words += " " + next.words;
-    if (ending.test(words) && !ownVoice(words)) return { to, doubtful };
+    if (!next || next.gap || sentenceEnd.test(lines[to - 1]!.words) || opening.test(next.words) && (/^(?:On|Den)\s/.test(next.words) || wholeDate.test(first + " " + rest))) break;
+    rest = rest ? rest + " " + next.words : next.words;
+    const words = first + " " + rest;
+    if (ending.test(words) && !ownVoice(words)) return { to, doubtful: !beginsAttribution(first, rest) };
   }
   return null;
 }
