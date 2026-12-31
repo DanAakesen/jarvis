@@ -26,10 +26,14 @@ export const testVerdictSweepMs = 60_000;
 /** `replaced`: the test is no longer the one Dan answered, so nothing more is written and the verdict is given up. */
 export type ApplyOutcome = 'saved' | 'unchanged' | 'unconfirmed' | 'replaced';
 
-/** Whether the delivery answered still stands. `covers` comes when it had to be read again, so GitHub is read again too. */
+/**
+ * Whether the delivery answered still stands. `covers` comes when it had to be read again, so GitHub is read again too. `stands`
+ * is read last, before the first write: false once what the delivery was judged on has been edited.
+ */
 export interface DeliveryAnswer {
   readonly test: 'same' | 'other' | 'unknown';
   readonly covers?: (timeline: readonly IssueTimelineEntry[]) => boolean;
+  readonly stands?: () => Promise<boolean>;
 }
 
 export interface VerdictCheck {
@@ -124,7 +128,7 @@ export async function applyVerdict(
     if (!seen) return 'replaced';
     // A test that cannot be shown to be the same one is left alone and tried again.
     if (seen.testing && seen.open) {
-      const { test, covers } = await check.delivery(seen.timeline, posted);
+      const { test, covers, stands } = await check.delivery(seen.timeline, posted);
       if (test !== 'same') return test === 'other' && !posted ? 'replaced' : 'unconfirmed';
       if (covers) {
         // Reading it again took a while, so what GitHub shows now decides.
@@ -132,6 +136,8 @@ export async function applyVerdict(
         if (!seen) return 'replaced';
         if (seen.testing && seen.open && !covers(seen.timeline)) return 'unconfirmed';
       }
+      // After every other read: a merged pull request's text can be edited while they run.
+      if (stands && seen.testing && seen.open && !await stands()) return posted ? 'unconfirmed' : 'replaced';
     }
     const { at, lastLabeled, labels, testing } = seen;
 
@@ -181,7 +187,8 @@ async function checkDelivery(
 ): Promise<DeliveryAnswer> {
   const missing = (basis: TestBasis, latest: readonly IssueTimelineEntry[], fresh: boolean) =>
     unaccounted(latest, project.repo, record.issue, basis, fresh);
-  if (first?.complete && missing(first, timeline, false).length === 0) return { test: 'same' };
+  const stands = (basis: TestBasis) => async () => !await service.edited(project, record.issue, basis);
+  if (first?.complete && missing(first, timeline, false).length === 0) return { test: 'same', stands: stands(first) };
   try {
     let read = await service.checked(project, record.issue, first ? missing(first, timeline, false) : []);
     // A delivery beyond the newest pull requests is read by name, once the test itself could be read.
@@ -195,7 +202,7 @@ async function checkDelivery(
     // Once posted only the build has to match: a draft pull request opened for the rework is not another build.
     if (posted ? testBuildOf(revision) !== testBuildOf(record.revision) : revision !== record.revision) return { test: 'other' };
     const covers = (latest: readonly IssueTimelineEntry[]) => missing(basis, latest, true).length === 0;
-    return covers(timeline) ? { test: 'same', covers } : { test: 'unknown' };
+    return covers(timeline) ? { test: 'same', covers, stands: stands(basis) } : { test: 'unknown' };
   } catch {
     return { test: 'unknown' };
   }

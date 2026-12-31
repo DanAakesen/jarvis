@@ -787,6 +787,36 @@ describe('Factory test verdict', () => {
     expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
   });
 
+  it.each([
+    ['while the test is first read', 'board'],
+    ['after that check, before anything is written', 'timeline'],
+  ])('writes nothing when the delivering pull request is edited to no longer refer to the issue %s', async (_when, moment) => {
+    const { repository, item, send, verdicts } = await factory(synapse());
+    deliverAgain(repository);
+    const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });
+    const unrefer = () => repository.mergedPulls.set(2950, { ...repository.mergedPulls.get(2950)!, refsIssues: [] });
+    if (moment === 'board') onBoardRead(repository, unrefer);
+    else {
+      const timelineRead = repository.client.readTimeline!.bind(repository.client);
+      let timelines = 0;
+      repository.client.readTimeline = async (...args) => {
+        const found = await timelineRead(...args);
+        // The answer's own reading of the test, then the attempt's before it writes.
+        if (++timelines === 2) unrefer();
+        return found;
+      };
+    }
+    const answer = await send(2858, body);
+    expect([answer.statusCode, answer.json()]).toEqual([409, expect.objectContaining({ code: 'stale' })]);
+    expect(repository.writes).toEqual([]);
+    expect([...verdicts.rows.values()].map((row) => row.status)).toEqual(['rejected']);
+    expect(repository.issues.get(2858)!.labels).toContain('awaiting-test');
+    // What is offered next is the test without that delivery, so it can be answered.
+    const offered = (await item(2858)).test!.revision;
+    expect(offered).not.toBe(body.revision);
+    expect((await send(2858, request(offered, { verdict: 'approved', reasons: [] }))).statusCode).toBe(200);
+  });
+
   it('still approves when only documentation merged since the test was asked for, reading it once more', async () => {
     const { repository, item, send } = await factory(synapse());
     const body = request((await item(2858)).test!.revision, { verdict: 'approved', reasons: [] });

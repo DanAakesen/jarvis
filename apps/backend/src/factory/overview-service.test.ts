@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
 import { buildApp } from '../app.js';
 import { AuthenticationDenied } from '../auth/verify.js';
+import { installConditionalGet } from '../conditional-get.js';
 import { loadConfig } from '../config.js';
 import { createEventHub } from '../core/event-hub.js';
 import { createLogger } from '../logging.js';
@@ -354,6 +355,21 @@ describe('Factory overview service', () => {
     expect((await h.service.get(project)).items.map((item) => item.stale)).toEqual([true]);
     h.world.readFails = false;
     expect((await h.service.get(project)).stale).toBe(false);
+  });
+
+  it('sends one event for what one reconcile found, however many readers joined it', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.advance(seconds(61));
+    h.world.issues = [issue(1, { title: 'Renamed' })];
+    const release = h.hold();
+    const pass = h.service.reconcile();
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    await Promise.all([h.service.get(project), h.service.detailed(project)]);
+    release();
+    await pass;
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, true]]);
   });
 
   it.each([
@@ -810,8 +826,11 @@ describe('GET /factory/overview', () => {
   const apps: ReturnType<typeof Fastify>[] = [];
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[]; owner?: boolean } = {}) {
+  async function route(options: {
+    stores?: boolean; readFails?: boolean; labels?: string[]; owner?: boolean; extra?: Record<string, unknown>;
+  } = {}) {
     const app = Fastify();
+    installConditionalGet(app);
     if (options.owner) {
       app.decorateRequest('principal', null);
       app.addHook('onRequest', async (request) => { request.principal = { objectId: 'owner' } as never; });
@@ -830,6 +849,7 @@ describe('GET /factory/overview', () => {
       nowEventHub: hub,
       publishFactoryBoardChange: vi.fn(),
       isStopping: false,
+      ...options.extra,
     });
     registerFactoryOverview(app, 60_000);
     app.post('/factory/action', async () => ({ done: true }));
@@ -837,6 +857,53 @@ describe('GET /factory/overview', () => {
     apps.push(app);
     return { app, read, hub };
   }
+
+  it.each([
+    ['he approves on another device', 'action', 1, 'test-approved'],
+    ['he acts during the next read too', 'action', 2, 'awaiting-test'],
+    ['a GitHub event changes the test', 'event', 1, 'test-approved'],
+  ])('checks again after adding his private feedback, when %s', async (_case, kind, times, after) => {
+    let label = 'awaiting-test';
+    let left = 0;
+    let act = async (): Promise<unknown> => undefined;
+    const { app, hub } = await route({
+      owner: true,
+      extra: {
+        factoryBoardReader: {
+          read: async () => ({
+            issues: [issue(1, { labels: [label] }), issue(2, { labels: ['test-failed'] })], pullRequests: [],
+          }),
+          issuePullRequests: async () => [], readPullRequest: vi.fn(),
+        },
+        githubIssueClient: { readTimeline: async () => [] },
+        testVerdictStore: {
+          current: async () => new Map(), supersede: async () => undefined,
+          feedback: async () => { await act(); return new Map(); },
+        },
+      },
+    });
+    const url = '/factory/overview?project=2&include=tests&verdicts=1';
+    const offered = await app.inject({ method: 'GET', url });
+    const itemOf = (response: typeof offered) =>
+      (response.json() as FactoryOverview).items.find((candidate) => candidate.issue.number === 1)!;
+    expect(itemOf(offered).test).toBeDefined();
+    // It happens while the next read is still adding what he wrote.
+    left = times;
+    act = async () => {
+      if (left === 0) return;
+      left -= 1;
+      label = after;
+      if (kind === 'event') hub.publish({ type: 'board', projectId: '2', version: 2 });
+      else await app.inject({ method: 'POST', url: '/factory/action' });
+    };
+    const answer = await app.inject({ method: 'GET', url, headers: { 'if-none-match': String(offered.headers.etag) } });
+    // Not a 304 for the report he had, which would leave the old test on screen.
+    expect(answer.statusCode).toBe(200);
+    expect(left).toBe(0);
+    expect(itemOf(answer)).not.toHaveProperty('test');
+    expect(itemOf(answer)).toMatchObject(times === 1 ? { testVerdict: 'approved' } : { awaitingTest: true, stale: true });
+    expect(isFactoryOverview(answer.json())).toBe(true);
+  });
 
   it('reads again for the next answer after Dan does something on a Factory route', async () => {
     const { app, read } = await route({ owner: true });
