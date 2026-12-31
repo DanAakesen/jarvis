@@ -344,9 +344,12 @@ interface PiTurnInput extends ConversationAgentInput {
 export interface BrainWakeInput {
   /** A look made only for Home: PI reads, looks up and stages cards, and nothing else is written. */
   readonly home?: (Pick<PiHomeLookups, 'hold'> & { readonly assessment: BriefingAssessment }) | undefined;
-  /** Direct telemetry only. The prompt already contains the chosen vote when available. */
+  /** Direct telemetry only. The prompt already contains the chosen votes when available. */
   readonly feedbackContext?: 'none' | 'unavailable' | 'useful' | 'wrong';
   readonly feedbackSources?: string;
+  /** How many votes were read and how many lines of them the wake carries. */
+  readonly feedbackRead?: number;
+  readonly feedbackShown?: number;
   /** Rebuild the wake if another writer left work between admission and dispatch. */
   readonly freshInput?: (events: NonNullable<BrainWakeInput['changes']>, excluded: ReadonlySet<string>) => BrainWakeInput;
   readonly excludedWatches?: ReadonlySet<string> | undefined;
@@ -2543,6 +2546,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       configuredModel: turnSelection.model, configuredEffort: turnSelection.effort, ...(servedModel ? { servedModel } : {}),
       ...(direct && !rehearsal && trace.sawModelActivity && input.feedbackContext ? {
         feedbackContext: input.feedbackContext, feedbackSources: input.feedbackSources,
+        feedbackRead: input.feedbackRead, feedbackShown: input.feedbackShown,
       } : {}),
       stage: trace.stage, round: trace.round, attempt: trace.attempt, headersReceived: trace.headersReceived,
       ...(trace.firstEventMs !== null ? { firstEventMs: trace.firstEventMs } : {}),

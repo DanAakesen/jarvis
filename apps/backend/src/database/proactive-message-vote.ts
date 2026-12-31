@@ -24,7 +24,8 @@ export const writeFindingVoteSql = (policy: string) => `UPDATE dbo.proactive_ite
 // Reads the vote of a proactive message: a linked Outreach rating wins over `piFeedback`, which may predate it or
 // be missing for a message rated on Outreach only. Needs `receipt` (dbo.pi_message) and `message` (dbo.messages) in scope.
 export const messageVoteApplySql = `OUTER APPLY (
-    SELECT TOP (1) CASE outreach.rating WHEN N'up' THEN N'useful' ELSE N'wrong' END AS rating, outreach.rated_at
+    SELECT TOP (1) CASE outreach.rating WHEN N'up' THEN N'useful' ELSE N'wrong' END AS rating, outreach.rated_at,
+      outreach.rating_note AS note
     FROM dbo.proactive_outreach AS outreach
     WHERE outreach.owner_object_id = receipt.owner_object_id AND outreach.message_id = receipt.message_id
       AND outreach.rating IN (N'up', N'down') AND outreach.rated_at IS NOT NULL
@@ -33,5 +34,6 @@ export const messageVoteApplySql = `OUTER APPLY (
   CROSS APPLY (VALUES (
     COALESCE(linked.rating, JSON_VALUE(message.metadata, '$.piFeedback.rating')),
     CASE WHEN linked.rating IS NOT NULL THEN linked.rated_at
-      ELSE TRY_CONVERT(datetime2(7), JSON_VALUE(message.metadata, '$.piFeedback.at'), 127) END
-  )) AS feedback(rating, rated_at)`;
+      ELSE TRY_CONVERT(datetime2(7), JSON_VALUE(message.metadata, '$.piFeedback.at'), 127) END,
+    linked.note
+  )) AS feedback(rating, rated_at, note)`;

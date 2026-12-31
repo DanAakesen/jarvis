@@ -159,8 +159,12 @@ export function hasCredentialMarker(value: string): boolean {
   const normalized = normalizeMemoryPolicyText(value);
   return credentialPattern.test(normalized) ||
     tokenFamilyPattern.test(normalized) ||
-    secretValuePattern.test(value) ||
-    secretValuePattern.test(normalized);
+    hasSecretValue(value);
+}
+
+/** An actual key or labelled secret, not merely a word such as "password" in a mail subject. */
+export function hasSecretValue(value: string): boolean {
+  return secretValuePattern.test(value) || secretValuePattern.test(normalizeMemoryPolicyText(value));
 }
 
 export function hasSensitiveMarker(value: string): boolean {

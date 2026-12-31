@@ -261,7 +261,8 @@ describe('durable reply notification store', () => {
     const historical = new Date(Date.now() - 2 * 86_400_000);
     await pool.request().input('id', sql.UniqueIdentifier, linked.outreachId).input('at', sql.DateTime2, historical)
       .query(`UPDATE dbo.proactive_outreach SET rating = N'up', rating_note = N'kept', rated_at = @at WHERE id = @id;`);
-    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toMatchObject({ messageId: linked.message.id, rating: 'useful' });
+    expect((await piStore.proactiveMessageVotes(owner, signal))[0])
+      .toMatchObject({ messageId: linked.message.id, rating: 'useful', note: 'kept', title: 'Synthetic' });
 
     // The same vote keeps the note and the time and gives the message the Outreach time.
     expect(await piStore.recordProactiveMessageFeedback(owner, linked.message.id, 'useful', new Date(), signal)).toBe(true);
@@ -296,13 +297,20 @@ describe('durable reply notification store', () => {
     const switched = await state();
     expect(switched).toMatchObject({ rating: 'down', note: 'no', voted: 'wrong' });
     expect(switched.ratedAt!.getTime()).toBeGreaterThan(up.ratedAt!.getTime());
-    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toMatchObject({ messageId: linked.message.id, rating: 'wrong' });
+    expect((await piStore.proactiveMessageVotes(owner, signal))[0])
+      .toMatchObject({ messageId: linked.message.id, rating: 'wrong', note: 'no' });
 
     // Another owner and a message without an outreach row stay out of it.
     expect(await piStore.recordProactiveMessageFeedback(stranger, linked.message.id, 'useful', new Date(), signal)).toBe(false);
     expect(await outreachStore(stranger).rate(linked.outreachId!, 'up', null)).toBeUndefined();
     expect(await piStore.recordProactiveMessageFeedback(owner, plain.message.id, 'useful', new Date(), signal)).toBe(true);
     expect(await state()).toMatchObject({ rating: 'down', note: 'no', voted: 'wrong', plainVote: 'useful' });
+    // One vote per message across both channels, newest first: the Chat vote carries no note.
+    expect((await piStore.proactiveMessageVotes(owner, signal)).map(({ messageId, rating, note }) => ({ messageId, rating, note })))
+      .toEqual([
+        { messageId: plain.message.id, rating: 'useful', note: null },
+        { messageId: linked.message.id, rating: 'wrong', note: 'no' },
+      ]);
   });
 
   it('orders the latest feedback by the vote time, so a note edit never promotes an older vote', async () => {
@@ -332,7 +340,7 @@ describe('durable reply notification store', () => {
       `SELECT rated_at AS rated FROM dbo.proactive_outreach WHERE id = @id;`)).recordset[0]!.rated?.getTime();
     const chatVote = async (messageId: string) => (await pool.request().input('id', sql.BigInt, BigInt(messageId)).query<{ rating: string | null; at: string | null }>(
       `SELECT JSON_VALUE(metadata, '$.piFeedback.rating') AS rating, JSON_VALUE(metadata, '$.piFeedback.at') AS at FROM dbo.messages WHERE id = @id;`)).recordset[0]!;
-    const latest = () => piStore.latestProactiveMessageFeedback(owner, signal);
+    const latest = async () => (await piStore.proactiveMessageVotes(owner, signal))[0];
     expect(await latest()).toMatchObject({ messageId: newer.message.id, rating: 'wrong' });
 
     // Adding, editing and clearing a note on the older vote keeps its exact time, on the row and on its chat message.
@@ -1438,7 +1446,7 @@ it('counts a direct vote only for the change its message cited or acted on in a 
     .toMatchObject([{ id: due, attempts: 1, heldOutreach: 'assessment failed after paid work' }]);
 });
 
-it('selects an action report vote for the source of the change it acted on, not the rest of its wake (#2255)', async () => {
+it('reads action report votes with the sources of the changes they acted on, not the rest of their wake (#2255)', async () => {
   const owner = randomUUID();
   const queue = createProactiveEventStore(pool, owner);
   const conversations = createConversationStore(pool);
@@ -1483,13 +1491,42 @@ it('selects an action report vote for the source of the change it acted on, not 
   expect(await vote(factoryReport, 'wrong')).toBe(true);
   expect(await vote(newsUpdate, 'useful')).toBe(true);
   // A new store instance reads the same votes, as after a restart.
-  const read = (sources: string[]) => createPiStore(pool).latestProactiveMessageFeedback(owner, signal, sources);
-  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'wrong', matchedSources: ['mail'] });
-  expect(await read(['calendar'])).toMatchObject({ messageId: newsUpdate, rating: 'useful', matchedSources: [] });
-  expect(await read(['factory'])).toMatchObject({ messageId: factoryReport, matchedSources: ['factory'] });
-  expect(await read(['todos'])).toMatchObject({ messageId: factoryReport, matchedSources: ['todos'] });
+  const read = () => createPiStore(pool).proactiveMessageVotes(owner, signal);
+  expect((await read()).map(({ messageId, rating, sources, about }) =>
+    ({ messageId, rating, sources: [...sources].sort(), about: about.map(({ summary }) => summary) }))).toEqual([
+    { messageId: newsUpdate, rating: 'useful', sources: ['news'], about: ['Synthetic'] },
+    { messageId: factoryReport, rating: 'wrong', sources: ['factory', 'todos'], about: ['Synthetic change', 'Synthetic change'] },
+    { messageId: mailReport, rating: 'wrong', sources: ['mail'], about: ['Synthetic change'] },
+  ]);
   expect(await vote(mailReport, 'useful')).toBe(true);
-  expect(await read(['mail', 'calendar'])).toMatchObject({ messageId: mailReport, rating: 'useful', matchedSources: ['mail'] });
+  expect((await read())[0]).toMatchObject({ messageId: mailReport, rating: 'useful', sources: ['mail'] });
+});
+
+it('reads an outreach rating with its note and the cited mail’s own words (#2997)', async () => {
+  const owner = randomUUID();
+  const at = new Date();
+  const content = 'From: Example Accounts <alerts@accounts.example.com> | Subject: New sign-in | Snippet: A new device.';
+  const event = await createProactiveEventStore(pool, owner).enqueue({
+    source: 'mail', kind: 'message.new', dedupeKey: `mail:${randomUUID()}`, summary: 'Inbox new: New sign-in — Example Accounts',
+    detail: { content }, occurredAt: at,
+  }, at);
+  const conversations = createConversationStore(pool);
+  const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const stored = await conversations.addProactiveMessage!({
+    sessionId: session.id, text: 'Example Accounts reports a sign-in.', model: 'pi', language: 'en', ownerObjectId: owner,
+    runId: randomUUID(), textHash: randomBytes(32).toString('hex'), followUpIds: [], at,
+    dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+    evidence: [{ source: 'mail', ref: event.id, identity: 'mail:synthetic', label: 'Inbox new: New sign-in — Example Accounts',
+      observedAt: at.toISOString(), verifiedAt: at.toISOString(), origin: 'event' as const }],
+    outreachHistory: { tier: 'medium', title: 'New sign-in', why: 'Sent by PI', category: 'status', eventIds: [event.id] },
+  });
+  if (stored.status !== 'stored' || !stored.outreachId) throw new Error('message was not stored');
+  await outreachStore(owner).rate(stored.outreachId, 'down', 'I always sign in myself.');
+  expect(await createPiStore(pool).proactiveMessageVotes(owner, new AbortController().signal)).toEqual([{
+    messageId: stored.message.id, rating: 'wrong', note: 'I always sign in myself.', at: expect.any(Date), title: 'New sign-in',
+    text: 'Example Accounts reports a sign-in.', sources: ['mail'],
+    about: [{ summary: 'Inbox new: New sign-in — Example Accounts', content }],
+  }]);
 });
 
 it('keeps an opened finding beside an action report sent before it was opened, with its receipt, read through the real stores (#2255)', async () => {

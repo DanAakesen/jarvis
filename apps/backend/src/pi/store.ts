@@ -106,10 +106,23 @@ export interface PiProactiveMessageContext {
 export interface PiProactiveMessageFeedback {
   readonly messageId: string;
   readonly rating: 'useful' | 'wrong';
-  readonly text: string;
-  /** Intersection with the requested sources. Never includes message or event identifiers. */
-  readonly matchedSources?: readonly string[];
 }
+
+/** One of Dan's votes on a proactive message. An Outreach rating wins over the Chat vote on the same message. */
+export interface PiProactiveVote extends PiProactiveMessageFeedback {
+  /** Dan's own words, given with an Outreach rating. */
+  readonly note: string | null;
+  readonly at: Date;
+  readonly title: string | null;
+  /** The message Dan rated. */
+  readonly text: string;
+  /** What it was about: the source records it cited, with mail's stored From, Subject and Snippet. */
+  readonly about: readonly { readonly summary: string; readonly content: string | null }[];
+  /** Proactive source switches of what it was about. */
+  readonly sources: readonly string[];
+}
+
+export const MAX_PROACTIVE_VOTES = 1_000;
 
 export interface PiStore {
   getConversation(owner: string, signal: AbortSignal): Promise<PiConversationRow | null>;
@@ -142,8 +155,8 @@ export interface PiStore {
   /** Recent `azure-cost:*` delivery receipts for this owner, newest first (up to 64 rows), used to deduplicate and recover across restarts. */
   recentAzureCostReceipts(owner: string, since: Date, signal: AbortSignal): Promise<readonly PiProactiveReceipt[]>;
   recordProactiveMessageFeedback(owner: string, messageId: string, rating: PiProactiveMessageFeedback['rating'], at: Date, signal: AbortSignal): Promise<boolean>;
-  /** Prefer the latest vote on a cited source in this review, otherwise the latest owner vote. */
-  latestProactiveMessageFeedback(owner: string, signal: AbortSignal, sources?: readonly string[]): Promise<PiProactiveMessageFeedback | undefined>;
+  /** Every vote Dan has cast on a proactive message, newest first, at most `MAX_PROACTIVE_VOTES`. */
+  proactiveMessageVotes(owner: string, signal: AbortSignal): Promise<readonly PiProactiveVote[]>;
   recentMorningCheckIns(owner: string, before: Date, signal: AbortSignal): Promise<readonly string[]>;
   /** What PI sent Dan in the three days before `before`, the 07:00 check-ins included: newest first, at most 8, 240 characters each (a check-in names several things). */
   recentOutreach(owner: string, before: Date, signal: AbortSignal): Promise<readonly { readonly at: Date; readonly text: string }[]>;
@@ -159,7 +172,7 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
   const conversations = new Map<string, PiConversationRow>();
   const turns: PiStoredTurn[] = [];
   const messages: (PiMessageRecord & { at: Date })[] = [];
-  const feedback = new Map<string, PiProactiveMessageFeedback & { at: Date; owner: string; sources: string[] }>();
+  const feedback = new Map<string, { owner: string; vote: PiProactiveVote }>();
   const switches = new Map<string, { enabled: boolean; updatedAt: Date }>();
   const looks: { watch: string; runId: string; at: Date; costDkk: number }[] = [];
   return {
@@ -269,9 +282,11 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       owner = owner.toLowerCase();
       const message = messages.find(entry => entry.ownerObjectId?.toLowerCase() === owner && entry.messageId === messageId && entry.text);
       if (!message?.text) return false;
-      if (feedback.get(`${owner}:${messageId}`)?.rating === rating) return true;
-      feedback.set(`${owner}:${messageId}`, { owner, messageId, rating, text: message.text, at,
-        sources: message.evidence?.map(item => item.source) ?? [] });
+      if (feedback.get(`${owner}:${messageId}`)?.vote.rating === rating) return true;
+      feedback.set(`${owner}:${messageId}`, { owner, vote: { messageId, rating, note: null, at, title: null, text: message.text,
+        about: message.evidence?.filter(item => item.origin !== 'direct' && item.origin !== 'situation')
+          .map(item => ({ summary: item.label, content: null })) ?? [],
+        sources: [...new Set(message.evidence?.map(item => item.source))] } });
       return true;
     },
     async recentMorningCheckIns() { return []; },
@@ -282,12 +297,11 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
         .sort((a, b) => b.at.getTime() - a.at.getTime()).slice(0, 8)
         .map(message => ({ at: message.at, text: Array.from(message.text!).slice(0, 240).join('') }));
     },
-    async latestProactiveMessageFeedback(owner, _signal, sources) {
-      const votes = [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
-        .sort((a, b) => b.at.getTime() - a.at.getTime());
-      const latest = votes.find(vote => vote.sources.some(source => sources?.includes(source))) ?? votes[0];
-      return latest ? { messageId: latest.messageId, rating: latest.rating, text: latest.text,
-        ...(sources?.length ? { matchedSources: sources.filter(source => latest.sources.includes(source)) } : {}) } : undefined;
+    async proactiveMessageVotes(owner) {
+      return [...feedback.values()].filter(entry => entry.owner === owner.toLowerCase())
+        .map(({ vote }) => structuredClone(vote))
+        .sort((a, b) => b.at.getTime() - a.at.getTime())
+        .slice(0, MAX_PROACTIVE_VOTES);
     },
     async recordLook(watch, runId, at) { looks.push({ watch, runId, at, costDkk: 0 }); },
     async allocateRunCost(runId, perLookDkk) { for (const look of looks) if (look.runId === runId) look.costDkk = perLookDkk; },

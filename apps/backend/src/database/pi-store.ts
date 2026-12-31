@@ -1,11 +1,12 @@
 import sql from 'mssql';
 import {
-  piTurnCostStatus,
-  type PiConversationRow, type PiProactiveMessageContext, type PiProactiveMessageFeedback, type PiStore, type PiStoredTurn, type PiTurnKind,
+  MAX_PROACTIVE_VOTES, piTurnCostStatus,
+  type PiConversationRow, type PiProactiveMessageContext, type PiProactiveVote, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
 import { messageVoteApplySql, writeFindingVoteSql, writeMessageVoteSql } from './proactive-message-vote.js';
 import { itemPolicySql } from './proactive-store.js';
+import { eventSourceSwitches } from '../proactive/events/types.js';
 import type { ProactiveSettings } from '../proactive/types.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
@@ -69,6 +70,36 @@ const toRow = (row: ConversationRecord): PiConversationRow => ({
 });
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
+
+interface VoteRecord {
+  messageId: string; text: string; rating: PiProactiveVote['rating']; note: string | null; at: Date; title: string | null;
+  evidence_json: string | null; events_json: string | null;
+}
+
+function jsonList(text: string | null): unknown[] {
+  try {
+    const value: unknown = JSON.parse(text ?? '[]');
+    return Array.isArray(value) ? value : [];
+  } catch { return []; }
+}
+
+function toVote({ evidence_json, events_json, ...vote }: VoteRecord): PiProactiveVote {
+  const evidence = jsonList(evidence_json).filter(proactiveEvidence);
+  const events = jsonList(events_json) as { source: string; summary: string; content?: string; evidenceSources?: unknown }[];
+  return {
+    ...vote,
+    // Cited events carry the source's own words; an event citation's label stands in if its row is gone. Direct reads are
+    // labelled generically ("Gmail message"), so they describe no subject.
+    about: events.length
+      ? events.map(event => ({ summary: event.summary, content: event.content ?? null }))
+      : evidence.filter(entry => entry.origin !== 'direct' && entry.origin !== 'situation')
+        .map(entry => ({ summary: entry.label, content: null })),
+    sources: [...new Set([
+      ...evidence.map(entry => entry.source),
+      ...events.flatMap(event => eventSourceSwitches({ source: event.source, detail: { evidenceSources: event.evidenceSources } })),
+    ])],
+  };
+}
 
 /**
  * Azure SQL implementation of the PI conversation binding and turn ledger (migration 0086). `readSettings` gates the linked
@@ -302,41 +333,49 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
         ORDER BY receipt.at DESC, receipt.id DESC;`, signal);
       return result.recordset.map(row => ({ at: row.at, text: row.text }));
     },
-    async latestProactiveMessageFeedback(owner, signal, sources) {
-      const result = await query<PiProactiveMessageFeedback & { matched: string | null }>(databaseReadRequest(pool)
-        .input('sources', sql.NVarChar(sql.MAX), JSON.stringify(sources ?? []))
-        .input('owner', sql.UniqueIdentifier, owner),
-      `SELECT TOP (1) CONVERT(varchar(19), receipt.message_id) AS messageId, receipt.message_text AS text, feedback.rating,
-          matches.matched
-        FROM dbo.pi_message AS receipt
-        INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
-        ${messageVoteApplySql}
+    async proactiveMessageVotes(owner, signal) {
+      const result = await query<VoteRecord>(databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner)
+        .input('limit', sql.Int, MAX_PROACTIVE_VOTES),
+      // The rated messages are picked first, so their cited records are read for those alone.
+      `SELECT CONVERT(varchar(19), rated.message_id) AS messageId, rated.text, rated.rating, rated.note, rated.rated_at AS at,
+          sent.title, rated.evidence_json, cited.events_json
+        FROM (
+          SELECT TOP (@limit) receipt.id, receipt.owner_object_id, receipt.message_id, receipt.message_text AS text,
+            receipt.evidence_json, feedback.rating, feedback.note, feedback.rated_at
+          FROM dbo.pi_message AS receipt
+          INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
+          ${messageVoteApplySql}
+          WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
+            AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
+          ORDER BY feedback.rated_at DESC, receipt.id DESC
+        ) AS rated
         OUTER APPLY (
-          SELECT STRING_AGG(wanted.value, N',') AS matched
-          FROM OPENJSON(@sources) AS wanted
-          WHERE EXISTS (
-            SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(receipt.evidence_json) = 1 THEN receipt.evidence_json END)
-              WITH (source nvarchar(64) '$.source') AS evidence
-            WHERE wanted.value = evidence.source
-          ) OR EXISTS (
-            -- An action report cites nothing. Match the switches of the events its own receipts acted on, as
-            -- eventSourceSwitches derives them.
-            SELECT 1 FROM dbo.pi_action_receipts AS action
+          SELECT TOP (1) outreach.title FROM dbo.proactive_outreach AS outreach
+          WHERE outreach.owner_object_id = rated.owner_object_id AND outreach.message_id = rated.message_id
+        ) AS sent
+        OUTER APPLY (
+          -- The changes the message cited, and those an action report's receipts acted on (an action report cites none).
+          SELECT (
+            SELECT change.source, change.summary, JSON_VALUE(change.detail_json, '$.content') AS content,
+              JSON_QUERY(change.detail_json, '$.evidenceSources') AS evidenceSources
+            FROM (
+              SELECT TRY_CONVERT(uniqueidentifier, cite.ref) AS id
+                FROM OPENJSON(CASE WHEN ISJSON(rated.evidence_json) = 1 THEN rated.evidence_json END)
+                  WITH (origin varchar(16) '$.origin', ref nvarchar(64) '$.ref') AS cite
+                WHERE cite.origin = 'event'
+              UNION
+              SELECT action.source_event_id FROM dbo.pi_action_receipts AS action
+                WHERE action.owner_object_id = rated.owner_object_id AND action.message_id = rated.message_id
+            ) AS cites
             INNER JOIN dbo.proactive_events AS change
-              ON change.owner_object_id = action.owner_object_id AND change.id = action.source_event_id
-            WHERE action.owner_object_id = @owner AND action.message_id = receipt.message_id
-              AND (change.source = wanted.value COLLATE Latin1_General_100_BIN2
-                OR (wanted.value = N'factory' AND change.source IN (N'github', N'worker'))
-                OR EXISTS (SELECT 1 FROM OPENJSON(change.detail_json, '$.evidenceSources') AS declared
-                  WHERE declared.value = wanted.value))
-          )
-        ) AS matches
-        WHERE receipt.owner_object_id = @owner AND receipt.message_text IS NOT NULL
-          AND feedback.rated_at IS NOT NULL AND feedback.rating IN (N'useful', N'wrong')
-        ORDER BY CASE WHEN matches.matched IS NULL THEN 1 ELSE 0 END, feedback.rated_at DESC, receipt.id DESC;`, signal);
-      if (!result.recordset[0]) return undefined;
-      const { matched, ...vote } = result.recordset[0];
-      return sources?.length ? { ...vote, matchedSources: matched?.split(',') ?? [] } : vote;
+              ON change.id = cites.id AND change.owner_object_id = rated.owner_object_id
+            ORDER BY change.occurred_at, change.id
+            FOR JSON PATH
+          ) AS events_json
+        ) AS cited
+        ORDER BY rated.rated_at DESC, rated.id DESC;`, signal);
+      return result.recordset.map(toVote);
     },
     async recordLook(watch, runId, at, signal) {
       await query(pool.request().input('watch', sql.NVarChar(120), watch).input('run', sql.Char(36), runId).input('at', sql.DateTime2, at),
