@@ -728,6 +728,11 @@ extension JarvisKpiTile where Foot == EmptyView {
 
 // MARK: - Toast, empty, loading, failed, offline
 
+private enum JarvisToastMetrics {
+    /// The most a stacked notice's message takes before it scrolls.
+    static let stackedMessageLimit: CGFloat = 96
+}
+
 /// A short confirmation with an optional action (`.jv-ptoast`): surface-raised, a strong ring and the float shadow.
 /// `onDismiss` adds a small close button for a toast that stays until it is dealt with. A stacked toast is such a
 /// notice: its whole text beside the close button, and the action below.
@@ -746,16 +751,30 @@ struct JarvisToast: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var remaining: CGFloat = 1
+    /// A stacked message's own height, bounded below; it starts at the bound so its text is always laid out.
+    @State private var messageHeight = JarvisToastMetrics.stackedMessageLimit
 
     @ViewBuilder private var message: some View {
         if let systemImage {
             Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
                 .foregroundStyle(design.palette.inkMuted).accessibilityHidden(true)
         }
-        Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.ink)
-            .lineLimit(isStacked ? nil : 2)
-            .fixedSize(horizontal: false, vertical: isStacked)
-        Spacer(minLength: 0)
+        let label = Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.ink)
+        if isStacked {
+            // A long reason scrolls within its bound, so close and the action stay in reach with large text or a
+            // keyboard.
+            ScrollView {
+                label
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { messageHeight = $0 })
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(messageHeight, JarvisToastMetrics.stackedMessageLimit))
+        } else {
+            label.lineLimit(2)
+            Spacer(minLength: 0)
+        }
     }
 
     @ViewBuilder private var actionButton: some View {

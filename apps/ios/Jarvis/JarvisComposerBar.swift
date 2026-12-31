@@ -87,12 +87,16 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         VStack(spacing: spacing) {
             notices
             if let voice, !inCall {
-                VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
-                LiveUsageNotice(model: voice)
+                Group {
+                    VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                    LiveUsageNotice(model: voice)
+                }
+                .jarvisYieldsToSearch()
             }
             Group {
                 if let voice, inCall {
                     VoiceMiniBar(model: voice, announcesStatus: announcesVoiceStatus, onRestore: onRestoreVoice)
+                        .jarvisYieldsToSearch()
                         .transition(.opacity)
                 } else {
                     HStack(spacing: spacing) {

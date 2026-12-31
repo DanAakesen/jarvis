@@ -1,3 +1,21 @@
+/// What the shell shows of a minimised call. Home and Chat show it and its notices in their composer's place; the
+/// shell does on every other page, and for those two while global Search covers their composer.
+public struct JarvisCallDockOwnership: Equatable, Sendable {
+    public let showsBar: Bool
+    public let showsNotice: Bool
+    /// Search took the rows over from Home or Chat, which have already announced them.
+    public let isTakenOver: Bool
+
+    public init(destination: JarvisDestination, isSearchPresented: Bool, isMinimized: Bool, hasNotice: Bool) {
+        let hasComposer = destination == .chat || destination == .today
+        let shellOwns = !hasComposer || isSearchPresented
+        isTakenOver = hasComposer && isSearchPresented
+        showsBar = shellOwns && isMinimized
+        // The Voice screen says this itself.
+        showsNotice = shellOwns && destination != .voice && hasNotice
+    }
+}
+
 /// Where the minimised call, or the notice left when it stopped, sits, and the room pages leave for it. A page's own
 /// panels and floating buttons stay where they are above the navigation; the dock stacks above the highest of them.
 /// Positions are on screen, growing downward, so a smaller number is higher up.

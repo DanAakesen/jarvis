@@ -1125,6 +1125,7 @@ struct JarvisChatScreen: View {
             LiveUsageNotice(model: voiceModel)
         }
         .jarvisPadding(.horizontal, .large)
+        .jarvisYieldsToSearch()
     }
 
     @ViewBuilder

@@ -309,7 +309,20 @@ private struct JarvisDockRaised: ViewModifier {
     }
 }
 
+/// Home and Chat's own call rows while global Search covers them: the shell shows them above the search field then.
+private struct JarvisYieldsToSearch: ViewModifier {
+    @Environment(\.jarvisShell) private var shell
+
+    func body(content: Content) -> some View {
+        content.opacity(shell?.isSearchPresented == true ? 0 : 1)
+    }
+}
+
 extension View {
+    func jarvisYieldsToSearch() -> some View {
+        modifier(JarvisYieldsToSearch())
+    }
+
     /// The page's scroll content above its bottom panels; apply it inside any bottom inset the page adds itself.
     func jarvisDockArea(isEnabled: Bool = true) -> some View {
         modifier(JarvisDockArea(isEnabled: isEnabled, isPageChrome: false))

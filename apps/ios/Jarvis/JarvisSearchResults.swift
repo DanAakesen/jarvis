@@ -171,17 +171,14 @@ struct JarvisSearchResultsOverlay: View {
                     .onTapGesture { shell.dismissSearch() }
                     .accessibilityHidden(true)
                 VStack(spacing: theme.spacing.small) {
-                    Group {
-                        // Each part is its own type (#2454): as one type the overlay came close to the size that
-                        // overflowed the phone's main-thread stack on other pages.
-                        if let opened {
-                            openedResult(opened).jarvisTypeBoundary()
-                        } else {
-                            ViewThatFits(in: .vertical) {
-                                results.jarvisTypeBoundary()
-                                ScrollView { results.jarvisTypeBoundary() }.scrollIndicators(.hidden)
-                            }
-                        }
+                    // Each part is its own type (#2454): as one type the overlay came close to the size that
+                    // overflowed the phone's main-thread stack on other pages.
+                    let panel: AnyView = opened.map { openedResult($0).jarvisTypeBoundary() }
+                        ?? results.jarvisTypeBoundary()
+                    // With large text, the keyboard or a call the space can run short: then the panel scrolls.
+                    ViewThatFits(in: .vertical) {
+                        panel
+                        ScrollView { panel }.scrollIndicators(.hidden)
                     }
                     .frame(maxWidth: .infinity, alignment: .bottom)
                     .background {
@@ -212,7 +209,6 @@ struct JarvisSearchResultsOverlay: View {
                 .padding(.bottom, bottomInset + theme.spacing.small)
             }
         }
-        .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { shell.dismissSearch() }
         .onChange(of: shell.query, initial: true) { _, value in
             opened = nil

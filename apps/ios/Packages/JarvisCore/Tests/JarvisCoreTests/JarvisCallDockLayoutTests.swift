@@ -56,6 +56,32 @@ final class JarvisCallDockLayoutTests: XCTestCase {
         XCTAssertEqual(JarvisCallDockLayout.room(below: navigationTop, dockTop: dock.top), 0)
     }
 
+    func testSearchOverHomeOrChatHandsTheCallRowsToTheShellUntilItCloses() {
+        for destination in [JarvisDestination.today, .chat] {
+            for (isMinimized, hasNotice) in [(true, false), (false, true)] {
+                let closed = JarvisCallDockOwnership(destination: destination, isSearchPresented: false,
+                                                     isMinimized: isMinimized, hasNotice: hasNotice)
+                XCTAssertFalse(closed.showsBar || closed.showsNotice, "the composer owns them: \(destination)")
+                let searching = JarvisCallDockOwnership(destination: destination, isSearchPresented: true,
+                                                        isMinimized: isMinimized, hasNotice: hasNotice)
+                XCTAssertEqual(searching.showsBar, isMinimized)
+                XCTAssertEqual(searching.showsNotice, hasNotice)
+                XCTAssertTrue(searching.isTakenOver)
+            }
+        }
+    }
+
+    func testOtherPagesKeepTheCallRowsInTheShellAndVoiceShowsNoNotice() {
+        for isSearchPresented in [false, true] {
+            let calendar = JarvisCallDockOwnership(destination: .calendar, isSearchPresented: isSearchPresented,
+                                                   isMinimized: true, hasNotice: true)
+            XCTAssertTrue(calendar.showsBar && calendar.showsNotice)
+            XCTAssertFalse(calendar.isTakenOver)
+            XCTAssertFalse(JarvisCallDockOwnership(destination: .voice, isSearchPresented: isSearchPresented,
+                                                   isMinimized: false, hasNotice: true).showsNotice)
+        }
+    }
+
     func testAnUnmeasuredShellMovesNothing() {
         let dock = layout(shellBottom: 0, panelTops: [754])
         XCTAssertNil(dock.top)
