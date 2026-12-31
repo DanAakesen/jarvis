@@ -9,8 +9,8 @@ struct FactoryBeyondData {
     let isReading: Bool
     let failed: Bool
     let context: FactoryTaskContext?
-    /// Reads the Board unless a recent copy is kept.
-    let load: () -> Void
+    /// Says whether these rows are on screen, so the store reads them, again after changes, only then.
+    let want: (Bool) -> Void
     /// Reads it again now.
     let retry: () -> Void
 }

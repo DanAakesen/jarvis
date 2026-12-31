@@ -324,7 +324,9 @@ struct FactoryOverviewView: View {
         let searchesBeyond = isSearching && (context.showsEarlier || report.truncated)
         let unlisted = [FactoryOverviewTone.needsDan, .test, .working, .queued]
             .reduce(0) { $0 + report.unlisted(of: $1) }
-        let wantsBeyond = context.showsEarlier || context.showsUnlisted || searchesBeyond
+        // Only rows on screen are wanted: an opened Done, the unlisted ones or a search.
+        let wantsBeyond = searchesBeyond || (!isSearching
+            && ((context.showsEarlier && isOpen(.done)) || (context.showsUnlisted && report.truncated && unlisted > 0)))
         return VStack(alignment: .leading, spacing: theme.spacing.medium) {
             if !isQuiet && !isSearching { summary(report) }
             if let focus, report.count(of: focus.tone) == 0, focus.tone == .needsDan || focus.tone == .test {
@@ -357,10 +359,9 @@ struct FactoryOverviewView: View {
             }
         }
         .accessibilityIdentifier("factory.overview")
-        // One read for what is asked for or searched in a cut list; typing never asks again.
-        .task(id: wantsBeyond) {
-            if wantsBeyond { beyond.load() }
-        }
+        // Typing never asks again; only what comes on or leaves the screen changes it.
+        .task(id: wantsBeyond) { beyond.want(wantsBeyond) }
+        .onDisappear { beyond.want(false) }
     }
 
     private static let earlierTitle = "Earlier \u{B7} 14 days"

@@ -49,6 +49,9 @@ final class JarvisFactoryStore: ObservableObject {
     /// Projects whose unlisted issues could not be read.
     @Published private(set) var issueFailures = Set<String>()
     private var sideReads: [String: (since: Date, task: Task<Void, Never>)] = [:]
+    /// Projects whose Overview shows Board rows now, listed or searched.
+    private var wantedIssues = Set<String>()
+    private var issuesChangedAt: [String: Date] = [:]
 
     let verdicts: FactoryVerdictStore
     private var client: JarvisFactoryClient?
@@ -90,6 +93,8 @@ final class JarvisFactoryStore: ObservableObject {
         sideReads = [:]
         reading = []
         issueFailures = []
+        wantedIssues = []
+        issuesChangedAt = [:]
         feeds = [:]
         projects = []
         context = FactoryViewContext()
@@ -191,7 +196,7 @@ final class JarvisFactoryStore: ObservableObject {
     private func askedTimes(_ client: JarvisFactoryClient) async -> [Date] {
         var dates = [await projectsRepository(client).cachedAskedAt()]
         for project in projects { dates.append(await overviewRepository(project.id, client).cachedAskedAt()) }
-        if let open = context.projectID, showsBoard(open) {
+        if let open = context.projectID, showsBoard(open) || showsIssues(open) {
             dates.append(await boardRepository(open, client).cachedAskedAt())
         }
         return dates.compactMap { $0 }
@@ -218,6 +223,7 @@ final class JarvisFactoryStore: ObservableObject {
         feed.revisit(since: since, board: showsBoard(projectID))
         feeds[projectID] = feed
         startLoop(projectID, client: client)
+        if showsIssues(projectID) { loadIssues(projectID, since: since) }
     }
 
     /// Pull to refresh on one project: waits only for what that page shows.
@@ -225,20 +231,35 @@ final class JarvisFactoryStore: ObservableObject {
         verdicts.recover()
         let since = Date()
         require(projectID, since: since)
-        let issues = projectID == context.projectID && (context.showsEarlier || context.showsUnlisted)
-            ? loadIssues(projectID, since: since) : nil
+        // Joins the read `require` began, so the pull also waits for the rows on screen.
+        let issues = showsIssues(projectID) ? loadIssues(projectID, since: since) : nil
         await waitForRead(projectID, since: since)
         await issues?.value
     }
 
     func isReadingIssues(_ projectID: String) -> Bool { reading.contains("issues:\(projectID)") }
 
+    /// The Overview on screen says whether it shows issues from the Board, asked for or searched (#2761). While it
+    /// does, a pull and changes read them again with the report.
+    func wantIssues(_ projectID: String, _ wanted: Bool) {
+        if wanted {
+            wantedIssues.insert(projectID)
+            loadIssues(projectID)
+        } else {
+            wantedIssues.remove(projectID)
+        }
+    }
+
+    private func showsIssues(_ projectID: String) -> Bool {
+        wantedIssues.contains(projectID) && projectID == context.projectID && context.segment == .floor
+    }
+
     /// Issues the report does not list, from the Board's own read: only when Dan asks or searches a cut list (#2761).
-    /// A recent copy is shown without a request.
+    /// A recent copy is shown without a request, unless something changed since it was asked for.
     @discardableResult
     func loadIssues(_ projectID: String, since: Date? = nil) -> Task<Void, Never>? {
         guard let client else { return nil }
-        let since = since ?? FactoryReadPolicy.visitSince(Date())
+        let since = max(since ?? FactoryReadPolicy.visitSince(Date()), issuesChangedAt[projectID] ?? .distantPast)
         issueFailures.remove(projectID)
         return readAside("issues:\(projectID)", since: since) { generation in
             let repository = await self.boardRepository(projectID, client)
@@ -257,7 +278,9 @@ final class JarvisFactoryStore: ObservableObject {
                 case .refreshing: break
                 }
             }
-            if generation == self.generation && !read { self.issueFailures.insert(projectID) }
+            // A newer read for this project answers instead.
+            guard generation == self.generation, self.sideReads["issues:\(projectID)"]?.since == since else { return }
+            if !read { self.issueFailures.insert(projectID) }
         }
     }
 
@@ -281,12 +304,14 @@ final class JarvisFactoryStore: ObservableObject {
         feed.require(since: since, board: showsBoard(projectID), quiet: quiet)
         feeds[projectID] = feed
         startLoop(projectID, client: client)
+        if showsIssues(projectID) { loadIssues(projectID, since: since) }
     }
 
     /// The server said a project changed. Pages that show it read it, paced; others read it when shown.
     func changed(_ projectID: String) {
         guard projects.contains(where: { $0.id == projectID }) else { return }
         eventAt[projectID] = Date()
+        issuesChangedAt[projectID] = Date()
         releases[projectID, default: FactoryReleaseFeed()].changed(at: Date())
         schedulePacedRead(projectID)
     }
@@ -319,9 +344,7 @@ final class JarvisFactoryStore: ObservableObject {
         unresolvedTaskID = nil
         let generation = generation
         let place = placeRevision
-        var projectID = feeds.first { entry in
-            entry.value.board?.columns.contains { column in column.cards.contains { $0.task?.id == taskID } } == true
-        }?.key
+        var projectID = feeds.first { entry in entry.value.board?.holds(taskID: taskID) == true }?.key
         if projectID == nil, let client {
             projectID = try? await client.task(id: taskID, eventLimit: 1).task.projectId
         }
@@ -330,9 +353,15 @@ final class JarvisFactoryStore: ObservableObject {
             unresolvedTaskID = taskID
             return false
         }
-        context.showTask(taskID, projectID: projectID)
-        show(projectID)
+        revealTask(taskID, projectID: projectID)
         return true
+    }
+
+    /// Opens a task Dan asked for on Tasks. A kept Board without it is read now rather than left to a later look.
+    func revealTask(_ taskID: String, projectID: String? = nil) {
+        context.showTask(taskID, projectID: projectID)
+        guard let open = context.projectID else { return }
+        if feeds[open]?.board?.holds(taskID: taskID) == true { show(open) } else { require(open, quiet: true) }
     }
 
     /// A saved choice shows at once. The kept list is dropped first, so no earlier read can bring the old one back.
@@ -367,7 +396,20 @@ final class JarvisFactoryStore: ObservableObject {
 
     /// The commit history a deferred answer left out, asked for once when something on screen needs it.
     func finishReleaseHistory(_ projectID: String) {
-        guard let client, releases[projectID]?.view?.historyPending == true else { return }
+        guard releases[projectID]?.view?.historyPending == true else { return }
+        readReleaseHistory(projectID)
+    }
+
+    /// Retry on Commits, also after an answer that could not read the history. Nothing asks again by itself.
+    func retryReleaseHistory(_ projectID: String) {
+        guard !isReadingHistory(projectID) else { return }
+        readReleaseHistory(projectID)
+    }
+
+    func isReadingHistory(_ projectID: String) -> Bool { reading.contains("release-history:\(projectID)") }
+
+    private func readReleaseHistory(_ projectID: String) {
+        guard let client else { return }
         releases[projectID]?.retryHistory()
         let since = Date()
         readAside("release-history:\(projectID)", since: since) { generation in
@@ -384,9 +426,12 @@ final class JarvisFactoryStore: ObservableObject {
         }
     }
 
-    /// Board events are not replayed after the background, so the next look reads releases again.
+    /// Board events are not replayed after the background, so the next look reads releases and listed issues again.
     func releasesChanged() {
-        for project in projects { releases[project.id, default: FactoryReleaseFeed()].changed(at: Date()) }
+        for project in projects {
+            releases[project.id, default: FactoryReleaseFeed()].changed(at: Date())
+            issuesChangedAt[project.id] = Date()
+        }
     }
 
     @discardableResult
@@ -501,6 +546,8 @@ final class JarvisFactoryStore: ObservableObject {
         }
         guard !Task.isCancelled, generation == self.generation else { return }
         feeds[projectID, default: FactoryProjectFeed()].finishCheck(succeeded: succeeded)
+        // Listed issues carry their own failure, so they never hold the report's check back.
+        if showsIssues(projectID) { loadIssues(projectID, since: since) }
     }
 
     /// `behind` checks a list already confirmed this visit, so one failure changes nothing shown.

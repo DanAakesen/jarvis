@@ -1,5 +1,14 @@
 import Foundation
 
+/// What Commits can truthfully show. A finished answer without history means it could not be read, never that there
+/// are no commits; an empty history is one the server sent.
+public enum FactoryHistoryState: Equatable, Sendable {
+    case loading
+    case unavailable
+    /// `behind`: newer commits than the ones listed could not be read.
+    case listed(behind: Bool)
+}
+
 /// One project's releases as kept for the session (#2761): shown at once on return, and read again only when the copy
 /// is old, something changed since it was asked for, or Dan pulls. There is no polling.
 public struct FactoryReleaseFeed: Equatable, Sendable {
@@ -15,6 +24,14 @@ public struct FactoryReleaseFeed: Equatable, Sendable {
     public init() {}
 
     public var failed: Bool { failedSince != nil }
+
+    /// `isReading` is whether the history is being asked for now. History already shown is only kept while a newer
+    /// one is pending, so a finished answer without it takes it away, also after access was lost.
+    public func history(isReading: Bool) -> FactoryHistoryState {
+        if view?.graph != nil { return .listed(behind: historyFailed) }
+        if isReading || (view?.historyPending == true && !historyFailed) { return .loading }
+        return .unavailable
+    }
 
     /// The oldest request a look accepts: a recent one, and none from before the last change.
     public func required(now: Date) -> Date {

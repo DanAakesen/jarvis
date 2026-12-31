@@ -255,9 +255,7 @@ struct JarvisFactoryArea: View {
         .sheet(item: $failing) { item in failedSheet(item) }
         .task(id: navigation.requestedFactoryTaskID) {
             guard let taskID = navigation.requestedFactoryTaskID else { return }
-            searching = false
-            searchText = ""
-            selectedState = ""
+            clearFilters()
             if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
             guard !Task.isCancelled else { return }
             navigation.consumeFactoryTaskRequest(taskID)
@@ -482,17 +480,32 @@ struct JarvisFactoryArea: View {
             }
             .task(id: scrollTarget) {
                 guard let target = scrollTarget else { return }
-                // A row may only exist once its report has been read.
-                for _ in 0..<20 {
+                let place = "\(projectID ?? "")-\(segment.rawValue)"
+                // A row exists only once its report or Board is read. A slow read is waited for, up to its timeout,
+                // and never past where Dan went.
+                for attempt in 0..<240 {
                     await Task.yield()
                     guard !Task.isCancelled else { return }
-                    if feed?.report != nil || feed?.board != nil { break }
+                    guard place == "\(projectID ?? "")-\(segment.rawValue)" else {
+                        scrollTarget = nil
+                        return
+                    }
+                    if isDrawn(target) || (attempt >= 20 && feed?.isReading != true) { break }
                     try? await Task.sleep(for: .milliseconds(250))
                 }
+                // One beat so a row that just arrived is laid out.
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled else { return }
                 proxy.scrollTo(target, anchor: .top)
                 scrollTarget = nil
             }
         }
+    }
+
+    /// A task's row comes from the Board; the other targets from the report.
+    private func isDrawn(_ target: String) -> Bool {
+        if target.hasPrefix("task-") { return feed?.board?.holds(taskID: String(target.dropFirst(5))) == true }
+        return feed?.report != nil || feed?.board != nil
     }
 
     private func scrollToNewTaskFailure(_ proxy: ScrollViewProxy) {
@@ -541,7 +554,7 @@ struct JarvisFactoryArea: View {
                     isReading: store.isReadingIssues(project.id),
                     failed: store.issueFailures.contains(project.id),
                     context: taskContext,
-                    load: { store.loadIssues(project.id) },
+                    want: { store.wantIssues(project.id, $0) },
                     retry: { store.loadIssues(project.id, since: Date()) }
                 )
             )
@@ -581,8 +594,8 @@ struct JarvisFactoryArea: View {
                     searchText: searchText,
                     tab: $releaseTab,
                     expandedReleaseID: $expandedReleaseID,
-                    historyFailed: releases?.historyFailed ?? false,
-                    onRetryHistory: { store.finishReleaseHistory(project.id) },
+                    history: releases?.history(isReading: store.isReadingHistory(project.id)) ?? .loading,
+                    onRetryHistory: { store.retryReleaseHistory(project.id) },
                     onOpenTask: { showTask($0) }
                 )
                 .padding(.horizontal, theme.spacing.large)
@@ -610,6 +623,7 @@ struct JarvisFactoryArea: View {
                 actionTitle: copy.text(.retry)
             ) {
                 Task {
+                    clearFilters()
                     if await store.showTask(taskID, client: client) { scrollTarget = "task-\(taskID)" }
                 }
             }
@@ -728,11 +742,8 @@ struct JarvisFactoryArea: View {
 
     /// Opens a task in place on Tasks, where every card with a task is listed.
     private func showTask(_ taskID: String) {
-        searching = false
-        searchText = ""
-        selectedState = ""
-        store.context.showTask(taskID, projectID: nil)
-        if let projectID { store.show(projectID) }
+        clearFilters()
+        store.revealTask(taskID)
         scrollTarget = "task-\(taskID)"
     }
 
