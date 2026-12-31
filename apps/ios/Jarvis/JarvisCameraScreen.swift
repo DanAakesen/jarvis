@@ -607,9 +607,9 @@ struct JarvisCameraScreen: View {
         }
     }
 
-    /// Only a camera with more than one framing has a choice to show.
+    /// A camera with one framing has a choice to show only while it is paused.
     private var zoomFraming: CameraFraming? {
-        model.framing.flatMap { $0.range.steps.count > 1 ? $0 : nil }
+        model.framing.flatMap { $0.hasZoomChoice ? $0 : nil }
     }
 
     /// The zoom stays centred when it clears the flash, and moves to the right when it does not.

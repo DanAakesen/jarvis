@@ -215,8 +215,8 @@ struct VoiceVideoTile: View {
     /// The small picture's tap expands it, so its zoom is one button; focus and the full choice are on full screen.
     @ViewBuilder
     private var zoomButton: some View {
-        if let framing, framing.range.steps.count > 1 {
-            JarvisVideoZoomButton(framing: framing, onSelect: onZoom)
+        if let framing, framing.hasZoomChoice {
+            JarvisVideoZoomButton(framing: framing, onSelect: onZoom, onExpand: onExpand)
                 .padding(VoiceVideoMetrics.tileExpandInset)
         }
     }
@@ -397,7 +397,7 @@ struct VoiceFullScreenVideoControls: View {
     /// zoom stays centred; where that does not fit, the zoom takes a row of its own above the buttons.
     @ViewBuilder
     private var cameraRow: some View {
-        if !isTyping, let framing, framing.range.steps.count > 1 {
+        if !isTyping, let framing, framing.hasZoomChoice {
             ViewThatFits {
                 HStack(alignment: .bottom, spacing: VoiceVideoMetrics.railGap) {
                     Color.clear

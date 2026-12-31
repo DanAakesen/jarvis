@@ -164,6 +164,19 @@ final class CameraFramingTests: XCTestCase {
         XCTAssertEqual(framing.chosen, 5)
     }
 
+    func testTheSmallPreviewNeverPicksAZoomInPlaceOfTheChosenOne() {
+        // 5× was chosen and the camera now reaches 2×: the warning only opens the named choices.
+        let limited = CameraZoom(minimumFactor: 1, maximumFactor: 4, multiplier: 0.5, switchOverFactors: [2])
+        XCTAssertEqual(CameraFraming(range: limited, zoom: 1, requested: 5).compactTap, .showChoices)
+        // A refused choice is asked for again as it was, not stepped on.
+        XCTAssertEqual(CameraFraming(range: pro, zoom: 1, requested: 2, stalled: 2).compactTap, .select(2))
+        XCTAssertEqual(CameraFraming(range: pro, zoom: 1, requested: 1).compactTap, .select(2))
+        // A camera that only frames 1× still names it while it cannot frame the chosen zoom.
+        let fixed = CameraZoom(minimumFactor: 1, maximumFactor: 1, multiplier: 1, switchOverFactors: [])
+        XCTAssertTrue(CameraFraming(range: fixed, zoom: 1, requested: 2).hasZoomChoice)
+        XCTAssertFalse(CameraFraming(range: fixed, zoom: 1, requested: 1).hasZoomChoice)
+    }
+
     func testAKeptPictureNeverOutlivesTheFramingItWasTakenAt() {
         let old = Data([1])
         var gate = CameraZoomGate(requested: 5)

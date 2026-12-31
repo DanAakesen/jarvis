@@ -313,15 +313,19 @@ private func jarvisZoomSpoken(_ zoom: Double, isLens: Bool) -> String {
 }
 
 /// The zoom of the small video preview: the current ×, and a tap moves to the next choice. While video is paused it
-/// warns instead: a tap asks again for a zoom the camera refused, or takes the tightest one when the chosen one is gone.
+/// warns instead: a tap asks again for a zoom the camera refused, or opens the expanded preview when the chosen one is
+/// gone, so another zoom is only taken by its name.
 struct JarvisVideoZoomButton: View {
     let framing: CameraFraming
     let onSelect: (Double) -> Void
+    let onExpand: () -> Void
 
     var body: some View {
         Button {
-            let step = framing.unavailable == nil ? framing.range.step(after: framing.zoom) : framing.range.steps.last
-            if let next = framing.stalled ?? step?.zoom { onSelect(next) }
+            switch framing.compactTap {
+            case let .select(zoom): onSelect(zoom)
+            case .showChoices: onExpand()
+            }
         } label: {
             Group {
                 if !framing.isPaused {
@@ -344,6 +348,7 @@ struct JarvisVideoZoomButton: View {
             framing.unavailable.map { JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: $0) }
                 ?? framing.stalled.map { JarvisVoiceLocalization.string(.cameraZoomStalled, zoom: $0) }
                 ?? jarvisZoomSpoken(framing.zoom, isLens: framing.range.isLensFraming(framing.zoom)))
+        .accessibilityHint(framing.compactTap == .showChoices ? JarvisVoiceLocalization.string(.videoExpand) : "")
         .accessibilityIdentifier("voice.video.zoom")
     }
 }

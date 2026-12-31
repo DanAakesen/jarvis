@@ -125,6 +125,22 @@ public struct CameraFraming: Equatable, Sendable {
 
     /// Nothing from the camera is shared or photographed.
     public var isPaused: Bool { unavailable != nil || stalled != nil }
+
+    /// Whether there is a choice to show: a paused camera always names its choices, even a single one.
+    public var hasZoomChoice: Bool { range.steps.count > 1 || isPaused }
+
+    /// What the small preview's single zoom button does.
+    public enum CompactTap: Equatable, Sendable {
+        case select(Double), showChoices
+    }
+
+    /// It steps to the next zoom, or asks again for exactly the one the camera keeps refusing. A chosen zoom the camera
+    /// cannot frame is only ever replaced by a choice Dan reads, never by this button.
+    public var compactTap: CompactTap {
+        if unavailable != nil { return .showChoices }
+        if let stalled { return .select(stalled) }
+        return range.step(after: zoom).map { .select($0.zoom) } ?? .showChoices
+    }
 }
 
 /// The camera side and zoom in use. A switch takes effect only once the other camera is running, so one that fails
