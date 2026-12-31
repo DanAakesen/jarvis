@@ -111,7 +111,6 @@ final class LiveVoiceCall {
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
-    @ObservationIgnored private var shownFraming: CameraFraming?
     // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" popup.
     // Voice's notice and the camera's counts are about this one. Nothing starts a source for him: a source starts only
     // from his choice, and every call asks again; it is never carried over.
@@ -299,17 +298,6 @@ final class LiveVoiceCall {
     }
 
     var canFlipCamera: Bool { cameraPreviewFeed?.canFlipCamera == true }
-
-    /// The zoom choices of the camera being sent and what it frames.
-    var cameraFraming: CameraFraming? {
-        _ = revision
-        return cameraPreviewFeed?.cameraFraming
-    }
-
-    func setCameraZoom(_ zoom: Double) {
-        cameraPreviewFeed?.setCameraZoom(zoom)
-        changed()
-    }
 
     /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
     /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
@@ -844,8 +832,6 @@ final class LiveVoiceCall {
 
     func flipCamera() {
         cameraPreviewFeed?.flipCamera()
-        // The other camera's choices can equal these; the next poll still has to show them.
-        shownFraming = nil
         changed()
     }
 
@@ -930,11 +916,8 @@ final class LiveVoiceCall {
         changeVideo { $0.sending(session.activeShare) }
         if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }
         let reading = session.activeShare == .camera ? session.cameraReading : nil
-        // The camera's zoom choices arrive once its capture runs, and with no event of their own.
-        let framing = cameraFeed?.cameraFraming
-        if reading != cameraReading || framing != shownFraming {
+        if reading != cameraReading {
             cameraReading = reading
-            shownFraming = framing
             changed()
         }
         if force || current != fingerprint {

@@ -49,7 +49,6 @@ struct VoiceScreenView: View {
 
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
-    @State private var videoFocus = VoiceVideoFocusTarget()
     @State private var previewPosition: VoiceVideoPreviewPosition?
     @State private var previewHidden = false
     @State private var showsLookups = false
@@ -116,9 +115,7 @@ struct VoiceScreenView: View {
                     VoiceFullScreenVideo(
                         session: model.camera?.session,
                         feed: model.liveCameraPreviewFeed,
-                        isPaused: model.isCameraInterrupted,
-                        focusTarget: videoFocus,
-                        onFocus: { model.focusVideo(atDevicePoint: $0) }
+                        isPaused: model.isCameraInterrupted
                     )
                     .transition(.opacity)
                 }
@@ -347,8 +344,7 @@ struct VoiceScreenView: View {
                         area: CGSize(width: size.width, height: max(size.height, previewBottom)),
                         bottomClearance: 0, position: $previewPosition, belowActions: below, targetWidth: target,
                         onExpand: { videoExpanded = true }, onStop: stopVideo,
-                        onSwitch: switchVideo, onHidePreview: hideVideoPreview,
-                        framing: model.videoFraming, onZoom: { model.setVideoZoom($0) }
+                        onSwitch: switchVideo, onHidePreview: hideVideoPreview
                     )
                     .transition(videoTransition)
                 }
@@ -397,11 +393,7 @@ struct VoiceScreenView: View {
             onTorch: { model.toggleTorch() },
             onMinimize: { videoExpanded = false },
             onStop: stopVideo,
-            onHidePreview: hideVideoPreview,
-            framing: model.videoFraming,
-            onZoom: { model.setVideoZoom($0) },
-            onPinch: { model.pinchVideo(scale: $0, began: $1) },
-            onFocus: { videoFocus.focus(atWindowPoint: $0) }
+            onHidePreview: hideVideoPreview
         )
     }
 

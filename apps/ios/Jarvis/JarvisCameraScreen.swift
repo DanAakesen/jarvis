@@ -113,8 +113,9 @@ final class JarvisCameraModel: ObservableObject {
     @Published private(set) var isInterrupted = false
     @Published private(set) var preview: UIImage?
     @Published private(set) var position: AVCaptureDevice.Position = .back
-    /// The zoom choices of the running camera and what it frames now; nil until it runs.
-    @Published private(set) var framing: CameraFraming?
+    @Published private(set) var lens: VoiceCameraLens = .wide
+    @Published private(set) var lenses: [VoiceCameraLens] = []
+    @Published private(set) var lensLabels: [VoiceCameraLens: String] = [:]
     @Published private(set) var flash: AVCaptureDevice.FlashMode = .auto
     @Published private(set) var hasFlash = false
     @Published private(set) var canSwitch = false
@@ -129,7 +130,7 @@ final class JarvisCameraModel: ObservableObject {
     private var generation = 0
     private var needsRestart = false
     private var isShooting = false
-    private var zoomOrigin = 1.0
+    private var zoomOrigin: CGFloat = 1
     private var isFixture = false
 
     /// `sharedCapture` is the camera Voice already runs; it is reused and left running when the screen closes.
@@ -141,9 +142,8 @@ final class JarvisCameraModel: ObservableObject {
         if let value = ProcessInfo.processInfo.arguments
             .first(where: { $0.hasPrefix("--screenshot-camera=") })?.split(separator: "=").last {
             isFixture = true
-            framing = CameraFraming(
-                range: CameraZoom(minimumFactor: 1, maximumFactor: 100, multiplier: 0.5, switchOverFactors: [2, 10]),
-                zoom: 1)
+            lenses = [.ultraWide, .wide, .telephoto]
+            lensLabels = [.ultraWide: ".5", .wide: "1", .telephoto: "3"]
             hasFlash = true
             canSwitch = true
             switch value {
@@ -267,18 +267,13 @@ final class JarvisCameraModel: ObservableObject {
 
     func switchCamera() {
         guard let capture, phase == .live, !isShooting else { return }
-        do {
-            try capture.select(position: position == .back ? .front : .back)
-            refresh()
-        } catch {
-            phase = .unavailable
-        }
+        let target: AVCaptureDevice.Position = position == .back ? .front : .back
+        select(capture, position: target, lens: .wide)
     }
 
-    func selectZoom(_ zoom: Double) {
-        guard let capture, phase == .live, !isShooting else { return }
-        capture.setZoom(zoom)
-        framing = capture.framing
+    func selectLens(_ lens: VoiceCameraLens) {
+        guard let capture, phase == .live, !isShooting, position == .back else { return }
+        select(capture, position: .back, lens: lens)
     }
 
     func setFlash(_ mode: AVCaptureDevice.FlashMode) {
@@ -286,16 +281,14 @@ final class JarvisCameraModel: ObservableObject {
         flash = mode
     }
 
-    /// False when the camera cannot focus there, so no ring is drawn.
-    func focus(atDevicePoint point: CGPoint) -> Bool {
-        capture?.focus(atDevicePoint: point) ?? false
+    func focus(atDevicePoint point: CGPoint) {
+        capture?.focus(atDevicePoint: point)
     }
 
     func zoom(scale: CGFloat, began: Bool) {
-        guard let capture, let current = capture.framing?.zoom else { return }
-        if began { zoomOrigin = current }
-        capture.setZoom(zoomOrigin * Double(scale))
-        framing = capture.framing
+        guard let capture else { return }
+        if began { zoomOrigin = capture.zoomFactor }
+        capture.setZoom(zoomOrigin * scale)
     }
 
     private func releaseOwnedCapture() {
@@ -317,13 +310,30 @@ final class JarvisCameraModel: ObservableObject {
         }
     }
 
+    private func select(_ capture: VoiceCameraCapture, position: AVCaptureDevice.Position, lens: VoiceCameraLens) {
+        do {
+            try capture.select(position: position, lens: lens)
+            refresh()
+        } catch {
+            phase = .unavailable
+        }
+    }
+
     private func refresh() {
         guard let capture else { return }
         position = capture.position
-        framing = capture.framing
+        lens = capture.lens
+        let available = position == .back ? VoiceCameraCapture.availableLenses(position: .back) : []
+        lenses = available
+        lensLabels = Dictionary(uniqueKeysWithValues: available.map { ($0, Self.label(of: $0)) })
         hasFlash = capture.hasFlash
         flash = capture.flashMode
         canSwitch = VoiceCameraCapture.hasCamera(position: position == .back ? .front : .back)
+    }
+
+    private static func label(of lens: VoiceCameraLens) -> String {
+        let magnification = VoiceCameraCapture.magnification(of: lens, position: .back)
+        return magnification < 1 ? "." + String(Int((magnification * 10).rounded())) : String(Int(magnification))
     }
 }
 
@@ -339,7 +349,9 @@ private enum JarvisCameraMetrics {
     static let flashMenuRowPadding: CGFloat = 16
     static let flashMenuShadowRadius: CGFloat = 12
     static let flashMenuShadowOpacity = 0.18
-    static let upperRowGap: CGFloat = 8
+    static let focusSize: CGFloat = 72
+    static let focusStroke: CGFloat = 1.5
+    static let focusDuration: Duration = .seconds(1)
     static let blinkOpacity = 0.7
     static let blinkDuration = 0.12
     static let swipeDistance: CGFloat = 80
@@ -350,7 +362,7 @@ private enum JarvisCameraMetrics {
 /// For a host that sends the picture itself and keeps the camera open until the send was accepted. Chat and Voice
 /// take the picture and close the screen at once, so they pass none.
 struct JarvisCameraDelivery {
-    /// A half-height sheet shows the zoom choice and the shutter row. Pulled up to full screen it adds flash.
+    /// A half-height sheet shows the shutter row only. Pulled up to full screen it adds flash and lenses.
     var isCompact: Bool
     var isSending: Bool
     var failure: (title: String, message: String)?
@@ -369,8 +381,14 @@ struct JarvisCameraScreen: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model: JarvisCameraModel
     @State private var flashMenuOpen = false
-    @State private var focusMark: JarvisFocusMark?
+    @State private var focusMark: FocusMark?
+    @State private var focusCount = 0
     @State private var blinkOn = false
+
+    private struct FocusMark: Equatable {
+        let point: CGPoint
+        let id: Int
+    }
 
     private enum Rows {
         case live, review, problem
@@ -487,9 +505,9 @@ struct JarvisCameraScreen: View {
                 VoiceCameraPreview(
                     session: session,
                     onFocus: { devicePoint, viewPoint in
-                        if model.focus(atDevicePoint: devicePoint) {
-                            focusMark = JarvisFocusMark(point: viewPoint)
-                        }
+                        model.focus(atDevicePoint: devicePoint)
+                        focusCount += 1
+                        focusMark = FocusMark(point: viewPoint, id: focusCount)
                     },
                     onZoom: { scale, began in model.zoom(scale: scale, began: began) },
                     onSwipeDown: delivery == nil ? { dismiss() } : nil
@@ -509,7 +527,22 @@ struct JarvisCameraScreen: View {
             }
         }
         .jarvisMotion(.fast, value: model.isInterrupted)
-        .jarvisFocusRing($focusMark)
+        .overlay {
+            if let mark = focusMark {
+                Circle()
+                    .strokeBorder(Color.white, lineWidth: JarvisCameraMetrics.focusStroke)
+                    .frame(width: JarvisCameraMetrics.focusSize, height: JarvisCameraMetrics.focusSize)
+                    .position(mark.point)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .jarvisMotion(.fast, value: focusMark)
+        .task(id: focusMark?.id) {
+            guard focusMark != nil else { return }
+            try? await Task.sleep(for: JarvisCameraMetrics.focusDuration)
+            focusMark = nil
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(voice(.cameraFocus))
     }
@@ -553,58 +586,44 @@ struct JarvisCameraScreen: View {
 
     private var liveRows: some View {
         VStack(spacing: JarvisCameraMetrics.rowGap) {
-            // The half-height sheet keeps the zoom beside the shutter; flash waits for full screen.
-            if delivery?.isCompact == true {
-                if let zoomFraming { zoomSelector(zoomFraming) }
-            } else if model.hasFlash || zoomFraming != nil {
+            if delivery?.isCompact != true, model.hasFlash || model.lenses.count > 1 {
                 upperRow
             }
             shutterRow
         }
     }
 
-    /// Only a camera with more than one framing has a choice to show.
-    private var zoomFraming: CameraFraming? {
-        model.framing.flatMap { $0.range.steps.count > 1 ? $0 : nil }
-    }
-
-    /// The zoom stays centred when it clears the flash, and moves to the right when it does not.
     private var upperRow: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: JarvisCameraMetrics.upperRowGap) {
-                flashButton
-                Spacer(minLength: 0)
-                if let zoomFraming {
-                    zoomSelector(zoomFraming)
+        ZStack {
+            if model.hasFlash {
+                HStack {
+                    JarvisPicturePillButton(
+                        title: flashTitle(model.flash),
+                        systemImage: model.flash == .off ? "bolt.slash.fill" : "bolt.fill",
+                        isLit: model.flash == .on,
+                        identifier: "camera.flash",
+                        isCompact: true,
+                        accessibilityTitle: voice(.cameraFlash) + ", " + flashTitle(model.flash)
+                    ) { flashMenuOpen.toggle() }
                     Spacer(minLength: 0)
-                    flashButton.hidden()
                 }
             }
-            HStack(spacing: JarvisCameraMetrics.upperRowGap) {
-                flashButton
-                Spacer(minLength: 0)
-                if let zoomFraming { zoomSelector(zoomFraming) }
+            if model.lenses.count > 1 {
+                JarvisLensSegments(
+                    items: model.lenses.map { lens in
+                        JarvisLensSegments.Item(
+                            id: lens.rawValue,
+                            label: (model.lensLabels[lens] ?? "") + (lens == model.lens ? "×" : "")
+                        )
+                    },
+                    selectedID: model.lens.rawValue,
+                    accessibilityTitle: voice(.cameraLens)
+                ) { id in
+                    if let lens = VoiceCameraLens(rawValue: id) { model.selectLens(lens) }
+                }
             }
         }
         .frame(height: JarvisCameraMetrics.upperRowHeight)
-    }
-
-    @ViewBuilder
-    private var flashButton: some View {
-        if model.hasFlash {
-            JarvisPicturePillButton(
-                title: flashTitle(model.flash),
-                systemImage: model.flash == .off ? "bolt.slash.fill" : "bolt.fill",
-                isLit: model.flash == .on,
-                identifier: "camera.flash",
-                isCompact: true,
-                accessibilityTitle: voice(.cameraFlash) + ", " + flashTitle(model.flash)
-            ) { flashMenuOpen.toggle() }
-        }
-    }
-
-    private func zoomSelector(_ framing: CameraFraming) -> some View {
-        JarvisZoomSelector(framing: framing) { model.selectZoom($0) }
     }
 
     private var shutterRow: some View {

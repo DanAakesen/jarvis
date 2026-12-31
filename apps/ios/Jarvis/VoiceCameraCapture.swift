@@ -7,10 +7,26 @@ import ImageIO
 import JarvisCore
 import QuartzCore
 
-/// Last camera and zoom Dan chose; kept in memory for the app session only.
+enum VoiceCameraLens: String, CaseIterable, Identifiable, Sendable {
+    case ultraWide
+    case wide
+    case telephoto
+
+    var id: String { rawValue }
+
+    var deviceType: AVCaptureDevice.DeviceType {
+        switch self {
+        case .ultraWide: .builtInUltraWideCamera
+        case .wide: .builtInWideAngleCamera
+        case .telephoto: .builtInTelephotoCamera
+        }
+    }
+}
+
+/// Last camera and lens Dan chose; kept in memory for the app session only.
 private let cameraChoiceLock = NSLock()
 nonisolated(unsafe) private var rememberedPosition: AVCaptureDevice.Position = .back
-nonisolated(unsafe) private var rememberedZoom = 1.0
+nonisolated(unsafe) private var rememberedLens: VoiceCameraLens = .wide
 
 final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
@@ -41,24 +57,53 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    static var rememberedChoice: (position: AVCaptureDevice.Position, zoom: Double) {
+    static var rememberedChoice: (position: AVCaptureDevice.Position, lens: VoiceCameraLens) {
         cameraChoiceLock.lock()
         defer { cameraChoiceLock.unlock() }
-        return (rememberedPosition, rememberedZoom)
+        return (rememberedPosition, rememberedLens)
     }
 
-    private static func remember(position: AVCaptureDevice.Position, zoom: Double) {
-        cameraChoiceLock.lock()
-        defer { cameraChoiceLock.unlock() }
-        rememberedPosition = position
-        rememberedZoom = zoom
+    /// Lenses the device actually offers for a camera position, found with device discovery.
+    static func availableLenses(position: AVCaptureDevice.Position) -> [VoiceCameraLens] {
+        let discovery = AVCaptureDevice.DiscoverySession(
+            deviceTypes: VoiceCameraLens.allCases.map(\.deviceType),
+            mediaType: .video,
+            position: position
+        )
+        let types = Set(discovery.devices.map(\.deviceType))
+        return VoiceCameraLens.allCases.filter { types.contains($0.deviceType) }
+    }
+
+    /// Zoom factor of a lens relative to the wide camera, as the stock Camera app labels it (0.5, 1, 2, 3, 5).
+    static func magnification(of lens: VoiceCameraLens, position: AVCaptureDevice.Position) -> Double {
+        switch lens {
+        case .ultraWide: return 0.5
+        case .wide: return 1
+        case .telephoto:
+            guard let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
+                  let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: position) else {
+                return 2
+            }
+            let ratio = tan(Double(wide.activeFormat.videoFieldOfView) * .pi / 360)
+                / tan(Double(tele.activeFormat.videoFieldOfView) * .pi / 360)
+            return max(2, ratio.rounded())
+        }
     }
 
     static func hasCamera(position: AVCaptureDevice.Position) -> Bool {
-        CameraDevice.on(position) != nil
+        !availableLenses(position: position).isEmpty
     }
 
-    private var device: AVCaptureDevice? { (session.inputs.first as? AVCaptureDeviceInput)?.device }
+    static func device(position: AVCaptureDevice.Position, lens: VoiceCameraLens) -> AVCaptureDevice? {
+        if let exact = AVCaptureDevice.default(lens.deviceType, for: .video, position: position) {
+            return exact
+        }
+        if let first = availableLenses(position: position).first,
+           let fallback = AVCaptureDevice.default(first.deviceType, for: .video, position: position) {
+            return fallback
+        }
+        return AVCaptureDevice.default(for: .video)
+    }
 
     /// Flash used for still photos (auto, on or off); remembered for the session.
     var flashMode: AVCaptureDevice.FlashMode {
@@ -67,16 +112,16 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
     private var storedFlashMode: AVCaptureDevice.FlashMode = .auto
 
-    var hasFlash: Bool { device?.hasFlash == true }
-    var hasTorch: Bool { device?.hasTorch == true }
+    var hasFlash: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasFlash == true } }
+    var hasTorch: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasTorch == true } }
 
     /// Whether the active camera's light is on right now.
-    var isTorchLit: Bool { device?.torchMode == .on }
+    var isTorchLit: Bool { (session.inputs.first as? AVCaptureDeviceInput)?.device.torchMode == .on }
 
     /// Continuous light for the live video preview.
     func setTorch(_ on: Bool) {
         queue.sync {
-            guard let device, device.hasTorch else { return }
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch else { return }
             do {
                 try device.lockForConfiguration()
                 device.torchMode = on ? .on : .off
@@ -86,6 +131,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
 
     private(set) var position: AVCaptureDevice.Position = .back
+    private(set) var lens: VoiceCameraLens = .wide
 
     /// Called on the main queue when the system pauses the camera (a call, another app) and when it comes back.
     var onInterruption: (@Sendable (Bool) -> Void)? {
@@ -95,31 +141,43 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private var storedInterruptionHandler: (@Sendable (Bool) -> Void)?
     private var interruptionObservers: [any NSObjectProtocol] = []
 
-    /// The zoom choices of the active camera and what it frames now, which the preview, the photo and the shared
-    /// frames all come from.
-    var framing: CameraFraming? { device.map(CameraDevice.framing(of:)) }
+    private static let maximumZoom: CGFloat = 6
 
-    func setZoom(_ zoom: Double) {
-        queue.sync {
-            guard let device else { return }
-            Self.remember(position: position, zoom: CameraDevice.setZoom(zoom, on: device))
-            discardFrame()
+    /// Zoom factor of the active device, 1 being its own field of view.
+    var zoomFactor: CGFloat {
+        (session.inputs.first as? AVCaptureDeviceInput)?.device.videoZoomFactor ?? 1
+    }
+
+    func setZoom(_ factor: CGFloat) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            let upper = min(device.maxAvailableVideoZoomFactor, Self.maximumZoom)
+            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), upper)
+            do {
+                try device.lockForConfiguration()
+                device.videoZoomFactor = clamped
+                device.unlockForConfiguration()
+            } catch {}
         }
     }
 
-    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`). False
-    /// when this camera cannot.
-    @discardableResult
-    func focus(atDevicePoint point: CGPoint) -> Bool {
-        queue.sync { device.map { CameraDevice.focus($0, at: point) } ?? false }
-    }
-
-    /// On the camera queue: the kept frame shows the earlier framing, so the next one is taken at once.
-    private func discardFrame() {
-        lastCapturedAt = 0
-        lock.lock()
-        latestJPEG = nil
-        lock.unlock()
+    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`).
+    func focus(atDevicePoint point: CGPoint) {
+        queue.async { [session] in
+            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+            do {
+                try device.lockForConfiguration()
+                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
+                    device.focusPointOfInterest = point
+                    device.focusMode = .autoFocus
+                }
+                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
+                    device.exposurePointOfInterest = point
+                    device.exposureMode = .autoExpose
+                }
+                device.unlockForConfiguration()
+            } catch {}
+        }
     }
 
     private func observeInterruptions() {
@@ -153,11 +211,11 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             do {
                 session.sessionPreset = .high
                 let choice = Self.rememberedChoice
-                guard let device = CameraDevice.on(choice.position) ?? CameraDevice.on(.back)
-                    ?? AVCaptureDevice.default(for: .video) else {
+                guard let device = Self.device(position: choice.position, lens: choice.lens) else {
                     throw VoiceCameraError.unavailable
                 }
                 position = device.position == .unspecified ? choice.position : device.position
+                lens = VoiceCameraLens.allCases.first { $0.deviceType == device.deviceType } ?? choice.lens
                 let input = try AVCaptureDeviceInput(device: device)
                 guard session.canAddInput(input),
                       session.canAddOutput(output),
@@ -173,9 +231,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                 session.addOutput(output)
                 session.addOutput(stillPhotoOutput)
                 session.commitConfiguration()
-                // Set once the preset has chosen the format, and before the first frame.
-                CameraDevice.setZoom(position == choice.position ? choice.zoom : 1, on: device)
-                CameraDevice.resetFocus(device)
                 session.startRunning()
             } catch {
                 session.commitConfiguration()
@@ -187,18 +242,19 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         observeInterruptions()
     }
 
-    /// Swaps to the other camera without restarting the session, at 1×, and remembers the choice. Only a camera on the
-    /// side asked for is ever used.
-    func select(position newPosition: AVCaptureDevice.Position) throws {
+    /// Swaps the active camera without restarting the session and remembers the choice.
+    func select(position newPosition: AVCaptureDevice.Position, lens newLens: VoiceCameraLens) throws {
         var result: Result<Void, any Error> = .success(())
         queue.sync {
             session.beginConfiguration()
+            defer { session.commitConfiguration() }
             do {
-                guard let device = CameraDevice.on(newPosition) else {
+                guard let device = Self.device(position: newPosition, lens: newLens) else {
                     throw VoiceCameraError.unavailable
                 }
                 let input = try AVCaptureDeviceInput(device: device)
-                if let old = self.device, old.hasTorch, (try? old.lockForConfiguration()) != nil {
+                if let old = (session.inputs.first as? AVCaptureDeviceInput)?.device, old.hasTorch,
+                   (try? old.lockForConfiguration()) != nil {
                     old.torchMode = .off
                     old.unlockForConfiguration()
                 }
@@ -209,13 +265,13 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                     throw VoiceCameraError.unavailable
                 }
                 session.addInput(input)
-                session.commitConfiguration()
-                position = newPosition
-                Self.remember(position: newPosition, zoom: CameraDevice.setZoom(1, on: device))
-                CameraDevice.resetFocus(device)
-                discardFrame()
+                position = device.position == .unspecified ? newPosition : device.position
+                lens = VoiceCameraLens.allCases.first { $0.deviceType == device.deviceType } ?? newLens
+                cameraChoiceLock.lock()
+                rememberedPosition = position
+                rememberedLens = lens
+                cameraChoiceLock.unlock()
             } catch {
-                session.commitConfiguration()
                 result = .failure(error)
             }
         }

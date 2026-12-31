@@ -9,8 +9,6 @@ struct VoiceCameraPreview: UIViewRepresentable {
     var onFocus: ((_ devicePoint: CGPoint, _ viewPoint: CGPoint) -> Void)?
     var onZoom: ((_ scale: CGFloat, _ began: Bool) -> Void)?
     var onSwipeDown: (() -> Void)?
-    /// The view that draws the picture, for a tap that arrives on a layer above it.
-    var onView: ((PreviewView) -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -34,7 +32,6 @@ struct VoiceCameraPreview: UIViewRepresentable {
             swipe.direction = .down
             view.addGestureRecognizer(swipe)
         }
-        onView?(view)
         return view
     }
 
@@ -45,7 +42,6 @@ struct VoiceCameraPreview: UIViewRepresentable {
         context.coordinator.onFocus = onFocus
         context.coordinator.onZoom = onZoom
         context.coordinator.onSwipeDown = onSwipeDown
-        onView?(uiView)
     }
 
     final class PreviewView: UIView {
