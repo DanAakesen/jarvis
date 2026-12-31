@@ -1614,18 +1614,20 @@ final class FactoryOverviewTests: XCTestCase {
 
     private actor Requests {
         private(set) var paths: [String] = []
-        private var gate: [CheckedContinuation<Void, Never>] = []
+        private var gate: [CheckedContinuation<Bool, Never>] = []
         private var holding = true
 
-        func record(_ path: String) async {
+        /// False when the held request was released as a failure.
+        @discardableResult
+        func record(_ path: String) async -> Bool {
             paths.append(path)
-            guard holding else { return }
-            await withCheckedContinuation { gate.append($0) }
+            guard holding else { return true }
+            return await withCheckedContinuation { gate.append($0) }
         }
 
-        func release() {
+        func release(succeeding: Bool = true) {
             holding = false
-            gate.forEach { $0.resume() }
+            gate.forEach { $0.resume(returning: succeeding) }
             gate = []
         }
 
@@ -1821,6 +1823,107 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(
             FactoryReadPolicy.catchUp(keptAt: [loaded], enteredAt: loaded.addingTimeInterval(119)),
             loaded.addingTimeInterval(120))
+    }
+
+    // A pull that only joined a read begun before it never takes that read's failure for its own answer.
+    func testAReadBegunBeforeAPullIsFollowedByOneSharedRequestWhetherItFailsOrNot() async throws {
+        for succeeds in [false, true] {
+            let clock = MovingClock()
+            let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+            await cache.bind(account: "test")
+            let requests = Requests()
+            let repository = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+                guard await requests.record("projects") else { throw JarvisClientError.networkFailure }
+                return .modified(await requests.paths.count, validator: nil)
+            }
+            let readAhead = Task { await repository.resolve() }
+            while await requests.paths.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            clock.advance(1)
+            let pulled = clock.now
+            let first = Task { await repository.resolve(newerThan: pulled) }
+            let second = Task { await repository.resolve(newerThan: pulled) }
+            try await Task.sleep(for: .milliseconds(50))
+            clock.advance(1)
+            await requests.release(succeeding: succeeds)
+            let answers = [await first.value, await second.value]
+            let early = await readAhead.value
+            let count = await requests.paths.count
+            XCTAssertEqual(answers.map(\.value), [2, 2], "succeeds: \(succeeds)")
+            XCTAssertEqual(answers.compactMap { $0.error == nil ? nil : 1 }, [])
+            XCTAssertEqual(early.value, succeeds ? 1 : nil, "Who began the read keeps its own answer")
+            XCTAssertEqual(count, 2)
+        }
+        // Its own failed request is not repeated.
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let requests = Requests()
+        await requests.release()
+        let failing = JarvisRepository<Int>(cache: cache, kind: .factory, scope: "projects") { _ in
+            await requests.record("projects")
+            throw JarvisClientError.networkFailure
+        }
+        let answer = await failing.resolve(newerThan: Date())
+        let count = await requests.paths.count
+        XCTAssertNotNil(answer.error)
+        XCTAssertEqual(count, 1)
+    }
+
+    func testAPullKeepsTheListAndAKnownListStaysWhileItIsChecked() throws {
+        var list = FactoryListReads()
+        let visit = try XCTUnwrap(list.begin(quiet: true))
+        XCTAssertTrue(list.isLoading)
+        list.received(current: true)
+        list.end(visit, completed: true)
+
+        // The list may be empty: checking it shows nothing new.
+        let check = try XCTUnwrap(list.begin(quiet: true, behind: true))
+        XCTAssertFalse(list.isLoading)
+        // A pull takes over from a check, and a check that starts beside the pull stays out.
+        let pull = try XCTUnwrap(list.begin(quiet: false))
+        XCTAssertFalse(list.owns(check))
+        XCTAssertNil(list.begin(quiet: true, behind: true))
+        XCTAssertNil(list.begin(quiet: true))
+        XCTAssertTrue(list.owns(pull))
+        XCTAssertFalse(list.isLoading)
+        list.fail()
+        list.end(pull, completed: true)
+        XCTAssertTrue(list.failed)
+
+        let later = try XCTUnwrap(list.begin(quiet: true, behind: true))
+        list.fail(behind: true)
+        list.end(later, completed: true)
+        let retry = try XCTUnwrap(list.begin(quiet: false))
+        XCTAssertTrue(list.isLoading, "Retry after a failure says it is loading")
+        list.end(retry, completed: false)
+        XCTAssertTrue(list.isLoading, "A cancelled read answered nothing")
+        XCTAssertNotNil(list.begin(quiet: true))
+
+        var unlisted = FactoryListReads()
+        unlisted.kept()
+        let lookup = try XCTUnwrap(unlisted.begin(quiet: true, missing: true))
+        unlisted.received(current: false)
+        XCTAssertTrue(unlisted.isLoading, "An older list does not say the project is unavailable")
+        unlisted.end(lookup, completed: true)
+        XCTAssertFalse(unlisted.isLoading)
+    }
+
+    func testAReadBesideTheFeedConfirmsItsCopyAndNeverHidesAFailedPull() throws {
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        var feed = FactoryProjectFeed()
+        feed.checkFailed()
+        XCTAssertEqual(feed.state, .unavailable, "Nothing to show is said, not loading forever")
+        XCTAssertTrue(feed.acceptChecked(value))
+        XCTAssertEqual(feed.state, .current)
+        XCTAssertTrue(feed.hasConfirmed)
+        XCTAssertNil(feed.beginRead(), "It owes nothing")
+        feed.checkFailed()
+        XCTAssertEqual(feed.state, .current)
+
+        feed.require(since: Date())
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: false)
+        XCTAssertTrue(feed.acceptChecked(value))
+        XCTAssertEqual(feed.state, .lastAvailable)
     }
 
     func testAKeptReportWithoutFeedbackIsNotReadAgainWhileTheShownOneHoldsIt() async throws {

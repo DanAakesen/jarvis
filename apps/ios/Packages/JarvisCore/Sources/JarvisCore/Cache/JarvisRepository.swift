@@ -144,11 +144,11 @@ public actor JarvisCache {
         pending[id, default: Pending()].readers.insert(reader)
     }
 
-    /// Joins the running request for `id`, or starts one, and says when the answering request began. With `after`,
+    /// Joins the running request for `id`, or starts one, and returns its outcome with when it began. With `after`,
     /// a request that began earlier is only waited for, and the next one is started or joined.
     fileprivate func sharedRefresh<Value: Sendable>(
         _ id: RefreshID, after: Date?, operation: @escaping @Sendable (_ requestedAt: Date) async throws -> Value
-    ) async throws -> (Value, Date) {
+    ) async throws -> (Result<Value, any Error>, startedAt: Date) {
         if let after, let entry = pending[id], let earlier = entry.task, entry.startedAt < after {
             _ = await earlier.result
             if pending[id]?.task == earlier { pending[id]?.task = nil }
@@ -160,8 +160,11 @@ public actor JarvisCache {
             entry.task = Task<any Sendable, any Error> { try await operation(requestedAt) }
             pending[id] = entry
         }
-        guard let result = try await entry.task?.value as? Value else { throw JarvisClientError.networkFailure }
-        return (result, entry.startedAt)
+        guard let task = entry.task else { throw JarvisClientError.networkFailure }
+        let outcome: Result<Value, any Error> = await task.result.flatMap { raw in
+            (raw as? Value).map { .success($0) } ?? .failure(JarvisClientError.networkFailure)
+        }
+        return (outcome, entry.startedAt)
     }
 
     fileprivate func leave(_ id: RefreshID, reader: UUID) {
@@ -461,6 +464,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let revision = id.revision
         let cache = self.cache
         let key = self.key
+        let askedAt = await cache.timestamp()
         /// Whether this run still owns the entry. An entry invalidated under the same account marks the run superseded.
         func stillCurrent() async -> Bool {
             if Task.isCancelled { return false }
@@ -485,6 +489,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         }
         let refresh = JarvisSignpost.begin("refresh", key)
         defer { JarvisSignpost.end("refresh", refresh) }
+        var began: Date?
         do {
             let validator = value == nil ? nil : entry?.validator
             let operation: @Sendable (Date) async throws -> Value = { [fetch, refreshTimeout] requestedAt in
@@ -507,7 +512,9 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             let fresh: Value
             let requestedAt: Date
             if sharesRefresh {
-                (fresh, requestedAt) = try await cache.sharedRefresh(id, after: after, operation: operation)
+                let (outcome, startedAt) = try await cache.sharedRefresh(id, after: after, operation: operation)
+                began = startedAt
+                (fresh, requestedAt) = (try outcome.get(), startedAt)
             } else {
                 requestedAt = await cache.timestamp()
                 fresh = try await operation(requestedAt)
@@ -523,6 +530,15 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             }
         } catch {
             guard await stillCurrent() else { return }
+            // A request this read only joined, begun before what it needs, says nothing about now: one is made after it.
+            var needed: Date?
+            if let value { needed = newerThan?(value) } else if newerThan != nil { needed = askedAt }
+            if after == nil, let needed, let began, began < min(needed, askedAt) {
+                await read(
+                    session, id: id, force: false, newerThan: newerThan, onlyIfRequired: onlyIfRequired,
+                    after: min(needed, askedAt), superseded: superseded, send: send)
+                return
+            }
             send(.failed(error, cached: value), entry?.fetchedAt)
         }
     }

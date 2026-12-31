@@ -455,7 +455,7 @@ struct JarvisFactoryArea: View {
                             client: client,
                             projects: store.projects,
                             copy: copy,
-                            onPolicyUpdated: { updated in store.update(updated) },
+                            onPolicyUpdated: { updated in await store.update(updated) },
                             onClose: { newTaskOpen = false }
                         )
                     }

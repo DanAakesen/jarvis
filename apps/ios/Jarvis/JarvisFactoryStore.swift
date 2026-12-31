@@ -32,8 +32,9 @@ final class JarvisFactoryStore: ObservableObject {
         }
     }
     @Published private(set) var projects: [FactoryProject] = []
-    @Published private(set) var isLoadingProjects = true
-    @Published private(set) var projectsFailed = false
+    @Published private(set) var list = FactoryListReads()
+    var isLoadingProjects: Bool { list.isLoading }
+    var projectsFailed: Bool { list.failed }
     @Published private(set) var feeds: [String: FactoryProjectFeed] = [:]
     /// The network is gone: a read or the event stream could not reach the server.
     @Published private(set) var isOffline = false
@@ -46,7 +47,6 @@ final class JarvisFactoryStore: ObservableObject {
     private var client: JarvisFactoryClient?
     private var loops: [String: Task<Void, Never>] = [:]
     private var generation = UUID()
-    private var projectsRequest = UUID()
     private var placeRevision = 0
     private var accessChanges: AnyCancellable?
     private var pacer = FactoryRefreshPacer()
@@ -81,8 +81,7 @@ final class JarvisFactoryStore: ObservableObject {
         feeds = [:]
         projects = []
         context = FactoryViewContext()
-        isLoadingProjects = true
-        projectsFailed = false
+        list = FactoryListReads()
         isOffline = false
         unresolvedTaskID = nil
         isShown = false
@@ -104,8 +103,7 @@ final class JarvisFactoryStore: ObservableObject {
             guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
         }
         guard !Task.isCancelled, generation == self.generation else { return }
-        refresh(since: enteredAt, quiet: true)
-        await loadProjects(since: enteredAt, quiet: true, behind: true)
+        await check(since: enteredAt, client: client)
     }
 
     /// Retry and pull: the list and every project are read again and said to be updating.
@@ -136,7 +134,7 @@ final class JarvisFactoryStore: ObservableObject {
             guard generation == self.generation else { return }
             if projects.isEmpty, let cached {
                 projects = cached
-                isLoadingProjects = false
+                list.kept()
             }
         }
         for project in projects {
@@ -158,8 +156,7 @@ final class JarvisFactoryStore: ObservableObject {
         }
         self.client = client
         guard let client else {
-            isLoadingProjects = false
-            projectsFailed = true
+            list.unavailable()
             return false
         }
         isShown = true
@@ -286,7 +283,11 @@ final class JarvisFactoryStore: ObservableObject {
         return true
     }
 
-    func update(_ project: FactoryProject) {
+    /// A saved choice shows at once. The kept list is dropped first, so no earlier read can bring the old one back.
+    func update(_ project: FactoryProject) async {
+        let generation = generation
+        await JarvisAppCache.invalidate(.factory, scope: "projects")
+        guard generation == self.generation else { return }
         projects = projects.map { $0.id == project.id ? project : $0 }
     }
 
@@ -311,39 +312,71 @@ final class JarvisFactoryStore: ObservableObject {
         ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
     }
 
+    /// One quiet read, inside the caller's task, of what a visit kept from before, the list first so a new project is
+    /// found. Cancelling ends it with no follow-up, while a request Home, a pull or a page shares goes on.
+    private func check(since: Date, client: JarvisFactoryClient) async {
+        await loadProjects(since: since, quiet: true, behind: true)
+        guard !Task.isCancelled else { return }
+        let ids = projects.map(\.id)
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids { group.addTask { await self.check(project: id, since: since, client: client) } }
+        }
+    }
+
+    private func check(project projectID: String, since: Date, client: JarvisFactoryClient) async {
+        let generation = generation
+        let reports = await overviewRepository(projectID, client)
+        let required = FactoryReadPolicy.requirement(since: since, shown: feeds[projectID]?.overview)
+        for await update in reports.updates(newerThan: required, onlyIfRequired: true) {
+            guard !Task.isCancelled, generation == self.generation else { return }
+            switch update {
+            case .cached(let value, false), .fresh(let value):
+                if feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value) { reconcile(projectID) }
+            case .failed: feeds[projectID, default: FactoryProjectFeed()].checkFailed()
+            case .cached, .refreshing: break
+            }
+        }
+        guard showsBoard(projectID) || feeds[projectID]?.overview?.namesTests == false else { return }
+        let boards = await boardRepository(projectID, client)
+        for await update in boards.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+            guard !Task.isCancelled, generation == self.generation else { return }
+            switch update {
+            case .cached(let value, false), .fresh(let value):
+                feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
+            case .failed, .cached, .refreshing: break
+            }
+        }
+    }
+
     /// `behind` checks a list already confirmed this visit, so one failure changes nothing shown.
     private func loadProjects(since: Date, quiet: Bool, warming: Bool = false, behind: Bool = false) async {
-        guard let client else { return }
-        let request = UUID()
-        projectsRequest = request
+        let missing = context.focus?.isUnlisted(in: projects.map(\.id)) == true
+        guard let client, let read = list.begin(quiet: quiet, behind: behind, missing: missing) else { return }
         let generation = generation
-        // A kept list stays while it is checked, unless it lacks the project Dan was sent to.
-        if projects.isEmpty || context.focus?.isUnlisted(in: projects.map(\.id)) == true { isLoadingProjects = true }
-        if !quiet { projectsFailed = false }
+        defer { if generation == self.generation { list.end(read, completed: !Task.isCancelled) } }
         let repository = await projectsRepository(client)
         for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
-            guard !Task.isCancelled, generation == self.generation, request == projectsRequest else { return }
+            guard !Task.isCancelled, generation == self.generation, list.owns(read) else { return }
             switch update {
             case .cached(let value, let isStale):
-                listed(value, since: since, quiet: quiet, warming: warming)
-                if !isStale { projectsFailed = false }
+                list.received(current: !isStale)
+                listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
             case .fresh(let value):
-                listed(value, since: since, quiet: quiet, warming: warming)
-                projectsFailed = false
+                list.received(current: true)
+                listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
                 isOffline = false
-            case .failed: if !behind { projectsFailed = true }
+            case .failed: list.fail(behind: behind)
             case .refreshing: break
             }
         }
-        guard generation == self.generation, request == projectsRequest else { return }
-        isLoadingProjects = false
     }
 
-    private func listed(_ value: [FactoryProject], since: Date, quiet: Bool, warming: Bool) {
+    private func listed(_ value: [FactoryProject], since: Date, quiet: Bool, warming: Bool, behind: Bool) {
         projects = value
         guard warming else {
             context.reconcile(listed: value.map(\.id))
-            refresh(since: since, quiet: quiet)
+            // A check reads the reports itself, so nothing it starts outlives it.
+            if !behind { refresh(since: since, quiet: quiet) }
             return
         }
         for project in value.prefix(FactoryReadPolicy.warmedProjects) { revisit(project.id, since: since) }

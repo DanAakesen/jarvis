@@ -99,7 +99,7 @@ final class FactoryNewTaskModel: ObservableObject {
         _ value: FactoryProjectPolicy,
         client: JarvisFactoryClient,
         projects: [FactoryProject],
-        onUpdated: (FactoryProject) -> Void
+        onUpdated: @MainActor (FactoryProject) async -> Void
     ) async {
         guard !savingPolicy, value != policy else { return }
         policy = value
@@ -109,7 +109,7 @@ final class FactoryNewTaskModel: ObservableObject {
     func savePolicy(
         client: JarvisFactoryClient,
         projects: [FactoryProject],
-        onUpdated: (FactoryProject) -> Void
+        onUpdated: @MainActor (FactoryProject) async -> Void
     ) async {
         let value = policy
         let id = projectID
@@ -125,7 +125,7 @@ final class FactoryNewTaskModel: ObservableObject {
         do {
             let updatedProject = try await client.updatePolicy(projectId: id, policy: value)
             savedPolicies[id] = value
-            onUpdated(updatedProject)
+            await onUpdated(updatedProject)
         } catch {
             policySaveFailed = true
         }
@@ -188,7 +188,7 @@ struct FactoryNewTaskCard: View {
     let client: JarvisFactoryClient
     let projects: [FactoryProject]
     let copy: JarvisFactoryCopy
-    let onPolicyUpdated: (FactoryProject) -> Void
+    let onPolicyUpdated: @MainActor (FactoryProject) async -> Void
     let onClose: () -> Void
     @FocusState private var focus: Field?
     @Environment(\.jarvisDesign) private var design

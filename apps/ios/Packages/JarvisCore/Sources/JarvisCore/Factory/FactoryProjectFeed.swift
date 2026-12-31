@@ -124,6 +124,34 @@ public struct FactoryProjectFeed: Equatable, Sendable {
         return true
     }
 
+    /// A copy from a read made beside the page's own, for what a visit kept: it confirms what it brings and leaves the
+    /// running or owed read alone.
+    @discardableResult
+    public mutating func acceptChecked(_ value: FactoryOverview) -> Bool {
+        guard !Self.isOlder(value.generatedAt, than: overview?.generatedAt) else { return false }
+        overview = value.keepingFeedback(of: overview)
+        confirmChecked()
+        return true
+    }
+
+    @discardableResult
+    public mutating func acceptChecked(_ value: FactoryBoard) -> Bool {
+        guard !Self.isOlder(value.fetchedAt, than: board?.fetchedAt) else { return false }
+        board = value
+        confirmChecked()
+        return true
+    }
+
+    /// Such a read failing says something only where there is nothing to show.
+    public mutating func checkFailed() {
+        if overview == nil && board == nil { failures += 1 }
+    }
+
+    private mutating func confirmChecked() {
+        hasRead = true
+        if !isOwed { failures = 0 }
+    }
+
     /// The report with tests told apart from decisions. An older server needs the board's labels, so without them
     /// nothing is counted rather than a test being counted as a decision.
     public var report: FactoryOverview? {
