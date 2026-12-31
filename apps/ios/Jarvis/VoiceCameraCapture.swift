@@ -7,26 +7,10 @@ import ImageIO
 import JarvisCore
 import QuartzCore
 
-enum VoiceCameraLens: String, CaseIterable, Identifiable, Sendable {
-    case ultraWide
-    case wide
-    case telephoto
-
-    var id: String { rawValue }
-
-    var deviceType: AVCaptureDevice.DeviceType {
-        switch self {
-        case .ultraWide: .builtInUltraWideCamera
-        case .wide: .builtInWideAngleCamera
-        case .telephoto: .builtInTelephotoCamera
-        }
-    }
-}
-
-/// Last camera and lens Dan chose; kept in memory for the app session only.
+/// Last camera and zoom Dan chose; kept in memory for the app session only.
 private let cameraChoiceLock = NSLock()
 nonisolated(unsafe) private var rememberedPosition: AVCaptureDevice.Position = .back
-nonisolated(unsafe) private var rememberedLens: VoiceCameraLens = .wide
+nonisolated(unsafe) private var rememberedZoom = 1.0
 
 final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
@@ -38,7 +22,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private let output = AVCaptureVideoDataOutput()
     private let stillPhotoOutput = AVCapturePhotoOutput()
     private let lock = NSLock()
-    private var latestJPEG: Data?
     private var photoContinuation: CheckedContinuation<Data, any Error>?
     private var lastCapturedAt: CFTimeInterval = 0
 
@@ -57,53 +40,24 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    static var rememberedChoice: (position: AVCaptureDevice.Position, lens: VoiceCameraLens) {
+    static var rememberedChoice: (position: AVCaptureDevice.Position, zoom: Double) {
         cameraChoiceLock.lock()
         defer { cameraChoiceLock.unlock() }
-        return (rememberedPosition, rememberedLens)
+        return (rememberedPosition, rememberedZoom)
     }
 
-    /// Lenses the device actually offers for a camera position, found with device discovery.
-    static func availableLenses(position: AVCaptureDevice.Position) -> [VoiceCameraLens] {
-        let discovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: VoiceCameraLens.allCases.map(\.deviceType),
-            mediaType: .video,
-            position: position
-        )
-        let types = Set(discovery.devices.map(\.deviceType))
-        return VoiceCameraLens.allCases.filter { types.contains($0.deviceType) }
-    }
-
-    /// Zoom factor of a lens relative to the wide camera, as the stock Camera app labels it (0.5, 1, 2, 3, 5).
-    static func magnification(of lens: VoiceCameraLens, position: AVCaptureDevice.Position) -> Double {
-        switch lens {
-        case .ultraWide: return 0.5
-        case .wide: return 1
-        case .telephoto:
-            guard let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: position),
-                  let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: position) else {
-                return 2
-            }
-            let ratio = tan(Double(wide.activeFormat.videoFieldOfView) * .pi / 360)
-                / tan(Double(tele.activeFormat.videoFieldOfView) * .pi / 360)
-            return max(2, ratio.rounded())
-        }
+    private static func remember(position: AVCaptureDevice.Position, zoom: Double) {
+        cameraChoiceLock.lock()
+        defer { cameraChoiceLock.unlock() }
+        rememberedPosition = position
+        rememberedZoom = zoom
     }
 
     static func hasCamera(position: AVCaptureDevice.Position) -> Bool {
-        !availableLenses(position: position).isEmpty
+        !CameraDevice.devices(on: position).isEmpty
     }
 
-    static func device(position: AVCaptureDevice.Position, lens: VoiceCameraLens) -> AVCaptureDevice? {
-        if let exact = AVCaptureDevice.default(lens.deviceType, for: .video, position: position) {
-            return exact
-        }
-        if let first = availableLenses(position: position).first,
-           let fallback = AVCaptureDevice.default(first.deviceType, for: .video, position: position) {
-            return fallback
-        }
-        return AVCaptureDevice.default(for: .video)
-    }
+    private var device: AVCaptureDevice? { (session.inputs.first as? AVCaptureDeviceInput)?.device }
 
     /// Flash used for still photos (auto, on or off); remembered for the session.
     var flashMode: AVCaptureDevice.FlashMode {
@@ -112,16 +66,16 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
     private var storedFlashMode: AVCaptureDevice.FlashMode = .auto
 
-    var hasFlash: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasFlash == true } }
-    var hasTorch: Bool { session.inputs.contains { ($0 as? AVCaptureDeviceInput)?.device.hasTorch == true } }
+    var hasFlash: Bool { device?.hasFlash == true }
+    var hasTorch: Bool { device?.hasTorch == true }
 
     /// Whether the active camera's light is on right now.
-    var isTorchLit: Bool { (session.inputs.first as? AVCaptureDeviceInput)?.device.torchMode == .on }
+    var isTorchLit: Bool { device?.torchMode == .on }
 
     /// Continuous light for the live video preview.
     func setTorch(_ on: Bool) {
         queue.sync {
-            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device, device.hasTorch else { return }
+            guard let device, device.hasTorch else { return }
             do {
                 try device.lockForConfiguration()
                 device.torchMode = on ? .on : .off
@@ -131,7 +85,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     }
 
     private(set) var position: AVCaptureDevice.Position = .back
-    private(set) var lens: VoiceCameraLens = .wide
 
     /// Called on the main queue when the system pauses the camera (a call, another app) and when it comes back.
     var onInterruption: (@Sendable (Bool) -> Void)? {
@@ -141,48 +94,88 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private var storedInterruptionHandler: (@Sendable (Bool) -> Void)?
     private var interruptionObservers: [any NSObjectProtocol] = []
 
-    private static let maximumZoom: CGFloat = 6
+    /// The zoom choices of the active camera and what it frames now, which the preview, the photo and the shared
+    /// frames all come from.
+    var framing: CameraFraming? { queue.sync { currentFraming } }
 
-    /// Zoom factor of the active device, 1 being its own field of view.
-    var zoomFactor: CGFloat {
-        (session.inputs.first as? AVCaptureDeviceInput)?.device.videoZoomFactor ?? 1
-    }
-
-    func setZoom(_ factor: CGFloat) {
-        queue.async { [session] in
-            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
-            let upper = min(device.maxAvailableVideoZoomFactor, Self.maximumZoom)
-            let clamped = min(max(factor, device.minAvailableVideoZoomFactor), upper)
-            do {
-                try device.lockForConfiguration()
-                device.videoZoomFactor = clamped
-                device.unlockForConfiguration()
-            } catch {}
+    private var currentFraming: CameraFraming? {
+        device.map {
+            CameraDevice.framing(
+                of: $0, requested: gate.requested, stalled: gate.stalled(at: CameraDevice.now(of: session)))
         }
     }
 
-    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`).
-    func focus(atDevicePoint point: CGPoint) {
-        queue.async { [session] in
-            guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
-            do {
-                try device.lockForConfiguration()
-                if device.isFocusPointOfInterestSupported, device.isFocusModeSupported(.autoFocus) {
-                    device.focusPointOfInterest = point
-                    device.focusMode = .autoFocus
-                }
-                if device.isExposurePointOfInterestSupported, device.isExposureModeSupported(.autoExpose) {
-                    device.exposurePointOfInterest = point
-                    device.exposureMode = .autoExpose
-                }
-                device.unlockForConfiguration()
-            } catch {}
+    /// False only when no camera could be opened or put back, so nothing is captured at all.
+    var hasInput: Bool { queue.sync { device != nil } }
+
+    /// Posted on the main queue, with the capture as object, when the framing or a pause in it changes.
+    static let framingDidChange = Notification.Name("JarvisCameraFramingDidChange")
+
+    // Read and changed on the camera queue only.
+    private var gate = CameraZoomGate()
+    private var reportedFraming: CameraFraming?
+
+    func setZoom(_ choice: CameraZoomChoice) {
+        queue.sync {
+            guard let device,
+                  let zoom = choice.zoom(in: device.zoomRange, held: gate.isHeld) else { return }
+            gate.request(zoom)
+            Self.remember(position: position, zoom: zoom)
+            applyZoom()
+        }
+    }
+
+    /// Focuses and meters on a point given in the device's own 0...1 space (see `captureDevicePointConverted`). False
+    /// when this camera cannot.
+    @discardableResult
+    func focus(atDevicePoint point: CGPoint) -> Bool {
+        queue.sync { device.map { CameraDevice.focus($0, at: point) } ?? false }
+    }
+
+    /// On the camera queue. No frame is kept and no photo taken until the camera holds the chosen zoom.
+    private func applyZoom() {
+        guard let device else { return }
+        let factor = device.applyZoom(gate.requested)
+        // Before the session runs, no earlier frame can be on its way.
+        gate.applied(factor: factor, at: factor == nil || session.isRunning ? CameraDevice.now(of: session) : 0)
+        // The next admitted frame is kept at once.
+        lastCapturedAt = 0
+        reportFraming()
+    }
+
+    private func reportFraming() {
+        let framing = currentFraming
+        guard framing != reportedFraming else { return }
+        reportedFraming = framing
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NotificationCenter.default.post(name: Self.framingDidChange, object: self)
+        }
+    }
+
+    private var framesChosenZoom: Bool {
+        device.map { gate.holds(factor: $0.videoZoomFactor) } ?? false
+    }
+
+    /// The first camera on `position` the session accepts; never one facing the other way.
+    private func openInput(on position: AVCaptureDevice.Position) -> AVCaptureDeviceInput? {
+        CameraOpening.first(on: position, devices: CameraDevice.devices(on:)) { device -> AVCaptureDeviceInput? in
+            guard let input = try? AVCaptureDeviceInput(device: device), session.canAddInput(input) else { return nil }
+            return input
         }
     }
 
     private func observeInterruptions() {
         let center = NotificationCenter.default
         let report: @Sendable (Bool) -> Void = { [weak self] interrupted in
+            self?.queue.async {
+                if interrupted {
+                    self?.gate.hold()
+                    self?.reportFraming()
+                } else {
+                    self?.applyZoom()
+                }
+            }
             self?.onInterruption?(interrupted)
         }
         interruptionObservers = [
@@ -211,17 +204,12 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             do {
                 session.sessionPreset = .high
                 let choice = Self.rememberedChoice
-                guard let device = Self.device(position: choice.position, lens: choice.lens) else {
-                    throw VoiceCameraError.unavailable
-                }
-                position = device.position == .unspecified ? choice.position : device.position
-                lens = VoiceCameraLens.allCases.first { $0.deviceType == device.deviceType } ?? choice.lens
-                let input = try AVCaptureDeviceInput(device: device)
-                guard session.canAddInput(input),
+                guard let input = openInput(on: choice.position),
                       session.canAddOutput(output),
                       session.canAddOutput(stillPhotoOutput) else {
                     throw VoiceCameraError.unavailable
                 }
+                position = choice.position
                 session.addInput(input)
                 output.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -231,6 +219,10 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                 session.addOutput(output)
                 session.addOutput(stillPhotoOutput)
                 session.commitConfiguration()
+                // Set once the preset has chosen the format, and before the first frame.
+                gate.request(choice.zoom)
+                applyZoom()
+                CameraDevice.resetFocus(input.device)
                 session.startRunning()
             } catch {
                 session.commitConfiguration()
@@ -242,38 +234,35 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         observeInterruptions()
     }
 
-    /// Swaps the active camera without restarting the session and remembers the choice.
-    func select(position newPosition: AVCaptureDevice.Position, lens newLens: VoiceCameraLens) throws {
+    /// Swaps to the other camera without restarting the session, at 1×, and remembers the choice. Only a camera on the
+    /// side asked for is ever used; when none opens, the old one is put back with its zoom (see `hasInput`).
+    func select(position newPosition: AVCaptureDevice.Position) throws {
         var result: Result<Void, any Error> = .success(())
         queue.sync {
             session.beginConfiguration()
-            defer { session.commitConfiguration() }
-            do {
-                guard let device = Self.device(position: newPosition, lens: newLens) else {
-                    throw VoiceCameraError.unavailable
-                }
-                let input = try AVCaptureDeviceInput(device: device)
-                if let old = (session.inputs.first as? AVCaptureDeviceInput)?.device, old.hasTorch,
-                   (try? old.lockForConfiguration()) != nil {
-                    old.torchMode = .off
-                    old.unlockForConfiguration()
-                }
-                let previous = session.inputs
-                previous.forEach { session.removeInput($0) }
-                guard session.canAddInput(input) else {
-                    previous.forEach { if session.canAddInput($0) { session.addInput($0) } }
-                    throw VoiceCameraError.unavailable
-                }
-                session.addInput(input)
-                position = device.position == .unspecified ? newPosition : device.position
-                lens = VoiceCameraLens.allCases.first { $0.deviceType == device.deviceType } ?? newLens
-                cameraChoiceLock.lock()
-                rememberedPosition = position
-                rememberedLens = lens
-                cameraChoiceLock.unlock()
-            } catch {
-                result = .failure(error)
+            let old = device
+            let previous = session.inputs
+            previous.forEach { session.removeInput($0) }
+            guard let input = openInput(on: newPosition) else {
+                previous.forEach { if session.canAddInput($0) { session.addInput($0) } }
+                session.commitConfiguration()
+                // Putting the camera back can reset its zoom.
+                gate.hold()
+                applyZoom()
+                result = .failure(VoiceCameraError.unavailable)
+                return
             }
+            if let old, old.hasTorch, (try? old.lockForConfiguration()) != nil {
+                old.torchMode = .off
+                old.unlockForConfiguration()
+            }
+            session.addInput(input)
+            session.commitConfiguration()
+            position = newPosition
+            gate.request(1)
+            Self.remember(position: newPosition, zoom: 1)
+            applyZoom()
+            CameraDevice.resetFocus(input.device)
         }
         try result.get()
     }
@@ -290,8 +279,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             if session.isRunning { session.stopRunning() }
             session.inputs.forEach { session.removeInput($0) }
             session.outputs.forEach { session.removeOutput($0) }
+            self.gate.hold()
             self.lock.lock()
-            self.latestJPEG = nil
             let continuation = self.photoContinuation
             self.photoContinuation = nil
             self.lock.unlock()
@@ -299,16 +288,32 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    func latestFrame() -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        return latestJPEG
+    /// The latest picture at the chosen framing; nil while video is paused and until a new frame is kept.
+    func latestPicture() -> CameraPicture? {
+        queue.sync { gate.picture(factor: capturingFactor) }
+    }
+
+    /// Whether `picture` still shows what is shared: never again once the video was held, switched or stopped.
+    func isShared(_ picture: CameraPicture) -> Bool {
+        queue.sync { gate.shares(picture, factor: capturingFactor) }
+    }
+
+    /// What the camera frames; nil while it is not capturing. On the camera queue.
+    private var capturingFactor: Double? {
+        guard session.isRunning, !session.isInterrupted else { return nil }
+        return device.map { Double($0.videoZoomFactor) }
     }
 
     func captureStillPhoto() async throws -> Data {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
                 guard self.session.isRunning else {
+                    continuation.resume(throwing: VoiceCameraError.unavailable)
+                    return
+                }
+                // A photo is only taken at the chosen framing, never at a wider one.
+                if !self.framesChosenZoom { self.applyZoom() }
+                guard self.framesChosenZoom else {
                     continuation.resume(throwing: VoiceCameraError.unavailable)
                     return
                 }
@@ -353,6 +358,12 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        guard let device else { return }
+        let time = CameraDevice.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        guard gate.admits(factor: device.videoZoomFactor, at: time) else {
+            if gate.isHeld { applyZoom() }
+            return
+        }
         guard CACurrentMediaTime() - lastCapturedAt >= VoiceScreenShareContract.frameInterval,
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
@@ -376,9 +387,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
               jpeg.count <= VoiceScreenShareContract.maximumFrameBytes else {
             return
         }
-        lock.lock()
-        latestJPEG = jpeg
-        lock.unlock()
+        gate.keep(jpeg, factor: device.videoZoomFactor)
     }
 }
 

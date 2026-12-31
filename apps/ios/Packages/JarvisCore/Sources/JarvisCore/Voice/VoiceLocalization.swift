@@ -15,7 +15,9 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case connectionDropped, voiceStopped, startVoiceAgain, disableVideo, acting, accessEndedUnconfirmed
     case cameraStarting, cameraNotAllowed, cameraNotAllowedBody, cameraUnavailableTitle, cameraTryAgain, cameraShotFailed
     case cameraRetake, cameraUsePhoto, cameraCancel, cameraSwitch, cameraLight, cameraFocus
-    case cameraFlash, cameraFlashAuto, cameraFlashOn, cameraFlashOff, cameraLens
+    case cameraFlash, cameraFlashAuto, cameraFlashOn, cameraFlashOff, cameraZoom, cameraLensZoom, cameraCropZoom
+    case cameraZoomUnavailable, cameraZoomUnavailablePhoto, cameraSwitchFailedBack, cameraSwitchFailedFront
+    case cameraZoomStalled, cameraZoomStalledPhoto
     case videoLive, videoOn, videoPaused, videoSmaller, videoExpand, videoStop, videoPreview
     case videoMoveTopLeft, videoMoveTopRight, videoMoveBottomLeft, videoMoveBottomRight
     case videoNotAllowedBody, videoUnavailableBody
@@ -32,6 +34,13 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
 }
 
 public enum JarvisVoiceLocalization {
+    /// A sentence about one zoom, with its × filled in.
+    public static func string(
+        _ key: JarvisVoiceLocalizationKey, zoom: Double, language: JarvisAppLanguage? = nil
+    ) -> String {
+        String(format: string(key, language: language), CameraZoom.label(zoom))
+    }
+
     public static func string(
         _ key: JarvisVoiceLocalizationKey,
         language: JarvisAppLanguage? = nil

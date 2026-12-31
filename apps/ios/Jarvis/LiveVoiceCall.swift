@@ -111,6 +111,7 @@ final class LiveVoiceCall {
     @ObservationIgnored private var videoState = LiveVideoState()
     // What the camera's statistics last said (counts and the track's state), shown beside its status.
     @ObservationIgnored private var cameraReading: LiveVideoFlowSample?
+    @ObservationIgnored private var shownFraming: CameraFraming?
     // The source Dan asked for last: Chat's Video at the start of the call, then whichever he started from the "+" popup.
     // Voice's notice and the camera's counts are about this one. Nothing starts a source for him: a source starts only
     // from his choice, and every call asks again; it is never carried over.
@@ -259,6 +260,12 @@ final class LiveVoiceCall {
         guard let source = callSource else { return nil }
         let facts = source == .camera ? cameraFacts.map(LiveVoiceCopy.cameraFacts) : nil
         func lines(_ first: String) -> String { [first, facts].compactMap { $0 }.joined(separator: "\n") }
+        // The chosen zoom cannot be framed, so nothing is being sent; another zoom or Stop are the ways on.
+        if source == .camera, let zoom = cameraFraming?.unavailable {
+            return LiveVoiceSourceNotice(
+                text: JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: zoom), isProblem: true,
+                recovery: .stop(source))
+        }
         switch shareStatus {
         case .noPicture(let fault):
             // A host that did not take the video gets nothing from another start.
@@ -298,6 +305,17 @@ final class LiveVoiceCall {
     }
 
     var canFlipCamera: Bool { cameraPreviewFeed?.canFlipCamera == true }
+
+    /// The zoom choices of the camera being sent and what it frames.
+    var cameraFraming: CameraFraming? {
+        _ = revision
+        return cameraPreviewFeed?.cameraFraming
+    }
+
+    func setCameraZoom(_ choice: CameraZoomChoice) {
+        cameraPreviewFeed?.setCameraZoom(choice)
+        changed()
+    }
 
     /// The source can be started now, in this call: the call has video (the offer carried it and the host accepted it),
     /// the host has not withdrawn the source, the source is not already running, and the call's own rules allow it.
@@ -832,6 +850,8 @@ final class LiveVoiceCall {
 
     func flipCamera() {
         cameraPreviewFeed?.flipCamera()
+        // The other camera's choices can equal these; the next poll still has to show them.
+        shownFraming = nil
         changed()
     }
 
@@ -916,8 +936,11 @@ final class LiveVoiceCall {
         changeVideo { $0.sending(session.activeShare) }
         if session.activeShare == .camera { changeVideo { $0.flow(session.cameraFlow) } }
         let reading = session.activeShare == .camera ? session.cameraReading : nil
-        if reading != cameraReading {
+        // The camera's zoom choices arrive once its capture runs, and with no event of their own.
+        let framing = cameraFeed?.cameraFraming
+        if reading != cameraReading || framing != shownFraming {
             cameraReading = reading
+            shownFraming = framing
             changed()
         }
         if force || current != fingerprint {
