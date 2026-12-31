@@ -181,6 +181,29 @@ final class JarvisOpeningTests: XCTestCase {
     // MARK: Layers
 
     /// The opacities the view draws, from the production frame: whole layer, cards, still orb, status and ticks.
+    // MARK: Progress marks
+
+    /// Dan's start at 14:10: unlocked, Health and the briefing had answered, which lit bars 1, 4 and 5.
+    func testTheProgressMarksFillFromTheLeftWhicheverReadsAnswerFirst() {
+        var run = unlocked()
+        run.report(.health, .fresh, count: 9006, at: at(1), timing: motion)
+        run.report(.briefing, .fresh, at: at(1.1), timing: motion)
+        XCTAssertEqual(run.progressMarks, [.fresh, .fresh, .fresh, .pending, .pending])
+        run.report(.tasks, .failed, at: at(1.2), timing: motion)
+        XCTAssertEqual(run.progressMarks, [.fresh, .fresh, .fresh, .failed, .pending])
+        run.report(.calendar, .fresh, count: 3, at: at(1.3), timing: motion)
+        XCTAssertEqual(run.progressMarks, [.fresh, .fresh, .fresh, .fresh, .failed])
+    }
+
+    func testFailedAndEmptyReadsStandBetweenTheAnswersAndTheOnesStillWaitedFor() {
+        var run = unlocked()
+        run.report(.calendar, .disabled, at: at(1), timing: motion)
+        run.report(.tasks, .unavailable, at: at(1.1), timing: motion)
+        run.report(.briefing, .failed, at: at(1.2), timing: motion)
+        XCTAssertEqual(run.progressMarks, [.fresh, .failed, .disabled, .unavailable, .pending])
+        XCTAssertEqual(run.status(of: .health), .pending, "only the order of the marks changes")
+    }
+
     private func layers(_ run: JarvisOpeningRun, at time: Double) -> [Double] {
         let frame = run.frame(at: at(time), timing: motion)
         return [frame.opacity, frame.cardsOpacity, frame.stillOpacity, frame.statusOpacity, frame.ticksOpacity]

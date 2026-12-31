@@ -236,7 +236,7 @@ struct JarvisOpeningView: View {
                         JarvisGravityField.phase(t, ready + 0.15, ready + 0.5)))
             }
         } else {
-            JarvisStepTicks(statuses: statuses)
+            JarvisStepTicks(statuses: run.progressMarks)
                 .position(layout.point(x, 657.5))
                 .opacity(frame.ticksOpacity)
         }

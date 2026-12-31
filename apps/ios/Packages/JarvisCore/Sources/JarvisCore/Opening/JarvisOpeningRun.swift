@@ -1,6 +1,7 @@
 import Foundation
 
-/// The things the cold-start opening waits for. One tick each, in this order.
+/// The things the cold-start opening waits for, one progress mark each. The marks do not keep this order: see
+/// `JarvisOpeningRun.progressMarks`.
 public enum JarvisOpeningStep: Int, CaseIterable, Sendable {
     case unlocked, calendar, tasks, health, briefing
 
@@ -170,6 +171,14 @@ public struct JarvisOpeningRun: Equatable, Sendable {
     }
 
     public var hasFailure: Bool { JarvisOpeningStep.data.contains { status(of: $0) == .failed } }
+
+    /// The progress marks from left to right. They fill from the left whichever read answers first: current answers,
+    /// then failed reads, then those with nothing to read here, then those still waited for.
+    public var progressMarks: [JarvisOpeningStepStatus] {
+        let statuses = JarvisOpeningStep.allCases.map { status(of: $0) }
+        let groups: [[JarvisOpeningStepStatus]] = [[.fresh], [.failed], [.unavailable, .disabled], [.pending]]
+        return groups.flatMap { group in statuses.filter(group.contains) }
+    }
 
     public func elapsed(at date: Date) -> TimeInterval {
         startedAt.map { max(0, date.timeIntervalSince($0)) } ?? 0
