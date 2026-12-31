@@ -1,3 +1,7 @@
+## Messages on iPhone
+
+Ask in Chat or Live for a Messages draft by name or number. Review the recipient and edit the text in Apple’s composer. Only the iPhone that asked can open it. History on iPhone and Windows can show cancellation, failure or acceptance by Messages. Delivery and existing Messages conversations are unavailable.
+
 ## Apple Maps on iPhone
 
 Ask for a nearby place, a route, or when to leave for a calendar event with an address. Apple Maps uses the active iPhone’s precise location unless you give a starting address. For the nearest named business, it checks local branches before widening the search. The card opens Directions, and in Voice Jarvis tells you the result in its reply. For multiple matches, tap a place or say “the second one”. The choice uses the list already on the phone. If it expired, ask again. Supply a starting address for nearby searches or routes when location is unavailable.

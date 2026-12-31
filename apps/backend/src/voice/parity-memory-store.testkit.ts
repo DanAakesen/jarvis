@@ -3,6 +3,7 @@ import type {
   ConversationSession, ConversationStore,
 } from '../core/conversation-store.js';
 import type { ToolCallRecord } from '../core/tool-calls.js';
+import { messageDraftWords } from '../core/messages.js';
 import { ConversationSubmissionConflictError, ConversationSubmissionReceivedError, isRealtimeBookingAnswer, isStoredVoiceAnswer, liveTranscriptQuote, liveTranscriptText } from '../core/conversation-store.js';
 import { decideSubmission, type SubmissionReceipt } from '../core/conversation-submissions.js';
 
@@ -58,6 +59,8 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
     ...(message.replyToTurnId ? { replyToTurnId: message.replyToTurnId } : {}),
     channel: message.channel, language: message.language, interrupted: message.interrupted, voiceMinutes: null,
     toolCalls: toolCalls.filter(call => call.messageId === message.id).map((call, index) => ({
+      ...(call.tool === 'draft_message' && call.outcome === 'ok'
+        ? { itemNames: [messageDraftWords((call.result as { messageDraft?: string }).messageDraft)!] } : {}),
       id: String(index + 1), tool: call.tool, outcome: call.outcome, taskId: null,
       ...((call.result as { outcomeUnknown?: unknown } | null)?.outcomeUnknown === true ? { outcomeUnknown: true as const } : {}),
       ...((call.result as { status?: unknown } | null)?.status === 'partial' ? { status: 'partial' as const } : {}),

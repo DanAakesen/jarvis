@@ -21,16 +21,16 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 178 |
-| Visible to chat and voice | 166 |
+| Registered tools | 179 |
+| Visible to chat and voice | 167 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 3 |
-| Static contract ok | 178 |
-| Discoverable, top 3 | 175 |
+| Static contract ok | 179 |
+| Discoverable, top 3 | 176 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 169 |
-| Callable: refusal | 4 |
+| Callable: refusal | 5 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 3 |
@@ -106,6 +106,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |
 | `create_project` | factory | chat and voice | action | ok | "Create and scaffold a new managed project from its name and descripti…" (derived, #1) | ok | 69 |  |
 | `create_task` | factory | chat and voice | action | ok | "create a coding task to update the docs" (en, #1) | ok (2 calls) | 100 |  |
+| `draft_message` | core | chat and voice | action | ok | "Draft a message to Alex that I’ll be ten minutes late" (en, #1) | refusal | 53 | "Messages drafts open in Chat or Live on the requesting iPhone." |
 | `drive_read` | google-drive | chat and voice | read | ok | "what does the contract in my Drive say about notice" (en, #1) | ok | 51 |  |
 | `drive_save_attachment` | google-drive | chat and voice | action | ok | "save the attachment from the mail to Drive" (en, #1) | ok | 87 |  |
 | `drive_search` | google-drive | chat and voice | read | ok | "find my insurance policy in Google Drive" (en, #1) | ok | 136 |  |

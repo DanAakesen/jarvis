@@ -114,6 +114,12 @@ For cross-device composer reads, saves and send revisions, see [Shared Chat draf
 
 ## 5. App control (workspace commands)
 
+### Messages draft
+
+An unlocked iPhone advertises `device.messageDraft: true` in its workspace snapshot. Its Chat turn or steer carries `X-Jarvis-Messages: 1`. Live uses its existing authenticated iPhone grant. Only that login's phone receives the server-generated `message-draft` command with `target: "phone"`, `commandId`, conversation `sessionId`, owner `messageId`, `recipient`, `body` and, for Live, `grantId`. The workspace envelope's session identifies the stream separately. A normal command acknowledgement ends the tool and confirms preparation only.
+
+`POST /now/workspace/messages/receipt` carries only `{commandId, messageId, outcome}` from the same owner login. Outcomes are `cancelled`, `submitted` (accepted by Messages, delivery unknown), `failed`, `unavailable` and `unknown`. The first terminal result and its exact retry return 204. A missing or mismatched action, including a different terminal result, returns 409. History shows the receipt in the original tool step. No chosen number, composer edits or Messages history return to Jarvis.
+
 ### Apple Maps handoff in Chat
 
 The conversation retains the map lookup ID. After a successful MapKit acknowledgement, its originating iPhone can PUT a MapKit JPEG and up to three ranked places to `/now/workspace/maps/{lookupId}` with its live workspace session ID and the phone cache expiry in Unix milliseconds. The owner can GET the card there. A 204 means the temporary result is unavailable. The server keeps at most eight cards in memory for up to five minutes. Clients evict expired cards and keep them out of offline history. Older iPhone builds continue to send the original acknowledgement.

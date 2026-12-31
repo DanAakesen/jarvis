@@ -11,7 +11,7 @@ const interactiveOnlyTools: ReadonlySet<string> = new Set([
   'confirm_create_issue', 'confirm_project_archive',
   'control_windows', 'add_windows_passage_to_draft', 'navigate_jarvis_ui',
   'pc_act', 'pc_browser_act', 'pc_clipboard_write', 'pc_close', 'pc_media', 'pc_open',
-  'workspace_command', 'workspaces_manage', 'folio_manage',
+  'workspace_command', 'workspaces_manage', 'folio_manage', 'draft_message',
   'create_html_view', 'update_html_view', 'image_generation', 'codex_prompt',
   'update_settings', 'set_theme', 'set_jarvis_model', 'cancel_job', 'renew_credential',
   'proactive_item_feedback',

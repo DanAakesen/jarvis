@@ -33,6 +33,7 @@ export interface WorkEvidence {
 
 export interface ToolCallStore {
   record(call: ToolCallRecord, work?: WorkEvidence): Promise<void>;
+  settleMessageDraft?(messageId: string, binding: string, outcome: import('./messages.js').MessageDraftOutcome): Promise<boolean>;
   recordHealthMcp?(call: HealthMcpAuditRecord): Promise<void>;
 }
 
@@ -240,6 +241,7 @@ export function confirmToolCall(
 ): string {
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
+    if (tool === 'draft_message') return 'Draft prepared on iPhone. Sending and delivery are unconfirmed.';
     if (tool === 'get_work_status') return workStatusText;
     if (tool === 'pc_open') {
       const opened = result as { verified?: unknown; inFront?: unknown; app?: unknown } | null;

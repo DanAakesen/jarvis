@@ -18,6 +18,20 @@ import {
   workspaceWireCommandProblems,
 } from './index.js';
 
+test('a Messages draft is a phone wire command, never a generic model or broadcast action', () => {
+  const command = { commandId: 'draft-1', operation: 'message-draft', target: 'phone', recipient: 'Alex',
+    body: 'I’ll be ten minutes late.', messageId: '4', sessionId: '7' };
+  assert.ok(isWorkspaceCommand(command));
+  assert.ok(isWorkspaceCommand({ ...command, grantId: 'call-1' }));
+  assert.equal(isWorkspaceModelCommand(command), false);
+  for (const change of [{ target: 'all' }, { target: 'desktop' }, { body: ' ' }, { grantId: '' }, { send: true }]) {
+    assert.equal(isWorkspaceCommand({ ...command, ...change }), false);
+  }
+  for (const kind of ['phone', 'desktop', 'tablet']) {
+    assert.equal(isWorkspaceSnapshot({ windows: [], contextPanelOpen: false, device: { kind, messageDraft: true } }), kind === 'phone');
+  }
+});
+
 test('only a phone can advertise and receive a direct current-location lookup', () => {
   const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
   assert.ok(isWorkspaceCommand(command));

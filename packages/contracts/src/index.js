@@ -868,7 +868,8 @@ export const workspaceDeviceKinds = Object.freeze(['desktop', 'phone', 'tablet']
 export const workspaceCommandTargets = Object.freeze(['active', 'desktop', 'phone', 'all']);
 
 function isWorkspaceDevice(value) {
-  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation'].includes(key)) &&
+  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation', 'messageDraft'].includes(key)) &&
+    (value.messageDraft === undefined || (value.kind === 'phone' && value.messageDraft === true)) &&
     (value.preciseLocation === undefined || (value.kind === 'phone' && value.preciseLocation === true)) &&
     (value.appleMapsNearest === undefined || (value.appleMaps === true && value.appleMapsNearest === true)) &&
     (value.appleMapsNearby === undefined || (value.appleMaps === true && value.appleMapsNearby === true)) &&
@@ -1608,6 +1609,13 @@ export function isWorkspaceCommand(value, options = {}) {
   switch (value.operation) {
     case 'current-location':
       return hasOnly() && value.target === 'phone';
+    case 'message-draft':
+      return hasOnly('messageId', 'sessionId', 'grantId', 'recipient', 'body') && value.target === 'phone' &&
+        [value.messageId, value.sessionId].every(id => typeof id === 'string' && /^[1-9]\d{0,18}$/u.test(id)) &&
+        (value.grantId === undefined || (typeof value.grantId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/u.test(value.grantId))) &&
+        typeof value.recipient === 'string' && value.recipient.trim().length > 0 && value.recipient.length <= 256 &&
+        !/\p{Cc}/u.test(value.recipient) &&
+        typeof value.body === 'string' && value.body.trim().length > 0 && value.body.length <= 20000;
     case 'apple-maps': {
       const keys = Object.keys(appleMapsQuerySchema.properties);
       const query = Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -1743,7 +1751,7 @@ const modelWorkspaceOperations = Object.freeze(new Set(workspaceCommandSchema.pr
 /**
  * Validates only commands permitted on the model-facing `workspace_command` tool surface
  * (`workspaceCommandSchema`): excludes server-only `show-data`, v2 extended `control` actions,
- * `current-location`, and `apple-maps`.
+ * `current-location`, `message-draft`, and `apple-maps`.
  */
 export function isWorkspaceModelCommand(value, options = {}) {
   if (!isObject(value) || typeof value.operation !== 'string' || !modelWorkspaceOperations.has(value.operation)) {

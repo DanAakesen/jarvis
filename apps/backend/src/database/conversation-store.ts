@@ -1,6 +1,7 @@
 import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
+import { messageDraftWords } from '../core/messages.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
@@ -135,6 +136,7 @@ export function withWorkEvidence(calls: ConversationToolCall[], metadata: string
 }
 
 interface ToolCallRow {
+  message_draft: string | null;
   id: string;
   message_id: string;
   tool: string;
@@ -1310,6 +1312,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,
+            CASE WHEN tc.tool = N'draft_message' AND tc.outcome = N'ok' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.messageDraft') END AS message_draft,
             CONVERT(varchar(20), COALESCE(tc.task_id, created.id)) AS task_id,
             CAST(CASE WHEN tc.outcome IN (N'error', N'ok') AND EXISTS (
               SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result ELSE N'{}' END)
@@ -1391,6 +1395,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       const callsByMessage = new Map<string, ConversationToolCall[]>();
       for (const call of toolCallRows) {
         const calls = callsByMessage.get(call.message_id) ?? [];
+        const draft = call.tool === 'draft_message' ? messageDraftWords(call.message_draft) : undefined;
         const artifactId = call.artifact_id && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(call.artifact_id)
           ? call.artifact_id
           : undefined;
@@ -1399,6 +1404,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           tool: call.tool,
           outcome: call.outcome,
           taskId: call.task_id,
+          ...(draft ? { itemNames: [draft] } : {}),
           ...(call.outcome_unknown ? { outcomeUnknown: true } : {}),
           ...(artifactId === undefined ? {} : { artifactId }),
           ...(call.status === 'opened_unverified' || call.status === 'not_completed' ||
