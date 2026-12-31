@@ -41,6 +41,76 @@ export function describeMailSyncStoreContract(name: string, open: () => Promise<
       expect(await store.state(a)).toMatchObject({ historyId: '42', seq: 1 });
     });
 
+    it('counts draft invalidations and keeps the count across other state writes', async () => {
+      const { store, a } = await ready();
+      expect((await store.state(a))!.draftsRequested).toBe(0);
+      await Promise.all([store.invalidateDrafts(a), store.invalidateDrafts(a)]);
+      const streams = { ...freshState().streams, drafts: { pageToken: null, done: true, count: 0, partial: false, listed: 2 } };
+      expect(await store.patch(a, { streams, historyId: '7' })).toMatchObject({ draftsRequested: 2, streams: { drafts: { listed: 2 } } });
+      await store.invalidateDrafts(a);
+      expect((await store.state(a))!.draftsRequested).toBe(3);
+    });
+
+    it('stores a label change that kept every history position', async () => {
+      const { store, a } = await ready();
+      const thread = mirrorThread('t1', 1000);
+      await store.put(a, thread, 1);
+      const [stored] = thread.messages;
+      stored!.labelIds = stored!.message.labelIds = ['TRASH'];
+      stored!.message.revision = 'changed';
+      await store.put(a, thread, 1);
+      expect((await store.thread(a, 't1'))!.messages[0]!.message.labelIds).toEqual(['TRASH']);
+      expect((await store.known(a, ['t1'])).get('t1')!.messages.get('t1-m1')!.revision).toBe('changed');
+    });
+
+    it('finds only unlisted drafts outside the Bin, by the drafts a thread holds rather than by its labels', async () => {
+      const { store, a } = await ready();
+      // A received message and a draft reply in one conversation.
+      const mixed = mirrorThread('mixed', 1000, { labels: ['INBOX', 'DRAFT'] });
+      const received = mixed.messages[0]!;
+      received.labelIds = received.message.labelIds = ['INBOX'];
+      const reply = structuredClone(received);
+      reply.messageId = reply.message.messageId = 'mixed-m2';
+      reply.labelIds = reply.message.labelIds = ['DRAFT'];
+      reply.message.revision = 'saved';
+      reply.draft = { ...mixed.summary, messageId: 'mixed-m2' };
+      mixed.messages.push(reply);
+      await store.put(a, mixed, 1);
+      // A thread labelled as holding a draft, with no draft details left.
+      await store.put(a, mirrorThread('labelled', 1000, { labels: ['DRAFT'] }), 1);
+      expect(await store.unlistedDrafts(a, 10)).toEqual(['mixed']);
+      await store.replaceDrafts(a, [{ draftId: 'd1', messageId: 'mixed-m2', threadId: 'mixed' }]);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
+      await store.replaceDrafts(a, []);
+      // Binned without any history position moving.
+      reply.labelIds = reply.message.labelIds = ['DRAFT', 'TRASH'];
+      reply.message.revision = 'binned';
+      await store.put(a, mixed, 1);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
+      expect((await store.thread(a, 'mixed'))!.messages[1]!.message.labelIds).toEqual(['DRAFT', 'TRASH']);
+    });
+
+    it('stores draft details added to a message without a new revision', async () => {
+      const { store, a } = await ready();
+      const thread = mirrorThread('t1', 1000);
+      await store.put(a, thread, 1);
+      await store.replaceDrafts(a, [{ draftId: 's:-1', messageId: 't1-m1', threadId: 't1' }]);
+      expect((await store.drafts(a, 10)).items).toEqual([]);
+      thread.messages[0]!.draft = { ...thread.summary, draftId: undefined } as MailThread;
+      await store.put(a, thread, 1);
+      expect((await store.drafts(a, 10)).items.map(d => d.draftId)).toEqual(['s:-1']);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
+      await store.replaceDrafts(a, []);
+      expect(await store.unlistedDrafts(a, 10)).toEqual(['t1']);
+      // The thread has no DRAFT label, and the index mark that found it does not act as one.
+      expect((await store.threads(a, query({ labels: ['DRAFT'] }))).items).toEqual([]);
+      // A binned draft is expected to be missing from Gmail's list.
+      thread.messages[0]!.message.labelIds = thread.messages[0]!.labelIds = ['DRAFT', 'TRASH'];
+      thread.messages[0]!.historyId = '99';
+      await store.put(a, thread, 1);
+      expect(await store.unlistedDrafts(a, 10)).toEqual([]);
+    });
+
     it('lists newest first with a stable cursor across equal times, and filters by label, text and attachment', async () => {
       const { store, a } = await ready();
       for (let i = 0; i < 7; i++) await store.put(a, mirrorThread(`t${i}`, i < 4 ? 5000 : 1000 * i, { labels: i % 2 ? ['INBOX', 'UNREAD'] : ['INBOX'], subject: i === 6 ? 'Invoice for March' : `Note ${i}`,

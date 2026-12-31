@@ -309,6 +309,9 @@ export function createGitHubAppTokenIssuer({
   now = Date.now,
   onTokenMint,
 }: GitHubAppTokenIssuerOptions): GitHubAppTokenIssuer {
+  // Reads that arrive while the same repository and permissions are being minted share that mint. Nothing is kept once it
+  // settles, and every write mints its own token.
+  const mintingReads = new Map<string, Promise<string>>();
   const issue = async (repository: string, permissions: Record<string, 'read' | 'write'>): Promise<string> => {
     if (!validRepositoryName(repository)) {
       throw new Error('GitHub repository is invalid');
@@ -316,8 +319,11 @@ export function createGitHubAppTokenIssuer({
     const [owner, name] = repository.split('/');
     if (!owner || !name) throw new Error('GitHub repository is invalid');
     const scopeKey = mintScopeKey('repository', repository, permissions);
+    const readOnly = Object.values(permissions).every((access) => access === 'read');
+    const shared = readOnly ? mintingReads.get(scopeKey) : undefined;
+    if (shared) return shared;
 
-    return trackTokenMint(async () => {
+    const mint = trackTokenMint(async () => {
       const appToken = await createAppJwt(appId, await getPrivateKey(), now);
 
       const installation = object(await requestJson(
@@ -357,6 +363,10 @@ export function createGitHubAppTokenIssuer({
       }
       return validInstallationToken(token, now);
     }, now, onTokenMint, scopeKey);
+    if (!readOnly) return mint;
+    const reading = mint.finally(() => { mintingReads.delete(scopeKey); });
+    mintingReads.set(scopeKey, reading);
+    return reading;
   };
 
   const permissionCache = new Map<string, {

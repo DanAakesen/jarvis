@@ -6,6 +6,8 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 | Date and source | Rule |
 | --- | --- |
+| 2026-12-30 — Dan ([#2963](https://github.com/DanAakesen/jarvis/pull/2963)) | Standing approval covers internal TestFlight previews even while Dan is away. Send one combined iPhone and Watch build for each new app revision. Check the existing upload before dispatch and report availability as soon as Apple confirms it. Device acceptance remains separate. |
+| 2026-12-29 — Dan ([#2956](https://github.com/DanAakesen/jarvis/pull/2956)) | Dan approved read-only checks for scheduled Home briefings only. Ordinary PI runs keep their existing permissions. |
 | 2026-12-13 — Owner ([#2296](https://github.com/DanAakesen/jarvis/issues/2296)) | Notification sound is out of scope for good. The owner controls sound on his phone; nothing in Jarvis chooses, changes or offers a setting for it, no design draws it, and nobody asks him about it. |
 | 2026-12-13 — Owner ([#2527](https://github.com/DanAakesen/jarvis/issues/2527)) | A fix to something that should reach the owner counts only when a real event has reached the owner's phone. Tests alone do not close such an issue. |
 | 2026-12-12 — [#2471](https://github.com/DanAakesen/jarvis/issues/2471) | Work in area rounds (one round issue and one `round/<area>-<round issue number>` branch per area; no PR per fix). Fast iPhone CI lane on every PR push (app compile, `JarvisCore`, design guard, view-type catalogue `--check`, icon checks and single-Simulator view-type size guard); full tap-through and Pro/Pro Max pictures only on demand (`gh workflow run ios-ci.yml --ref <branch> -f full=true`) and nightly on `main`. Cut TestFlight from the round branch before merge (`gh workflow run ios-testflight.yml --ref round/<name> -f branch=round/<name>`); `ios-testflight` allows only `main` and `round/*`, and developers never change `ios-testflight.yml` or its scripts on a round branch. Fixes stay unproven until tested on the owner's phone. Independent review only for data, sign-in, deploy, money and PI-critical changes, running alongside checks. |
@@ -21,13 +23,61 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-31 · Verify Chrome tab creation and focus separately ([#2989](https://github.com/DanAakesen/jarvis/pull/2989))
+
+Chrome can create a tab and then fail to bring its window forward. Keep the creation result and check the tab, foreground window, full address and current page before sending input. After a confirmed or uncertain dispatch, suppress a second open for the same owner message and normalized URL. This protection is limited to the running backend process.
+
+Browser progress is optional. Give a silent display one second to respond and keep updates on the original screen. Stop, time limits, permissions and PC failures still apply. In offline tests, a missing phone did not prevent an open and a lost acknowledgement did not lead to input.
+
+A failed lookup cannot confirm a click. Use the existing confirmation for a failed action and preserve useful results, including the names of failed and unattempted bookings. [Mixed replies](https://github.com/DanAakesen/jarvis/issues/2990) still need work when a separate result accompanies a Chrome action.
+
+### 2026-12-31 · Share Factory refresh work and keep one result per test request ([#2985](https://github.com/DanAakesen/jarvis/pull/2985))
+
+During the reported failures, a board read took about 12 seconds at the median. Parse each pull request body once per board and read release evidence in one SQL batch. Deliver events immediately. If an event overtakes a load, flag that result as stale and let newer readers share the next load. Only simultaneous reads with the same repository and permissions share token issuance. Each write gets its own token.
+
+A retry with the same request ID and answer waits for the original result. Reusing the ID for a different answer returns a conflict. Check the latest test instructions and related merges before writing to GitHub. Refuse an answer for a replaced build and keep an uncertain request and its note recoverable. A merge can still race the last check, and a GitHub write can outlast its lease.
+
+### 2026-12-30 · Check Gmail draft membership and preserve the original message ([#2984](https://github.com/DanAakesen/jarvis/pull/2984))
+
+A draft in the Bin counts as discarded. Check Gmail draft membership even when the thread revision has not changed. Keep the existing missing-draft response on iPhone and Windows. A zero-byte body part can omit its data. A missing attachment or an incomplete message must still prevent an unsafe edit.
+
+Header edits preserve the original MIME body. Before rebuilding a formatted reply, check that its plain and formatted versions agree on amounts, punctuation, quotes, list markers and link destinations. Direct the user to Gmail when a rebuild would lose content. The reported failure combined a blank editor with a stale Inbox draft. Tests with simulated Gmail covered both cases and verified that mismatched content caused no write.
+
+### 2026-12-30 · Read the Home feed and current evidence together ([#2980](https://github.com/DanAakesen/jarvis/pull/2980))
+
+Keep receipt history. Look up only the active receipt, named generation and one matching unused lookup per relevant reference. An unhealthy source can also require evidence of an earlier activation. Recheck under lock before committing. Read the stored feed and situation concurrently for Home, Seen and Chat. Include the settings and evidence fingerprints with the stored feed read. If a cited record or settings disagree with the situation, reread up to three attempts under the same deadline. Cancel unused reads, and allow an empty feed to return without waiting on the parallel situation request. No migration or response cache.
+
+The previous service timed out during situation reads. Parallel reads met the deadline in offline tests. The production cause and the effect on real requests remain unconfirmed.
+
+### 2026-12-30 · Share overlapping Home reads and recheck permissions ([#2975](https://github.com/DanAakesen/jarvis/pull/2975))
+
+Home and Now group overlapping requests behind a fresh read that starts after each caller arrives. They retain no completed results. Limit PI receipt reads to relevant rows and apply the existing briefing deadline across settings and sources. Cancel outstanding reads when a dependency fails.
+
+Recheck permissions before saving. If settings changed, reassess the entire publication. Keep confirmed answers across retries. A successful empty answer retires the affected message. If a goal is unavailable, keep a published figure only while the remaining evidence supports it and permissions and expiry allow it. Rounding can affect whether a small change retires a calorie card.
+
+### 2026-12-30 · Reconcile Gmail drafts after changes outside Jarvis ([#2968](https://github.com/DanAakesen/jarvis/pull/2968))
+
+Accept Gmail draft IDs including signed numeric `s:` values in the Drafts list, draft operations and mirror pagination. Encode the ID as a single path segment when calling Gmail. Keep the existing rules for message, thread and revision IDs. Persist the need for a fresh draft mapping before saving changed threads. Keep incomplete or stale results explicit during reconciliation, provider throttling and truncated reads.
+
+### 2026-12-30 · Show shared Factory tests under each applicable device ([#2974](https://github.com/DanAakesen/jarvis/pull/2974))
+
+Factory uses the device labels on each issue to list shared tests under every applicable device. All and the saved verdict still count each issue once. This lets Dan find Watch tests that also require iPhone. The hourly Factory loop reconciles the labels with the test steps and delivery evidence.
+
+### 2026-12-30 · Live 1.2 alone sees and verifies Windows actions ([#2965](https://github.com/DanAakesen/jarvis/pull/2965))
+
+Dan requires continuous screen video throughout the conversation. Live 1.2 listens, identifies targets, observes the outcome and speaks it. Jev or MS Decision 1.1 chooses the action. Codex CLI Computer Use executes it. All contributors must follow the [Vision architecture](vision-architecture.md). Still images are excluded even when a provider or tool forwards them automatically. Leave Windows Vision unavailable if the required interfaces are missing.
+
+### 2026-12-30 · Preserve newer Obsidian saves on retry ([#2933](https://github.com/DanAakesen/jarvis/pull/2933))
+
+After an upload loses confirmation, keep a newer Obsidian save even when its text matches the older version. A deliberate restore and an unchanged save can look identical. Git history retains the earlier edit. Pause uploads if sync could rewrite or remove a name, preserve both copies and continue downloads. The final check cannot prevent a concurrent edit during the upload itself.
+
 ### 2026-12-30 · Keep email pictures proportional and visible text available ([#2960](https://github.com/DanAakesen/jarvis/pull/2960))
 
 Keep pictures at the sender’s dimensions when they fit. Scale wide pictures to the available space. If the layout exceeds the reader’s processing limits, show the readable text and leave the original in Gmail untouched. Exclude hidden previews from the text used in Chat, Mail and forwards.
 
 ### 2026-12-29 · Let PI prepare Home messages ([#2956](https://github.com/DanAakesen/jarvis/pull/2956))
 
-PI draws on recent context, relevant sources, interests and prior feedback. Scheduled Home checks can use paid web and X lookups within the existing budget. They can read sources and prepare Home cards only. They cannot take actions, contact people, write to the Inbox or access devices. They read the last grocery sync without waking the phone. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
+PI draws on recent context, relevant sources, interests and prior feedback. Dan approved scheduled Home checks that read relevant sources and prepare Home cards. PI may use paid web and X lookups within the existing budget. It reads the last grocery sync without waking the phone. During these checks it cannot take actions, contact people, write to the Inbox or access devices. Ordinary PI runs and rehearsals are unchanged. A legacy vote preserves a quoted version for follow-up. Dismissing it invalidates that version.
 
 ### 2026-12-29 · Link one shared grocery list ([#2955](https://github.com/DanAakesen/jarvis/pull/2955))
 
@@ -565,22 +615,6 @@ A shared tab advertises continuous scrolling and reports when motion ends. A sho
 
 [CI](https://github.com/DanAakesen/jarvis/actions/runs/49755198257) qualified the same tree that reached main. Offline replay covered single actions, refusals and duplicate prevention. A short Danish scroll continuation could still be refused. Real desktop effects and speech-to-action latency need device confirmation.
 
-### 2026-12-15 · Keep routine acknowledgements brief ([#2595](https://github.com/DanAakesen/jarvis/pull/2595))
-
-A clear service response is enough to report the outcome it establishes. Keep failures and unresolved writes distinct so a successful action does not prompt a redundant warning and an uncertain one is not repeated. Voice passes the request to PI silently and speaks each result once unless the owner asks for repetition or a detail needs clarification or approval.
-
-### 2026-12-15 · Bind native actions to verified results ([#2593](https://github.com/DanAakesen/jarvis/pull/2593))
-
-Only the server can link a native action to a specific result for the signed-in owner. Keep each Voice turn separate in history. Recheck the approved target and available capacity before changing a model deployment. The deployment configuration controls Voice startup greetings so a normal deployment can disable them without rewriting live instructions.
-
-Request a fresh iPhone location only on demand and keep the result transient. Count gym sessions and runs toward training while retaining other activities in history.
-
-### 2026-12-15 · Use recent context for greetings and alert replies ([#2591](https://github.com/DanAakesen/jarvis/pull/2591))
-
-Chat and Voice share recent owner context. An alert can identify an open task. PI checks for a single current match before acting on a clear confirmation. Keep spoken startup greetings opt-in until the live Foundry instructions are aligned so the owner hears one greeting.
-
-Use the public subject for X topic matching and keep the owner's reasons available to PI. Reuse billing message receipts to prevent duplicate reports. During throttling, label earlier readings with their observation time and allow one recovery update.
-
 ## Open questions and proposals
 
 The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance. Provider call-ID support and live/device behavior are verification questions, not design decisions.
@@ -591,6 +625,9 @@ The [plan](../PLAN.md#open-decisions-af) owns unresolved choices and acceptance.
 - <a name="2026-12-07--local-development-workers-orchestrator-merge-and-approvals-that-stay"></a> 7 December — [Local development workers, Orchestrator merge and approvals that stay (#2210)](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L1307-L1311).
 - <a name="2026-12-07--private-memory-and-vault-export-intent"></a> 7 December — [Private Memory and Vault export intent](https://github.com/DanAakesen/jarvis/blob/9105b1d057950b689fe080b974ae34bd04dd835e/docs/decisions.md?plain=1#L1337-L1339).
 
+<a name="2026-12-15--keep-routine-acknowledgements-brief-2595"></a>
+<a name="2026-12-15--bind-native-actions-to-verified-results-2593"></a>
+<a name="2026-12-15--use-recent-context-for-greetings-and-alert-replies-2591"></a>
 <a name="2026-12-14--alert-feedback-and-meal-portions-in-chat-and-voice-2567"></a>
 <a name="2026-12-14--jarvis-interprets-direct-task-requests-once-2565"></a>
 <a name="2026-12-14--mid-call-windows-voice-tab-sharing-default-selected-tab-reuse-explicit-new-tabs-and-pi-screen-controls-2553"></a>

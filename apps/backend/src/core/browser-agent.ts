@@ -1,7 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
-import { ChromeOpenUnconfirmed, pcTurn, startPcUse } from '../pc/pc-tools.js';
+import {
+  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, navigatedChromeOpen, noteChromeOpen, paneRequests, pcTurn,
+  provenChromeOpen, requireChromeAddress,
+  startPcUse,
+} from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -13,6 +17,7 @@ import { defaultSettings, readSettings } from './settings.js';
 import type { RoleModelSettings } from './settings.js';
 import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { internalBrowserActionUnavailableMessage } from './windows-browser.js';
+import { WorkspaceClientRefusal, WorkspaceDispatchError, WorkspaceScreenUnavailable } from './workspace-commands.js';
 import { isFastPathToolCall } from './tool-origin.js';
 import type { StopEvidence, StopMotion } from './work-context.js';
 import {
@@ -52,6 +57,8 @@ declare module 'fastify' {
 }
 
 const jevTimeoutMs = 1_200;
+/** How long one progress window delivery may hold up the task. The window is optional, so this is far below the broker's wait. */
+const progressDeliveryMs = 1_000;
 const maxResponseBytes = 256 * 1024;
 const maxSteps = 20;
 const maxRunMs = 30_000;
@@ -174,7 +181,7 @@ type BrowserVisionSettings = Pick<RoleModelSettings, 'model' | 'reasoningEffort'
 
 export interface BrowserExecutor {
   selectTab?(input: BrowserClauseInput, signal: AbortSignal): Promise<BrowserTab>;
-  openUrl(url: string, signal: AbortSignal): Promise<void>;
+  openUrl(url: string, signal: AbortSignal): Promise<string>;
   listTabs(signal: AbortSignal): Promise<readonly BrowserTab[]>;
   snapshot(tabId: string, signal: AbortSignal): Promise<BrowserSnapshot>;
   act(input: BrowserActionInput, signal: AbortSignal): Promise<void>;
@@ -1712,6 +1719,12 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       if (isRecord(result) && typeof result.note === 'string') {
         throw new ToolRefusal('The page was opened, but the Jarvis Chrome extension is not connected, so I cannot read or control it.');
       }
+      if (!isRecord(result) || result.opened !== true) throw new ChromeOpenUnconfirmed();
+      if (!(createdChromeTab in result) || typeof result[createdChromeTab] !== 'string') {
+        throw new ToolFailure('The PC acknowledged the open but could not identify the new Chrome tab. I did not read or act on another tab. Check Chrome before repeating.', { outcomeUnknown: true });
+      }
+      requireChromeAddress(request, safe);
+      return result[createdChromeTab];
     },
     async listTabs(signal) {
       const tabs: BrowserTab[] = [];
@@ -1852,20 +1865,34 @@ async function focusedTabShowsOpen(
   signal: AbortSignal,
   unknown: ChromeOpenUnconfirmed,
 ): Promise<ToolFailure> {
-  // Taken before any await, so a caller arriving while the scan is in flight joins it instead of making its own.
-  if (unknown.look) return unknown.look;
   const requested = safeUrl(url);
   if (!requested || signal.aborted || tabsOvertaken()) return unknown;
-  const look: Promise<ToolFailure> = scanFocusedTab(executor, requested, signal, unknown).then(({ outcome, finished }) => {
-    if (!finished) {
-      if (unknown.look === look) unknown.look = undefined;
-    } else if (outcome !== unknown) {
-      unknown.seen = outcome;
+  // The scan belongs to all its readers. Stop its PC command only when the last one leaves.
+  if (!unknown.look) {
+    const controller = new AbortController();
+    const result = scanFocusedTab(executor, requested, controller.signal, unknown).then(({ outcome, finished }) => {
+      if (unknown.look?.controller === controller) {
+        if (!finished) unknown.look = undefined;
+        else if (outcome !== unknown) unknown.seen = outcome;
+      }
+      return outcome;
+    });
+    unknown.look = { controller, result, waiters: 0 };
+  }
+  const look = unknown.look;
+  look.waiters++;
+  try {
+    const outcome = await withAbort(look.result, signal);
+    return signal.aborted || tabsOvertaken() ? unknown : outcome;
+  } catch {
+    return unknown;
+  } finally {
+    look.waiters--;
+    if (!look.waiters && signal.aborted && unknown.look === look) {
+      unknown.look = undefined;
+      look.controller.abort();
     }
-    return outcome;
-  });
-  unknown.look = look;
-  return look;
+  }
 }
 
 const tabsOvertaken = () => (pcTurn.getStore() as { overtaken?: () => boolean } | undefined)?.overtaken?.() === true;
@@ -1880,7 +1907,8 @@ async function scanFocusedTab(
   const reading = AbortSignal.any([signal, AbortSignal.timeout(unconfirmedOpenReadMs)]);
   let tabs: readonly BrowserTab[] | undefined;
   try {
-    tabs = await executor.listTabs(reading);
+    reading.throwIfAborted();
+    tabs = await withAbort(executor.listTabs(reading), reading);
   } catch {
     tabs = undefined;
   }
@@ -1890,13 +1918,19 @@ async function scanFocusedTab(
   const shown = focused.length === 1 && requested.length < maxTabUrlLength && focused[0]!.url.length < maxTabUrlLength &&
     sameAddress(focused[0]!.url, requested);
   if (!shown) return { outcome: unknown, finished };
-  return {
-    outcome: new ToolFailure(
+  return { outcome: new ChromeOpenVisible(), finished };
+}
+
+const visibleOpenWords = 'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked or typed there, and I did not open it again.';
+
+/** The address was seen, which is more than "may have opened" and less than a tab this request made or read. */
+class ChromeOpenVisible extends ToolFailure {
+  constructor() {
+    super(
       'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
       { outcomeUnknown: true },
-    ),
-    finished,
-  };
+    );
+  }
 }
 
 function sameAddress(tabUrl: string, requested: string): boolean {
@@ -1914,13 +1948,14 @@ async function chooseTab(
   progress?: BrowserRunProgress,
 ): Promise<BrowserTab> {
   if (executor.selectTab) return executor.selectTab(input, signal);
+  let createdId: string | undefined;
   if (input.url !== undefined) {
     if (progress) {
       progress.phase = 'opening';
       if (!signal.aborted) progress.inFlight = 'open';
     }
     try {
-      await executor.openUrl(input.url, signal);
+      createdId = await executor.openUrl(input.url, signal);
     } catch (error) {
       if (error instanceof ChromeOpenUnconfirmed) throw await focusedTabShowsOpen(executor, input.url, signal, error);
       throw error;
@@ -1932,34 +1967,53 @@ async function chooseTab(
   }
   if (progress) progress.phase = 'listing_tabs';
   const tabs = await executor.listTabs(signal);
+  if (createdId !== undefined) {
+    // Neither an old tab showing the same search nor a matching window title proves this open.
+    const matches = tabs.filter(tab => tab.id === createdId);
+    const tab = matches.length === 1 ? matches[0] : undefined;
+    if (!tab) throw new ChromeTabUnverified('I could not find that tab again');
+    if (!tab.focused || tabs.some(other => other !== tab && other.focused)) {
+      throw new ChromeTabUnverified('I could not confirm it was in front', tab.url);
+    }
+    checkChromeAddress(input.url!, tab.url);
+    return tab;
+  }
   if (input.tabId !== undefined) {
     const tab = tabs.find(({ id }) => id === input.tabId);
     if (tab) return tab;
     throw new ToolRefusal('That tab is not currently available in the external browser (Chrome).');
-  }
-  if (input.url !== undefined) {
-    const expected = new URL(input.url);
-    const tab = tabs.find(({ url }) => {
-      try {
-        const actual = new URL(url);
-        return actual.origin === expected.origin && actual.pathname === expected.pathname &&
-          actual.search === expected.search;
-      } catch {
-        return false;
-      }
-    });
-    if (tab) return tab;
-    throw new ToolFailure('The opened tab could not be found in the external browser (Chrome).', { outcomeUnknown: true });
   }
   // Read after the listing: a newer request can take the PC while this one waits for it.
   const turn = pcTurn.getStore() as { overtaken?: () => boolean } | undefined;
   if (turn?.overtaken?.()) {
     throw new ToolRefusal('A newer request has used the PC since this one, so the tab in front of Chrome may not be the one Dan meant. Nothing was clicked or typed. Give the url to open, or ask Dan which tab he means.');
   }
+  const held = heldChromeTab();
+  if (held && !tabs.some(tab => tab.id === held && tab.focused)) {
+    throw new ToolRefusal('The Chrome tab this request was using is no longer confirmed in front. Nothing was clicked or typed.');
+  }
   const focused = tabs.filter(({ focused }) => focused);
   if (focused.length === 1) return focused[0]!;
   if (tabs.length === 1) return tabs[0]!;
   throw new ToolRefusal('The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.');
+}
+
+class ChromeTabUnverified extends ToolFailure {
+  constructor(reason: string, readonly seenAt?: string) {
+    super(`Chrome created a tab, but ${reason}. I could not verify the page contents. I did not click or type on it. Check Chrome before repeating.`, { outcomeUnknown: true });
+  }
+}
+
+function checkChromeAddress(requested: string, observed: string): void {
+  if (!observed || observed === 'about:blank') throw new ChromeTabUnverified('the page may still be loading');
+  if (observed.length >= maxTabUrlLength || !sameAddress(observed, safeUrl(requested) ?? requested)) {
+    throw new ChromeTabUnverified('I could not confirm the requested address after navigation', observed);
+  }
+}
+
+function checkChromePage(requested: string, snapshot: BrowserSnapshot): void {
+  checkChromeAddress(requested, snapshot.url);
+  if (!snapshot.elements.length) throw new ChromeTabUnverified('the page looked empty or was still loading');
 }
 
 const genericTabWords = new Set([
@@ -2105,13 +2159,24 @@ function operationLabel(decision: BrowserDecision): string {
   }
 }
 
+interface BrowserProgressWindow {
+  value: boolean;
+  /** A screen could not take it, so later steps do not try again or look for another screen. */
+  unavailable?: true;
+}
+
+/** The window only reports the task, so a screen that cannot take it never stops or repeats the browser work. */
 async function publishProgress(
   request: FastifyRequest,
   viewId: string,
   state: { browser: BrowserTargetLabel; step: number; action: string; target?: string; detail: string; final?: boolean },
   signal: AbortSignal,
-  created: { value: boolean },
+  created: BrowserProgressWindow,
 ): Promise<void> {
+  if (created.unavailable) {
+    signal.throwIfAborted();
+    return;
+  }
   const view = {
     version: 1 as const,
     title: 'Browser task',
@@ -2128,17 +2193,30 @@ async function publishProgress(
       ].join('\n'),
     },
   };
+  // Aborting makes the broker cancel the command on the screen and drop its own wait, so nothing is left pending.
+  const stalled = new AbortController();
+  const grace = setTimeout(() => stalled.abort(), progressDeliveryMs);
   try {
     await request.server.workspaceCommands.execute(request.server.ownerObjectId, {
       commandId: randomUUID(),
       operation: created.value ? 'update' : 'create',
       viewId,
       view,
-    }, signal, { archiveInVoiceHistory: false });
+    }, AbortSignal.any([signal, stalled.signal]), { archiveInVoiceHistory: false, holdingScreenOnly: true });
     created.value = true;
   } catch (error) {
+    // The window's own delivery state says nothing about the browser work, so Stop and the time limit end it as themselves.
+    signal.throwIfAborted();
+    // Access and policy refusals still end the task; only the display itself is optional.
+    if (error instanceof WorkspaceScreenUnavailable ||
+        error instanceof WorkspaceClientRefusal || error instanceof WorkspaceDispatchError) {
+      created.unavailable = true;
+      return;
+    }
     if (error instanceof ToolRefusal || error instanceof ToolFailure) throw error;
     throw new ToolFailure('Browser progress could not be shown in the workspace.');
+  } finally {
+    clearTimeout(grace);
   }
 }
 
@@ -2153,7 +2231,7 @@ export function createBrowserAgent(
   const runLimitMs = Number.isSafeInteger(limits.maxRunMs) && limits.maxRunMs! >= 1
     ? Math.min(maxRunMs, limits.maxRunMs!)
     : maxRunMs;
-  const clauseWindows = new Map<string, { viewId: string; created: { value: boolean } }>();
+  const clauseWindows = new Map<string, { viewId: string; created: BrowserProgressWindow }>();
 
   async function reportClause(
     request: FastifyRequest,
@@ -2215,9 +2293,15 @@ export function createBrowserAgent(
       if (reusedNext && runtime?.state) delete runtime.state.progress.nextSnapshot;
       const snapshot = reusedInitial ?? reusedNext ?? await executor.snapshot(tab.id, signal);
       refuseGmailComputerAccess(snapshot.url, snapshot.title);
+      const requested = runtime?.state?.progress.navigatedUrl ?? input.url;
       if (runtime?.state) {
         runtime.state.lastSnapshot = snapshot;
         runtime.state.progress.phase = 'deciding';
+      }
+      if (step === 1 && requested && !panelTask.getStore()) {
+        if (detectBrowserInterstitial(snapshot)) throw new BrowserDecisionUnavailable('Chrome reached an interstitial page.');
+        checkChromePage(requested, snapshot);
+        provenChromeOpen(request, requested);
       }
       const jevStartedAt = performance.now();
       const internalOriginForScroll = panelTask.getStore() ? windowsTurn.getStore() : undefined;
@@ -2775,7 +2859,7 @@ export function createBrowserAgent(
     refuseGmailComputerAccess(input.goal, input.url);
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(runLimitMs)]);
     const viewId = `browserTask_${randomUUID().replaceAll('-', '')}`;
-    const created = { value: false };
+    const created: BrowserProgressWindow = { value: false };
     const target = browserTargetFor();
     let tab: BrowserTab | undefined;
     const previousActions: string[] = [];
@@ -2801,14 +2885,16 @@ export function createBrowserAgent(
       return navigationMatchesSnapshot(progress.navigatedUrl, seen.url) ? '' : ` (last seen at ${seenUrl})`;
     };
     const postSideEffectMessage = (error: unknown): string | undefined => {
+      if (error instanceof ChromeTabUnverified) return undefined;
       if (!progress.navigatedUrl && !runState.acted) return undefined;
-      // A refusal after only a navigation stays a refusal; after a real page action it must carry what already happened.
-      if (error instanceof ToolRefusal && !runState.acted) return undefined;
+      // The internal pane keeps its refusal semantics. A Chrome receipt already proved creation.
+      if (error instanceof ToolRefusal && !runState.acted && panelTask.getStore()) return undefined;
       if (error === stepLimitError || error === formattedOutcomeError) return undefined;
       const displayUrl = progress.navigatedUrl
         ? cleanObservedText(redactObservedUrl(progress.navigatedUrl), 160)
         : undefined;
-      const donePart = (displayUrl && runState.acted
+      const createdOnly = progress.navigatedUrl && !panelTask.getStore() && !runState.acted && !runState.lastSnapshot;
+      const donePart = createdOnly ? 'Chrome created a tab' : (displayUrl && runState.acted
         ? `Opened ${displayUrl} in ${target.phrase} and already ran page actions`
         : displayUrl
           ? `Opened ${displayUrl} in ${target.phrase}`
@@ -2911,6 +2997,10 @@ export function createBrowserAgent(
         progress.phase = 'reading';
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
+        if (!panelTask.getStore()) {
+          checkChromePage(progress.navigatedUrl, snapshot);
+          if (!detectBrowserInterstitial(snapshot)) provenChromeOpen(request, progress.navigatedUrl);
+        }
         runState.lastSnapshot = snapshot;
         if (isNavigationOnlyGoal(input.goal)
             && snapshot.tabId === tab.id
@@ -2920,6 +3010,7 @@ export function createBrowserAgent(
           const displayUrl = cleanObservedText(redactObservedUrl(snapshot.url), 160);
           last = { browser: target.label, step: 1, action: 'open', detail: 'Opened the requested page.' };
           await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
+          if (!panelTask.getStore()) navigatedChromeOpen(request, progress.navigatedUrl);
           return {
             status: 'completed',
             acted: false,
@@ -3255,6 +3346,14 @@ export function createBrowserAgent(
         )
         : undefined;
       const failureMessage = partial ?? inFlightAbort;
+      if (!panelTask.getStore() && input.url) {
+        const unknown = failureMessage ?? (error instanceof ToolFailure && error.outcomeUnknown ? error.message : undefined);
+        if (error instanceof ChromeOpenVisible) noteChromeOpen(request, input.url, visibleOpenWords, { proof: 'visible' });
+        else if (unknown) {
+          noteChromeOpen(request, input.url, unknown,
+            { seenAt: error instanceof ChromeTabUnverified ? error.seenAt : undefined });
+        }
+      }
       last = {
         ...last,
         detail: failureMessage ?? (error instanceof ToolFailure && error.outcomeUnknown
@@ -3454,9 +3553,13 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
           };
-          return useInternal
-            ? panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision))
-            : agent.runTask(task, request, signal, vision);
+          if (useInternal) {
+            paneRequests.add(request);
+            return panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision));
+          }
+          const result = await agent.runTask(task, request, signal, vision);
+          if (task.url && result.status === 'unverified') noteChromeOpen(request, task.url, result.result);
+          return result;
         }),
       },
       {

@@ -10,21 +10,26 @@ interface StateRow {
 }
 const iso = (value: Date | null) => value ? value.toISOString() : null;
 const date = (value: string | null) => value ? new Date(value) : null;
-const toState = (r: StateRow): SyncState => ({
-  stage: r.stage, historyId: r.history_id, generation: r.generation, seq: Number(r.seq), floorSeq: Number(r.floor_seq), sweep: r.sweep,
-  streams: JSON.parse(r.streams_json) as SyncState['streams'], pending: JSON.parse(r.pending_json) as string[],
-  skipped: JSON.parse(r.skipped_json) as string[],
-  recentReady: r.recent_ready, historyComplete: r.history_complete, recovering: r.recovering, lastSyncedAt: iso(r.last_synced_at), nextAttemptAt: iso(r.next_attempt_at),
-  failures: r.failures, error: r.error, labelsAt: iso(r.labels_at), notifyState: r.notify_state, notifyExpiresAt: iso(r.notify_expires_at),
-});
+const toState = (r: StateRow): SyncState => {
+  const { requested = 0, ...streams } = JSON.parse(r.streams_json) as SyncState['streams'] & { requested?: number };
+  return {
+    stage: r.stage, historyId: r.history_id, generation: r.generation, seq: Number(r.seq), floorSeq: Number(r.floor_seq), sweep: r.sweep,
+    streams, draftsRequested: requested, pending: JSON.parse(r.pending_json) as string[],
+    skipped: JSON.parse(r.skipped_json) as string[],
+    recentReady: r.recent_ready, historyComplete: r.history_complete, recovering: r.recovering, lastSyncedAt: iso(r.last_synced_at), nextAttemptAt: iso(r.next_attempt_at),
+    failures: r.failures, error: r.error, labelsAt: iso(r.labels_at), notifyState: r.notify_state, notifyExpiresAt: iso(r.notify_expires_at),
+  };
+};
+/** The draft request count lives in `streams_json`; a write of the streams keeps the stored value in the same statement. */
+const requested = "ISNULL(TRY_CONVERT(int,JSON_VALUE(streams_json,'$.requested')),0)";
 
-type Column = { column: string; type: () => sql.ISqlTypeFactoryWithNoParams | sql.ISqlType; value: (state: SyncState) => unknown };
+type Column = { column: string; type: () => sql.ISqlTypeFactoryWithNoParams | sql.ISqlType; value: (state: SyncState) => unknown; set?: (value: string) => string };
 const columns: Partial<Record<keyof SyncState, Column>> = {
   stage: { column: 'stage', type: () => sql.VarChar(16), value: s => s.stage },
   historyId: { column: 'history_id', type: () => sql.VarChar(32), value: s => s.historyId },
   generation: { column: 'generation', type: () => sql.Int, value: s => s.generation },
   sweep: { column: 'sweep', type: () => sql.Int, value: s => s.sweep },
-  streams: { column: 'streams_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.streams) },
+  streams: { column: 'streams_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.streams), set: v => `JSON_MODIFY(${v},'$.requested',${requested})` },
   pending: { column: 'pending_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.pending) },
   skipped: { column: 'skipped_json', type: () => sql.NVarChar(sql.MAX), value: s => JSON.stringify(s.skipped) },
   recentReady: { column: 'recent_ready', type: () => sql.Bit, value: s => s.recentReady },
@@ -42,6 +47,8 @@ const columns: Partial<Record<keyof SyncState, Column>> = {
 const escapeLike = (value: string) => value.replace(/[\\%_[]/gu, m => '\\' + m);
 const id = sql.VarChar(128);
 const json = sql.NVarChar(sql.MAX);
+/** A thread-index entry no Gmail label id can equal. */
+const draftMark = '~draft';
 
 /** The mirror in SQL Server. Every statement is scoped by account_id; the routes check ownership before a store call. */
 export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
@@ -104,9 +111,12 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
         const request = req(account);
         const next = { ...(await read(account))!, ...patch } as SyncState;
         entries.forEach(([, c], i) => request.input('v' + i, c.type(), c.value(next)));
-        await request.query(`UPDATE dbo.mail_sync_state SET ${entries.map(([, c], i) => `${c.column}=@v${i}`).join(',')},updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
+        await request.query(`UPDATE dbo.mail_sync_state SET ${entries.map(([, c], i) => `${c.column}=${c.set?.('@v' + i) ?? '@v' + i}`).join(',')},updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
       }
       return (await read(account))!;
+    },
+    async invalidateDrafts(account) {
+      await req(account).query(`UPDATE dbo.mail_sync_state SET streams_json=JSON_MODIFY(streams_json,'$.requested',${requested}+1),updated_at=SYSUTCDATETIME() WHERE account_id=@account`);
     },
     async claim(account, holder, ttlMs) {
       const result = await req(account).input('holder', sql.UniqueIdentifier, holder).input('ttl', sql.Int, ttlMs).query(
@@ -132,10 +142,10 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
          AND thread_id IN (SELECT value FROM OPENJSON(@ids))`);
       for (const r of threads.recordset) out.set(r.thread_id, { historyId: r.history_id, askMessageId: r.ask_message_id, asks: r.asks, messages: new Map() });
       if (!out.size) return out;
-      const messages = await req(account).input('ids', json, idList(ids)).query<{ message_id: string; thread_id: string; history_id: string; body_state: 'ready' | 'unavailable' }>(
-        `SELECT message_id,thread_id,history_id,body_state FROM dbo.mail_messages WHERE account_id=@account
+      const messages = await req(account).input('ids', json, idList(ids)).query<{ message_id: string; thread_id: string; history_id: string; body_state: 'ready' | 'unavailable'; revision: string | null }>(
+        `SELECT message_id,thread_id,history_id,body_state,JSON_VALUE(message_json,'$.revision') AS revision FROM dbo.mail_messages WHERE account_id=@account
          AND thread_id IN (SELECT value FROM OPENJSON(@ids))`);
-      for (const m of messages.recordset) out.get(m.thread_id)?.messages.set(m.message_id, { historyId: m.history_id, state: m.body_state });
+      for (const m of messages.recordset) out.get(m.thread_id)?.messages.set(m.message_id, { historyId: m.history_id, state: m.body_state, revision: m.revision ?? '' });
       return out;
     },
     async unreadLabels(account, ids) {
@@ -157,7 +167,7 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
       await transact(async t => {
         const seq = await nextSeq(t, account);
         const request = () => req(account, t).input('thread', id, thread.threadId);
-        const messages = JSON.stringify(thread.messages.map((m, p) => ({ i: m.messageId, h: m.historyId, a: m.at, p, s: m.state, m: m.message, d: m.draft ?? null })));
+        const messages = JSON.stringify(thread.messages.map((m, p) => ({ i: m.messageId, h: m.historyId, a: m.at, p, s: m.state, r: m.message.revision, m: m.message, d: m.draft ?? null })));
         await request().input('history', sql.VarChar(32), thread.historyId).input('at', sql.BigInt, thread.at)
           .input('count', sql.Int, thread.messages.length).input('needs', sql.Bit, thread.needsReply).input('waiting', sql.Bit, thread.waiting)
           .input('ask', id, thread.askMessageId).input('asks', sql.Bit, thread.asks).input('sweep', sql.Int, sweep)
@@ -166,7 +176,9 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
              ask_message_id=@ask,asks=@asks,seen_sweep=@sweep,summary_json=@summary WHERE account_id=@account AND thread_id=@thread;
            IF @@ROWCOUNT=0 INSERT dbo.mail_threads(account_id,thread_id,history_id,at_ms,message_count,needs_reply,waiting,ask_message_id,asks,seen_sweep,summary_json)
              VALUES(@account,@thread,@history,@at,@count,@needs,@waiting,@ask,@asks,@sweep,@summary)`);
-        await request().input('labels', json, JSON.stringify(thread.summary.labelIds)).query(
+        // The index also marks a thread holding draft details, whatever its labels say, so unlisted drafts are found from the index.
+        const labelIds = [...thread.summary.labelIds, ...(thread.messages.some(m => m.draft) ? [draftMark] : [])];
+        await request().input('labels', json, JSON.stringify(labelIds)).query(
           `DELETE FROM dbo.mail_thread_labels WHERE account_id=@account AND thread_id=@thread;
            INSERT dbo.mail_thread_labels(account_id,thread_id,label_id)
              SELECT DISTINCT @account,@thread,CONVERT(varchar(128),value) FROM OPENJSON(@labels)`);
@@ -174,9 +186,10 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
           `DELETE FROM dbo.mail_search WHERE account_id=@account AND thread_id=@thread;
            INSERT dbo.mail_search(account_id,kind,token,thread_id)
              SELECT DISTINCT @account,k,t,@thread FROM OPENJSON(@tokens) WITH (k char(1) '$.k', t nvarchar(64) '$.t')`);
-        // Only messages that are new or changed are rewritten; an unchanged message keeps its stored row.
-        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s') j
-           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state)`;
+        // Only messages that are new or changed (revision, place, body state or draft details) are rewritten; the rest keep their stored row.
+        const same = `EXISTS(SELECT 1 FROM OPENJSON(@messages) WITH (i varchar(128) '$.i', h varchar(32) '$.h', p int '$.p', s varchar(12) '$.s', r varchar(64) '$.r', d nvarchar(max) '$.d' AS JSON) j
+           WHERE j.i=m.message_id AND j.h=m.history_id AND j.p=m.position AND j.s=m.body_state AND j.r=JSON_VALUE(m.message_json,'$.revision')
+             AND ISNULL(j.d,N'') COLLATE Latin1_General_100_BIN2=ISNULL(m.draft_json,N'') COLLATE Latin1_General_100_BIN2)`;
         await request().input('messages', json, messages).query(
           `DELETE m FROM dbo.mail_messages m WHERE m.account_id=@account AND m.thread_id=@thread AND NOT ${same};
            INSERT dbo.mail_messages(account_id,message_id,thread_id,history_id,at_ms,position,body_state,message_json,draft_json)
@@ -259,18 +272,23 @@ export function sqlMailSyncStore(pool: sql.ConnectionPool): MailSyncStore {
         `SELECT TOP (@top) t.at_ms,t.thread_id,t.summary_json FROM dbo.mail_threads t WHERE ${where.join(' AND ')} ORDER BY t.at_ms DESC,t.thread_id DESC`);
       return pageOf(result.recordset.map(r => ({ at: Number(r.at_ms), id: r.thread_id, json: r.summary_json })), query.limit);
     },
-    async drafts(account, limit, cursor) {
-      const request = req(account).input('top', sql.Int, limit + 1);
-      let more = '';
-      if (cursor) {
-        request.input('cat', sql.BigInt, cursor.at).input('cid', id, cursor.id);
-        more = ' AND (m.at_ms<@cat OR (m.at_ms=@cat AND d.draft_id<@cid))';
-      }
-      const result = await request.query<{ at_ms: number | string; draft_id: string; draft_json: string }>(
+    async drafts(account, limit) {
+      const result = await req(account).input('top', sql.Int, limit + 1).query<{ at_ms: number | string; draft_id: string; draft_json: string }>(
         `SELECT TOP (@top) m.at_ms,d.draft_id,m.draft_json FROM dbo.mail_drafts d
          JOIN dbo.mail_messages m ON m.account_id=d.account_id AND m.message_id=d.message_id
-         WHERE d.account_id=@account AND m.draft_json IS NOT NULL${more} ORDER BY m.at_ms DESC,d.draft_id DESC`);
+         WHERE d.account_id=@account AND m.draft_json IS NOT NULL ORDER BY m.at_ms DESC,d.draft_id DESC`);
       return pageOf(result.recordset.map(r => ({ at: Number(r.at_ms), id: r.draft_id, json: JSON.stringify({ ...JSON.parse(r.draft_json), draftId: r.draft_id }) })), limit);
+    },
+    async unlistedDrafts(account, limit) {
+      // Starts from the threads indexed as holding a draft (`DRAFT` for threads stored before the mark), so the bodies of
+      // the whole mailbox are never scanned.
+      const result = await req(account).input('top', sql.Int, limit).input('mark', id, draftMark).query<{ thread_id: string }>(
+        `SELECT DISTINCT TOP (@top) m.thread_id FROM dbo.mail_thread_labels t
+         JOIN dbo.mail_messages m ON m.account_id=t.account_id AND m.thread_id=t.thread_id
+         WHERE t.account_id=@account AND t.label_id IN ('DRAFT',@mark) AND m.draft_json IS NOT NULL
+         AND NOT EXISTS(SELECT 1 FROM dbo.mail_drafts d WHERE d.account_id=m.account_id AND d.message_id=m.message_id)
+         AND NOT EXISTS(SELECT 1 FROM OPENJSON(m.message_json,'$.labelIds') l WHERE l.value IN ('TRASH','SPAM'))`);
+      return result.recordset.map(r => r.thread_id);
     },
     async thread(account, threadId): Promise<MirrorThread | undefined> {
       const found = await req(account).input('thread', id, threadId).query<{ history_id: string; at_ms: number | string; needs_reply: boolean; waiting: boolean; ask_message_id: string | null; asks: boolean; summary_json: string }>(

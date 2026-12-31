@@ -28,6 +28,8 @@ export interface GitHubSnapshot {
   readonly head: string;
   readonly tree: string;
   readonly files: ReadonlyMap<string, RemoteFile>;
+  /** Every non-folder tree path, including ones outside the policy whose content is never read. */
+  readonly paths: readonly string[];
 }
 
 export interface GitHubClient {
@@ -59,14 +61,47 @@ export interface MirrorStorage {
   writeStatus(status: VaultMirrorStatus, signal: AbortSignal): Promise<void>;
 }
 
+/** A file change the CLI heard of, applied to its server record or still queued. */
+export interface ServerChange {
+  readonly path: string;
+  readonly uid: number;
+  readonly hash: string;
+  readonly deleted: boolean;
+  readonly device: string;
+  /** The CLI's own record, from which the bytes can be downloaded. */
+  readonly record: string;
+}
+
+/** What the server holds: files and folders spelled exactly, with file hashes and revision ids. */
+export interface ServerSnapshot {
+  readonly files: ReadonlyMap<string, string>;
+  readonly revisions: ReadonlyMap<string, number>;
+  readonly folders: readonly string[];
+}
+
 export interface ObsidianClient {
   setup(vault: string, beforeWrite: () => Promise<void>): Promise<void>;
+  /** `beforeSync` runs right before the CLI connects; `onOutput` gets its log, also when the sync fails. */
   sync(
     mode: 'pull-only' | 'bidirectional',
     operation: 'pull' | 'upload',
     beforeWrite: () => Promise<void>,
+    beforeSync?: () => Promise<void>,
+    onOutput?: (lines: readonly string[]) => void,
   ): Promise<void>;
   setMode(mode: 'pull-only' | 'bidirectional', beforeWrite: () => Promise<void>): Promise<void>;
+  /** Path to SHA-256 of each file as Obsidian's server last reported it. */
+  serverFiles(): Promise<ReadonlyMap<string, string>>;
+  serverFolders(): Promise<readonly string[]>;
+  serverRevisions(): Promise<ReadonlyMap<string, number>>;
+  /** Every file change in the CLI's state, deletions and still queued ones included. */
+  serverChanges(): Promise<readonly ServerChange[]>;
+  /** The bytes one change saved, without touching the working copy or sync state. */
+  changeContent(change: ServerChange, beforeWrite: () => Promise<void>): Promise<Buffer>;
+  /** What the server holds now, without applying changes to the working copy or sync state. */
+  serverNow(beforeWrite: () => Promise<void>): Promise<ServerSnapshot>;
+  /** The server's bytes of these files, without touching the working copy or sync state. */
+  serverCopies(paths: readonly string[], beforeWrite: () => Promise<void>): Promise<ReadonlyMap<string, Buffer>>;
 }
 
 export interface RunDependencies {
@@ -120,7 +155,7 @@ export function isMirrorReason(value: string): value is MirrorReason {
   return [
     'auth', 'policy-missing', 'repo-not-private', 'pull-failed', 'guard-tripped',
     'conflict', 'secret-match', 'push-rejected', 'upload-failed', 'state-corrupt',
-    'timeout', 'unexpected',
+    'timeout', 'unexpected', 'upload-paused',
   ].includes(value);
 }
 

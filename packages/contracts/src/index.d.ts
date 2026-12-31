@@ -155,7 +155,7 @@ export interface VaultMirrorStatus {
   outcome: 'ok' | 'ok-noop' | 'skipped-busy' | 'needs-attention' | 'failed';
   reason?: 'auth' | 'policy-missing' | 'repo-not-private' | 'pull-failed' | 'guard-tripped'
     | 'conflict' | 'secret-match' | 'push-rejected' | 'upload-failed' | 'state-corrupt'
-    | 'timeout' | 'unexpected';
+    | 'timeout' | 'unexpected' | 'upload-paused';
   writeBack: 'dry-run' | 'on';
   approved: number;
   pushed: number;
@@ -2014,6 +2014,8 @@ export interface FactoryOverviewItem {
   testVerdict?: FactoryTestVerdict;
   /** What Dan wrote with his current failed verdict. Owner responses only; never part of a shared snapshot. */
   testFeedback?: { reasons: FactoryTestReason[]; note?: string };
+  /** Every device this test has to be tried on; only on a test item, sent with `X-Jarvis-Test-Devices: 1`. */
+  testDeviceKeys?: FactoryTestDeviceKey[];
 }
 export const factoryTestVerdicts: readonly ['approved', 'failed'];
 export const factoryTestReasons: readonly ['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow'];
@@ -2021,7 +2023,9 @@ export const factoryTestDeviceKeys: readonly ['iphone', 'windows', 'watch', 'bac
 export const factoryWorkingStageKeys: readonly ['coding', 'checks', 'review', 'release', 'other'];
 export type FactoryTestVerdict = typeof factoryTestVerdicts[number];
 export type FactoryTestReason = typeof factoryTestReasons[number];
-export type FactoryTestDeviceCounts = Record<typeof factoryTestDeviceKeys[number], number>;
+export type FactoryTestDeviceKey = typeof factoryTestDeviceKeys[number];
+export type FactoryTestDeviceCounts = Record<FactoryTestDeviceKey, number>;
+export function factoryTestDeviceOf(area: string | undefined): FactoryTestDeviceKey;
 export type FactoryWorkingStageCounts = Record<typeof factoryWorkingStageKeys[number], number>;
 export interface FactoryTestVerdictRequest {
   project: string;
@@ -2053,7 +2057,10 @@ export interface FactoryOverview {
   doneWindowHours: number;
   /** `awaitingTest` is the part of `needsDan` that only waits for his test; sent with `include=tests`. */
   counts: { needsDan: number; working: number; queued: number; done: number; total: number; awaitingTest?: number };
-  /** Test items by device, counted before truncation; with `verdicts=1`. */
+  /**
+   * Test items by device, counted before truncation; with `verdicts=1`. With `testDeviceKeys` a test counts on each of its
+   * devices, so these may add up to more than the tests.
+   */
   testDevices?: FactoryTestDeviceCounts;
   /** Working items by stage, counted before truncation; with `verdicts=1`. */
   workingStages?: FactoryWorkingStageCounts;
@@ -2654,6 +2661,7 @@ export interface MailError {
   retryable?: false;
 }
 export const mailIdSchema: ZodType<string>;
+export const mailDraftIdSchema: ZodType<string>;
 export const mailAddressSchema: ZodType<MailAddress>;
 export const mailUnknownSenderSchema: ZodType<MailUnknownSender>;
 export const mailSenderSchema: ZodType<MailSender>;
@@ -2678,6 +2686,7 @@ export const mailDraftPatchSchema: ZodType<MailDraftPatch>;
 export const mailDraftSchema: ZodType<MailDraft>;
 export const mailReceiptSchema: ZodType<MailReceipt>;
 export const mailDeletedSchema: ZodType<MailDeleted>;
+export const mailDraftDeletedSchema: ZodType<MailDeleted>;
 export const mailReplySuggestionRequestSchema: ZodType<MailReplySuggestionRequest>;
 export const mailReplySuggestionSchema: ZodType<MailReplySuggestion>;
 export const mailErrorSchema: ZodType<MailError>;

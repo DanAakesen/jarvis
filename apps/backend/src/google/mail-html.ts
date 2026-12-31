@@ -95,6 +95,8 @@ const implied: [starts: string[], ends: string[], unlessInside: string[]][] = [
   [['tr'], ['tr'], ['table', 'template']], [['td', 'th'], ['td', 'th'], ['table', 'template']],
   [['tbody', 'thead', 'tfoot'], ['tbody', 'thead', 'tfoot'], ['table', 'template']],
 ];
+/** Every element that starts and ends its own line or cell when shown. */
+export const blockElements: ReadonlySet<string> = new Set([...breaks, ...endsParagraph, 'form', 'tbody', 'td', 'tfoot', 'th', 'thead']);
 
 /** Which elements are open, only as far as needed to know where an excluded one ends. Each step takes constant time. */
 function openElements() {

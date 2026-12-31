@@ -1,11 +1,11 @@
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { z } from 'zod';
-import { mailActionsSchema, mailDraftCreateSchema, mailDraftPatchSchema, mailHomeQuerySchema, mailIdSchema,
+import { mailActionsSchema, mailDraftCreateSchema, mailDraftIdSchema, mailDraftPatchSchema, mailHomeQuerySchema, mailIdSchema,
   mailLabelInputSchema, mailReplySuggestionRequestSchema, mailThreadsQuerySchema, mailUploadSchema,
   type MailReplySuggestion } from '@jarvis/contracts';
 import type { BackendModule } from '../modules.js';
 import type { GoogleApiClient } from './api-client.js';
-import { check, digest, fault, mailStatus, MailFault, MiB, openMailbox, bindMailbox, type Mailbox } from './mail-session.js';
+import { check, digest, draftPath, fault, mailStatus, MailFault, MiB, openMailbox, bindMailbox, type Mailbox } from './mail-session.js';
 import { actions, changes, createLabelCounts, detailRead, label, message, userLabel } from './mail-read.js';
 import { createMailList, type MailListMetrics } from './mail-list.js';
 import { createCooldown, createQuota, newTally, type Lane, type Quota, type Tally } from './mail-throttle.js';
@@ -14,7 +14,7 @@ import { createReplySuggester, type ReplySuggestionPorts } from './mail-reply-su
 import { createMailReads } from './mail-readable.js';
 import { bytes, parts } from './mail-mime.js';
 import { presentationHtml } from './mail-presentation.js';
-import { canSend, dispatch, fileLimit, getDraft, saveDraft } from './mail-drafts.js';
+import { canSend, dispatch, fileLimit, getDraft, OpenInGmail, saveDraft, UnreadableDraft } from './mail-drafts.js';
 import { replay, type MailStore, type Operation } from './mail-store.js';
 
 const keySchema = z.uuid().transform(v => v.toLowerCase());
@@ -27,6 +27,7 @@ function expected(request: FastifyRequest) {
   return input(z.string().regex(/^"[\w-]{1,1024}"$/u),request.headers['if-match']).slice(1,-1);
 }
 const lookup = (req: FastifyRequest) => input(z.object({id:mailIdSchema}),req.params).id;
+const lookupDraft = (req: FastifyRequest) => input(z.object({id:mailDraftIdSchema}),req.params).id;
 const keyParam = (req: FastifyRequest) => input(keySchema,lookup(req));
 async function read(box: Mailbox, path: string, req: FastifyRequest, reply: FastifyReply, store?: MailStore) {
   switch (path) {
@@ -41,7 +42,7 @@ async function read(box: Mailbox, path: string, req: FastifyRequest, reply: Fast
         .header('X-Content-Type-Options','nosniff').header('Content-Security-Policy',"default-src 'none'; sandbox")
         .type('application/octet-stream').send(buffer);
     }
-    case '/drafts/:id': check(store,503,'unavailable'); return (await getDraft(box,store,lookup(req))).draft;
+    case '/drafts/:id': check(store,503,'unavailable'); return (await getDraft(box,store,lookupDraft(req))).draft;
     default: throw new MailFault(404,'missing');
   }
 }
@@ -68,7 +69,7 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
   const fingerprint = digest(req.method,path,req.params,req.headers['if-match'],req.body);
   const existing = await store.find(account,key);
   if (existing) return replay(existing,fingerprint);
-  const draftId = path.startsWith('/drafts/:id') ? lookup(req) : undefined;
+  const draftId = path.startsWith('/drafts/:id') ? lookupDraft(req) : undefined;
   const lock = draftId ? digest('draft',draftId) : path.startsWith('/labels') ? digest('labels') :
     path === '/actions' ? digest('actions') : undefined;
   if (!await store.reserve(account,key,fingerprint,lock)) {
@@ -107,7 +108,7 @@ async function mutate(box: Mailbox | undefined, account: string, path: string, r
       else {
         const {draft} = await getDraft(box,store,draftId,revision);
         if (req.method === 'DELETE') {
-          await box.call('/drafts/' + draftId,{method:'DELETE'});
+          await box.call(draftPath(draftId),{method:'DELETE'});
           await store.source(account,draftId,null).catch(() => undefined);
           value = {id:draftId,deleted:true};
         } else {
@@ -148,12 +149,16 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
       reply.header('Cache-Control','private, no-store');
       check(req.principal && req.principal.objectId.toLowerCase() === owner.toLowerCase() && !req.agentPrincipal,401,'unauthorized');
     });
-    app.setErrorHandler((e,_req,reply) => {
+    app.setErrorHandler((e,req,reply) => {
       const status = (e as {statusCode?:number}).statusCode;
       const err = status === 413 ? new MailFault(413,'too_large') : status === 400 ? new MailFault(400,'invalid_request') : fault(e);
+      // Closed words only, so a refused draft can be told apart without its id, addresses or content.
+      const refused = err instanceof UnreadableDraft ? {gap:err.gap.status,parts:err.gap.parts.map(p => p.part + ':' + p.reason)}
+        : err instanceof OpenInGmail ? {gap:'unrepresented',parts:[]} : undefined;
+      if (refused) req.log.warn(refused,'mail.draft_unreadable');
       if (err.code === 429) reply.header('Retry-After',String(err.retryAfterSeconds));
       reply.code(err.code).send({error:err.reason,message:err.unknown ? 'Outcome unknown. Check Gmail before trying again.' :
-        err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
+        err.explanation ?? err.reason.replaceAll('_',' '),...(err.unknown ? {outcomeUnknown:true} : {}),...(err.code === 429 ? {retryAfterSeconds:err.retryAfterSeconds} : {}),
         ...(err.code === 422 ? {retryable:false} : {})});
     });
     app.get('/mail/status',async () => {
@@ -168,7 +173,7 @@ export function createMailModule(google: GoogleApiClient | undefined, store: Mai
     app.get('/mail/sends',async req => {
       const {account,store:queue} = await localQueue(req,store);
       const q = input(z.union([z.strictObject({status:z.literal('queued')}),
-        z.strictObject({draftId:mailIdSchema,revision:mailIdSchema})]),req.query);
+        z.strictObject({draftId:mailDraftIdSchema,revision:mailIdSchema})]),req.query);
       return 'status' in q ? {receipts:await queue.sends(account)} : {receipt:(await queue.sends(account,q))[0] ?? null};
     });
     for (const path of ['/sends/:id','/sends/by-key/:id']) app.get('/mail' + path,async req => {

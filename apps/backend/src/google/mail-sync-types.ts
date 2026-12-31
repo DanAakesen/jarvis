@@ -10,6 +10,10 @@ export interface StreamProgress {
   done: boolean;
   /** Threads read so far in this pass. */
   count: number;
+  /** Drafts only: Gmail's list was cut short, shifted while read or names a draft the mirror cannot show. */
+  partial?: boolean;
+  /** Drafts only: `draftsRequested` when the list was read. Missing or older means it must be read again. */
+  listed?: number;
 }
 export type StreamName = 'all' | 'spam' | 'trash' | 'drafts';
 export type Stage = 'recent' | 'history' | 'idle';
@@ -25,6 +29,8 @@ export interface SyncState {
   /** Every thread a complete listing sees is stamped with the sweep. Unstamped threads are pruned when listings finish. */
   sweep: number;
   streams: Record<StreamName, StreamProgress>;
+  /** Counts the times the draft list may have changed. Only `invalidateDrafts` moves it, so no state write can lose one. */
+  draftsRequested: number;
   /** Threads a history read named that are not yet re-read. */
   pending: string[];
   /**
@@ -69,7 +75,7 @@ export interface MirrorThread {
   messages: MirrorMessage[];
   tokens: Token[];
 }
-export interface KnownMessage { historyId: string; state: 'ready' | 'unavailable' }
+export interface KnownMessage { historyId: string; state: 'ready' | 'unavailable'; revision: string }
 export interface KnownThread {
   historyId: string;
   askMessageId: string | null;
@@ -114,7 +120,9 @@ export interface MailSyncStore {
   /** Creates the state when none exists. Returns the stored state either way. */
   init(account: string, state: SyncState): Promise<SyncState>;
   /** Replaces the given fields. `seq` and `floorSeq` are owned by `put`, `remove` and `compact`, never patched. */
-  patch(account: string, patch: Partial<Omit<SyncState, 'seq' | 'floorSeq'>>): Promise<SyncState>;
+  patch(account: string, patch: Partial<Omit<SyncState, 'seq' | 'floorSeq' | 'draftsRequested'>>): Promise<SyncState>;
+  /** Atomically records that Gmail's draft list may have changed, so a list read before now no longer covers it. */
+  invalidateDrafts(account: string): Promise<void>;
   /** One writer per account across replicas. True when `holder` now holds the lease. */
   claim(account: string, holder: string, ttlMs: number): Promise<boolean>;
   release(account: string, holder: string): Promise<void>;
@@ -137,7 +145,10 @@ export interface MailSyncStore {
 
   labels(account: string): Promise<MailLabel[]>;
   threads(account: string, query: ThreadQuery): Promise<ThreadPage>;
-  drafts(account: string, limit: number, cursor?: { at: number; id: string }): Promise<ThreadPage>;
+  /** The newest drafts whose message the mirror can show, up to `limit`. */
+  drafts(account: string, limit: number): Promise<ThreadPage>;
+  /** Threads, up to `limit`, holding a mirrored draft outside Bin and Spam that the draft list does not name. */
+  unlistedDrafts(account: string, limit: number): Promise<string[]>;
   thread(account: string, id: string): Promise<MirrorThread | undefined>;
   threadOfMessage(account: string, messageId: string): Promise<string | undefined>;
   changes(account: string, generation: number, after: number, limit: number): Promise<ChangeRead>;

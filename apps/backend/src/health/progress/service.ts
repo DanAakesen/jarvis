@@ -18,10 +18,11 @@ export interface HealthProgressReader {
   read(query: HealthProgressQuery, signal: AbortSignal): Promise<HealthProgress>;
   /**
    * `read` for server readers: a goal whose store fails or is too slow to answer is null, so the records and other
-   * goals still come through. Server readers that only use training can skip goals altogether.
-   * Not for clients, which could not tell an omitted goal from one that is unset.
+   * goals still come through, and `onUnavailableGoal` hears of it. Server readers that only use training can skip goals
+   * altogether. Not for clients, which could not tell an omitted goal from one that is unset.
    */
-  readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal, goals?: 'readable' | 'none'): Promise<HealthProgress>;
+  readWithReadableGoals(query: HealthProgressQuery, signal: AbortSignal, goals?: 'readable' | 'none',
+    onUnavailableGoal?: (unavailable: UnavailableGoal) => void): Promise<HealthProgress>;
   /** The last 7 completed days against the 7 before, for Home and the Health briefing. */
   weeklyAssessment(signal: AbortSignal): Promise<HealthWeeklyAssessment>;
 }
@@ -70,11 +71,11 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
   const owner = ownerObjectId.toLowerCase();
 
   const assemble = async (period: HealthProgressPeriod, date: string, today: string, at: string,
-    goals: 'required' | 'readable' | 'none', signal: AbortSignal) => {
+    goals: 'required' | 'readable' | 'none', signal: AbortSignal, onUnavailable = onUnavailableGoal) => {
     const { current, previous } = progressRanges(period, date, today);
     const goal = async <T>(name: UnavailableGoal['goal'], read: (signal: AbortSignal) => Promise<T>) => {
       if (goals === 'none') return null;
-      return goals === 'required' ? read(signal) : readableGoal(name, read, signal, onUnavailableGoal);
+      return goals === 'required' ? read(signal) : readableGoal(name, read, signal, onUnavailable);
     };
     try {
       const [rows, nutrition, training, sleep] = await Promise.all([
@@ -102,17 +103,21 @@ export function createHealthProgress(pool: sql.ConnectionPool, ownerObjectId: st
     }
   };
 
-  const readDay = async (query: HealthProgressQuery, goals: 'required' | 'readable' | 'none', signal: AbortSignal) => {
+  const readDay = async (query: HealthProgressQuery, goals: 'required' | 'readable' | 'none', signal: AbortSignal,
+    onUnavailable?: (unavailable: UnavailableGoal) => void) => {
     const at = now();
     const today = copenhagenDate(at);
     const date = query.date ?? today;
     if (!isCalendarDate(date) || date > today) throw new ToolRefusal('Choose a date up to today.');
-    return assemble(query.period, date, today, at, goals, signal);
+    return assemble(query.period, date, today, at, goals, signal, onUnavailable && (unavailable => {
+      onUnavailableGoal(unavailable);
+      onUnavailable(unavailable);
+    }));
   };
 
   return {
     read: (query, signal) => readDay(query, 'required', signal),
-    readWithReadableGoals: (query, signal, goals = 'readable') => readDay(query, goals, signal),
+    readWithReadableGoals: (query, signal, goals = 'readable', onUnavailable) => readDay(query, goals, signal, onUnavailable),
     async weeklyAssessment(signal) {
       const at = now();
       const today = copenhagenDate(at);

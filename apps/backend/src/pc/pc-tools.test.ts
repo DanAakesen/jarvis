@@ -237,7 +237,7 @@ describe('a replaced PC host', () => {
     const running = (browserDo.execute({ goal: 'Open the page and check it', url: 'https://example.org/' }, browserRequest, live()) as Promise<unknown>)
       .then((result) => JSON.stringify(result), (error: Error) => error.message);
     await vi.waitFor(() => expect(commands(app.frames)).toEqual(['open_url']));
-    app.answer({ type: 'result', result: { opened: true } });
+    app.answer({ type: 'result', result: { opened: true, tab: 'tab_1' } });
     const newer = replace(app.channel, ['apps', 'chrome']);
     expect(await running).toContain(pcReplaced);
     expect(newer.frames).toEqual([]);
@@ -566,7 +566,6 @@ describe('follow-on input of the same request', () => {
   });
 
   it.each([
-    ['a page', { target: 'url', value: 'https://example.com' }, 'open_url'],
     ['a file', { target: 'file', value: 'jarvis/README.md' }, 'open_file'],
     ['a folder', { target: 'folder', value: 'jarvis' }, 'open_folder'],
   ])('reads and types nothing after %s opens without naming its window on a PC app that names them', async (_case, input, command) => {
@@ -577,6 +576,13 @@ describe('follow-on input of the same request', () => {
     app.answer({ type: 'result', result: { title: 'Front', windowId: randomUUID() } });
     expect((await acting).message).toMatch(/nothing was clicked or typed/u);
     expect(commands(app.frames)).toEqual([command, 'active_window']);
+  });
+
+  it('refuses input before even reading the foreground when an older open names no tab', async () => {
+    const { app, run, open } = setup();
+    await open('101', { target: 'url', value: 'https://example.com' }, { type: 'result', result: { opened: true } });
+    expect((await rejection(run('101', 'pc_act', goal))).message).toContain('nothing was clicked or typed');
+    expect(commands(app.frames)).toEqual(['open_url']);
   });
 
   it('binds only its own request, and refuses an open that a PC app naming windows did not name', async () => {
@@ -1198,6 +1204,14 @@ describe('a pc_act run keeps to the window it started in', () => {
       expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } });
     });
 
+  it('keeps PI\'s own words for input outside Chrome, which no Chrome account tells', async () => {
+    const pc = scripted('type', 'done');
+    await pc.named();
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, () => pc.call('pc_act', { goal: 'Type "hello"' }));
+    expect(turn.elsewhere).toBe(true);
+  });
+
   it('types in a follow-up while the opened tab is still showing', async () => {
     const { pc, type } = await openedChrome('window');
 
@@ -1783,8 +1797,9 @@ describe('a PC app that names no window', () => {
     const channel = new DesktopPcChannel();
     const receipt = channel.receipt.bind(channel);
     channel.receipt = (owner, session, id, reply) => {
-      const answer = structuredClone(reply) as { result?: { windowId?: string } };
+      const answer = structuredClone(reply) as { result?: { windowId?: string; tab?: string } };
       delete answer.result?.windowId;
+      delete answer.result?.tab;
       return receipt(owner, session, id, answer);
     };
     const pc = new FakePc(channel);
@@ -1803,7 +1818,6 @@ describe('a PC app that names no window', () => {
   it.each([
     ['an app', { target: 'app', value: 'Notepad' }, [type(), click(1), done]],
     ['a window', { target: 'window', value: 'Untitled - Notepad' }, [type(), click(1), done]],
-    ['a page', { target: 'url', value: 'https://example.com/' }, [type(1), click(2), done]],
   ])('still enters several steps after opening %s', async (_case, opening, planned) => {
     const { steps, run, inputs } = older();
     steps.push(...planned);
@@ -1811,6 +1825,15 @@ describe('a PC app that names no window', () => {
 
     expect(await run('pc_act', { goal: 'Type "hello" and press it' })).toMatchObject({ textEntered: true });
     expect(inputs()).toHaveLength(2);
+  });
+
+  it('never sends follow-on input to an unidentified tab, even on a PC that names no windows', async () => {
+    const { pc, steps, run, inputs } = older();
+    steps.push(type(1), click(2), done);
+    await run('pc_open', { target: 'url', value: 'https://example.com/' });
+    expect((await rejection(run('pc_act', { goal: 'Type "hello" and press it' }))).message).toContain('nothing was clicked or typed');
+    expect(inputs()).toHaveLength(0);
+    expect(pc.commands.map(entry => entry.command)).toEqual(['open_url']);
   });
 
   it('types a Codex prompt and says it could not verify the window', async () => {

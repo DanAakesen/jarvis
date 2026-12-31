@@ -25,8 +25,18 @@ export type HomeHealth = {
   /** The last night, dated by the Europe/Copenhagen day it ended. The target is only ever the one Dan set. */
   sleep?: { date: string; minutes: number; targetMinutes?: number | null } | null;
   workouts?: readonly { name: string; muscles?: readonly string[]; caloriesBurned?: number | null }[] | null;
-  /** Changes the Health service judged meaningful, each one short sentence with a stable key. */
+  /**
+   * Changes the Health service judged meaningful, each one short sentence with a stable key. Empty when the weekly
+   * comparison found none; null when it was not read or could not be.
+   */
   changes?: readonly { key: string; source: 'health' | 'nutrition'; text: string }[] | null;
+  /**
+   * What each goal-dependent figure the data can support rests on apart from its goal, whether or not the goal could be
+   * read. A part missing here has no figure either way.
+   */
+  cores?: Partial<Record<HomeHealthComponent, string>> | null;
+  /** Figures whose goal could not be read while their data could still support them; they are not known to be gone. */
+  unavailable?: readonly HomeHealthComponent[] | null;
 };
 
 type BurnedKcal = { restingKcal: number | null; activeKcal: number | null; totalKcal: number | null };
@@ -45,17 +55,37 @@ export type HomeHealthFact = {
 
 export const homeHealthRefPrefix = 'home-health:';
 
-/** Whether every figure Home can cite is still permitted, so a published card may be kept while Health cannot be read. */
-export const homeHealthPermitted = (settings: ProactiveSettings) => settings.suggestionScope !== 'work' &&
-  findingAllowed(settings, 'status', 'personal', []) && proactiveEvidenceSourcesAllowed(settings, ['health', 'nutrition']);
+// The weekly protein comparison rests on logged meals; every other one on Apple Health.
+const changeSource = (key: string) => key === 'protein' ? 'nutrition' : 'health';
+
+// The parts a Health read settles one by one, and the sources each rests on.
+const componentSources = {
+  calories: ['nutrition', 'health'], protein: ['nutrition'], burn: ['health'], steps: ['health'], sleep: ['health'],
+  workouts: ['health'], 'week:health': ['health'], 'week:nutrition': ['nutrition'],
+} as const;
+export type HomeHealthComponent = keyof typeof componentSources;
+export const homeHealthComponents = Object.keys(componentSources) as HomeHealthComponent[];
+
+export const homeHealthComponent = (refId: string) => {
+  const key = refId.slice(refId.lastIndexOf(':') + 1);
+  return (key.startsWith('change-') ? `week:${changeSource(key.slice(7))}` : key) as HomeHealthComponent;
+};
+
+/** Whether the settings let a part of a Health answer be used, so it may be kept or remembered. */
+export const homeHealthPermitted = (settings: ProactiveSettings, component: HomeHealthComponent) =>
+  settings.suggestionScope !== 'work' && findingAllowed(settings, 'status', 'personal', []) &&
+  proactiveEvidenceSourcesAllowed(settings, componentSources[component] ?? ['health', 'nutrition']);
 
 /** The part of the Health service's `HealthProgress` day read that Home uses. */
 export type HomeHealthProgress = {
   today: string;
   days: readonly { date: string; mealsLogged: number; steps: number | null; sleepHours: number | null }[];
   todayBudget: {
-    kcal: { remainingKcal: number | null };
-    protein: { state: string; remainingGrams: number | null };
+    kcal: { remainingKcal: number | null; reasons?: readonly string[]; activeKcal?: number | null; eatenKcal?: number | null };
+    protein: {
+      state: string; remainingGrams: number | null; reasons?: readonly string[];
+      eatenKnownGrams?: number | null; unknownProteinMeals?: number;
+    };
   };
   todayBurn: BurnedKcal & { restingAsOf: string | null; activeAsOf: string | null };
   targets: { steps: number | null; sleepHours: number | null };
@@ -132,24 +162,57 @@ function changesFromWeek({ facts }: HomeHealthWeek): NonNullable<HomeHealth['cha
         (currentDays ?? 0) >= least.days && (previousDays ?? 0) >= least.days;
     })
     .slice(0, 2)
-    .map(({ key, text }) => ({ key: key.toLowerCase(), source: key === 'protein' ? 'nutrition' : 'health', text }));
+    .map(({ key, text }) => ({ key: key.toLowerCase(), source: changeSource(key), text }));
 }
 
 export type HomeHealthReader = {
-  read(query: { period: 'day' }, signal: AbortSignal): Promise<HomeHealthProgress>;
+  read(query: { period: 'day' }, signal: AbortSignal,
+    onUnavailableGoal?: (unavailable: { readonly goal: 'nutrition' | 'training' | 'sleep' }) => void): Promise<HomeHealthProgress>;
   weeklyAssessment(signal: AbortSignal): Promise<HomeHealthWeek>;
 };
 
-/** Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read. */
+const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
+const floor = (value: number, step: number) => Math.floor(value / step) * step;
+const whole = (value: number | null | undefined) => Math.max(0, Math.round(value ?? 0));
+// Steps are worth a line from here.
+const stepsShownFrom = 2_000;
+
+// What each goal-dependent figure rests on apart from its goal, only where the data would give a figure with its goal set.
+function homeHealthCores({ todayBudget: { kcal, protein } }: HomeHealthProgress, figures: HomeHealth) {
+  const meals = figures.mealsLogged ?? 0;
+  const onlyGoals = (reasons: readonly string[] = [], goals: readonly string[]) => reasons.every(r => goals.includes(r));
+  const steps = whole(figures.steps?.count);
+  return {
+    ...(meals > 0 && onlyGoals(kcal.reasons, ['resting_target_not_set', 'deficit_target_not_set'])
+      ? { calories: `${meals}|${nearest((kcal.activeKcal ?? 0) - (kcal.eatenKcal ?? 0), 50)}` } : {}),
+    ...(meals > 0 && onlyGoals(protein.reasons, ['protein_target_not_set'])
+      ? { protein: `${meals}|${nearest(protein.eatenKnownGrams ?? 0, 5)}|${(protein.unknownProteinMeals ?? 0) > 0}` } : {}),
+    ...(steps >= stepsShownFrom ? { steps: String(floor(steps, stepsShownFrom)) } : {}),
+    ...(figures.sleep ? { sleep: String(Math.round(figures.sleep.minutes)) } : {}),
+  } satisfies HomeHealth['cores'];
+}
+
+/**
+ * Home's health port over the Health service. Today's figures do not wait for, or fail with, the weekly read, which only
+ * runs when a weekly change is needed.
+ */
 export function homeHealthSource(reader: HomeHealthReader) {
-  return async (signal: AbortSignal): Promise<HomeHealth> => {
+  return async (signal: AbortSignal, needs?: { readonly changes: boolean }): Promise<HomeHealth> => {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
     const late = new Promise<null>(resolve => bounded.addEventListener('abort', () => resolve(null), { once: true }));
+    const failed: ('nutrition' | 'training' | 'sleep')[] = [];
     const [day, week] = await Promise.all([
-      reader.read({ period: 'day' }, signal),
-      Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
+      reader.read({ period: 'day' }, signal, ({ goal }) => failed.push(goal)),
+      needs?.changes === false ? null : Promise.race([reader.weeklyAssessment(bounded), late]).catch(() => null),
     ]);
-    return { ...homeHealthFromProgress(day), changes: week ? changesFromWeek(week) : null };
+    const figures = homeHealthFromProgress(day);
+    const cores: NonNullable<HomeHealth['cores']> = homeHealthCores(day, figures);
+    const goalParts = { nutrition: ['calories', 'protein'], training: ['steps'], sleep: ['sleep'] } as const;
+    const unavailable = failed.flatMap(goal => goalParts[goal]).filter(part => cores[part] !== undefined);
+    return {
+      ...figures, changes: week ? changesFromWeek(week) : null, ...(Object.keys(cores).length ? { cores } : {}),
+      ...(unavailable.length ? { unavailable } : {}),
+    };
   };
 }
 
@@ -183,7 +246,6 @@ const input = z.object({
 });
 
 // Display is exact. Only the `material` of a figure is rounded, so a slow drift does not retire the item about it.
-const nearest = (value: number, step: number) => Math.round(value / step) * step + 0;
 const count = (value: number) => value.toLocaleString('en-GB');
 
 /** The facts Home may offer and cite today, limited to what the source settings allow. */
@@ -219,8 +281,6 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
     data.proteinLeftGrams <= 0 ? 'reached' : `${nearest(data.proteinLeftGrams, 5)}|${meals}|${data.proteinPartial === true}`);
   }
   // Burned energy and steps climb all day, so their material is floored: only a large step forward retires an item.
-  const floor = (value: number, step: number) => Math.floor(value / step) * step;
-  const whole = (value: number | null | undefined) => Math.max(0, Math.round(value ?? 0));
   const total = whole(data.burn?.totalKcal);
   const active = whole(data.burn?.activeKcal);
   const resting = whole(data.burn?.restingKcal);
@@ -236,11 +296,11 @@ export function homeHealthFacts(raw: unknown, today: string, settings: Proactive
     `${floor(active, 100)}|${floor(resting, 100)}`);
   }
   const steps = whole(data.steps?.count);
-  if (steps >= 2_000) {
+  if (steps >= stepsShownFrom) {
     const target = data.steps!.target;
     add('steps', 'health', ['health'], [],
       `${count(steps)} steps recorded so far today${target != null && target > 0 ? `, target ${count(target)}` : ''}.`,
-      `${floor(steps, 2_000)}|${target}`);
+      `${floor(steps, stepsShownFrom)}|${target}`);
   }
   if (data.sleep && data.sleep.date === today) {
     const hours = (minutes: number) => `${Math.floor(minutes / 60)} h ${minutes % 60} min`;

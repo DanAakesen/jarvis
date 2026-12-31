@@ -44,6 +44,8 @@ import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { createHomeGenerationStore, homeLeaseMs, nilRevision } from '../home/generation.js';
 import { createSqlHomeBackend } from './home-generation-store.js';
+import { sqlBriefingStore } from './home-briefing-store.js';
+import { createHomeBriefing } from '../home/briefing.js';
 
 const configuration = loadDatabaseConfig();
 if (!configuration || process.env.NODE_ENV !== 'test' || configuration.server !== '127.0.0.1') {
@@ -62,6 +64,179 @@ async function cleanupSoulStyleMigrationFixture() {
 }
 const first = migration('0001_fixture.sql', `CREATE TABLE dbo.migration_fixture (id int NOT NULL PRIMARY KEY, value nvarchar(32) NOT NULL);
   INSERT dbo.migration_fixture VALUES (1, N'original');`);
+
+/** Receipts are kept forever: reads load only those their refs can use, with the same answers as loading them all. */
+async function situationReceiptScenario() {
+  const signal = new AbortController().signal;
+  const owner = randomUUID();
+  let tick = Date.parse('2026-11-16T08:00:00.000Z');
+  const at = () => new Date(tick);
+  const proactive = createProactiveStore(pool, owner);
+  const store = createPiSituationStore(pool);
+  let listed = { Walk: 'Walk at 14', Dinner: 'Dinner at 18' } as Record<string, string>;
+  const calendar = () => ({ source: 'calendar' as const, state: 'ok' as const, reason: null, observedAt: at().toISOString(),
+    facts: Object.entries(listed).map(([name, text]) => ({ ref: `event:${name}`, kind: 'event' as const, label: name,
+      text, observedAt: at().toISOString() })) });
+  const service = createPiSituationService({ owner, store, proactive, now: at,
+    sources: [{ id: 'calendar', label: 'Calendar', read: async () => calendar() }] });
+  const observe = async (events: Record<string, string>) => {
+    listed = events;
+    tick += 60_000;
+    return service.observe('calendar', calendar(), signal);
+  };
+  const receiptsOf = async (identity: string) => (await pool.request().input('owner', sql.UniqueIdentifier, owner)
+    .input('identity', sql.NVarChar(240), identity).query<{ active: number; reason: string | null }>(`
+      SELECT CASE WHEN activated_at IS NOT NULL AND invalidated_at IS NULL THEN 1 ELSE 0 END AS active, stale_reason AS reason
+      FROM dbo.pi_situation_ref_authority WHERE owner_object_id = @owner AND provider_identity = @identity
+      ORDER BY verified_at, active`)).recordset;
+
+  expect(await observe(listed)).toMatchObject({ baseline: true });
+  await pool.request().input('owner', sql.UniqueIdentifier, owner).query(`
+    INSERT dbo.pi_situation_ref_authority (receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+      observed_at, material_hash, verified_at, activated_at)
+    SELECT TOP (500) NEWID(), @owner, IIF(object_id % 2 = 0, N'calendar', N'mail'),
+      CONCAT(N'history:', ROW_NUMBER() OVER (ORDER BY (SELECT NULL))), N'history', N'History',
+      '2026-11-01', REPLICATE('a', 64), '2026-11-01', '2026-11-01'
+    FROM sys.all_objects`);
+
+  const held = (await store.read(owner, signal))!;
+  expect(held.authoritativeRefs.map(ref => ref.identity).sort()).toEqual(['event:Dinner', 'event:Walk']);
+  expect((await store.read(owner, signal, { view: true }))!.authoritativeRefs).toHaveLength(2);
+  // A source known only from receipts that left the state is still not observed for the first time.
+  await expect(service.observe('mail', { source: 'mail', state: 'ok', reason: null, observedAt: at().toISOString(),
+    facts: [] }, signal)).resolves.toMatchObject({ baseline: false });
+
+  // Walk leaves the state, then returns changed: its old receipt is still found and superseded.
+  await observe({ Dinner: 'Dinner at 18' });
+  expect((await store.read(owner, signal))!.state.refs.map(ref => ref.identity)).toEqual(['event:Dinner']);
+  await expect(observe({ Walk: 'Walk moved to 15', Dinner: 'Dinner at 18' })).resolves.toMatchObject({ changed: true });
+  expect(await receiptsOf('event:Walk')).toEqual([
+    { active: 0, reason: 'superseded_by_material_change' }, { active: 1, reason: null },
+  ]);
+  const view = await service.read(signal);
+  expect(view.state!.refs.map(ref => ref.identity).sort()).toEqual(['event:Dinner', 'event:Walk']);
+
+  // A looked-up record not yet in the state is patched in and activated.
+  listed = { Lake: 'Swim at 9' };
+  tick += 60_000;
+  const looked = await service.lookup({ source: 'calendar', ref: 'event:Lake' }, signal) as { verifiedRef: Record<string, unknown> };
+  const current = (await store.read(owner, signal))!;
+  const patched = await service.patch({
+    expectedRevision: current.revision, expectedHash: current.hash,
+    policyRevision: proactiveSettingsRevision(await proactive.settings.read()),
+    patch: { upsertRefs: [looked.verifiedRef] }, activation: { id: randomUUID(), type: 'event', source: 'test', at: at() },
+  }, signal);
+  expect(patched.record.state.refs.map(ref => ref.identity)).toContain('event:Lake');
+  expect(await receiptsOf('event:Lake')).toEqual([{ active: 1, reason: null }]);
+
+  // Unused lookups of one record pile up. Reads and writes take only the ones they name.
+  const walk = patched.record.state.refs.find(ref => ref.identity === 'event:Walk')!;
+  await pool.request().input('owner', sql.UniqueIdentifier, owner).input('ref', sql.NVarChar(120), walk.id).query(`
+    INSERT dbo.pi_situation_ref_authority (receipt_id, owner_object_id, source_id, ref_id, provider_identity, label,
+      observed_at, material_hash, verified_at)
+    SELECT NEWID(), @owner, N'calendar', @ref, N'event:Walk', N'Walk', DATEADD(second, n, '2026-11-02'),
+      LOWER(CONVERT(char(64), HASHBYTES('SHA2_256', CONCAT('lookup', n)), 2)), DATEADD(second, n, '2026-11-02')
+    FROM (SELECT TOP (2000) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS n FROM sys.all_objects) AS numbered`);
+  const unused = async () => (await pool.request().input('owner', sql.UniqueIdentifier, owner).query<{ n: number }>(`
+    SELECT COUNT(*) AS n FROM dbo.pi_situation_ref_authority
+    WHERE owner_object_id = @owner AND activated_at IS NULL AND invalidated_at IS NULL`)).recordset[0]!.n;
+  const pendingOf = async (refs: Parameters<typeof store.read>[2]) => (await store.read(owner, signal, refs))!
+    .authoritativeRefs.filter(ref => ref.activatedAt === null).map(ref => ref.materialHash);
+  expect((await store.read(owner, signal))!.authoritativeRefs).toHaveLength(3);
+  // Two lookups in the same millisecond with different material stay separate generations.
+  tick += 60_000;
+  const lookedUp = (materialHash: string) => ({ id: walk.id, source: 'calendar' as const, identity: 'event:Walk', label: 'Walk',
+    observedAt: at().toISOString(), expiresAt: null, materialHash, verifiedAt: at().toISOString(),
+    activatedAt: null, invalidatedAt: null, staleReason: null });
+  const policy = proactiveSettingsRevision(await proactive.settings.read());
+  const [third, fourth] = [lookedUp('c'.repeat(64)), lookedUp('d'.repeat(64))];
+  await store.recordLookupAuthority(owner, third, policy, signal);
+  await store.recordLookupAuthority(owner, fourth, policy, signal);
+  expect(await pendingOf({ refs: [third] })).toEqual([third.materialHash]);
+  expect((await pendingOf({ refs: [third, fourth] })).sort()).toEqual([third.materialHash, fourth.materialHash]);
+  // A later observation of looked-up material finds that lookup, and no other.
+  expect(await pendingOf({ refs: [{ ...third, verifiedAt: new Date(tick + 1).toISOString() }] })).toEqual([third.materialHash]);
+  const piled = await unused();
+  await expect(observe({ Walk: 'Walk moved to 16', Dinner: 'Dinner at 18' })).resolves.toMatchObject({ changed: true });
+  tick += 60_000;
+  listed = { Walk: 'Walk moved to 17' };
+  const again = await service.lookup({ source: 'calendar', ref: 'event:Walk' }, signal) as { verifiedRef: Record<string, unknown> };
+  expect(await unused()).toBe(piled + 1);
+  const before = (await store.read(owner, signal))!;
+  const saved = await service.patch({
+    expectedRevision: before.revision, expectedHash: before.hash, policyRevision: policy,
+    patch: { upsertRefs: [again.verifiedRef] }, activation: { id: randomUUID(), type: 'event', source: 'test', at: at() },
+  }, signal);
+  expect(saved.record.authoritativeRefs!.length).toBeLessThan(10);
+  expect(await unused()).toBe(piled);
+  // A failing source retires its active receipts and leaves unused lookups alone.
+  tick += 60_000;
+  await service.observe('calendar', { source: 'calendar', state: 'unavailable', reason: 'fixture', observedAt: at().toISOString(), facts: [] },
+    signal);
+  expect((await store.read(owner, signal, { view: true }))!.authoritativeRefs).toEqual([]);
+  expect(await unused()).toBe(piled);
+}
+
+/** The Home row and a situation view mark the same authority in real SQL, and a change between their reads is noticed. */
+async function homeMarkScenario() {
+  const signal = AbortSignal.timeout(60_000);
+  const owner = randomUUID();
+  let tick = Date.parse('2026-11-16T08:00:00.000Z');
+  const at = () => new Date(tick);
+  const proactive = createProactiveStore(pool, owner);
+  const situation = createPiSituationService({ owner, store: createPiSituationStore(pool), proactive, now: at, sources: [] });
+  const observe = () => situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt: at().toISOString(),
+    facts: [{ ref: 'event:walk', kind: 'event', label: 'Walk', text: 'Walk at 14', observedAt: at().toISOString() }] }, signal);
+  const rows = sqlBriefingStore(pool, owner);
+  let held: Promise<void> | undefined;
+  let viewed: (() => void) | undefined;
+  const home = createHomeBriefing({
+    store: { save: rows.save, read: async (s) => {
+      const wait = held;
+      held = undefined;
+      await wait;
+      return rows.read(s);
+    } },
+    situation: { read: async (s, settings) => {
+      const view = await situation.read(s, settings);
+      viewed?.();
+      return view;
+    } },
+    settings: () => proactive.settings.read(), instruction: async () => '', budget: async () => 'ok', now: at,
+  });
+  const marks = async () => [(await rows.read(signal))!.mark, (await situation.read(signal)).mark];
+  try {
+    await observe();
+    const view = await situation.read(signal);
+    const assessment = (await home.prepare(view, false, signal))!;
+    expect(assessment.stage({ items: [{ headline: 'A planned walk is coming up', body: 'It fits the afternoon.',
+      highlights: ['planned walk'], expiresAt: new Date(tick + 6 * 3_600_000).toISOString(), category: 'suggestion',
+      scope: 'personal', refIds: [view.state!.refs[0]!.id] }] })).toBe(true);
+    expect(await assessment.publish(signal)).toBe('published');
+    const [published, current] = await marks();
+    expect(published).toEqual(current);
+    tick += 60_000;
+    await observe();
+    expect(await marks()).toEqual([published, published]);
+    const card = (await home.read(signal)).items[0]!;
+    expect(card.headline).toBe('A planned walk is coming up');
+
+    // Calendar is switched off after the view is read and before the row is.
+    const release = Promise.withResolvers<void>();
+    const seen = Promise.withResolvers<void>();
+    held = release.promise;
+    viewed = seen.resolve;
+    const chat = home.resolve({ id: card.id, revision: card.revision }, signal);
+    await seen.promise;
+    await proactive.settings.patch({ sources: { calendar: false } });
+    release.resolve();
+    expect(await chat).toBe('stale');
+    const [off, offView] = await marks();
+    expect(off).toEqual(offView);
+    expect(off).not.toEqual(published);
+    expect((await home.read(signal)).items).toEqual([]);
+  } finally { await pool.request().batch('DELETE FROM dbo.home_briefing;'); }
+}
 
 /** Migration 0151 and the Home generation store against the PI ledger schema built by the caller. Synthetic owners only. */
 async function homeGenerationScenario() {
@@ -2752,7 +2927,7 @@ describe('real SQL Server migration contract', () => {
             FROM dbo.pi_situation_ref_authority
             WHERE owner_object_id = @owner;`);
         expect(pending.recordset[0]).toEqual({ active: 0, pending: 1, statuses: 0 });
-        const pendingRead = await situations.read(owner, signal);
+        const pendingRead = await situations.read(owner, signal, { refs: followUpAuthority });
         expect(pendingRead?.authoritativeRefs).toEqual([
           expect.objectContaining({
             id: 'calendar-event:flight',
@@ -2992,7 +3167,7 @@ describe('real SQL Server migration contract', () => {
           lookupPolicy,
           signal,
         );
-        const beforeFirstPatch = await situations.read(lookupOwner, signal);
+        const beforeFirstPatch = await situations.read(lookupOwner, signal, { refs: [firstLookup] });
         expect(beforeFirstPatch?.authoritativeRefs).toEqual([
           expect.objectContaining({
             id: firstLookup.id,
@@ -3043,7 +3218,7 @@ describe('real SQL Server migration contract', () => {
           lookupPolicy,
           signal,
         );
-        const beforeExactPatch = await situations.read(lookupOwner, signal);
+        const beforeExactPatch = await situations.read(lookupOwner, signal, { refs: [secondLookup, thirdLookup] });
         expect(beforeExactPatch?.authoritativeRefs).toHaveLength(3);
         expect(beforeExactPatch?.authoritativeRefs.filter(({ activatedAt }) =>
           activatedAt === null)).toHaveLength(2);
@@ -3071,7 +3246,7 @@ describe('real SQL Server migration contract', () => {
           verifiedAt: secondLookup.verifiedAt,
           label: 'Second',
         });
-        const exactRead = await situations.read(lookupOwner, signal);
+        const exactRead = await situations.read(lookupOwner, signal, { refs: [firstRef, thirdLookup] });
         expect(exactRead?.authoritativeRefs.find(({ materialHash }) =>
           materialHash === secondLookup.materialHash)).toMatchObject({
           activatedAt: expect.any(String),
@@ -3128,9 +3303,12 @@ describe('real SQL Server migration contract', () => {
         await expect(situations.recordLookupAuthority(limitedOwner, limitedLookup, outreachOnlyPolicy, signal))
           .rejects.toMatchObject({ code: 'conflict' });
         await situations.recordLookupAuthority(limitedOwner, limitedLookup, limitedPolicy, signal);
-        expect((await situations.read(limitedOwner, signal))?.authoritativeRefs)
+        // A receipt for a ref the state does not hold is read by naming it.
+        expect((await situations.read(limitedOwner, signal, { refs: [limitedLookup] }))?.authoritativeRefs)
           .toEqual([expect.objectContaining({ id: limitedLookup.id })]);
 
+        await situationReceiptScenario();
+        await homeMarkScenario();
         await homeGenerationScenario();
       } finally {
         await pool.request().batch('DELETE FROM dbo.pi_situation_outbox;');

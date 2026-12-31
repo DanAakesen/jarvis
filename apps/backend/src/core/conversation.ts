@@ -1,7 +1,7 @@
 import { chatAgentFailureReasons, chatAgentInvocationReasons } from '../system-status.js';
 import { presentNutritionList } from './food-presentation.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { pcReport, pcTurn, type PcTurn } from '../pc/pc-tools.js';
+import { pcTurn, pcWords, type PcTurn } from '../pc/pc-tools.js';
 import { releaseFinishedReplays, RecoverableChat } from './recoverable-chat.js';
 import { isUiNavigationDraftSaveIntent } from '../ui-navigation/broker.js';
 import { draftOwner, draftRevisionSchema, draftToSend, registerConversationDraftRoutes, rejectCoercedDraftRevision } from './conversation-drafts.js';
@@ -1364,10 +1364,7 @@ return {
                 }, authorization, signal)[Symbol.asyncIterator]();
                 const iterator = agentIterator;
                 const readNext = () => pcTurn.run(pc, () => iterator.next());
-                const pcReceipt = () => {
-                  const words = pc.unverifiedResult ?? pc.refusal;
-                  return words === undefined ? undefined : pcReport(pc, words);
-                };
+                const pcReceipt = () => pcWords(pc);
                 let next = readNext();
                 // Only the agent's own end completes the turn; a stop may have left a write in flight without its receipt.
                 let completed = false;
@@ -1407,7 +1404,9 @@ return {
                     next = readNext();
                     continue;
                   }
-                  if (pcReceipt() && !uiDraftCommitToken && !otherResults.has(turnMessageId)) {
+                  // With Chrome's account, PI's words stand only if something else ran; otherwise, if another tool succeeded.
+                  const kept = pc.chrome ? pc.elsewhere === true : otherResults.has(turnMessageId);
+                  if (pcReceipt() && !uiDraftCommitToken && !kept) {
                     next = readNext();
                     continue;
                   }

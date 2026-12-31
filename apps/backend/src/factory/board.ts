@@ -45,7 +45,7 @@ export const boardStopActivity = {
   sessionExpired: 'Session expired',
   stoppedWithoutPullRequest: 'Agent stopped without a pull request',
 } as const;
-const awaitingTestLabel = 'awaiting-test';
+export const awaitingTestLabel = 'awaiting-test';
 /** What Dan's verdict leaves on an issue until the Orchestrator picks it up. */
 export const testFailedLabel = 'test-failed';
 export const testApprovedLabel = 'test-approved';
@@ -1338,6 +1338,9 @@ export class FactoryBoardCache {
     board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   }> {
     const key = projectId;
+    const overtaken = this.pending.get(key);
+    // That load began before a change this request has to see: let it finish, then share one that begins now.
+    if (overtaken?.dirty) await overtaken.promise.catch(() => undefined);
     const cached = this.entries.get(key);
     if (cached && !cached.invalidated && cached.expiresAt > this.now()) {
       onCachePath?.('cache_hit');
@@ -1373,7 +1376,7 @@ export class FactoryBoardCache {
   private result({ entry, ...diagnostic }: FactoryBoardCacheSnapshot): {
     board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   } {
-    // Publication can invalidate an entry after loading but before a waiter settles.
+    // An earlier reader is not held for a newer load, so a change since this one began has to show as stale.
     return {
       board: entry.board,
       stale: entry.invalidated || entry.expiresAt <= this.now(),
@@ -1416,17 +1419,23 @@ export class FactoryBoardCache {
     fallback?: CachedFactoryBoard,
   ): Promise<FactoryBoardCacheSnapshot> {
     try {
-      fallback = this.remember(projectId, await load(), owner.dirty);
-      if (owner.dirty) {
-        owner.dirty = false;
-        // One follow-up, not an unbounded drain while live updates continue.
-        fallback = this.remember(projectId, await load(), owner.dirty);
-      }
-      return { entry: fallback };
+      const entry = this.remember(projectId, await load(), owner.dirty);
+      // The overtaken load recorded its source and labels too; neither may pass as current.
+      if (owner.dirty) this.expireSource(projectId);
+      return { entry };
     } catch (error) {
       if (fallback) return { entry: fallback, failure: error };
       throw error;
     }
+  }
+
+  private expireSource(projectId: string): void {
+    const source = this.sources.get(projectId);
+    if (source) {
+      source.invalidated = true;
+      source.expiresAt = Math.min(source.expiresAt, this.now());
+    }
+    this.issueLabels.delete(projectId);
   }
 
   invalidate(projectId: string): void {
@@ -1438,11 +1447,7 @@ export class FactoryBoardCache {
     }
     const pending = this.pending.get(projectId);
     if (pending) pending.dirty = true;
-    const source = this.sources.get(projectId);
-    if (source) {
-      source.invalidated = true;
-      source.expiresAt = Math.min(source.expiresAt, now);
-    }
+    this.expireSource(projectId);
     const branchEntry = this.branches.get(projectId);
     if (branchEntry) {
       branchEntry.invalidated = true;
@@ -1451,7 +1456,6 @@ export class FactoryBoardCache {
     const pendingBranch = this.pendingBranches.get(projectId);
     if (pendingBranch) pendingBranch.dirty = true;
     this.issueLabelGeneration.set(projectId, (this.issueLabelGeneration.get(projectId) ?? 0) + 1);
-    this.issueLabels.delete(projectId);
     this.pendingIssueLabels.delete(projectId);
   }
 
@@ -1558,12 +1562,11 @@ export function refsIssueNumbers(text: string | null, repository: string): Set<n
 }
 
 export function desiredFactoryBoardStatus(
-  issue: Pick<FactoryBoardIssue, 'number' | 'labels'> & { blockedBy: number | readonly number[] },
-  linkedPullRequests: readonly Pick<FactoryBoardPullRequestSource, 'body' | 'draft'>[],
+  issue: Pick<FactoryBoardIssue, 'labels'> & { blockedBy: number | readonly number[] },
+  linked: readonly Pick<FactoryBoardPullRequestSource, 'draft'>[],
 ): 'Backlog' | 'Needs Dan' | 'Ready' | 'In progress' | 'In review' {
   // An open decision or test comes first: a worker label or a pull request on the issue does not hide that Dan is waited for.
   if (hasLabel(issue.labels, decisionLabel) || hasLabel(issue.labels, awaitingTestLabel)) return 'Needs Dan';
-  const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
@@ -1646,11 +1649,18 @@ export function createFactoryBoard(
     checks: pullRequestRecords.find((record) => record.number === pullRequest.number)?.checks ?? null,
     taskId: pullRequestRecords.find((record) => record.number === pullRequest.number)?.taskId ?? null,
   }));
+  // Each body is parsed once: parsing it again for every issue held the event loop for seconds on the backend's small CPU share.
+  const linkedByIssue = new Map<number, typeof pullRequests>();
+  for (const pullRequest of pullRequests) {
+    for (const number of linkedIssueNumbers(pullRequest.body)) {
+      linkedByIssue.set(number, [...linkedByIssue.get(number) ?? [], pullRequest]);
+    }
+  }
   const columns: FactoryBoardColumn[] = boardColumns.map(({ id }) => ({ id, cards: [] }));
   for (const issue of source.issues) {
     if (issue.state === 'closed' && (!issue.closedAt || Date.parse(issue.closedAt) < cutoff ||
         Date.parse(issue.closedAt) > now)) continue;
-    const linked = pullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
+    const linked = linkedByIssue.get(issue.number) ?? [];
     const linkedPullRequests = linked.map((pullRequest) => ({
       ...pullRequest,
       record: pullRequestRecords.find((record) => record.number === pullRequest.number),

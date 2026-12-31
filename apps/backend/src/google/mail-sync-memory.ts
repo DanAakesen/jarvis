@@ -55,6 +55,7 @@ export function memoryMailSyncStore(): MailSyncStore {
       return clone(a.state);
     },
     async patch(id, patch) { const a = need(id); a.state = { ...a.state, ...clone(patch) }; return clone(a.state); },
+    async invalidateDrafts(id) { need(id).state.draftsRequested++; },
     async claim(id, holder, ttlMs) {
       const a = need(id);
       const now = Date.now();
@@ -71,7 +72,7 @@ export function memoryMailSyncStore(): MailSyncStore {
       for (const threadId of ids) {
         const t = a.threads.get(threadId);
         if (t) out.set(threadId, { historyId: t.historyId, askMessageId: t.askMessageId, asks: t.asks,
-          messages: new Map(t.messages.map(m => [m.messageId, { historyId: m.historyId, state: m.state }])) });
+          messages: new Map(t.messages.map(m => [m.messageId, { historyId: m.historyId, state: m.state, revision: m.message.revision }])) });
       }
       return out;
     },
@@ -114,13 +115,19 @@ export function memoryMailSyncStore(): MailSyncStore {
         .map(t => ({ at: t.at, id: t.threadId, item: t.summary })).filter(r => after(r, query.cursor)).sort(newest);
       return page(rows, query.limit);
     },
-    async drafts(id, limit, cursor) {
+    async drafts(id, limit) {
       const a = need(id);
       const rows = [...a.drafts.values()].flatMap(d => {
         const draft = a.threads.get(d.threadId)?.messages.find(m => m.messageId === d.messageId)?.draft;
         return draft ? [{ at: Date.parse(draft.at), id: d.draftId, item: { ...draft, draftId: d.draftId } }] : [];
-      }).filter(r => after(r, cursor)).sort(newest);
+      }).sort(newest);
       return page(rows, limit);
+    },
+    async unlistedDrafts(id, limit) {
+      const a = need(id);
+      const listed = new Set([...a.drafts.values()].map(d => d.messageId));
+      return [...a.threads.values()].filter(t => t.messages.some(m => m.draft && !listed.has(m.messageId) &&
+        !m.labelIds.includes('TRASH') && !m.labelIds.includes('SPAM'))).map(t => t.threadId).slice(0, limit);
     },
     async thread(id, threadId) { const t = need(id).threads.get(threadId); return t ? clone(t) : undefined; },
     async threadOfMessage(id, messageId) {

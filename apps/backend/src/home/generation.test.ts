@@ -31,9 +31,9 @@ async function fixture(start = '2026-12-19T05:30:00Z') {
   const ref = (await situation.read(signal)).state!.refs[0]!;
   const item = { headline: 'A new trail opens tomorrow', body: 'It connects the two routes you liked. Compare them?',
     highlights: ['new trail'], expiresAt: '2026-12-19T19:00:00Z', category: 'suggestion', scope: 'personal', refIds: [ref.id] };
-  let row: Awaited<ReturnType<BriefingStore['read']>> = null;
+  let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
   const store: BriefingStore = {
-    read: async () => structuredClone(row),
+    read: async () => row && { ...structuredClone(row), mark: (await situation.read(signal)).mark },
     async save(expected, state) {
       if ((row?.revision ?? null) !== expected) return false;
       row = { revision: randomUUID(), state: structuredClone(state) };

@@ -211,7 +211,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
     });
     const briefing = createHomeBriefing({ situation, now, settings: () => proactive.settings.read(),
       instruction: async () => 'Brief sentences', budget: async () => 'ok',
-      store: { read: async () => row, save } });
+      store: { read: async () => row && { ...row, mark: (await situation.read(AbortSignal.timeout(5_000))).mark }, save } });
     const recordUsage = vi.fn(async () => {});
     const logs: unknown[] = [];
     const stage = vi.fn();

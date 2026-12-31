@@ -156,7 +156,7 @@ const events = new Set([
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
   'database.ready', 'database.not_configured',
   'telemetry.stdout_only', 'telemetry.export_failed',
-  'mail.list', 'mail.detail', 'mail.presentation',
+  'mail.list', 'mail.detail', 'mail.presentation', 'mail.draft_unreadable',
   'sandbox_heartbeat.decision', 'task_reconciliation.decision', 'voice.reflex_metrics',
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
@@ -170,7 +170,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
-  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation',
+  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation', 'home.briefing_read',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -416,6 +416,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     return safeMailFields(input, ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished','calls','units']);
   }
   if (input.msg === 'mail.detail' || input.msg === 'mail.presentation') return safeMailFields(input, ['durationMs','calls','units']);
+  // Which body format of a refused draft failed and why: closed words only, never an id, address or content.
+  if (input.msg === 'mail.draft_unreadable') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.gap === 'string' && ['alternative','partial','unavailable','unrepresented'].includes(input.gap)) fields.gap = input.gap;
+    if (Array.isArray(input.parts)) {
+      fields.parts = input.parts.slice(0,8).filter(part => typeof part === 'string' &&
+        /^(?:text|html):(?:incomplete|invalid|unsupported_encoding|too_large|missing)$/u.test(part));
+    }
+    return fields;
+  }
   // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
   if (input.msg === 'windows.control_refused') {
     const fields: Record<string, unknown> = {};
@@ -1012,6 +1022,19 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.elapsedMs = input.elapsedMs;
     }
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
+    return fields;
+  }
+  if (input.msg === 'home.briefing_read') {
+    // Fixed words and timings of a slow or failed Home feed read, never what it read.
+    const fields: Record<string, unknown> = {};
+    if (input.outcome === 'slow' || input.outcome === 'failed' || input.outcome === 'timeout') fields.outcome = input.outcome;
+    if (typeof input.stage === 'string' && /^(?:settings|briefing|situation|health)(?:\+(?:settings|briefing|situation|health))*$/u.test(input.stage)) {
+      fields.stage = input.stage;
+    }
+    for (const key of ['durationMs', 'settingsMs', 'briefingMs', 'situationMs', 'healthMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
     return fields;
   }
   if (input.msg === 'home.generation') {

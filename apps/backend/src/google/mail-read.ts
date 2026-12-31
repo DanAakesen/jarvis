@@ -41,11 +41,31 @@ export function summarize(box: Mailbox, entries: RawMessage[], draftId?: string)
     unread: labels.includes('UNREAD'), important: labels.includes('IMPORTANT'), starred: labels.includes('STARRED'),
     hasAttachments: entries.some(attached), count: entries.length, ...(draftId ? { draftId } : {}) };
 }
-/** The thread detail and Gmail's history ID for the thread, which tells a later list when the detail is out of date. */
+export const hasDraft = (messages: readonly { labelIds: readonly string[] }[]) => messages.some(m => m.labelIds.includes('DRAFT'));
+/**
+ * A draft moved to Gmail's Bin was discarded. Like Gmail, a conversation that still has mail outside the Bin no longer
+ * shows it; a conversation entirely in the Bin keeps everything. `focus` is a message the reader asked for by id.
+ */
+export function withoutBinnedDrafts<T extends { labelIds: readonly string[] }>(messages: T[], focus?: (m: T) => boolean) {
+  if (messages.every(m => m.labelIds.includes('TRASH'))) return messages;
+  return messages.filter(m => focus?.(m) || !(m.labelIds.includes('DRAFT') && m.labelIds.includes('TRASH')));
+}
+/** The row without binned drafts. Its revision still covers every message, which is what actions compare. */
+export function conversationRow(box: Mailbox, entries: RawMessage[]): MailThread {
+  const shown = withoutBinnedDrafts(entries);
+  const row = summarize(box, shown);
+  return shown.length === entries.length ? row : { ...row, revision: threadRevision(box, row.threadId, entries) };
+}
+/**
+ * The thread detail and Gmail's history ID for the thread, which tells a later list when the detail is out of date. A
+ * draft can be discarded without moving that position, so a conversation holding one gives no ID and is never kept.
+ */
 export async function detailRead(box: Mailbox, id: string, focus?: string) {
   const { entries, history } = await readThread(box, id);
   check(!focus || entries.some(m => m.id === focus),404,'missing');
-  return { history, body: { thread: summarize(box, entries), messages: await boundedMap(entries, m => readMessage(box, m)) } };
+  const shown = withoutBinnedDrafts(entries, m => m.id === focus);
+  return { history: hasDraft(entries) ? undefined : history,
+    body: { thread: conversationRow(box, entries), messages: await boundedMap(shown, m => readMessage(box, m)) } };
 }
 export const detail = async (box: Mailbox, id: string, focus?: string) => (await detailRead(box, id, focus)).body;
 
@@ -172,6 +192,21 @@ async function touchedSince(box: Mailbox, start: string) {
     params.set('pageToken',result.nextPageToken);
   }
   return undefined;
+}
+/**
+ * Whether a draft may have been saved, discarded or sent since `start`. Gmail keeps no labels for a deleted message, so
+ * any deletion counts; other mail that leaves drafts alone does not. More history than is read counts too.
+ */
+export async function draftsChangedSince(box: Mailbox, start: string) {
+  const params = new URLSearchParams({ startHistoryId:start, maxResults:'500' });
+  for (let page = 0; page < 8; page++) {
+    const result = await box.call('/history?' + params, { maxResponseBytes: 5 * MiB });
+    const touched = touchedLabels(result.history);
+    if (!touched || touched.has('DRAFT') || historyRecords.parse(result.history).some(r => r.messagesDeleted.length)) return true;
+    if (typeof result.nextPageToken !== 'string') return false;
+    params.set('pageToken',result.nextPageToken);
+  }
+  return true;
 }
 /**
  * Folder counts are read from Gmail on every call. The owner's labels, which can be many, are kept per mailbox and read

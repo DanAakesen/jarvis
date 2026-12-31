@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import { contentHash, contentSize, isSafePath, normalizeContent, normalizePath } from '../engine/normalize.js';
+import { contentHash, contentSize, isSafePath, normalizeContent, normalizePath, placeInFolders, spellingsByIdentity } from '../engine/normalize.js';
 import type { FileRecord } from '../engine/types.js';
 
 export interface WorkspaceFile {
@@ -11,16 +11,20 @@ export interface WorkspaceFile {
 
 export interface WorkspaceSnapshot {
   readonly files: ReadonlyMap<string, WorkspaceFile>;
+  /** Folders as spelled on disk, including empty ones. */
+  readonly folders: ReadonlySet<string>;
   readonly bytes: ReadonlyMap<string, Buffer>;
 }
 
-async function walk(root: string, directory = root): Promise<string[]> {
+async function walk(root: string, directory = root, folders?: Set<string>): Promise<string[]> {
   const files: string[] = [];
   for (const entry of await readdir(directory, { withFileTypes: true })) {
     const path = resolve(directory, entry.name);
     if (entry.isSymbolicLink()) throw new TypeError('Unsafe working-copy entry');
-    if (entry.isDirectory()) files.push(...await walk(root, path));
-    else if (entry.isFile()) files.push(relative(root, path).split(sep).join('/'));
+    if (entry.isDirectory()) {
+      folders?.add(relative(root, path).split(sep).join('/'));
+      files.push(...await walk(root, path, folders));
+    } else if (entry.isFile()) files.push(relative(root, path).split(sep).join('/'));
   }
   return files;
 }
@@ -88,14 +92,15 @@ async function existingFile(root: string, path: string): Promise<string> {
 export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot> {
   const files = new Map<string, WorkspaceFile>();
   const bytes = new Map<string, Buffer>();
-  for (const path of await walk(root)) {
+  const folders = new Set<string>();
+  for (const path of await walk(root, root, folders)) {
     const target = await existingFile(root, path);
     const value = await readFile(target);
     const info = await stat(target);
     let text: string | undefined;
     try {
       if (value.includes(0)) throw new TypeError('Binary vault entry');
-      text = new TextDecoder('utf-8', { fatal: true }).decode(value);
+      text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(value);
     }
     catch { /* Invalid UTF-8 remains an unreadable record and cannot be written back. */ }
     bytes.set(path, value);
@@ -108,13 +113,48 @@ export async function snapshotWorkspace(root: string): Promise<WorkspaceSnapshot
       ...(text === undefined ? {} : { text }),
     });
   }
-  return { files, bytes };
+  return { files, folders, bytes };
+}
+
+/**
+ * Recreates folders the server holds, which the files-only state archive cannot keep, under any spelling the
+ * working copy already has.
+ */
+export async function ensureWorkspaceFolders(root: string, paths: readonly string[]): Promise<void> {
+  const folders = new Set<string>();
+  await walk(root, root, folders);
+  for (const path of [...paths].sort((a, b) => a.length - b.length)) {
+    const spellings = spellingsByIdentity(folders);
+    if (spellings.has(normalizePath(path))) continue;
+    const spelled = placeInFolders(path, spellings);
+    if (spelled === undefined) continue;
+    await ensureParent(root, `${spelled}/${randomUUID()}`, true, true);
+    folders.add(spelled);
+  }
+}
+
+/** Removes exactly this spelling; `deleteWorkspaceFile` refuses a name the copy holds twice. */
+export async function removeSpelling(root: string, path: string): Promise<void> {
+  await rm(await ensureParent(root, path, true, true), { force: true });
+}
+
+/** Removes the empty folders `removable` accepts, deepest first; an upload would create them on the server. */
+export async function pruneEmptyFolders(root: string, removable: (path: string) => boolean): Promise<void> {
+  const folders = new Set<string>();
+  await walk(root, root, folders);
+  for (const folder of [...folders].sort((a, b) => b.length - a.length)) {
+    const target = resolve(root, ...folder.split('/'));
+    if (removable(folder) && (await readdir(target)).length === 0) await rmdir(target);
+  }
 }
 
 export async function writeWorkspaceFile(root: string, path: string, text: string): Promise<void> {
-  const aliases = (await walk(root)).filter(candidate => normalizePath(candidate) === normalizePath(path));
+  const folders = new Set<string>();
+  const aliases = (await walk(root, root, folders)).filter(candidate => normalizePath(candidate) === normalizePath(path));
   if (aliases.length > 1) throw new TypeError('Ambiguous vault path');
-  const target = await ensureParent(root, aliases[0] ?? path, true);
+  const spelled = aliases[0] ?? placeInFolders(path, spellingsByIdentity(folders));
+  if (spelled === undefined) throw new TypeError('Ambiguous vault folder');
+  const target = await ensureParent(root, spelled, true);
   const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
   try {
     await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
@@ -132,6 +172,19 @@ export async function deleteWorkspaceFile(root: string, path: string): Promise<v
   await rm(target, { force: true });
 }
 
+/** Writes bytes at exactly this path's spelling, replacing any file there. */
+export async function restoreWorkspaceFile(root: string, path: string, value: Uint8Array): Promise<void> {
+  const target = await ensureParent(root, path, true, true);
+  const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
+  try {
+    await writeFile(temporary, value, { mode: 0o600, flag: 'wx' });
+    await rename(temporary, target);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function restoreWorkspace(root: string, snapshot: WorkspaceSnapshot): Promise<void> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   const currentPaths = await walk(root);
@@ -139,17 +192,7 @@ export async function restoreWorkspace(root: string, snapshot: WorkspaceSnapshot
   for (const path of currentPaths) {
     if (!saved.has(path)) await rm(await existingFile(root, path));
   }
-  for (const [path, value] of snapshot.bytes) {
-    const target = await ensureParent(root, path, true, true);
-    const temporary = resolve(dirname(target), `.jarvis-mirror-${randomUUID()}`);
-    try {
-      await writeFile(temporary, value, { mode: 0o600, flag: 'wx' });
-      await rename(temporary, target);
-    } catch (error) {
-      await rm(temporary, { force: true }).catch(() => undefined);
-      throw error;
-    }
-  }
+  for (const [path, value] of snapshot.bytes) await restoreWorkspaceFile(root, path, value);
 }
 
 export function workspaceDiff(before: WorkspaceSnapshot, after: WorkspaceSnapshot): Set<string> {

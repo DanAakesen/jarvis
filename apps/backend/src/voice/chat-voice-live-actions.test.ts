@@ -9,13 +9,15 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import { DesktopPcChannel } from '../core/desktop-pc.js';
 import type { foundryProjectFixture } from '../core/foundry-agents.testkit.js';
 import { createOwnerInteractionService } from '../core/owner-interactions.js';
+import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
+import type { BackendModule } from '../modules.js';
 import type { ConfirmationStore } from '../database/confirmation-store.js';
 import { createFakeDrive, driveIds, mailIds as driveMailIds } from '../google/drive-fake.testkit.js';
 import { GoogleApiError } from '../google/api-client.js';
 import { createGoogleDriveModule } from '../google/drive-tools.js';
 import { travelLegIds } from '../google/tools.js';
 import { createPcModule } from '../pc/pc-tools.js';
-import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { FakePc, snapshotIdFor, type ChromeTab } from '../pi/conformance/groups/pc-fake.testkit.js';
 import {
   createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
   fakePcActVisionModel,
@@ -866,7 +868,7 @@ const timedEvent = (start: string, end: string, extra: Record<string, unknown>) 
   ({ status: 'confirmed', start: { dateTime: start }, end: { dateTime: end }, ...extra });
 
 /** The iPhone as Jarvis sees it: it acknowledges each command and uploads a lookup's card before the tool reads it. */
-async function connectPhone(world: ParityWorld, commands: Result[]) {
+async function connectPhone(world: ParityWorld, commands: Result[], answer: 'applies' | 'refuses' | 'never' = 'applies') {
   const headers = { authorization: 'Bearer a.b.c' };
   const places = (command: Result) => {
     if (command.ordinal) return [{ name: 'Bike Shed South', address: 'Example Lane 2', travelSeconds: 600 }];
@@ -880,8 +882,13 @@ async function connectPhone(world: ParityWorld, commands: Result[]) {
     if (event !== 'workspace-command') return true;
     const { command } = data as unknown as { command: Result };
     commands.push(command);
+    if (answer === 'never') return true;
     const found = command.operation === 'apple-maps' ? places(command) : undefined;
     queueMicrotask(async () => {
+      if (answer === 'refuses') {
+        world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, false, 'Plain text is not shown as a window.', 'refused');
+        return;
+      }
       world.app.workspaceCommands.acknowledge(parityOwner, phone.sessionId, command.commandId, true, undefined, undefined,
         found && { matches: found.length, spoken: command.speakResult === true,
           ...(command.nearest ? { nearest: true, originSource: 'precise_iphone' as const } : {}) });
@@ -1176,18 +1183,25 @@ interface Said { readonly tool: string; readonly result: unknown; readonly state
 interface Speaker {
   /** Says it and waits for the turn to finish; returns a redelivery of that same request. */
   readonly say: (text: string, turn: number) => Promise<() => Promise<void>>;
+  /** What the Live model was last handed to say. Live stores no line of its own for a refused turn. */
+  readonly told?: () => string;
+  /** The reply text Chat streamed for its last turn. */
+  readonly streamed?: () => string;
   readonly end: () => Promise<void>;
 }
 
 async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
   if (surface === 'chat') {
+    let streamed = '';
     return {
       async say(text) {
         const turn = await world.chat.turn(text);
         expect(turn.status).toBe(200);
+        streamed = turn.events.filter(event => event.name === 'delta').map(event => String(event.data.text)).join('');
         const messageId = latestDan(world).id;
         return async () => { await world.chat.reattach(turn.sessionId, messageId); };
       },
+      streamed: () => streamed,
       end: async () => {},
     };
   }
@@ -1208,6 +1222,10 @@ async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
       const delegation = call.say(text);
       await liveTurn(world, call, turn);
       return async () => { call.redeliver(delegation); };
+    },
+    told: () => {
+      const output = call.outputs().at(-1)?.output;
+      return String(output?.answer ?? output?.message ?? '');
     },
     end: () => call.end(),
   };
@@ -1597,7 +1615,7 @@ function watching(): Domain {
 const pcReads = new Set(['active_window', 'uia_snapshot', 'window_capture', 'clipboard_read', 'browser_tabs', 'browser_snapshot']);
 
 /** Dan's PC from his phone: the production PC, browser and watch tools against the in-process fake PC, with fake Jev and vision models. */
-function pcControl(): Domain {
+function pcControl(): Domain & { pc: FakePc } {
   const desktop = new DesktopPcChannel(10_000);
   const bridge = createPcModule({ desktop, pcActPlanner: createFakePcActPlanner(), pcActVisionModel: fakePcActVisionModel });
   const pc = new FakePc(desktop, { owner: parityOwner });
@@ -1653,6 +1671,7 @@ function pcControl(): Domain {
       } },
   ];
   return {
+    pc,
     options: {
       iphoneVoice: true,
       appOptions: { browserAgent: agent },
@@ -1884,82 +1903,534 @@ describe('the fetch guard around the fake GitHub', () => {
   });
 });
 
-describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
-  const noPhone = 'The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.';
-  type Stream = 'connected' | 'off' | 'off with the progress window skipped' | 'lost as the click runs' | 'no screen at all';
+async function history(world: ParityWorld) {
+  const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+  expect(response.statusCode).toBe(200);
+  return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
+}
 
-  it.each(surfaces.flatMap(surface => (['connected', 'off', 'off with the progress window skipped', 'lost as the click runs', 'no screen at all'] as const)
-    .map(stream => [surface, stream] as const)))('%s, stream %s', { timeout: 120_000 }, async (surface, stream: Stream) => {
-    const domain = pcControl();
-    const runs: string[] = [];
-    let drop = () => {};
-    const world = await createParityWorld({ ...domain.options, ...(surface === 'live' ? { live: true } : {}),
-      onToolRun: tool => { runs.push(tool); if (tool === 'pc_browser_act' && stream === 'lost as the click runs') drop(); } });
-    try {
-      const commands = world.app.workspaceCommands;
-      if (stream !== 'no screen at all') {
-        ensureWorkspaceTab(commands, parityOwner);
-        const phone = await connectPhone(world, []);
-        drop = () => phone.close();
+/** The progress window only reports the task: without a screen for it the PC still does the work once and says what it saw. */
+describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {
+  const streams = ['connected', 'off', 'refusing the window', 'never answering', 'lost as the click runs', 'no screen at all',
+    'off, and the PC is closed', 'lost as the click runs, and the PC drops'] as const;
+  type Stream = typeof streams[number];
+
+  it.each(surfaces.flatMap(surface => streams.map(stream => [surface, stream] as const)))(
+    '%s, stream %s', { timeout: 120_000 }, async (surface, stream: Stream) => {
+      const domain = pcControl();
+      const runs: string[] = [];
+      let drop = () => {};
+      const world = await createParityWorld({ ...domain.options, ...(surface === 'live' ? { live: true } : {}),
+        onToolRun: tool => {
+          runs.push(tool);
+          if (tool === 'pc_browser_act' && stream.startsWith('lost')) drop();
+        } });
+      if (stream === 'lost as the click runs, and the PC drops') {
+        // The PC clicks, then goes away before its receipt arrives.
+        const pc = domain.pc as unknown as { execute(command: string, ...rest: unknown[]): unknown };
+        const execute = pc.execute.bind(domain.pc);
+        pc.execute = (command, ...rest) => {
+          const result = execute(command, ...rest);
+          if (command === 'browser_act') domain.pc.detach();
+          return result;
+        };
       }
-      const voice = await speaker(surface, world);
-      if (stream === 'off' || stream === 'off with the progress window skipped') drop();
-      if (stream === 'off with the progress window skipped') {
-        const execute = commands.execute.bind(commands);
-        vi.spyOn(commands, 'execute').mockImplementation(async (owner, command, signal, options) =>
-          'view' in command && command.view.title === 'Browser task' ? undefined as never : execute(owner, command, signal, options));
-      }
-      let turn = 0;
-      const ask = async (tool: string) => {
-        const action = domain.actions.find(candidate => candidate.tool === tool)!;
+      try {
+        const commands = world.app.workspaceCommands;
+        const onPhone: Result[] = [];
+        const elsewhere: Result[] = [];
+        if (stream !== 'no screen at all') {
+          // Another signed-in screen, which must not receive the window of a request the iPhone made by voice.
+          const other = commands.connect(parityOwner, (event, data) => {
+            if (event !== 'workspace-command') return true;
+            const { command } = data as unknown as { command: Result };
+            elsewhere.push(command);
+            queueMicrotask(() => { commands.acknowledge(parityOwner, other.sessionId, command.commandId, true); });
+            return true;
+          });
+          const phone = await connectPhone(world, onPhone,
+            stream === 'refusing the window' ? 'refuses' : stream === 'never answering' ? 'never' : 'applies');
+          drop = () => phone.close();
+        }
+        const voice = await speaker(surface, world);
+        if (stream === 'off' || stream === 'off, and the PC is closed') drop();
+        if (stream === 'off, and the PC is closed') domain.pc.detach();
+
+        const action = domain.actions.find(candidate => candidate.tool === 'browser_do')!;
         let tools: readonly McpRecord[] = [];
         world.foundry.enqueue(script(action, seen => { tools = [...seen]; }));
-        const redeliver = await voice.say(action.said, turn += 1);
+        const redeliver = await voice.say(action.said, 1);
         const outcome = tools.filter(record => record.tool === 'call_tool').at(-1)!.outcome.body!;
-        const before = { runs: [...runs], writes: domain.writes().length };
+        const ran = [...runs];
+        const written = [...domain.writes()];
         await redeliver();
         await sleep(250);
-        expect({ runs, writes: domain.writes().length }, 'redelivery repeats nothing').toEqual(before);
-        return outcome;
-      };
-      const clicks = () => domain.writes().filter(command => command === 'browser_act').length;
+        expect(runs, 'redelivery runs nothing again').toEqual(ran);
+        expect(domain.writes(), 'redelivery writes nothing again').toEqual(written);
 
-      const outcome = await ask('browser_do');
-      // Typed Chat is not tied to a device: the progress window goes to whichever screen is connected.
-      const tied = surface !== 'chat';
-      if (stream === 'no screen at all' || (stream === 'off' && tied)) {
-        expect(outcome).toMatchObject({ outcome: 'refused',
-          result: { refused: stream === 'no screen at all' ? 'No active signed-in workspace is connected.' : noPhone } });
-        expect(runs).toEqual(['browser_do', 'pc_browser_tabs']);
-        expect(domain.writes(), 'only reads reached the PC').toHaveLength(0);
-        // The PC itself is reachable: the direct tools need no phone screen.
-        await ask('pc_browser_snapshot');
-        expect(await ask('pc_browser_act')).toMatchObject({ outcome: 'ok', result: { acted: true } });
-        expect(clicks()).toBe(1);
-      } else if (stream === 'lost as the click runs' && tied) {
-        expect(outcome).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true,
-          error: `Already ran page actions in the external browser (Chrome), but reading the page failed: ${noPhone} Check the page before repeating.` } });
-        expect(runs.at(-1), 'the task stops before it checks the result').toBe('pc_browser_snapshot');
-        expect(clicks()).toBe(1);
-      } else {
-        expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
-        expect(clicks()).toBe(1);
+        const clicks = domain.pc.commands.filter(sent => sent.command === 'browser_act');
+        let saved: Record<string, unknown>;
+        if (stream === 'off, and the PC is closed') {
+          expect(outcome).toMatchObject({ outcome: 'refused', result: { refused: 'Jarvis is not open on the PC.' } });
+          expect(clicks).toEqual([]);
+          saved = { tool: 'browser_do', outcome: 'refused' };
+        } else if (stream === 'lost as the click runs, and the PC drops') {
+          expect(outcome).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+          expect(clicks).toHaveLength(1);
+          expect(runs.at(-1), 'nothing is read or clicked after the lost receipt').toBe('pc_browser_act');
+          saved = { tool: 'browser_do', outcome: 'error', outcomeUnknown: true };
+        } else {
+          expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed', tabId: 'tab-101' } });
+          expect(clicks).toMatchObject([{ arguments: { tabId: 'tab-101', action: 'click' } }]);
+          expect(runs, 'the result is still checked on the page').toEqual(['browser_do', ...action.inner!]);
+          saved = { tool: 'browser_do', outcome: 'ok' };
+        }
+        expect((await history(world))[0]?.toolCalls).toMatchObject([saved]);
+
+        const progress = (screen: readonly Result[]) => screen.filter(command => command.view?.title === 'Browser task');
+        // Typed Chat is not tied to a device, so without the phone its new window still goes to the connected screen.
+        const onOtherScreen = surface === 'chat' && stream === 'off';
+        expect(progress(elsewhere).length > 0, 'window on another screen').toBe(onOtherScreen);
+        if (stream === 'connected') expect(progress(onPhone).at(-1)?.view.data.content).toContain('Result: Goal independently verified');
+        if (stream === 'refusing the window') expect(progress(onPhone), 'a refused window is not sent again').toHaveLength(1);
+        if (stream === 'never answering') expect(progress(onPhone), 'a stalled window is not sent again').toHaveLength(1);
+        await voice.end();
+      } finally {
+        await world.close();
+        domain.close?.();
       }
-      await voice.end();
+    });
+});
+
+/** Chat adds the PC's account to PI's words; speech says it in their place. */
+describe('a Chrome page this request may not act on', () => {
+  const url = 'https://www.dmi.dk/vejr/';
+  // tab-102 already shows the requested address; the fake PC names the new tab tab-104.
+  const made = 'tab-104';
+  const claim = 'Done, I clicked Search for you.';
+  const open: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Search for the forecast', url } };
+  const ask = (tabId?: string): Call =>
+    ({ tool: 'browser_do', args: { surface: 'chrome', goal: 'Click the search button', ...(tabId ? { tabId } : {}) } });
+  const direct = (tabId: string): readonly Call[] => [
+    { tool: 'pc_browser_snapshot', args: { tabId } },
+    { tool: 'pc_browser_act', args: { tabId, snapshotId: snapshotIdFor('tab', tabId), action: 'click', elementIndex: 2 } },
+  ];
+
+  async function run(
+    surface: Surface, pc: Partial<Pick<FakePc, 'opens' | 'inputNeedsFront' | 'tabs'>>, turns: readonly (readonly Call[])[],
+    onToolRun?: (tool: string, fake: FakePc) => void,
+    also: { module?: BackendModule; google?: NonNullable<WorldOptions['google']>; words?: string } = {},
+  ) {
+    const domain = pcControl();
+    const { tabs, ...switches } = pc;
+    Object.assign(domain.pc, switches);
+    if (tabs) domain.pc.tabs.splice(0, domain.pc.tabs.length, ...tabs);
+    const { module, google: calendar, words = claim } = also;
+    const world = await createParityWorld({ ...domain.options, live: surface === 'live',
+      ...(module ? { modules: store => [...domain.options.modules!(store), module] } : {}),
+      ...(calendar ? { google: calendar } : {}),
+      ...(onToolRun ? { onToolRun: tool => { onToolRun(tool, domain.pc); } } : {}) });
+    const outcomes: Result[] = [];
+    const answers: string[] = [];
+    try {
+      await domain.connect!(world);
+      const client = await speaker(surface, world);
+      for (const [index, turn] of turns.entries()) {
+        const action = { ...turn[0]!, said: `Do step ${index + 1} in Chrome`, then: turn.slice(1) };
+        let tools: readonly McpRecord[] = [];
+        world.foundry.enqueue({ steps: [...script(action, () => {}).steps.slice(0, -1),
+          { say: (seen: readonly McpRecord[]) => { tools = seen; return words; } }] });
+        const replay = await client.say(action.said, index + 1);
+        outcomes.push(...tools.filter(record => record.tool === 'call_tool').slice(-turn.length)
+          .map(record => record.outcome.body as Result));
+        const sent = domain.pc.commands.length;
+        await replay();
+        await sleep(250);
+        expect(domain.pc.commands.length, 'redelivery sends nothing').toBe(sent);
+        answers.push(client.told?.() ?? world.store.messages.filter(message => message.role === 'jarvis').at(-1)!.text);
+        // Chat's stream and its stored History are the same words.
+        if (client.streamed) {
+          expect((await history(world)).find(message => message.text === answers.at(-1))?.role).toBe('jarvis');
+          expect(client.streamed()).toBe(answers.at(-1));
+        }
+      }
+      await client.end();
     } finally {
-      vi.restoreAllMocks();
       await world.close();
       domain.close?.();
     }
+    const inputs = domain.pc.commands.filter(sent => sent.command === 'browser_act' || sent.command === 'uia_act');
+    return { outcomes, answers, inputs, commands: domain.pc.commands.map(sent => sent.command) };
+  }
+
+  const said = (_surface: Surface, answer: string, account: string) => {
+    expect(answer).toContain(account);
+    expect(answer).not.toContain(claim);
+  };
+
+  const unverified = [
+    ['redirected', 'Chrome created a tab, but I could not confirm the requested address'],
+    ['behind', 'Chrome created a tab, but I could not confirm it was in front'],
+    ['unconfirmed', 'Chrome\'s focused tab showed the requested address, but the open was not confirmed'],
+  ] as const;
+
+  it.each(surfaces.flatMap(surface => unverified.map(([opens, account]) => [surface, opens, account] as const)))(
+    '%s: after a %s open nothing is clicked by any route', { timeout: 120_000 }, async (surface, opens, account) => {
+      const { outcomes, answers, inputs, commands } = await run(surface, { opens }, [[
+        open, ask(), ask(made), ask('tab-102'), ...direct(made), ...direct('tab-102'),
+        { tool: 'pc_act', args: { goal: 'Click the Reload button' } },
+      ]]);
+      expect(inputs).toEqual([]);
+      expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect([1, 2, 3, 5, 7].map(at => outcomes[at]!.outcome)).not.toContain('ok');
+      said(surface, answers[0]!, account);
+    });
+
+  it.each(surfaces)('%s: another page Dan names, and his next message, are still served', { timeout: 120_000 }, async surface => {
+    const { inputs, answers } = await run(surface, { opens: 'redirected' }, [[open, ...direct('tab-103')], [...direct(made)]]);
+    expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-103', made]);
+    said(surface, answers[0]!, 'I did not click or type on it.');
+    expect(answers[1]).not.toContain('could not');
+  });
+
+  it.each(surfaces)('%s: repeating a verified open keeps what was verified', { timeout: 120_000 }, async surface => {
+    const { outcomes, answers, inputs, commands } = await run(surface, {}, [[
+      open, open, { tool: 'pc_open', args: { target: 'url', value: url } },
+    ]]);
+    expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+    expect(inputs).toHaveLength(1);
+    expect(outcomes.map(outcome => outcome.outcome)).toEqual(['ok', 'refused', 'refused']);
+    expect(outcomes[1]!.result.refused).toBe('This request already opened and verified that page, so it was not opened again.');
+    expect(answers[0]).toContain(claim);
+    expect(answers[0]).not.toMatch(/not confirmed|could not|may have/iu);
+  });
+
+  const focus = (fake: FakePc, id: string) => { for (const tab of fake.tabs) tab.focused = tab.id === id; };
+  const lostFront = 'That tab is no longer the one in front, so nothing was clicked or typed.';
+
+  it.each(surfaces)('%s: a tab that loses the front before the click is left alone', { timeout: 120_000 }, async surface => {
+    for (const turn of [[ask()], [...direct('tab-101')], [ask('tab-101')]]) {
+      let clicking = 0;
+      const { answers, inputs, outcomes } = await run(surface, {}, [[{ tool: 'pc_browser_tabs', args: {} }, ...turn]],
+        (tool, fake) => { if (tool === 'pc_browser_act') { clicking += 1; focus(fake, 'tab-102'); } });
+      expect(clicking, 'the task does not retry').toBe(1);
+      expect(inputs).toEqual([]);
+      expect(outcomes.at(-1)).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(lostFront) } });
+      said(surface, answers[0]!, lostFront);
+    }
+  });
+
+  it.each(surfaces)('%s: a PC that refuses background input is reported, without focusing or retrying', { timeout: 120_000 }, async surface => {
+    const behind = () => [
+      { id: 'tab-101', title: 'Jarvis – Home', url: 'https://jarvis.example.net/', focused: false,
+        elements: [['button', 'Search', '']] as const },
+      { id: 'tab-102', title: 'DMI', url, focused: false, elements: [['button', 'Search', '']] as const },
+    ];
+    const refused = 'The element or page changed, or Chrome was not in front, so nothing was clicked or typed there.';
+    const { answers, inputs, commands, outcomes } = await run(surface, { inputNeedsFront: true, tabs: behind() }, [[ask('tab-101')]]);
+    expect(inputs).toHaveLength(1);
+    expect(commands).not.toContain('focus_window');
+    expect(outcomes[0]).toMatchObject({ outcome: 'refused', result: { refused } });
+    said(surface, answers[0]!, refused);
+  });
+
+  // Changes what happens as the first page input reaches the PC, or what it answers.
+  const onFirstInput = (input: (send: () => Result, tab: ChromeTab) => Result) => {
+    let wrapped = false;
+    return (_tool: string, fake: FakePc) => {
+      if (wrapped) return;
+      wrapped = true;
+      const pc = fake as unknown as { execute(command: string, args: Result, controlIdentity?: boolean): Result };
+      const execute = pc.execute.bind(fake);
+      let done = false;
+      pc.execute = (command, args, controlIdentity) => {
+        const send = () => execute(command, args, controlIdentity);
+        if (command !== 'browser_act' || done) return send();
+        done = true;
+        return input(send, fake.tabs.find(tab => tab.id === args.tabId)!);
+      };
+    };
+  };
+  const tabOf = (fake: FakePc, id: string) => fake.tabs.find(tab => tab.id === id)!;
+  const landing = new URL('landing', url).href;
+  const visit: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Open dmi.dk/vejr', url } };
+  const openedOnly = 'Opened dmi.dk in Chrome; nothing was clicked or typed there.';
+  const pageLeft = 'The tab no longer shows the page this request opened';
+
+  it.each(surfaces)('%s: a redirected page that comes back and moves again is not clicked on a retry', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const moving = onFirstInput((send, tab) => {
+      // The page moves on as the click arrives, so the PC refuses it as stale.
+      Object.assign(tab, { url: landing, focused: false });
+      try { return send(); } finally { tab.focused = true; }
+    });
+    const { inputs, outcomes } = await run(surface, { opens: 'redirected', inputNeedsFront: true },
+      [[open, ask(made), ask(made)]], (tool, fake) => {
+        if (tool !== 'browser_do' || ++asked !== 2) return;
+        tabOf(fake, made).url = url;
+        moving(tool, fake);
+      });
+    expect(inputs).toHaveLength(1);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('was not in front') } });
+    expect(outcomes[2]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('is not verified') } });
+  });
+
+  it.each(surfaces)('%s: a verified page that moved to another port is left alone', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const { inputs, outcomes, answers } = await run(surface, {}, [[visit, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://www.dmi.dk:444/vejr/';
+    });
+    expect(inputs).toEqual([]);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(pageLeft) } });
+    said(surface, answers[0]!, pageLeft);
+  });
+
+  it.each(['http://www.dmi.dk/vejr/', 'https://dmi.dk/vejr/', 'https://www.dmi.dk/vejr/?day=2', 'https://www.dmi.dk/vejr'])(
+    'the address a verified open asked for is matched exactly, so %s is refused', { timeout: 120_000 }, async moved => {
+      let asked = 0;
+      const { inputs } = await run('chat', {}, [[visit, ask(made)]], (tool, fake) => {
+        if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = moved;
+      });
+      expect(inputs).toEqual([]);
+    });
+
+  it.each(surfaces)('%s: a click that led nowhere does not carry over to a later page', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const { inputs, outcomes, answers } = await run(surface, {}, [[open, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://other.example/';
+    });
+    expect(inputs).toHaveLength(1);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(pageLeft) } });
+    said(surface, answers[0]!, pageLeft);
+    said(surface, answers[0]!, 'Chrome confirmed the click on dmi.dk.');
+  });
+
+  it.each(surfaces)('%s: a scroll does not carry over to another page', { timeout: 120_000 }, async surface => {
+    const scroll: Call = { tool: 'pc_browser_act', args: { tabId: made, snapshotId: snapshotIdFor('tab', made),
+      action: 'scroll', elementIndex: 0, direction: 'down' } };
+    let asked = 0;
+    const { inputs } = await run(surface, {}, [[visit, direct(made)[0]!, scroll, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://other.example/';
+    });
+    expect(inputs.map(sent => sent.arguments.action)).toEqual(['scroll']);
+  });
+
+  // Extension 1.1.3 makes the tab and then fails, so the PC names no tab. GitHub stays in front throughout.
+  const gitHubStaysInFront = (change?: (fake: FakePc) => void) => {
+    let wrapped = false;
+    return (_tool: string, fake: FakePc) => {
+      if (wrapped) return;
+      wrapped = true;
+      focus(fake, 'tab-103');
+      const pc = fake as unknown as { execute(command: string, args: Result, controlIdentity?: boolean): Result };
+      const execute = pc.execute.bind(fake);
+      pc.execute = (command, args, controlIdentity) => {
+        try {
+          return execute(command, args, controlIdentity);
+        } finally {
+          if (command === 'open_url') { focus(fake, 'tab-103'); change?.(fake); }
+        }
+      };
+    };
+  };
+  const tabList: Call = { tool: 'pc_browser_tabs', args: {} };
+
+  it.each(surfaces)('%s: a tab read before a failed open, still the same, can be used', { timeout: 120_000 }, async surface => {
+    for (const before of [tabList, direct('tab-103')[0]!]) {
+      const { inputs } = await run(surface, { opens: 'unconfirmed' }, [[before, open, ...direct('tab-103')]], gitHubStaysInFront());
+      expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-103']);
+    }
+  });
+
+  it.each(surfaces)('%s: a tab that may be the failed open\'s is left alone', { timeout: 120_000 }, async surface => {
+    // A new tab missing from the earlier list, and a listed tab that no longer shows what it did.
+    const cases = [
+      { call: made, change: (fake: FakePc) => { Object.assign(tabOf(fake, made), { url: 'https://elsewhere.example/', focused: false }); } },
+      { call: 'tab-103', change: (fake: FakePc) => { tabOf(fake, 'tab-103').url = 'https://elsewhere.example/'; } },
+    ];
+    for (const { call, change } of cases) {
+      const { inputs } = await run(surface, { opens: 'unconfirmed' }, [[tabList, open, ...direct(call)]], gitHubStaysInFront(change));
+      expect(inputs).toEqual([]);
+    }
+  });
+
+  it.each(surfaces)('%s: the page its own click led to can still be used', { timeout: 120_000 }, async surface => {
+    const { inputs, outcomes, answers } = await run(surface, {}, [[open, ask(made)]], onFirstInput((send, tab) => {
+      const receipt = send();
+      tab.url = landing;
+      return receipt;
+    }));
+    expect(inputs).toHaveLength(2);
+    expect(outcomes[1]).toMatchObject({ outcome: 'ok' });
+    expect(answers[0]).toContain(claim);
+  });
+
+  it.each(surfaces)('%s: a receipt for another action leaves the click unconfirmed and sends no more', { timeout: 120_000 }, async surface => {
+    const { inputs, answers } = await run(surface, {},
+      [[ask(), ask(), ...direct('tab-101'), { tool: 'pc_act', args: { goal: 'Click the Reload button' } }]],
+      onFirstInput(send => ({ ...send(), action: 'wait' })));
+    expect(inputs).toHaveLength(1);
+    said(surface, answers[0]!, 'Jarvis may have clicked on jarvis.example.net; Chrome did not confirm it.');
+  });
+
+  it.each(surfaces)('%s: an open with nothing else done is never reported as a click', { timeout: 120_000 }, async surface => {
+    const direct_ = { tool: 'pc_open', args: { target: 'url', value: url } };
+    for (const turn of [[visit, visit, direct_], [direct_, direct_], [tabList, visit, visit]]) {
+      const { inputs, answers, commands } = await run(surface, {}, [turn]);
+      expect(inputs).toEqual([]);
+      expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+      said(surface, answers[0]!, openedOnly);
+    }
+  });
+
+  it.each(surfaces)('%s: what another tool found is kept beside the open', { timeout: 120_000 }, async surface => {
+    for (const found of ['pc_clipboard_read', 'pc_active_window']) {
+      const { answers, outcomes } = await run(surface, {}, [[visit, { tool: found, args: {} }]]);
+      expect(outcomes[1], found).toMatchObject({ outcome: 'ok' });
+      expect(answers[0]).toContain(claim);
+      expect(answers[0]).toContain(openedOnly);
+    }
+  });
+
+  // The PC answers that one command with its general failure.
+  const failing = (command: string) => (tool: string, fake: FakePc) => { fake.mode = tool === command ? 'failing' : 'healthy'; };
+  const activeWindow: Call = { tool: 'pc_active_window', args: {} };
+
+  it.each(surfaces)('%s: a failed check brings back no claimed click', { timeout: 120_000 }, async surface => {
+    for (const [pc, turn, account] of [
+      [{ opens: 'unconfirmed' }, [activeWindow, open], 'When I checked, Chrome\'s focused tab showed the requested address'],
+      [{}, [activeWindow, visit, visit], openedOnly],
+    ] as const) {
+      const { outcomes, inputs, answers } = await run(surface, pc, [turn], failing('pc_active_window'));
+      expect(outcomes[0]).toMatchObject({ outcome: 'error' });
+      expect(inputs).toEqual([]);
+      said(surface, answers[0]!, account);
+      expect(answers[0]).not.toContain('could not complete');
+    }
+  });
+
+  it.each(surfaces)('%s: another action that failed is told with the open, not a claimed click', { timeout: 120_000 }, async surface => {
+    const { outcomes, answers } = await run(surface, {}, [[{ tool: 'pc_close', args: { app: 'paint' } }, visit]]);
+    expect(outcomes[0]).toMatchObject({ outcome: 'refused' });
+    said(surface, answers[0]!, openedOnly);
+    expect(answers[0]).toContain('No open window of that app was found; nothing was closed.');
+  });
+
+  it.each(surfaces)('%s: each outcome is said beside an open the PC could not confirm', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const other: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Click the search button', url: 'https://example.org/find' } };
+    const { inputs, answers } = await run(surface, { opens: 'unconfirmed' }, [[open, other, ...direct('tab-103')]],
+      (tool, fake) => { if (tool === 'browser_do' && ++asked === 2) fake.opens = 'front'; });
+    expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-105', 'tab-103']);
+    said(surface, answers[0]!, 'dmi.dk: When I checked');
+    said(surface, answers[0]!, 'Chrome confirmed the click on example.org.');
+    expect(answers[0]).toContain('Chrome confirmed the click on github.com.');
+    expect(answers[0]).not.toContain('Nothing was clicked or typed and');
+  });
+
+  // A web search answers normally even when its provider fails, with the status `unavailable`.
+  const webSearch = (answers: boolean) => createWebSearchModule({
+    provider: { search: async () => {
+      if (!answers) throw new Error('provider down');
+      return { hits: [{ title: 'DMI', url: 'https://www.dmi.dk/', snippet: 'Rain in Aarhus' }], credits: 1 };
+    } },
+    store: createMemoryWebSearchStore(), monthlyCreditCap: 10,
+  });
+  const search: Call = { tool: 'search_web', args: { query: 'weather in Aarhus' } };
+
+  it.each(surfaces)('%s: a search that found nothing brings back no claimed click', { timeout: 120_000 }, async surface => {
+    const { outcomes, inputs, answers, commands } = await run(surface, { opens: 'unconfirmed' }, [[search, open]],
+      undefined, { module: webSearch(false) });
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'unavailable' } });
+    expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+    expect(inputs).toEqual([]);
+    said(surface, answers[0]!, 'When I checked, Chrome\'s focused tab showed the requested address');
+    expect(answers[0]).not.toContain('Nothing was searched');
+  });
+
+  it.each(surfaces)('%s: a search that found something is kept beside the open', { timeout: 120_000 }, async surface => {
+    const found = 'DMI says rain in Aarhus today.';
+    const { outcomes, answers } = await run(surface, { opens: 'unconfirmed' }, [[search, open]],
+      undefined, { module: webSearch(true), words: found });
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'ok' } });
+    expect(answers[0]).toMatch(new RegExp(`^${found}\\n\\nWhen I checked`, 'u'));
+  });
+
+  // Google answers each event read with the given event under the id asked for, and refuses every write.
+  const googleCalendar = (event?: Record<string, unknown>): NonNullable<WorldOptions['google']> => async (_api, path, method) => {
+    if (method !== 'GET') throw new GoogleApiError('forbidden');
+    const id = /\/events\/([^/?]+)(?:\?|$)/u.exec(path)?.[1];
+    return event && id ? { ...event, id: decodeURIComponent(id) } : { items: [] };
+  };
+
+  it.each(surfaces)('%s: travel Dan removed is told in the calendar\'s own words', { timeout: 120_000 }, async surface => {
+    const travel: Call = { tool: 'calendar_add_travel_buffer', args: { legKey: 'dentist', summary: 'Travel to dentist',
+      startDateTime: '2026-11-24T13:42:00+01:00', endDateTime: '2026-11-24T14:00:00+01:00' } };
+    const { outcomes, answers } = await run(surface, {}, [[travel, visit]], undefined,
+      { google: googleCalendar({ id: 'removed', status: 'cancelled', summary: 'Travel to dentist' }) });
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'conflict', detail: expect.stringContaining('say nothing') } });
+    said(surface, answers[0]!, openedOnly);
+    expect(answers[0]).toContain('The calendar change was not made because of a conflict. Nothing was changed.');
+    expect(answers[0]).not.toMatch(/say nothing|Leave it removed/u);
+  });
+
+  it.each(surfaces)('%s: a batch where nothing was booked keeps which bookings were tried, once', { timeout: 120_000 }, async surface => {
+    const batch: Call = { tool: 'calendar_create_events', args: { events: [
+      { subject: 'Meeting with Mette', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' },
+      { subject: 'Training', startDateTime: '2026-11-24T17:30:00+01:00', endDateTime: '2026-11-24T18:30:00+01:00' },
+    ] } };
+    const { outcomes, answers } = await run(surface, {}, [[batch, visit]], undefined, { google: googleCalendar() });
+    expect(outcomes[0]).toMatchObject({ outcome: 'error', result: { status: 'partial', items: [
+      { summary: expect.stringContaining('Meeting with Mette'), status: 'failed' },
+      { summary: expect.stringContaining('Training'), status: 'not_attempted' },
+    ] } });
+    // The server writes an incomplete batch out item by item; each booking and count is said once, beside the open.
+    said(surface, answers[0]!, openedOnly);
+    for (const tally of [/events confirmed/gu, /\b1 failed\b/gu, /\b1 not attempted\b/gu]) {
+      expect(answers[0]!.match(tally), tally.source).toHaveLength(1);
+    }
+    expect(answers[0]).toContain('1 failed (Meeting with Mette). 1 not attempted (Training).');
+  });
+
+  it('leaves the front tab alone when a failed open may have made it, whatever it shows', { timeout: 120_000 }, async () => {
+    const { inputs } = await run('chat', { opens: 'unconfirmed' }, [[open, ...direct(made)]], (tool, fake) => {
+      if (tool === 'pc_browser_snapshot') tabOf(fake, made).url = 'https://elsewhere.example/';
+    });
+    expect(inputs).toEqual([]);
   });
 });
 
 describe('action receipts in History', () => {
-  async function history(world: ParityWorld) {
-    const response = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
-    expect(response.statusCode).toBe(200);
-    return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
-  }
+
+  it.each(surfaces)('keeps a background Chrome open unverified in %s through replay', async surface => {
+    const domain = pcControl();
+    const world = await createParityWorld({
+      ...domain.options, live: surface === 'live',
+      onToolRun: tool => {
+        if (tool === 'pc_browser_tabs') domain.pc.tabs.forEach(tab => { tab.focused = false; });
+      },
+    });
+    try {
+      await domain.connect!(world);
+      const client = await speaker(surface, world);
+      const action = { ...domain.actions.find(a => a.tool === 'browser_do')!,
+        said: 'Search in Chrome for the forecast', args: { surface: 'chrome', goal: 'Search for the forecast', url: 'https://www.dmi.dk/vejr/' } };
+      let tools: readonly McpRecord[] = [];
+      world.foundry.enqueue(script(action, seen => { tools = seen; }));
+      const replay = await client.say(action.said, 1);
+      expect(tools.at(-1)?.outcome.body).toMatchObject({ outcome: 'error',
+        result: { outcomeUnknown: true, error: expect.stringContaining('Chrome created a tab') } });
+      await replay();
+      await client.end();
+      expect(domain.writes()).toEqual(['open_url']);
+      expect((await history(world))[0]?.toolCalls).toMatchObject([{ tool: 'browser_do', outcome: 'error', outcomeUnknown: true }]);
+      expect(world.store.toolCalls.map(call => call.result)).toEqual([{ redacted: true, outcomeUnknown: true }]);
+    } finally {
+      await world.close();
+      domain.close?.();
+    }
+  });
 
   it.each(surfaces)('keeps an unconfirmed %s send private and distinct from a definite failure through replay', async surface => {
     const action = mail().actions[0]!;

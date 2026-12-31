@@ -8,13 +8,16 @@ import {
 import { BriefingEvidence, containsIdentifier } from './briefing-evidence.js';
 import { homeFindings, type HomeFinding } from './findings.js';
 import {
-  homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth, type HomeHealthFact,
+  homeHealthComponent, homeHealthComponents, homeHealthFacts, homeHealthPermitted, homeHealthRefPrefix, type HomeHealth,
+  type HomeHealthComponent, type HomeHealthFact,
 } from './health.js';
 import { homeInstructionForModel } from './instructions.js';
 import { hasCredentialMarker } from '../core/memory-policy.js';
-import { retainsObservedText, type PiSituationService, type PiSituationView } from '../pi/situation.js';
+import { sharedRead } from '../core/shared-read.js';
+import { retainsObservedText, type PiSituationService, type PiSituationView, type SituationMark } from '../pi/situation.js';
 import { copiesSubject, normalizeEvidence } from '../proactive/evidence-policy.js';
 import { findingAllowed, hasTravelEvidence, proactiveEvidenceSourcesAllowed, suggestionScopeWord } from '../proactive/policy.js';
+import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { dayKey, localTimeLabel } from '../proactive/time.js';
 import { findingCategories, type FindingCategory, type ProactiveSettings, type SourceId } from '../proactive/types.js';
 
@@ -32,7 +35,15 @@ const stagedBatch = z.strictObject({ items: z.array(z.unknown()).max(20) });
 type Draft = z.infer<typeof draft>;
 type Entry = Pick<Draft, 'refIds' | 'scope' | 'category'> & {
   item: HomeBriefingItem; stamps: string[]; urgent?: true; found?: HomeFinding[];
+  /** When the Health figures it rests on were read, and what each rested on apart from its goal. */
+  readAt?: number;
+  cores?: Cores;
 };
+type Cores = Partial<Record<HomeHealthComponent, string>>;
+/** What a read settled about one part of a Health answer, as the stamps a card holds, and when that read started. */
+type Answer = { at: number; stamps: string[] };
+/** By part, and under `<part>:core` what a figure still rested on while only its goal could not be read. */
+type Answers = Partial<Record<HomeHealthComponent | `${HomeHealthComponent}:core`, Answer>>;
 /** What Dan saw, removed or marked wrong, kept after its card has gone so a later assessment still learns from it. */
 type CardResponse = Pick<Draft, 'scope' | 'category'> & {
   id: string; ref: string; headline: string; vote: 'down' | 'dismissed' | 'seen';
@@ -53,6 +64,8 @@ type Document = {
   entries: Entry[];
   /** Versions a publication or a vote replaced. A follow-up or read of the card Dan chose still lands while it is still true. */
   replaced?: Entry[];
+  /** The newest answer any publication has known for each part. A card a newer one no longer supports stays retired. */
+  answers?: Answers;
   dismissed: { copy: string; evidence: string }[];
   responses?: CardResponse[];
   /** Versions Dan has read (words and evidence), so changed copy or evidence returns as unread. */
@@ -63,7 +76,8 @@ type Document = {
   closed?: 'dismissed';
 };
 export interface BriefingStore {
-  read(signal?: AbortSignal): Promise<{ revision: string; state: Document } | null>;
+  /** `mark` is the `situationMark` of what the cards are judged against, read after the row. */
+  read(signal?: AbortSignal): Promise<{ revision: string; state: Document; mark: SituationMark } | null>;
   save(expected: string | null, state: Document, signal?: AbortSignal): Promise<boolean>;
 }
 export type HomePublication = 'published' | 'superseded' | 'skipped' | 'unavailable';
@@ -98,17 +112,31 @@ type Options = {
   /** About me, so a change in who Dan is counts as new context. */
   aboutMe?(): Promise<string>;
   now(): Date;
-  /** Today's figures from the Health service. A failure or a slow answer leaves health out and keeps the rest of Home. */
-  health?(signal: AbortSignal): Promise<HomeHealth | null>;
+  /**
+   * Today's figures from the Health service; `changes` asks for the weekly changes too. A failure or a slow answer leaves
+   * health out and keeps the rest of Home.
+   */
+  health?(signal: AbortSignal, needs: { readonly changes: boolean }): Promise<HomeHealth | null>;
   /** Called after a manual request is saved so the Home scheduler can act at once. It must not throw or block. */
   onRequested?(): void;
   /** True while a look made only for Home runs; another wake is then not invited to write it a second time. */
   invitationHeld?(): boolean;
+  /** Reports a feed read that was slow or failed, with how long each part took and never what it read. */
+  log?(fields: Record<string, unknown>): void;
 };
+
+const slowReadMs = 2_000;
+type ReadStage = 'settings' | 'briefing' | 'situation' | 'health';
+type ReadTrace = { readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>> };
 
 const minute = 60_000;
 const maxAge = 24 * 60 * minute;
 export const unavailableBriefing: HomeBriefing = { state: 'unavailable', generatedAt: null, items: [] };
+// Stands in when the feed has no card left to judge. Without a state, nothing checked against it passes.
+const unreadView: PiSituationView = {
+  state: null, revision: 0, hash: null, policyRevision: '', staleSources: [], missingSources: [], disabledSources: [],
+  freshSources: [], asOf: null, updatedAt: null, lastActivation: null, mark: { settings: '', refs: {} },
+};
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 // A stored item keeps its figures while they move a little, so it says when they were right. The mark is display only.
 const asOfMark = / As of \d{2}:\d{2}\.$/u;
@@ -118,7 +146,33 @@ const dated = (body: string, at: Date) => {
   return /\d/u.test(body) && next.length <= 400 ? next : body;
 };
 const copyKey = (item: HomeBriefingItem) => digest(normalizeEvidence(item.headline + ' ' + unmarked(item.body)));
-const citesHealth = (entry: Entry) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
+const citesHealth = (entry: Pick<Entry, 'refIds'>) => entry.refIds.some(id => id.startsWith(homeHealthRefPrefix));
+const figureStamps = (figures: readonly HomeHealthFact[]) =>
+  [...new Set(figures.flatMap(f => [digest([f.refId, f.text]), digest([f.refId, f.material])]))];
+function newestAnswers(...known: (Answers | undefined)[]): Answers {
+  const newest: Answers = {};
+  for (const answers of known) {
+    for (const [key, answer] of Object.entries(answers ?? {}) as [keyof Answers, Answer][]) {
+      if (!newest[key] || answer.at > newest[key].at) newest[key] = answer;
+    }
+  }
+  return newest;
+}
+// Settings decide what may be remembered, so they are applied to answers read under earlier ones too.
+const permittedAnswers = (answers: Answers, settings: ProactiveSettings) => Object.fromEntries(Object.entries(answers)
+  .filter(([key]) => homeHealthPermitted(settings, key.replace(':core', '') as HomeHealthComponent))) as Answers;
+const citedCores = (refIds: readonly string[], cores: Cores): Cores => Object.fromEntries(refIds.flatMap(id => {
+  const core = id.startsWith(homeHealthRefPrefix) ? cores[homeHealthComponent(id)] : undefined;
+  return core ? [[homeHealthComponent(id), core]] : [];
+}));
+// An answer newer than a card's evidence that no longer supports one of its figures confirms that evidence is gone.
+const retired = (entry: Entry, known: Answers) => entry.refIds.some((id, i) => {
+  if (!id.startsWith(homeHealthRefPrefix)) return false;
+  const part = homeHealthComponent(id);
+  const gone = (answer: Answer | undefined, stamp: string | undefined) =>
+    !!answer && !!stamp && answer.at > (entry.readAt ?? 0) && !answer.stamps.includes(stamp);
+  return gone(known[part], entry.stamps[i]) || gone(known[`${part}:core`], entry.cores?.[part]);
+});
 const financialDetail = /(?:\p{Sc}\s*\d|\d[\d.,]*\s*(?:\p{Sc}|dkk|usd|eur|kr\b)|\b(?:dkk|usd|eur|kr)\s*\d)/iu;
 const privateCopy = /https?:\/\/|<[^>]+>|\*\*|`|\[[^\]]+\]\(|\S+@\S+\.\S+|^(?:from|subject|fra|emne):/iu;
 
@@ -317,10 +371,12 @@ function refUsable(view: PiSituationView, settings: ProactiveSettings, ref: NonN
 
 // Only refs retained by the situation authority and seen in this activation are eligible, plus health figures and the web and
 // X results the look found itself. Reobserving identical material keeps votes. Changes to attached facts, watches or follow-ups
-// retire the copy. `kept` holds a published card's stamps while the Health service cannot be read.
+// retire the copy. `kept` holds a published card's stamps and the parts of today's Health answer no read could settle, each
+// with what it still rests on where only its goal is missing.
 function stampsFor(
   view: PiSituationView, settings: ProactiveSettings, entry: Omit<Entry, 'stamps'>, at: number,
-  health: ReadonlyMap<string, HomeHealthFact>, kept?: readonly string[],
+  health: ReadonlyMap<string, HomeHealthFact>,
+  kept?: { readonly stamps: readonly string[]; readonly unread: ReadonlyMap<HomeHealthComponent, string | undefined> },
 ) {
   const { item, category, scope, refIds } = entry;
   const found = new Map(entry.found?.map(f => [f.refId, f]));
@@ -348,18 +404,21 @@ function stampsFor(
       (!sources.includes('weather') || !sources.includes('calendar') || !settings.categories.weather)) return;
   if (sources.includes('travel') && !settings.categories.travel) return;
   for (const [index, id] of refIds.entries()) {
+    // A part no read settled is not changed evidence: the published figure stays while its sources may be used. An unreadable
+    // goal excuses only itself, so what the figure otherwise rests on must still hold.
+    const part = homeHealthComponent(id);
+    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`) && kept.unread.has(part)) {
+      const core = kept.unread.get(part);
+      if ((core && entry.cores?.[part] && core !== entry.cores[part]) || !homeHealthPermitted(settings, part)) return;
+      stamps.push(kept.stamps[index]!);
+      continue;
+    }
     const figure = health.get(id);
     if (figure) {
       if (glance.some(value => /\d/u.test(value))) return;
       // Numbers without room for their "as of" mark must not outlive the exact figure.
       const undated = /\d/u.test(item.body) && !asOfMark.test(item.body);
       stamps.push(digest([id, undated ? figure.text : figure.material]));
-      continue;
-    }
-    // A failed Health read is not changed evidence: today's published figure stays while Health may still be used.
-    if (kept && id.startsWith(`${homeHealthRefPrefix}${dayKey(new Date(at))}:`)) {
-      if (!homeHealthPermitted(settings)) return;
-      stamps.push(kept[index]!);
       continue;
     }
     const finding = found.get(id);
@@ -391,42 +450,141 @@ async function boundedRead<T>(signal: AbortSignal, read: () => Promise<T>): Prom
   finally { signal.removeEventListener('abort', stop); }
 }
 
+// Every dependency answers by the caller's deadline, whether or not it honours the signal. A failed part stays pending.
+async function step<T>(trace: ReadTrace | undefined, stage: ReadStage, signal: AbortSignal, read: () => Promise<T>) {
+  if (!trace) return boundedRead(signal, read);
+  const started = performance.now();
+  trace.pending.add(stage);
+  const result = await boundedRead(signal, read);
+  trace.pending.delete(stage);
+  trace.ms[`${stage}Ms`] = Math.round(performance.now() - started);
+  return result;
+}
+
+// Whether a view judges the stored cards, current and replaced, as the authority read with their row would.
+const sameAuthority = ({ entries, replaced = [] }: Document, row: SituationMark, view: SituationMark) =>
+  row.settings === view.settings && [...entries, ...replaced].every(entry => entry.refIds.every(id => row.refs[id] === view.refs[id]));
+
 export function createHomeBriefing(options: Options) {
   const { store, now } = options;
-  /** Null when the Health service could not be read, which is not the same as having no figures. */
-  async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number) {
-    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) return [];
+  // Orders Health reads, strictly forward even within one millisecond.
+  let lastRead = 0;
+  const readOrder = () => lastRead = Math.max(now().getTime(), lastRead + 1);
+  /**
+   * Null when the Health service could not be read, which is not the same as having no figures. `unread` names the parts an
+   * answer could not settle, an unreadable goal or a weekly comparison asked for and not given; `answered` names the
+   * permitted parts it did settle, figure or none.
+   */
+  async function readHealth(settings: ProactiveSettings, signal: AbortSignal, limitMs: number, changes: boolean) {
+    if (!options.health || (!settings.sources.health && !settings.sources.nutrition)) {
+      return { facts: [], unread: [], answered: [], cores: {} as Cores };
+    }
     try {
       const bounded = AbortSignal.any([signal, AbortSignal.timeout(limitMs)]);
-      return homeHealthFacts(await boundedRead(bounded, () => options.health!(bounded)), dayKey(now()), settings);
+      const figures = await boundedRead(bounded, () => options.health!(bounded, { changes }));
+      const today = dayKey(now());
+      const compared = changes && Array.isArray(figures?.changes);
+      const unread = [...figures?.unavailable ?? [],
+        ...homeHealthComponents.filter(part => changes && !compared && part.startsWith('week:'))];
+      return {
+        facts: homeHealthFacts(figures, today, settings), unread,
+        answered: figures?.date !== today ? [] : homeHealthComponents.filter(part => homeHealthPermitted(settings, part) &&
+          !unread.includes(part) && (compared || !part.startsWith('week:'))),
+        cores: Object.fromEntries(Object.entries(figures?.cores ?? {}).map(([part, core]) => [part, digest(core)])) as Cores,
+      };
     } catch {
       signal.throwIfAborted();
       return null;
     }
   }
-  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000) {
-    const settings = await options.settings(signal);
-    if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
-    const [row, view] = await Promise.all([store.read(signal), activation ?? options.situation.read(signal)]);
-    signal.throwIfAborted();
+  /**
+   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one. When
+   * the row's authority differs for a record a card cites, they were read across a change and both are read again.
+   */
+  async function feedAndSituation(signal: AbortSignal, activation?: PiSituationView, feed?: ReadTrace) {
+    for (let attempt = 1; ; attempt++) {
+      const settings = await step(feed, 'settings', signal, () => options.settings(signal));
+      if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
+      // Whatever is still running when this attempt settles is cancelled, whichever side failed.
+      const settled = new AbortController();
+      const reading = AbortSignal.any([signal, settled.signal]);
+      const dropped = new AbortController();
+      const judging = AbortSignal.any([reading, dropped.signal]);
+      const stored = step(feed, 'briefing', reading, () => store.read(reading));
+      const situation = activation ? Promise.resolve(activation)
+        : step(feed, 'situation', judging, () => options.situation.read(judging, settings));
+      // The feed may turn out not to need the situation, so an early failure waits until that is known.
+      situation.catch(() => {});
+      // With no stored card left to show, the feed neither waits for the situation nor fails with it.
+      const needed = !feed ? situation : stored.then(row => {
+        if (row?.state.entries.some(entry => Date.parse(entry.item.expiresAt) > now().getTime() && !suppressed(row.state, entry))) {
+          return situation;
+        }
+        dropped.abort();
+        feed.pending.delete('situation');
+        return unreadView;
+      });
+      const [row, view] = await Promise.all([stored, needed]).finally(() => settled.abort());
+      signal.throwIfAborted();
+      // A view the caller read for its own wake stays as it is, and an unread one judges nothing.
+      if (activation || !row || view === unreadView || sameAuthority(row.state, row.mark, view.mark)) {
+        return { settings, row, view };
+      }
+      if (attempt === 3) throw new Error('briefing_contention');
+    }
+  }
+  /** Only the GET feed read passes `feed`, to time its stages: it judges stored cards and nothing else. */
+  async function snapshot(signal: AbortSignal, activation?: PiSituationView, healthMs = 3_000, feed?: ReadTrace) {
+    const read = await feedAndSituation(signal, activation, feed);
+    if (!read) return;
+    const { settings, row, view } = read;
     const state: Document = row?.state ?? { generatedAt: null, pending: false, requestedAt: 0, entries: [], dismissed: [] };
     const at = now().getTime();
-    // Read only when something needs it: a stored item that cites a figure, or an assessment about to be made.
+    // Read only when something needs it: a live item that cites today's figures, or an assessment about to be made.
+    const todayFigures = `${homeHealthRefPrefix}${dayKey(new Date(at))}:`;
+    const citesToday = (entry: Entry) => Date.parse(entry.item.expiresAt) > at && !suppressed(state, entry) &&
+      entry.refIds.some(id => id.startsWith(todayFigures));
+    const citesChange = (entries: readonly Entry[]) =>
+      entries.some(entry => entry.refIds.some(id => id.startsWith(`${todayFigures}change-`)));
     const health = new Map<string, HomeHealthFact>();
-    let healthRead = false;
-    let healthFailed = false;
-    const loadHealth = async () => {
-      if (!healthRead) {
-        const figures = await readHealth(settings, signal, healthMs);
-        healthFailed = figures === null;
-        for (const figure of figures ?? []) health.set(figure.refId, figure);
+    let healthRead: 'day' | 'all' | undefined;
+    // Parts of today's Health answer no successful read settled, with what each still rests on where only its goal is missing.
+    let unread = new Map<HomeHealthComponent, string | undefined>();
+    const known = { at: 0, answers: {} as Answers, cores: {} as Cores };
+    const loadHealth = async (changes = true) => {
+      if (!healthRead || (changes && healthRead === 'day')) {
+        const at = readOrder();
+        const read = await step(feed, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
+        if (read) {
+          // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
+          health.clear();
+          for (const figure of read.facts) health.set(figure.refId, figure);
+          unread = new Map(read.unread.map(part => [part, read.cores[part]]));
+          known.at = at;
+          known.cores = read.cores;
+          for (const part of read.answered) {
+            const figures = read.facts.filter(figure => homeHealthComponent(figure.refId) === part);
+            known.answers[part] = { at, stamps: figureStamps(figures) };
+          }
+          // Remembered too, so a change in what a figure rests on retires its card even while its goal cannot be read.
+          for (const [part, core] of unread) {
+            if (core && homeHealthPermitted(settings, part)) known.answers[`${part}:core`] = { at, stamps: [core] };
+          }
+        } else {
+          // A failed reread keeps what the day read settled, including the figures it no longer gave.
+          const lost = known.at ? homeHealthComponents.filter(part => part.startsWith('week:')) : homeHealthComponents;
+          lost.forEach(part => unread.set(part, unread.get(part)));
+        }
+        healthRead = changes ? 'all' : 'day';
       }
-      healthRead = true;
       return [...health.values()];
     };
-    if (state.entries.some(citesHealth)) await loadHealth();
+    const citing = state.entries.filter(citesToday);
+    if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
-      const stamps = stampsFor(view, settings, entry, at, health, healthFailed ? entry.stamps : undefined);
+      // Judged at the time of use: a Health read or a wait can outlast a card.
+      const stamps = stampsFor(view, settings, entry, now().getTime(), health,
+        unread.size ? { stamps: entry.stamps, unread } : undefined);
       return stamps && stamps.every((value, i) => value === entry.stamps[i]) &&
         !suppressed(state, entry);
     };
@@ -440,20 +598,36 @@ export function createHomeBriefing(options: Options) {
       const named = (entry: Entry) => entry.item.id === id && entry.item.revision === revision;
       const shown = entries.find(named);
       const earlier = shown ? undefined : state.replaced?.find(named);
-      if (earlier && citesHealth(earlier)) await loadHealth();
+      if (earlier && citesToday(earlier)) await loadHealth(citesChange([earlier]));
       return shown ?? (earlier && valid(earlier) ? earlier : undefined);
     };
-    return { current, state, entries, settings, valid, find, view, health, loadHealth, save: (next: Document) => {
+    return { current, state, entries, settings, valid, find, view, health, known, loadHealth, save: (next: Document) => {
       signal.throwIfAborted();
       return store.save(row?.revision ?? null, fitted(next), signal);
     } };
   }
+  // One GET read for everyone asking at once: the feed and which of its cards were read, from the same moment.
+  const feedRead = sharedRead(async signal => {
+    const trace: ReadTrace = { pending: new Set(), ms: {} };
+    const started = performance.now();
+    const report = (outcome: 'slow' | 'failed' | 'timeout') => options.log?.({ outcome,
+      durationMs: Math.round(performance.now() - started), ...trace.ms,
+      ...(trace.pending.size ? { stage: [...trace.pending].join('+') } : {}) });
+    try {
+      const snap = await snapshot(signal, undefined, 3_000, trace);
+      if (performance.now() - started >= slowReadMs) report('slow');
+      return snap && { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
+    } catch (error) {
+      report(signal.aborted ? 'timeout' : 'failed');
+      throw error;
+    }
+  }, 1_000);
   async function read(signal: AbortSignal, includeSeen = false): Promise<HomeBriefingWithSeen> {
-    const snap = await snapshot(signal);
-    if (!snap) return unavailableBriefing;
-    if (!includeSeen) return snap.current;
-    const seen = new Set(snap.entries.filter(entry => isSeen(snap.state, entry)).map(entry => entry.item.id));
-    return { ...snap.current, items: snap.current.items.map(item => ({ ...item, seen: seen.has(item.id) })) };
+    const result = await feedRead(signal);
+    if (!result) return unavailableBriefing;
+    if (!includeSeen) return result.current;
+    const seen = new Set(result.seen);
+    return { ...result.current, items: result.current.items.map(item => ({ ...item, seen: seen.has(item.id) })) };
   }
   // The records a selected card rests on, rechecked now, so "tell me more" or "yes, do that" can find the exact one.
   function groundingOf(snap: NonNullable<Awaited<ReturnType<typeof snapshot>>>, entry: Entry): BriefingGrounding[] {
@@ -599,7 +773,8 @@ export function createHomeBriefing(options: Options) {
       };
       const stamps = stampsFor(view, settings, data, at.getTime(), snap.health);
       if (!stamps) return;
-      const entry = { ...data, stamps };
+      const entry = { ...data, stamps,
+        ...(citesHealth(data) ? { readAt: snap.known.at, cores: citedCores(data.refIds, snap.known.cores) } : {}) };
       return suppressed(state, entry) || accepted.some(e => sameCard(e, entry)) ? undefined : entry;
     }
     return {
@@ -631,6 +806,8 @@ export function createHomeBriefing(options: Options) {
         const cards = slots.flatMap(slot => slot.entry ?? []);
         // Nothing usable in a non-empty reply keeps the feed as it is, as at staging.
         if (slots.length && !cards.length) return 'skipped';
+        // Answers from every attempt, so a retry whose read fails does not forget what an earlier one read.
+        let heard: Answers = {};
         for (let attempt = 0; attempt < 4; attempt++) {
           if (publicationSignal.aborted) return 'skipped';
           const latest = await boundedRead(publicationSignal, async () => {
@@ -643,11 +820,17 @@ export function createHomeBriefing(options: Options) {
           });
           if (publicationSignal.aborted) return 'skipped';
           if (!latest || (staged.length && latest.state.contentId !== state.contentId)) return 'superseded';
+          // The newest answers this publication knows: the stored ones, its plan's and those of its attempts.
+          heard = newestAnswers(heard, latest.known.answers);
+          const answers = newestAnswers(latest.state.answers, snap.known.answers, heard);
+          // Judged again after every read, so a card that expired or lost its figure meanwhile is not carried over.
+          const usable = (entry: Entry) => latest.valid(entry) && !retired(entry, answers);
           // A card removed or changed while the model worked drops out alone. None left means the reply is outdated.
-          if (cards.length && !cards.some(latest.valid)) return 'superseded';
+          if (cards.length && !cards.some(usable)) return 'superseded';
+          const shown = latest.entries.filter(usable);
           const replacements = slots.map(({ entry }) => {
-            if (!entry || !latest.valid(entry)) return undefined;
-            const prior = latest.entries.find(e => identity(e) === identity(entry));
+            if (!entry || !usable(entry)) return undefined;
+            const prior = shown.find(e => identity(e) === identity(entry));
             if (!prior) return entry;
             const same = prior.item.headline === entry.item.headline && unmarked(prior.item.body) === unmarked(entry.item.body) &&
               digest(prior.item.highlights) === digest(entry.item.highlights);
@@ -658,10 +841,17 @@ export function createHomeBriefing(options: Options) {
           const fresh = replacements.flatMap(entry => entry ?? []);
           // A failed replacement keeps the current card for its subject, in the same place in the ranking, unless that card
           // quotes what was read since.
-          const ranked = slots.flatMap(({ ref }, i) => replacements[i] ?? latest.entries.filter(old => old.refIds[0] === ref &&
+          const ranked = slots.flatMap(({ ref }, i) => replacements[i] ?? shown.filter(old => old.refIds[0] === ref &&
             !quoted(old) && !fresh.some(e => e.item.id === old.item.id || e.refIds[0] === ref || sameCard(e, old))));
           // An empty assessment keeps whatever is still valid at this moment, at its original expiry and with its feedback.
-          const entries = !slots.length ? latest.entries : [...new Set(ranked)].slice(0, 7);
+          const entries = !slots.length ? shown : [...new Set(ranked)].slice(0, 7);
+          // All of this was judged under the attempt's settings, so judge it again if they changed, and write nothing blind.
+          const finalSettings = await boundedRead(publicationSignal, () => options.settings(publicationSignal)).catch(error => {
+            if (publicationSignal.aborted) return null;
+            throw error;
+          });
+          if (publicationSignal.aborted || !finalSettings) return 'skipped';
+          if (proactiveSettingsRevision(finalSettings) !== proactiveSettingsRevision(latest.settings)) continue;
           try {
             const kept: Document = { ...latest.state };
             delete kept.closed;
@@ -672,10 +862,13 @@ export function createHomeBriefing(options: Options) {
             const passed = latest.state.assessmentId !== state.assessmentId;
             const versions = new Set(entries.map(e => e.item.revision));
             const replaced = [...(latest.state.replaced ?? []), ...latest.state.entries]
-              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime())
+              .filter(e => !versions.has(e.item.revision) && Date.parse(e.item.expiresAt) > now().getTime() && !retired(e, answers))
               .slice(-replacedHistory);
-            if (await latest.save({ ...kept, entries, replaced, assessmentId, generatedAt, basis: passed ? latest.state.basis! : basis,
-              ...(staged.length ? { contentId: assessmentId } : {}),
+            // Answers read under earlier settings are newly remembered only where these still permit; stored ones stay.
+            const remembered = newestAnswers(latest.state.answers,
+              permittedAnswers(newestAnswers(snap.known.answers, heard), finalSettings));
+            if (await latest.save({ ...kept, entries, replaced, answers: remembered, assessmentId, generatedAt,
+              basis: passed ? latest.state.basis! : basis, ...(staged.length ? { contentId: assessmentId } : {}),
               pending: latest.state.pending && latest.state.requestedAt !== state.requestedAt })) return 'published';
           } catch (error) {
             // Cancellation or a lost acknowledgement may race a committed CAS. Never retry an ambiguous write.
@@ -701,7 +894,7 @@ export function createHomeBriefing(options: Options) {
     const settings = await options.settings(signal);
     if (!settings || !Object.values(settings.sources).some(Boolean)) return { kind: 'skip', reason: 'unavailable' };
     if (settings.paused) return { kind: 'skip', reason: 'paused' };
-    const view = await options.situation.read(signal);
+    const view = await options.situation.read(signal, settings);
     const snap = await snapshot(signal, view);
     if (!snap) return { kind: 'skip', reason: 'unavailable' };
     const { state } = snap;
@@ -774,12 +967,12 @@ export function createHomeBriefing(options: Options) {
   /** Read-only state for the status endpoint. Never calls a model. */
   async function inspect(signal: AbortSignal): Promise<BriefingInspection> {
     const settings = await options.settings(signal);
-    const at = now().getTime();
     const row = await store.read(signal);
     const state = row?.state;
     const blocked = !settings || !Object.values(settings.sources).some(Boolean) ? 'unavailable' as const
       : settings.paused ? 'paused' as const : undefined;
     const snap = blocked ? undefined : await snapshot(signal);
+    const at = now().getTime();
     const live = snap ? snap.entries.length : (state?.entries.filter(e => Date.parse(e.item.expiresAt) > at).length ?? 0);
     const assessment = !state || state.generatedAt === null ? 'never' as const
       : live ? 'ready' as const

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GoogleApiError } from './api-client.js';
-import { createMailSync, freshState, type MailSyncOptions } from './mail-sync-engine.js';
+import { createMailSync, draftsRead, freshState, type MailSyncOptions } from './mail-sync-engine.js';
 import { memoryMailSyncStore } from './mail-sync-memory.js';
 import { fakeGmail } from './mail-sync-testkit.js';
 import { digest } from './mail-session.js';
@@ -99,6 +99,69 @@ describe('mail sync engine', () => {
     expect(feed.reset).toBe(false);
     expect([...feed.changed].sort()).toEqual(['brandnew', 't0001', 't0002']);
     expect(feed.removed).toEqual(['t0003']);
+  });
+
+  it('still re-reads the draft list by polling after a batch that failed once a draft was stored', async () => {
+    const { gmail, store, sync, settle, clock } = setup();
+    gmail.draft('s:-1234567890123456789', 'd1');
+    await sync.ensure(account);
+    await settle();
+    const saved = gmail.draft('s:-1234567890123456789', 'd1', { text: 'Saved on another device' });
+    gmail.send('t2');
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (path.startsWith('/threads/t2')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    clock.now += 6000;
+    expect(await sync.run(account)).toBe('wait');
+    expect(draftsRead((await store.state(account))!)).toBe(false);
+    gmail.call.mockImplementation(original);
+    clock.now += 60_000;
+    await settle();
+    expect((await store.drafts(account, 10)).items).toMatchObject([{ messageId: saved.id }]);
+  });
+
+  it('reads the drafts again after a full refresh pruned mail Gmail still has, also when a restart interrupted it', async () => {
+    const { gmail, store, sync, build, settle, clock } = setup();
+    gmail.draft('s:-1234567890123456789', 'd-old');
+    gmail.fill(99);
+    gmail.draft('s:1234567890123456789', 'd-new');
+    await sync.ensure(account);
+    await settle();
+    let cut = false;
+    const original = gmail.call.getMockImplementation()!;
+    gmail.call.mockImplementation(async (path, options) => {
+      if (!cut && path.startsWith('/threads?') && path.includes('pageToken=')) { cut = true; gmail.discard('s:1234567890123456789'); }
+      // Only the repair after pruning reads the skipped thread again, and it fails here.
+      if (cut && path.startsWith('/threads/d-old')) throw new GoogleApiError('unavailable');
+      return original(path, options);
+    });
+    expect(await sync.run(account, { scope: 'full', force: true })).toBe('wait');
+    expect(await store.thread(account, 'd-old')).toBeUndefined();
+    expect(draftsRead((await store.state(account))!)).toBe(false);
+    gmail.call.mockImplementation(original);
+    sync.stop();
+    clock.now += 60_000;
+    await settle(build());
+    expect((await store.drafts(account, 10)).items.map(t => t.draftId)).toEqual(['s:-1234567890123456789']);
+    expect(await store.state(account)).toMatchObject({ recovering: false, historyComplete: true });
+    expect(draftsRead((await store.state(account))!)).toBe(true);
+  });
+
+  it('reads the draft list again for a mirror synced before drafts were reconciled, by polling after a restart', async () => {
+    const { gmail, store, sync, build, settle, clock } = setup();
+    gmail.draft('d1', 't1');
+    gmail.draft('s:-1234567890123456789', 't2');
+    await sync.ensure(account);
+    await settle();
+    const { streams } = (await store.state(account))!;
+    await store.patch(account, { streams: { ...streams, drafts: { pageToken: null, done: true, count: 0 } } });
+    await store.replaceDrafts(account, []);
+    sync.stop();
+    clock.now += 60_000;
+    await settle(build());
+    expect((await store.drafts(account, 10)).items).toHaveLength(2);
   });
 
   it('answers a read with one history call and no thread reads when nothing changed', async () => {
