@@ -53,6 +53,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The system paused the camera (a call, another app); the preview holds its last frame.
     private(set) var isCameraInterrupted = false
     private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    /// The zoom choices of the Realtime camera and what it frames; nil while there is none.
+    private(set) var cameraFraming: CameraFraming?
+    @ObservationIgnored private var videoZoomOrigin = 1.0
     private(set) var isTorchOn = false
     private(set) var cameraPermissionDenied = false
     private var screenInspections: [String: Task<Void, Never>] = [:]
@@ -75,7 +78,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var assistantCaption: String { captions.assistant }
     var captionEntries: [VoiceCaptionEntry] { captions.entries }
     private(set) var errorMessage: String?
-    private(set) var camera: VoiceCameraCapture?
+    private(set) var camera: VoiceCameraCapture? {
+        didSet { cameraFraming = camera?.framing }
+    }
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
@@ -1393,18 +1398,43 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let target: AVCaptureDevice.Position = camera.position == .back ? .front : .back
         guard VoiceCameraCapture.hasCamera(position: target) else { return }
         do {
-            try camera.select(position: target, lens: .wide)
+            try camera.select(position: target)
             cameraPosition = camera.position
+            cameraFraming = camera.framing
             isTorchOn = false
         } catch {
             cameraUnavailable = true
         }
     }
 
-    /// After the camera screen shared this camera: it may have switched lens or side, which turns the light off.
+    /// The zoom choices of the video being shared, in either kind of call.
+    var videoFraming: CameraFraming? { callModel == .live ? live.cameraFraming : cameraFraming }
+
+    /// Changes what both the preview and Jarvis see, in the running call.
+    func setVideoZoom(_ zoom: Double) {
+        if callModel == .live {
+            live.setCameraZoom(zoom)
+        } else {
+            camera?.setZoom(zoom)
+            cameraFraming = camera?.framing
+        }
+    }
+
+    func pinchVideo(scale: CGFloat, began: Bool) {
+        if began { videoZoomOrigin = videoFraming?.zoom ?? 1 }
+        setVideoZoom(videoZoomOrigin * Double(scale))
+    }
+
+    /// Focuses the Realtime camera at a point in its own space; a Live call's preview focuses its own.
+    func focusVideo(atDevicePoint point: CGPoint) -> Bool {
+        callModel != .live && camera?.focus(atDevicePoint: point) == true
+    }
+
+    /// After the camera screen shared this camera: it may have switched zoom or side, which turns the light off.
     func refreshCameraPosition() {
         guard let camera else { return }
         cameraPosition = camera.position
+        cameraFraming = camera.framing
         isTorchOn = camera.isTorchLit
     }
 

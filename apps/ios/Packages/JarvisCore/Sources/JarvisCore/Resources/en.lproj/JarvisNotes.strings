@@ -219,7 +219,9 @@
 "voice.cameraFlashAuto" = "Auto";
 "voice.cameraFlashOn" = "On";
 "voice.cameraFlashOff" = "Off";
-"voice.cameraLens" = "Lens";
+"voice.cameraZoom" = "Zoom";
+"voice.cameraLensZoom" = "%@ times, lens";
+"voice.cameraCropZoom" = "%@ times, cropped";
 "voice.videoLive" = "Live";
 "voice.videoOn" = "Camera on";
 "voice.videoPaused" = "Camera paused";
