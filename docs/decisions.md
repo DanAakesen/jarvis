@@ -23,6 +23,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Reuse unchanged note sections during indexing ([#3015](https://github.com/DanAakesen/jarvis/pull/3015))
+
+Editing one section used to repeat embedding work for the whole note. Reuse an embedding when the indexed note revision, deployment and full section input match. Preserve completed work when the save deadline expires. Make the latest text searchable and let sync fill gaps. When reusing earlier vectors, check the indexed revision before replacing it.
+
+An offline edit of one section in a ten-section note needed one request instead of ten. The review also reproduced duplicate work when a webhook arrives during embedding and a temporary stale index on a slow save without reused vectors. [Track both cases](https://github.com/DanAakesen/jarvis/issues/2845) alongside the native vector check and actual spending.
+
+### 2027-01-01 · Keep Google Drive available through calendar planning ([#3010](https://github.com/DanAakesen/jarvis/pull/3010))
+
+Copying the Google client into the calendar alert planner dropped optional methods. Bind supported file transfer and Gmail session methods to the original client before copying them. Only Calendar writes trigger replanning, including writes with an uncertain result. OAuth scopes and background access remain unchanged.
+
+Offline checks covered spreadsheet search and reading, attachment filing and the shared Chat and Voice path. [Deploy 1339](https://github.com/DanAakesen/jarvis/actions/runs/53054392244) passed readiness. The owner's consent and a real file read remain unverified.
+
 ### 2026-12-31 · Carry earlier Outreach corrections into each decision ([#3001](https://github.com/DanAakesen/jarvis/pull/3001))
 
 A newer, unrelated rating could displace repeated corrections. Scheduled and event-driven checks now read up to 1,000 recent rated messages, counting each message once and preferring its Outreach rating and note over a duplicate Chat vote. Match subjects before senders. Within 2,400 UTF-8 bytes, reserve space for repeated corrections and contrasting examples. Jarvis still judges new evidence. Source priorities, spending limits and direct server alerts are unchanged.
