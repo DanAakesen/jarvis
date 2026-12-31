@@ -45,7 +45,7 @@ struct JarvisProactiveArea: View {
     }
 
     /// The Log tab holds three lists; one at a time keeps Outreach one tap away instead of under every finding.
-    private enum LogSection: String, Hashable {
+    fileprivate enum LogSection: String, Hashable {
         case findings
         case outreach
         case inbox
@@ -56,7 +56,19 @@ struct JarvisProactiveArea: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisOwnerControls) private var owner
 
-    @State private var filter: JarvisProactiveFilter = .all
+    @MainActor @Observable
+    final class Memory {
+        var filter = JarvisProactiveFilter.all
+        fileprivate var section = LogSection.findings
+        var showAllRuns = false
+        var expandedID: String?
+        let scroll = JarvisPageScroll()
+    }
+    @Bindable var memory: Memory = Memory()
+    private var filter: JarvisProactiveFilter {
+        get { memory.filter }
+        nonmutating set { memory.filter = newValue }
+    }
     @State private var status: JarvisInsightsLoad<JarvisProactiveStatus> = .loading
     @State private var statusRefreshFailure: JarvisInsightsFailure?
     @State private var openItems: [JarvisProactiveItem] = []
@@ -68,9 +80,15 @@ struct JarvisProactiveArea: View {
     @State private var runsLoaded = false
     @State private var handledRetry = 0
     @State private var runsFailure: JarvisInsightsFailure?
-    @State private var showAllRuns = false
+    private var showAllRuns: Bool {
+        get { memory.showAllRuns }
+        nonmutating set { memory.showAllRuns = newValue }
+    }
 
-    @State private var expandedID: String?
+    private var expandedID: String? {
+        get { memory.expandedID }
+        nonmutating set { memory.expandedID = newValue }
+    }
     @State private var busyIDs: Set<String> = []
     /// Findings whose last thumb save failed without an answer: id to "useful". The same tap sends again even when the
     /// finding already shows that thumb, so a missing mirror onto its message is repaired.
@@ -88,7 +106,7 @@ struct JarvisProactiveArea: View {
     @State private var wakesToken = 0
     @State private var inboxRefreshToken = 0
     @State private var showsXWatches = false
-    @State private var logSection: LogSection = .findings
+    private var logSection: LogSection { memory.section }
     @State private var inboxSearch = ""
     @State private var isInboxSearchOpen = false
 
@@ -189,6 +207,8 @@ struct JarvisProactiveArea: View {
                     .jarvisPadding(.bottom, .large)
                 }
                 .accessibilityIdentifier("proactive.scroll")
+                .jarvisRememberScroll(memory.scroll, key: "\(selectedTab.rawValue):\(logSection.rawValue)",
+                                      ready: loadedStatus != nil || itemsLoaded)
                 .refreshable {
                     await handleRefreshTap()
                 }
@@ -259,7 +279,7 @@ struct JarvisProactiveArea: View {
                     tint: filter != .all ? design.palette.accentInk : nil,
                     value: filter.title(language: language)
                 ) {
-                    Picker(text(.statusFilterLabel), selection: $filter) {
+                    Picker(text(.statusFilterLabel), selection: $memory.filter) {
                         ForEach(JarvisProactiveFilter.allCases) { option in
                             Text(option.title(language: language)).tag(option)
                         }
@@ -411,7 +431,7 @@ struct JarvisProactiveArea: View {
                     JarvisTabItem(tag: LogSection.outreach, title: "Outreach"),
                     JarvisTabItem(tag: LogSection.inbox, title: "Inbox"),
                 ],
-                selection: $logSection
+                    selection: $memory.section
             )
             switch logSection {
             case .findings:
@@ -1082,7 +1102,10 @@ struct JarvisProactiveArea: View {
             case .failed(let error, let cached):
                 settingsModel.noteExternalAccessError(error)
                 let failure = JarvisInsightsFailure(error)
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    status = .failed(failure)
+                    statusRefreshFailure = nil
+                } else if let cached {
                     status = .loaded(cached)
                     statusRefreshFailure = failure
                 } else if last != nil {
@@ -1111,7 +1134,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    openItems = []
+                    openItemsLoaded = false
+                } else if let cached {
                     openItems = cached
                     openItemsLoaded = true
                 }
@@ -1136,7 +1162,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    allItems = []
+                    allItemsLoaded = false
+                } else if let cached {
                     allItems = cached
                     allItemsLoaded = true
                 }
@@ -1159,7 +1188,10 @@ struct JarvisProactiveArea: View {
             case .refreshing:
                 break
             case .failed(let error, let cached):
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    runs = []
+                    runsLoaded = false
+                } else if let cached {
                     runs = cached
                     runsLoaded = true
                 }

@@ -31,6 +31,10 @@ final class JarvisTasksController: ObservableObject {
     @Published var errorText: String?
     /// A create ended without a clear answer: the task may exist, so Add stays off until the owner starts again.
     @Published private(set) var createUnconfirmed = false
+    /// Keep the unsent card beside its write state so a return cannot repeat an uncertain add.
+    @Published var draft: JarvisTaskDraft?
+    @Published var openID: String?
+    let scroll = JarvisPageScroll()
 
     private enum Kind { case complete, delete }
 
@@ -47,7 +51,7 @@ final class JarvisTasksController: ObservableObject {
     private var pending: [String: Pending] = [:]
     private var sequence = 0
     private var toastTimer: Task<Void, Never>?
-    private var isCreating = false
+    @Published private(set) var isCreating = false
 
     /// After an edit the task has a new version until the list reloads; writing again before that would conflict.
     func isLocked(_ task: VaultTask) -> Bool {

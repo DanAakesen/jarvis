@@ -109,6 +109,14 @@ public struct JarvisHealthQuery: Encodable, Sendable {
         self.lastPerExercise = lastPerExercise
     }
 
+    /// Full dashboard and widget histories use up to five pages. A different page size can
+    /// return a different history. Keep the existing key for the standard 500-row read.
+    public var historyScope: String {
+        let scope = ["read", source.rawValue, startDate ?? "-", endDate ?? "-", metric ?? "-"].joined(separator: ":")
+        guard let limit, limit != 500 else { return scope }
+        return "\(scope):\(limit)"
+    }
+
     func page(after cursor: JSONValue?) throws -> JarvisHealthQuery {
         try JarvisHealthQuery(
             source: source,
@@ -199,6 +207,7 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     public let hours: Double?
     /// The read failed and the server was never read before, which is not the same as no goal set.
     public let isUnavailable: Bool
+    private var withdrawn = false
 
     public init(hours: Double?, isUnavailable: Bool = false) {
         self.hours = JarvisSleepGoal.valid(hours)
@@ -210,16 +219,18 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     public static func read(
         _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false
     ) async -> JarvisSharedSleepGoal? {
-        var read = await repository.resolve(cacheOnly: cacheOnly, force: !cacheOnly)
-        if read.superseded { read = await repository.resolve(force: true) }
+        var read = await repository.resolve(cacheOnly: cacheOnly, revalidate: !cacheOnly)
+        if read.superseded { read = await repository.resolve() }
         guard !read.superseded, read.value != nil || read.error != nil else { return nil }
-        return .init(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
+        var answer = Self(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
+        if let error = read.error { answer.withdrawn = JarvisReadFailure.withdrawsValue(error) }
+        return answer
     }
 
     /// What to show after another read: no answer changes nothing, and a failure never replaces an answer.
     public static func updated(_ shown: JarvisSharedSleepGoal?, with read: JarvisSharedSleepGoal?) -> JarvisSharedSleepGoal? {
         guard let read else { return shown }
-        if read.isUnavailable, let shown, !shown.isUnavailable { return shown }
+        if read.isUnavailable, !read.withdrawn, let shown, !shown.isUnavailable { return shown }
         return read
     }
 

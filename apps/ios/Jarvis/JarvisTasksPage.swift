@@ -29,10 +29,17 @@ struct JarvisTasksPage: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisShell) private var shell
-    @StateObject private var controller = JarvisTasksController()
-    @State private var openID: String?
-    @State private var draft: JarvisTaskDraft?
-    @State private var isCreating = false
+    @ObservedObject var controller: JarvisTasksController
+    let onLeave: () -> Void
+    private var openID: String? {
+        get { controller.openID }
+        nonmutating set { controller.openID = newValue }
+    }
+    private var draft: JarvisTaskDraft? {
+        get { controller.draft }
+        nonmutating set { controller.draft = newValue }
+    }
+    private var isCreating: Bool { controller.isCreating }
     @State private var openSwipe: JarvisOpenSwipeRow?
     @State private var leftAt: Date?
     @State private var editingGroceries = false
@@ -114,6 +121,7 @@ struct JarvisTasksPage: View {
                     .environment(\.jarvisOpenSwipeRow, $openSwipe)
                 }
                 .jarvisDockArea()
+                .jarvisRememberScroll(controller.scroll, key: scope.rawValue, ready: list != nil)
                 .overlay(alignment: .bottom) {
                     if showsFloating { floating }
                 }
@@ -137,7 +145,11 @@ struct JarvisTasksPage: View {
                 )
             }
         }
-        .onChange(of: list?.items.map(\.id) ?? []) { _, ids in controller.prune(keeping: Set(ids)) }
+        .onChange(of: list?.items.map(\.id), initial: true) { _, ids in
+            guard let ids else { return }
+            controller.prune(keeping: Set(ids))
+            if let id = openID, !ids.contains(id) { openID = nil }
+        }
         .onChange(of: scenePhase) { _, phase in
             // A complete or delete that is still waiting for its Undo is sent before the app can be closed.
             if phase == .background {
@@ -156,7 +168,10 @@ struct JarvisTasksPage: View {
                 Task { await onRevalidate(nil) }
             }
         }
-        .onDisappear { controller.flushPending() }
+        .onDisappear {
+            onLeave()
+            controller.flushPending()
+        }
         .task {
             await JarvisGroceryCoordinator.shared.reload()
             await JarvisGroceryCoordinator.shared.resume()
@@ -426,13 +441,11 @@ struct JarvisTasksPage: View {
         // Return on an empty or too short title leaves the card and its keyboard bar as they are.
         guard !isCreating, value.isValid(today: today), !controller.createUnconfirmed else { return }
         let result = value.resolved(today: today)
-        isCreating = true
         Task {
             let created = await controller.create(
                 text: result.title, scope: result.scope, due: result.due, time: result.time,
                 priority: result.priority == .normal ? nil : result.priority, context
             )
-            isCreating = false
             if created { cancelDraft() }
         }
     }

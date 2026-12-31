@@ -61,7 +61,7 @@ extension JarvisNotesArea {
                 }
                 Button { sheet = .reorderTaskPins } label: { Label(copy[.reorderPins], systemImage: "arrow.up.arrow.down") }
                     .disabled(taskPinItems.count < 2)
-                Picker(copy.scope, selection: $taskScope) {
+                Picker(copy.scope, selection: $memory.taskScope) {
                     Text(copy[.allTasks]).tag(JarvisTaskScopeFilter.all)
                     Text(copy.work).tag(JarvisTaskScopeFilter.work)
                     Text(copy.personal).tag(JarvisTaskScopeFilter.personal)

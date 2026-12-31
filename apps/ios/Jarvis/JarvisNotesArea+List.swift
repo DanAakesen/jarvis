@@ -95,6 +95,7 @@ extension JarvisNotesArea {
                     : CGFloat(NoteSpace.s6)
             )
         }
+        .jarvisRememberScroll(memory.scroll, key: selectedFolder, ready: graph != nil || directoryNotes[selectedFolder] != nil)
         .refreshable { await loadSelectedTab(force: true) }
         .task(id: "\(selectedFolder)|\(graph == nil && failedReads.contains(.graph))") { await loadFallbackDirectories() }
         .accessibilityIdentifier("notes.scroll")
