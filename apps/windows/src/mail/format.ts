@@ -263,53 +263,54 @@ const ending = /(?:(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*)\s*|@[^<>\s]*>\s
 const addresses = /<[^<>]*>|\S+@\S+/g;
 // The person's own words: outside an address an attribution never says "I", "we" or "my", nor "jeg" or "vi".
 const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(addresses, ""));
-// Besides names and addresses, an attribution holds only its date, time and connecting words.
-const headerWord = new RegExp(`^(?:${weekday}|${month}|\\d+(?:[.:/-]\\d+)*(?:st|nd|rd|th|am|pm)?|am|pm|at|kl|d|the|of|on|den|wrote|skrev|via|from|behalf|på|vegne|af|von|van|der|de|da|di|del|la|le|du|el|al|bin|og|and|y)$|^[dl]['’]`, "iu");
-
-/** Whether every word could stand in an attribution, as the words of a sentence cannot. A lower-case name is known by its address. */
-function headerWords(words: string) {
-  const parts = words.replace(/<[^<>]*@[^<>]*>/g, " @ ").split(/\s+/).map(part => part.replace(/^[^\p{L}\p{N}@]+|[^\p{L}\p{N}@]+$/gu, "")).filter(Boolean);
-  return parts.every((part, i) => !/\p{L}/u.test(part) || part.includes("@") || /^[\p{Lu}\p{Lo}]/u.test(part) || headerWord.test(part) || !!parts[i + 1]?.includes("@"));
-}
-/** A whole attribution: "On …"/"Den …" ending in its verb or address, or any opening followed only by what an attribution holds. */
-const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words) && (/^(?:On|Den)\s/.test(words) || headerWords(words));
+/** A whole attribution on one line. One that opens with its date, without "On"/"Den", also holds a time or an address. */
+const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words) && (/^(?:On|Den)\s/.test(words) || /\d[.:]\d\d|@[^<>\s]*>/.test(words));
 // Another shape of attribution counts only directly above a marked quote.
 const introduces = (words: string) => ending.test(words) && !ownVoice(words);
+// Any line that reads like an attribution: its words are never replaced.
+const attributionLike = (words: string) => /(?:\bwrote\b|\bskrev\b|@[^<>\s]*>).*:$/u.test(words) && !ownVoice(words);
 // A full stop after a year, a time or a whole weekday or month ends a sentence, not a wrapped line of an attribution.
 const sentenceEnd = /(?:\d{4}|\d[.:]\d\d|dag|day|januar|februar|marts|april|maj|juni|juli|august|september|oktober|november|december|january|february|march|may|june|july|october)\.$/i;
+// A full stop that is not a name's initial, a title or an abbreviation such as "a.m." may end the person's own sentence.
+const finished = (words: string) => /[.!?]$/.test(words) && !/(?:\s\p{Lu}\p{Ll}{0,3}|\p{L}\.\p{L})\.$/u.test(words);
+// Where a mail app breaks an attribution off: at its verb, "<", a comma, a name after a comma or its time.
+const brokenOff = /\bskrev\b|[<,]$|,\s*\p{Lu}[\p{L}'’.-]*(?:\s+\p{Lu}[\p{L}'’.-]*)*$|\d[.:]\d\d(?:\s*[APap]\.?[Mm]\.?)?$/u;
 
-/** A line among replaced words that reads like an attribution, so the person can check that it was not the original's. */
-export const attributionIn = (text: string) => text.split("\n").map(line => line.trim()).find(introduces) ?? "";
-
-/** The line an attribution starting on line `from` ends on, or -1. A long one may wrap twice. */
+/**
+ * The line an attribution starting on line `from` ends on, or null. A long one may wrap twice. `doubtful` says that a line in it
+ * could also start the original by itself, below words of the person's own.
+ */
 function attributionEnd(lines: Line[], from: number) {
   let { words } = lines[from]!;
-  if (attributes(words)) return from;
-  if (!opening.test(words)) return -1;
+  if (attributes(words)) return { to: from, doubtful: false };
+  if (!opening.test(words)) return null;
+  let doubtful = false;
   for (let to = from + 1; to <= from + 2; to++) {
-    const next = lines[to];
+    const next = lines[to], above = lines[to - 1]?.words ?? "";
     // A line opening with "On"/"Den", or with a date below words that already hold one, starts an attribution of its own.
-    if (!next || next.gap || sentenceEnd.test(lines[to - 1]!.words) || opening.test(next.words) && (/^(?:On|Den)\s/.test(next.words) || wholeDate.test(words))) break;
+    if (!next || next.gap || sentenceEnd.test(above) || opening.test(next.words) && (/^(?:On|Den)\s/.test(next.words) || wholeDate.test(words))) break;
+    doubtful ||= /^\p{Lu}/u.test(next.words) && (finished(above) || ending.test(next.words) && !brokenOff.test(above));
     words += " " + next.words;
-    // Lines are one attribution only when every word of them could stand in one, so a sentence above is never drawn in.
-    if (ending.test(words) && headerWords(words) && !ownVoice(words)) return to;
+    if (ending.test(words) && !ownVoice(words)) return { to, doubtful };
   }
-  return -1;
+  return null;
 }
 
 /**
  * The line the original conversation starts on, or -1: the first sign of it, so none of it is ever cut off. `quoted` is the first
- * line marked as quoted. `guessed` says that an attribution joined from wrapped lines, or with unmarked words under it, shows where it starts.
+ * line marked as quoted. `guessed` says that an attribution joined from wrapped lines, or with unmarked words under it, shows where
+ * it starts. `doubt` holds the line that leaves the start unclear.
  */
 function quoteStart(lines: Line[], quoted: number) {
   for (let from = 0; from < (quoted < 0 ? lines.length : quoted); from++) {
     const { words } = lines[from]!;
-    if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(lines[from + 1]?.words ?? ""))) return { from, guessed: false };
-    const to = attributionEnd(lines, from);
-    if (to >= 0) return { from, guessed: to > from || to + 1 !== quoted };
-    if (from === quoted - 1 && introduces(words)) return { from, guessed: false };
+    if (forwardMark.test(words) || (/^(?:From|Fra):/.test(words) && /^(?:Sent|Sendt|Date|Dato):/.test(lines[from + 1]?.words ?? ""))) return { from, guessed: false, doubt: "" };
+    const found = attributionEnd(lines, from);
+    if (found) return { from, guessed: found.to > from || found.to + 1 !== quoted, doubt: found.doubtful ? lines[found.to]!.words : "" };
+    if (from === quoted - 1 && introduces(words)) return { from, guessed: false, doubt: "" };
+    if (attributionLike(words)) return { from, guessed: true, doubt: words };
   }
-  return { from: quoted, guessed: false };
+  return { from: quoted, guessed: false, doubt: "" };
 }
 
 /** Where the original conversation starts in plain text, attribution included, or -1. */
@@ -322,17 +323,17 @@ export function originalIn(text: string) {
     gap = !words;
     at += raw.length + 1;
   }
-  const { from, guessed } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">")));
-  return { at: lines[from]?.at ?? -1, guessed };
+  const { from, guessed, doubt } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">")));
+  return { at: lines[from]?.at ?? -1, guessed, doubt };
 }
 export const quoteAt = (text: string) => originalIn(text).at;
 
 /** Where the original conversation starts in a draft's HTML, attribution included, or -1. */
 export function originalInHtml(html: string) {
   const { lines } = reading(html), block = html.search(/<blockquote\b/i);
-  const { from, guessed } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">") || (block >= 0 && l.at >= block)));
+  const { from, guessed, doubt } = quoteStart(lines, lines.findIndex(l => l.words.startsWith(">") || (block >= 0 && l.at >= block)));
   const line = lines[from];
-  return { at: !line ? block : block < 0 ? line.at : Math.min(line.at, block), guessed };
+  return { at: !line ? block : block < 0 ? line.at : Math.min(line.at, block), guessed, doubt };
 }
 export const quoteAtHtml = (html: string) => originalInHtml(html).at;
 

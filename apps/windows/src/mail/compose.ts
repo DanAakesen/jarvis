@@ -1,4 +1,4 @@
-import { attributionIn, htmlFrom, htmlToText, originalIn, originalInHtml, spellOutLinks, textToHtml } from "./format.ts";
+import { htmlFrom, htmlToText, originalIn, originalInHtml, spellOutLinks, textToHtml } from "./format.ts";
 import { proposeShorter, type ShortenProposal } from "./shorten.ts";
 import { MailError, draftGone, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
 import type { Sends, Submitted } from "./sends.ts";
@@ -390,28 +390,28 @@ export function createComposer(options: {
       const clean = state.alternative;
       const existing = state.fields.text;
       const html = state.fields.html;
-      rewound = before;
+      const rich = html ? originalInHtml(html) : null, plain = originalIn(existing);
+      const found = rich && rich.at >= 0 ? rich : plain;
+      // Where the original starts is unclear: nothing changes, so none of it is lost and none of the person's words stay by mistake.
+      if (found.doubt) {
+        set({ notice: "Jarvis can’t tell where your reply ends and the original starts (“" + found.doubt + "”), so nothing was changed. Delete your old words yourself and paste the suggestion above the original." });
+        return;
+      }
+      // Undo rewrite brings back what was there before the first rewrite since the person last typed.
+      rewound = state.rewritable && rewound ? rewound : before;
       // Only what was written is replaced: the original conversation, its attribution included, stays as it is.
-      let kept = "", replaced = existing, guessed = false;
+      let kept = "";
       if (html) {
-        const rich = originalInHtml(html), plain = originalIn(existing);
-        const history = rich.at >= 0 ? htmlFrom(html, rich.at) : plain.at >= 0 ? textToHtml(existing.slice(plain.at)) : "";
+        const history = rich!.at >= 0 ? htmlFrom(html, rich!.at) : plain.at >= 0 ? textToHtml(existing.slice(plain.at)) : "";
         kept = htmlToText(history);
-        guessed = rich.at >= 0 ? rich.guessed : plain.guessed;
-        replaced = rich.at >= 0 ? htmlToText(html.slice(0, rich.at)) : plain.at >= 0 ? existing.slice(0, plain.at) : existing;
         api.edit({ html: textToHtml(clean) + (history ? "<div><br></div>" + history : "") }, true);
       } else {
-        const found = originalIn(existing);
-        kept = found.at < 0 ? "" : existing.slice(found.at);
-        replaced = found.at < 0 ? existing : existing.slice(0, found.at);
-        guessed = found.guessed;
+        kept = plain.at < 0 ? "" : existing.slice(plain.at);
         api.edit({ text: clean + (kept ? "\n\n" + kept : "") }, true);
       }
       written = true;
-      // The person is told when a replaced line reads like the original's attribution, or when the start of what was kept is a guess.
-      const gone = attributionIn(replaced);
-      const notice = gone ? "The replaced text included “" + gone + "”. If that started the original message, use Undo rewrite before sending."
-        : guessed && kept ? "Kept everything from “" + kept.split("\n", 1)[0]!.trim() + "” down as the original. Check it before sending, or use Undo rewrite." : "";
+      // When the start of what was kept is a guess, the person is told, to check it.
+      const notice = found.guessed && kept ? "Kept everything from “" + kept.split("\n", 1)[0]!.trim() + "” down as the original. Check it before sending, or use Undo rewrite." : "";
       set({ alternative: "", rewritable: true, suggested: state.suggested + 1, notice });
     },
     dismissAlternative() { if (state.alternative) set({ alternative: "" }); },

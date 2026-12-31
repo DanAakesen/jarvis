@@ -2552,6 +2552,11 @@ const attributionFixtures = [
   ["2026-12-29 10:00 GMT+01:00 Anna Andersen <anna@example.test>:"],
   ["29/12/2026 10:00 Anna Andersen wrote:"],
   ["Tue, 29 Dec 2026 at 10:00, Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs. 29. dec. 2026", "klokken 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue, 29 Dec 2026", "at 10:00 a.m., Anna Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00 a.m.", "Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna fra Support <", "anna@example.test>:"],
+  ["On Tue, 29 Dec 2026 at 10:00, anna", "andersen <anna@example.test> wrote:"],
 ];
 
 test("an attribution keeps its history, quoted or not, and never takes the commitment above it", async () => {
@@ -2581,6 +2586,9 @@ test("an attribution keeps its history, quoted or not, and never takes the commi
         assert.deepEqual([restored.text, plain ? undefined : restored.html], [before, plain ? undefined : html], at);
         await replace();
         await replace();
+        composer.undoRewrite();
+        assert.equal((await saved()).text, before, "Undo brings back the original after two replacements: " + at);
+        await replace();
         assert.equal(await composer.startReview(), true);
         await composer.open(composer.state.draft.draftId);
         const { text, html: stored } = composer.state.fields;
@@ -2590,14 +2598,22 @@ test("an attribution keeps its history, quoted or not, and never takes the commi
   }
 });
 
-test("a replaced line that reads like an attribution is pointed out, and Undo brings it back", async () => {
-  const { composer, source, html, saved } = await phoneReply("<div>Kan du betale?</div>", "<div>I cannot.</div><div>Anna &lt;anna@example.test&gt; wrote:</div>");
-  await composer.suggest(source);
-  composer.useAlternative();
-  await saved();
-  assert.ok(composer.state.notice.includes("“Anna <anna@example.test> wrote:”") && composer.state.notice.includes("Undo rewrite"), composer.state.notice);
-  composer.undoRewrite();
-  assert.equal((await saved()).html, html);
+test("an unclear start of the original changes nothing and says why", async () => {
+  for (const written of [
+    "<div>Den 4. januar 2027 overføres 500 kr. som aftalt.</div><div>Anna Andersen &lt;anna@example.test&gt; wrote:</div>",
+    "<div>Den 4. januar kl. 10.00 overføres 500 kr</div><div>Anna Andersen &lt;anna@example.test&gt; wrote:</div>",
+    "<div>On Monday 4 January 2027 the 500 kr. go out</div><div>Anna wrote:</div>",
+    "<div>I will pay 500 kr.</div><div>2026 skrev anna:</div>",
+    "<div>4. januar 2027 overføres 500 kr som Anna wrote:</div>",
+  ]) for (const plain of [false, true]) {
+    const { composer, source } = await phoneReply("<div>Kan du betale?</div>", written, plain);
+    const before = composer.state.fields;
+    await composer.suggest(source);
+    composer.useAlternative();
+    await composer.flush();
+    assert.deepEqual([composer.state.fields.text, composer.state.fields.html], [before.text, before.html], written);
+    assert.ok(composer.state.alternative && composer.state.notice.includes("nothing was changed"), composer.state.notice);
+  }
 });
 
 test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
@@ -2622,7 +2638,7 @@ test("Use alternative replaces exactly the own words: an unmarked chain is kept,
 
 test("the quoted original starts at its own attribution, wrapped or not, in plain and formatted text", () => {
   for (const own of ["Den aftale vi skrev om er på plads:\nJeg betaler 500 kr. på mandag.", "Den 5. maj skrev vi om aftalen:\nJeg betaler.",
-    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks", "4. januar 2027 overføres 500 kr som Anna wrote:"]) {
+    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks"]) {
     assert.equal(quoteAt(own), -1, own);
     assert.equal(quoteAtHtml(textToHtml(own)), -1, own);
   }
