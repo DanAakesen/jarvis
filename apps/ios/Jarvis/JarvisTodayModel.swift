@@ -179,7 +179,7 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedSleepGoal: Void = loadSleepGoal()
         async let loadedTasks: Void = loadTasks(force: force, reportingTo: opening, account: account)
         async let loadedSteps: Void = loadSteps(reportingTo: opening, account: account)
-        async let loadedWorkouts: Void = loadWorkouts()
+        async let loadedWorkouts: Void = flushAndLoadWorkouts()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = refreshEnergy()
         async let loadedBriefing: Void = force ? briefing.reload() : briefing.ensure()
@@ -467,8 +467,13 @@ final class JarvisTodayModel: ObservableObject {
         steps = Self.merged(steps, result)
     }
 
-    private func loadWorkouts() async {
+    /// Home's refresh sends what is waiting, then reads. Every other workout read only reads.
+    private func flushAndLoadWorkouts() async {
         await trainingOutbox?.flush(readsCount: false)
+        await loadWorkouts()
+    }
+
+    private func loadWorkouts() async {
         let today = timeCalendar.startOfDay(for: now)
         let since = timeCalendar.date(byAdding: .day, value: -29, to: today) ?? today
         let result = await fetch { try await self.dependencies.gym.entries(since: since) }

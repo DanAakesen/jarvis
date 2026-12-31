@@ -146,6 +146,9 @@ struct JarvisHealthArea: View {
     @State private var goals = JarvisHealthGoals.load()
     @State private var sharedSleep: JarvisSharedSleepGoal?
     @State private var refreshVersion = 0
+    /// Bumped to send what waits on this iPhone. Opening the page and a pull send too. `refreshVersion` also follows
+    /// sends and server changes, so it only reads.
+    @State private var sendVersion = 0
     @State private var loadedVersion = 0
     @State private var pendingRefresh = false
     @State private var returningFromBackground = false
@@ -281,8 +284,11 @@ struct JarvisHealthArea: View {
         .task(id: "\(dashboard?.capabilities != nil || dashboard?.failure != nil)-\(liftsAvailable)-\(refreshVersion)") {
             await loadLifts()
         }
-        .task(id: refreshVersion) { await loadPendingTraining(flush: true) }
-        .task(id: refreshVersion) { await loadDeviceWorkouts() }
+        .task(id: sendVersion) { await loadPendingTraining(flush: true) }
+        .task(id: refreshVersion) {
+            await loadPendingTraining(flush: false)
+            await loadDeviceWorkouts()
+        }
         .task(id: refreshVersion) { await loadDeviceSteps() }
         .task(id: refreshVersion) {
 #if targetEnvironment(simulator)
@@ -320,6 +326,7 @@ struct JarvisHealthArea: View {
             if phase == .active, observeRefreshEvents, returningFromBackground {
                 returningFromBackground = false
                 now = Date()
+                sendVersion += 1
                 if JarvisRepositoryKind.health.isOutdated(
                     leftAt: leftAt, now: now, calendar: JarvisHealthSyncWindow.calendar
                 ) {
@@ -343,7 +350,10 @@ struct JarvisHealthArea: View {
                 let previous = JarvisHealthPeriod.make(.today, now: now).startDate
                 now = Date()
                 await loadDeviceActivity()
-                if previous != JarvisHealthPeriod.make(.today, now: now).startDate { refreshVersion += 1 }
+                if previous != JarvisHealthPeriod.make(.today, now: now).startDate {
+                    refreshVersion += 1
+                    sendVersion += 1
+                }
             }
         }
         .sheet(item: $editedLift) { lift in
@@ -396,12 +406,11 @@ struct JarvisHealthArea: View {
     private func readTodayAgain() async {
         guard !JarvisComposition.accountAccessSuspended, !Task.isCancelled else { return }
         async let dashboard: Void = loadDashboardAfterRefresh()
-        async let pending: Void = loadPendingTraining(flush: true)
         async let workouts: Void = loadDeviceWorkouts()
         async let steps: Void = loadDeviceSteps()
         async let activity: Void = loadDeviceActivity()
         async let meals: Void = loadTodayMeals()
-        _ = await (dashboard, pending, workouts, steps, activity, meals)
+        _ = await (dashboard, workouts, steps, activity, meals)
     }
 
     /// Never takes over a load under way: the forced one after a save or a pull has to keep the page.
@@ -484,7 +493,12 @@ struct JarvisHealthArea: View {
         var value = JarvisHealthActions()
         value.refresh = { await refreshFromPull() }
         value.retry = {
-            if client == nil { onRetryConfiguration() } else { refreshVersion += 1 }
+            if client == nil {
+                onRetryConfiguration()
+            } else {
+                refreshVersion += 1
+                sendVersion += 1
+            }
         }
         value.logMeal = { if client != nil { mealSheetPresented = true } }
         value.mealSaved = mealSaved
