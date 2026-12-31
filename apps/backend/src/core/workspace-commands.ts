@@ -1936,8 +1936,8 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         'the workspace command or generated view does not match the contract. Nothing was changed or shown by this call.',
       ));
     }
-    const { command: input, chartSummary, artifactVersion } = isDirectWorkspaceCommand(raw)
-      ? { command: raw, chartSummary: undefined, artifactVersion: undefined }
+    const { command: input, chartSummary, artifactVersion, onDispatchError } = isDirectWorkspaceCommand(raw)
+      ? { command: raw, chartSummary: undefined, artifactVersion: undefined, onDispatchError: undefined }
       : await workspaceChartCommand(request.server, raw, request.headers['accept-language'] === 'da' ? 'da' : 'en', signal);
     // PI may use a Windows screen's visible select or open controls (listed in its turn note), never recent/resume items
     // that stay with the fast path (#2553).
@@ -1985,14 +1985,20 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
     const htmlVersion = artifactVersion ?? ((input.operation === 'create' || input.operation === 'update') && input.view.renderer === 'html-app' && voiceWindowTurn.getStore()
       ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(input.view.data.artifactId, request.server.ownerObjectId, signal).catch(() => undefined))?.version
       : undefined);
-    const delivery = await request.server.workspaceCommands.execute(
-      request.server.ownerObjectId,
-      input,
-      signal,
-      { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
-        ...(chartSummary ? { chartSummary } : {}),
-        ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
-    );
+    let delivery: keyof typeof chatDeliveryReceipts | void;
+    try {
+      delivery = await request.server.workspaceCommands.execute(
+        request.server.ownerObjectId,
+        input,
+        signal,
+        { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
+          ...(chartSummary ? { chartSummary } : {}),
+          ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
+      );
+    } catch (error) {
+      onDispatchError?.(error);
+      throw error;
+    }
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {
       // A window that a client confirmed on the surface Dan is speaking on is the spoken turn's answer; CarPlay has no screen, so it never counts.

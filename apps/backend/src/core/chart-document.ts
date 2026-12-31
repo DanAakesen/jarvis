@@ -70,8 +70,10 @@ function plot(panel: ChatBlockChartPanel, axis: Slot[], display: (value: number)
   const values = series.flatMap(item => item.points.flatMap(point => point.y === null ? [] : [point.y]));
   if (!values.length) return '';
   if (kind !== 'line') values.push(0);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
+  // Match Chat's percentage axis so a dry week has a baseline and 3% occupies 3/10 of the plot.
+  const min = unit === '%' ? 0 : Math.min(...values);
+  const high = Math.max(...values);
+  const max = unit === '%' ? Math.min(100, Math.max(10, Math.ceil(high / 10) * 10)) : high;
   const y = (value: number) => coord(125 - 116 * ratio(value, min, max));
   const width = Math.min(20, 380 / axis.length) / series.length;
   const marks = series.map((item, i) => {
@@ -132,7 +134,7 @@ export function chartDocument(chart: ChartDocument): string {
 body{margin:0;color:var(--jarvis-text,CanvasText);font:14px/1.4 system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 main{display:grid;gap:14px;padding:8px}main>*,.graph,.plot{min-width:0}h2,p{margin:0}h2{font-size:1rem}
 .plot,.legend,.bounds,.scale{display:flex;gap:8px}.graph{flex:1}.bounds,.scale{justify-content:space-between}
-.scale{flex-direction:column;max-width:22%;padding-bottom:1.4em}.bounds,.scale,.legend,p{font-size:.85em}
+.scale{flex:0 0 6ch;flex-direction:column;text-align:right;max-width:22%;padding-bottom:1.4em}.bounds,.scale,.legend,p{font-size:.85em}
 .bounds,.scale,p{color:var(--jarvis-muted,GrayText)}.legend{flex-wrap:wrap}.legend span:before{content:"";display:inline-block;width:20px;margin:0 5px 3px 0;border-top:2px solid currentColor}
 .s0,.s3{color:var(--accent)}.s1,.s4{color:var(--jarvis-accent-secondary,currentColor)}
 .legend .s1:before,.legend .s3:before{border-top-style:dashed}.legend .s2:before,.legend .s4:before{border-top-style:dotted}
@@ -141,12 +143,13 @@ output{display:block}summary{cursor:pointer;padding:8px 0}.scroll{overflow:auto;
 table{width:100%;border-collapse:collapse}th,td{text-align:right;white-space:nowrap;padding:4px}th:first-child{text-align:left}
 thead{position:sticky;top:0;background:var(--jarvis-surface,Canvas)}tr[aria-current]{background:color-mix(in srgb,currentColor 10%,transparent)}
 </style></head><body><main data-jarvis-document-root>
+<p>${escape(chart.summary)}</p>
 ${chart.reason ? `<p>${escape(chart.reason)}</p>` : ''}${chart.panels.map(panel => plot(panel, axis, display)).join('')}
 <div><input type="range" min="0" max="${axis.length - 1}" value="0" aria-label="${escape(chart.xLabel)}" data-axis="${axis.map(slot => slot.x).join(',')}"${axis.length < 2 ? ' hidden' : ''}>
 <output></output>
 <details><summary>${da ? 'Vis data' : 'View data'}</summary><div class="scroll" tabindex="0" role="region" aria-label="${title}">
 <table aria-label="${title}"><thead><tr><th scope="col">${escape(chart.xLabel)}</th>${names}</tr></thead><tbody>${rows}</tbody></table>
-</div></details></div><p>${escape(chart.summary)}</p></main>
+</div></details></div></main>
 <script>
 const range=document.querySelector("input"),axis=range.dataset.axis.split(",").map(Number);
 const rows=[...document.querySelectorAll("tbody tr")],names=[...document.querySelectorAll("thead th")];

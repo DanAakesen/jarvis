@@ -9,7 +9,7 @@ import { chartDocument, readingSummary, type ChartDocument } from './chart-docum
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { validateHtmlApp } from './html-artifact-validation.js';
 import { nativeResultTurn } from './native-results.js';
-import { ToolFailure, ToolRefusal } from './tool-registry.js';
+import { dispatchFieldsOf, ToolFailure, ToolRefusal } from './tool-registry.js';
 
 type Forecast = Extract<ChatBlockInput, { type: 'chart' }>;
 type Language = ChartDocument['language'];
@@ -17,11 +17,17 @@ interface ChartCommand {
   command: WorkspaceCommand;
   chartSummary: string;
   artifactVersion: number;
+  onDispatchError(error: unknown): void;
+}
+
+interface PreparedChart {
+  view: Promise<GeneratedView>;
+  command?: WorkspaceCommand;
 }
 
 export interface WorkspaceChartState {
   forecasts: Map<string, { chart: Forecast; language: Language }>;
-  commands: Map<string, Promise<ChartCommand>>;
+  commands: Map<string, PreparedChart>;
 }
 
 /** A read returns a ready-to-use view, never an unsolicited workspace command or a saved artifact. */
@@ -93,21 +99,27 @@ export async function workspaceChartCommand(app: FastifyInstance,
     document = { title: view.title.trim(), language, panels, summary: readingSummary(panels, language).slice(0, 1_000),
       xLabel: da ? 'Punkt' : 'Point', reason: view.source.reason || (da ? 'Nogle målinger mangler.' : 'Some readings are missing.') };
   }
-  // Replaying the same create must reuse the prepared artifact and the broker's acknowledgement, including concurrent calls.
+  // Concurrent creates share one document. The broker owns the outcome for each delivery attempt.
   const key = command.operation === 'create' && 'forecastId' in data && !view.actions?.length
     ? JSON.stringify([data.forecastId, command.target ?? 'active']) : JSON.stringify(command);
-  const existing = state?.commands.get(key);
-  if (existing) return existing;
-  const prepared = saveChart(app, view, document, signal, chart).then(saved => {
-    const outgoing = { ...command, view: saved };
-    if (!isWorkspaceCommand(outgoing, generatedViewValidationOptions(app))) throw new ToolFailure('The chart could not be displayed.');
-    // This is the content just saved, even if a separate edit races the display or the archive.
-    return { command: outgoing, chartSummary: document.summary, artifactVersion: 1 };
-  });
-  state?.commands.set(key, prepared);
-  try { return await prepared; }
-  catch (error) {
-    state?.commands.delete(key);
-    throw error;
+  let prepared = state?.commands.get(key);
+  if (!prepared) {
+    prepared = { view: saveChart(app, view, document, signal, chart).catch(error => {
+      state?.commands.delete(key);
+      throw error;
+    }) };
+    state?.commands.set(key, prepared);
   }
+  const saved = await prepared.view;
+  const outgoing = prepared.command ?? { ...command, view: saved };
+  if (!isWorkspaceCommand(outgoing, generatedViewValidationOptions(app))) throw new ToolFailure('The chart could not be displayed.');
+  prepared.command = outgoing;
+  return {
+    command: outgoing, chartSummary: document.summary, artifactVersion: 1,
+    onDispatchError(error) {
+      // A late refusal cannot release a newer attempt. An unacknowledged window may already be visible.
+      const delivery = dispatchFieldsOf(error)?.dispatchState;
+      if (prepared.command === outgoing && (delivery === 'sent_refused' || delivery === 'not_sent')) delete prepared.command;
+    },
+  };
 }

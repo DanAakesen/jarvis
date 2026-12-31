@@ -70,7 +70,8 @@ function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsSe
   return { app, registry, tool, saveVoiceWindow, documents };
 }
 
-function voiceScreen({ app, saveVoiceWindow }: ReturnType<typeof setup>, kind: 'desktop' | 'phone') {
+function voiceScreen({ app, saveVoiceWindow }: ReturnType<typeof setup>, kind: 'desktop' | 'phone',
+  firstAttempt?: 'sent_refused' | 'not_sent' | 'uncertain') {
   const ownerId = config.auth.ownerObjectId;
   const clientId = kind === 'desktop' ? '00000000-0000-4000-8000-000000000001' : undefined;
   const ownerSessionId = 'fixture-phone-session';
@@ -80,7 +81,11 @@ function voiceScreen({ app, saveVoiceWindow }: ReturnType<typeof setup>, kind: '
     if (event !== 'workspace-command') return true;
     if (!isNowSseEvent({ event, data })) return false;
     frames.push(data);
-    queueMicrotask(() => app.workspaceCommands.acknowledge(ownerId, screen.sessionId, data.command.commandId, true));
+    const failure = frames.length === 1 ? firstAttempt : undefined;
+    if (failure === 'not_sent') return false;
+    if (failure === 'uncertain') queueMicrotask(() => screen.close());
+    else queueMicrotask(() => app.workspaceCommands.acknowledge(ownerId, screen.sessionId, data.command.commandId,
+      !failure, undefined, failure ? 'refused' : undefined));
     return true;
   }, false, clientId, undefined, ownerSessionId, true);
   app.workspaceCommands.updateSnapshot(ownerId, screen.sessionId, { windows: [], contextPanelOpen: false, device: { kind } }, clientId);
@@ -677,6 +682,42 @@ describe('Apple Maps through the shared PI door', () => {
       }
     } finally { screen.close(); }
   });
+
+  it.each(['sent_refused', 'not_sent', 'uncertain'] as const)(
+    'only releases the forecast command for a definite failed delivery (%s)', async failure => {
+      const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
+      const { registry, tool, saveVoiceWindow, documents } = suite;
+      const create = vi.spyOn(documents, 'create');
+      const { turn } = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7',
+        signal: new AbortController().signal, activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+      let screen = voiceScreen(suite, 'phone', failure);
+      try {
+        await tool('find_tools', { turn, query: 'weather' });
+        const read = await tool('call_tool', { turn, name: 'weather',
+          arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
+        await tool('find_tools', { turn, query: 'workspace_command' });
+        const show = (id: string) => tool('call_tool', { turn, name: 'workspace_command',
+          arguments: { view: read.result.workspaceView, operation: 'create', viewId: `window-${id}`, commandId: id } });
+        expect(await show('original')).toMatchObject({ result: { dispatchState: failure } });
+        expect(saveVoiceWindow).not.toHaveBeenCalled();
+        const firstView = screen.frames[0]!.command.view;
+        if (failure === 'uncertain') {
+          screen.close();
+          screen = voiceScreen(suite, 'phone');
+          expect(await show('corrected')).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+          expect(screen.frames).toHaveLength(0);
+          expect(saveVoiceWindow).not.toHaveBeenCalled();
+        } else {
+          expect(await show('corrected')).toMatchObject({ outcome: 'ok' });
+          expect(await show('repeat')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'window-corrected' } });
+          expect(screen.frames).toHaveLength(2);
+          expect(screen.frames[1]!.command).toMatchObject({ commandId: 'corrected', viewId: 'window-corrected', view: firstView });
+          expect(saveVoiceWindow).toHaveBeenCalledOnce();
+          expect(saveVoiceWindow.mock.calls[0]![3]).toMatchObject({ id: screen.frames[1]!.delivery.id, artifactVersion: 1 });
+        }
+        expect(create).toHaveBeenCalledOnce();
+      } finally { screen.close(); }
+    });
 
   it.each([['phone', 'da', true], ['desktop', 'en', false]] as const)(
     'keeps one %s forecast after the %s read through workspace_command, a retry and History', async (kind, language, explicit) => {
