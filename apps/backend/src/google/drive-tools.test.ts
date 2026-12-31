@@ -1,8 +1,9 @@
 import type { FastifyRequest } from 'fastify';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
-import { createGoogleApiClient } from './api-client.js';
+import { withCalendarWriteSignal } from '../proactive/calendar-event-alerts.js';
+import { createGoogleApiClient, type GoogleApiClient } from './api-client.js';
 import { createFakeDrive, driveIds, mailIds } from './drive-fake.testkit.js';
 import { DRIVE_CONSENT_SENTENCE, createGoogleDriveModule, type GoogleDriveOptions } from './drive-tools.js';
 
@@ -13,10 +14,24 @@ const limits: GoogleDriveOptions = { maxFileBytes: 5 * 1024 * 1024, maxPdfPages:
 
 function drive(options: { consent?: boolean; upload?: 'uncertain'; limits?: Partial<GoogleDriveOptions> } = {}) {
   const fake = createFakeDrive({ ...(options.consent === undefined ? {} : { consent: options.consent }), ...(options.upload ? { upload: options.upload } : {}) });
-  const module = createGoogleDriveModule(fake.client, { ...limits, ...options.limits });
+  // Match index.ts, including the spread. Drive takes both transfer methods off the client before calling them.
+  const raw: GoogleApiClient = {
+    ...fake.client,
+    download(...args) {
+      expect(this).toBe(raw);
+      return fake.client.download!(...args);
+    },
+    uploadFile(...args) {
+      expect(this).toBe(raw);
+      return fake.client.uploadFile!(...args);
+    },
+  };
+  const onCalendarWrite = vi.fn();
+  const google = { ...withCalendarWriteSignal(raw, onCalendarWrite), calendarProviders: [], calendarCounts: () => {} };
+  const module = createGoogleDriveModule(google, { ...limits, ...options.limits });
   const tool = (name: string) => module.tools.find((candidate) => candidate.name === name)!;
   const call = async (name: string, input: Json, request = chat) => await tool(name).execute(input, request, AbortSignal.timeout(10_000)) as Json;
-  return { ...fake, tool, call };
+  return { ...fake, tool, call, onCalendarWrite };
 }
 
 describe('Google Drive tools', () => {
@@ -45,6 +60,15 @@ describe('Google Drive tools', () => {
     expect((pdfs.files as Json[]).map((file) => file.name)).toEqual(['Rental contract.pdf', 'Scanned receipt.pdf']);
   });
 
+  it('reads the budget sheet returned by search through the calendar wrapper', async () => {
+    const { call, onCalendarWrite } = drive();
+    const { files } = await call('drive_search', { query: 'Budget', type: 'spreadsheet' });
+    expect(files).toMatchObject([{ id: driveIds.sheet, name: 'Budget 2026' }]);
+    const sheet = await call('drive_read', { fileId: (files as Json[])[0]!.id });
+    expect(sheet).toMatchObject({ status: 'ok', file: { id: driveIds.sheet }, text: 'Month,Amount\nJanuary,100' });
+    expect(onCalendarWrite).not.toHaveBeenCalled();
+  });
+
   it('reads a Doc in bounded pages and a text PDF, says a scan has no text, and stops at the daily download cap', async () => {
     const { call } = drive();
     const first = await call('drive_read', { fileId: driveIds.policy });
@@ -64,7 +88,7 @@ describe('Google Drive tools', () => {
   });
 
   it('files one mail attachment once into the Jarvis folder it creates, with one receipt', async () => {
-    const { call, tool, files } = drive();
+    const { call, tool, files, onCalendarWrite } = drive();
     // Two filings at the same time: the second waits its turn and finds the first one's file.
     const [first, again] = await Promise.all([
       call('drive_save_attachment', { messageId: mailIds.invoice }), call('drive_save_attachment', { messageId: mailIds.invoice }),
@@ -75,6 +99,7 @@ describe('Google Drive tools', () => {
     const saved = [...files.values()].filter((file) => file.name === 'invoice-114.pdf');
     expect(folders).toHaveLength(1);
     expect(saved).toHaveLength(1);
+    expect(onCalendarWrite).not.toHaveBeenCalled();
     expect(saved[0]).toMatchObject({ parents: [folders[0]!.id], description: expect.stringContaining('Invoice 114 for November') });
     const receipt = tool('drive_save_attachment').receipt!;
     expect(receipt.changed(first, {})).toBe('I saved the file "invoice-114.pdf" to the "Jarvis" folder in your Google Drive.');
@@ -114,6 +139,43 @@ describe('Google Drive tools', () => {
 
 describe('the Google client for Drive', () => {
   const tokens = { getToken: async () => 'access-token' };
+
+  it('preserves the client sessions and signals only calendar writes, even uncertain ones', async () => {
+    const signal = AbortSignal.timeout(5_000);
+    const onWrite = vi.fn();
+    const uncertain = new Error('lost response');
+    const raw: GoogleApiClient = {
+      calendarProviders: [],
+      calendarCounts() { expect(this).toBe(raw); },
+      async openReadSession() {
+        expect(this).toBe(raw);
+        return { cacheKey: 'fixture', get: async () => ({}) };
+      },
+      async openGmailSession() {
+        expect(this).toBe(raw);
+        return { scopes: [], call: async () => ({}) };
+      },
+      async request(_api, _path, options) {
+        expect(this).toBe(raw);
+        if (options.method === 'DELETE') throw uncertain;
+        return { ok: true };
+      },
+    };
+    const google = { ...withCalendarWriteSignal(raw, onWrite) };
+    expect(google).not.toHaveProperty('download');
+    expect(google).not.toHaveProperty('uploadFile');
+    expect(google.calendarProviders).toBe(raw.calendarProviders);
+    google.calendarCounts!({ calendarsTried: 1 });
+    await google.openReadSession!('calendar', signal);
+    await google.openGmailSession!(signal);
+    await google.request('calendar', '/events', { signal });
+    await google.request('gmail', '/drafts', { method: 'POST', signal });
+    expect(onWrite).not.toHaveBeenCalled();
+    await expect(google.request('calendar', '/events', { method: 'POST', signal })).resolves.toEqual({ ok: true });
+    expect(onWrite).toHaveBeenCalledOnce();
+    await expect(google.request('calendar', '/events/1', { method: 'DELETE', signal })).rejects.toBe(uncertain);
+    expect(onWrite).toHaveBeenCalledTimes(2);
+  });
 
   it('names a missing scope, caps a download and keeps the upload session on the upload endpoint', async () => {
     const requests: { url: string; method: string }[] = [];
