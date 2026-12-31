@@ -1,9 +1,10 @@
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { GoogleApiError } from '../google/api-client.js';
 import { answerClientTool } from '../pi/client-tools.js';
+import { readFusedRecallContext } from '../pi/context.js';
 import type { PiMessageRecord } from '../pi/store.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
@@ -169,14 +170,14 @@ const firstNoteLate = (lagMs: number): WorldOptions => ({ speechLagMs: text => t
 const lagged = (title: string, lagMs: number) => lagMs > 0 ? `${title}, first note ${lagMs} ms late` : title;
 
 describe.concurrent('Chat and Voice behave the same for the same owner request', () => {
-  it('keeps semantic and unexpected log fields on failed turns and exposes Voice diagnostics in Chat', () => {
+  it('keeps semantic and unexpected log fields on failed turns and exposes a Voice-only hash in Chat', () => {
     const failure = { outcome: 'failed', failureKind: 'cut_off', failureDetail: 'content_filter',
       toolCount: 1, rounds: 2, unexpectedMs: 42, otherHash: 'ab129aae' };
     const partial = { admittedMs: 0, firstSendMs: 7, turnHash: 'dbf809e3' };
     const log = { ...failure, ...partial, firstTextMs: null, totalMs: 17 };
-    const expected = { ...failure, sawText: false, timed: true };
+    const expected = { ...failure, sawText: false, sawAnswerText: false, timed: true };
     expect(observePiTurnLog({ channel: 'voice', ...log })).toStrictEqual({ channel: 'voice', ...expected });
-    expect(observePiTurnLog({ channel: 'chat', ...log })).toStrictEqual({ channel: 'chat', ...expected, ...partial });
+    expect(observePiTurnLog({ channel: 'chat', ...log })).toStrictEqual({ channel: 'chat', ...expected, turnHash: partial.turnHash });
   });
 
   describe('the daily-core requests', () => {
@@ -1920,6 +1921,88 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
   };
   const day = '2026-11-22';
   const calendarRead = [find('calendar list events'), call('calendar_list_events', { start: day, end: day })];
+  // The unchanged serial path is the control. Both runs use the real Chat route, gateway, MCP and Live sideband.
+  it.each([
+    { foreground: false, ready: 240 }, { foreground: true, ready: 180 },
+  ])('times a Chat answer and the next Live tool result separately from progress (foreground=$foreground)', async ({ foreground, ready }) => {
+    // Only the fixture advances this clock. Operations started together finish at their own offsets.
+    let ms = 0;
+    const wait = async (duration: number) => {
+      const end = ms + duration;
+      await setImmediate();
+      ms = Math.max(ms, end);
+    };
+    const recordUsage = vi.fn(() => wait(60));
+    const embedWithUsage = vi.fn(async () => { await wait(100); return { embedding: [1], inputTokens: 7 }; });
+    let preference = 'Give the event first.';
+    const world = await createParityWorld({
+      live: true, continuity: true, google: syntheticGoogle,
+      memoryContext: (text, signal) => readFusedRecallContext({
+        supportsVectorSearch: () => true,
+        searchByFullText: async () => { await wait(30); return { method: 'fulltext', memories: [] }; },
+        searchByVector: async () => {
+          await wait(80);
+          return [{ id: '1', category: 'preference', key: 'calendar', content: preference, sourceMessageId: '23',
+            settingsAction: null, sourceText: preference, sourceTextTruncated: false, revision: 1, updatedAt: new Date() }];
+        },
+      }, '', text, signal, {
+        ...(foreground ? { foregroundPool: { connected: true, pending: 0, available: 2 } } : {}),
+        embedder: { model: 'fixture', embed: async () => [1], embedWithUsage }, recordUsage,
+      }),
+    });
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => ms);
+    try {
+      const record = world.piStore.recordTurn.bind(world.piStore);
+      vi.spyOn(world.piStore, 'recordTurn').mockImplementation(async (turn, signal) => {
+        await wait(40);
+        return record(turn, signal);
+      });
+
+      const progress = 'Checking your calendar.';
+      const answer = 'Dentist at nine.';
+      const liveAnswer = 'Nine for the dentist.';
+      const lookup = (reply: string): ScriptedResponse<ParityWorld> => ({ steps: [
+        { run: () => wait(200) }, { say: progress }, find('calendar list events'),
+        { run: () => wait(400) }, call('calendar_list_events', { start: day, end: day }), { say: reply },
+      ] });
+      world.foundry.enqueue(lookup(answer), lookup(liveAnswer));
+      const chat = await world.chat.turn('What is first on my calendar tomorrow?');
+      expect(chat.events.find(event => event.name === 'acknowledgment')?.data.text).toBe(progress);
+      expect(chat.events.find(event => event.name === 'done')?.data.text).toBe(answer);
+      expect(world.foundry.requests[0]?.text).toContain(preference);
+      const live = await world.openLive('windows');
+      preference = 'Give the start time first.';
+      const start = ms;
+      live.say('Is that still the first event?');
+      await liveTurn(world, live, 1);
+      expect(live.commentary().map(note => note.content)).toEqual([progress]);
+      expect(live.outputs().map(item => item.output.answer)).toEqual([liveAnswer]);
+      expect(world.foundry.requests.at(-1)?.text).toContain(preference);
+      expect(world.foundry.conversations()).toBe(1);
+      expect(executed(world)).toEqual(['calendar_list_events:ok', 'calendar_list_events:ok']);
+      expect(embedWithUsage).toHaveBeenCalledTimes(2);
+      expect(recordUsage).toHaveBeenCalledTimes(2);
+      expect(world.piTurnLogs()).toMatchObject(['chat', 'voice'].map(channel => ({
+        channel, memoryStatus: 'matched', memoryMatches: 1, ...(foreground ? { memoryUsageOverlap: true } : {}),
+        memoryReadyMs: ready, contextReadyMs: ready, firstTextMs: ready + 200, firstAnswerTextMs: ready + 600,
+        totalMs: ready + 600, settledMs: ready + 640,
+      })));
+      const chatTimes = world.logs.filter(t => t.msg === 'chat.latency').map(t => [t.phase, t.durationMs]);
+      expect(chatTimes).toContainEqual(['turn_first_token', ready + 200]);
+      expect(chatTimes).toContainEqual(['turn_answer_text', ready + 600]);
+      expect(world.logs.find(t => t.msg === 'voice.pi_turn')).toMatchObject({
+        transport: 'live', transcriptToFirstTextMs: ready + 200, transcriptToDoneMs: ready + 640,
+      });
+      expect(ms - start).toBe(ready + 640);
+      // say() leaves 200 ms on the provider timeline after input. Echo only once the result arrives.
+      live.transcript(liveAnswer, ms - start);
+      await live.end();
+      expect(world.logs.filter(t => t.transcriptGapMs !== undefined)).toMatchObject([{
+        msg: 'voice.live_entry.speech_stored', scope: 'windows', outcome: 'voiced_answer', transcriptGapMs: ready + 840,
+      }]);
+    } finally { clock.mockRestore(); await world.close(); }
+  });
+
   const mailRead = [find('mail search'), call('mail_search', { query: 'from:maja' })];
   const noteRead = [find('vault_search'), call('vault_search', { kind: 'notes', query: 'Bluebird plan' }), find('vault_read'), call('vault_read', (tools: Tools) => ({ path: result(tools, -2).results[0].path }))];
   const bluebird = { path: 'Personal/Bluebird plan.md', content: '# Bluebird plan\n\nBring a thermos and meet at the north gate at nine.' };

@@ -110,6 +110,8 @@ export interface LiveSpeech {
   readonly source: string;
   /** Present when this repeats a PI answer: resolves true when that answer is itself in History. */
   readonly voices?: Promise<boolean>;
+  /** Provider transcript gap for a complete first readback of a delegated spoken answer. */
+  readonly transcriptGapMs?: number;
   /** The connection was lost while this was being said, so Dan may not have heard the end of it. */
   readonly interrupted?: true;
 }
@@ -125,7 +127,7 @@ export interface LiveSpokenReplies {
    * `toModel` false this session's model is never given it, so nothing it says is taken as that answer said aloud.
    * `action` is what the PC proved for the spoken request of `delegationId`, when it confirmed every step.
    */
-  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, action?: VerifiedPcAction, delegationId?: string): void;
+  answered(answer: string, store: () => Promise<boolean>, toModel?: boolean, action?: VerifiedPcAction, delegationId?: string, inputEnd?: number): void;
   /** Everything said so far is handed over, so that something else (a typed message) can follow it. */
   flush(): void;
   /** The connection is being lost: what Jarvis is still saying is marked as cut off. Resolves once that message is handed over. */
@@ -155,7 +157,10 @@ export function createLiveSpokenReplies(options: {
   const jarvisSaid: LiveFragment[] = [];
   let cancelQuiet: (() => void) | undefined;
   // `read` is where the last repeated piece of the answer ended. Dan's words that start after `from` on the timeline are new to it.
-  const answers: Array<{ readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number }> = [];
+  const answers: Array<{
+    readonly words: string; readonly stored: Promise<boolean>; until: number; read: number; from: number;
+    readonly inputEnd: number | undefined; readonly delegationId: string | undefined;
+  }> = [];
   // The latest verified action's answer, until Dan says something, a handoff or typed message follows or another answer arrives.
   let verified: Confirmable | undefined;
   // Confirmations taken as said again. No row was written, so one is still stored if words that Dan began before it arrive later.
@@ -259,7 +264,7 @@ export function createLiveSpokenReplies(options: {
     release();
   };
 
-  const repeatOf = (text: string, start: number, since: number): Promise<boolean> | undefined => {
+  const repeatOf = (text: string, start: number, since: number) => {
     const words = wordsOf(text);
     const short = words.trim().split(' ').length < REPEAT_WORDS;
     for (let index = answers.length - 1; index >= 0; index -= 1) {
@@ -269,10 +274,16 @@ export function createLiveSpokenReplies(options: {
       if (said && (short || /\s/u.test(said))) continue;
       const at = answer.words.startsWith(words, answer.read) ? answer.read : short ? -1 : answer.words.indexOf(words);
       if (at < 0) continue;
+      // History also accepts partial repeats. Time only an unambiguous whole answer, without
+      // an intervening handoff or more owner words. Neither timestamp is on the server clock.
+      const gap = answer.inputEnd !== undefined && start >= answer.inputEnd && answer.read === 0 &&
+        index === answers.length - 1 && handoffs.at(-1)?.by === answer.delegationId &&
+        !said && !short && words === answer.words && !answers.some(other => other !== answer && since <= other.until && other.words === words)
+        ? Math.round(start - answer.inputEnd) : undefined;
       answer.read = at + words.length - 1;
       answer.until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
       answer.from = Math.max(answer.from, start);
-      return answer.stored;
+      return { stored: answer.stored, gap };
     }
     return undefined;
   };
@@ -312,9 +323,10 @@ export function createLiveSpokenReplies(options: {
         if (unsaid.length > ANSWERS_KEPT) unsaid.shift();
       }
     }
-    const matched = voices ?? restated;
+    const matched = voices?.stored ?? restated;
     held.push({ start, write: () => {
-      options.emit({ text: said || text, source, ...(matched ? { voices: matched } : {}), ...(cut ? { interrupted: true } : {}) });
+      options.emit({ text: said || text, source, ...(matched ? { voices: matched } : {}), ...(cut ? { interrupted: true } : {}),
+        ...(!cut && voices?.gap !== undefined ? { transcriptGapMs: voices.gap } : {}) });
       cut?.();
     } });
   };
@@ -462,7 +474,7 @@ export function createLiveSpokenReplies(options: {
       cancelQuiet?.();
       cancelQuiet = options.clock.after(LIVE_SPEECH_QUIET_MS, close);
     },
-    answered: (answer, store, toModel = true, action, delegationId) => {
+    answered: (answer, store, toModel = true, action, delegationId, inputEnd) => {
       close();
       booking = undefined;
       verified = undefined;
@@ -472,7 +484,8 @@ export function createLiveSpokenReplies(options: {
       const stored = store();
       if (!toModel) return;
       const until = options.clock.now() + LIVE_SPEECH_VOICING_MS;
-      answers.push({ words: wordsOf(answer), stored, until, read: 0, from: danStart });
+      answers.push({ words: wordsOf(answer), stored, until, read: 0, from: danStart, delegationId,
+        inputEnd: inputEnd !== undefined && danStart <= inputEnd ? inputEnd : undefined });
       if (answers.length > ANSWERS_KEPT) answers.shift();
       // Only a spoken request has a place on the timeline that parts its own words from newer ones, and only as the latest handoff.
       const handoff = handoffs.at(-1);
@@ -564,9 +577,9 @@ export function createLiveSpokenHistory(options: Parameters<typeof createLiveSpo
     },
     /** `asked` is the epoch of the model's ask, or nothing for a typed one, whose answer is the current session's. */
     answered: (asked: number | undefined, answer: string, store: () => Promise<boolean>, action?: VerifiedPcAction,
-      delegationId?: string): void => {
+      delegationId?: string, inputEnd?: number): void => {
       // A replaced session's answer is kept in History but no model is given it.
-      ahead(current).answered(answer, store, asked === undefined || asked === current, action, delegationId);
+      ahead(current).answered(answer, store, asked === undefined || asked === current, action, delegationId, inputEnd);
     },
     claim: (epoch: number, from: number, at: number): ReturnType<LiveSpokenReplies['claim']> => ahead(epoch).claim(from, at),
     flush: (): void => { each(replies => { replies.flush(); }); },

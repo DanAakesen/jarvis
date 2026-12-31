@@ -108,12 +108,14 @@ export async function readFusedRecallContext(
   text: string,
   signal: AbortSignal,
   options: {
+    /** Live counters on the shared SQL pool, supplied only for Chat and delegated Voice. */
+    foregroundPool?: { readonly connected: boolean; readonly available: number; readonly pending: number };
     recentTurns?: readonly string[];
     embedder?: MemoryEmbedder;
     embeddingModel?: string;
     recordUsage?: (inputTokens: number, model: string) => Promise<void>;
   } = {},
-): Promise<{ count: number; context: string; profile: string; matchesOnly: string; status: 'matched' | 'empty' | 'unavailable' | 'skipped' }> {
+): Promise<{ count: number; context: string; profile: string; matchesOnly: string; status: 'matched' | 'empty' | 'unavailable' | 'skipped'; usageOverlap?: boolean }> {
   const profile = trustedContextText(aboutMe);
   const currentText = trustedContextText(text).slice(0, 2_000);
   const recentTurns = (options.recentTurns ?? []).slice(0, 4).map(part => trustedContextText(part).slice(0, 600));
@@ -129,13 +131,30 @@ export async function readFusedRecallContext(
     : Promise.resolve({ method: 'fulltext' as const, memories: [] });
   const model = options.embedder?.model ?? options.embeddingModel ?? 'text-embedding-3-small';
   const semanticAttempted = Boolean(query) && memory.supportsVectorSearch() && options.embedder !== undefined;
+  let usageOverlap: boolean | undefined;
   const semantic = semanticAttempted
     ? (async () => {
       const embedded = options.embedder!.embedWithUsage
         ? await options.embedder!.embedWithUsage(query, signal)
         : { embedding: await options.embedder!.embed(query, signal) };
-      if (embedded.inputTokens !== undefined) await options.recordUsage?.(embedded.inputTokens, model).catch(() => undefined);
-      return memory.searchByVector(embedded.embedding, model, 8, signal);
+      const pool = options.foregroundPool;
+      const search = async () => {
+        if (pool) signal.throwIfAborted();
+        return memory.searchByVector(embedded.embedding, model, 8, signal);
+      };
+      const { inputTokens } = embedded;
+      if (inputTokens === undefined || !options.recordUsage) return search();
+      // Check after embedding, when lexical and other context reads may still own connections.
+      // Only overlap with two idle connections and nobody waiting. Stop still owes one Usage write.
+      if (pool) usageOverlap = !signal.aborted && pool.connected && pool.pending === 0 && pool.available >= 2;
+      const record = async () => options.recordUsage!(inputTokens, model);
+      if (usageOverlap) {
+        const [matches] = await Promise.allSettled([search(), record()]);
+        if (matches.status === 'rejected') throw matches.reason;
+        return matches.value;
+      }
+      await record().catch(() => undefined);
+      return search();
     })()
     : Promise.resolve(null);
   const [lexicalResult, semanticResult] = await Promise.allSettled([lexical, semantic]);
@@ -174,6 +193,7 @@ export async function readFusedRecallContext(
   return {
     count: matches.length,
     context, profile, matchesOnly: recallContext,
+    ...(usageOverlap !== undefined ? { usageOverlap } : {}),
     status: matches.length ? 'matched' : retrievalFailed ? 'unavailable' : terms.length || semanticAttempted ? 'empty' : 'skipped',
   };
 }

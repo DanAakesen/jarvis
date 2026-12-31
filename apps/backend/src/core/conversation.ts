@@ -410,13 +410,14 @@ class EmptyReplyError extends Error {
 
 function logChatLatency(
   request: FastifyRequest,
-  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_complete',
+  phase: 'reflex_targets' | 'jev' | 'reflex_action' | 'agent_first_byte' | 'turn_first_token' | 'turn_answer_text' | 'turn_complete',
   startedAt: number,
+  at = performance.now(),
 ): void {
   request.log.info({
     msg: 'chat.latency',
     phase,
-    durationMs: Math.max(0, performance.now() - startedAt),
+    durationMs: Math.max(0, at - startedAt),
   }, 'chat.latency');
 }
 
@@ -1117,6 +1118,12 @@ return {
           while (!controller.signal.aborted) {
             nativeResultMessages.add(turnMessageId);
             let partial = '';
+            // A streamed delta can become a progress note. Keep its time only if the reply keeps the text.
+            let answerTextAt: number | undefined;
+            const replyDelta = (text: string) => {
+              if (answerTextAt === undefined && text.trim()) answerTextAt = performance.now();
+              return streamEvent('delta', { text });
+            };
             let partialBytes = 0;
             let lastCodeUnit = NaN;
             const roundController = new AbortController();
@@ -1159,7 +1166,7 @@ return {
                   firstTurnTokenLogged = true;
                   logChatLatency(request, 'turn_first_token', turnStartedAt);
                 }
-                yield streamEvent('delta', { text: partial });
+                yield replyDelta(partial);
                 if (turnFastPathAnswer) {
                   rememberFastPathAnswer(request.principal!.objectId, 'chat', sessionId, turnFastPathAnswer);
                 }
@@ -1296,7 +1303,7 @@ return {
                     firstTurnTokenLogged = true;
                     logChatLatency(request, 'turn_first_token', turnStartedAt);
                   }
-                  yield streamEvent('delta', { text: partial });
+                  yield replyDelta(partial);
                 } else {
                 if (piRequested && request.sharedScreenContext) {
                   // The PI agent calls its tools in requests of their own; they find the shared page by this message.
@@ -1385,7 +1392,7 @@ return {
                     if (receipt && !uiDraftCommitToken) {
                       const text = (partial ? '\n\n' : '') + receipt;
                       partial += text;
-                      yield streamEvent('delta', { text });
+                      yield replyDelta(text);
                     }
                     break;
                   }
@@ -1397,6 +1404,7 @@ return {
                     // or unmatched line is only shown as progress and never ends the turn.
                     if (progress && interim.startsWith(progress)) {
                       partial = interim.slice(progress.length);
+                      if (!partial.trim()) answerTextAt = undefined;
                       partialBytes = Buffer.byteLength(partial);
                       lastCodeUnit = partial.charCodeAt(partial.length - 1);
                     }
@@ -1425,7 +1433,7 @@ return {
                   if (delta.length) lastCodeUnit = delta.charCodeAt(delta.length - 1);
                   if (partialBytes > 512 * 1024) throw new Error('Chat response exceeded the size limit');
                   partial += delta;
-                  yield streamEvent('delta', { text: delta });
+                  yield replyDelta(delta);
                   next = readNext();
                 }
                 if (uiDraftCommitToken) {
@@ -1481,7 +1489,7 @@ return {
             }
             if (foodResult && !receiptFailure && !activationFailure) {
               const presented = presentNutritionList(partial, foodResult);
-              if (presented.startsWith(partial)) yield streamEvent('delta', { text: presented.slice(partial.length) });
+              if (presented.startsWith(partial)) yield replyDelta(presented.slice(partial.length));
               partial = presented;
             }
             // Dan hears it when the app opened beside this reply did not open, or may not have.
@@ -1491,7 +1499,7 @@ return {
               if (problem) {
                 const added = partial.trim() ? `\n\n${problem}` : problem;
                 partial += added;
-                yield streamEvent('delta', { text: added });
+                yield replyDelta(added);
               }
             }
             if (!isSteering && visualContext) {
@@ -1572,7 +1580,7 @@ return {
             if (proposal) {
               const question = `${partial.trim() ? '\n\n' : ''}${proposal.question}`;
               partial += question;
-              yield streamEvent('delta', { text: question });
+              yield replyDelta(question);
             }
             if (!partial.trim() && !replyBlocks.length) throw new EmptyReplyError(piRequested && nothingRan());
             if (app.replyNotificationsEnabled) {
@@ -1609,6 +1617,9 @@ return {
               app.notifyReply({ sessionId, messageId: assistantMessage.id });
             } catch {
               request.log.warn('reply_notification.delivery_unavailable');
+            }
+            if (!receiptFailure && !isSteering && answerTextAt !== undefined) {
+              logChatLatency(request, 'turn_answer_text', turnStartedAt, answerTextAt);
             }
             logChatLatency(request, 'turn_complete', turnStartedAt);
             if (visualContext) {

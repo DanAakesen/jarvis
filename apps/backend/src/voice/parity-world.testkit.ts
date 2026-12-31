@@ -24,7 +24,7 @@ import { createLogger } from '../logging.js';
 import type { BackendModule } from '../modules.js';
 import type { PiActivationService } from '../pi/activation.js';
 import { buildPiContext, buildPiEnvironment } from '../pi/context.js';
-import { createPiGateway, type PiGateway } from '../pi/gateway.js';
+import { createPiGateway, type PiGateway, type PiGatewayOptions } from '../pi/gateway.js';
 import { createOwnerGreetingContinuity } from '../pi/greeting-continuity.js';
 import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { dayKey } from '../proactive/time.js';
@@ -100,6 +100,7 @@ export interface WorldOptions {
   /** How long GPT-Realtime 2.1 takes to speak a tool output once the relay has sent it (default none); the stub echoes it as the output transcript that much later. */
   readonly speechLagMs?: (text: string) => number;
   readonly onGatewayTurn?: (channel: 'chat' | 'voice') => void;
+  readonly memoryContext?: PiGatewayOptions['memoryContext'];
   /**
    * Also mount the opt-in Live trial entry (`/voice/live?scope=iphone`) over the same PI gateway, tool door and registry, so `openLive()` can
    * speak to it. Provider and Foundry are loopback fakes; nothing is paid or reached on a network.
@@ -166,7 +167,7 @@ export interface VoiceCall {
 export interface LiveCall {
   readonly device: LiveDevice;
   /** A provider transcript repeating the result. It is absent unless the scenario supplies it. */
-  transcript(text: string): void;
+  transcript(text: string, delayMs?: number): void;
   /** Dan speaks without a new delegation, for example during a typed lookup. */
   hear(text: string): void;
   /** The Jarvis conversation the call opened. */
@@ -407,6 +408,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     monthlyCapDkk: options.monthlyCapDkk ?? 250, timeZone: 'Europe/Copenhagen', store: piStore, registry, activations,
     getToken: async () => 'token', context: async () => persona, fetcher: foundry.fetcher, now: () => fixedNow, streamRetryDelayMs: 0,
     recordUsage: async (record) => { usage.push(record); },
+    ...(options.memoryContext ? { memoryContext: options.memoryContext } : {}),
     log: (event, fields) => logger.info({ msg: event, ...fields }, event),
     ...(greetingContinuity ? { greetingContinuity } : {}),
   });
@@ -921,9 +923,10 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
     const redeliver = (id: string) => { for (const frame of delegationFrames.get(id) ?? []) liveService.emit(providerSession, frame); };
     return {
       device,
-      transcript(delta) {
-        liveService.emit(providerSession, { type: 'session.output_transcript.delta', delta, start_ms: timeline + 10, end_ms: timeline + 510 });
-        timeline += 510;
+      transcript(delta, delayMs = 10) {
+        timeline += delayMs;
+        liveService.emit(providerSession, { type: 'session.output_transcript.delta', delta, start_ms: timeline, end_ms: timeline + 500 });
+        timeline += 500;
       },
       sessionId: device.binding()!.jarvisSessionId,
       hear(text) {

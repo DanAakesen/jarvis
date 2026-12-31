@@ -971,6 +971,7 @@ describe('structured log export', () => {
     ['voice.live_entry.answer_stored', { outcome: 'failed', failure: 'TypeError' }],
     ['voice.live_entry.speech_stored', { outcome: 'failed', failure: 'TypeError' }],
     ['voice.live_entry.speech_stored', { outcome: 'limit' }],
+    ['voice.live_entry.speech_stored', { outcome: 'voiced_answer', scope: 'iphone', transcriptGapMs: 984 }],
     ['voice.live_entry.shared_view', { stage: 'share', epoch: 1, source: 'camera', state: 'started' }],
     ['voice.live_entry.shared_view', { stage: 'delegation', epoch: 1, target: 'responses', sharing: 'screen', inputFragments: 0, sinceInputMs: 500 }],
     ['voice.live_entry.shared_view', { stage: 'call', epoch: 1, tool: 'watch_for_change', sharing: 'both', inputFragments: 2 }],
@@ -1883,28 +1884,42 @@ describe('structured log export', () => {
     expect(await createTelemetry()).toBeUndefined();
     expect(construct).not.toHaveBeenCalled();
   });
-  it('exports only bounded Voice wait times and the same short turn hash used by the tool log', () => {
+  it('exports bounded foreground timings, with the tool correlation hash on Voice only', () => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
     const logger = createLogger({ logLevel: 'info' }, sink, output);
     const waits = { queuedMs: 2, prepareMs: 19, captureWaitMs: 3, proactiveWaitMs: 1,
       historyWaitMs: 5, decisionWaitMs: 10, directActionMs: 20 };
-    const offsets = { admittedMs: 1, budgetReadyMs: 2, conversationReadyMs: 3, contextReadyMs: 6, activationReadyMs: 7,
-      firstSendMs: 8, firstStreamEventMs: 10, firstToolItemMs: 12, responseDoneMs: 65 };
+    const offsets = { memoryStatus: 'matched', memoryMatches: 1, memoryUsageOverlap: true,
+      admittedMs: 1, budgetReadyMs: 2, conversationReadyMs: 3, memoryReadyMs: 5, contextReadyMs: 6, activationReadyMs: 7,
+      firstSendMs: 8, firstStreamEventMs: 10, firstToolItemMs: 12, firstAnswerTextMs: 60, responseDoneMs: 65, settledMs: 70 };
     logger.info({ ...waits, text: 'secret' }, 'voice.ask_dispatch');
     logger.info({ state: 'selected', batched: true, literalSelection: 'secret' }, 'app.literal_write');
     logger.info({ channel: 'voice', ...offsets, turnHash: 'ab129aae', input: 'secret' }, 'pi.turn');
     logger.info({ channel: 'chat', ...offsets, turnHash: 'ab129aae' }, 'pi.turn');
     logger.info({ queuedMs: -1, historyWaitMs: 'secret', decisionWaitMs: 600_001 }, 'voice.ask_dispatch');
     logger.info({ channel: 'voice', firstToolItemMs: 1.5, firstSendMs: 'secret', turnHash: 'secret' }, 'pi.turn');
+    logger.info({ channel: 'chat', memoryReadyMs: -1, firstAnswerTextMs: 'secret', settledMs: 600_001,
+      memoryStatus: 'secret', memoryMatches: 5, memoryUsageOverlap: 'secret' }, 'pi.turn');
+    logger.info({ channel: 'voice', transport: 'live', transcript: 'secret' }, 'voice.pi_turn');
+    logger.info({ channel: 'voice', transport: 'secret' }, 'voice.pi_turn');
+    logger.info({ outcome: 'answer_unconfirmed', transcriptGapMs: 100 }, 'voice.live_entry.speech_stored');
+    for (const transcriptGapMs of [-1, 0.1, 600_001, 'secret']) {
+      logger.info({ outcome: 'voiced_answer', transcriptGapMs }, 'voice.live_entry.speech_stored');
+    }
     const base = { level: 30, time: expect.any(Number), service: 'jarvis-backend' };
     expect(records.map(record => JSON.parse(record))).toEqual([
       { ...base, msg: 'voice.ask_dispatch', ...waits },
       { ...base, msg: 'app.literal_write', state: 'selected', batched: true },
       { ...base, msg: 'pi.turn', channel: 'voice', ...offsets, turnHash: 'ab129aae' },
-      { ...base, msg: 'pi.turn', channel: 'chat' },
+      { ...base, msg: 'pi.turn', channel: 'chat', ...offsets },
       { ...base, msg: 'voice.ask_dispatch' }, { ...base, msg: 'pi.turn', channel: 'voice' },
+      { ...base, msg: 'pi.turn', channel: 'chat' },
+      { ...base, msg: 'voice.pi_turn', channel: 'voice', transport: 'live' },
+      { ...base, msg: 'voice.pi_turn', channel: 'voice' },
+      { ...base, msg: 'voice.live_entry.speech_stored', outcome: 'answer_unconfirmed' },
+      ...Array(4).fill({ ...base, msg: 'voice.live_entry.speech_stored', outcome: 'voiced_answer' }),
     ]);
     expect(JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('secret');
   });
@@ -2174,7 +2189,7 @@ describe('structured log export', () => {
       outcome: 'ok', durationMs: 45.6, query: 'memory-secret',
     }, 'memory.embedding');
     for (const phase of [
-      'turn_first_token', 'turn_complete', 'chat_history_verification', 'chat_context',
+      'turn_first_token', 'turn_answer_text', 'turn_complete', 'chat_history_verification', 'chat_context',
       'tool_catalogue', 'settings', 'turn_context', 'prompt_build', 'model_first_delta',
       'model_coordination', 'model_request', 'model_to_first_delta', 'agent_pre_model',
       'agent_first_delta', 'agent_auth', 'session_start', 'model_auth_max', 'model_request_max',
@@ -2189,13 +2204,13 @@ describe('structured log export', () => {
       outcome: 'ok', durationMs: 45.6, msg: 'memory.embedding',
     });
     expect(records.slice(2).map((record) => JSON.parse(record).phase)).toEqual([
-      'turn_first_token', 'turn_complete', 'chat_history_verification', 'chat_context',
+      'turn_first_token', 'turn_answer_text', 'turn_complete', 'chat_history_verification', 'chat_context',
       'tool_catalogue', 'settings', 'turn_context', 'prompt_build', 'model_first_delta',
       'model_coordination', 'model_request', 'model_to_first_delta', 'agent_pre_model',
       'agent_first_delta', 'agent_auth', 'session_start', 'model_auth_max', 'model_request_max',
     ]);
     expect(records.slice(2).map((record) => JSON.parse(record).durationMs))
-      .toEqual(Array(18).fill(234.5));
+      .toEqual(Array(19).fill(234.5));
     expect(records.join('')).not.toContain('secret');
     expect(JSON.stringify(sdk.trackTrace.mock.calls)).not.toContain('secret');
   });
