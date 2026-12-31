@@ -477,6 +477,8 @@ struct FactoryTimelineSheetView: View {
     let row: FactoryTimelineRow?
     let feed: FactoryTimelineDetailFeed?
     let isReading: Bool
+    /// Items moved after the detail was read.
+    let isOutdated: Bool
     let language: JarvisAppLanguage
     let onRetry: () -> Void
     let onRefresh: () -> Void
@@ -484,6 +486,9 @@ struct FactoryTimelineSheetView: View {
     let onClose: () -> Void
 
     @State private var openItem: Int?
+    /// The release's row the open item came from.
+    @State private var openedRow: String?
+    @AccessibilityFocusState private var focusedRow: String?
     @Environment(\.openURL) private var openURL
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -499,18 +504,36 @@ struct FactoryTimelineSheetView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.spacing.small) {
-                if let detail, let openItem, let item = detail.item(openItem) {
-                    itemPage(detail, item: item)
-                } else {
-                    releasePage
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    if let detail, let openItem, let item = detail.item(openItem) {
+                        VStack(alignment: .leading, spacing: theme.spacing.small) {
+                            itemPage(detail, item: item)
+                        }
+                        .accessibilityAction(.escape) { showRelease() }
+                    } else {
+                        releasePage
+                    }
+                }
+                .padding(theme.spacing.large)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityIdentifier("factory.timeline.sheet")
+            .onChange(of: openItem) { _, item in
+                let row = openedRow
+                Task {
+                    // The other page is laid out first.
+                    await Task.yield()
+                    if item != nil {
+                        proxy.scrollTo(Self.itemTop, anchor: .top)
+                    } else if let row {
+                        proxy.scrollTo(row, anchor: .center)
+                        focusedRow = row
+                    }
                 }
             }
-            .padding(theme.spacing.large)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .accessibilityIdentifier("factory.timeline.sheet")
     }
 
     // MARK: - A release
@@ -523,8 +546,10 @@ struct FactoryTimelineSheetView: View {
         if let remark = row?.remark { quiet(remark) }
         if let failure = feed?.failure, !isReading {
             JarvisFailureNotice(
-                title: failure == .expired ? "This view is out of date" : "The details did not load",
-                message: failure == .expired ? "Read the releases again." : "Nothing was changed.",
+                title: failure == .expired ? "This view is out of date"
+                    : failure == .tooLarge ? "Too much to show here" : "The details did not load",
+                message: failure == .expired ? "Read the releases again."
+                    : failure == .tooLarge ? "This release is larger than can be sent." : "Nothing was changed.",
                 actionTitle: failure == .expired ? "Refresh" : "Retry",
                 action: failure == .expired ? onRefresh : onRetry)
         }
@@ -599,7 +624,7 @@ struct FactoryTimelineSheetView: View {
                     Text(section.to.title).foregroundStyle(section.to.colour ?? design.palette.ink)
                 }
             }
-            ForEach(section.numbers, id: \.self) { itemRow(detail, number: $0) }
+            ForEach(section.numbers, id: \.self) { itemRow(detail, number: $0, in: section.id) }
         }
         if sections.isEmpty && !detail.hasUnlistedMoves {
             quiet(detail.changes == nil ? "What moved is not recorded." : "Nothing moved.")
@@ -613,25 +638,15 @@ struct FactoryTimelineSheetView: View {
     private func carried(_ detail: FactoryTimelineDetail) -> some View {
         let issues = detail.releasedIssues
         let unlinked = detail.unlinkedCommits
-        let delivery = detail.point?.delivery
-        let isShipped = delivery != .nothing && detail.point?.outcome == .success
-        sectionTitle(count: issues.count + unlinked.count) {
-            Text(isShipped ? "In this release" : "Not delivered")
+        sectionTitle(count: detail.carriedCount) {
+            Text(detail.carriedTitle)
         }
-        if delivery == .unconfirmed { quiet("Delivery is not confirmed.") }
-        ForEach(issues, id: \.self) { itemRow(detail, number: $0) }
+        if detail.point?.delivery == .unconfirmed { quiet("Delivery is not confirmed.") }
+        ForEach(issues, id: \.self) { itemRow(detail, number: $0, in: "carried") }
         ForEach(unlinked, id: \.sha) { commit in
             line(title: commit.title, note: "commit")
         }
-        switch detail.contents?.status {
-        case .pending: quiet("Still reading what it carried.")
-        case .partial: quiet(["May be incomplete.", detail.contents?.reason].compactMap { $0 }.joined(separator: " "))
-        case .unknown, nil: quiet(detail.contents?.reason ?? "What it carried is not recorded.")
-        case .complete:
-            if issues.isEmpty && unlinked.isEmpty {
-                quiet(isShipped ? "No change is named in its commits." : "Nothing shipped.")
-            }
-        }
+        if let note = detail.carriedNote { quiet(note) }
     }
 
     // MARK: - One item
@@ -639,9 +654,12 @@ struct FactoryTimelineSheetView: View {
     @ViewBuilder
     private func itemPage(_ detail: FactoryTimelineDetail, item: FactoryTimelineDetail.Item) -> some View {
         let facts = detail.facts(for: item, now: Date(), timeZone: timeline?.timeZone, locale: language.locale)
-        heading(facts.title)
+        heading(facts.title).id(Self.itemTop)
         if let devices = facts.devices { quiet(devices) }
-        fact("Now", value: facts.now, colour: facts.place?.colour)
+        fact(isOutdated ? "Last read" : "Now", value: facts.now, colour: facts.place?.colour)
+        if isOutdated {
+            quiet(isReading ? "Reading where it is now\u{2026}" : "It may have moved since this was read.")
+        }
         if let reported = facts.reported { fact("Reported", value: reported) }
         fact("iPhone builds", value: facts.builds)
         fact("Server", value: facts.server)
@@ -656,6 +674,20 @@ struct FactoryTimelineSheetView: View {
             }
         }
         .padding(.top, theme.spacing.small)
+        HStack(spacing: theme.spacing.small) {
+            JarvisLabelledButton(
+                title: "Back to release", identifier: "factory.timeline.back", isFullWidth: true,
+                action: showRelease)
+            JarvisLabelledButton(
+                title: "Close", identifier: "factory.timeline.close", isFullWidth: true, action: onClose)
+        }
+    }
+
+    private static let itemTop = "factory.timeline.item.top"
+
+    /// Back on the release, at the row the item was opened from.
+    private func showRelease() {
+        openItem = nil
     }
 
     // MARK: - Lines
@@ -675,12 +707,12 @@ struct FactoryTimelineSheetView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func sectionTitle<Title: View>(count: Int, @ViewBuilder title: () -> Title) -> some View {
+    private func sectionTitle<Title: View>(count: Int?, @ViewBuilder title: () -> Title) -> some View {
         VStack(spacing: theme.spacing.xxSmall) {
             HStack(spacing: theme.spacing.xxSmall) {
                 title()
                 Spacer(minLength: theme.spacing.small)
-                Text(String(count))
+                Text(count.map(String.init) ?? "\u{2013}")
                     .monospacedDigit()
                     .foregroundStyle(design.palette.inkFaint)
             }
@@ -693,15 +725,19 @@ struct FactoryTimelineSheetView: View {
         .accessibilityAddTraits(.isHeader)
     }
 
-    private func itemRow(_ detail: FactoryTimelineDetail, number: Int) -> some View {
+    private func itemRow(_ detail: FactoryTimelineDetail, number: Int, in part: String) -> some View {
         let item = detail.item(number)
         let devices = item?.devices?.map { FactoryDevice(area: $0).label }.joined(separator: " + ")
+        let key = "\(part)-\(number)"
         return JarvisRowButton(identifier: "factory.timeline.item.\(number)") {
+            openedRow = key
             openItem = number
         } content: {
             line(title: detail.title(of: number), note: devices)
         }
         .disabled(item == nil)
+        .accessibilityFocused($focusedRow, equals: key)
+        .id(key)
     }
 
     private func line(title: String, note: String?) -> some View {

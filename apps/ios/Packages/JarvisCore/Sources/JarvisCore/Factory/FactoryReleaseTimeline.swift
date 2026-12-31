@@ -178,7 +178,7 @@ public struct FactoryReleaseTimeline: Codable, Equatable, Sendable {
     /// A newer first page over what is loaded. Older pages stay only while the two share a release, so none is
     /// skipped between them.
     public func merged(over loaded: FactoryReleaseTimeline) -> FactoryReleaseTimeline {
-        guard nextBefore != nil, loaded.project.id == project.id, !pointIDs.isDisjoint(with: loaded.pointIDs)
+        guard nextBefore != nil, loaded.project == project, !pointIDs.isDisjoint(with: loaded.pointIDs)
         else { return self }
         var result = self
         result.days = Self.merge(days, loaded.days)

@@ -21,25 +21,28 @@ public struct FactoryTimelineCell: Equatable, Identifiable, Sendable {
         return words
     }
 
-    /// Movements are shown only beside the total they add up to.
+    /// A total is only ever a reading's own figure, and movements are shown only beside the total they add up to.
     public static func cells(
         counts: FactoryTimelineCounts?, changes: FactoryTimelineChange?
     ) -> [FactoryTimelineCell] {
         FactoryTimelineGroup.allCases.map { group in
+            let total = counts?[group]
             let change = changes?.groups[group]
-            let total = counts?[group] ?? change?.after
-            let agreed = change.flatMap { $0.after == nil || $0.after == total ? $0 : nil }
+            let agreed = total.flatMap { total in change.flatMap { $0.after == nil || $0.after == total ? $0 : nil } }
             return FactoryTimelineCell(
                 group: group, total: total, added: agreed?.addedCount, removed: agreed?.removedCount)
         }
     }
 
     /// Now with today's movements, for the figures that stay at the top. Until the timeline has a reading, the
-    /// Overview's figures stand in.
+    /// Overview's figures stand in without movements: today's were counted on the timeline's own reading.
     public static func header(
-        timeline: FactoryReleaseTimeline?, overview: FactoryOverview?
+        timeline: FactoryReleaseTimeline?, overview: FactoryOverview?, now: Date
     ) -> [FactoryTimelineCell] {
-        cells(counts: timeline?.now.counts ?? overview?.timelineCounts, changes: timeline?.today?.changes)
+        let read = timeline?.now.counts
+        let clock = FactoryTimelineClock(timeZone: timeline?.timeZone, now: now, locale: .current)
+        let today = timeline?.today.flatMap { $0.date == clock.day(now) ? $0 : nil }
+        return cells(counts: read ?? overview?.timelineCounts, changes: read == nil ? nil : today?.changes)
     }
 }
 
@@ -119,6 +122,7 @@ public struct FactoryTimelineLedger: Equatable, Sendable {
         let clock = FactoryTimelineClock(timeZone: timeline.timeZone, now: now, locale: locale)
         let read = FactoryOverviewTime.date(timeline.now.observedAt ?? timeline.generatedAt) ?? now
         let readDay = clock.day(read)
+        let currentDay = clock.day(now)
 
         var placed = [Self.nowRow(timeline, uploading: uploading, at: read, day: readDay, clock: clock)]
         for day in timeline.days {
@@ -128,6 +132,11 @@ public struct FactoryTimelineLedger: Equatable, Sendable {
             timeline.days.flatMap { day in day.points.map { ($0.id, Self.name($0)) } },
             uniquingKeysWith: { first, _ in first })
 
+        let gaps = (timeline.gaps ?? []).compactMap { gap -> (from: Date, to: Date)? in
+            guard let from = FactoryOverviewTime.date(gap.from),
+                  let to = FactoryOverviewTime.date(gap.to) else { return nil }
+            return (from, to)
+        }
         var entries: [String: [Entry]] = [:]
         for (index, item) in placed.enumerated() {
             let older = index + 1 < placed.count ? placed[index + 1] : nil
@@ -145,13 +154,9 @@ public struct FactoryTimelineLedger: Equatable, Sendable {
             }
             entries[item.day, default: []].append(.row(row))
             guard let older else { continue }
-            if let gap = (timeline.gaps ?? []).lazy.compactMap({ gap -> (Date, Date)? in
-                guard let from = FactoryOverviewTime.date(gap.from), let to = FactoryOverviewTime.date(gap.to),
-                      from < item.at, to > older.at else { return nil }
-                return (from, to)
-            }).first {
+            if let gap = gaps.first(where: { $0.from < item.at && $0.to > older.at }) {
                 entries[item.day, default: []].append(
-                    .gap(id: "gap-\(row.id)", text: "Not recorded \(clock.span(gap.0, gap.1))"))
+                    .gap(id: "gap-\(row.id)", text: "Not recorded \(clock.span(gap.from, gap.to))"))
             } else if item.day == older.day, item.at.timeIntervalSince(older.at) >= Self.quietAfter {
                 let hours = Int((item.at.timeIntervalSince(older.at) / 3_600).rounded())
                 entries[item.day, default: []].append(.gap(id: "gap-\(row.id)", text: "\(hours)h without a release"))
@@ -174,7 +179,9 @@ public struct FactoryTimelineLedger: Equatable, Sendable {
                     counts: record?.counts ?? (date == readDay ? timeline.now.counts : nil), changes: changes),
                 entries: entries[date] ?? [])
         }
-        todayFrom = timeline.today.flatMap { Self.start(of: $0.date, since: $0.changes?.since, clock: clock) }
+        todayFrom = timeline.today.flatMap {
+            $0.date == currentDay ? Self.start(of: $0.date, since: $0.changes?.since, clock: clock) : nil
+        }
         hasEarlier = timeline.nextBefore != nil
         footnote = timeline.nextBefore == nil
             ? timeline.historySince.flatMap(FactoryOverviewTime.date).map { "Recorded since \(clock.stamp($0))." }
@@ -317,6 +324,37 @@ public struct FactoryTimelineLedger: Equatable, Sendable {
     }
 }
 
+/// The prepared ledger, kept while what it is made from stays the same, so a redraw or opening a release does not
+/// lay the whole timeline out again.
+public struct FactoryTimelineLedgerMemo: Sendable {
+    private struct Key: Equatable {
+        let timeline: FactoryReleaseTimeline
+        let uploading: [Int]
+        /// Today's title and clock words change with the day.
+        let day: String
+        let locale: String
+    }
+
+    private var key: Key?
+    private var ledger: FactoryTimelineLedger?
+    public private(set) var builds = 0
+
+    public init() {}
+
+    public mutating func ledger(
+        for timeline: FactoryReleaseTimeline, uploading: [Int], now: Date, locale: Locale
+    ) -> FactoryTimelineLedger {
+        let day = FactoryTimelineClock(timeZone: timeline.timeZone, now: now, locale: locale).day(now)
+        let wanted = Key(timeline: timeline, uploading: uploading, day: day, locale: locale.identifier)
+        if wanted == key, let ledger { return ledger }
+        let built = FactoryTimelineLedger(timeline: timeline, uploading: uploading, now: now, locale: locale)
+        key = wanted
+        ledger = built
+        builds += 1
+        return built
+    }
+}
+
 private extension FactoryTimelineRow {
     func remarking(_ words: String) -> FactoryTimelineRow {
         FactoryTimelineRow(
@@ -436,24 +474,6 @@ public extension FactoryTimelinePoint {
     }
 }
 
-public extension FactoryViewContext {
-    /// From a release's item to the same item on Overview: the group Overview lists it in now, else the one the
-    /// release's observation had it in. An item no longer listed opens Done with the earlier issues. Returns the group
-    /// to open at, with the item when it has one.
-    mutating func showInOverview(
-        _ issue: Int, place: FactoryTimelinePlace?, report: FactoryOverview?, projectID: String
-    ) -> FactoryWorkFocus {
-        let listed = report?.items.first { $0.issue.number == issue }
-        let tone = listed?.tone ?? place?.tone ?? .done
-        let focus = FactoryWorkFocus(projectID: projectID, tone: tone, issue: issue)
-        apply(focus, listed: [projectID])
-        if listed == nil {
-            if tone == .done { showsEarlier = true } else if report?.truncated == true { showsUnlisted = true }
-        }
-        return focus
-    }
-}
-
 public extension FactoryTimelineDetail {
     /// The largest movement first.
     var moveSections: [FactoryTimelineMoveSection] {
@@ -487,6 +507,29 @@ public extension FactoryTimelineDetail {
 
     /// Commits whose issue is unknown, which are still in the release.
     var unlinkedCommits: [Contents.Commit] { (contents?.commits ?? []).filter { ($0.issues ?? []).isEmpty } }
+
+    private var isShipped: Bool { point?.delivery != .nothing && point?.outcome == .success }
+
+    var carriedTitle: String { isShipped ? "In this release" : "Not delivered" }
+
+    /// Nil while what it carried is not known, so an unread release never counts as nothing.
+    var carriedCount: Int? {
+        let count = releasedIssues.count + unlinkedCommits.count
+        return count > 0 || contents?.status == .complete ? count : nil
+    }
+
+    /// What can be trusted about the contents, in the server's own words for why not.
+    var carriedNote: String? {
+        let reason = contents?.reason.flatMap { $0.isEmpty ? nil : $0 }
+        switch contents?.status {
+        case .pending: return ["Still reading what it carried.", reason].compactMap { $0 }.joined(separator: " ")
+        case .partial: return ["May be incomplete.", reason].compactMap { $0 }.joined(separator: " ")
+        case .unknown, nil: return reason ?? "What it carried is not recorded."
+        case .complete:
+            guard releasedIssues.isEmpty && unlinkedCommits.isEmpty else { return nil }
+            return isShipped ? "No change is named in its commits." : "Nothing shipped."
+        }
+    }
 
     func item(_ number: Int) -> Item? { items.first { $0.number == number } }
 

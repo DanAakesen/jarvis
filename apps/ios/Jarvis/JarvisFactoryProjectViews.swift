@@ -291,11 +291,14 @@ struct FactoryOverviewView: View {
     let onClearSearch: () -> Void
     let onRetry: () -> Void
     let beyond: FactoryBeyondData
+    /// An item opened from a release that no part here can show.
+    var revealNote: FactoryRevealNote?
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.openURL) private var openURL
 
     static func anchor(_ tone: FactoryOverviewTone) -> String { "group-\(tone.rawValue)" }
     static func anchor(issue: Int) -> String { "issue-\(issue)" }
+    static let noteAnchor = "factory.reveal.note"
 
     private var isSearching: Bool { !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -320,7 +323,14 @@ struct FactoryOverviewView: View {
         let shown = FactoryOverviewCopy.shownGroups(report)
         let isQuiet = report.openCount == 0 && report.count(of: .done) == 0
         let hidden = hiddenNeeds(report)
-        let extra = beyond.board.map { $0.beyond(beyond.report ?? report, search: searchText) }
+        // The item opened from a release leads the part that holds it.
+        let extra = beyond.board.map { board in
+            let parts = board.beyond(beyond.report ?? report, search: searchText)
+            func leading(_ rows: [FactoryFloorRow]) -> [FactoryFloorRow] {
+                rows.filter { $0.id == context.revealedIssue } + rows.filter { $0.id != context.revealedIssue }
+            }
+            return (open: leading(parts.open), done: leading(parts.done))
+        }
         let searchesBeyond = isSearching && (context.showsEarlier || report.truncated)
         let unlisted = [FactoryOverviewTone.needsDan, .test, .working, .queued]
             .reduce(0) { $0 + report.unlisted(of: $1) }
@@ -328,6 +338,7 @@ struct FactoryOverviewView: View {
         let wantsBeyond = searchesBeyond || (!isSearching
             && ((context.showsEarlier && isOpen(.done)) || (context.showsUnlisted && report.truncated && unlisted > 0)))
         return VStack(alignment: .leading, spacing: theme.spacing.medium) {
+            if let revealNote { revealLine(revealNote, repo: report.project.repo) }
             if !isQuiet && !isSearching { summary(report) }
             if let focus, report.count(of: focus.tone) == 0, focus.tone == .needsDan || focus.tone == .test {
                 FactoryQuietLine(text: copy.text(focus.tone == .test ? .focusNoTests : .focusNoDecisions))
@@ -353,6 +364,8 @@ struct FactoryOverviewView: View {
                 searchEarlier(found: shown.contains { !rows($0, report: report).isEmpty })
             } else if report.truncated && unlisted > 0 {
                 unlistedIssues(unlisted, rows: extra?.open)
+            } else if let row = extra?.open.first(where: { $0.id == context.revealedIssue }) {
+                beyondSection([(title: "Not listed above", rows: [row])], emptyText: "")
             }
             if hidden.decisions + hidden.tests > 0 {
                 FactoryHiddenNeedsLine(decisions: hidden.decisions, tests: hidden.tests, onClear: onClearSearch)
@@ -365,6 +378,23 @@ struct FactoryOverviewView: View {
     }
 
     private static let earlierTitle = "Earlier \u{B7} 14 days"
+
+    private func revealLine(_ note: FactoryRevealNote, repo: String) -> some View {
+        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            FactoryQuietLine(
+                text: note.isUnread
+                    ? "Could not check where #\(note.issue) is now."
+                    : "#\(note.issue) is not in this Overview or its 14-day history.")
+            if let url = FactoryTimelineLedger.githubURL(
+                "https://github.com/\(repo)/issues/\(note.issue)", repo: repo) {
+                JarvisLabelledButton(
+                    title: "Open on GitHub", identifier: "factory.reveal.github", isCompact: true
+                ) { openURL(url) }
+                .padding(.horizontal, theme.spacing.xSmall)
+            }
+        }
+        .id(Self.noteAnchor)
+    }
 
     private func searchParts(
         _ extra: (open: [FactoryFloorRow], done: [FactoryFloorRow])?, truncated: Bool
