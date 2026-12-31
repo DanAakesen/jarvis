@@ -54,6 +54,7 @@ public enum WatchAction: String, Codable, Sendable {
     case dashboard, brief, agenda, bodyFat, notes, note
     case createWatchTask, updateWatchTask, completeWatchTask
     case answerReminder
+    case respondToNotification
     case startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
     case startDictation, dictationAudio, finishDictation, cancelDictation
 }
@@ -79,6 +80,7 @@ public struct WatchRequest: Codable, Equatable, Sendable {
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
             (action != .completeWatchTask || completionWatchTask != nil) &&
             (action != .answerReminder || reminder != nil) &&
+            (action != .respondToNotification || notificationResponse != nil) &&
             (action != .captureLift || liftCapture != nil) &&
             (action != .logWorkout || sessionInput != nil) && validDictation
     }
@@ -103,6 +105,24 @@ public struct WatchRequest: Codable, Equatable, Sendable {
 public extension WatchRequest {
     static func answerReminder(_ action: JarvisReminderAction, session: UUID) throws -> Self {
         .init(action: .answerReminder, text: action.decision.rawValue, itemID: action.id, data: try WatchCodec.encode(session))
+    }
+
+    static func respond(to action: JarvisNotificationAction, session: UUID, confirmDelete: Bool = false) throws -> Self {
+        .init(action: .respondToNotification, itemID: session.uuidString,
+              data: try WatchCodec.encode(action), flag: confirmDelete)
+    }
+
+    func response(for session: UUID) -> JarvisNotificationAction? {
+        guard itemID == session.uuidString else { return nil }
+        return notificationResponse
+    }
+
+    private var notificationResponse: JarvisNotificationAction? {
+        guard action == .respondToNotification, let itemID, UUID(uuidString: itemID) != nil,
+              text == nil, sequence == nil, let flag, let data,
+              let value = try? JSONDecoder().decode(JarvisNotificationAction.self, from: data) else { return nil }
+        if flag, case .undo = value { return value }
+        return flag ? nil : value
     }
 
     func reminder(for session: UUID) -> JarvisReminderAction? {

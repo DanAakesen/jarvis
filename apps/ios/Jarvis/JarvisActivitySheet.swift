@@ -13,6 +13,8 @@ struct JarvisActivitySheet: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @State private var expandedGroups = Set<String>()
+    @State private var editingProposal: String?
+    @State private var responses = [String: String]()
     @State private var tab: Tab = .needsYou
     @ObservedObject var model: JarvisChatModel
     let kind: ActivitySheetKind
@@ -164,6 +166,7 @@ struct JarvisActivitySheet: View {
                        identifier: "activity.empty")
         } else {
             ForEach(confirmations, id: \.id) { confirmation in approvalCard(confirmation) }
+            ForEach(model.nowFeed?.questions ?? []) { question in questionCard(question) }
             if !presentation.actionable.isEmpty { failedTaskSection(presentation.actionable) }
             ForEach(NowFeedActivityCategory.allCases.filter { Self.needsYouCategories.contains($0) }, id: \.self) { category in
                 let items = needsYouItems.filter { $0.category == category }
@@ -204,8 +207,53 @@ struct JarvisActivitySheet: View {
         .accessibilityIdentifier(identifier)
     }
 
-    /// One pending confirmation (the approval card): what Jarvis wants to do, when the request lapses, and
-    /// Decline / Approve. The backend takes only approve or reject, so there is no Change button.
+    private func questionCard(_ question: JarvisNotificationQuestion) -> some View {
+        let busy = model.answeringNotifications.contains(question.id)
+        return JarvisPanel(title: "Question", subtitle: "Until " + timeOnlyString(question.expiresAt)) {
+            Text(question.summary)
+                .font(JarvisFont.font(size: JarvisActivitySheetMetrics.bodySize, weight: .medium))
+                .foregroundStyle(design.palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(question.options, id: \.self) { option in
+                Button(option) {
+                    if let action = question.answer(option) { Task { await model.respond(action) } }
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.standard))
+                .disabled(busy || model.fixtureMode)
+            }
+            responseField(id: question.id, changing: false, busy: busy) { question.answer($0) }
+        }
+        .accessibilityIdentifier("activity.question." + question.id)
+    }
+
+    private func responseField(id: String, changing: Bool, busy: Bool,
+                               action: @escaping (String) -> JarvisNotificationAction?) -> some View {
+        let text = (responses[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let limit = changing ? 440 : 20_000
+        return JarvisThemeVStack(spacing: .small) {
+            JarvisField(label: changing ? "What should change?" : "Your answer",
+                        text: Binding(get: { responses[id] ?? "" }, set: { responses[id] = $0 }),
+                        placeholder: "Type or dictate", error: text.utf16.count > limit ? "Please shorten your response." : nil,
+                        identifier: "activity.response." + id, isMultiline: true)
+            HStack(spacing: theme.spacing.small) {
+                if changing {
+                    Button("Cancel") {
+                        responses[id] = nil
+                        editingProposal = nil
+                    }.buttonStyle(JarvisDesignButtonStyle(.standard))
+                }
+                Spacer(minLength: 0)
+                Button(busy ? "Sending…" : (changing ? "Request change" : "Send answer")) {
+                    if let response = action(text) { Task { await model.respond(response) } }
+                }
+                .buttonStyle(JarvisDesignButtonStyle(.primary))
+                .disabled(text.isEmpty || text.utf16.count > limit)
+            }
+        }
+        .disabled(model.fixtureMode || busy)
+    }
+
+    /// Only a live proposal awaiting a response in its own turn can take a correction.
     private func approvalCard(_ confirmation: PendingConfirmation) -> some View {
         let palette = design.palette
         let busy = model.isResolving(confirmation)
@@ -218,6 +266,27 @@ struct JarvisActivitySheet: View {
                 .font(JarvisFont.font(size: JarvisActivitySheetMetrics.bodySize, weight: .medium))
                 .foregroundStyle(palette.ink)
                 .fixedSize(horizontal: false, vertical: true)
+            if editingProposal == confirmation.id, confirmation.canChange == true {
+                responseField(id: confirmation.id, changing: true, busy: busy) { .change(confirmation.id, $0) }
+            } else {
+                approvalButtons(confirmation, busy: busy)
+            }
+            if model.fixtureMode {
+                Text(copy(.activityFixtureApproval))
+                    .font(JarvisFont.font(size: JarvisActivitySheetMetrics.noteSize))
+                    .foregroundStyle(palette.inkFaint)
+            }
+        }
+        .accessibilityIdentifier("activity.confirmation.\(confirmation.id)")
+    }
+
+    private func approvalButtons(_ confirmation: PendingConfirmation, busy: Bool) -> some View {
+        JarvisThemeVStack(spacing: .small) {
+            if confirmation.canChange == true {
+                Button("Change it") { editingProposal = confirmation.id }
+                    .buttonStyle(JarvisDesignButtonStyle(.standard))
+                    .accessibilityIdentifier("activity.confirmation.change." + confirmation.id)
+            }
             HStack(spacing: theme.spacing.small) {
                 Spacer(minLength: 0)
                 Button {
@@ -239,14 +308,8 @@ struct JarvisActivitySheet: View {
                 .buttonStyle(JarvisDesignButtonStyle(.primary))
                 .accessibilityIdentifier("activity.confirmation.approve.\(confirmation.id)")
             }
-            .disabled(model.fixtureMode || busy)
-            if model.fixtureMode {
-                Text(copy(.activityFixtureApproval))
-                    .font(JarvisFont.font(size: JarvisActivitySheetMetrics.noteSize))
-                    .foregroundStyle(palette.inkFaint)
-            }
         }
-        .accessibilityIdentifier("activity.confirmation.\(confirmation.id)")
+        .disabled(model.fixtureMode || busy)
     }
 
     private func approvalKindTitle(_ kind: ConfirmationActionKind) -> String {
@@ -258,6 +321,7 @@ struct JarvisActivitySheet: View {
         case .createRepository: "Create repository"
         case .computerUse: "Computer use"
         case .spendMoney: "Spend money"
+        case .modelDeployment: "Model deployment"
         case .other: "Approval"
         }
     }

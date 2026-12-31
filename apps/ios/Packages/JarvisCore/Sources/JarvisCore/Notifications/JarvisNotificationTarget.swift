@@ -59,6 +59,7 @@ public struct JarvisCalendarEventTarget: Equatable, Sendable {
 /// Everything the unlock gate holds while the app is covered: a widget, control or Live Activity link, or a tapped
 /// notification. There is one slot, so a newer item of either kind replaces the older one.
 public enum JarvisGateItem: Equatable, Sendable {
+    case response(JarvisNotificationAction)
     case link(URL)
     case notification(JarvisNotificationTarget)
     case reminder(JarvisReminderAction)

@@ -107,6 +107,7 @@ public final class JarvisChatClient: Sendable {
         visualContext: ChatVisualContext? = nil,
         draftRevision: Int? = nil,
         submissionId: ChatSubmissionID? = nil,
+        notificationQuestionId: ChatSubmissionID? = nil,
         homeBriefingRef: JarvisHomeBriefingRef? = nil,
         mailSelection: JarvisMailSelection? = nil,
         beforeSend: (@Sendable () async throws -> Void)? = nil
@@ -121,6 +122,7 @@ public final class JarvisChatClient: Sendable {
             visualContext: visualContext,
             draftRevision: draftRevision,
             submissionId: submissionId?.rawValue,
+            notificationQuestionId: notificationQuestionId?.rawValue,
             homeBriefingRef: homeBriefingRef.map { SendTurnRequest.HomeRef(id: $0.id, revision: $0.revision) },
             mailSelection: mailSelection,
             mailSurface: mailSelection == nil ? nil : "iphone"
@@ -138,6 +140,9 @@ public final class JarvisChatClient: Sendable {
             if response.statusCode == 409 {
                 // The server checks a stored press before every other refusal, so its answer is read first.
                 if let answer = Self.submissionAnswer(from: refused, sentID: submissionId) { throw answer }
+                if notificationQuestionId != nil,
+                   let error = try? JSONDecoder().decode([String: String].self, from: refused),
+                   error["error"] == "question_changed" { throw JarvisClientError.httpStatus(404) }
                 if let refusal = Self.draftRefusal(from: refused, sessionId: sessionId, requestedRevision: draftRevision) {
                     throw JarvisChatClientError.draftAlreadySent(refusal)
                 }
@@ -823,6 +828,7 @@ private struct SendTurnRequest: Encodable {
     let visualContext: ChatVisualContext?
     let draftRevision: Int?
     let submissionId: String?
+    let notificationQuestionId: String?
     let homeBriefingRef: HomeRef?
     let mailSelection: JarvisMailSelection?
     let mailSurface: String?

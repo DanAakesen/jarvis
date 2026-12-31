@@ -98,17 +98,22 @@ struct WatchRoot: View {
         .alert("Jarvis", isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button("OK") { model.error = nil }
         } message: { Text(model.error ?? "") }
-        .alert("Reminder", isPresented: Binding(
-            get: { connection.reminderReceipt != nil && model.error == nil },
-            set: { if !$0 { connection.reminderReceipt = nil } }
-        ), presenting: connection.reminderReceipt) { receipt in
+        .alert("Notification", isPresented: Binding(
+            get: { connection.notificationReceipt != nil && model.error == nil },
+            set: { if !$0 { connection.notificationReceipt = nil } }
+        ), presenting: connection.notificationReceipt) { receipt in
             if let action = receipt.retry {
-                Button("Retry") { connection.receiveReminder(action) }
+                Button("Retry") { connection.receiveNotification(action) }
+            }
+            if let action = receipt.confirmDelete, linkAccess == .open {
+                Button("Delete task", role: .destructive) {
+                    if linkAccess == .open { connection.receiveNotification(action) }
+                }
             }
             if receipt.showTasks, linkAccess == .open {
                 Button("Tasks") { if linkAccess == .open { path = [.tasks] } }
             }
-            Button("OK", role: .cancel) {}
+            Button(receipt.confirmDelete == nil ? "OK" : "Cancel", role: .cancel) {}
         } message: { receipt in Text(receipt.message) }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "jarvis-watch" else { return }

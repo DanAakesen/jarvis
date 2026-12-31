@@ -446,6 +446,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
            JarvisComposition.accountAccessSuspended || request.reminder(for: generation) == nil {
             return .init(id: request.id, failure: .signInRequired)
         }
+        if request.action == .respondToNotification,
+           JarvisComposition.accountAccessSuspended || request.response(for: generation) == nil {
+            return .init(id: request.id, failure: .signInRequired)
+        }
         // A phone fallback may follow an expired/revoked direct credential.
         if request.action == .startDictation {
             credential = nil
@@ -487,7 +491,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         }
         // Do not retain audio, health or message bodies unnecessarily. Never auto-replay mutations.
         if reply.failure == nil && reply.taskError == nil && ![.audio, .voiceHeartbeat, .startDictation, .dictationAudio, .finishDictation, .cancelDictation, .snapshot, .dashboard, .brief, .agenda, .bodyFat, .notes, .note,
-                                    .history, .tasks, .workouts, .lifts].contains(request.action) {
+                                    .history, .tasks, .workouts, .lifts, .respondToNotification].contains(request.action) {
             if replies.count >= 100 { replies.removeAll() }
             replies[request.id] = (request, reply)
         }
@@ -619,6 +623,24 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             let updated = try await JarvisWatchTasksClient(client: client).update(value)
             await JarvisAppCache.invalidateAll(.tasks)
             return try encode(updated)
+        case .respondToNotification:
+            guard let action = r.response(for: generation), !JarvisComposition.accountAccessSuspended
+            else { throw WatchFailure.signInRequired }
+            let epoch = generation
+            let result = try await JarvisApprovalsClient(client: client).respond(to: action, confirmDelete: r.flag == true) { [weak self] in
+                guard await self?.generation == epoch else { throw WatchFailure.signInRequired }
+            }
+            switch action {
+            case .undo:
+                if r.flag == true {
+                    await JarvisAppCache.invalidateAll(.tasks)
+                    NotificationCenter.default.post(name: .jarvisReminderAnswered, object: nil)
+                }
+            case .answer, .change:
+                await JarvisAppCache.invalidateAll(.notifications)
+                NotificationCenter.default.post(name: .jarvisApprovalActionCompleted, object: nil)
+            }
+            return try encode(result)
         case .answerReminder:
             guard let tap = r.reminder(for: generation), !JarvisComposition.accountAccessSuspended
             else { throw WatchFailure.signInRequired }
