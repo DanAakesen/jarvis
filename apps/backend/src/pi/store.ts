@@ -1,3 +1,5 @@
+import { eventSourceSwitch } from '../proactive/events/types.js';
+import { sourceIds } from '../proactive/types.js';
 import { picturePath } from './watch/picture-path.js';
 
 export interface PiConversationRow {
@@ -89,17 +91,23 @@ export interface PiProactiveEvidence {
   readonly underlyingSources?: readonly string[];
 }
 
+/** Evidence from the server's own ledgers, which follows no source switch. */
+const unswitchedSources = new Set(['proactive-budget', 'azure-cost']);
+
 /**
- * A rated message's Proactive sources, and whether one may be missing: a message stored without `underlyingSources` could rest
- * on sources it does not name when it cites a derived watch or a follow-up.
+ * A rated message's Proactive sources, and whether one may be missing: an unrecognised source, or a message stored without
+ * `underlyingSources` that cites a derived watch or a follow-up, which could rest on sources it does not name.
  */
 export function voteSources(evidence: readonly PiProactiveEvidence[], followUps: number) {
-  const underlying = evidence.flatMap(entry => Array.isArray(entry.underlyingSources)
-    ? entry.underlyingSources.filter((source): source is string => typeof source === 'string') : []);
+  const underlying = evidence.flatMap((entry): readonly unknown[] => entry.underlyingSources === undefined ? []
+    : Array.isArray(entry.underlyingSources) ? entry.underlyingSources : [null]);
+  const sources = [...new Set([...evidence.map(entry => entry.source), ...underlying].map(source =>
+    typeof source === 'string' ? eventSourceSwitch(source) ?? source : ''))];
   return {
-    sources: [...new Set([...evidence.map(entry => entry.source), ...underlying])],
-    unproven: !underlying.length &&
-      (followUps > 0 || evidence.some(entry => entry.identity === picturePath && entry.ref?.startsWith('watch:'))),
+    sources: sources.filter(Boolean),
+    unproven: sources.some(source => !(sourceIds as readonly string[]).includes(source) && !unswitchedSources.has(source)) ||
+      (!underlying.length &&
+        (followUps > 0 || evidence.some(entry => entry.identity === picturePath && entry.ref?.startsWith('watch:')))),
   };
 }
 

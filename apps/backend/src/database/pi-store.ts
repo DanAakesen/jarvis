@@ -7,7 +7,7 @@ import { databaseReadRequest } from './wake-retry.js';
 import { messageVoteApplySql, writeFindingVoteSql, writeMessageVoteSql } from './proactive-message-vote.js';
 import { itemPolicySql } from './proactive-store.js';
 import { eventSourceSwitches } from '../proactive/events/types.js';
-import type { ProactiveSettings } from '../proactive/types.js';
+import { sourceIds, type ProactiveSettings } from '../proactive/types.js';
 
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
@@ -76,11 +76,13 @@ interface VoteRecord {
   evidence_json: string | null; follow_up_ids_json: string | null; events_json: string | null;
 }
 
-function jsonList(text: string | null): unknown[] {
+/** A stored JSON list and whether it could be read; a damaged one may hide a source that is off. */
+function jsonList(text: string | null): { items: unknown[]; damaged: boolean } {
+  if (text === null) return { items: [], damaged: false };
   try {
-    const value: unknown = JSON.parse(text ?? '[]');
-    return Array.isArray(value) ? value : [];
-  } catch { return []; }
+    const value: unknown = JSON.parse(text);
+    return Array.isArray(value) ? { items: value, damaged: false } : { items: [], damaged: true };
+  } catch { return { items: [], damaged: true }; }
 }
 
 /** A cited or acted-on record; one whose row is gone carries its id alone. */
@@ -88,27 +90,40 @@ interface VoteCitation {
   id?: string; source?: string; summary?: string; content?: string; evidenceSources?: unknown;
 }
 
+/** A cited record names every source it rests on: at least one, and no declared one this server does not know. */
+function attributed({ source, evidenceSources }: VoteCitation): boolean {
+  const declared = evidenceSources === undefined || (Array.isArray(evidenceSources) &&
+    evidenceSources.every(item => (sourceIds as readonly unknown[]).includes(item)));
+  return declared && eventSourceSwitches({ source: source!, detail: { evidenceSources } }).length > 0;
+}
+
 function toVote({ evidence_json, follow_up_ids_json, events_json, ...vote }: VoteRecord): PiProactiveVote {
-  const evidence = jsonList(evidence_json).filter(proactiveEvidence);
-  const origin = voteSources(evidence, jsonList(follow_up_ids_json).length);
-  const cited = jsonList(events_json) as VoteCitation[];
+  const stored = jsonList(evidence_json);
+  const followUps = jsonList(follow_up_ids_json);
+  const rows = jsonList(events_json);
+  const evidence = stored.items.filter(proactiveEvidence);
+  const cited = rows.items.filter((row): row is VoteCitation => row !== null && typeof row === 'object');
+  const origin = voteSources(evidence, followUps.items.length);
   const events = cited.filter(row => row.source !== undefined);
   const found = new Set(events.map(event => event.id?.toLowerCase()));
   const retained = evidence.filter(entry => entry.origin !== 'direct' && !found.has(entry.ref?.toLowerCase()));
   const labelled = new Set(evidence.map(entry => entry.ref?.toLowerCase()));
+  // Every part must be read: a dropped or unattributed one could rest on a source that is off.
+  const damaged = stored.damaged || followUps.damaged || rows.damaged || evidence.length !== stored.items.length ||
+    cited.length !== rows.items.length || followUps.items.some(id => typeof id !== 'string');
   return {
     ...vote,
     // Cited records carry the source's own words; a citation whose row is gone keeps its stored label. Direct reads are
     // labelled generically ("Gmail message"), so they describe no subject.
     about: [
-      ...events.map(event => ({ summary: event.summary!, content: event.content ?? null })),
+      ...events.map(event => ({ summary: String(event.summary ?? ''), content: typeof event.content === 'string' ? event.content : null })),
       ...[...new Set(retained.map(entry => entry.label))].map(summary => ({ summary, content: null })),
     ],
     sources: [...new Set([
       ...origin.sources,
       ...events.flatMap(event => eventSourceSwitches({ source: event.source!, detail: { evidenceSources: event.evidenceSources } })),
     ])],
-    originUnknown: (evidence.length === 0 && cited.length === 0) || origin.unproven ||
+    originUnknown: damaged || origin.unproven || (evidence.length === 0 && cited.length === 0) || !events.every(attributed) ||
       cited.some(row => row.source === undefined && !(row.id && labelled.has(row.id.toLowerCase()))),
   };
 }

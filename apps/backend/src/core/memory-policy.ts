@@ -165,7 +165,7 @@ export function hasCredentialMarker(value: string): boolean {
 
 // Digit runs long enough to be a one-time code, PIN or account number, also written "123 456", "12 34 56" or "1-2-3-4".
 const codeNumber = /(?<!\p{Nd})(?:\p{Nd}{3}[ -]\p{Nd}{3}|\p{Nd}{2}(?:[ -]\p{Nd}{2}){2,}|\p{Nd}(?:[ -]\p{Nd}){3,}|\p{Nd}{4,})(?!\p{Nd})/gu;
-const codeWord = /(?<!\p{L})(?:code|kode|otp|pin)(?!\p{L})/iu;
+const codeWord = /(?<!\p{L})(?:codes?|koden?|koder(?:ne)?|otp|pin)(?!\p{L})/iu;
 const tokenWithDigit = /[\p{L}\p{N}-]*\p{N}[\p{L}\p{N}-]*/gu;
 const webLink = /(?<![\p{L}\p{N}])(?:https?:\/\/|www\.)[^\s"'<>]+/giu;
 
@@ -205,13 +205,9 @@ export function securityMessage(parts: readonly (string | null | undefined)[]): 
   return signInWording.test(text) ? 'sign-in' : 'other';
 }
 
-/** An owner note about a security message is repeated only when it can hold no code: no digit, capitals run or stated value. */
-export function noteWithoutCode(note: string): string | undefined {
-  const value = note.normalize('NFKC');
-  if (/\p{N}|\p{Lu}{4}/u.test(value) || /(?<!\p{L})(?:code|kode|pin|password)\s*(?:[:=]|(?:is|was|er|var)(?!\p{L}))\s*\S/iu.test(value)) {
-    return undefined;
-  }
-  return replayableText(value);
+/** An owner note as a later model call may repeat it: not one that names a code or PIN, as the value may be any word. */
+export function replayableNote(note: string, context: string): string | undefined {
+  return codeWord.test(note.normalize('NFKC')) ? undefined : replayableText(note, context);
 }
 
 export function hasSensitiveMarker(value: string): boolean {

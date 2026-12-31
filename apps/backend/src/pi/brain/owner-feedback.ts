@@ -1,4 +1,4 @@
-import { noteWithoutCode, replayableText, securityMessage } from '../../core/memory-policy.js';
+import { replayableNote, replayableText, securityMessage } from '../../core/memory-policy.js';
 import { contentOf } from '../../proactive/events/content.js';
 import { eventSourceSwitches, type QueuedEvent } from '../../proactive/events/types.js';
 import { senderName } from '../../proactive/sources/mail.js';
@@ -18,6 +18,8 @@ const FILLER = new Set(['inbox', 'new', 'from', 'subject', 'snippet', 'the', 'an
 const summarised = /^(?:Inbox \w+: (.*?)(?: — [^—]*)?|(?:Calendar \w+|Work calendar declined): (.*?)(?: · [^·]*)?)$/u;
 /** A scheduled look's listed rows, as the server writes them: mail "from" and "subject", calendar and task "ref" and "text". */
 const listedRow = /"from":("(?:[^"\\]|\\.)*"),"subject":("(?:[^"\\]|\\.)*")|"ref":"(?:[^"\\]|\\.)*","text":("(?:[^"\\]|\\.)*")/gu;
+/** The producers' stand-in for a subject or title they removed, or never had. */
+const removedSubject = /\((?:subject|title) unavailable\)/u;
 
 /** One cited record's subject. Equal keys are the same subject, never the same event. */
 interface Subject {
@@ -28,6 +30,8 @@ interface Subject {
   readonly words: Set<string>;
   /** Every word and number of the record, so that the same device or place ranks above another. */
   readonly tokens: Set<string>;
+  /** The producer removed its subject, title or sender, so what is left may carry the secret that caused it. */
+  readonly partial: boolean;
 }
 
 /** One vote, or several identical ones, newest first. */
@@ -37,8 +41,12 @@ interface Rated {
   readonly words: Set<string>;
   /** Sender addresses and names. */
   readonly senders: Set<string>;
-  /** Set when its message carries a code, sign-in link or secret: none of the message's text is repeated. */
-  readonly secured: ReturnType<typeof securityMessage>;
+  /** Set when its message carries a secret or lost part of a record: none of the message's text is repeated. */
+  readonly secured: ReturnType<typeof securityMessage> | 'partial';
+  /** Dan's note as this wake may repeat it. */
+  readonly note: string | undefined;
+  /** All its text, in which a code word masks every number. */
+  readonly context: string;
 }
 
 interface Query {
@@ -88,9 +96,21 @@ function sendersOf(content: string | null): string[] {
 
 function subjectOf(summary: string, content: string | null): Subject {
   const stated = content?.split(' | ').find(part => /^(?:Subject|Title): /u.test(part))?.replace(/^\w+: /u, '');
+  // A mail record states From and Subject before the snippet, so a missing one was removed.
+  const mail = content !== null && summary.startsWith('Inbox ');
+  const subjectAt = content?.indexOf('Subject: ') ?? -1;
+  const snippetAt = content?.indexOf('Snippet: ') ?? -1;
+  const untitled = removedSubject.test(summary) || (content !== null && removedSubject.test(content)) ||
+    (mail && (subjectAt < 0 || (snippetAt >= 0 && snippetAt < subjectAt)));
+  const partial = untitled || (mail && !content.startsWith('From: '));
   const parsed = summarised.exec(summary);
-  const phrase = (stated ?? parsed?.[1] ?? parsed?.[2] ?? summary).normalize('NFKC').toLowerCase().trim();
-  return { summary, content, phrase, key: subjectKey(phrase), words: words([phrase]), tokens: tokens([summary, content]) };
+  const phrase = untitled ? '' : (stated ?? parsed?.[1] ?? parsed?.[2] ?? summary).normalize('NFKC').toLowerCase().trim();
+  // Without a subject, ratings are counted and grouped by sender.
+  const sender = untitled ? sendersOf(content)[0] : undefined;
+  return {
+    summary, content, phrase, key: sender ? `withheld from ${sender}` : subjectKey(phrase), words: words([phrase]),
+    tokens: tokens([summary, content]), partial,
+  };
 }
 
 /** The subjects a scheduled look lists, so that ratings match them as they match events. */
@@ -112,14 +132,17 @@ function group(votes: readonly PiProactiveVote[]): Rated[] {
   for (const vote of votes) {
     const subjects = vote.about.map(({ summary, content }) => subjectOf(summary, content));
     const senders = new Set(subjects.flatMap(about => sendersOf(about.content)));
-    const secured = securityMessage([vote.title, vote.text, ...vote.about.flatMap(about => [about.summary, about.content])]);
-    const key = !subjects.length ? vote.messageId
-      : secured ? JSON.stringify([vote.rating, vote.note, secured, subjects.map(subject => subject.key), [...senders]])
+    const texts = [vote.title, vote.text, ...subjects.flatMap(about => [about.summary, about.content])];
+    const secured = securityMessage(texts) ?? (subjects.some(subject => subject.partial) ? 'partial' : undefined);
+    const key = !subjects.length || (secured && subjects.some(subject => !subject.key)) ? vote.messageId
+      : secured ? JSON.stringify([vote.rating, secured, subjects.map(subject => subject.key), [...senders]])
         : JSON.stringify([vote.rating, vote.note, vote.about]);
     if (groups.has(key)) continue;
+    const context = [...texts, vote.note].filter(Boolean).join('\n');
     groups.set(key, {
-      vote, subjects, senders, secured,
-      words: words([vote.title, vote.text, vote.note, ...subjects.flatMap(about => [about.summary, about.content])]),
+      vote, subjects, senders, secured, context,
+      note: vote.note && !secured ? replayableNote(vote.note, context) : undefined,
+      words: words([context]),
     });
   }
   return [...groups.values()];
@@ -203,8 +226,9 @@ function related(rated: readonly Rated[], queries: readonly Query[], tally: Retu
 }
 
 /**
- * Votes on the same or an overlapping subject or sender, compact first: each subject's commoner rating and then the other one,
- * the exception, before further examples of either. Votes sharing only other words come back apart, to follow the fillers.
+ * Votes on the same or an overlapping subject or sender, grouped by subject, exact and repeatedly corrected subjects first. Each
+ * leads with its commoner rating and then the other one, the exception; further examples and votes sharing only other words
+ * come back apart.
  */
 function prioritised(ranked: readonly Match[], tally: ReturnType<typeof subjectTally>) {
   const strong = ranked.filter(match => match.exact || match.sender || match.topicSimilarity > 0);
@@ -215,15 +239,23 @@ function prioritised(ranked: readonly Match[], tally: ReturnType<typeof subjectT
     if (list) list.push(match);
     else subjects.set(key, [match]);
   }
-  const first = [...subjects].flatMap(([key, matches]) => [...new Set(matches.map(match => match.rated.vote.rating))]
-    .sort((left, right) => (tally.get(key)?.[right] ?? 0) - (tally.get(key)?.[left] ?? 0))
-    .map(rating => {
-      const same = matches.filter(match => match.rated.vote.rating === rating);
-      return same.find(match => match.rated.vote.note && match.exact === same[0]!.exact) ?? same[0]!;
-    }));
-  const further = strong.filter(match => !first.includes(match))
-    .sort((left, right) => Number(Boolean(right.rated.vote.note)) - Number(Boolean(left.rated.vote.note)));
-  return { strong: [...first, ...further], weak: ranked.filter(match => !strong.includes(match)) };
+  const corrections = (key: string) => {
+    const wrong = tally.get(key)?.wrong ?? 0;
+    return wrong > 1 ? wrong : 0;
+  };
+  const lead = [...subjects]
+    .map(([key, matches]) => ({ key, matches, order: [Number(matches.some(match => match.exact)), corrections(key)] }))
+    .sort((left, right) => compare(left.order, right.order))
+    .flatMap(({ key, matches }) => [...new Set(matches.map(match => match.rated.vote.rating))]
+      .sort((left, right) => (tally.get(key)?.[right] ?? 0) - (tally.get(key)?.[left] ?? 0))
+      .map(rating => {
+        const same = matches.filter(match => match.rated.vote.rating === rating);
+        const match = same.find(match => match.rated.note && match.exact === same[0]!.exact) ?? same[0]!;
+        return { match, corrected: corrections(key) > 0 };
+      }));
+  const further = strong.filter(match => !lead.some(item => item.match === match))
+    .sort((left, right) => Number(Boolean(right.rated.note)) - Number(Boolean(left.rated.note)));
+  return { lead, further, weak: ranked.filter(match => !strong.includes(match)) };
 }
 
 /** Quoted, on one line and within `maxBytes` of UTF-8 once quoted. */
@@ -240,11 +272,11 @@ function quoted(value: string, maxBytes: number): string {
 /** One cited record as the model may read it: its summary and what the source said beside sender and subject. */
 function cited(subject: Subject, compact: boolean, context: string): string | undefined {
   const summary = replayableText(subject.summary, context);
-  if (compact) return summary && quoted(summary, 100);
   const detail = subject.content?.split(' | ').filter(part => !/^(?:From|Subject): /u.test(part)).join(' | ');
   const safe = detail ? replayableText(detail, context) : undefined;
   if (!summary && !safe) return undefined;
-  return [summary && quoted(summary, 160), safe && quoted(safe, 140)].filter(Boolean).join(' · ');
+  // A compact line keeps the detail too: it tells an exception from the routine.
+  return [summary && quoted(summary, compact ? 100 : 160), safe && quoted(safe, compact ? 80 : 140)].filter(Boolean).join(' · ');
 }
 
 /** The sender's domain, to tell services apart; labels with digits, which could carry a code, are left out. */
@@ -254,24 +286,28 @@ function senderDomain(senders: ReadonlySet<string>): string | undefined {
   return labels && labels.length > 1 ? labels.join('.') : undefined;
 }
 
-function voteLine(entry: Rated, match: Match | undefined, tally: ReturnType<typeof subjectTally>, compact: boolean): string {
-  const { vote, subjects, secured } = entry;
+/** How much of a vote its line carries: all of it, a short version, or a short version without the note. */
+type Detail = 'full' | 'compact' | 'bare';
+
+function voteLine(entry: Rated, match: Match | undefined, tally: ReturnType<typeof subjectTally>, detail: Detail): string {
+  const { vote, subjects, secured, note, context } = entry;
+  const compact = detail !== 'full';
   const subject = match?.subject ?? subjects[0];
   const count = tally.get(subject?.key ?? '');
-  const context = [vote.title, vote.text, vote.note, ...subjects.flatMap(about => [about.summary, about.content])]
-    .filter(Boolean).join('\n');
+  const scope = subject && !subject.phrase ? 'same sender, subject withheld' : 'same subject';
   let line = `Owner feedback: Dan rated message ${vote.messageId} ${vote.rating} on ${dayKey(vote.at)}` +
-    (count && count.wrong + count.useful > 1 ? ` (same subject: ${count.wrong} wrong, ${count.useful} useful)` : '');
-  if (vote.note) {
-    const note = (secured ?? securityMessage([vote.note])) ? noteWithoutCode(vote.note) : replayableText(vote.note, context);
+    (count && count.wrong + count.useful > 1 ? ` (${scope}: ${count.wrong} wrong, ${count.useful} useful)` : '');
+  if (vote.note && detail !== 'bare') {
     line += note ? `; Dan’s note (data): ${quoted(note, compact ? 120 : 240)}`
       : '; Dan’s note is withheld (it may carry a code or credential)';
   }
   if (secured) {
     const domain = senderDomain(entry.senders);
+    const from = domain ? ` from ${domain}` : '';
+    const kind = secured === 'partial' ? `a record${from} whose subject or sender was withheld`
+      : `a ${secured === 'sign-in' ? 'sign-in security' : 'security'} message${from}`;
     const relation = match?.exact ? ' (same subject as in this wake)' : match?.sender ? ' (same sender as in this wake)' : '';
-    return `${line}; about: a ${secured === 'sign-in' ? 'sign-in security' : 'security'} message` +
-      `${domain ? ` from ${domain}` : ''}, its text withheld${relation}.`;
+    return `${line}; about: ${kind}, its text withheld${relation}.`;
   }
   // The matched record first, then every other one the message cited, while they fit.
   const records = subject ? [subject, ...subjects.filter(other => other !== subject)] : subjects;
@@ -322,8 +358,9 @@ export function ownerFeedback(
     const content = contentOf(event.detail);
     const subject = subjectOf(event.summary, content);
     return {
-      words: words([event.summary, content]), key: subject.key, topicWords: subject.words, tokens: subject.tokens,
-      sender: sendersOf(content)[0],
+      // A removed subject cannot be the same subject; its sender still can.
+      words: words([event.summary, content]), key: subject.phrase ? subject.key : '', topicWords: subject.words,
+      tokens: subject.tokens, sender: sendersOf(content)[0],
     };
   });
   if (context) {
@@ -331,27 +368,37 @@ export function ownerFeedback(
       words: words([context]), key: '', topicWords: new Set(), tokens: new Set(), text: context.normalize('NFKC').toLowerCase(),
     });
   }
-  const { strong, weak } = prioritised(related(rated, queries, tally), tally);
+  const { lead, further, weak } = prioritised(related(rated, queries, tally), tally);
   const picked = new Map<Rated, Match | undefined>();
   const add = (entry: Rated | undefined, match?: Match) => { if (entry && !picked.has(entry)) picked.set(entry, match); };
-  for (const match of strong) add(match.rated, match);
+  for (const { match } of lead) add(match.rated, match);
+  const reserved = picked.size;
+  for (const match of further) add(match.rated, match);
   for (const source of sources) add(rated.find(entry => entry.vote.sources.includes(source)));
-  for (const entry of rated.filter(entry => entry.vote.note && !picked.has(entry)).slice(0, MAX_NOTED)) add(entry);
+  for (const entry of rated.filter(entry => entry.note && !picked.has(entry)).slice(0, MAX_NOTED)) add(entry);
   for (const match of weak) add(match.rated, match);
   for (const entry of rated.filter(entry => !picked.has(entry)).slice(0, MAX_RECENT)) add(entry);
 
-  const lines: string[] = [];
+  const entries = [...picked].map(([entry, match]) => ({ entry, match, line: undefined as string | undefined }));
   let bytes = 0;
-  for (const [entry, match] of picked) {
-    for (const compact of [false, true]) {
-      const line = voteLine(entry, match, tally, compact);
-      const size = Buffer.byteLength(line) + (lines.length ? 1 : 0);
-      if (bytes + size > MAX_FEEDBACK_BYTES) continue;
-      bytes += size;
-      lines.push(line);
-      break;
-    }
-  }
+  /** Gives an entry its line at this detail when it fits, newlines included. */
+  const fit = (item: (typeof entries)[number], detail: Detail) => {
+    const line = voteLine(item.entry, item.match, tally, detail);
+    const more = item.line === undefined ? Buffer.byteLength(line) + (bytes ? 1 : 0)
+      : Buffer.byteLength(line) - Buffer.byteLength(item.line);
+    if (bytes + more > MAX_FEEDBACK_BYTES) return false;
+    bytes += more;
+    item.line = line;
+    return true;
+  };
+  const corrected = new Set(lead.filter(item => item.corrected).map(item => item.match.rated));
+  // Repeated corrections and their exceptions get a line first, then every other matched subject, without its note.
+  for (const item of entries.slice(0, reserved)) if (corrected.has(item.entry)) fit(item, 'compact');
+  for (const item of entries.slice(0, reserved)) if (!corrected.has(item.entry)) fit(item, 'bare');
+  // Then each gets as much detail as fits, in order, and the rest follow.
+  for (const item of entries.slice(0, reserved)) if (item.line !== undefined && !fit(item, 'full')) fit(item, 'compact');
+  for (const item of entries.slice(reserved)) if (!fit(item, 'full')) fit(item, 'compact');
+  const lines = entries.flatMap(item => item.line ?? []);
   const latest = allowed.find(vote => vote.sources.some(source => sources.some(own => own === source))) ?? allowed[0];
   return {
     lines,
