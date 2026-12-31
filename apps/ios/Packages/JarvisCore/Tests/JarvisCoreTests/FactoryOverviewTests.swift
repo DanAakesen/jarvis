@@ -1610,6 +1610,218 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertFalse(state.isUpdating)
     }
 
+    // MARK: Launch warm-up and quiet returns (#2946)
+
+    private actor Requests {
+        private(set) var paths: [String] = []
+        private var gate: [CheckedContinuation<Void, Never>] = []
+        private var holding = true
+
+        func record(_ path: String) async {
+            paths.append(path)
+            guard holding else { return }
+            await withCheckedContinuation { gate.append($0) }
+        }
+
+        func release() {
+            holding = false
+            gate.forEach { $0.resume() }
+            gate = []
+        }
+
+        func clear() { paths = [] }
+    }
+
+    private final class MovingClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var date = Date(timeIntervalSince1970: 1_800_000_000)
+        var now: Date { lock.withLock { date } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { date += seconds } }
+    }
+
+    private static func overviewRepository(
+        _ cache: JarvisCache, _ id: String, _ requests: Requests, value: FactoryOverview
+    ) -> JarvisRepository<FactoryOverview> {
+        JarvisRepository(cache: cache, kind: .factory, scope: "overview:\(id)") { _ in
+            await requests.record(id)
+            return .modified(value, validator: nil)
+        }
+    }
+
+    /// The Factory store's project read, built from the shared policy, repository and feed. Returns the states seen.
+    private static func factoryRead(
+        _ repository: JarvisRepository<FactoryOverview>, into feed: inout FactoryProjectFeed
+    ) async -> [FactoryReadState] {
+        guard let since = feed.beginRead() else { return [] }
+        var states = [feed.state]
+        var succeeded = false
+        let required = FactoryReadPolicy.requirement(since: since, shown: feed.overview)
+        for await update in repository.updates(newerThan: required, onlyIfRequired: true) {
+            switch update {
+            case .cached(let value, let isStale):
+                feed.accept(value)
+                succeeded = !isStale
+            case .fresh(let value):
+                feed.accept(value)
+                succeeded = true
+            case .failed: succeeded = false
+            case .refreshing: break
+            }
+            states.append(feed.state)
+        }
+        feed.finishRead(succeeded: succeeded)
+        return states + [feed.state]
+    }
+
+    func testTheLaunchWarmUpAndHomeShareOneSlowReadInEitherOrder() async throws {
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        let list = ["1", "2", "3", "4"].map(project)
+        for homeStartsFirst in [true, false] {
+            let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+            await cache.bind(account: "test")
+            let requests = Requests()
+            let projects = JarvisRepository<[FactoryProject]>(cache: cache, kind: .factory, scope: "projects") { _ in
+                await requests.record("projects")
+                return .modified(list, validator: nil)
+            }
+            @Sendable func home() async throws -> JarvisDeliveryLoad {
+                let since = Date().addingTimeInterval(-FactoryReadPolicy.homeOpeningAge)
+                return try await FactoryDeliveryReader.load(
+                    now: Date(),
+                    projects: { await projects.resolve(newerThan: since) },
+                    overview: { id in
+                        await Self.overviewRepository(cache, id, requests, value: value).resolve(newerThan: since)
+                    },
+                    board: { _ in .init(value: nil, error: nil) }
+                )
+            }
+            @Sendable func warm() async {
+                let since = FactoryReadPolicy.visitSince(Date())
+                var listed: [FactoryProject] = []
+                for await update in projects.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+                    if case .fresh(let value) = update { listed = value }
+                    if case .cached(let value, _) = update { listed = value }
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    for project in listed.prefix(FactoryReadPolicy.warmedProjects) {
+                        group.addTask {
+                            var feed = FactoryProjectFeed()
+                            feed.revisit(since: since)
+                            _ = await Self.factoryRead(
+                                Self.overviewRepository(cache, project.id, requests, value: value), into: &feed)
+                            XCTAssertEqual(feed.state, .current)
+                        }
+                    }
+                }
+            }
+            let first = Task { if homeStartsFirst { _ = try? await home() } else { await warm() } }
+            while await requests.paths.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+            try await Task.sleep(for: .milliseconds(20))
+            let second = Task { if homeStartsFirst { await warm() } else { _ = try? await home() } }
+            try await Task.sleep(for: .milliseconds(50))
+            await requests.release()
+            await first.value
+            await second.value
+            let paths = await requests.paths
+            XCTAssertEqual(paths.sorted(), ["1", "2", "3", "projects"], "Home first: \(homeStartsFirst)")
+        }
+    }
+
+    func testAReturnShowsKeptFiguresAndReadsOnlyOldOnesBehindThem() async throws {
+        let clock = MovingClock()
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "test")
+        let requests = Requests()
+        await requests.release()
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        let repository = Self.overviewRepository(cache, "1", requests, value: value)
+        var feed = FactoryProjectFeed()
+        feed.revisit(since: FactoryReadPolicy.visitSince(clock.now))
+        _ = await Self.factoryRead(repository, into: &feed)
+
+        clock.advance(60)
+        feed.revisit(since: FactoryReadPolicy.visitSince(clock.now))
+        var states = await Self.factoryRead(repository, into: &feed)
+        var count = await requests.paths.count
+        XCTAssertEqual(count, 1, "A minute later nothing is asked")
+        XCTAssertFalse(states.contains(.updating))
+        XCTAssertEqual(feed.state, .current)
+
+        clock.advance(600)
+        feed.revisit(since: FactoryReadPolicy.visitSince(clock.now))
+        states = await Self.factoryRead(repository, into: &feed)
+        count = await requests.paths.count
+        XCTAssertEqual(count, 2)
+        XCTAssertFalse(states.contains(.updating), "An older copy is checked quietly")
+
+        // A widget action drops the copy: the next visit asks again, also just after a pull.
+        feed.require(since: clock.now)
+        _ = await Self.factoryRead(repository, into: &feed)
+        await requests.clear()
+        await cache.invalidateAll(kind: .factory)
+        clock.advance(10)
+        feed.revisit(since: FactoryReadPolicy.visitSince(clock.now))
+        _ = await Self.factoryRead(repository, into: &feed)
+        count = await requests.paths.count
+        XCTAssertEqual(count, 1)
+    }
+
+    func testAKeptReportWithoutFeedbackIsNotReadAgainWhileTheShownOneHoldsIt() async throws {
+        var failed = item(1, tone: "queued")
+        failed.removeLast()
+        failed += #","testVerdict":"failed","testFeedback":{"reasons":["crashes"],"note":"Synthetic"}}"#
+        let value = try parse(overview(items: [failed], counts: (0, 0, 1, 0), awaitingTest: 0))
+        XCTAssertNotNil(value.items.first?.testFeedback)
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "test")
+        let requests = Requests()
+        await requests.release()
+        let repository = Self.overviewRepository(cache, "1", requests, value: value)
+        var feed = FactoryProjectFeed()
+        for _ in 0..<2 {
+            feed.revisit(since: FactoryReadPolicy.visitSince(Date()))
+            _ = await Self.factoryRead(repository, into: &feed)
+        }
+        var count = await requests.paths.count
+        XCTAssertEqual(count, 1)
+        XCTAssertNotNil(feed.report?.items.first?.testFeedback)
+        // A new session has only the kept copy, so it asks for the feedback once.
+        var restarted = FactoryProjectFeed()
+        restarted.revisit(since: FactoryReadPolicy.visitSince(Date()))
+        _ = await Self.factoryRead(repository, into: &restarted)
+        count = await requests.paths.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testAQuietReadThatFailsSaysSoWhenNothingWasConfirmed() throws {
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        var feed = FactoryProjectFeed()
+        feed.accept(value)
+        feed.revisit(since: Date())
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable, "A kept copy that was never checked")
+
+        feed.revisit(since: Date().addingTimeInterval(1))
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: true)
+        feed.revisit(since: Date().addingTimeInterval(2), board: true)
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable, "A board that never came is not loading forever")
+        feed.hideBoard()
+        XCTAssertEqual(feed.state, .current, "One failed background read changes nothing")
+
+        let visit = Date().addingTimeInterval(3)
+        feed.revisit(since: visit)
+        _ = feed.beginRead()
+        feed.finishRead(succeeded: false)
+        feed.revisit(since: visit)
+        XCTAssertNil(feed.beginRead(), "The list arriving in the same visit does not retry at once")
+        feed.revisit(since: visit.addingTimeInterval(1))
+        XCTAssertNotNil(feed.beginRead())
+    }
+
     func testAReadOlderThanTheOpeningIsReadAgainEvenWhileFresh() async {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "test")

@@ -230,12 +230,12 @@ struct JarvisFactoryArea: View {
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.locale, language.locale)
         .task(id: scenePhase == .background) {
-            if scenePhase != .background { await store.open(client: client) }
+            if scenePhase != .background { await store.visit(client: client) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
             failing = nil
             settlingIssue = nil
-            Task { await store.open(client: client) }
+            Task { await store.visit(client: client) }
         }
         .sheet(item: $failing) { item in failedSheet(item) }
         .task(id: navigation.requestedFactoryTaskID) {
@@ -715,7 +715,7 @@ struct JarvisFactoryArea: View {
         searchText = ""
         selectedState = ""
         store.context.showTask(taskID, projectID: nil)
-        if let projectID { store.require(projectID) }
+        if let projectID { store.show(projectID) }
         scrollTarget = "task-\(taskID)"
     }
 

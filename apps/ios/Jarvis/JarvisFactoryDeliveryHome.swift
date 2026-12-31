@@ -67,15 +67,16 @@ final class FactoryDeliveryHomeModel: ObservableObject {
     var isAvailable: Bool { state.isAvailable }
 
     /// Call when Home appears, when the app returns to the foreground and when account access changes. `opening`
-    /// shows the copy on the phone at once, marked as updating, and reads again however fresh it is. Without account
-    /// access the summary is dropped, so nothing old stays on Home; without a client there is nothing to read.
+    /// shows the copy on the phone at once, marked as updating, and reads again unless that copy was asked for just
+    /// now, as by the launch warm-up or a Factory visit. Without account access the summary is dropped, so nothing old
+    /// stays on Home; without a client there is nothing to read.
     func load(client: JarvisFactoryClient?, force: Bool = false, opening: Bool = false) async {
         guard !JarvisComposition.accountAccessSuspended else {
             state.clear()
             return
         }
         guard let client else { return }
-        let since = opening ? Date() : nil
+        let since = opening ? Date().addingTimeInterval(-FactoryReadPolicy.homeOpeningAge) : nil
         let request = state.begin(opening: opening)
         // The kept copy, with tests just answered taken out, shows at once while the read runs.
         if opening, let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {

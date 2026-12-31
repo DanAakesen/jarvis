@@ -15,9 +15,10 @@ enum JarvisFactoryVerdicts {
     }
 }
 
-/// The Factory's reads and where Dan is in it, kept for the session so a return shows what he left while it is read
-/// again. One read per project runs at a time; a new reason during it is met by one more read. Server events are paced
-/// and read quietly, so a busy project never keeps the page reloading.
+/// The Factory's reads and where Dan is in it, kept for the session so a return shows what he left at once. A copy
+/// asked for within `FactoryReadPolicy.freshFor` is not read again; an older one is read behind what is shown. One
+/// read per project runs at a time; a new reason during it is met by one more read. Server events are paced and read
+/// quietly, so a busy project never keeps the page reloading.
 @MainActor
 final class JarvisFactoryStore: ObservableObject {
     @Published var context = FactoryViewContext() {
@@ -51,8 +52,9 @@ final class JarvisFactoryStore: ObservableObject {
     /// The newest server event of a project not yet read.
     private var eventAt: [String: Date] = [:]
     private var pacedReads: [String: Task<Void, Never>] = [:]
-    /// A report read this recently is enough when Dan opens a project.
-    private static let recent: TimeInterval = 30
+    /// The page has been on screen, so reports may settle answers. The launch warm-up only reads.
+    private var isShown = false
+    private var unreconciled = Set<String>()
 
     init(verdicts: FactoryVerdictStore = JarvisFactoryVerdicts.shared) {
         self.verdicts = verdicts
@@ -82,10 +84,62 @@ final class JarvisFactoryStore: ObservableObject {
         projectsFailed = false
         isOffline = false
         unresolvedTaskID = nil
+        isShown = false
+        unreconciled = []
     }
 
-    /// The Factory opened or came to the front: the list and every project must be read again.
+    /// The Factory came on screen or to the front: what is kept shows at once and only older copies are read again,
+    /// quietly. Events are not watched while Dan is elsewhere, so copies kept on entry are read once more as they age.
+    func visit(client: JarvisFactoryClient?) async {
+        let generation = generation
+        await present(client: client, since: FactoryReadPolicy.visitSince(Date()), quiet: true)
+        guard (try? await Task.sleep(for: .seconds(FactoryReadPolicy.freshFor))) != nil,
+              generation == self.generation else { return }
+        refresh(since: FactoryReadPolicy.visitSince(Date()), quiet: true)
+    }
+
+    /// Retry and pull: the list and every project are read again and said to be updating.
     func open(client: JarvisFactoryClient?) async {
+        await present(client: client, since: Date(), quiet: false)
+    }
+
+    /// Reads ahead while the app opens, sharing its requests with Home and the first visit (#2946). It shows the kept
+    /// copies at once, then reads the list and the projects Home counts. Nothing is sent, recovered, reconciled or
+    /// opened, and a page already on screen reads for itself.
+    func prepareForDisplay(client: JarvisFactoryClient?) async {
+        guard !isShown, !JarvisComposition.accountAccessSuspended, let client else { return }
+        self.client = client
+        let generation = generation
+        await hydrate(client: client, generation: generation)
+        guard !Task.isCancelled, generation == self.generation, !isShown else { return }
+        let since = FactoryReadPolicy.visitSince(Date())
+        await loadProjects(since: since, quiet: true, warming: true)
+        for project in projects.prefix(FactoryReadPolicy.warmedProjects) where generation == self.generation {
+            await waitForRead(project.id, since: since)
+        }
+    }
+
+    /// The copies on the phone, without any request.
+    private func hydrate(client: JarvisFactoryClient, generation: UUID) async {
+        if projects.isEmpty {
+            let cached = await projectsRepository(client).cachedValue()
+            guard generation == self.generation else { return }
+            if projects.isEmpty, let cached {
+                projects = cached
+                isLoadingProjects = false
+            }
+        }
+        for project in projects {
+            let cached = await overviewRepository(project.id, client).cachedValue()
+            guard generation == self.generation else { return }
+            guard let cached, feeds[project.id]?.overview == nil else { continue }
+            var feed = feeds[project.id] ?? FactoryProjectFeed()
+            feed.accept(cached)
+            feeds[project.id] = feed
+        }
+    }
+
+    private func present(client: JarvisFactoryClient?, since: Date, quiet: Bool) async {
         guard !JarvisComposition.accountAccessSuspended else {
             clear()
             return
@@ -96,16 +150,35 @@ final class JarvisFactoryStore: ObservableObject {
             projectsFailed = true
             return
         }
+        isShown = true
         verdicts.connect(client)
-        let since = Date()
-        refresh(since: since)
-        await loadProjects(since: since)
+        for projectID in unreconciled { reconcile(projectID) }
+        unreconciled = []
+        refresh(since: since, quiet: quiet)
+        await loadProjects(since: since, quiet: quiet)
     }
 
-    /// Reads every listed project again, the open one with its board when that is on screen.
-    func refresh(since: Date = Date()) {
-        for project in projects { require(project.id, since: since) }
-        if let open = context.projectID { require(open, since: since) }
+    /// Reads every listed project, the open one with its board when that is on screen. Quietly, only copies older
+    /// than `since` are fetched.
+    func refresh(since: Date = Date(), quiet: Bool = false) {
+        var ids = projects.map(\.id)
+        if let open = context.projectID, !ids.contains(open) { ids.append(open) }
+        for id in ids {
+            if quiet { revisit(id, since: since) } else { require(id, since: since) }
+        }
+    }
+
+    /// Dan opened or moved to a project: what is kept shows at once.
+    func show(_ projectID: String) {
+        revisit(projectID, since: FactoryReadPolicy.visitSince(Date()))
+    }
+
+    private func revisit(_ projectID: String, since: Date) {
+        guard let client else { return }
+        var feed = feeds[projectID] ?? FactoryProjectFeed()
+        feed.revisit(since: since, board: showsBoard(projectID))
+        feeds[projectID] = feed
+        startLoop(projectID, client: client)
     }
 
     /// Pull to refresh on one project: waits only for what that page shows.
@@ -159,12 +232,12 @@ final class JarvisFactoryStore: ObservableObject {
 
     func openProject(_ projectID: String) {
         context.open(projectID)
-        require(projectID, since: Date().addingTimeInterval(-Self.recent))
+        show(projectID)
     }
 
     func apply(_ focus: FactoryWorkFocus) {
         context.apply(focus, listed: projects.map(\.id))
-        if let projectID = context.projectID { require(projectID, since: Date().addingTimeInterval(-Self.recent)) }
+        if let projectID = context.projectID { show(projectID) }
     }
 
     /// A task link opens the project that holds the task. A slow lookup never moves Dan after he went elsewhere or the
@@ -185,7 +258,7 @@ final class JarvisFactoryStore: ObservableObject {
             return false
         }
         context.showTask(taskID, projectID: projectID)
-        require(projectID, since: Date().addingTimeInterval(-Self.recent))
+        show(projectID)
         return true
     }
 
@@ -193,22 +266,37 @@ final class JarvisFactoryStore: ObservableObject {
         projects = projects.map { $0.id == project.id ? project : $0 }
     }
 
-    private func loadProjects(since: Date) async {
+    private func projectsRepository(_ client: JarvisFactoryClient) async -> JarvisRepository<[FactoryProject]> {
+        await JarvisAppCache.repository(.factory, scope: "projects") { try await client.fetchProjects(validator: $0) }
+    }
+
+    private func overviewRepository(
+        _ projectID: String, _ client: JarvisFactoryClient
+    ) async -> JarvisRepository<FactoryOverview> {
+        await JarvisAppCache.repository(
+            .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
+            refreshTimeout: JarvisFactoryClient.readTimeout
+        ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
+    }
+
+    private func loadProjects(since: Date, quiet: Bool, warming: Bool = false) async {
         guard let client else { return }
         let request = UUID()
         projectsRequest = request
         let generation = generation
-        isLoadingProjects = true
-        projectsFailed = false
-        let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
-            .factory, scope: "projects"
-        ) { try await client.fetchProjects(validator: $0) }
-        for await update in repository.updates(newerThan: { _ in since }) {
+        // A kept list stays while it is checked, unless it lacks the project Dan was sent to.
+        if projects.isEmpty || context.focus?.isUnlisted(in: projects.map(\.id)) == true { isLoadingProjects = true }
+        if !quiet { projectsFailed = false }
+        let repository = await projectsRepository(client)
+        for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
             guard !Task.isCancelled, generation == self.generation, request == projectsRequest else { return }
             switch update {
-            case .cached(let value, _): listed(value, since: since)
+            case .cached(let value, let isStale):
+                listed(value, since: since, quiet: quiet, warming: warming)
+                if !isStale { projectsFailed = false }
             case .fresh(let value):
-                listed(value, since: since)
+                listed(value, since: since, quiet: quiet, warming: warming)
+                projectsFailed = false
                 isOffline = false
             case .failed: projectsFailed = true
             case .refreshing: break
@@ -218,10 +306,22 @@ final class JarvisFactoryStore: ObservableObject {
         isLoadingProjects = false
     }
 
-    private func listed(_ value: [FactoryProject], since: Date) {
+    private func listed(_ value: [FactoryProject], since: Date, quiet: Bool, warming: Bool) {
         projects = value
-        context.reconcile(listed: value.map(\.id))
-        refresh(since: since)
+        guard warming else {
+            context.reconcile(listed: value.map(\.id))
+            refresh(since: since, quiet: quiet)
+            return
+        }
+        for project in value.prefix(FactoryReadPolicy.warmedProjects) { revisit(project.id, since: since) }
+    }
+
+    private func reconcile(_ projectID: String) {
+        guard isShown else {
+            unreconciled.insert(projectID)
+            return
+        }
+        if let overview = feeds[projectID]?.overview { verdicts.reconcile(overview) }
     }
 
     private func showsBoard(_ projectID: String) -> Bool {
@@ -290,20 +390,18 @@ final class JarvisFactoryStore: ObservableObject {
     private func readOverview(
         _ projectID: String, client: JarvisFactoryClient, since: Date, generation: UUID
     ) async -> Bool {
-        let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
-            .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
-            refreshTimeout: JarvisFactoryClient.readTimeout
-        ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
+        let repository = await overviewRepository(projectID, client)
         var succeeded = false
-        // A kept copy leaves Dan's feedback out, so it is asked for again.
-        for await update in repository.updates(newerThan: { $0.withholdsFeedback ? .distantFuture : since }) {
+        let required = FactoryReadPolicy.requirement(since: since, shown: feeds[projectID]?.overview)
+        for await update in repository.updates(newerThan: required, onlyIfRequired: true) {
             guard generation == self.generation else { return false }
             switch update {
             case .cached(let value, let isStale):
-                feeds[projectID]?.accept(value)
+                // A kept copy recent enough may be one Home or the warm-up read, so answers are checked against it.
+                if feeds[projectID]?.accept(value) == true && !isStale { reconcile(projectID) }
                 succeeded = !isStale
             case .fresh(let value):
-                if feeds[projectID]?.accept(value) == true { verdicts.reconcile(value) }
+                if feeds[projectID]?.accept(value) == true { reconcile(projectID) }
                 succeeded = true
                 isOffline = false
             case .failed(let error, _):
@@ -328,7 +426,7 @@ final class JarvisFactoryStore: ObservableObject {
             .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
         ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
         var succeeded = false
-        for await update in repository.updates(newerThan: { _ in since }) {
+        for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
             guard generation == self.generation else { return false }
             switch update {
             case .cached(let value, let isStale):

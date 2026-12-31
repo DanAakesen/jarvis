@@ -33,6 +33,7 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     private var attemptedFor: Date?
     private var finishedFor: Date?
     private var confirmedFor: Date?
+    private var revisitedSince: Date?
     /// The latest copy offered was built before the one shown.
     private var reportRejected = false
     private var boardRejected = false
@@ -49,6 +50,15 @@ public struct FactoryProjectFeed: Equatable, Sendable {
             failures = 0
         }
         wantsBoard = board
+    }
+
+    /// Dan came back or opened the project: read what is older than `date` behind what is shown. A read that finds the
+    /// kept copy recent enough asks the server nothing, and one that was dropped from the phone is fetched again. The
+    /// same visit asking twice changes nothing.
+    public mutating func revisit(since date: Date, board: Bool = false) {
+        require(since: date, board: board, quiet: true)
+        if !isReading && revisitedSince != date { attemptedFor = nil }
+        revisitedSince = date
     }
 
     /// The board came on screen: read it for the current reasons without asking for the report again.
@@ -124,6 +134,8 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// One failed or stale background read changes nothing Dan sees; one he asked for, or two in a row, does.
     public var state: FactoryReadState {
         guard report != nil || board != nil else { return failures > 0 && !isReading ? .unavailable : .loading }
+        // A copy never confirmed here, or a board that never came, says at once that reading failed.
+        if failures > 0 && !isReading && (!hasRead || (wantsBoard && board == nil)) { return .lastAvailable }
         if isOwed { return failures > 0 ? .lastAvailable : .updating }
         if failures > 1 { return .lastAvailable }
         return isStale && staleReads > 1 ? .partial : .current
