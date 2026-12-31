@@ -23,6 +23,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-31 · Share Factory refresh work and keep one result per test request ([#2985](https://github.com/DanAakesen/jarvis/pull/2985))
+
+During the reported failures, a board read took about 12 seconds at the median. Parse each pull request body once per board and read release evidence in one SQL batch. Deliver events immediately. If an event overtakes a load, flag that result as stale and let newer readers share the next load. Only simultaneous reads with the same repository and permissions share token issuance. Each write gets its own token.
+
+A retry with the same request ID and answer waits for the original result. Reusing the ID for a different answer returns a conflict. Check the latest test instructions and related merges before writing to GitHub. Refuse an answer for a replaced build and keep an uncertain request and its note recoverable. A merge can still race the last check, and a GitHub write can outlast its lease.
+
 ### 2026-12-30 · Check Gmail draft membership and preserve the original message ([#2984](https://github.com/DanAakesen/jarvis/pull/2984))
 
 A draft in the Bin counts as discarded. Check Gmail draft membership even when the thread revision has not changed. Keep the existing missing-draft response on iPhone and Windows. A zero-byte body part can omit its data. A missing attachment or an incomplete message must still prevent an unsafe edit.
