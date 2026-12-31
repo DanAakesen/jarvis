@@ -157,12 +157,15 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
 
 function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
   diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }, world: World = {}) {
-  const state = world.pull?.state ?? 'merged';
-  const pull: WorkPullRequest = {
-    number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
-    mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
-    ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
-    ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
+  // Read when asked, so a pull request a test opens or merges later reads the way its board shows it.
+  const pull = (): WorkPullRequest => {
+    const state = world.pull?.state ?? 'merged';
+    return {
+      number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
+      mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+      ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
+      ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
+    };
   };
   return {
     projectStore: { list: async () => [{ id: '1', name: 'Jarvis', repo: 'acme/app', active: true, default_branch: 'main' }] },
@@ -179,7 +182,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
       issuePullRequests: async () => world.pull === null ? [] : [77],
       readPullRequest: async () => {
         if (world.unreadable) throw new Error('GitHub cannot be reached');
-        return pull;
+        return pull();
       },
       readDeployNeed: async () => world.deployNeed ?? 'not_needed',
       readBlockedBy: async () => world.blockedBy ?? [],

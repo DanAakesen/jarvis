@@ -41,6 +41,8 @@ export interface IssueEvidence {
     readonly mergedAt?: string;
     /** The branch it merged into; only the default branch counts as delivery. */
     readonly baseBranch?: string;
+    /** Other merges closing the issue in the same second: their order cannot be told, so all of them name the delivery. */
+    readonly tied?: readonly string[];
   } | null;
   readonly readAt: number;
   /** Part of the read failed or was skipped: `pull` is the best merge confirmed so far and a newer one may be missing. */
@@ -81,7 +83,25 @@ export interface RefsPull {
 /** The open and the merged-into-default pull requests that only refer to an issue, documentation-only ones left out. */
 export interface RefsDisplay {
   readonly open?: RefsPull | undefined;
-  readonly merged?: (RefsPull & { readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string }) | undefined;
+  /** `tied` are other such merges in the same second as this one. */
+  readonly merged?: (RefsPull & {
+    readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string; readonly tied?: readonly string[];
+  }) | undefined;
+}
+
+/**
+ * The newest delivery of an issue: the merge that closes it, or a later one that only refers to it. Merges of one second cannot be
+ * put in order, so all of them name it.
+ */
+export function deliveredMerge(
+  pull: IssueEvidence['pull'] | undefined, refs: RefsDisplay['merged'],
+): { readonly sha: string; readonly at: number | null } | null {
+  const closedAt = Date.parse(pull?.mergedAt ?? '');
+  const closing = pull?.mergeSha && !(refs && refs.mergedAt > closedAt) ? [pull.mergeSha, ...pull.tied ?? []] : [];
+  const referring = refs && (!pull?.mergeSha || refs.mergedAt >= closedAt) ? [refs.mergeSha, ...refs.tied ?? []] : [];
+  const shas = [...new Set([...closing, ...referring])].sort();
+  if (shas.length === 0) return null;
+  return { sha: shas.join(), at: closing.length === 0 ? refs!.mergedAt : Number.isFinite(closedAt) ? closedAt : null };
 }
 
 export interface CurrentVerdict {
@@ -95,9 +115,11 @@ export interface CurrentVerdict {
 }
 
 export interface DisplayEvidence {
-  /** Test notes of the open test issues whose comments could be read. */
-  readonly notes: ReadonlyMap<number, TestNote>;
+  /** Test notes of the open test issues whose timeline could be read, each with the test request that stands. */
+  readonly notes: ReadonlyMap<number, TestNote & { readonly request: string }>;
   readonly refs: ReadonlyMap<number, RefsDisplay>;
+  /** Open test issues whose timeline could not be read, so their test is withheld. */
+  readonly unread: ReadonlySet<number>;
 }
 
 export interface OverviewBuild {
@@ -110,6 +132,8 @@ export interface OverviewBuild {
   readonly actionsLookups: readonly string[];
   /** Commits with no Deploy run whose changed files still have to be read. */
   readonly deployNeedLookups: readonly DeployNeedLookup[];
+  /** Each offered test's revision as releases before the test request was part of it built it. */
+  readonly legacyRevisions: ReadonlyMap<number, string>;
 }
 
 export interface DeployNeedLookup {
@@ -487,6 +511,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const items: FactoryOverviewItem[] = [];
   const detailed: FactoryOverviewItem[] = [];
   const testDevices = new Map<number, (keyof FactoryTestDeviceCounts)[]>();
+  const legacyRevisions = new Map<number, string>();
   let anyStale = board.stale || now - boardFetchedAt > overviewStaleAfterMs;
   for (const column of board.columns) {
     for (const card of column.cards) {
@@ -531,6 +556,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       if (detail.lookup) lookups.add(detail.lookup);
       if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
       detailed.push(detail.item);
+      if (detail.legacyRevision) legacyRevisions.set(card.issue.number, detail.legacyRevision);
       if (detail.item.awaitingTest) {
         testDevices.set(card.issue.number, testDeviceKeysOf(card.issue.labels, detail.item.area?.name));
       }
@@ -580,6 +606,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
     },
     actionsLookups: [...lookups],
     deployNeedLookups: [...needs.values()],
+    legacyRevisions,
   };
 }
 
@@ -620,7 +647,7 @@ function totalsOf(items: readonly FactoryOverviewItem[]) {
  */
 function detailItem(
   card: BoardCard, base: FactoryOverviewItem, evidence: IssueEvidence | undefined, input: OverviewInput,
-): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null } {
+): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null; legacyRevision: string | null } {
   const { display, verdicts } = input;
   const { number } = card.issue;
   const current = verdicts?.get(number);
@@ -628,7 +655,6 @@ function detailItem(
   const approved = verdict === 'approved' && card.issue.state === 'open' && !activelyWorked(card.task);
   const coding = !base.awaitingTest && base.tone === 'working' && stageOf(base.steps) === 'coding';
   let item = base;
-  let merge = evidence?.pull?.mergeSha ?? null;
   let lookup: string | null = null;
   let needOf: DeployNeedLookup | null = null;
   const refs = !card.pr && !evidence?.pull ? display?.refs.get(number) : undefined;
@@ -654,7 +680,6 @@ function detailItem(
     });
     lookup = needsActionsLookup ? commit : null;
     needOf = needsDeployNeed ? { sha: commit, number: pr } : null;
-    merge = commit;
     item = { ...item, pr: { number: pr, url, draft, checks }, rollout };
     if (base.awaitingTest) {
       const live = rollout.status === 'verified' || rollout.status === 'not_required';
@@ -671,18 +696,20 @@ function detailItem(
     }
   }
   if (verdict) item = { ...item, testVerdict: verdict };
+  // Its test is withheld until the timeline can be read, so the item is not current.
+  if (base.awaitingTest && display?.unread.has(number)) item = { ...item, stale: true };
   const note = display?.notes.get(number);
+  let legacyRevision: string | null = null;
   if (base.awaitingTest && note && verdicts !== null) {
-    item = {
-      ...item,
-      test: {
-        revision: testRevision({
-          repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge,
-          pr: item.pr?.number ?? null, note,
-        }),
-        ...note,
-      },
+    // The revision names the newest delivery, also beside an open pull request or a later one that only refers to the issue.
+    const delivered = deliveredMerge(input.evidence.get(number)?.pull, display?.refs.get(number)?.merged);
+    const { request, ...words } = note;
+    const test = {
+      repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
+      pr: item.pr?.number ?? null, note: words,
     };
+    legacyRevision = testRevision(test);
+    item = { ...item, test: { revision: testRevision({ ...test, request }), ...words } };
   }
-  return { item, lookup, needOf };
+  return { item, lookup, needOf, legacyRevision };
 }

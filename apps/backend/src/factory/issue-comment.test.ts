@@ -191,11 +191,25 @@ describe('issue_comment at the 4,000-character limit', () => {
 });
 
 describe('the issue timeline a test verdict is checked against', () => {
+  const merged = '2026-01-02T00:00:00Z';
+  const mention = (number: number, mergedAt: string | null) => ({
+    event: 'cross-referenced', source: { issue: {
+      number, title: 'Rework', body: 'Refs #12', html_url: `https://github.com/DanAakesen/jarvis/pull/${number}`,
+      pull_request: { merged_at: mergedAt },
+    } },
+  });
   const entries = Array.from({ length: 100 }, () => ({ event: 'mentioned' })).concat([
-    { event: 'labeled', label: { name: 'awaiting-test' } } as never,
-    { event: 'commented', user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
+    { event: 'labeled', id: 101, label: { name: 'awaiting-test' }, created_at: '2026-01-01T00:00:00Z' } as never,
+    { event: 'commented', id: 102, user: { login: 'DanAakesen' }, body: 'Try: Open it' } as never,
     { event: 'unlabeled', label: { name: 'awaiting-test' } } as never,
     { event: 'commented', body: 'no author' } as never,
+    mention(13, null) as never,
+    mention(14, merged) as never,
+    // GitHub's schema makes the merge time optional, and an embedded source need not carry its text.
+    { event: 'cross-referenced', source: { issue: {
+      html_url: 'https://github.com/DanAakesen/jarvis/pull/16', pull_request: {},
+    } } } as never,
+    { event: 'cross-referenced', source: { issue: { number: 15, title: 'An issue', html_url: 'https://github.com/x/y/issues/15' } } } as never,
   ]);
   const client = (oversized: boolean) => {
     const read = (async (input: string | URL | Request) => {
@@ -210,11 +224,28 @@ describe('the issue timeline a test verdict is checked against', () => {
     return createGitHubIssueClient(tokens, read);
   };
 
+  it('reads a timeline with a token that may see the pull requests it refers to', async () => {
+    const asked: unknown[] = [];
+    const tokens = {
+      issueWithPermissions: async (_repository: string, permissions: object) => {
+        asked.push(permissions);
+        return 'read-token';
+      },
+    } as unknown as GitHubAppTokenIssuer;
+    await createGitHubIssueClient(tokens, (async () => json([])) as typeof fetch).readTimeline!('DanAakesen/jarvis', 12);
+    expect(asked).toEqual([{ issues: 'read', pull_requests: 'read' }]);
+  });
+
   it.each([['in full pages', false], ['in smaller pages when one is too large', true]])(
-    'keeps comments and label changes in order, read %s', async (_how, oversized) => {
+    'keeps comments, label changes and pull request references in order, read %s', async (_how, oversized) => {
+      const pull = (number: number) => `https://github.com/DanAakesen/jarvis/pull/${number}`;
       await expect(client(oversized).readTimeline!('DanAakesen/jarvis', 12)).resolves.toEqual([
-        { type: 'labeled', label: 'awaiting-test' }, { type: 'commented', author: 'DanAakesen', body: 'Try: Open it' },
+        { type: 'labeled', label: 'awaiting-test', id: '101', at: '2026-01-01T00:00:00Z' },
+        { type: 'commented', author: 'DanAakesen', body: 'Try: Open it', id: '102' },
         { type: 'unlabeled', label: 'awaiting-test' },
+        { type: 'pull', url: pull(13), text: 'Rework\nRefs #12', mergedAt: null },
+        { type: 'pull', url: pull(14), text: 'Rework\nRefs #12', mergedAt: merged },
+        { type: 'pull', url: pull(16), text: null },
       ]);
     });
 });

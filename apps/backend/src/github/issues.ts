@@ -22,10 +22,18 @@ export interface GitHubIssueComment {
   readonly body: string;
 }
 
-/** A comment or a label change, in the order GitHub records them. */
+/**
+ * A comment or a label change, in the order GitHub records them, or a pull request that mentions the issue. `id` is GitHub's own
+ * name for the event; its `at` has whole seconds only.
+ */
 export type IssueTimelineEntry =
-  | { readonly type: 'commented'; readonly author: string; readonly body: string }
-  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string };
+  | { readonly type: 'commented'; readonly author: string; readonly body: string; readonly id?: string; readonly at?: string }
+  | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly id?: string; readonly at?: string }
+  /**
+   * `text` is its title and body, null when GitHub did not send them. `mergedAt` is null when it is not merged and absent when
+   * GitHub did not say.
+   */
+  | { readonly type: 'pull'; readonly url: string; readonly text: string | null; readonly mergedAt?: string | null };
 
 export interface GitHubIssueReference {
   readonly number: number;
@@ -207,13 +215,28 @@ function parsedIssue(value: unknown, repository: string, issue: number): GitHubI
 
 function timelineEntry(value: unknown): IssueTimelineEntry[] {
   if (!object(value)) return [];
+  const at = typeof value.created_at === 'string' ? { at: value.created_at } : {};
+  const id = Number.isSafeInteger(value.id) ? { id: String(value.id) } : {};
   if (value.event === 'commented') {
     const author = object(value.user) ? value.user : value.actor;
     return object(author) && typeof author.login === 'string' && typeof value.body === 'string'
-      ? [{ type: 'commented', author: author.login, body: value.body }] : [];
+      ? [{ type: 'commented', author: author.login, body: value.body, ...id, ...at }] : [];
+  }
+  if (value.event === 'cross-referenced') {
+    const source = object(value.source) && object(value.source.issue) ? value.source.issue : null;
+    if (!source || typeof source.html_url !== 'string') return [];
+    const pull = object(source.pull_request) ? source.pull_request : null;
+    if (!pull && !source.html_url.includes('/pull/')) return [];
+    const merged = pull?.merged_at;
+    return [{
+      type: 'pull', url: source.html_url,
+      text: typeof source.title === 'string' && source.body !== undefined
+        ? `${source.title}\n${typeof source.body === 'string' ? source.body : ''}` : null,
+      ...(merged === null || typeof merged === 'string' ? { mergedAt: merged } : {}),
+    }];
   }
   return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
-    ? [{ type: value.event, label: value.label.name }] : [];
+    ? [{ type: value.event, label: value.label.name, ...id, ...at }] : [];
 }
 
 export function createGitHubIssueClient(
@@ -311,7 +334,10 @@ export function createGitHubIssueClient(
     async readTimeline(repository, issue) {
       const path = repositoryPath(repository);
       if (!Number.isSafeInteger(issue) || issue < 1 || issue > 2_147_483_647) throw new Error('Invalid issue number');
-      const token = await issueToken(repository, 'read');
+      // Its cross-references to pull requests are part of the reading, so the token may read those too.
+      const token = tokenIssuer.issueWithPermissions
+        ? await tokenIssuer.issueWithPermissions(repository, { issues: 'read', pull_requests: 'read' })
+        : await issueToken(repository, 'read');
       // Long comments can overflow a page, which is then read in smaller ones; 2,000 entries at most.
       for (const size of [100, 20]) {
         const entries: IssueTimelineEntry[] = [];
