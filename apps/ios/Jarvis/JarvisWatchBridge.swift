@@ -11,6 +11,7 @@ import WatchConnectivity
 final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityControlling {
     static let shared = JarvisWatchBridge()
     private var client: JarvisClient?
+    private var awaitingFirstConfiguration = true
     private var chatSession: String?
     private var chatTask: Task<Void, Never>?
     private var startingChat = false
@@ -160,6 +161,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         WCSession.default.activate()
     }
     func configure(client: JarvisClient) {
+        awaitingFirstConfiguration = false
         self.client = client; activate()
         Task { await refreshDictationCredential() }
     }
@@ -174,6 +176,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
 
     @discardableResult
     func disconnect() async -> Bool {
+        awaitingFirstConfiguration = false
         let authenticatedClient = client
         generation = UUID(); client = nil; chatSession = nil
         let pendingCredentialRefresh = credentialRefresh
@@ -441,7 +444,22 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             }
             return .init(id: request.id, failure: .invalidRequest)
         }
-        guard let client else { return .init(id: request.id, failure: .signInRequired) }
+        let client: JarvisClient
+        if let configured = self.client {
+            client = configured
+        } else {
+            // A mirrored tap can wake WCSession before SwiftUI creates the sign-in gate.
+            // Only its live session check and reply can use the stored owner session here.
+            guard awaitingFirstConfiguration, !JarvisComposition.accountAccessSuspended else {
+                return .init(id: request.id, failure: .signInRequired)
+            }
+            guard [.dashboard, .answerReminder].contains(request.action),
+                  let background = try? JarvisComposition.makeClient(
+                    accessTokenProvider: JarvisBackgroundAccessTokenProvider(),
+                    requestTimeout: .seconds(18), retryPolicy: RetryPolicy(maximumRetries: 0)
+                  ) else { return .init(id: request.id, failure: .unavailable) }
+            client = background
+        }
         if request.action == .answerReminder,
            JarvisComposition.accountAccessSuspended || request.reminder(for: generation) == nil {
             return .init(id: request.id, failure: .signInRequired)

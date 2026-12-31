@@ -745,6 +745,8 @@ For [mirrored foreground actions](https://developer.apple.com/documentation/watc
 
 The Watch reads and writes through the paired iPhone, except dictation: it uploads audio directly to the backend with a short-lived credential and falls back to the phone when the direct route fails. See the [credential client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/WatchDictationCredential.swift), the [task client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/JarvisWatchTasksClient.swift), the [dictation routes](../../apps/backend/src/voice/watch-routes.ts) and the [Vault routes](../../apps/backend/src/vault/index.ts).
 
+If a notification wakes the paired iPhone before its app screen loads, only the Watch dashboard check and notification response can use the existing Keychain session during launch. This path cannot start sign-in or resume after disconnect. Other requests report temporary unavailability during launch so that the Watch keeps its drafts.
+
 | Screen action | Existing route and contract |
 |---|---|
 | Provision or revoke the dictation credential | Owner `POST /voice/watch/credential` takes no body (any body returns 400) and answers `no-store` with `{credential, expiresAt}`. The credential is `jw.` plus 43 base64url characters, expires after 24 hours, replaces the previous one and is stored only as a SHA-256 hash. `DELETE /voice/watch/credential` revokes it and returns 204. Both return 503 when the service is unavailable. The app accepts a credential only on the trusted HTTPS origin, as printable ASCII of at most 512 bytes, expiring 15 seconds to 24 hours from now. |
