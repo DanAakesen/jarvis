@@ -146,10 +146,16 @@ private actor FakeGmail: JarvisMailAdapter {
     func holdNextList() { holdsNextList = true }
     func releaseNextList() { isHoldingList = false }
     func failLists(_ value: Bool) { failsLists = value }
+    private var listRefusal: JarvisMailError.Code?
+    func refuseNextList(_ code: JarvisMailError.Code) { listRefusal = code }
     func clearListReads() { listReads = [] }
 
     private func listed(_ name: String, _ answer: () throws -> JarvisMailPage) async throws -> JarvisMailPage {
         listReads.append(name)
+        if let code = listRefusal {
+            listRefusal = nil
+            throw JarvisMailError(code, message: "-")
+        }
         let page = try answer()
         if failsLists { throw JarvisMailError(.server, message: "Mail could not be read.") }
         if holdsNextList {
@@ -3636,6 +3642,37 @@ final class JarvisMailStoreTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertEqual(store.mailbox, .account("third"))
+    }
+
+    func testADisconnectIsNotUndoneByAnAnswerAskedBeforeIt() async throws {
+        let gmail = FakeGmail()
+        await gmail.add("t1", [Message(id: "m1", labels: ["INBOX", "UNREAD"])])
+        let store = await connected(gmail)
+        XCTAssertEqual(store.unreadCounts["INBOX"], 1)
+
+        await gmail.holdNextLabels()
+        let asked = Task { await store.loadLabels() }
+        try await labelsAsked(gmail, 2)
+
+        await gmail.refuseNextList(.notConnected)
+        await store.sync()
+        XCTAssertEqual(store.phase, .notConnected)
+        XCTAssertEqual(store.mailbox, .gone)
+        XCTAssertEqual(store.unreadCounts, [:])
+
+        await gmail.releaseLabels()
+        await asked.value
+        XCTAssertEqual(store.mailbox, .gone, "the count asked before the disconnect stays gone")
+        XCTAssertEqual(store.unreadCounts, [:])
+
+        await gmail.refuseNextList(.notConnected)
+        await store.sync()
+        XCTAssertEqual(store.mailbox, .gone)
+        XCTAssertEqual(store.unreadCounts, [:])
+
+        await store.connect()
+        XCTAssertEqual(store.mailbox, .account("acct"))
+        XCTAssertEqual(store.unreadCounts["INBOX"], 1)
     }
 
     func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {

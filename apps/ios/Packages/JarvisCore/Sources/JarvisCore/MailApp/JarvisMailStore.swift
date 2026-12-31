@@ -165,6 +165,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     @ObservationIgnored private var readIntents: [String: Int] = [:]
     /// Moves when a change of Dan's settles or the account changes; a counts read asked before that is dropped.
     @ObservationIgnored private var countsVersion = 0
+    @ObservationIgnored private var mailboxLosses = 0
     /// The read on its way for `countsVersion`, shared by everything that asks meanwhile.
     @ObservationIgnored private var labelsRead: (version: Int, task: Task<Void, Never>)?
     @ObservationIgnored private var countsReadAt: Date?
@@ -344,16 +345,18 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     private func readStatus() async -> Bool {
         let run = generation
+        // A status asked before Gmail was lost says nothing about it now.
+        let lost = mailboxLosses
         if rows.isEmpty && !list.isAnswered { phase = .loading }
         do {
             let status = try await backend.status()
-            guard run == generation else { return false }
+            guard run == generation, lost == mailboxLosses else { return false }
             isOffline = false
             if let accountId, let next = status.accountId, accountId != next {
                 // Answers still on their way belong to the other account.
                 generation = UUID()
                 clearContent()
-                mailbox = .gone
+                loseMailbox()
             }
             capabilities = status.capabilities
             switch status.state {
@@ -388,7 +391,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 phase = isLoading ? .failed("Mail is unavailable right now.") : .ready
             }
         } catch {
-            guard run == generation else { return false }
+            guard run == generation, lost == mailboxLosses else { return false }
             if Self.isNetwork(error) { isOffline = true } else { list.error = Self.message(error) }
             phase = isLoading ? .failed(Self.message(error)) : .ready
         }
@@ -631,10 +634,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
             case .failure(let error):
                 // Another account or none: its count must not stay on as if it were this one's.
                 switch (error as? JarvisMailError)?.code {
-                case .accountChanged, .reconnect: self.handle(error)
-                case .notConnected:
-                    self.phase = .notConnected
-                    self.loseMailbox()
+                case .accountChanged, .reconnect, .notConnected: self.handle(error)
                 default: self.land(nil)
                 }
             }
@@ -666,9 +666,17 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if let accountId { mailbox = .account(accountId) }
     }
 
+    /// Gmail is switched away, disconnected or needs a reconnect: its counts go, and every read asked before is
+    /// dropped, so none of them can bring them back.
     private func loseMailbox() {
         mailbox = .gone
         unreadCounts = [:]
+        mailboxLosses += 1
+        countsVersion += 1
+        labelsRead = nil
+        connecting = nil
+        reads = [:]
+        markListsStale()
     }
 
     private func staleLists(except key: ListKey) {
@@ -1443,9 +1451,12 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         case .reconnect:
             phase = .reconnect
             loseMailbox()
+        case .notConnected:
+            phase = .notConnected
+            loseMailbox()
         case .accountChanged:
             clearContent()
-            mailbox = .gone
+            loseMailbox()
             adapter = nil
             sends = nil
             isConnected = false
