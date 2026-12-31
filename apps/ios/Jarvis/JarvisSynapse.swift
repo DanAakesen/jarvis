@@ -13,19 +13,11 @@ enum SynapseDesign {
     static let cameraGap: CGFloat = 12
     static let preview: CGFloat = 156
     static let largePreview: CGFloat = 246
-    static let callHeight: CGFloat = 324
-    static let tallCallHeight: CGFloat = 622
-    /// Chat at rest: the run line, then four source names a side around the orb and its state (#2858).
-    static let chatHeight: CGFloat = 180
-    static let chatOrb: CGFloat = 120
-    /// Above the software keyboard: the same layout around a smaller orb.
-    static let compactHeight: CGFloat = 130
-    static let compactOrb: CGFloat = 80
+    static let callHeight = SynapseLayout.callHeight
+    static let compactOrb = SynapseLayout.compactOrb
     /// The list of sources shown at large text sizes; with the orb and status above it, it grows as the status does.
     static let accessibleListHeight: CGFloat = 142
     static let accessibleCompactListHeight: CGFloat = 66
-    /// From the status to a saved turn's cards: the run of the wire between them.
-    static let cardLead: CGFloat = 28
     /// While earlier messages are read the orb waits here, between the title and Search.
     static let dockOrb: CGFloat = 64
     static let headerRowHeight: CGFloat = 60
@@ -39,15 +31,11 @@ enum SynapseDesign {
     static let travelBack = travel.delay(0.14)
     static let fan = Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.4).delay(travelTime * 0.7)
     static let fold = Animation.timingCurve(0.4, 0, 0.6, 1, duration: 0.2)
-    /// A source name beside the orb in Chat, wide enough for Calendar and Memory.
-    static let chatSideWidth: CGFloat = 100
     static let headerFade: CGFloat = 48
     /// How far the header's fade runs past the stage: less than the transcript's top padding and spacing, so
     /// messages at rest stay clear.
     static let headerOverhang: CGFloat = 24
-    static let runHeight: CGFloat = 24
-    static let tallActions: CGFloat = 56
-    static let actionHeight: CGFloat = 44
+    static let runHeight = SynapseLayout.runHeight
     static let cameraCaptionHeight: CGFloat = 72
     static let captionHeight: CGFloat = 132
 }
@@ -55,6 +43,9 @@ enum SynapseDesign {
 private extension SynapseSource {
     var symbol: String {
         switch self {
+        case .drive: "folder"
+        case .groceries: "cart"
+        case .factory: "arrow.triangle.branch"
         case .calendar: "calendar"
         case .mail: "envelope"
         case .notes: "book.closed"
@@ -79,10 +70,14 @@ extension SynapseDesign {
 
     /// The live Chat stage's height at either size.
     static func liveHeight(compact: Bool, typeSize: DynamicTypeSize, labelHeight: CGFloat) -> CGFloat {
-        if usesList(typeSize) {
-            return runHeight + compactOrb + labelHeight + (compact ? accessibleCompactListHeight : accessibleListHeight)
-        }
-        return compact ? compactHeight : chatHeight
+        if usesList(typeSize) { return listHeight(compact: compact, labelHeight: labelHeight) }
+        return SynapseLayout.chatHeight(compact: compact, labelHeight: labelHeight)
+    }
+
+    static func listRunHeight(_ labelHeight: CGFloat) -> CGFloat { max(runHeight, labelHeight + 8) }
+
+    static func listHeight(compact: Bool, labelHeight: CGFloat) -> CGFloat {
+        listRunHeight(labelHeight) + compactOrb + labelHeight + (compact ? accessibleCompactListHeight : accessibleListHeight)
     }
 
     /// How far the docked orb and its state reach under the header row.
@@ -99,17 +94,30 @@ struct JarvisSynapseSummary: View {
     @Environment(\.jarvisTheme) private var theme
 
     var body: some View {
-        HStack(spacing: theme.spacing.compact) {
-            ForEach(turn.sources, id: \.self) { source in
-                JarvisIcon(systemName: source.symbol).accessibilityLabel(source.rawValue)
+        VStack(alignment: .leading, spacing: theme.spacing.compact) {
+            HStack(spacing: theme.spacing.compact) {
+                if !turn.sources.isEmpty {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: theme.spacing.compact) {
+                            ForEach(turn.sources, id: \.self) { source in
+                                JarvisIcon(systemName: source.symbol)
+                            }
+                        }.fixedSize()
+                        Text("\(turn.sources.count) sources").fixedSize()
+                        EmptyView()
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(turn.sources.map(\.rawValue).joined(separator: ", "))
+                }
+                Text(turn.countLabel).layoutPriority(1)
+                if let duration = turn.duration { Text("· \(seconds(duration))") }
+                if !turn.sources.isEmpty {
+                    JarvisIcon(systemName: closing ? "xmark" : (expanded ? "chevron.up" : "chevron.down"))
+                }
             }
-            Text(turn.countLabel)
-            if let duration = turn.duration { Text("· \(seconds(duration))") }
+            .lineLimit(closing ? 1 : nil)
             if !turn.notes.isEmpty && !closing {
                 Text(turn.notes.joined(separator: " · ")).foregroundStyle(design.palette.caution)
-            }
-            if !turn.sources.isEmpty {
-                JarvisIcon(systemName: closing ? "xmark" : (expanded ? "chevron.up" : "chevron.down"))
             }
         }
         .font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
@@ -140,15 +148,16 @@ struct JarvisSynapseHeader: View {
     let onClose: () -> Void
     let onVoice: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.jarvisDesign) private var design
     @ScaledMetric(relativeTo: .caption) private var labelHeight: CGFloat = SynapseDesign.stateHeight
     @State private var stageHeight: CGFloat = 0
 
     private var busy: Bool { active && !inspecting }
     private var resize: Animation { inspecting ? SynapseDesign.reveal : SynapseDesign.motion }
-    /// Where the backdrop's fade begins: just above the stage's end, or under the title while docked.
+    /// Keep the names and wires on the solid part of the header. Fade below the status.
     private var groundSolid: CGFloat {
         guard !docked else { return rowHeight }
-        return rowHeight + stageHeight + SynapseDesign.headerOverhang - SynapseDesign.headerFade
+        return rowHeight + stageHeight
     }
 
     var body: some View {
@@ -159,12 +168,33 @@ struct JarvisSynapseHeader: View {
             stage
         }
         .overlay(alignment: .top) { orb.jarvisTypeBoundary() }
-        .background(alignment: .top) {
-            JarvisTopBackdrop(height: groundSolid, fade: SynapseDesign.headerFade)
-                .jarvisAnimation(docked ? SynapseDesign.fold : SynapseDesign.travel, value: docked)
-        }
+        .background(alignment: .top) { ground.jarvisTypeBoundary() }
         .jarvisAnimation(resize, value: compact)
         .jarvisAnimation(resize, value: stageHeight)
+    }
+
+    /// One aligned layer behind the frosted header keeps transcript text out of the thin wires.
+    private var ground: some View {
+        JarvisTopBackdrop(height: groundSolid, fade: docked ? SynapseDesign.headerFade : SynapseDesign.headerOverhang)
+            .background(alignment: .top) {
+                if !docked {
+                    GeometryReader { proxy in
+                        JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
+                    }
+                    .frame(height: groundSolid + SynapseDesign.headerOverhang)
+                    .mask {
+                        VStack(spacing: 0) {
+                            Rectangle()
+                            LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                                .frame(height: SynapseDesign.headerOverhang)
+                        }
+                    }
+                    .opacity(design.legibleOpacity(0.85, floor: 0.75))
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .jarvisAnimation(docked ? SynapseDesign.fold : SynapseDesign.travel, value: docked)
     }
 
     private var stage: some View {
@@ -184,6 +214,8 @@ struct JarvisSynapseHeader: View {
                 state: state, busy: active,
                 orbState: busy ? (turn.current == nil ? .thinking : .acting) : .idle,
                 diameter: frame.width, labelHeight: labelHeight,
+                stateWidth: docked || inspecting || SynapseDesign.usesList(typeSize)
+                    ? SynapseDesign.stateWidth : SynapseLayout.stateWidth(at: proxy.size.width),
                 framesPerSecond: docked || compact ? 30 : 60, onVoice: onVoice
             )
             .position(x: frame.midX, y: frame.midY + labelHeight / 2)
@@ -199,13 +231,13 @@ struct JarvisSynapseHeader: View {
             let size = SynapseDesign.dockOrb
             return CGRect(x: (width - size) / 2, y: (rowHeight - size) / 2, width: size, height: size)
         }
-        if SynapseDesign.usesList(typeSize) {
+        let layout = SynapseLayout(width: width, compact: compact, cards: inspecting && !compact ? turn.sources : [])
+        if SynapseDesign.usesList(typeSize) || layout.needsScrolling {
             let size = SynapseDesign.compactOrb
-            return CGRect(x: (width - size) / 2, y: rowHeight + SynapseDesign.runHeight, width: size, height: size)
+            return CGRect(x: (width - size) / 2, y: rowHeight + SynapseDesign.listRunHeight(labelHeight),
+                          width: size, height: size)
         }
-        let focused = inspecting && !compact && !turn.sources.isEmpty
-        return SynapseLayout.orbFrame(width: width, call: false, tall: false, focused: focused, compact: compact)
-            .offsetBy(dx: 0, dy: rowHeight)
+        return layout.orb.offsetBy(dx: 0, dy: rowHeight)
     }
 }
 
@@ -217,6 +249,7 @@ struct JarvisSynapseOrb: View {
     let orbState: JarvisFilamentOrbState
     let diameter: CGFloat
     let labelHeight: CGFloat
+    let stateWidth: CGFloat
     let framesPerSecond: Double
     let onVoice: () -> Void
     @Environment(\.jarvisDesign) private var design
@@ -234,7 +267,7 @@ struct JarvisSynapseOrb: View {
             .frame(width: diameter, height: diameter)
             .accessibilityLabel("Start voice")
             JarvisSynapseState(state: state, busy: busy)
-                .frame(width: SynapseDesign.stateWidth, height: labelHeight)
+                .frame(width: stateWidth, height: labelHeight)
         }
     }
 }
@@ -319,7 +352,8 @@ private struct SynapseWire {
     var opacity: Double = 1
     var active = false
     var used = false
-    var reverse = false
+    /// Nil marks an active tool whose direction is not in the owner feed.
+    var reverse: Bool? = false
     var port = false
 }
 
@@ -363,73 +397,19 @@ private extension Array where Element == SynapseWire {
     }
 }
 
-private struct SynapseLayout {
-    let width: CGFloat
-    let height: CGFloat
-    let call: Bool
-    let tall: Bool
-    let cards: [SynapseSource]
-    let lineHeight: CGFloat
-    let lines: Int
-    var compact = false
-    /// Chat's status under the orb; a saved turn's cards and their wires start below it.
-    var labelHeight: CGFloat = SynapseDesign.stateHeight
-    var sideWidth: CGFloat { call ? 92 : SynapseDesign.chatSideWidth }
-    var scale: CGFloat { max(1, lineHeight / 15) }
-    var cardHeight: CGFloat { 14 + (20 + CGFloat(lines) * 15) * scale }
-    var columns: Int { cards.count == 4 || width < 360 ? min(2, cards.count) : min(3, cards.count) }
-    var cardWidth: CGFloat {
-        if cards.count == 1 { return min(width - 24, 228) }
-        return max(1, (width - 24 - CGFloat(columns - 1) * 8) / CGFloat(max(1, columns)))
-    }
-    static func orbFrame(width: CGFloat, call: Bool, tall: Bool, focused: Bool, compact: Bool) -> CGRect {
-        let sideWidth = call ? 92 : SynapseDesign.chatSideWidth
-        let diameter: CGFloat = compact ? SynapseDesign.compactOrb
-            : (focused ? 112 : (tall ? 236 : (call ? 184 : SynapseDesign.chatOrb)))
-        let limit = focused || tall ? width - 32 : width - 24 - 2 * sideWidth
-        let size = max(60, min(diameter, limit))
-        let center: CGFloat = compact ? 70 : (focused ? 82 : (tall ? 262 : (call ? 130 : 100)))
-        return CGRect(x: (width - size) / 2, y: center - size / 2, width: size, height: size)
-    }
-    var orb: CGRect {
-        Self.orbFrame(width: width, call: call, tall: tall, focused: !cards.isEmpty, compact: compact)
-    }
-    static func cardsTop(width: CGFloat, labelHeight: CGFloat) -> CGFloat {
-        orbFrame(width: width, call: false, tall: false, focused: true, compact: false).maxY
-            + labelHeight + SynapseDesign.cardLead
-    }
-    var actionsHeight: CGFloat { tall ? SynapseDesign.tallActions : SynapseDesign.actionHeight }
-
-    func action(_ i: Int) -> CGRect {
-        let w = max(1, (width - 40) / 3)
-        return CGRect(x: 12 + CGFloat(i) * (w + 8), y: height - actionsHeight, width: w, height: actionsHeight)
-    }
-
-    func node(_ i: Int) -> CGRect {
-        let left = i < 4
-        // Only Display Zoom is narrower than 375 pt. There the status reaches the name columns, so Chat's rows close
-        // up and the lowest wires run above the words.
-        let narrow = !call && width < 375
-        let levels: [CGFloat] = compact ? (narrow ? [26, 48, 70, 92] : [28, 52, 76, 100])
-            : (tall ? [26, 100, 408, 482]
-               : (call ? [10, 70, 140, 198] : (narrow ? [34, 66, 98, 130] : [34, 70, 106, 142])))
-        let y = levels[i % 4]
-        if let n = cards.firstIndex(of: SynapseSource.allCases[i]) {
-            let x = cards.count == 1 ? (width - cardWidth) / 2 : 12 + CGFloat(n % columns) * (cardWidth + 8)
-            let y = Self.cardsTop(width: width, labelHeight: labelHeight) + CGFloat(n / columns) * (cardHeight + 8)
-            return CGRect(x: x, y: y, width: cardWidth, height: cardHeight)
+private extension SynapseLayout {
+    /// Curves run from each source to the orb, including a card reopened from history.
+    func sourceWire(_ source: SynapseSource) -> SynapseCurve {
+        let rect = node(source)
+        if cards.contains(source) {
+            return curve(to: CGPoint(x: rect.midX, y: rect.minY), below: true).reversed
         }
-        let x: CGFloat = cards.isEmpty ? (left ? 12 : width - 12 - sideWidth) : (left ? -120 : width + 28)
-        return CGRect(x: x, y: y, width: sideWidth, height: compact ? 22 : (call ? 56 : 24))
-    }
-
-    /// A source's wire runs from its node to the orb in both arrangements, so it can travel between them.
-    func sourceWire(_ i: Int) -> SynapseCurve {
-        let node = node(i)
-        if cards.contains(SynapseSource.allCases[i]) {
-            return curve(to: CGPoint(x: node.midX, y: node.minY), below: true).reversed
+        if SynapseSource.top.contains(source) {
+            let wire = topWire(source)
+            return SynapseCurve(start: wire.start, control1: wire.bend, control2: wire.bend, end: wire.end)
         }
-        return curve(to: CGPoint(x: i < 4 ? node.maxX : node.minX, y: node.minY + 10), below: false)
+        let x = SynapseSource.left.contains(source) ? rect.maxX : rect.minX
+        return curve(to: CGPoint(x: x, y: rect.minY + 10), below: false)
     }
 
     /// Below the orb the cubic runs from the orb to `point`; beside it, from `point` to the orb.
@@ -474,25 +454,19 @@ struct JarvisSynapseStage: View {
     @ScaledMetric(relativeTo: .caption) private var labelHeight: CGFloat = SynapseDesign.stateHeight
     @State private var width: CGFloat = 393
 
-    /// Cards with item names belong to inspecting a saved turn. Live, the eight sources keep their places at either
-    /// size, so the keyboard only changes how big the stage is.
+    /// The keyboard keeps the same eleven sources. Only an inspected turn reorganizes them into cards.
     private var cards: [SynapseSource] { call == nil && inspecting && !compact ? turn.sources : [] }
     private var listsEveryName: Bool { call == nil && !inspecting }
     private var lines: Int { max(1, min(3, cards.map { turn.uses($0).details.count }.max() ?? 1)) }
-    private var height: CGFloat {
-        if call != nil { return tall ? SynapseDesign.tallCallHeight : SynapseDesign.callHeight }
-        if compact { return SynapseDesign.compactHeight }
-        if cards.isEmpty { return SynapseDesign.chatHeight }
-        let cols = cards.count == 4 || width < 360 ? min(2, cards.count) : min(3, cards.count)
-        let rows = (cards.count + cols - 1) / cols
-        return SynapseLayout.cardsTop(width: width, labelHeight: labelHeight)
-            + CGFloat(rows) * (22 + (20 + CGFloat(lines) * 15) * max(1, lineHeight / 15))
+    private func layout(width: CGFloat) -> SynapseLayout {
+        SynapseLayout(width: width, call: call != nil, tall: tall, compact: compact,
+                      cards: cards, labelHeight: labelHeight, lineHeight: lineHeight, lines: lines)
     }
 
     var body: some View {
         // Each layout is its own view type (#2454): inside one type they made it too large to build on the phone.
         Group {
-            if SynapseDesign.usesList(typeSize) {
+            if SynapseDesign.usesList(typeSize) || layout(width: width).needsScrolling {
                 accessibleStage.jarvisTypeBoundary()
             } else {
                 stage.jarvisTypeBoundary()
@@ -509,22 +483,18 @@ struct JarvisSynapseStage: View {
 
     private var stage: some View {
         GeometryReader { proxy in
-            let layout = SynapseLayout(width: proxy.size.width, height: height, call: call != nil, tall: tall,
-                                        cards: cards, lineHeight: lineHeight, lines: lines, compact: compact,
-                                        labelHeight: labelHeight)
+            let layout = self.layout(width: proxy.size.width)
             ZStack(alignment: .topLeading) {
                 wires(layout).allowsHitTesting(false)
                 orb(diameter: layout.orb.width)
                     .position(x: layout.orb.midX, y: layout.orb.midY)
-                ForEach(Array(SynapseSource.allCases.enumerated()), id: \.element) { index, source in
-                    let rect = layout.node(index)
+                ForEach(SynapseSource.allCases, id: \.self) { source in
+                    let rect = layout.node(source)
                     let away = !fanned || (!cards.isEmpty && !cards.contains(source))
-                    JarvisSynapseNode(source: source, turn: turn, side: cards.isEmpty, right: index >= 4,
-                                      limit: call != nil ? 2 : (cards.isEmpty ? 0 : lines), lineHeight: lineHeight,
-                                      chat: call == nil)
+                    JarvisSynapseNode(source: source, turn: turn, side: cards.isEmpty, limit: detailLines(for: source),
+                                      lineHeight: lineHeight, chat: call == nil)
                         .frame(width: rect.width, height: rect.height, alignment: .top)
-                        // Chat draws nothing outside a name or a card, also while it grows or shrinks.
-                        .clipShape(Rectangle().inset(by: call == nil ? 0 : -rect.height))
+                        .clipped()
                         .position(x: fanned ? rect.midX : proxy.size.width / 2, y: rect.midY)
                         .opacity(away ? 0 : 1)
                         .accessibilityHidden(away)
@@ -535,21 +505,27 @@ struct JarvisSynapseStage: View {
                         .position(x: rect.midX, y: rect.midY)
                 }
                 runLine.jarvisTypeBoundary()
-                    .frame(width: max(1, proxy.size.width - (call == nil ? 24 : 208)), height: SynapseDesign.runHeight)
+                    .frame(width: max(1, proxy.size.width - 24), height: SynapseDesign.runHeight)
                     .position(x: proxy.size.width / 2, y: SynapseDesign.runHeight / 2)
                     .opacity(fanned ? 1 : 0)
             }
-            .frame(width: proxy.size.width, height: height)
+            .frame(width: proxy.size.width, height: layout.height)
         }
-        .frame(height: height)
+        .frame(height: layout(width: width).height)
         .clipped()
+    }
+
+    private func detailLines(for source: SynapseSource) -> Int {
+        if !cards.isEmpty { return lines }
+        guard call != nil, !SynapseSource.top.contains(source) else { return 0 }
+        return lineHeight > 15 ? 1 : 2
     }
 
     private var accessibleStage: some View {
         VStack(spacing: 0) {
             if call == nil {
                 // Chat's orb is drawn by the header, over this space. Only the list and Close take touches.
-                runLine.frame(height: SynapseDesign.runHeight).allowsHitTesting(inspecting)
+                runLine.frame(height: SynapseDesign.listRunHeight(labelHeight)).allowsHitTesting(inspecting)
                 Color.clear.frame(height: SynapseDesign.compactOrb + labelHeight).allowsHitTesting(false)
             }
             ScrollView {
@@ -560,7 +536,7 @@ struct JarvisSynapseStage: View {
                     }
                     ForEach(listsEveryName || turn.sources.isEmpty ? SynapseSource.allCases : turn.sources,
                             id: \.self) { source in
-                        JarvisSynapseNode(source: source, turn: turn, side: false, right: false,
+                        JarvisSynapseNode(source: source, turn: turn, side: false,
                                           limit: listsEveryName ? 0 : nil, lineHeight: lineHeight)
                     }
                     ForEach(actions) { JarvisSynapseActionTile(item: $0) }
@@ -568,8 +544,7 @@ struct JarvisSynapseStage: View {
                 .padding(.horizontal, theme.spacing.large)
             }
         }
-        .frame(height: call != nil ? SynapseDesign.callHeight
-               : SynapseDesign.liveHeight(compact: compact, typeSize: typeSize, labelHeight: labelHeight))
+        .frame(height: call != nil ? SynapseDesign.callHeight : SynapseDesign.listHeight(compact: compact, labelHeight: labelHeight))
         .opacity(fanned ? 1 : 0)
     }
 
@@ -615,15 +590,16 @@ struct JarvisSynapseStage: View {
     private func wires(_ layout: SynapseLayout) -> some View {
         let duration = theme.motion.duration(SynapseDesign.flow, reduceMotion: reduceMotion)
         let animate = duration != nil && phase == .active && !paused && !ProcessInfo.processInfo.isLowPowerModeEnabled &&
-            (turn.current != nil || actions.contains(where: \.active))
+            (turn.steps.contains { $0.status == .running && $0.writing != nil && $0.source != nil } ||
+             actions.contains(where: \.active))
         let centre = CGPoint(x: layout.orb.midX, y: layout.orb.midY)
         let folded = SynapseCurve(start: centre, control1: centre, control2: centre, end: centre)
-        let sources = SynapseSource.allCases.enumerated().map { index, source -> SynapseWire in
+        let sources = SynapseSource.allCases.map { source -> SynapseWire in
             let use = turn.uses(source)
-            return SynapseWire(curve: fanned ? layout.sourceWire(index) : folded,
+            return SynapseWire(curve: fanned ? layout.sourceWire(source) : folded,
                                opacity: fanned && (cards.isEmpty || cards.contains(source)) ? 1 : 0,
                                active: use.current != nil, used: !use.steps.isEmpty,
-                               reverse: use.current?.writing == true, port: true)
+                               reverse: use.current?.writing, port: true)
         }
         let reach = actions.enumerated().map { index, item -> SynapseWire in
             let rect = layout.action(index)
@@ -665,10 +641,13 @@ private struct SynapseWires: View, Animatable {
         let path = wire.curve.path
         let color = wire.active ? palette.accent : (wire.used ? palette.lineStrong : palette.line)
         context.stroke(path, with: .color(color.opacity(wire.active ? 0.55 : 1)), lineWidth: 1)
-        if wire.active {
-            let offset = CGFloat(time.truncatingRemainder(dividingBy: 1)) * (wire.reverse ? 14.5 : -14.5)
+        if wire.active, let reverse = wire.reverse {
+            let offset = CGFloat(time.truncatingRemainder(dividingBy: 1)) * (reverse ? 14.5 : -14.5)
             context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 2.6, lineCap: .round,
                                                                         dash: [1.5, 13], dashPhase: offset))
+        } else if wire.active {
+            // Grocery operations can be reads or edits. A steady highlight promises neither.
+            context.stroke(path, with: .color(color), lineWidth: 2)
         }
         if wire.port {
             let d = SynapseDesign.port
@@ -686,7 +665,6 @@ struct JarvisSynapseNode: View {
     let source: SynapseSource
     let turn: SynapseTurn
     let side: Bool
-    let right: Bool
     let limit: Int?
     let lineHeight: CGFloat
     /// Chat marks the active source beside the orb as it marks an active card.
@@ -696,26 +674,32 @@ struct JarvisSynapseNode: View {
 
     var body: some View {
         let use = turn.uses(source)
-        let isRight = side && right
+        let isRight = side && SynapseSource.right.contains(source)
+        let isTop = side && SynapseSource.top.contains(source)
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.card, style: .continuous)
         let info = use.details
-        let marked = !side || (chat && use.current != nil)
+        let marked = !side || ((chat || isTop) && use.current != nil)
         return VStack(alignment: isRight ? .trailing : .leading, spacing: 0) {
             HStack(spacing: theme.spacing.compact) {
-                if isRight { Spacer(minLength: 0) }
+                if isRight || isTop { Spacer(minLength: 0) }
                 if !isRight { icon(running: use.current != nil) }
                 Text(source.rawValue).font(JarvisFont.font(size: SynapseDesign.title, weight: .medium))
-                    .minimumScaleFactor(chat ? 0.85 : 1)
+                    .minimumScaleFactor(0.85)
+                    .layoutPriority(1)
                 if isRight { icon(running: use.current != nil) }
                 if !isRight { Spacer(minLength: 0) }
                 if !side, let duration = use.duration {
-                    Text(seconds(duration)).font(JarvisFont.font(size: SynapseDesign.line)).monospacedDigit()
-                        .foregroundStyle(palette.inkFaint)
+                    ViewThatFits(in: .horizontal) {
+                        Text(seconds(duration)).font(JarvisFont.font(size: SynapseDesign.line)).monospacedDigit()
+                            .foregroundStyle(palette.inkFaint)
+                            .fixedSize()
+                        EmptyView()
+                    }
                 }
             }
             .frame(minHeight: lineHeight + 5)
-            .foregroundStyle(use.steps.isEmpty ? palette.inkFaint : palette.ink)
+            .foregroundStyle(use.steps.isEmpty ? palette.inkMuted : palette.ink)
             ForEach(Array(info.prefix(limit ?? info.count).enumerated()), id: \.offset) { _, line in
                 Text(verbatim: line)
                     .font(JarvisFont.font(size: SynapseDesign.line))
@@ -736,12 +720,13 @@ struct JarvisSynapseNode: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(([source.rawValue] + info).joined(separator: ", "))
+        .accessibilityValue(use.current == nil ? "" : "Active")
     }
 
     private func icon(running: Bool) -> some View {
         JarvisIcon(systemName: source.symbol)
             .font(JarvisFont.font(.bodySmall))
-            .foregroundStyle(running ? design.palette.accentInk : (turn.sources.contains(source) ? design.palette.ink : design.palette.inkFaint))
+            .foregroundStyle(running ? design.palette.accentInk : (turn.sources.contains(source) ? design.palette.ink : design.palette.inkMuted))
     }
 }
 
