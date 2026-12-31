@@ -26,7 +26,6 @@ async function buildReminderApp(now: () => Date, withStore = true, sharedStore?:
     alertsEnabled: false,
     pushEnabled: true,
     databaseAvailable: true,
-    registerItemDetail: false,
     now,
     ...(ownerReminders ? { ownerReminders } : {}),
   });

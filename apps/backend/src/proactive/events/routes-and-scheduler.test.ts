@@ -4,6 +4,7 @@ import Fastify from 'fastify';
 import { describe, expect, it, vi } from 'vitest';
 import { createProactiveScheduler } from '../scheduler.js';
 import { registerProactiveRoutes, type ProactiveRouteOptions } from '../routes.js';
+import { registerItemRoutes } from '../item-routes.js';
 import { createMemoryProactiveStore } from '../store.js';
 import { resolveCopenhagenLocalInstant } from '../time.js';
 import { createMemoryEventQueueStore } from './event-queue.js';
@@ -24,9 +25,10 @@ async function build(caller: string | null = OWNER, xStatus?: ProactiveRouteOpti
   });
   const store = createMemoryProactiveStore(OWNER);
   const outreach = createMemoryOutreachStore(undefined, store.items);
+  registerItemRoutes(app as never, { ownerObjectId: OWNER, items: store.items, outreach: () => outreach });
   registerProactiveRoutes(app as never, {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
-    databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach,
+    databaseAvailable: false, now: () => NOW, outreach,
     ...(xStatus ? { xStatus } : {}),
   });
   await app.ready();
@@ -1525,7 +1527,7 @@ describe('a manual check that fails', () => {
     const warn = vi.spyOn(app.log, 'warn');
     registerProactiveRoutes(app as never, {
       store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
-      databaseAvailable: false, registerItemDetail: true, now: () => NOW, run: options.run,
+      databaseAvailable: false, now: () => NOW, run: options.run,
       ...(options.canRun ? { canRun: options.canRun } : {}),
     });
     await app.ready();

@@ -469,7 +469,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
       const caller = req.headers['x-test-owner'];
       if (typeof caller === 'string') req.principal = { objectId: caller } as never;
     });
-    registerItemRoutes(app, async (caller, id) => caller === owner ? items.get(id) : undefined);
+    registerItemRoutes(app, { ownerObjectId: owner, items: { get: async (id) => items.get(id) }, outreach: () => undefined });
     await app.ready();
 
     try {
@@ -604,7 +604,7 @@ describe('proactive_item_feedback interactive owner PI', () => {
       const caller = req.headers['x-test-owner'];
       if (typeof caller === 'string') req.principal = { objectId: caller } as never;
     });
-    registerItemRoutes(app, async (caller, id) => caller === owner ? items.get(id) : undefined);
+    registerItemRoutes(app, { ownerObjectId: owner, items: { get: async (id) => items.get(id) }, outreach: () => undefined });
     await app.ready();
 
     try {

@@ -22,7 +22,7 @@ async function build(caller: string = OWNER, xCap?: { cap: number; received: num
   const queue = memoryQueue();
   registerProactiveRoutes(app as never, {
     store, ownerObjectId: OWNER, todoWritesEnabled: false, alertsEnabled: true, pushEnabled: true,
-    databaseAvailable: false, registerItemDetail: true, now: () => NOW, outreach: createMemoryOutreachStore(),
+    databaseAvailable: false, now: () => NOW, outreach: createMemoryOutreachStore(),
     explainEvents: (query) => explainEvents(queue, store.priorities, query, NOW),
     ...(xCap ? {
       xDailyPosts: async () => ({ utcDay: '2026-05-04', received: xCap.received, cap: xCap.cap }),

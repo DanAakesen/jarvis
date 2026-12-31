@@ -251,7 +251,6 @@ export function registerProactive<Logger extends FastifyBaseLogger>(
     alertsEnabled: alertsReady,
     pushEnabled: options.pushEnabled === true,
     databaseAvailable: options.pool !== undefined,
-    registerItemDetail: options.pushEnabled !== true,
     now,
     ...(events?.runScheduled ? {
       run: events.runScheduled,
