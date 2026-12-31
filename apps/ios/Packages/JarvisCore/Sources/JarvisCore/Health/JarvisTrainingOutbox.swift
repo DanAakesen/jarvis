@@ -129,13 +129,15 @@ public enum JarvisTrainingSendResult: Equatable, Sendable {
     case notSent(rejected: Bool)
 }
 
-/// Set from whichever thread cancels a flush, and read by the next caller.
-private final class CancelFlag: @unchecked Sendable {
+/// One flush under way. It is cancelled from whichever thread cancels its caller.
+private final class Flush: @unchecked Sendable {
     private let lock = NSLock()
-    private var value = false
+    private var cancelled = false
+    /// A send of this flush failed, other than by a refusal of the entry. Only the outbox actor uses it.
+    var sendFailed = false
 
-    var isSet: Bool { lock.withLock { value } }
-    func set() { lock.withLock { value = true } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+    func cancel() { lock.withLock { cancelled = true } }
 }
 
 /// Keeps every entry on this iPhone until the server has accepted it, and sends it again when asked. An entry is
@@ -148,7 +150,7 @@ public actor JarvisTrainingOutbox {
     private let owner: String
     private var items: [JarvisPendingTraining]
     private var inFlight: Set<UUID> = []
-    private var flushing: CancelFlag?
+    private var flushing: Flush?
     private(set) var afterFlush: [CheckedContinuation<Void, Never>] = []
     /// Saves not yet read: their flush's caller had left, or did not read the count while another waited for it.
     private var unreported = 0
@@ -196,19 +198,20 @@ public actor JarvisTrainingOutbox {
     /// flush under way and reads what it saved. One that does not passes false, and does not wait for it.
     @discardableResult
     public func flush(readsCount: Bool = true) async -> Int {
-        // The flush under way covers this one, unless its caller has left: then wait for it and take over the rest.
+        // The flush under way covers this one, unless its caller left before it was through and no send of it has
+        // failed: then wait for it and take over the rest. A send that just failed is left for the next trigger.
         while let running = flushing {
-            guard readsCount || running.isSet else { return 0 }
+            guard readsCount || running.isCancelled else { return 0 }
             await withCheckedContinuation { afterFlush.append($0) }
-            if !running.isSet {
-                guard !Task.isCancelled else { return 0 }
+            if !running.isCancelled || running.sendFailed {
+                guard readsCount, !Task.isCancelled else { return 0 }
                 defer { unreported = 0 }
                 return unreported
             }
         }
         guard !Task.isCancelled else { return 0 }
-        let cancelled = CancelFlag()
-        flushing = cancelled
+        let flush = Flush()
+        flushing = flush
         defer {
             flushing = nil
             afterFlush.forEach { $0.resume() }
@@ -217,7 +220,7 @@ public actor JarvisTrainingOutbox {
         return await withTaskCancellationHandler {
             var saved = 0
             for id in items.filter({ !$0.isRejected }).map(\.id) {
-                let result = await attempt(id)
+                let result = await attempt(id, in: flush)
                 if result == .saved { saved += 1 }
                 if result == .notSent(rejected: false) { break }
             }
@@ -229,11 +232,11 @@ public actor JarvisTrainingOutbox {
             }
             return total
         } onCancel: {
-            cancelled.set()
+            flush.cancel()
         }
     }
 
-    private func attempt(_ id: UUID) async -> JarvisTrainingSendResult {
+    private func attempt(_ id: UUID, in flush: Flush? = nil) async -> JarvisTrainingSendResult {
         let isAllowed = await mayDispatch()
         guard let entry = items.first(where: { $0.id == id }) else { return .saved }
         guard isAllowed, !Task.isCancelled, isOwned, inFlight.insert(id).inserted else {
@@ -247,6 +250,7 @@ public actor JarvisTrainingOutbox {
             persist()
             return .saved
         } catch {
+            if !Self.isPermanent(error) { flush?.sendFailed = true }
             guard Self.isPermanent(error), let index = items.firstIndex(where: { $0.id == id }) else {
                 return .notSent(rejected: false)
             }

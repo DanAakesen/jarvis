@@ -444,14 +444,22 @@ final class TrainingLogTests: XCTestCase {
         private(set) var sent: [UUID] = []
         private(set) var cutOff = false
         private let failure: JarvisClientError?
+        /// The one entry to hold and fail; every send when nil.
+        private let only: UUID?
+        private var reached = false
         private var holds = true
         private var held: [CheckedContinuation<Void, Never>] = []
         private var arrivals: [CheckedContinuation<Void, Never>] = []
 
-        init(failing failure: JarvisClientError? = nil) { self.failure = failure }
+        init(failing failure: JarvisClientError? = nil, only: UUID? = nil) {
+            self.failure = failure
+            self.only = only
+        }
 
         func deliver(_ entry: JarvisPendingTraining) async throws {
             sent.append(entry.id)
+            guard only == nil || entry.id == only else { return }
+            reached = true
             arrivals.forEach { $0.resume() }
             arrivals = []
             if holds { await withCheckedContinuation { held.append($0) } }
@@ -463,7 +471,7 @@ final class TrainingLogTests: XCTestCase {
         }
 
         func started() async {
-            while sent.isEmpty { await withCheckedContinuation { arrivals.append($0) } }
+            while !reached { await withCheckedContinuation { arrivals.append($0) } }
         }
 
         func release() {
@@ -650,6 +658,35 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertEqual(next, 1)
         let later = await outbox.flush()
         XCTAssertEqual(later, 0)
+    }
+
+    /// Home saved A and left while B was going out, and B then failed for want of a connection.
+    func testASendThatFailedAfterItsCallerLeftIsNotSentAgainByWhoeverWaited() async {
+        for readsCount in [true, false] {
+            let a = JarvisPendingTraining(payload: lift), b = JarvisPendingTraining(payload: lift)
+            let c = JarvisPendingTraining(payload: lift)
+            let sender = HeldSender(failing: .networkFailure, only: b.id)
+            let outbox = JarvisTrainingOutbox(sender: sender, storage: JarvisMemoryTrainingStorage([a, b, c]))
+            let home = Task { await outbox.flush(readsCount: false) }
+            await sender.started()
+            home.cancel()
+            let waiting = Task { await outbox.flush(readsCount: readsCount) }
+            await waitsBehind(outbox)
+            await sender.release()
+
+            let saved = await waiting.value
+            _ = await home.value
+            var sent = await sender.sent
+            XCTAssertEqual(sent, [a.id, b.id], "the failed entry is neither sent again nor passed")
+            XCTAssertEqual(saved, readsCount ? 1 : 0)
+            let queued = await outbox.entries.map(\.id)
+            XCTAssertEqual(queued, [b.id, c.id])
+
+            let pulled = await outbox.flush()
+            sent = await sender.sent
+            XCTAssertEqual(sent, [a.id, b.id, b.id], "the next pull tries it again")
+            XCTAssertEqual(pulled, readsCount ? 0 : 1, "A's save is counted once")
+        }
     }
 
     /// Returns once a flush is waiting for the one under way, and fails rather than hangs if none does.
