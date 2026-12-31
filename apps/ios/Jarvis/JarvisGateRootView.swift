@@ -322,13 +322,15 @@ private final class JarvisGateModel: ObservableObject {
         presentation == .unlocked && openingRun.isHidden(behindCover: isPrivacyCoverVisible)
     }
 
-    /// Read from the shared Appearance, so a sync during the opening shows at once.
-    var openingBackdrop: JarvisBackdropState? {
-        let backdrop = JarvisNativeAppearance.shared.backdrop
-        let picture = backdrop.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
-        return backdrop.underOpening(isUnlocked: presentation == .unlocked, isCovered: isPrivacyCoverVisible,
-                                     hasPicture: picture != nil)
-            .map { JarvisBackdropState(choice: $0, picture: picture) }
+    /// Behind the opening and every gate screen. Read from the shared Appearance, so a sync shows at once; the private
+    /// picture only unlocked, in view and on this phone, otherwise the plain page.
+    var gateBackdrop: JarvisBackdropState {
+        let chosen = JarvisNativeAppearance.shared.gateBackdrop
+        let picture = chosen?.revision.flatMap { JarvisBackdropPictures.shared.picture(for: $0) }
+        guard let choice = chosen?.underOpening(isUnlocked: presentation == .unlocked,
+                                                isCovered: isPrivacyCoverVisible, hasPicture: picture != nil)
+        else { return JarvisBackdropState(isPlain: true) }
+        return JarvisBackdropState(choice: choice, picture: picture)
     }
 
     /// Decorative motion holds still under the cover, but not while the opening runs through Face ID.
@@ -885,11 +887,12 @@ struct JarvisGateRootView: View {
 #endif
     }
 
-    /// The opening's own background over the first frames; see the overlay in `body`.
+    /// The gate's background over the first frames; see the overlay in `body`.
     @ViewBuilder
-    private var openingColourCover: some View {
-        if model.openingState == .visible && !model.openingRevealsHome {
-            JarvisOpeningBackground(backdrop: model.openingBackdrop)
+    private var launchCover: some View {
+        if (model.openingState == .visible && !model.openingRevealsHome) || model.presentation == .loading {
+            JarvisGateBackground()
+                .environment(\.jarvisBackdrop, model.gateBackdrop)
         }
     }
 
@@ -940,9 +943,9 @@ struct JarvisGateRootView: View {
                 .padding(.bottom, JarvisShellMetrics.navHeight)
                 .jarvisPadding(.bottom, .medium)
         }
-        // The first frames after the static launch screen show the opening's own background, never a flash of Home.
-        .overlay { openingColourCover }
-        // The stored theme is applied at the root as well, so the opening cover follows it.
+        // The first frames after the static launch screen show the gate's own background, never a flash of Home.
+        .overlay { launchCover }
+        // The stored theme is applied at the root as well, so the launch cover follows it.
         .preferredColorScheme(storedTheme == "light" ? .light : storedTheme == "dark" ? .dark : nil)
         .task {
             model.refreshOverlay()
@@ -974,33 +977,12 @@ struct JarvisGateRootView: View {
     }
 }
 
-/// The page colour under the opening and the privacy cover: no flash of Home, and it follows the chosen appearance.
-private struct JarvisGatePageColour: View {
-    @Environment(\.jarvisDesign) private var design
-
+/// Behind Gravity and the privacy cover: the gate's backdrop, never the live orb. It never transitions: it is there
+/// at once, and a private picture is gone in the frame the owner leaves.
+private struct JarvisGateBackground: View {
     var body: some View {
-        design.palette.page // design-guard: allow opaqueSurfaceFill — privacy gate covers content, no personal picture
-            .ignoresSafeArea()
-            .accessibilityHidden(true)
-    }
-}
-
-/// Behind Gravity: Home's Appearance backdrop, from the same source and layer, over the plain page. Nil is the plain
-/// page alone (`JarvisBackdropChoice.underOpening`). It never transitions: it is there at once, and a private picture
-/// is gone in the frame the owner leaves.
-private struct JarvisOpeningBackground: View {
-    let backdrop: JarvisBackdropState?
-
-    var body: some View {
-        ZStack {
-            JarvisGatePageColour()
-            if let backdrop {
-                JarvisScreenBackground()
-                    .environment(\.jarvisBackdrop, backdrop)
-                    .transition(.identity)
-            }
-        }
-        .transaction { $0.animation = nil }
+        JarvisScreenBackground()
+            .transaction { $0.animation = nil }
     }
 }
 
@@ -1026,21 +1008,23 @@ private struct JarvisGateOverlayView: View {
             }
             // A reveal still fading out keeps what it last drew, so cover it at once when the owner leaves.
             if model.hidesOpening && !model.isFirstRunVisible {
-                JarvisGatePageColour().transition(.identity)
+                JarvisGateBackground().transition(.identity)
             }
         }
+        // The gate is outside the app's window, so it brings the backdrop to its own screens.
+        .environment(\.jarvisBackdrop, model.gateBackdrop)
         .accessibilityAddTraits(.isModal)
         // This window is hosted outside the app's scene, so SwiftUI never reports the scene's phase to it and the
         // opening's timeline would never run. Report the gate's own view of it instead.
         .environment(\.scenePhase, model.isRenderingPaused ? .inactive : .active)
     }
 
-    /// What lies under the opening. While it gathers it is Home's backdrop; then the real screen: the gate's own
-    /// state, the first run, or Home itself, uncovered.
+    /// What lies under the opening. While it gathers it is the backdrop; then the real screen: the gate's own state,
+    /// the first run, or Home itself, uncovered.
     @ViewBuilder
     private var base: some View {
         if model.openingState == .visible && !model.openingRevealsHome {
-            JarvisOpeningBackground(backdrop: model.openingBackdrop)
+            JarvisGateBackground()
         } else if model.presentation != .unlocked {
             JarvisGateSurface(
                 presentation: model.presentation,
@@ -1055,8 +1039,8 @@ private struct JarvisGateOverlayView: View {
                 onSkip: model.skipFirstRun
             )
         } else if model.shouldCoverContent {
-            // The privacy cover: the same page, still.
-            JarvisGatePageColour()
+            // The privacy cover: the same background, still.
+            JarvisGateBackground()
         } else {
             Color.clear
         }
@@ -1121,7 +1105,7 @@ private struct JarvisGateSurface: View {
     }
 
     var body: some View {
-        JarvisGatePage {
+        JarvisGatePage(isRaised: isSignIn) {
             if isSignIn {
                 signInContent
             } else if isLock {
@@ -1136,10 +1120,10 @@ private struct JarvisGateSurface: View {
     }
 
     private var signInContent: some View {
-        JarvisThemeVStack(spacing: .small) {
+        JarvisThemeVStack(spacing: .compact) {
             JarvisBrandMark(isSmall: true)
             JarvisGateText("Jarvis", .title)
-            JarvisGateText(JarvisGateCopy.tagline, .body)
+            JarvisGateText(JarvisGateCopy.tagline, .body).jarvisPadding(.top, .xxSmall)
         }
     }
 
@@ -1169,7 +1153,7 @@ private struct JarvisGateSurface: View {
         JarvisThemeVStack(spacing: .xSmall) {
             if let note {
                 JarvisNote(title: note.title, message: note.message, isCritical: note.isCritical)
-                    .jarvisPadding(.bottom, .xSmall)
+                    .jarvisPadding(.bottom, .small)
             }
             if let buttonTitle {
                 JarvisLargeButton(
@@ -1186,28 +1170,27 @@ private struct JarvisGateSurface: View {
     }
 }
 
+/// The sign-in button's mark (`.jv-pfms`): four 8 pt squares, 2 pt apart, in the button's own ink.
 private struct JarvisMicrosoftMark: View {
-    private static let markSize: CGFloat = 20
-    private static let squareSize: CGFloat = 9
+    private static let squareSize: CGFloat = 8
 
     var body: some View {
         HStack(spacing: 2) {
             VStack(spacing: 2) {
-                square(Color(red: 242.0 / 255, green: 80.0 / 255, blue: 34.0 / 255))
-                square(Color(red: 0, green: 164.0 / 255, blue: 239.0 / 255))
+                square
+                square
             }
             VStack(spacing: 2) {
-                square(Color(red: 127.0 / 255, green: 186.0 / 255, blue: 0))
-                square(Color(red: 1, green: 185.0 / 255, blue: 0))
+                square
+                square
             }
         }
-        .frame(width: Self.markSize, height: Self.markSize)
+        .opacity(0.9)
         .accessibilityHidden(true)
     }
 
-    private func square(_ color: Color) -> some View {
+    private var square: some View {
         Rectangle()
-            .fill(color)
             .frame(width: Self.squareSize, height: Self.squareSize)
     }
 }

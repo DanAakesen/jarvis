@@ -2106,9 +2106,10 @@ struct JarvisStepTicks: View {
     private func color(_ status: JarvisOpeningStepStatus) -> Color {
         let palette = design.palette
         return switch status {
-        case .pending: palette.fillControl
+        // 20% ink: the reference's 13% track all but vanishes on a black backdrop.
+        case .pending: palette.ink.opacity(0.2)
         case .fresh: palette.accent
-        case .unavailable, .disabled: palette.inkFaint.opacity(0.5)
+        case .unavailable, .disabled: palette.inkFaint
         case .failed: palette.critical
         }
     }
@@ -2375,13 +2376,16 @@ struct JarvisPermissionList: View {
     }
 }
 
-/// The page of the gate and first run (`.jv-pf`): the flat page with its dot grid, a centred column of content and
+/// The page of the gate and first run (`.jv-pf`): the flat page with its backdrop, a centred column of content and
 /// the buttons low on the screen, where a thumb rests. Nothing to press sits at the top.
 struct JarvisGatePage<Content: View, Actions: View>: View {
+    /// Sign-in sits above centre: the spare height splits 0.7 over the content to 1 under it.
+    let isRaised: Bool
     let content: Content
     let actions: Actions
 
-    init(@ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+    init(isRaised: Bool = false, @ViewBuilder content: () -> Content, @ViewBuilder actions: () -> Actions) {
+        self.isRaised = isRaised
         self.content = content()
         self.actions = actions()
     }
@@ -2390,13 +2394,24 @@ struct JarvisGatePage<Content: View, Actions: View>: View {
         ZStack {
             JarvisScreenBackground()
             VStack(spacing: 0) {
-                content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if isRaised {
+                    spare(7)
+                    content.frame(maxWidth: .infinity)
+                    spare(10)
+                } else {
+                    content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
                 actions
             }
             .padding(.horizontal, 28)
             .padding(.bottom, 34)
             .ignoresSafeArea(edges: .bottom)
         }
+    }
+
+    /// Equal shares of the spare height only, so large text and error notes close them up first.
+    private func spare(_ shares: Int) -> some View {
+        ForEach(0..<shares, id: \.self) { _ in Spacer(minLength: 0) }
     }
 }
 

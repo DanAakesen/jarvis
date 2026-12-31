@@ -15,6 +15,8 @@ struct JarvisAppearanceRefusal: Error, Equatable {
     static let shared = JarvisNativeAppearance()
     private static let migrationKey = "jarvis.appearance.migratedDevicePreferences.v1"
     private static let stateKey = "jarvis.appearance.sync.v1"
+    /// Survives `resetSession`: the colour or dots only, so the gate keeps the chosen look.
+    private static let keptBackdropKey = "jarvis.appearance.keptBackdrop"
     private var state: JarvisAppearanceState
     private var validator: String?
     @ObservationIgnored private var syncing: Task<Void, Error>?
@@ -39,8 +41,18 @@ struct JarvisAppearanceRefusal: Error, Equatable {
     }
 
     /// The personal backdrop as shared with the Windows app: the dotted page, a colour or a private picture. It is not
-    /// part of `themeProfile`, which the widgets and the Watch also read; only the app's own pages draw it.
-    var backdrop: JarvisBackdropChoice { JarvisBackdropChoice(values: state.rendered) }
+    /// part of `themeProfile`, which the widgets and the Watch also read; only the app's own pages draw it. Signed out,
+    /// it is what the phone kept.
+    var backdrop: JarvisBackdropChoice { gateBackdrop ?? .dots }
+
+    /// Behind the opening and the gate screens: `backdrop`, except that a signed-out phone that had a picture gets the
+    /// plain page (nil).
+    var gateBackdrop: JarvisBackdropChoice? {
+        guard state.server != nil else {
+            return .signedOut(kept: UserDefaults.standard.string(forKey: Self.keptBackdropKey))
+        }
+        return JarvisBackdropChoice(values: state.rendered)
+    }
 
     /// The picture revision the shared Appearance holds, whichever backdrop is chosen.
     var savedBackdropPicture: String? {
@@ -181,6 +193,8 @@ struct JarvisAppearanceRefusal: Error, Equatable {
         syncing?.cancel()
         syncing = nil
         validator = nil
+        // Only when there is something to keep: a second reset must not replace it with the default.
+        if state.server != nil { UserDefaults.standard.set(backdrop.keptForGate, forKey: Self.keptBackdropKey) }
         state = JarvisAppearanceState()
         if JarvisPalette.shared.setFactoryColors(.standard) { WidgetCenter.shared.reloadAllTimelines() }
         JarvisSharedThemeProfile.clear()

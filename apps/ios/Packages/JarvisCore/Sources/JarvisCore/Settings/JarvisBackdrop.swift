@@ -35,12 +35,29 @@ public enum JarvisBackdropChoice: Equatable, Sendable {
         return nil
     }
 
-    /// What the cold-start opening draws behind Gravity: the choice Home draws, except that the private picture waits
-    /// for the unlocked owner, never reaches the app switcher and is nil until the phone has it. Nil is the plain page,
+    /// What the opening and the gate screens draw: the choice Home draws, except that the private picture waits for
+    /// the unlocked owner, never reaches the app switcher and is nil until the phone has it. Nil is the plain page,
     /// so a picture is never preceded by the default dots.
     public func underOpening(isUnlocked: Bool, isCovered: Bool, hasPicture: Bool) -> JarvisBackdropChoice? {
         if case .image = self, !isUnlocked || isCovered || !hasPicture { return nil }
         return self
+    }
+
+    /// All this phone keeps of the choice through sign-out: the colour or the dots, and of a picture only that one was
+    /// chosen.
+    public var keptForGate: String {
+        switch self {
+        case .dots: "dots"
+        case .color(let hex): hex
+        case .image: "picture"
+        }
+    }
+
+    /// The signed-out choice from what was kept; nil is the plain page, for a picture the phone no longer has.
+    public static func signedOut(kept: String?) -> JarvisBackdropChoice? {
+        guard let kept else { return .dots }
+        if kept == "picture" { return nil }
+        return JarvisBackdropRules.isColor(kept) ? .color(kept) : .dots
     }
 }
 

@@ -52,6 +52,17 @@ final class JarvisBackdropTests: XCTestCase {
         XCTAssertEqual(JarvisBackdropChoice.color("#000000").look(mode: .dark), .color("#000000"), "black stays black")
     }
 
+    func testSignOutKeepsTheColourOrDotsAndNothingOfAPicture() {
+        for choice in [JarvisBackdropChoice.dots, .color("#000000")] {
+            XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: choice.keptForGate), choice)
+        }
+        let kept = JarvisBackdropChoice.image(revision).keptForGate
+        XCTAssertFalse(kept.contains(revision), "no picture reference stays behind")
+        XCTAssertNil(JarvisBackdropChoice.signedOut(kept: kept), "the plain page, not the default dots")
+        XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: nil), .dots)
+        XCTAssertEqual(JarvisBackdropChoice.signedOut(kept: "../etc"), .dots)
+    }
+
     func testReadableColourMatchesTheSharedContract() {
         // Vectors from packages/contracts/src/backdrop.js, so every device shows the same shade.
         XCTAssertEqual(JarvisBackdropRules.readableColor("#FFD400", mode: .dark), "#473C0D")

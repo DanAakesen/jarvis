@@ -120,6 +120,8 @@ struct JarvisBackdropState: Equatable {
     var picture: JarvisBackdropPicture?
     /// The window's size, so every surface that draws the picture crops it the same way. Zero until measured.
     var window = CGSize.zero
+    /// The page alone: the gate's stand-in for a picture it may not show.
+    var isPlain = false
 
     /// A chosen colour or a picture that is on this phone is drawn, so in-page surfaces let it through.
     var isPersonal: Bool {
@@ -581,26 +583,30 @@ struct JarvisBackdropLayer: View {
         let mode: JarvisThemeMode = colorScheme == .dark ? .dark : .light
         ZStack {
             design.palette.page
-            switch backdrop.choice.look(mode: mode) {
-            case .dots:
+            if !backdrop.isPlain { chosen(mode) }
+        }
+    }
+
+    @ViewBuilder private func chosen(_ mode: JarvisThemeMode) -> some View {
+        switch backdrop.choice.look(mode: mode) {
+        case .dots:
+            JarvisDotGrid(isMoving: isMoving)
+        case .color(let hex):
+            if let color = JarvisRGBA(hex: hex)?.color { color } else { JarvisDotGrid(isMoving: false) }
+        case .image(_, let scrim):
+            if let picture = backdrop.picture {
+                let window = backdrop.window
+                Color.clear
+                    .overlay(alignment: windowOrigin == nil ? .bottom : .topLeading) {
+                        JarvisBackdropPictureView(picture: picture, mode: mode, scrim: scrim)
+                            .frame(width: window.width > 0 ? window.width : nil,
+                                   height: window.height > 0 ? window.height : nil)
+                            .offset(x: -(windowOrigin?.x ?? 0), y: -(windowOrigin?.y ?? 0))
+                    }
+                    .clipped()
+            } else {
+                // The picture is not on this phone yet or cannot be read: the dotted page, the saved choice stays.
                 JarvisDotGrid(isMoving: isMoving)
-            case .color(let hex):
-                if let color = JarvisRGBA(hex: hex)?.color { color } else { JarvisDotGrid(isMoving: false) }
-            case .image(_, let scrim):
-                if let picture = backdrop.picture {
-                    let window = backdrop.window
-                    Color.clear
-                        .overlay(alignment: windowOrigin == nil ? .bottom : .topLeading) {
-                            JarvisBackdropPictureView(picture: picture, mode: mode, scrim: scrim)
-                                .frame(width: window.width > 0 ? window.width : nil,
-                                       height: window.height > 0 ? window.height : nil)
-                                .offset(x: -(windowOrigin?.x ?? 0), y: -(windowOrigin?.y ?? 0))
-                        }
-                        .clipped()
-                } else {
-                    // The picture is not on this phone yet or cannot be read: the dotted page, the saved choice stays.
-                    JarvisDotGrid(isMoving: isMoving)
-                }
             }
         }
     }
