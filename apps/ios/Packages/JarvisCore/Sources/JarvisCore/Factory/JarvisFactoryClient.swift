@@ -428,11 +428,14 @@ public final class JarvisFactoryClient: Sendable {
         return catalogue.deployments
     }
 
-    public func releases(projectId: String) async throws -> FactoryReleaseView {
+    /// `deferringHistory` asks for the release rows at once; the commit history may then follow as `historyPending`
+    /// (#2999). A server without that ignores it and answers in full.
+    public func releases(projectId: String, deferringHistory: Bool = false) async throws -> FactoryReleaseView {
         guard isValidFactoryID(projectId) else { throw JarvisFactoryClientError.invalidRequest }
         let response = try await client.performAuthenticatedRequest(
             method: .get,
             path: ["factory", "projects", projectId, "releases"],
+            queryItems: deferringHistory ? [URLQueryItem(name: "history", value: "defer")] : [],
             idempotent: true
         )
         guard response.statusCode == 200,

@@ -42,6 +42,11 @@ final class JarvisFactoryStore: ObservableObject {
     @Published private(set) var unresolvedTaskID: String?
     /// Bumped when a paced event asks an open releases page to read again.
     @Published private(set) var releaseChanges: [String: Int] = [:]
+    /// Releases by project, kept so a return shows them at once.
+    @Published private(set) var releases: [String: FactoryReleaseFeed] = [:]
+    /// Reads beside the report that are running, by key.
+    @Published private(set) var reading = Set<String>()
+    private var sideReads: [String: (since: Date, task: Task<Void, Never>)] = [:]
 
     let verdicts: FactoryVerdictStore
     private var client: JarvisFactoryClient?
@@ -78,6 +83,10 @@ final class JarvisFactoryStore: ObservableObject {
         eventAt = [:]
         pacer = FactoryRefreshPacer()
         releaseChanges = [:]
+        releases = [:]
+        sideReads.values.forEach { $0.task.cancel() }
+        sideReads = [:]
+        reading = []
         feeds = [:]
         projects = []
         context = FactoryViewContext()
@@ -138,6 +147,12 @@ final class JarvisFactoryStore: ObservableObject {
             }
         }
         for project in projects {
+            let kept = await releaseRepository(project.id, client)
+            if releases[project.id]?.view == nil, let cached = await kept.cachedValue() {
+                let askedAt = await kept.cachedAskedAt()
+                guard generation == self.generation else { return }
+                releases[project.id, default: FactoryReleaseFeed()].accept(cached, askedAt: askedAt)
+            }
             let cached = await overviewRepository(project.id, client).cachedValue()
             guard generation == self.generation else { return }
             guard let cached, feeds[project.id]?.overview == nil else { continue }
@@ -236,6 +251,7 @@ final class JarvisFactoryStore: ObservableObject {
     func changed(_ projectID: String) {
         guard projects.contains(where: { $0.id == projectID }) else { return }
         eventAt[projectID] = Date()
+        releases[projectID, default: FactoryReleaseFeed()].changed(at: Date())
         schedulePacedRead(projectID)
     }
 
@@ -289,6 +305,101 @@ final class JarvisFactoryStore: ObservableObject {
         await JarvisAppCache.invalidate(.factory, scope: "projects")
         guard generation == self.generation else { return }
         projects = projects.map { $0.id == project.id ? project : $0 }
+    }
+
+    func isReadingReleases(_ projectID: String) -> Bool { reading.contains("releases:\(projectID)") }
+
+    /// The Releases tab or the read ahead of it: the kept copy stays on screen and only an old or changed one is read.
+    func showReleases(_ projectID: String) {
+        readReleases(projectID, since: (releases[projectID] ?? FactoryReleaseFeed()).required(now: Date()))
+    }
+
+    /// Reads releases ahead once the project's report is on screen, so the tab opens on them and never slows it.
+    func warmReleases(_ projectID: String) async {
+        let generation = generation
+        while feeds[projectID]?.report == nil && loops[projectID] != nil {
+            guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return }
+        }
+        guard !Task.isCancelled, generation == self.generation else { return }
+        showReleases(projectID)
+    }
+
+    /// Pull or Retry on Releases asks now and ends with that answer.
+    func refreshReleases(_ projectID: String) async {
+        await readReleases(projectID, since: Date(), asked: true)?.value
+    }
+
+    /// The commit history a deferred answer left out, asked for once when something on screen needs it.
+    func finishReleaseHistory(_ projectID: String) {
+        guard let client, releases[projectID]?.view?.historyPending == true else { return }
+        releases[projectID]?.retryHistory()
+        let since = Date()
+        readAside("release-history:\(projectID)", since: since) { generation in
+            let repository = await self.releaseRepository(projectID, client, deferringHistory: false)
+            for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in since }, onlyIfRequired: true) {
+                guard generation == self.generation else { return }
+                switch update {
+                case .fresh(let value):
+                    self.releases[projectID, default: FactoryReleaseFeed()].accept(value, askedAt: askedAt, complete: true)
+                case .failed: self.releases[projectID]?.failHistory()
+                case .cached, .refreshing: break
+                }
+            }
+        }
+    }
+
+    /// Board events are not replayed after the background, so the next look reads releases again.
+    func releasesChanged() {
+        for project in projects { releases[project.id, default: FactoryReleaseFeed()].changed(at: Date()) }
+    }
+
+    @discardableResult
+    private func readReleases(_ projectID: String, since: Date, asked: Bool = false) -> Task<Void, Never>? {
+        guard let client else { return nil }
+        return readAside("releases:\(projectID)", since: since) { generation in
+            let repository = await self.releaseRepository(projectID, client)
+            for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in since }, onlyIfRequired: true) {
+                guard generation == self.generation else { return }
+                switch update {
+                case .cached(let value, _):
+                    self.releases[projectID, default: FactoryReleaseFeed()].accept(value, askedAt: askedAt)
+                case .fresh(let value):
+                    self.releases[projectID, default: FactoryReleaseFeed()].accept(value, askedAt: askedAt)
+                    self.isOffline = false
+                case .failed(let error, _):
+                    self.releases[projectID, default: FactoryReleaseFeed()].fail(asked: since)
+                    // Only a pull says the network is gone; a read behind the page never does.
+                    if asked && JarvisFactoryConnectionPolicy.isNetworkFailure(error) { self.isOffline = true }
+                case .refreshing: break
+                }
+            }
+        }
+    }
+
+    /// One read per key at a time: a running one that asks no earlier covers a new request.
+    private func readAside(
+        _ key: String, since: Date, _ read: @escaping @MainActor (UUID) async -> Void
+    ) -> Task<Void, Never> {
+        if let running = sideReads[key], running.since >= since { return running.task }
+        let generation = generation
+        let task = Task {
+            await read(generation)
+            guard generation == self.generation, self.sideReads[key]?.since == since else { return }
+            self.sideReads[key] = nil
+            self.reading.remove(key)
+        }
+        sideReads[key] = (since, task)
+        reading.insert(key)
+        return task
+    }
+
+    private func releaseRepository(
+        _ projectID: String, _ client: JarvisFactoryClient, deferringHistory: Bool = true
+    ) async -> JarvisRepository<FactoryReleaseView> {
+        await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
+            .modified(
+                try await client.releases(projectId: projectID, deferringHistory: deferringHistory), validator: nil)
+        }
     }
 
     private func projectsRepository(_ client: JarvisFactoryClient) async -> JarvisRepository<[FactoryProject]> {

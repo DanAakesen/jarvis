@@ -75,7 +75,7 @@ enum JarvisFactoryFixtureScenario {
         }
         let releasesResponse = #"""
         {
-          "method":"GET","path":"/api/factory/projects/7/releases",
+          "method":"GET","path":"/api/factory/projects/7/releases","query":{"history":"defer"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","name":"Example project","repo":"example/example","defaultBranch":"main"},
             "releases":[{
@@ -108,10 +108,9 @@ enum JarvisFactoryFixtureScenario {
         }
         """#
         let boardResponse = boardInteraction(for: state)
-        var interactions = [projectResponse]
-        if state.segment == .releases {
-            interactions.append(releasesResponse)
-        } else {
+        // Releases are read ahead behind a project's page, so every state answers them.
+        var interactions = [projectResponse, releasesResponse]
+        if state.segment != .releases {
             interactions.append(boardResponse)
             if state != .error { interactions.append(overviewInteraction(empty: state == .empty)) }
         }

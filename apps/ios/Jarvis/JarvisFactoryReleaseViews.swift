@@ -16,6 +16,8 @@ struct FactoryReleasesView: View {
     let searchText: String
     @Binding var tab: FactoryReleaseTab
     @Binding var expandedReleaseID: String?
+    var historyFailed = false
+    var onRetryHistory: () -> Void = {}
     let onOpenTask: (String) -> Void
     @Environment(\.openURL) private var openURL
     @Environment(\.jarvisDesign) private var design
@@ -279,7 +281,16 @@ struct FactoryReleasesView: View {
 
     @ViewBuilder
     private var commitsList: some View {
-        if commits.isEmpty {
+        if releaseView.historyPending == true && commits.isEmpty {
+            if historyFailed {
+                JarvisFailureNotice(
+                    title: "History did not load", message: "Releases are shown; their commits are not.",
+                    actionTitle: copy.text(.retry), action: onRetryHistory)
+            } else {
+                JarvisLoadingPlaceholder(shape: .rows(3), label: copy.text(.commits))
+                    .accessibilityIdentifier("factory.history.loading")
+            }
+        } else if commits.isEmpty {
             JarvisEmptyState(title: copy.text(query.isEmpty ? .noCommits : .noSearchResults))
         } else {
             JarvisGroupHeading(title: copy.text(.commits), count: commits.count)

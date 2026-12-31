@@ -104,20 +104,12 @@ struct JarvisFactoryArea: View {
     let liveUpdatesEnabled: Bool
     @ObservedObject var store: JarvisFactoryStore
 
-    @State private var releaseViews: [String: FactoryReleaseView] = [:]
-    @State private var contentLoading = false
     @State private var refreshing = false
-    /// Projects whose releases could not be read again.
-    @State private var releaseErrors = Set<String>()
-    @State private var contentRequest = UUID()
     @Environment(\.scenePhase) private var scenePhase
-    @State private var releasesReadAt: [String: Date] = [:]
     @State private var streamConnectedAt: Date?
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
-    @State private var refreshVersion = 0
     @State private var accessChanges = 0
-    @State private var changedReleases = Set<String>()
     @State private var searchText = ""
     @State private var searching = false
     @State private var selectedAgent = ""
@@ -140,11 +132,20 @@ struct JarvisFactoryArea: View {
     private var segment: FactorySegment { store.context.segment }
     private var isReleases: Bool { projectID != nil && segment == .releases }
     private var feed: FactoryProjectFeed? { projectID.flatMap { store.feeds[$0] } }
-    private var releaseView: FactoryReleaseView? { projectID.flatMap { releaseViews[$0] } }
+    private var releases: FactoryReleaseFeed? { projectID.flatMap { store.releases[$0] } }
+    private var releaseView: FactoryReleaseView? { releases?.view }
     private var project: FactoryProject? { store.projects.first { $0.id == projectID } }
-    private var releaseError: Bool { projectID.map { releaseErrors.contains($0) } ?? false }
+    private var releaseError: Bool { releases?.failed ?? false }
     private var contentKey: String {
-        "\(projectID ?? "")-\(isReleases)-\(refreshVersion)-\(projectID.flatMap { store.releaseChanges[$0] } ?? 0)"
+        "\(projectID ?? "")-\(isReleases)-\(projectID.flatMap { store.releaseChanges[$0] } ?? 0)"
+    }
+    /// The project whose releases are read ahead behind its page.
+    private var warmID: String? { isReleases || scenePhase == .background ? nil : projectID }
+    /// Set while Releases shows something that needs the history a deferred answer left out.
+    private var historyKey: String? {
+        guard isReleases, let projectID, releaseView?.historyPending == true,
+              releaseTab == .commits || expandedReleaseID != nil || !searchText.isEmpty else { return nil }
+        return "\(projectID)-\(releases?.askedAt?.timeIntervalSince1970 ?? 0)"
     }
     private var canWrite: Bool { client != nil && !store.projects.isEmpty }
 
@@ -162,7 +163,7 @@ struct JarvisFactoryArea: View {
     /// an open event stream says nothing about what is shown, and quiet background reads do not change it.
     private var freshness: (state: JarvisFreshnessState, text: String)? {
         let releasesRead = isReleases && releaseView != nil
-            ? projectID.flatMap { releasesReadAt[$0] }.map { JarvisFactoryTime.checked($0, language: language) }
+            ? releases?.askedAt.map { JarvisFactoryTime.checked($0, language: language) }
             : nil
         if isReleases {
             func dated(_ word: String) -> String { releasesRead.map { "\(word), as of \($0)" } ?? word }
@@ -269,7 +270,13 @@ struct JarvisFactoryArea: View {
             navigation.consumeFactoryFocus(focus)
         }
         .task(id: scenePhase == .background ? nil : contentKey) {
-            if scenePhase != .background { await loadReleases() }
+            if scenePhase != .background, isReleases, let projectID { store.showReleases(projectID) }
+        }
+        .task(id: warmID) {
+            if let warmID { await store.warmReleases(warmID) }
+        }
+        .task(id: historyKey) {
+            if historyKey != nil, let projectID { store.finishReleaseHistory(projectID) }
         }
         .task(id: scenePhase == .background) {
             if scenePhase != .background { await watchBoardUpdates() }
@@ -277,12 +284,10 @@ struct JarvisFactoryArea: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { sendPendingVerdicts() }
             guard phase == .background, liveUpdatesEnabled else { return }
-            // Board changes aren't replayed, so releases are read again on the next look.
-            for project in store.projects { changedReleases.insert(project.id) }
+            store.releasesChanged()
         }
         .task(id: previewKey) { applyPreviewState() }
         .onDisappear {
-            contentRequest = UUID()
             sendPendingVerdicts()
         }
         .onChange(of: store.context.projectID) { _, _ in
@@ -571,11 +576,7 @@ struct JarvisFactoryArea: View {
 
     @ViewBuilder
     private func releasesContent(_ project: FactoryProject) -> some View {
-        if releaseView == nil && contentLoading {
-            loadingView(releases: true)
-        } else if releaseView == nil && releaseError {
-            failureView { refreshVersion += 1 }
-        } else if let releaseView {
+        if let releaseView {
             ScrollView {
                 FactoryReleasesView(
                     project: project,
@@ -584,6 +585,8 @@ struct JarvisFactoryArea: View {
                     searchText: searchText,
                     tab: $releaseTab,
                     expandedReleaseID: $expandedReleaseID,
+                    historyFailed: releases?.historyFailed ?? false,
+                    onRetryHistory: { store.finishReleaseHistory(project.id) },
                     onOpenTask: { showTask($0) }
                 )
                 .padding(.horizontal, theme.spacing.large)
@@ -591,6 +594,8 @@ struct JarvisFactoryArea: View {
                 .padding(.bottom, theme.spacing.large)
             }
             .refreshable { await refresh() }
+        } else if releaseError && !store.isReadingReleases(project.id) {
+            failureView { Task { await store.refreshReleases(project.id) } }
         } else {
             loadingView(releases: true)
         }
@@ -718,8 +723,9 @@ struct JarvisFactoryArea: View {
         Task {
             await draft.create(client: client, language: language) {
                 newTaskOpen = false
-                refreshVersion += 1
+                store.releasesChanged()
                 store.refresh()
+                if isReleases, let projectID { store.showReleases(projectID) }
             }
         }
     }
@@ -770,47 +776,12 @@ struct JarvisFactoryArea: View {
         }
     }
 
-    // MARK: - Loading
-
-    /// Releases have their own read; the reports and boards are read by the store.
-    private func loadReleases(force: Bool = false) async {
-        let request = UUID()
-        contentRequest = request
-        guard let client, let projectID, isReleases, previewState != .loading else { return }
-        let check = force || releaseErrors.contains(projectID) || changedReleases.contains(projectID)
-        contentLoading = true
-        releaseErrors.remove(projectID)
-        defer { if contentRequest == request { contentLoading = false } }
-        do {
-            let repository: JarvisRepository<FactoryReleaseView> = await JarvisAppCache.repository(.factory, scope: "releases:\(projectID)") { _ in
-                .modified(try await client.releases(projectId: projectID), validator: nil)
-            }
-            for await (update, askedAt) in repository.datedUpdates(force: check) {
-                guard !Task.isCancelled, contentRequest == request else { return }
-                switch update {
-                case .cached(let result, _), .fresh(let result):
-                    releaseViews[projectID] = result
-                    releasesReadAt[projectID] = askedAt
-                case .failed(let error, _): throw error
-                case .refreshing: break
-                }
-            }
-            guard !Task.isCancelled, contentRequest == request else { return }
-            changedReleases.remove(projectID)
-        } catch {
-            guard !Task.isCancelled, contentRequest == request else { return }
-            releaseErrors.insert(projectID)
-            // A paced read behind the page never calls the phone offline.
-            if force && JarvisFactoryConnectionPolicy.isNetworkFailure(error) { store.streamLostNetwork() }
-        }
-    }
-
     /// Pull to refresh waits only for what the page shows.
     private func refresh() async {
         guard !refreshing else { return }
         refreshing = true
-        if isReleases {
-            await loadReleases(force: true)
+        if isReleases, let projectID {
+            await store.refreshReleases(projectID)
         } else if let projectID {
             await store.refreshProject(projectID)
         } else {
@@ -834,16 +805,12 @@ struct JarvisFactoryArea: View {
                         store.streamConnected(reconnected: recovering)
                         // Changes aren't replayed: each shown project is read again, paced like any event.
                         if recovering {
-                            for project in store.projects {
-                                changedReleases.insert(project.id)
-                                store.changed(project.id)
-                            }
+                            for project in store.projects { store.changed(project.id) }
                         }
                     }
                 }) { update in
                     await MainActor.run {
                         guard !Task.isCancelled else { return }
-                        changedReleases.insert(update.projectId)
                         store.changed(update.projectId)
                     }
                 }

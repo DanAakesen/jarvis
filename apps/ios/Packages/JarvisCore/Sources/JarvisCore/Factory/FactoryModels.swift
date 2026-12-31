@@ -408,7 +408,9 @@ public struct FactoryReleaseView: Codable, Equatable, Sendable {
     public let pullRequests: [FactoryReleasePullRequest]
     public let workflowRuns: [FactoryWorkflowRun]
     public let deployments: [FactoryDeployment]
-    public let graph: FactoryCommitList?
+    public internal(set) var graph: FactoryCommitList?
+    /// Set on an answer that left the commit history for later (#2999); `graph` is then an earlier one or nil.
+    public internal(set) var historyPending: Bool?
 }
 
 public struct FactoryTaskList: Decodable, Equatable, Sendable {
