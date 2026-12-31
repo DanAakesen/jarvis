@@ -158,6 +158,7 @@ export async function readWakeSources(sources: readonly ProactiveSource[], conte
     }),
   ]);
   const available = sections.filter(Boolean);
+  if (allowed.notes && !vault) available.push('Current vault priorities unavailable.');
   if (allowed.notes) available.push('Use vault_search and vault_read for relevant material beyond this sample. Cite the evidence returned by direct reads. Use situation_lookup for facts from the situation snapshot.');
   return available;
 }

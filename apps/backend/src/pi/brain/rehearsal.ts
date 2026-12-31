@@ -58,7 +58,7 @@ export interface RehearsalOptions {
   readonly policies: PriorityPolicyStore;
   readonly sourceInputs?: PriorityServiceOptions['sourceInputs'];
   readonly rankingContext?: PriorityServiceOptions['context'];
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'proactiveMessageVotes'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach'>>;
   /** The production turn count, spacing and recovery figures as of `at` (read-only). */
   readonly slotStatus: (at: Date) => Promise<PiBackgroundSlotStatus>;
   /** How earlier events of each class ended in production (read-only). */
@@ -276,7 +276,7 @@ export async function rehearse(options: RehearsalOptions): Promise<RehearsalRepo
   // Rehearsal only reads from piStore: never expose write methods like recordTurnDelivery to createBrain.
   const piStore: BrainOptions['piStore'] = {
     readBrainSwitch: (owner, signal) => options.piStore.readBrainSwitch(owner, signal),
-    latestProactiveMessageFeedback: (owner, signal, sources) => options.piStore.latestProactiveMessageFeedback(owner, signal, sources),
+    proactiveMessageVotes: (owner, signal) => options.piStore.proactiveMessageVotes(owner, signal),
     ...(options.piStore.recentMorningCheckIns
       ? { recentMorningCheckIns: (owner, before, signal) => options.piStore.recentMorningCheckIns!(owner, before, signal) } : {}),
     ...(options.piStore.recentOutreach

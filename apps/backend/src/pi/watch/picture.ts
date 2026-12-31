@@ -13,10 +13,10 @@ import {
 import { MAX_PI_FILE_BYTES, type PiAreaStore } from '../area.js';
 import type { PiBrainRun } from '../turns.js';
 import { WatchError } from './note.js';
+import { picturePath } from './picture-path.js';
 
-// One CAS-protected operational watch document. Its dot cannot be emitted by watchFileName.
-// Cursor, baseline and owner exclusions change atomically with the question they belong to.
-export const picturePath = 'PI/Watches/Current.focus.md';
+export { picturePath };
+
 const heading = '# Current questions\n\nUse watch_list to inspect each question and its evidence.\n\n## Trail\n';
 const line = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}]+$/u);
 const basisSchema = z.object({

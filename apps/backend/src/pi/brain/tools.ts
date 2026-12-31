@@ -648,6 +648,10 @@ export function createBrainTools(options: {
           claimed: new Set(brain.sources ?? []),
           ...(grant.activation?.type === 'scheduled' ? { scheduledRunId: brain.runId } : {}),
         });
+        // What the message rested on, so replaying Dan's rating of it honours each of these source switches.
+        const underlyingSources = [...new Set([...checkedSources, ...extraWatchSources,
+          ...(view?.state?.followUps.filter(followUp => followUpIds.includes(followUp.id)).flatMap(followUp => followUp.refIds)
+            .flatMap(id => view.state?.refs.find(ref => ref.id === id)?.source ?? []) ?? [])])];
         const sent = await comms.send({
           text: body,
           ...(receiptSummary ? { receiptSummary: true } : {}),
@@ -657,7 +661,7 @@ export function createBrainTools(options: {
           ...(notificationBody === undefined ? {} : { notificationBody }),
           ...(needs ? { needs } : {}),
           ...(repeat ? { toldCheck: repeat } : {}),
-          evidence: deliveredEvidence,
+          evidence: deliveredEvidence.map(entry => ({ ...entry, underlyingSources })),
           followUpIds: deliveredEvidence === canonicalEvidence ? followUpIds : [],
           notificationEvidence: {
             category,

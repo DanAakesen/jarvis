@@ -1113,6 +1113,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
               input.feedbackSources.split(',').every(source => sourceIds.some(id => id === source))) {
             fields.feedbackSources = input.feedbackSources;
           }
+          for (const key of ['feedbackRead', 'feedbackShown']) if (count(input[key], 10_000)) fields[key] = input[key];
         }
         if (typeof input.stage === 'string' && piBrainStages.has(input.stage)) fields.stage = input.stage;
         if (isBrainFailureDetail(input.errorDetail)) fields.errorDetail = input.errorDetail;

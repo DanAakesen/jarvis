@@ -5,7 +5,7 @@ import { defaultBrainInstructions } from '../../proactive/brain-instructions.js'
 import { trimQuotedPostText } from '../../proactive/x-live-context.js';
 import { ESTIMATED_PROMPT_TOKENS } from '../pricing.js';
 import { formatLocalTime } from '../prompt.js';
-import type { PiProactiveEvidence, PiProactiveMessageFeedback } from '../store.js';
+import type { PiProactiveEvidence } from '../store.js';
 import { contentOf, EVENT_CONTENT_KEY } from '../../proactive/events/content.js';
 import { eventSourceSwitches, isDigestChange, type QueuedEvent } from '../../proactive/events/types.js';
 import { returnedHold } from '../../proactive/events/event-queue.js';
@@ -185,7 +185,8 @@ export interface WakeInput {
   /** The current categories, scope and owner guidance enforced before background delivery. */
   readonly brainInstructions?: string | undefined;
   readonly policyNote?: string | undefined;
-  readonly feedback?: PiProactiveMessageFeedback | undefined;
+  /** Dan's ratings of earlier messages, already written as lines. */
+  readonly feedback?: readonly string[] | undefined;
   /** This scheduled 07:00 response is delivered once by the server as the personal morning check-in. */
   readonly reviewWatches?: boolean | undefined;
   readonly morningCheckIn?: boolean | undefined;
@@ -268,17 +269,16 @@ export function formatWake(input: WakeInput): string {
   if (hasXWatchEvent) lines.push(xWatchReviewRule);
   if (input.policyNote) lines.push('', `Proactive delivery policy (enforced by the server): ${oneLine(input.policyNote, 1_800)}`);
   if (input.budgetNote) lines.push('', input.budgetNote);
-  if (input.feedback) {
-    const { messageId, rating, text } = input.feedback;
-    lines.push(`Owner feedback: Dan rated message ${messageId} ${rating}; message excerpt (data): ${JSON.stringify(oneLine(text, 120))}.`);
-  }
+  lines.push(...input.feedback ?? []);
   lines.push('', input.morningCheckIn
     ? morningCheckInInstructions
     : 'Log checks, findings, failures and follow-ups.');
   if (events.length) lines.push('Return JSON. Cite reported eventIds in message_dan or morning message. For each other reviewed change include "quiet":{"<id>":"covered|unchanged|irrelevant|no_action"} (one code), reasons in "log". Omit unfinished IDs for retry.');
   let body = lines.join('\n');
+  // Dan's ratings have their own size budget, so they never squeeze the source evidence.
+  const maxBytes = eventWakeMaxBytes(hasMailEvent) + (input.feedback?.length ? Buffer.byteLength(input.feedback.join('\n')) + 1 : 0);
   if (hasXWatchEvent && sectionIndices.length > 0) {
-    let excess = Buffer.byteLength(body, 'utf8') - eventWakeMaxBytes(hasMailEvent);
+    let excess = Buffer.byteLength(body, 'utf8') - maxBytes;
     if (excess > 0) {
       for (const index of sectionIndices) {
         if (excess <= 0) break;
@@ -293,7 +293,7 @@ export function formatWake(input: WakeInput): string {
   }
   // Fit only the calendar preview to the remaining bytes. Keep whole records, the dates,
   // the mail evidence and its comparison. Never cut the JSON or instructions mid-line.
-  const excess = Buffer.byteLength(body) - eventWakeMaxBytes(hasMailEvent);
+  const excess = Buffer.byteLength(body) - maxBytes;
   if (excess > 0) {
     const index = sectionIndices.find(i => lines[i]!.startsWith('Calendar for ') && lines[i]!.includes('(whole days, source data;'));
     if (index !== undefined) {

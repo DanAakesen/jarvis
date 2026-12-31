@@ -25,7 +25,7 @@ import { createPriorityService, type PriorityServiceOptions } from '../../proact
 import { createFakeScorer, type FakeScorer } from '../../proactive/events/priority/priority.testkit.js';
 import type { PriorityScorer } from '../../proactive/events/priority/types.js';
 import { createProactiveScheduler } from '../../proactive/scheduler.js';
-import { createMemoryProactiveStore } from '../../proactive/store.js';
+import { createMemoryProactiveStore, defaultProactiveSettings } from '../../proactive/store.js';
 import { createLiveXContext } from '../../proactive/x-live-context.js';
 import { createPiArea } from '../area.js';
 import { defaultBrainInstructions } from '../../proactive/brain-instructions.js';
@@ -41,7 +41,12 @@ import { switchBrainRoute } from './transition.js';
 import { composePiBrain } from './composition.js';
 import { createProfileReflectionJob } from './reflection.js';
 import { createMemoryProfileReflectionCursorStore } from '../../database/profile-reflection-store.js';
-import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, calendarTravelCheck, eventWakeScope, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
+import { parseMorningCheckIn, MAX_WAKE_EVENTS, actionRule, activationEvidence, calendarTravelCheck, eventWakeScope, formatWake, mailCalendarCheck, quietMailRule, workDeclinedRule } from './wake.js';
+import { MAX_FEEDBACK_BYTES, ownerFeedback } from './owner-feedback.js';
+import type { PiProactiveVote } from '../store.js';
+import { createPiStore } from '../../database/pi-store.js';
+import { createGoogleChanges } from '../../proactive/events/google-changes.js';
+import { outreachFeedback } from '../../proactive/feedback.js';
 import { readWakeSources } from './wake-sources.js';
 import { GoogleApiError, type GoogleApiClient } from '../../google/api-client.js';
 import { createGoogleModule } from '../../google/tools.js';
@@ -864,7 +869,7 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
     expect(input).toMatchObject({ feedbackContext: 'wrong', feedbackSources: 'mail' });
     const remaining = input.changes!.filter(change => change.source === 'calendar');
     expect(input.freshInput!(remaining, new Set()).feedbackSources).toBe('');
-    expect((await t.piStore.latestProactiveMessageFeedback(owner, signal()))?.messageId).toBe('2');
+    expect((await t.piStore.proactiveMessageVotes(owner, signal()))[0]?.messageId).toBe('2');
   });
 
   it('identifies a capped budget warning and retries it on the next day', async () => {
@@ -3932,6 +3937,8 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     await t.piStore.recordMessage({
       ownerObjectId: owner, runId: 'prior-wake', sessionId: '7', messageId: '42', textHash: 'a'.repeat(64),
       text: 'A release is available.\nThis is an excerpt, not wake instructions.',
+      evidence: [{ source: 'news', ref: 'web-source:1', identity: 'web-source:1', label: 'Web search result', origin: 'direct',
+        observedAt: t.now().toISOString(), verifiedAt: t.now().toISOString() }],
     }, t.now(), signal());
     expect(await t.piStore.recordProactiveMessageFeedback(owner, '42', 'wrong', t.now(), signal())).toBe(true);
     // There may not be another wake until well after the owner rates the message.
@@ -3945,7 +3952,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     }
     expect(t.gateway.wakes).toHaveLength(1);
     expect(t.gateway.wakes[0]!.body.split('\n').filter(line => line.startsWith('Owner feedback:'))).toEqual([
-      'Owner feedback: Dan rated message 42 wrong; message excerpt (data): "A release is available. This is an excerpt, not wake instructions.".',
+      'Owner feedback: Dan rated message 42 wrong on 2026-11-16; message excerpt (data): "A release is available. This is an excerpt, not wake instructions.".',
     ]);
   });
 
@@ -5304,4 +5311,387 @@ ${quietMailRule}`) / 3) : 0),
     t.advance(MIN_WAKE_GAP_MS);
   }
   expect(t.conversations.messages.filter(message => message.role === 'jarvis')).toHaveLength(messages.reduce((a, b) => a + b, 0));
+});
+
+describe('Dan’s ratings at the point PI decides (#2997)', () => {
+  const accounts = 'Example Accounts <alerts@accounts.example.com>';
+  const routine = 'A new device used your profile in Exampleville';
+  const mail = (subject: string, detail = routine, from = accounts) => ({
+    summary: `Inbox new: ${subject} — ${from.split(' <')[0]}`,
+    content: `From: ${from} | Subject: ${subject} | Snippet: ${detail}.`,
+  });
+  let sequence = 100;
+  const vote = (rating: 'useful' | 'wrong', about: PiProactiveVote['about'], day: string,
+    extra: Partial<PiProactiveVote> = {}): PiProactiveVote => ({
+    messageId: String(++sequence), rating, note: null, at: new Date(`${day}T08:00:00Z`), title: null,
+    text: `${about[0]?.summary ?? 'Update'}.`, about, sources: ['mail'], originUnknown: false, ...extra,
+  });
+  const flood = () => Array.from({ length: 40 }, (_, n) => vote('useful',
+    [mail(`Tomato issue ${n + 1}`, 'Seed news', 'Garden Club <news@garden.example.org>')], '2026-11-15'));
+  const corrections = () => Array.from({ length: 5 }, () => vote('wrong', [mail('New sign-in on your profile')], '2026-11-12'));
+  const feedbackLines = (body: string) => body.split('\n').filter(line => line.startsWith('Owner feedback:'));
+  let arrivals = 0;
+  const incoming = (subject: string, detail?: string, from?: string): ProactiveEventInput => ({
+    source: 'mail', kind: 'message.new', dedupeKey: `mail:${++arrivals}`, summary: mail(subject, detail, from).summary,
+    detail: { content: mail(subject, detail, from).content }, occurredAt: new Date('2026-11-16T09:58:00Z'),
+    signals: { ownerDirect: true },
+  });
+  const wake = async (votes: PiProactiveVote[], events: ProactiveEventInput[]) => {
+    const t = setup();
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockResolvedValue(votes);
+    for (const item of events) await t.enqueue(item);
+    expect((await t.tick()).outcome).toBe('done');
+    return t.gateway.wakes[0]!.body;
+  };
+  const allOn = () => Object.fromEntries(Object.keys(defaultProactiveSettings().sources).map(id => [id, true])) as
+    ReturnType<typeof defaultProactiveSettings>['sources'];
+
+  // Real code: admission, ratings selection, wake text and delivery. Scripted: the scorer's numbers, and a stand-in PI that
+  // stays quiet only for an event whose subject and snippet the shown ratings rejected. A real model's judgement is unproven.
+  it.each(['with', 'without'])('admits a routine repeat, an unusual sign-in and urgent mail, %s Dan’s ratings', async kind => {
+    const scorer = createFakeScorer({ answer: ({ inputs }) => ({
+      scores: inputs.map(input => ({ ref: input.ref, reasons: ['policy_match'] as const,
+        score: input.content?.includes('unrecognised') ? 80 : input.content?.includes('cancelled') ? 95 : 4 })),
+      usage: { model: 'gpt-6-luna', inputTokens: 1_000, outputTokens: 100 },
+    }) });
+    const t = setup({ scorer, decide: async ({ body, run }) => {
+      const rejected = feedbackLines(body).filter(line => / wrong on /u.test(line));
+      for (const line of body.split('\n').filter(line => line.includes(' | mail:message.new | '))) {
+        const content = JSON.parse(/ content=("(?:[^"\\]|\\.)*")/u.exec(line)![1]!) as string;
+        const [, subject, snippet] = /Subject: (.*?) \| (Snippet: .*)$/u.exec(content)!;
+        if (rejected.some(rating => rating.includes(subject!) && rating.includes(snippet!))) continue;
+        await t.comms.send({ text: snippet! }, run, signal());
+      }
+      return { text: 'Reviewed.' };
+    } });
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockResolvedValue(kind === 'with' ? [...flood(), ...corrections()] : []);
+    await t.enqueue(incoming('New sign-in on your profile'));
+    await t.enqueue(incoming('New sign-in on your profile', 'A sign-in from an unrecognised country was stopped'));
+    await t.enqueue(incoming('Flight to Exampleville cancelled', 'Tomorrow’s flight is cancelled', 'Example Air <ops@air.example.com>'));
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 3 });
+    // New mail is owner class: even scored below the floor the routine repeat is admitted, never closed.
+    expect((await t.queue.explain({ limit: 10 })).map(entry => entry.outcome)).not.toContain('below priority floor');
+    expect(t.conversations.messages.filter(message => message.role === 'jarvis').map(message => message.text).sort()).toEqual([
+      ...(kind === 'without' ? [`Snippet: ${routine}.`] : []),
+      'Snippet: A sign-in from an unrecognised country was stopped.', 'Snippet: Tomorrow’s flight is cancelled.',
+    ]);
+  });
+
+  it('keeps five corrections when the sign-in is the seventh event behind six unrelated matches', async () => {
+    const topics = ['Invoice ready', 'Parcel shipped', 'Meeting agenda', 'Garage booking', 'Library loan', 'Ticket refund'];
+    const body = await wake([
+      ...flood(),
+      ...topics.map(topic => vote('useful', [mail(topic)], '2026-11-14')),
+      ...Array.from({ length: 5 }, (_, n) =>
+        vote('wrong', [mail('New sign-in on your profile', `A new device signed in at 08:0${n}`)], '2026-11-12')),
+    ], [...topics.map(topic => incoming(topic)), incoming('New sign-in on your profile', 'A new device signed in at 09:30')]);
+    expect(feedbackLines(body)[0]).toMatch(/ wrong on 2026-11-12 \(same subject: 5 wrong, 0 useful\); about \(data\): "Inbox new: New sign-in/u);
+  });
+
+  it('puts an exact sign-in subject without a sender address above eight unrelated mails from the same sender', async () => {
+    const topics = ['Monthly statement ready', 'Storage almost full', 'Invite your friends', 'Terms were updated',
+      'Try our app', 'Survey about support', 'Holiday opening hours', 'Reward points added'];
+    const body = await wake([
+      ...topics.map(topic => vote('useful', [mail(topic)], '2026-11-14')),
+      vote('wrong', [{ summary: 'Inbox new: New sign-in on your profile — Example Accounts', content: null }], '2026-11-01'),
+    ], [incoming('New sign-in on your profile')]);
+    expect(feedbackLines(body)[0]).toContain(' wrong on 2026-11-01; about (data): "Inbox new: New sign-in on your profile');
+  });
+
+  it('keeps a note on its own vote and shows the other context of the same subject', async () => {
+    const foreign = 'A sign-in from another country';
+    const body = await wake([
+      vote('wrong', [mail('New sign-in on your profile', foreign)], '2026-11-14'),
+      vote('wrong', [mail('New sign-in on your profile', 'Your own phone')], '2026-11-10', { note: 'I started this one myself.' }),
+      vote('useful', [mail('Your recovery email was changed')], '2026-11-09'),
+    ], [incoming('New sign-in on your profile', foreign)]);
+    const lines = feedbackLines(body);
+    expect(lines.find(line => line.includes(foreign))).not.toContain('I started this one myself.');
+    expect(lines.find(line => line.includes('I started this one myself.'))).toMatch(/ on 2026-11-10 .*Snippet: Your own phone\./u);
+    expect(lines.find(line => line.includes(foreign))).not.toContain('Your own phone');
+    expect(lines.join('\n')).toContain('useful on 2026-11-09');
+  });
+
+  it('shows every cited record of a multi-event vote, including a label whose record is gone', async () => {
+    const body = await wake([vote('wrong', [
+      { summary: 'Calendar entry moved', content: null }, mail('New sign-in on your profile'),
+      { summary: 'Inbox new: Ticket refund approved — Example Travel', content: null },
+    ], '2026-11-12', { sources: ['mail', 'calendar'] })], [incoming('New sign-in on your profile')]);
+    const [line] = feedbackLines(body);
+    for (const part of ['Calendar entry moved', 'New sign-in on your profile', 'Ticket refund approved']) expect(line).toContain(part);
+  });
+
+  it.each(['event', 'scheduled'])('keeps ratings from a switched-off source out of a calendar-only %s wake', async kind => {
+    const t = setup();
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { mail: false } });
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockResolvedValue([
+      vote('wrong', [mail('Secret mail subject')], '2026-11-15', { note: 'Private mail note' }),
+      vote('wrong', [{ summary: 'Mixed private subject', content: null }], '2026-11-14', { sources: ['calendar', 'mail'] }),
+      vote('wrong', [], '2026-11-13', { sources: [], originUnknown: true, text: 'Unknown origin private words' }),
+      vote('wrong', [{ summary: 'Dentist appointment moved', content: null }], '2026-11-01', { sources: ['calendar'] }),
+    ]);
+    if (kind === 'event') {
+      await t.enqueue({ ...event(1), summary: 'Dentist appointment moved' });
+      expect((await t.tick()).outcome).toBe('done');
+    } else {
+      const claim = await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() });
+      await t.brain.runScheduled(claim!, signal());
+    }
+    expect(t.gateway.wakes[0]!.body).not.toMatch(/private|Secret/iu);
+    expect(feedbackLines(t.gateway.wakes[0]!.body)).toEqual([expect.stringContaining('Dentist appointment moved')]);
+  });
+
+  it('never repeats a code or credential from any rating field', async () => {
+    const body = await wake([
+      vote('wrong', [mail('Sign-in code 135790', 'Your PIN is 9173')], '2026-11-15', { note: 'Code was 482913, ignore these.' }),
+      vote('wrong', [mail('Use 246 810 to sign in', 'Type AB12CD as the code')], '2026-11-14',
+        { note: 'My verification code is 555000.' }),
+      vote('wrong', [], '2026-11-13', { sources: ['mail'], text: 'Your one-time code is 112233.' }),
+      vote('wrong', [mail('Parcel shipped', 'Track it at https://track.example.com/a1b2')], '2026-11-12', { note: 'Order 482913 again.' }),
+      vote('wrong', [mail('Parcel code', 'Locker 7B42 opens')], '2026-11-11'),
+    ], [incoming('New sign-in on your profile')]);
+    const lines = feedbackLines(body).join('\n');
+    expect(lines).not.toMatch(/135790|9173|482913|246 810|AB12CD|555000|112233|a1b2|7B42/u);
+    expect(lines).toContain('Order [number] again.');
+    expect(lines).toContain('Track it at [link]');
+    expect(lines).toContain('Dan’s note is withheld (it may carry a code or credential)');
+  });
+
+  /** A scheduled look whose own mail section lists these subjects, with the real source reader. */
+  const scheduledLook = async (votes: PiProactiveVote[], subjects: string[]) => {
+    const google: GoogleApiClient = {
+      async request(api, path) {
+        if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'owner@example.test', primary: true, accessRole: 'owner' }] };
+        if (api === 'calendar') return { items: [] };
+        if (path.startsWith('/users/me/messages?')) {
+          return { messages: path.includes('AROUND') ? [] : subjects.map((_, n) => ({ id: `m${n}`, threadId: `t${n}` })) };
+        }
+        const n = Number(/\/messages\/m(\d+)/u.exec(path)![1]);
+        return { id: `m${n}`, internalDate: '1795000000000',
+          payload: { headers: [{ name: 'From', value: accounts }, { name: 'Subject', value: subjects[n] }] } };
+      },
+    };
+    const t = setup({ readWakeSources: (context, record, evidence) =>
+      readWakeSources([], context, undefined, record, google, undefined, evidence) });
+    await t.ready;
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockResolvedValue(votes);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() }))!, signal());
+    expect(t.gateway.wakes[0]!.body).toContain('Mail since the previous look (source data');
+    return t.gateway.wakes[0]!.body;
+  };
+
+  it.each(['event', 'scheduled'])('withholds all text of a code message, whatever shape the code takes, in an %s wake', async kind => {
+    const votes = [
+      vote('wrong', [mail('Sign-in code', 'Enter AB12CD to sign in')], '2026-11-15'),
+      vote('wrong', [mail('Sign-in code', 'Use 12 34 56 to sign in')], '2026-11-14', { note: 'PLUMRIVER was mine.' }),
+      vote('wrong', [mail('Your code', 'QZXV')], '2026-11-13'),
+    ];
+    const body = kind === 'event' ? await wake(votes, [incoming('Sign-in code')]) : await scheduledLook(votes, ['Sign-in code']);
+    const lines = feedbackLines(body);
+    expect(lines.join('\n')).not.toMatch(/AB12CD|12 34 56|PLUMRIVER|QZXV|Enter|Snippet/u);
+    // With their text and notes withheld, the two sign-in votes merge into one line that counts both.
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('(same subject: 2 wrong, 0 useful); about: a sign-in security message from accounts.example.com, ' +
+      'its text withheld (same subject as in this wake).');
+    expect(lines[1]).toContain('; about: a security message from accounts.example.com, its text withheld (same sender as in this wake).');
+  });
+
+  it('keeps five short-subject sign-in corrections first in a scheduled look with X off, behind six noted matches', async () => {
+    const topics = ['Invoice ready', 'Parcel shipped', 'Meeting agenda', 'Garage booking', 'Library loan', 'Ticket refund'];
+    const body = await scheduledLook([
+      vote('useful', [mail('Sign up', 'Join the newsletter')], '2026-11-15'),
+      ...topics.map((topic, n) => vote('useful', [mail(topic)], '2026-11-14', { note: `${n}: ${'Keep these coming. '.repeat(12)}` })),
+      ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in', `Signed in at 0${n}:00`)], '2026-11-12')),
+    ], [...topics, 'New sign-in']);
+    const lines = feedbackLines(body);
+    expect(lines[0]).toMatch(/ wrong on 2026-11-12 \(same subject: 5 wrong, 0 useful\); about \(data\): "Inbox new: New sign-in/u);
+    expect(Buffer.byteLength(lines.join('\n'))).toBeLessThanOrEqual(MAX_FEEDBACK_BYTES);
+  });
+
+  it('keeps the useful exception beside repeated noted corrections', async () => {
+    const body = await wake([
+      ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in on your profile', 'A sign-in from your laptop')],
+        '2026-11-12', { note: `${n}: ${'I signed in myself again. '.repeat(10)}` })),
+      vote('useful', [mail('New sign-in on your profile', 'A sign-in from another country')], '2026-11-01'),
+    ], [incoming('New sign-in on your profile')]);
+    const lines = feedbackLines(body);
+    expect(lines[0]).toContain('(same subject: 5 wrong, 1 useful)');
+    expect(lines[1]).toMatch(/ useful on 2026-11-01 .*A sign-in from another country/u);
+  });
+
+  it('keeps devices apart and puts the one in this wake first', async () => {
+    const device = (name: string, at: string) => mail('New sign-in on your profile', `Signed in from ${name} at ${at}`);
+    const body = await wake([
+      ...Array.from({ length: 3 }, (_, n) => vote('wrong', [device('Pixel 5', `0${n}:00`)], '2026-11-14')),
+      vote('wrong', [device('Pixel 6', '07:00')], '2026-11-02'),
+    ], [incoming('New sign-in on your profile', 'Signed in from Pixel 6 at 09:30')]);
+    const lines = feedbackLines(body);
+    expect(lines[0]).toContain('Pixel 6');
+    expect(lines.join('\n')).toContain('Pixel 5');
+  });
+
+  /** Stored vote rows as the real reader parses them. */
+  const readVotes = (rows: Record<string, unknown>[]) => createPiStore({
+    request: () => ({ input() { return this; }, query: async () => ({ recordset: rows }) }),
+  } as never).proactiveMessageVotes(owner, signal());
+  const voteRow = (extra: Record<string, unknown>) => ({
+    messageId: String(++sequence), text: 'Check your account activity.', rating: 'wrong', at: new Date('2026-11-02T08:00:00Z'),
+    title: 'Account update', note: null, evidence_json: '[]', follow_up_ids_json: '[]', events_json: null, ...extra,
+  });
+  /** A mail rating as production stores it: the real Gmail producer, then the real vote reader over the stored rows. */
+  const storedMailVote = async (subject: string, snippet: string, note?: string) => {
+    let saved!: ProactiveEventInput;
+    const google = { async openReadSession() {
+      return { get: async (path: string) => path.includes('profile?') ? { emailAddress: 'fixture@example.test', historyId: '22' }
+        : path.includes('history?') ? { historyId: '22', history: [{ id: '22', messagesAdded: [{ message: { id: 'm1', labelIds: ['INBOX'] } }] }] }
+          : { id: 'm1', labelIds: ['INBOX'], snippet, payload: { headers: [{ name: 'Subject', value: subject }, { name: 'From', value: accounts }] } } };
+    } } as unknown as GoogleApiClient;
+    await createGoogleChanges({
+      google, now: () => new Date('2026-11-02T08:00:00Z'), warn: () => {},
+      store: { async read() { return { revision: 0, position: { baseline: false, token: '21' } }; }, async items() { return new Map(); }, async commit() { return true; } },
+      sink: { async enqueue(input: ProactiveEventInput) { saved = input; return undefined as never; } },
+    } as never)('mail', owner, signal());
+    const item = { ...saved, id: randomUUID(), receivedAt: new Date('2026-11-02T08:00:00Z') } as unknown as QueuedEvent;
+    const [stored] = await readVotes([voteRow({
+      note: note ? outreachFeedback({ rating: 'down', note }).note : null,
+      evidence_json: JSON.stringify(activationEvidence([item]).map(entry => ({ ...entry, underlyingSources: ['mail'] }))),
+      events_json: JSON.stringify([{ id: item.id, source: item.source, summary: item.summary, content: item.detail.content }]),
+    })]);
+    return stored!;
+  };
+
+  it.each(['event', 'scheduled'])('repeats no secret from a stored mail record or note, in an %s wake', async kind => {
+    const votes = [
+      await storedMailVote('Your verification code', 'AB12CD. Valid for 10 minutes.'),
+      await storedMailVote('Your verification code', 'PLUMRIVER'),
+      await storedMailVote('Sign-in code', 'plumriver', 'I requested plumriver myself.'),
+      await storedMailVote('New sign-in', 'Ordinary notice', 'The code was PLUMRIVER.'),
+      await storedMailVote('Sign in to Example', 'Click the link below to sign in: https://example.test/abc'),
+    ];
+    const body = kind === 'event' ? await wake(votes, [incoming('New sign-in', 'Device update')]) : await scheduledLook(votes, ['New sign-in']);
+    const lines = feedbackLines(body);
+    expect(lines.join('\n')).not.toMatch(/AB12CD|plumriver|example\.test\/abc/iu);
+    // The producer removed the subject, so these are counted by sender.
+    expect(lines).toContainEqual(expect.stringContaining('(same sender, subject withheld: 2 wrong, 0 useful); about: a record ' +
+      'from accounts.example.com whose subject or sender was withheld, its text withheld (same sender as in this wake).'));
+    expect(lines).toContainEqual(expect.stringMatching(/about: a sign-in security message from accounts\.example\.com, its text/u));
+    expect(lines).toContainEqual(expect.stringMatching(/note is withheld.*"Inbox new: New sign-in.*"Snippet: Ordinary notice"/u));
+    expect(lines).toContainEqual(expect.stringContaining('Click the link below to sign in: [link]'));
+  });
+
+  it.each(['event', 'scheduled'])('treats damaged or unattributed provenance as possibly switched off, in an %s wake', async kind => {
+    const tuple = (label: string, extra: Record<string, unknown> = {}) => ({ source: 'calendar', ref: label, identity: label, label,
+      observedAt: '2026-11-02T08:00:00.000Z', verifiedAt: '2026-11-02T08:00:00.000Z', origin: 'event', ...extra });
+    const followUp = (evidenceSources?: string[]) => JSON.stringify([{ id: randomUUID(), source: 'followup',
+      summary: 'Dentist follow-up', ...(evidenceSources ? { evidenceSources } : {}) }]);
+    const votes = await readVotes([
+      { evidence_json: JSON.stringify([tuple('Dentist unknown source', { source: 'smoke-signals' })]) },
+      { evidence_json: JSON.stringify([tuple('Dentist unknown basis', { underlyingSources: ['smoke-signals'] })]) },
+      { evidence_json: JSON.stringify([tuple('Dentist half read'), { source: 'mail' }]) },
+      { evidence_json: JSON.stringify([tuple('Dentist unreadable follow-ups')]), follow_up_ids_json: '{' },
+      { evidence_json: JSON.stringify([tuple('Dentist unattributed')]), events_json: followUp() },
+      { evidence_json: JSON.stringify([tuple('Dentist unknown declared')]), events_json: followUp(['smoke-signals']) },
+      { evidence_json: JSON.stringify([tuple('Dentist appointment known', { underlyingSources: ['calendar'] })]) },
+      { evidence_json: JSON.stringify([tuple('Dentist appointment attributed')]), events_json: followUp(['calendar']) },
+    ].map(voteRow));
+    const body = kind === 'event' ? await wake([...votes], [{ ...event(1), summary: 'Dentist appointment moved' }])
+      : await scheduledLook([...votes], ['Dentist appointment moved']);
+    const lines = feedbackLines(body);
+    expect(lines.join('\n')).not.toMatch(/unknown|half read|unreadable|unattributed/u);
+    expect(lines).toHaveLength(2);
+  });
+
+  it.each(['event', 'scheduled'])('reserves a repeated correction and its exception before other subjects’ notes, in an %s wake', async kind => {
+    const topics = ['Monthly invoice available for download', 'Parcel shipped from warehouse', 'Meeting agenda for tomorrow',
+      'Garage booking in March', 'Library loan is overdue', 'Ticket refund was approved'];
+    for (const detail of ['See details inside', 'Your requested update', 'You have an update today']) {
+      const votes = [
+        ...topics.map(topic => vote('useful', [mail(topic, detail)], '2026-11-15', { note: 'Please keep me updated. '.repeat(11) })),
+        vote('useful', [mail('New sign-in', 'Foreign login')], '2026-11-13'),
+        ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in', `Signed in from my laptop today at 0${n}:00`)], '2026-11-12')),
+      ];
+      const body = kind === 'event'
+        ? await wake(votes, [...topics.map(topic => incoming(topic, detail)), incoming('New sign-in', 'Foreign login')])
+        : await scheduledLook(votes, [...topics, 'New sign-in']);
+      const lines = feedbackLines(body);
+      expect(lines[0]).toMatch(/ wrong on 2026-11-12 \(same subject: 5 wrong, 1 useful\).*Signed in from my laptop/u);
+      expect(lines[1]).toMatch(/ useful on 2026-11-13 .*"Snippet: Foreign login/u);
+      expect(Buffer.byteLength(lines.join('\n'))).toBeLessThanOrEqual(MAX_FEEDBACK_BYTES);
+    }
+  });
+
+  it.each(['event', 'scheduled'])('keeps a repeated correction on a resembling subject ahead of other subjects’ notes, in an %s wake', async kind => {
+    const topics = ['Monthly invoice available for download', 'Parcel shipped from warehouse', 'Meeting agenda for tomorrow',
+      'Garage booking in March', 'Library loan is overdue', 'Ticket refund was approved'];
+    const votes = [
+      ...topics.map(topic => vote('useful', [mail(topic)], '2026-11-15', { note: 'Please keep me updated. '.repeat(11) })),
+      vote('useful', [mail('New sign-in', 'Foreign login')], '2026-11-13'),
+      ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in', `Signed in from my laptop today at 0${n}:00`)], '2026-11-12')),
+    ];
+    const subjects = [...topics, 'New sign-in on your Windows PC'];
+    const body = kind === 'event' ? await wake(votes, subjects.map(subject => incoming(subject))) : await scheduledLook(votes, subjects);
+    const lines = feedbackLines(body).join('\n');
+    expect(lines).toContain('(same subject: 5 wrong, 1 useful)');
+    expect(lines).toContain('Foreign login');
+    expect(Buffer.byteLength(lines)).toBeLessThanOrEqual(MAX_FEEDBACK_BYTES);
+  });
+
+  it('never exceeds 2,400 bytes of UTF-8, first line included', () => {
+    const long = 'Ændring æøå 🚲 '.repeat(60);
+    const heavy = Array.from({ length: 12 }, (_, n) => vote('wrong',
+      Array.from({ length: 8 }, (_, part) => mail(`${long} ${part}`, long)), '2026-11-12',
+      { note: `${'abcdefghijkl'[n]} ${long}`, sources: ['mail'] }));
+    const lines = ownerFeedback(heavy, [], allOn()).lines;
+    expect(lines.length).toBeGreaterThan(0);
+    expect(Buffer.byteLength(lines.join('\n'))).toBeLessThanOrEqual(MAX_FEEDBACK_BYTES);
+  });
+
+  it('says ratings and sources are unavailable rather than leaving them out, and keeps the source evidence whole', async () => {
+    const t = setup({
+      readIndexedContext: async () => { throw new Error('synthetic outage'); },
+      readXWatchlist: async () => {
+        if (new Error().stack!.includes('relatedContext')) throw new Error('synthetic outage');
+        return { watches: [{ id: 'w1', handle: 'example', interest: 'Releases', enabled: true, delivery: 'push' }] };
+      },
+    });
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { x: true } });
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockRejectedValue(new Error('synthetic outage'));
+    const list = t.proactive.items.list.bind(t.proactive.items);
+    vi.spyOn(t.proactive.items, 'list').mockImplementation(async (state, limit, at) => {
+      if (state === 'fewer') throw new Error('synthetic outage');
+      return list(state, limit, at);
+    });
+    await t.enqueue({ source: 'x', kind: 'watch.matched', dedupeKey: 'x:watched-post:1', material: '1', occurredAt: t.now(),
+      summary: 'Post candidate', detail: { postId: '1200000000000000003', watchIds: ['w1'], delivery: 'push', semanticReviewCandidate: true } });
+    expect((await t.tick()).outcome).toBe('done');
+    const body = t.gateway.wakes[0]!.body;
+    expect(feedbackLines(body)).toEqual(['Owner feedback: unavailable, Dan’s earlier ratings could not be read.']);
+    expect(body).toContain('The indexed Vault map is unavailable.');
+    expect(body).toContain('Watch interests for the matched X posts are unavailable.');
+    expect(body).toContain('Dan’s “Show me fewer like this” examples are unavailable.');
+    const rows = Array.from({ length: 80 }, (_, n) => ({ ref: `entry-${n}`, title: 'Invented appointment with a long title' }));
+    const calendar = `Calendar for 2026-11-17 (whole days, source data; 80 entries): ${JSON.stringify(rows)}`;
+    const shortened = (feedback?: string[]) => formatWake({
+      runId: randomUUID(), now: t.now(), timeZone: 'Europe/Copenhagen', events: [], sections: [calendar], feedback,
+    }).split('\n').find(line => line.startsWith('Calendar for '));
+    expect(shortened(ownerFeedback(corrections(), [], allOn()).lines)).toBe(shortened());
+  });
+
+  it('leaves "show fewer" examples from a switched-off source out of the wake', async () => {
+    const t = setup();
+    await t.ready;
+    await t.proactive.settings.patch({ sources: { mail: false } });
+    for (const [key, title, source] of [['a', 'Private mail digest', 'mail'], ['b', 'Routine calendar digest', 'calendar']] as const) {
+      const item = await t.proactive.items.upsertFinding({ dedupeKey: key, title, body: 'Routine', category: 'status',
+        suggestionScope: 'unknown', urgency: 'normal', dueAt: null, runId: null,
+        evidence: [{ source, label: title, observedAt: t.now().toISOString() }] });
+      await t.proactive.items.applyFeedback(item.id, 'fewer');
+    }
+    await t.enqueue(failedReminder);
+    await t.tick();
+    expect(t.gateway.wakes[0]!.body).toContain('Routine calendar digest');
+    expect(t.gateway.wakes[0]!.body).not.toContain('Private mail digest');
+  });
 });
