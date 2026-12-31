@@ -1,4 +1,4 @@
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   isFactoryOverview, type BoardCard, type FactoryBoard, type FactoryOverview, type FactoryOverviewDrift,
 } from '@jarvis/contracts';
@@ -8,13 +8,14 @@ import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import type { IssueTimelineEntry } from '../github/issues.js';
 import {
   awaitsDanTest, createFactoryBoard, refsIssueNumbers, type FactoryBoardPullRequestSource, type FactoryBoardReader,
-  type WorkPullRequest,
+  type WorkPullRequest, type PullNaming,
 } from './board.js';
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, withoutTestMarkers, type CurrentVerdict,
-  type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewInput, type RefsDisplay, type RefsPull,
+  buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs, withoutTestMarkers,
+  type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewInput, type RefsDisplay,
+  type RefsPull,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
@@ -28,6 +29,12 @@ import type { TestVerdictStore } from './test-verdict-store.js';
 const snapshotTtlMs = 60_000;
 /** An incomplete snapshot (evidence still being read) is retried quickly. */
 const incompleteTtlMs = 10_000;
+/** How long a reader waits for new reads before it gets the last answer while they finish. */
+const answerWithinMs = 1_500;
+/** An older answer given that way is marked stale even when no change is known. */
+const unmarkedAgeMs = 5 * 60_000;
+/** After a restart the first reading is taken before anyone asks. */
+const warmAfterMs = 5_000;
 export const overviewReconcileMs = 15 * 60_000;
 const noPullRequestTtlMs = 15 * 60_000;
 const failedReadTtlMs = 60_000;
@@ -50,20 +57,24 @@ export interface FactoryOverviewDeps {
   readonly tasks: Pick<TaskStore, 'list'>;
   readonly releases: Pick<ReleaseViewStore, 'read'>;
   readonly reader: Pick<FactoryBoardReader,
-    'read' | 'issuePullRequests' | 'readPullRequest' | 'readDeployNeed' | 'readPullFiles'>;
+    'read' | 'issuePullRequests' | 'readPullRequest' | 'readPullNaming' | 'readDeployNeed' | 'readPullFiles'>;
   readonly tokens: Pick<GitHubAppTokenIssuer, 'issueForRepositoryRead'>;
   readonly deployments: {
     latestDeployment(repository: string, branch: string, signal?: AbortSignal, sha?: string): Promise<GitHubActionsDeploymentRun | null>;
   };
   /**
    * The issue's timeline: the `Try:` / `Expect:` note of a test is in its comments, and which request for the test stands is in
-   * its label events.
+   * its label events. A build passes its own read token.
    */
-  readonly timeline?: (repository: string, issue: number) => Promise<readonly IssueTimelineEntry[]>;
+  readonly timeline?: (repository: string, issue: number, token?: string) => Promise<readonly IssueTimelineEntry[]>;
   /** Saved test verdicts. Never their private notes. */
   readonly verdicts?: Pick<TestVerdictStore, 'current' | 'supersede'> | undefined;
-  /** Tells clients that this project's overview changed; the service never reacts to its own announcement. */
-  readonly announce: (projectId: string) => void;
+  /**
+   * Tells clients that this project's overview is worth reading again, `changed` when it says something new. The service never
+   * reacts to its own announcement.
+   */
+  readonly announce: (projectId: string, changed: boolean) => void;
+  readonly answerWithinMs?: number;
   /** Shared with Chat/Voice work status; a private one when omitted. */
   readonly confirmed?: DeliveryEvidence | undefined;
   readonly log?: {
@@ -86,11 +97,18 @@ export interface TestBasis {
   readonly asked: string;
   /** The offered test's revision without its test request, which rows of the previous release hold. */
   readonly legacyRevision: string | null;
+  /** How each merged pull request read closed or referred to the issue. */
+  readonly associations: ReadonlyMap<number, string>;
 }
 
 export const unreadBasis: TestBasis = {
   complete: false, deliveredAt: null, read: new Set(), merged: new Set(), note: null, asked: '', legacyRevision: null,
+  associations: new Map(),
 };
+
+/** How a pull request names an issue, which can be edited even after the merge. */
+const namesOf = (pull: PullNaming | undefined, issue: number): string =>
+  `${pull?.linkedIssues.includes(issue) ?? false} ${pull?.refsIssues?.includes(issue) ?? false}`;
 
 interface Built {
   readonly overview: FactoryOverview;
@@ -99,6 +117,12 @@ interface Built {
   /** See `OverviewBuild.byDevice`. */
   readonly byDevice: FactoryOverview;
   readonly basis: ReadonlyMap<number, TestBasis>;
+  /** The generation its reads began at. */
+  readonly generation: number;
+  /** GitHub could not be read, so this is an earlier answer. */
+  readonly failed?: true;
+  /** Shared by all who wait for one build, so that what it found is announced once. */
+  readonly news?: { told: boolean };
 }
 
 interface Snapshot extends Built {
@@ -107,7 +131,6 @@ interface Snapshot extends Built {
   /** Per issue, the merged pull requests its evidence in `input` has taken into account. */
   readonly weighed: ReadonlyMap<number, ReadonlyMap<number, WorkPullRequest>>;
   readonly builtAt: number;
-  readonly generation: number;
   readonly changes: number;
   readonly incomplete: boolean;
   readonly boardSignature: ReadonlyMap<number, string>;
@@ -153,20 +176,42 @@ interface ProjectState {
   documentation: Map<number, { readonly only: boolean; readonly expiresAt: number | null }>;
   missed: { readonly drift: FactoryOverviewDrift; readonly until: number }[];
   reconciledAt: number | null;
+  /** The generation from which Dan's last action here has been read. */
+  acted: number;
+  /** The last build could not read GitHub, so the snapshot is only the last known answer. */
+  failing: boolean;
+  /** A reader was shown an answer as old because GitHub could not be read, and is to be told when it can again. */
+  shownStale: boolean;
+  /** The generation whose readers, answered from an older snapshot, are to be told when the new reading is in; -1 for none. */
+  owed: number;
+  promptedAt: number;
 }
 
 export interface FactoryOverviewService {
   get(project: Project): Promise<FactoryOverview>;
-  /** The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note. */
-  detailed(project: Project, perDevice?: boolean): Promise<FactoryOverview>;
+  /**
+   * The overview with test, verdict, stage and `Refs` detail, `perDevice` with every device of each test. Holds no private note;
+   * `add` puts on this answer what only it carries, and what arrives meanwhile is checked for after it.
+   */
+  detailed(
+    project: Project, perDevice?: boolean, add?: (report: FactoryOverview) => Promise<FactoryOverview>,
+  ): Promise<FactoryOverview>;
   /**
    * The issue's test from reads that begin after this call, to check an answer against; its timeline is read again. With `pulls`,
-   * its delivery is read again too instead of taken from what is kept, those pull requests included.
+   * its delivery is read again too instead of taken from what is kept, those pull requests included. Without, that happens only
+   * when `edited` says so of what was read.
    */
   checked(project: Project, issue: number, pulls?: readonly number[]): Promise<{
     readonly item: FactoryOverview['items'][number] | undefined; readonly basis: TestBasis;
   }>;
+  /**
+   * Whether a merged pull request of `basis` now closes or refers to the issue differently, in which case its delivery is read
+   * again by the next build. Read it after everything else. Throws when GitHub does not answer.
+   */
+  edited(project: Project, issue: number, basis: TestBasis): Promise<boolean>;
   invalidate(projectId: string): void;
+  /** Dan changed something here: the next answer waits for reads that begin now. */
+  acted(): void;
   reconcile(): Promise<void>;
 }
 
@@ -182,15 +227,16 @@ function boardSignature(board: FactoryBoard): Map<number, string> {
   return signature;
 }
 
-/** What a client would see change: used to announce a reconcile only when it found something new. */
-function changeSignature({ detailed, byDevice }: Pick<Built, 'detailed' | 'byDevice'>): string {
-  // Totals are counted before the list is cut, so they can move when no listed item does.
-  const totals = [byDevice.counts, byDevice.testDevices, detailed.testDevices, byDevice.workingStages, byDevice.workingFailing];
-  return JSON.stringify([totals, byDevice.items.map((item) => [
-    item.issue.number, item.tone, item.headline, item.steps.map((step) => step.state), item.rollout?.status ?? null, item.stale,
-    item.test?.revision ?? null, item.testVerdict ?? null, item.pr?.number ?? null, item.pr?.checks ?? null,
-    item.testDeviceKeys ?? null,
-  ])]);
+/** These move on their own, so they are not news. */
+const timeKeys = new Set(['generatedAt', 'reconciledAt', 'reason', 'updatedAt', 'evidenceAt']);
+
+/** What a client would see change: used to announce only something new. */
+function changeSignature({ overview, detailed, byDevice }: Pick<Built, 'overview' | 'detailed' | 'byDevice'>): string {
+  return JSON.stringify([overview, byDevice, detailed.testDevices], (key, value: unknown) => {
+    if (timeKeys.has(key)) return undefined;
+    // A missed event is noted for a while only; the change it names is compared itself.
+    return key === 'drift' ? (value as FactoryOverviewDrift[]).filter((entry) => entry.kind !== 'missed_event') : value;
+  });
 }
 
 const checkStates = { passed: 'passing', failed: 'failing', pending: 'pending' } as const;
@@ -207,6 +253,20 @@ async function mapLimited<T, R>(items: readonly T[], limit: number, run: (item: 
   return results;
 }
 
+/** The answer of `work`, or null when it takes longer than `ms`. */
+function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    work.then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error: unknown) => { clearTimeout(timer); reject(error as Error); },
+    );
+  });
+}
+
+/** The pull requests one build has already asked GitHub for. */
+type PullReads = Map<number, Promise<WorkPullRequest>>;
+
 export function createFactoryOverviewService(deps: FactoryOverviewDeps): FactoryOverviewService {
   const confirmed = deps.confirmed ?? new DeliveryEvidence();
   const states = new Map<string, ProjectState>();
@@ -216,7 +276,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       state = {
         generation: 0, changes: 0, events: 0, snapshot: null, announced: null, pending: null,
         evidence: new Map(), recheck: new Map(), deployNeeds: new Map(), notes: new Map(), reread: new Map(),
-        documentation: new Map(), missed: [], reconciledAt: null,
+        documentation: new Map(), missed: [], reconciledAt: null, acted: 0, failing: false, shownStale: false, owed: -1,
+        promptedAt: -Infinity,
       };
       states.set(projectId, state);
     }
@@ -236,12 +297,14 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   /**
    * With no token nothing is read: only the merges already confirmed are weighed. `weighed` collects the merged pull requests
    * that close the issue, `seen` whether each one read had merged, `extra` names pull requests to read beyond the newest ones,
-   * and `linkedPulls` stands in for the search for them when the issue's timeline is read anyway.
+   * and `linkedPulls` stands in for the search for them when the issue's timeline is read anyway. `reads` are shared by one
+   * build. `afresh`, for reconciliation and verdict checks, takes no pull request from what is kept.
    */
   async function readEvidence(
     project: Project, token: string | null, card: BoardCard, task: TaskRecord | undefined, now: number,
     weighed: Map<number, WorkPullRequest>, referring: WorkPullRequest[] = [], seen: Map<number, boolean> = new Map(),
-    extra: Iterable<number> = [], linkedPulls?: () => Promise<readonly number[]>,
+    extra: Iterable<number> = [], linkedPulls?: () => Promise<readonly number[]>, reads: PullReads = new Map(),
+    afresh = false,
   ): Promise<IssueEvidence> {
     const issue = card.issue.number;
     const { reader } = deps;
@@ -255,11 +318,20 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     });
     const readPull = async (number: number): Promise<Pull> => {
       const known = confirmed.mergedPull(project.repo, number);
-      // One that cannot be named yet is read again, as GitHub may say more later.
-      if (known?.linkedIssues.includes(issue) && known.mergeSha && known.baseBranch) return known;
-      const pull = await reader.readPullRequest!(project.repo, token!, number);
-      confirmed.recordPull(project.repo, pull);
-      return pull;
+      // A merged pull request is kept once it can be named. One that only refers to the issue also needs settled checks, which
+      // are shown with it. One that cannot be named yet is read again, as GitHub may say more later. What it closes or refers
+      // to can be edited after the merge, so reconciliation and verdict checks read it again.
+      if (!afresh && known?.mergeSha && known.baseBranch && (known.linkedIssues.includes(issue) ||
+          (known.refsIssues?.includes(issue) && known.checks !== 'pending' && !known.checksIncomplete))) return known;
+      let reading = reads.get(number);
+      if (!reading) {
+        reading = reader.readPullRequest!(project.repo, token!, number).then((pull) => {
+          confirmed.recordPull(project.repo, pull);
+          return pull;
+        });
+        reads.set(number, reading);
+      }
+      return reading;
     };
     const delivered = (pull: Pull): IssueEvidence => {
       const at = Date.parse(pull.mergedAt ?? '');
@@ -297,7 +369,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const linked = token === null ? []
       : await attempt(linkedPulls ? linkedPulls() : reader.issuePullRequests(project.repo, token, issue)) ?? [];
     const newest = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
-    const candidates = token === null ? [] : new Set([...newest, ...[...extra].filter((number) => number !== hint)]);
+    // A merge counted so far is read again too, in case it no longer names the issue.
+    const counted = afresh ? confirmedMerges(project, issue, task).map((pull) => pull.number) : [];
+    const candidates = token === null ? []
+      : new Set([...newest, ...[...extra, ...counted].filter((number) => number !== hint)]);
     for (const number of candidates) {
       const pull = await attempt(readPull(number));
       if (pull) seen.set(number, pull.state === 'merged');
@@ -343,12 +418,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         unweighed(project, card.issue.number, taskOf(card), cached.weighed);
     }).sort((left, right) => Number(rechecked(right)) - Number(rechecked(left)) || readAt(left) - readAt(right));
     const batch = missing.slice(0, maxEvidenceReads);
+    const reads: PullReads = new Map();
     await mapLimited(batch, evidenceConcurrency, async (card) => {
       const weighed = new Map<number, WorkPullRequest>();
       const referring: WorkPullRequest[] = [];
       const seen = new Map<number, boolean>();
       const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed, referring, seen,
-        state.recheck.get(card.issue.number)?.pulls, linkedPulls(card.issue.number));
+        state.recheck.get(card.issue.number)?.pulls, linkedPulls(card.issue.number), reads, reconciling || rechecked(card));
       // Only a closed issue's default-branch merge is final; everything else can still change.
       const expiresAt = entry.failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
@@ -373,7 +449,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
    * The snapshot told again with what GitHub has confirmed since it was built, so no answer kept for later offers a test of work whose
    * deployment is known to be running or failed. Reads nothing; the snapshot's own overview is returned when nothing differs.
    */
-  async function retold(project: Project, { overview, detailed, byDevice, basis, input, weighed }: Snapshot): Promise<Built> {
+  async function retold(
+    project: Project, { overview, detailed, byDevice, basis, generation, input, weighed }: Snapshot,
+  ): Promise<Built> {
     // A pull request the snapshot saw open may have merged since.
     const merged = (card: BoardCard) =>
       card.pr !== null && awaitsDanTest(card.issue) && confirmed.mergedPull(project.repo, card.pr.number) !== undefined;
@@ -399,8 +477,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const again = buildFactoryOverview({ ...input, board, evidence, actions, evaluatedAt });
     const same = JSON.stringify([again.overview, again.byDevice]) === JSON.stringify([overview, byDevice]) &&
       JSON.stringify(again.detailed) === JSON.stringify(detailed);
-    return same ? { overview, detailed, byDevice, basis } : {
-      overview: again.overview, detailed: again.detailed, byDevice: again.byDevice,
+    return same ? { overview, detailed, byDevice, basis, generation } : {
+      overview: again.overview, detailed: again.detailed, byDevice: again.byDevice, generation,
       basis: new Map([...basis].map(([number, read]) =>
         [number, { ...read, legacyRevision: again.legacyRevisions.get(number) ?? null }])),
     };
@@ -642,7 +720,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return { refs, unread };
   }
 
-  async function build(project: Project, reason: Reason): Promise<Built> {
+  async function build(project: Project, reason: Reason, news: { told: boolean }): Promise<Built> {
     const state = stateOf(project.id);
     const generation = state.generation;
     const changes = state.changes;
@@ -667,7 +745,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       // One reading of a test issue's timeline serves both its note and the search for its delivery.
       const timelines = new Map<number, Promise<readonly IssueTimelineEntry[]>>();
       const timelineOf = deps.timeline && ((issue: number) => {
-        const read = timelines.get(issue) ?? deps.timeline!(project.repo, issue);
+        const read = timelines.get(issue) ?? deps.timeline!(project.repo, issue, token);
         timelines.set(issue, read);
         return read;
       });
@@ -678,12 +756,14 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         : undefined;
       // A test's revision names its delivery, so that is read also while the issue has an open pull request.
       const needed = issuesNeedingEvidence(board, taskMap, now, verdicts);
-      const { evidence, weighed, incomplete: evidenceIncomplete } = await refreshEvidence(
-        state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
-        reason === 'reconcile', now, generation, linkedPulls,
-        new Set(timelineOf ? testing.filter((card) => noteDue(state, card, reason === 'reconcile')).map((card) => card.issue.number) : []),
-      );
-      const notesIncomplete = await refreshNotes(state, project, testing, reason === 'reconcile', generation, timelineOf);
+      const [{ evidence, weighed, incomplete: evidenceIncomplete }, notesIncomplete] = await Promise.all([
+        refreshEvidence(
+          state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
+          reason === 'reconcile', now, generation, linkedPulls,
+          new Set(timelineOf ? testing.filter((card) => noteDue(state, card, reason === 'reconcile')).map((card) => card.issue.number) : []),
+        ),
+        refreshNotes(state, project, testing, reason === 'reconcile', generation, timelineOf),
+      ]);
       const setAside = verdicts === null || await setAsideReplaced(state, project, testing, verdicts);
       const referring = new Map(cards.flatMap((card) => {
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
@@ -752,44 +832,85 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           note: note?.note ?? null,
           asked: note?.asked ?? '',
           legacyRevision: legacyRevisions.get(number) ?? null,
+          associations: new Map([...merged].map((pull) =>
+            [pull, namesOf(kept?.weighed.get(pull) ?? kept?.referring.find((other) => other.number === pull), number)])),
         }];
       }));
       if (reason === 'reconcile') state.reconciledAt = now;
       state.snapshot = {
-        overview, detailed, byDevice, basis, input, weighed, builtAt: now, generation, changes,
+        overview, detailed, byDevice, basis, input, weighed, builtAt: deps.now(), generation, changes,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || unclassified.size > 0 || verdicts === null || !setAside,
         boardSignature: signature,
       };
-      if (state.announced === null || (events > 0 && reason !== 'reconcile')) state.announced = changeSignature(built);
+      state.failing = false;
+      if (state.shownStale) {
+        // Someone was shown an old answer because GitHub could not be read: say once that it can again.
+        state.shownStale = false;
+        const read = changeSignature(built);
+        const changed = read !== state.announced;
+        state.announced = read;
+        state.promptedAt = deps.now();
+        announceOnce(project, { news }, changed);
+      } else if (state.announced === null || (events > 0 && reason !== 'reconcile')) {
+        state.announced = changeSignature(built);
+      }
       deps.log?.info({
         projectId: project.id, reason, items: overview.counts.total, needsDan: overview.counts.needsDan,
         stale: overview.stale, drift: overview.drift.length, durationMs: Math.max(0, deps.now() - startedAt),
       }, 'factory.overview_built');
-      return { overview, detailed, byDevice, basis };
+      return { overview, detailed, byDevice, basis, generation, news };
     } catch (error) {
       state.events += events;
+      state.failing = true;
       deps.log?.warn({
         projectId: project.id, reason, error: error instanceof Error ? error.name : 'unknown',
       }, 'factory.overview_build_failed');
       const previous = state.snapshot;
-      if (previous) {
-        // Keep showing the last known answer, but never as current.
-        const last = await retold(project, previous);
-        const aged = (overview: FactoryOverview): FactoryOverview =>
-          ({ ...overview, stale: true, items: overview.items.map((item) => ({ ...item, stale: true })) });
-        // Nothing was read just now, so there is nothing to check an answer against.
-        return { overview: aged(last.overview), detailed: aged(last.detailed), byDevice: aged(last.byDevice), basis: new Map() };
-      }
+      // Keep showing the last known answer, but never as current.
+      if (previous) return { ...aged(await retold(project, previous)), news };
       throw error;
     }
   }
+
+  /** One event for what one build found, however many wait for it. */
+  function announceOnce(project: Project, { news }: Pick<Built, 'news'>, changed: boolean): void {
+    if (news?.told) return;
+    if (news) news.told = true;
+    deps.announce(project.id, changed);
+  }
+
+  /** Nothing was read just now, so every item is old and there is nothing to check an answer against. */
+  const aged = (built: Built): Built => {
+    const old = (report: FactoryOverview): FactoryOverview =>
+      ({ ...report, stale: true, items: report.items.map((item) => ({ ...item, stale: true })) });
+    return {
+      ...built, overview: old(built.overview), detailed: old(built.detailed), byDevice: old(built.byDevice), basis: new Map(),
+      failed: true,
+    };
+  };
+
+  /** A report read before Dan's latest action may still ask for a test he has just answered, so it offers none. */
+  const withoutTests = (report: FactoryOverview): FactoryOverview => ({
+    ...report,
+    stale: true,
+    items: report.items.map((item) => {
+      if (!item.awaitingTest) return item;
+      const held = { ...item, stale: true };
+      delete held.test;
+      return held;
+    }),
+  });
+
+  const withheld = (built: Built): Built => ({
+    ...built, overview: withoutTests(built.overview), detailed: withoutTests(built.detailed), byDevice: withoutTests(built.byDevice),
+  });
 
   function start(project: Project, reason: Reason): Pending {
     const state = stateOf(project.id);
     const pending: Pending = {
       generation: state.generation,
       changes: state.changes,
-      promise: build(project, reason).finally(() => {
+      promise: build(project, reason, { told: false }).finally(() => {
         if (state.pending === pending) state.pending = null;
       }),
     };
@@ -798,15 +919,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
   }
 
   /** The report itself says it is behind; an item's `stale` is about its own evidence, so its test can still be answered. */
-  const behind = ({ overview, detailed, byDevice, basis }: Built): Built => ({
-    overview: { ...overview, stale: true }, detailed: { ...detailed, stale: true }, byDevice: { ...byDevice, stale: true }, basis,
+  const behind = (built: Built): Built => ({
+    ...built, overview: { ...built.overview, stale: true }, detailed: { ...built.detailed, stale: true },
+    byDevice: { ...built.byDevice, stale: true },
   });
 
   /**
    * Answers from reads that began no earlier than the last change known when asked, waiting for at most one older build and one
    * new one. The report is marked stale when an event arrived after those reads began.
    */
-  async function current(project: Project): Promise<Built> {
+  async function freshest(project: Project): Promise<Built> {
     const state = stateOf(project.id);
     const asked = state.generation;
     const older = state.pending;
@@ -814,7 +936,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const { snapshot } = state;
     let changes: number;
     let built: Built;
-    if (snapshot && snapshot.generation >= asked &&
+    // After a failed read the snapshot is no longer vouched for, however young.
+    if (snapshot && !state.failing && snapshot.generation >= asked &&
         deps.now() - snapshot.builtAt < (snapshot.incomplete ? incompleteTtlMs : snapshotTtlMs)) {
       changes = snapshot.changes;
       built = await retold(project, snapshot);
@@ -828,6 +951,72 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return state.changes === changes ? built : behind(built);
   }
 
+  /**
+   * Follows up an answer given while reads were slow: `kept` is what it was told from and `answered` what the reader got. New
+   * content and a failure behind a current-looking answer are told at once; only clearing a stale mark is held to once a
+   * minute, so reads and announcements can never feed each other.
+   */
+  function tell(project: Project, kept: Built, answered: Built, built: Built): void {
+    const state = stateOf(project.id);
+    if (built.failed) {
+      state.shownStale = true;
+      // Its reread is answered as old, so it cannot prompt another.
+      if (!answered.overview.stale) announceOnce(project, built, false);
+      return;
+    }
+    if (built.news?.told) return;
+    const signature = changeSignature(built);
+    const changed = signature !== changeSignature(kept);
+    if (!changed && (!answered.overview.stale || deps.now() - state.promptedAt < snapshotTtlMs)) return;
+    state.promptedAt = deps.now();
+    state.announced = signature;
+    announceOnce(project, built, changed);
+  }
+
+  /**
+   * The newest answer, given at once when it can be: reads slower than a moment leave the reader with the last answer, marked
+   * stale when a change overtook it or it is old, and a board event follows when they finish. The first reading after Dan's own
+   * action and a first or very old reading are waited for.
+   */
+  async function promptly(project: Project): Promise<Built> {
+    const state = stateOf(project.id);
+    const asked = state.generation;
+    const last = state.snapshot;
+    const reading = freshest(project);
+    if (!last || last.generation < state.acted || deps.now() - last.builtAt >= overviewStaleAfterMs) return reading;
+    const built = await within(reading, deps.answerWithinMs ?? answerWithinMs);
+    if (built) return built;
+    const snapshot = state.snapshot!;
+    const kept = await retold(project, snapshot);
+    const outdated = state.changes !== snapshot.changes || deps.now() - snapshot.builtAt >= unmarkedAgeMs;
+    const answered = state.failing ? aged(kept) : outdated ? behind(kept) : kept;
+    if (state.owed !== asked) {
+      state.owed = asked;
+      void reading.then((next) => tell(project, kept, answered, next)).catch(() => undefined).finally(() => {
+        if (state.owed === asked) state.owed = -1;
+      });
+    }
+    return answered;
+  }
+
+  /** What a reader is given. Dan can act while a reading is awaited, so what was read before that is not offered as current. */
+  async function current(project: Project): Promise<Built> {
+    const state = stateOf(project.id);
+    const acted = state.acted;
+    let built = await promptly(project);
+    // He acted meanwhile: one reading begun after that, however many actions follow.
+    if (state.acted !== acted) built = await freshest(project);
+    if (built.failed) state.shownStale = true;
+    return built.generation < state.acted ? withheld(built) : built;
+  }
+
+  /** The next build reads this issue's delivery again, `pulls` included, instead of taking it from what is kept. */
+  const recheck = (state: ProjectState, issue: number, pulls: readonly number[] = []) => {
+    const named = state.recheck.get(issue)?.pulls ?? new Set<number>();
+    for (const pull of pulls) named.add(pull);
+    state.recheck.set(issue, { generation: state.generation, pulls: named });
+  };
+
   /** Makes the next read start over, and counts as an event so that what it finds is not called missed. */
   const expire = (projectId: string): ProjectState => {
     const state = stateOf(projectId);
@@ -836,40 +1025,74 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return state;
   };
 
+  /** Reads the pull requests alone, all at once: the caller is about to write, and nothing else must hold this up. */
+  async function edited(project: Project, issue: number, { associations }: TestBasis): Promise<boolean> {
+    if (associations.size === 0) return false;
+    const { reader } = deps;
+    if (!reader.readPullNaming) throw new Error('What a pull request names cannot be read');
+    const token = await deps.tokens.issueForRepositoryRead(project.repo);
+    const pulls = await Promise.all([...associations.keys()].map((number) => reader.readPullNaming!(project.repo, token, number)));
+    const changed = pulls.filter((pull) => namesOf(pull, issue) !== associations.get(pull.number));
+    if (changed.length === 0) return false;
+    for (const pull of changed) {
+      const known = confirmed.mergedPull(project.repo, pull.number);
+      if (known) confirmed.recordPull(project.repo, { ...known, ...pull });
+    }
+    recheck(expire(project.id), issue);
+    return true;
+  }
+
   return {
     get: async (project) => (await current(project)).overview,
-    detailed: async (project, perDevice = false) => {
-      const built = await current(project);
-      return perDevice ? built.byDevice : built.detailed;
+    detailed: async (project, perDevice = false, add = async (report) => report) => {
+      const state = stateOf(project.id);
+      const read = async () => {
+        const built = await current(project);
+        const { acted, generation } = state;
+        const report = await add(perDevice ? built.byDevice : built.detailed);
+        return { report, acted, generation };
+      };
+      let answer = await read();
+      // An action or event arrived while it was added to: one more reading, whatever arrives during that.
+      if (state.generation !== answer.generation) answer = await read();
+      if (state.acted !== answer.acted) return withoutTests(answer.report);
+      return state.generation === answer.generation ? answer.report : { ...answer.report, stale: true };
     },
+    edited,
     async checked(project, issue, pulls) {
-      const state = expire(project.id);
-      state.reread.set(issue, state.generation);
-      if (pulls !== undefined) {
-        const named = state.recheck.get(issue)?.pulls ?? new Set<number>();
-        for (const pull of pulls) named.add(pull);
-        state.recheck.set(issue, { generation: state.generation, pulls: named });
-      }
-      const { detailed, basis } = await current(project);
-      return { item: detailed.items.find((entry) => entry.issue.number === issue), basis: basis.get(issue) ?? unreadBasis };
+      const readNow = async (again: readonly number[] | undefined) => {
+        const state = expire(project.id);
+        state.reread.set(issue, state.generation);
+        if (again !== undefined) recheck(state, issue, again);
+        const { detailed, basis } = await freshest(project);
+        return { item: detailed.items.find((entry) => entry.issue.number === issue), basis: basis.get(issue) ?? unreadBasis };
+      };
+      const read = await readNow(pulls);
+      // Confirmed after the other reads; one that cannot be confirmed is read in full, which says so if it still cannot be.
+      return pulls === undefined && await edited(project, issue, read.basis).catch(() => true) ? readNow([]) : read;
     },
     invalidate(projectId) {
       expire(projectId).changes += 1;
+    },
+    acted() {
+      for (const projectId of states.keys()) {
+        const state = expire(projectId);
+        state.acted = state.generation;
+      }
     },
     async reconcile() {
       const projects = (await deps.projects.list()).filter((project) => project.active);
       for (const project of projects) {
         const state = stateOf(project.id);
         try {
-          // A reconcile is an unconditional rebuild that never counts as an event.
+          // A reconcile is an unconditional rebuild that never counts as an event, so readers are not made to wait for it.
           while (state.pending) await state.pending.promise.catch(() => undefined);
           const told = state.announced;
-          state.generation += 1;
           const built = await start(project, 'reconcile').promise;
           // A failed or partial rebuild proves nothing, so the change stays owed to clients.
           if (built.overview.stale) continue;
           state.announced = changeSignature(built);
-          if (told !== null && state.announced !== told) deps.announce(project.id);
+          if (told !== null && state.announced !== told) announceOnce(project, built, true);
         } catch {
           // build() has already logged the failure; the next interval retries.
         }
@@ -889,6 +1112,7 @@ export function registerFactoryOverview(
   let announcing = false;
   let stopListening: (() => void) | null = null;
   let timer: NodeJS.Timeout | null = null;
+  let warm: NodeJS.Timeout | null = null;
 
   const ensure = (): FactoryOverviewService | null => {
     if (service) return service;
@@ -902,14 +1126,15 @@ export function registerFactoryOverview(
       reader: app.factoryBoardReader,
       tokens: githubAppTokenIssuer,
       deployments: createGitHubActionsRunClient(githubAppTokenIssuer),
-      ...(githubIssueClient?.readTimeline
-        ? { timeline: (repository: string, issue: number) => githubIssueClient.readTimeline!(repository, issue) } : {}),
+      ...(githubIssueClient?.readTimeline ? {
+        timeline: (repository: string, issue: number, token?: string) => githubIssueClient.readTimeline!(repository, issue, token),
+      } : {}),
       verdicts: testVerdictStore ?? undefined,
       confirmed: app.factoryDeliveryEvidence,
-      announce: (projectId) => {
+      announce: (projectId, changed) => {
         announcing = true;
         try {
-          app.publishFactoryBoardChange?.(projectId, 'reconcile');
+          app.publishFactoryBoardChange?.(projectId, changed ? 'reconcile' : 'overview_ready');
         } finally {
           announcing = false;
         }
@@ -927,10 +1152,28 @@ export function registerFactoryOverview(
     return created;
   };
 
-  app.addHook('onReady', async () => { ensure(); });
+  app.addHook('onReady', async () => {
+    const active = ensure();
+    if (!active) return;
+    warm = setTimeout(() => {
+      if (!app.isStopping) void active.reconcile().catch(() => undefined);
+    }, warmAfterMs);
+    warm.unref();
+  });
   app.addHook('onClose', async () => {
     stopListening?.();
     if (timer) clearInterval(timer);
+    if (warm) clearTimeout(warm);
+  });
+  // What Dan does on a Factory page must be in his next reading, on any device, from the moment he starts it.
+  const acting = (request: FastifyRequest) => {
+    if (request.principal && request.method !== 'GET' && request.method !== 'HEAD' &&
+        request.routeOptions.url?.startsWith('/factory/')) service?.acted();
+  };
+  app.addHook('preHandler', async (request) => { acting(request); });
+  app.addHook('onSend', async (request, _reply, payload) => {
+    acting(request);
+    return payload;
   });
 
   app.get<{ Querystring: { project: string; include?: 'tests'; verdicts?: '1' } }>('/factory/overview', {
@@ -965,10 +1208,10 @@ export function registerFactoryOverview(
     try {
       let overview: FactoryOverview;
       if (verdicts) {
-        // Installed readers check exact keys, so only a reader that asks gets every device of a test.
-        overview = await active.detailed(project, request.headers['x-jarvis-test-devices'] === '1');
-        // Added to this response only: the shared snapshot never holds what Dan wrote.
-        if (request.principal) overview = await withTestFeedback(app, project.id, overview);
+        // Installed readers check exact keys, so only a reader that asks gets every device of a test. What Dan wrote is added to
+        // this response only, never the shared snapshot, and before the last check for what arrived meanwhile.
+        overview = await active.detailed(project, request.headers['x-jarvis-test-devices'] === '1',
+          request.principal ? (report) => withTestFeedback(app, project.id, report) : undefined);
       } else {
         const built = await active.get(project);
         overview = request.query.include === 'tests' ? built : withoutTestMarkers(built);

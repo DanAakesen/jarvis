@@ -77,6 +77,29 @@ test('a truncated list may hold fewer items than the counts', () => {
   assert.equal(isFactoryOverview(overview([item(1)], { counts, truncated: true })), true);
 });
 
+test('queue sections mark only unanswered queued work and agree with totals counted before the cut', () => {
+  const ready = item(1, { tone: 'queued', queueSection: 'ready' });
+  const backlog = item(2, { tone: 'queued', queueSection: 'backlog' });
+  const other = item(3, { tone: 'queued' });
+  const counts = { needsDan: 0, working: 0, queued: 3, done: 0, total: 3 };
+  const view = (items, queueCounts, extra = {}) => isFactoryOverview(overview(items, { counts, queueCounts, ...extra }));
+  assert.equal(view([ready, backlog, other], { ready: 1, backlog: 1 }), true);
+  assert.equal(view([ready], { ready: 2, backlog: 1 }, { truncated: true }), true);
+  for (const [items, queueCounts] of [
+    [[ready, backlog, other], { ready: 2, backlog: 1 }],
+    [[ready, backlog, other], { ready: 0, backlog: 1 }],
+    [[ready, backlog, other], { ready: 1, backlog: 1, other: 1 }],
+    [[ready, backlog, other], undefined],
+    [[{ ...ready, queueSection: 'done' }, backlog, other], { ready: 0, backlog: 1 }],
+    [[{ ...ready, testVerdict: 'failed' }, backlog, other], { ready: 1, backlog: 1 }],
+  ]) {
+    assert.equal(view(items, queueCounts), false, JSON.stringify([items.map((entry) => entry.queueSection), queueCounts]));
+  }
+  assert.equal(view([ready], { ready: 3, backlog: 1 }, { truncated: true }), false);
+  assert.equal(isFactoryOverview(overview([item(1, { queueSection: 'ready' })],
+    { queueCounts: { ready: 1, backlog: 0 } })), false);
+});
+
 const stages = { coding: 0, checks: 0, review: 0, release: 0, other: 0 };
 const devices = { iphone: 0, windows: 0, watch: 0, backend: 0, other: 0 };
 

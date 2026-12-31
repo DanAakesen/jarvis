@@ -61,6 +61,14 @@ async function build() {
 }
 
 describe('GitHub webhook signals for the proactive queue', () => {
+  it('lets the commit history shown on Releases be read again after a push', async () => {
+    const { app, post } = await build();
+    const invalidate = vi.fn();
+    Object.assign(app, { releaseHistory: { invalidate } });
+    await post('push', { repository, ref: 'refs/heads/main', after: 'b'.repeat(40), sender: dan }, 'history-push');
+    expect(invalidate).toHaveBeenCalledWith(REPO);
+  });
+
   it('records a deploy, release or TestFlight run that did nothing as having no result, unlike other checks', () => {
     const conclusionOf = (path: string, result: string, name = 'Runner deploy') => mapGithubWebhook('workflow_run', {
       action: 'completed', repository,
