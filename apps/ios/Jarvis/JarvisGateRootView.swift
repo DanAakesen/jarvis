@@ -273,7 +273,8 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func linkAccessMayHaveChanged() {
-        if linkAccess == .signedOut { responses.reset() }
+        if linkAccess == .signedOut { responses.reset(signingOut: isSigningOut) }
+        if linkAccess == .open { responses.restoreAfterSignIn() }
         apply(heldLink.accessChanged(linkAccess, now: Date()))
     }
 
@@ -776,6 +777,7 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func sessionExpired() {
+        responses.sessionExpired()
         let decision = policy.decision(
             tokenPresent: true,
             tokenExpired: true,
@@ -944,11 +946,14 @@ struct JarvisGateRootView: View {
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {
             Group {
-                if !model.isOverlayVisible, model.linkAccess == .open, let receipt = model.responses.receipt {
+                if notices.current == nil, !model.isOverlayVisible, model.linkAccess == .open, let receipt = model.responses.receipt {
                     JarvisToast(
                         text: receipt.text,
-                        actionTitle: receipt.retry == nil ? nil : "Retry",
-                        action: receipt.retry,
+                        actionTitle: receipt.openTasks ? "Tasks" : (receipt.retry == nil ? nil : "Retry"),
+                        action: receipt.openTasks ? {
+                            model.responses.dismiss(receipt.id)
+                            model.receive(JarvisWidgetLink.url(for: .notes))
+                        } : receipt.retry,
                         dismissLabel: "Dismiss",
                         onDismiss: { model.responses.dismiss(receipt.id) },
                         isStacked: true

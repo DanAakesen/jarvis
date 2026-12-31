@@ -442,6 +442,10 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             return .init(id: request.id, failure: .invalidRequest)
         }
         guard let client else { return .init(id: request.id, failure: .signInRequired) }
+        if request.action == .answerReminder,
+           JarvisComposition.accountAccessSuspended || request.reminder(for: generation) == nil {
+            return .init(id: request.id, failure: .signInRequired)
+        }
         // A phone fallback may follow an expired/revoked direct credential.
         if request.action == .startDictation {
             credential = nil
@@ -460,8 +464,11 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             let data = try await perform(request, client: client, partial: &partial)
             guard (data?.count ?? 0) <= WatchLimits.payloadBytes else { throw WatchFailure.failed }
             guard epoch == generation else { return .init(id: request.id, failure: .signInRequired) }
-            reply = .init(id: request.id, data: data, voicePipeline: request.action == .startVoice && request.flag == true ? true : nil,
-                          partial: partial)
+            var result = WatchReply(id: request.id, data: data,
+                                    voicePipeline: request.action == .startVoice && request.flag == true ? true : nil,
+                                    partial: partial)
+            if request.action == .dashboard { result.reminderSession = epoch }
+            reply = result
         } catch {
             if let known = error as? JarvisWatchTasksClientError, case .failure(let detail) = known {
                 reply = .init(id: request.id, taskError: detail)
@@ -612,6 +619,18 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             let updated = try await JarvisWatchTasksClient(client: client).update(value)
             await JarvisAppCache.invalidateAll(.tasks)
             return try encode(updated)
+        case .answerReminder:
+            guard let tap = r.reminder(for: generation), !JarvisComposition.accountAccessSuspended
+            else { throw WatchFailure.signInRequired }
+            defer {
+                // The server may have committed even if the Watch lost the reply.
+                Task {
+                    await JarvisAppCache.invalidateAll(.tasks)
+                    await JarvisAppCache.invalidateAll(.proactive)
+                    NotificationCenter.default.post(name: .jarvisReminderAnswered, object: nil)
+                }
+            }
+            return try encode(try await JarvisApprovalsClient(client: client).answerReminder(tap))
         case .completeWatchTask:
             guard let task = r.completionWatchTask, let done = r.flag else { throw WatchFailure.invalidRequest }
             // Checked before anything leaves the iPhone, so the Watch may keep the tap and send it later.
