@@ -18,7 +18,7 @@ protocol LiveCameraFeed: AnyObject {
     func makeCameraPreview(fills: Bool, onPictureSize: @escaping @MainActor (CGSize) -> Void) -> UIView
     func releaseCameraPreview(_ view: UIView)
     func flipCamera()
-    func setCameraZoom(_ zoom: Double)
+    func setCameraZoom(_ choice: CameraZoomChoice)
     /// Focuses where `point` of a preview view lies; false when nothing there can be focused.
     func focusCamera(at point: CGPoint, in view: UIView) -> Bool
 }

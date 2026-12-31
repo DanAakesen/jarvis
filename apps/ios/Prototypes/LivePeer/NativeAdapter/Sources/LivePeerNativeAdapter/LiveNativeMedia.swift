@@ -536,11 +536,13 @@ public final class LiveNativeMedia: LiveMedia {
         cameraDevice.map { CameraDevice.framing(of: $0, requested: cameraSelection.running.zoom) }
     }
 
-    /// Changes what is sent without restarting the capture. Frames are held until the camera has taken it. The choice
-    /// is one the sending camera offers now; what that camera can frame later never rewrites it.
-    public func setCameraZoom(_ zoom: Double) {
-        guard !closed, let cameraDevice else { return }
-        cameraSelection.choose(zoom: CameraDevice.range(of: cameraDevice).clamped(zoom))
+    /// Changes what is sent without restarting the capture. Frames are held until the camera has taken it, and what the
+    /// sending camera can frame never rewrites a tapped choice.
+    public func setCameraZoom(_ choice: CameraZoomChoice) {
+        guard !closed, let cameraDevice, let cameraFrames,
+              let zoom = choice.zoom(in: CameraDevice.range(of: cameraDevice), held: cameraFrames.isHeld)
+        else { return }
+        cameraSelection.choose(zoom: zoom)
         applyCameraZoom()
     }
 
@@ -702,6 +704,8 @@ private final class LiveCameraFrames: NSObject, RTCVideoCapturerDelegate, @unche
     }
 
     func hold() { lock.withLock { gate.hold() } }
+
+    var isHeld: Bool { lock.withLock { gate.isHeld } }
 
     func apply(_ zoom: Double, to device: AVCaptureDevice, of session: AVCaptureSession) {
         lock.withLock {

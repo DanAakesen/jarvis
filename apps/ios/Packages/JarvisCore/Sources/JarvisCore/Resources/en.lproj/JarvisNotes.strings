@@ -226,6 +226,8 @@
 "voice.cameraZoomUnavailablePhoto" = "%@× is not available on this camera now. Choose another zoom to take a photo.";
 "voice.cameraSwitchFailedBack" = "The camera could not switch. The rear camera is still on.";
 "voice.cameraSwitchFailedFront" = "The camera could not switch. The front camera is still on.";
+"voice.cameraZoomStalled" = "Video is paused: the camera could not set %@×. Choose a zoom to try again, or stop the camera.";
+"voice.cameraZoomStalledPhoto" = "The camera could not set %@×. Choose a zoom to try again.";
 "voice.videoLive" = "Live";
 "voice.videoOn" = "Camera on";
 "voice.videoPaused" = "Camera paused";

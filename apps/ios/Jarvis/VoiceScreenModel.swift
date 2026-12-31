@@ -1410,11 +1410,17 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         Task { try? await client?.setCameraState(on: false) }
     }
 
+    /// The chosen zoom while the Realtime camera keeps refusing it, which holds its video.
+    var stalledCameraZoom: Double? { callModel != .live && isCameraEnabled ? cameraFraming?.stalled : nil }
+
     /// What needs saying about the Realtime camera while it is on.
     var cameraNotice: String? {
         guard callModel != .live, isCameraEnabled else { return nil }
         if let zoom = cameraFraming?.unavailable {
             return JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: zoom)
+        }
+        if let zoom = stalledCameraZoom {
+            return JarvisVoiceLocalization.string(.cameraZoomStalled, zoom: zoom)
         }
         guard cameraSwitchFailed else { return nil }
         return JarvisVoiceLocalization.string(
@@ -1450,18 +1456,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var videoFraming: CameraFraming? { callModel == .live ? live.cameraFraming : cameraFraming }
 
     /// Changes what both the preview and Jarvis see, in the running call.
-    func setVideoZoom(_ zoom: Double) {
+    func setVideoZoom(_ choice: CameraZoomChoice) {
         if callModel == .live {
-            live.setCameraZoom(zoom)
+            live.setCameraZoom(choice)
         } else if let camera {
-            camera.setZoom(zoom)
+            camera.setZoom(choice)
             cameraFraming = camera.framing
         }
     }
 
     func pinchVideo(scale: CGFloat, began: Bool) {
-        if began { videoZoomOrigin = videoFraming?.zoom ?? 1 }
-        setVideoZoom(videoZoomOrigin * Double(scale))
+        if began { videoZoomOrigin = videoFraming?.chosen ?? 1 }
+        setVideoZoom(.pinch(videoZoomOrigin * Double(scale)))
     }
 
     /// Focuses the Realtime camera at a point in its own space; a Live call's preview focuses its own.

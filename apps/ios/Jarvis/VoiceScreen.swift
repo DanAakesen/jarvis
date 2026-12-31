@@ -347,7 +347,7 @@ struct VoiceScreenView: View {
                         bottomClearance: 0, position: $previewPosition, belowActions: below, targetWidth: target,
                         onExpand: { videoExpanded = true }, onStop: stopVideo,
                         onSwitch: switchVideo, onHidePreview: hideVideoPreview,
-                        framing: model.videoFraming, onZoom: { model.setVideoZoom($0) }
+                        framing: model.videoFraming, onZoom: { model.setVideoZoom(.step($0)) }
                     )
                     .transition(videoTransition)
                 }
@@ -397,7 +397,7 @@ struct VoiceScreenView: View {
             onStop: stopVideo,
             onHidePreview: hideVideoPreview,
             framing: model.videoFraming,
-            onZoom: { model.setVideoZoom($0) },
+            onZoom: { model.setVideoZoom(.step($0)) },
             onPinch: { model.pinchVideo(scale: $0, began: $1) },
             onFocus: { videoFocus.focus(atWindowPoint: $0) }
         )
@@ -624,7 +624,18 @@ struct VoiceScreenView: View {
             )
         }
         if let cameraNotice = model.cameraNotice {
-            VoiceMessageBox(tone: .caution, text: cameraNotice)
+            // A paused camera brings its ways out with it, as the preview and its Stop can be hidden.
+            let stalled = model.stalledCameraZoom
+            VoiceMessageBox(
+                tone: .caution,
+                text: cameraNotice,
+                actionTitle: stalled == nil ? nil : LiveVoiceCopy.tryAgain,
+                actionIdentifier: "voice.camera.retry",
+                action: stalled.map { zoom in { model.setVideoZoom(.step(zoom)) } },
+                secondActionTitle: stalled == nil ? nil : LiveVoiceCopy.stopVideo,
+                secondActionIdentifier: "voice.camera.stop",
+                secondAction: stalled == nil ? nil : { stopVideo() }
+            )
         }
         if (model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden) || previewHidden {
             JarvisLabelledButton(

@@ -312,8 +312,8 @@ final class LiveVoiceCall {
         return cameraPreviewFeed?.cameraFraming
     }
 
-    func setCameraZoom(_ zoom: Double) {
-        cameraPreviewFeed?.setCameraZoom(zoom)
+    func setCameraZoom(_ choice: CameraZoomChoice) {
+        cameraPreviewFeed?.setCameraZoom(choice)
         changed()
     }
 

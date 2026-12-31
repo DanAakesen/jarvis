@@ -119,6 +119,122 @@ final class CameraFramingTests: XCTestCase {
             .unavailable)
     }
 
+    func testAZoomTheCameraKeepsRefusingPausesVideoAndSaysSoUntilItRecoversOrDanActs() {
+        let second = CameraZoomGate.stallAfter
+        var gate = CameraZoomGate()
+        gate.applied(factor: 2, at: 0)
+        // A supported choice the camera cannot be configured for, asked again with every frame.
+        gate.request(2)
+        for time in [10, 10 + second / 2, 10 + second] {
+            XCTAssertFalse(gate.admits(factor: 2, at: time))
+            gate.applied(factor: nil, at: time)
+        }
+        // Quiet while it may still be ordinary setup, then told with the zoom that was chosen.
+        XCTAssertNil(gate.stalled(at: 10 + second / 2))
+        XCTAssertEqual(gate.stalled(at: 10 + second), 2)
+        XCTAssertFalse(gate.admits(factor: 4, at: 20 + second))
+        XCTAssertTrue(CameraFraming(range: pro, zoom: 1, requested: 2, stalled: 2).isPaused)
+
+        var recovered = gate
+        recovered.applied(factor: 4, at: 30 + second)
+        XCTAssertNil(recovered.stalled(at: 40 + 2 * second))
+        XCTAssertTrue(recovered.admits(factor: 4, at: 40 + second))
+
+        var chosenAgain = gate
+        chosenAgain.request(1)
+        XCTAssertNil(chosenAgain.stalled(at: 40 + 2 * second))
+        chosenAgain.applied(factor: nil, at: 40 + 2 * second)
+        XCTAssertNil(chosenAgain.stalled(at: 41 + 2 * second))
+
+        var interrupted = gate
+        interrupted.hold()
+        XCTAssertNil(interrupted.stalled(at: 40 + 2 * second))
+    }
+
+    func testATappedZoomIsAskedForExactlyAndOnlyAPinchStaysInRange() {
+        // The 5× on screen is gone by the time the tap arrives: the camera now reaches 2×.
+        let limited = CameraZoom(minimumFactor: 1, maximumFactor: 4, multiplier: 0.5, switchOverFactors: [2])
+        XCTAssertEqual(CameraZoomChoice.step(5).zoom(in: limited, held: false), 5)
+        XCTAssertEqual(CameraZoomChoice.step(5).zoom(in: limited, held: true), 5)
+        XCTAssertEqual(CameraZoomChoice.pinch(5).zoom(in: limited, held: false), 2)
+        // A pinch never ends a pause.
+        XCTAssertNil(CameraZoomChoice.pinch(1.2).zoom(in: limited, held: true))
+        let framing = CameraFraming(range: limited, zoom: 1, requested: 5)
+        XCTAssertEqual(framing.unavailable, 5)
+        XCTAssertEqual(framing.chosen, 5)
+    }
+
+    func testAKeptPictureNeverOutlivesTheFramingItWasTakenAt() {
+        let old = Data([1])
+        var gate = CameraZoomGate(requested: 5)
+        gate.applied(factor: 10, at: 0)
+        gate.keep(old, factor: 10)
+        XCTAssertEqual(gate.picture(factor: 10), old)
+
+        // A frame finds the camera moved: the picture is gone for good, even once the framing is back.
+        var moved = gate
+        XCTAssertFalse(moved.admits(factor: 4, at: 1))
+        XCTAssertNil(moved.picture(factor: 10))
+        moved.applied(factor: 10, at: 2)
+        XCTAssertNil(moved.picture(factor: 10))
+        moved.keep(Data([2]), factor: 10)
+        XCTAssertEqual(moved.picture(factor: 10), Data([2]))
+
+        // Moved with no frame to notice it, or while the next picture was being encoded.
+        var unseen = gate
+        XCTAssertNil(unseen.picture(factor: 4))
+        XCTAssertTrue(unseen.isHeld)
+        var encoding = gate
+        encoding.keep(Data([2]), factor: 4)
+        XCTAssertNil(encoding.picture(factor: 10))
+
+        for hold in [
+            { (gate: inout CameraZoomGate) in gate.hold() },
+            { gate in gate.request(2) },
+            { gate in gate.applied(factor: nil, at: 3) },
+        ] {
+            var held = gate
+            hold(&held)
+            XCTAssertNil(held.picture(factor: 10))
+        }
+        var stopped = gate
+        XCTAssertNil(stopped.picture(factor: nil))
+        XCTAssertNil(stopped.picture(factor: 10))
+    }
+
+    func testTheRepeatedCameraFrameStopsWhileHeldAndResumesWithAFreshOne() async {
+        final class Camera: @unchecked Sendable {
+            var gate = CameraZoomGate()
+            var factor = 10.0
+            var ticks = 0
+            var posted: [Data] = []
+        }
+        let camera = Camera()
+        camera.gate.applied(factor: 10, at: 0)
+        camera.gate.keep(Data([1]), factor: 10)
+        _ = await LiveFrameStreamer(
+            source: .camera,
+            capture: { camera.gate.picture(factor: camera.factor) },
+            post: {
+                camera.posted.append($0)
+                return .accepted
+            },
+            sleep: { _ in
+                camera.ticks += 1
+                switch camera.ticks {
+                case 2: camera.factor = 4
+                case 4:
+                    camera.factor = 10
+                    camera.gate.applied(factor: 10, at: 1)
+                case 6: camera.gate.keep(Data([2]), factor: 10)
+                case 8: throw CancellationError()
+                default: break
+                }
+            }
+        ).run()
+        XCTAssertEqual(camera.posted, [Data([1]), Data([1]), Data([2]), Data([2])])
+    }
+
     func testAnInterruptionOrACameraThatMovedHoldsFramesUntilApplyingAgain() {
         var gate = CameraZoomGate(requested: 5)
         gate.applied(factor: 10, at: 0)

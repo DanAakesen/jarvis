@@ -17,6 +17,7 @@ public enum JarvisVoiceLocalizationKey: String, CaseIterable, Sendable {
     case cameraRetake, cameraUsePhoto, cameraCancel, cameraSwitch, cameraLight, cameraFocus
     case cameraFlash, cameraFlashAuto, cameraFlashOn, cameraFlashOff, cameraZoom, cameraLensZoom, cameraCropZoom
     case cameraZoomUnavailable, cameraZoomUnavailablePhoto, cameraSwitchFailedBack, cameraSwitchFailedFront
+    case cameraZoomStalled, cameraZoomStalledPhoto
     case videoLive, videoOn, videoPaused, videoSmaller, videoExpand, videoStop, videoPreview
     case videoMoveTopLeft, videoMoveTopRight, videoMoveBottomLeft, videoMoveBottomRight
     case videoNotAllowedBody, videoUnavailableBody

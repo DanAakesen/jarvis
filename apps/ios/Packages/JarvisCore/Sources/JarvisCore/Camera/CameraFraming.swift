@@ -87,18 +87,44 @@ public struct CameraZoom: Equatable, Sendable {
     }
 }
 
+/// A change of zoom Dan asks for.
+public enum CameraZoomChoice: Equatable, Sendable {
+    /// A tapped choice is asked for exactly: a camera that cannot frame it shares nothing rather than something else.
+    case step(Double)
+    /// A pinch moves within what the camera offers now. While video is held only a tap replaces the choice.
+    case pinch(Double)
+
+    /// The zoom to ask the camera for, or nil to leave the choice as it is.
+    public func zoom(in range: CameraZoom, held: Bool) -> Double? {
+        switch self {
+        case let .step(zoom): zoom
+        case let .pinch(zoom): held ? nil : range.clamped(zoom)
+        }
+    }
+}
+
 /// The zoom choices of the running camera and what it frames now.
 public struct CameraFraming: Equatable, Sendable {
     public let range: CameraZoom
     public let zoom: Double
+    /// What was chosen, which a pinch starts from.
+    public let chosen: Double
     /// The chosen zoom when this camera cannot frame it now: nothing is shared until it can again, or Dan chooses another.
     public let unavailable: Double?
+    /// The chosen zoom when configuring the camera for it keeps failing: video is paused until it takes, Dan chooses
+    /// again or the camera stops.
+    public let stalled: Double?
 
-    public init(range: CameraZoom, zoom: Double, requested: Double? = nil) {
+    public init(range: CameraZoom, zoom: Double, requested: Double? = nil, stalled: Double? = nil) {
         self.range = range
         self.zoom = zoom
+        chosen = requested ?? zoom
         unavailable = requested.flatMap { range.offers($0) ? nil : $0 }
+        self.stalled = unavailable == nil ? stalled : nil
     }
+
+    /// Nothing from the camera is shared or photographed.
+    public var isPaused: Bool { unavailable != nil || stalled != nil }
 }
 
 /// The camera side and zoom in use. A switch takes effect only once the other camera is running, so one that fails
@@ -158,16 +184,24 @@ public enum VoiceVideoMode: Equatable, Sendable {
 
 /// Which frames of a running camera may be sent, so nothing wider than the chosen framing leaves the phone. Frames are
 /// held from the moment a zoom is asked for, the capture is interrupted or the camera changes, until that zoom has been
-/// applied. Then only frames captured afterwards, while the camera still frames it, are let through.
+/// applied. Then only frames captured afterwards, while the camera still frames it, are let through. A picture kept for
+/// sending later goes with any of those holds.
 public struct CameraZoomGate: Equatable, Sendable {
     private struct Opening: Equatable, Sendable {
         let factor: Double
         let time: Int64
     }
 
+    /// How long configuring may fail before the pause is worth telling; ordinary setup is done well within it.
+    static let stallAfter: Int64 = 1_000_000_000
+
     /// What was chosen. What the camera reports never replaces it.
     public private(set) var requested: Double
-    private var opening: Opening?
+    private var opening: Opening? {
+        didSet { kept = nil }
+    }
+    private var kept: Data?
+    private var failingSince: Int64?
 
     public init(requested: Double = 1) {
         self.requested = requested
@@ -180,14 +214,23 @@ public struct CameraZoomGate: Equatable, Sendable {
         hold()
     }
 
+    /// Something new is about to happen to the camera, so earlier refusals say nothing about it.
     public mutating func hold() {
         opening = nil
+        failingSince = nil
     }
 
     /// The outcome of applying the request: the device factor the camera now holds, or nil when it could not be
     /// configured, and the capture clock's time then.
     public mutating func applied(factor: Double?, at time: Int64) {
         opening = factor.map { Opening(factor: $0, time: time) }
+        failingSince = factor == nil ? failingSince ?? time : nil
+    }
+
+    /// The chosen zoom when the camera has refused it for long enough that the pause should be told.
+    public func stalled(at time: Int64) -> Double? {
+        guard let failingSince, time - failingSince >= Self.stallAfter else { return nil }
+        return requested
     }
 
     /// Whether the camera frames what was applied.
@@ -195,11 +238,34 @@ public struct CameraZoomGate: Equatable, Sendable {
         opening.map { abs($0.factor - factor) < 0.01 } ?? false
     }
 
+    /// Keeps the picture of an admitted frame, unless the camera moved while it was being encoded.
+    public mutating func keep(_ picture: Data, factor: Double) {
+        guard holds(factor: factor) else {
+            opening = nil
+            return
+        }
+        kept = picture
+    }
+
+    /// The kept picture while the camera still frames what it was taken at; nil `factor` means it is not capturing.
+    /// Once dropped, only a newly kept one is given out.
+    public mutating func picture(factor: Double?) -> Data? {
+        guard let factor else {
+            kept = nil
+            return nil
+        }
+        guard holds(factor: factor) else {
+            opening = nil
+            return nil
+        }
+        return kept
+    }
+
     /// Whether a frame captured at `time`, while the camera frames `factor`, may be sent. A camera that moved since is
     /// held until the request is applied again.
     public mutating func admits(factor: Double, at time: Int64) -> Bool {
         guard holds(factor: factor), let opening else {
-            hold()
+            self.opening = nil
             return false
         }
         // A frame from before the zoom was applied can still be on its way, showing the earlier framing.
@@ -278,9 +344,12 @@ public enum CameraDevice {
             switchOverFactors: device.virtualDeviceSwitchOverVideoZoomFactors.map(\.doubleValue))
     }
 
-    public static func framing(of device: AVCaptureDevice, requested: Double? = nil) -> CameraFraming {
+    public static func framing(
+        of device: AVCaptureDevice, requested: Double? = nil, stalled: Double? = nil
+    ) -> CameraFraming {
         let range = range(of: device)
-        return CameraFraming(range: range, zoom: range.zoom(forFactor: device.videoZoomFactor), requested: requested)
+        return CameraFraming(
+            range: range, zoom: range.zoom(forFactor: device.videoZoomFactor), requested: requested, stalled: stalled)
     }
 
     /// Frames at `zoom`. The factor the camera now holds, or nil when the camera cannot frame it or could not be

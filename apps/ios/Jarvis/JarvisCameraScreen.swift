@@ -288,7 +288,7 @@ final class JarvisCameraModel: ObservableObject {
     func selectZoom(_ zoom: Double) {
         guard let capture, phase == .live, !isShooting else { return }
         switchFailed = false
-        capture.setZoom(zoom)
+        capture.setZoom(.step(zoom))
         framing = capture.framing
     }
 
@@ -296,6 +296,9 @@ final class JarvisCameraModel: ObservableObject {
     var notice: String? {
         if let zoom = framing?.unavailable {
             return JarvisVoiceLocalization.string(.cameraZoomUnavailablePhoto, zoom: zoom)
+        }
+        if let zoom = framing?.stalled {
+            return JarvisVoiceLocalization.string(.cameraZoomStalledPhoto, zoom: zoom)
         }
         guard switchFailed else { return nil }
         return JarvisVoiceLocalization.string(position == .back ? .cameraSwitchFailedBack : .cameraSwitchFailedFront)
@@ -313,9 +316,9 @@ final class JarvisCameraModel: ObservableObject {
     }
 
     func zoom(scale: CGFloat, began: Bool) {
-        guard let capture, let current = capture.framing?.zoom else { return }
+        guard let capture, let current = capture.framing?.chosen else { return }
         if began { zoomOrigin = current }
-        capture.setZoom(zoomOrigin * Double(scale))
+        capture.setZoom(.pinch(zoomOrigin * Double(scale)))
         framing = capture.framing
     }
 
@@ -661,7 +664,7 @@ struct JarvisCameraScreen: View {
             JarvisCameraShutter(
                 title: JarvisVoiceLocalization.string(.takePhoto),
                 identifier: "camera.shutter",
-                isEnabled: model.phase == .live && !model.isInterrupted && model.framing?.unavailable == nil
+                isEnabled: model.phase == .live && !model.isInterrupted && model.framing?.isPaused != true
             ) { Task { await model.shoot() } }
             HStack {
                 Spacer(minLength: 0)

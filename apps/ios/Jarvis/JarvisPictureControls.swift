@@ -288,8 +288,8 @@ struct JarvisZoomSelector: View {
     }
 
     private var segments: some View {
-        // With the chosen zoom unavailable none is selected, so tapping any of them is a new choice.
-        let selected = framing.unavailable == nil ? framing.range.selectedStep(at: framing.zoom) : nil
+        // While video is paused none is selected, so tapping any of them asks the camera again.
+        let selected = framing.isPaused ? nil : framing.range.selectedStep(at: framing.zoom)
         return JarvisLensSegments(
             items: framing.range.steps.map { step in
                 let shown = step == selected ? framing.zoom : step.zoom
@@ -312,19 +312,19 @@ private func jarvisZoomSpoken(_ zoom: Double, isLens: Bool) -> String {
     JarvisVoiceLocalization.string(isLens ? .cameraLensZoom : .cameraCropZoom, zoom: zoom)
 }
 
-/// The zoom of the small video preview: the current ×, and a tap moves to the next choice. With the chosen zoom
-/// unavailable it warns instead, and a tap takes the tightest one there is.
+/// The zoom of the small video preview: the current ×, and a tap moves to the next choice. While video is paused it
+/// warns instead: a tap asks again for a zoom the camera refused, or takes the tightest one when the chosen one is gone.
 struct JarvisVideoZoomButton: View {
     let framing: CameraFraming
     let onSelect: (Double) -> Void
 
     var body: some View {
         Button {
-            let next = framing.unavailable == nil ? framing.range.step(after: framing.zoom) : framing.range.steps.last
-            if let next { onSelect(next.zoom) }
+            let step = framing.unavailable == nil ? framing.range.step(after: framing.zoom) : framing.range.steps.last
+            if let next = framing.stalled ?? step?.zoom { onSelect(next) }
         } label: {
             Group {
-                if framing.unavailable == nil {
+                if !framing.isPaused {
                     Text(CameraZoom.label(framing.zoom) + "×")
                 } else {
                     JarvisIcon(systemName: "exclamationmark.triangle")
@@ -342,6 +342,7 @@ struct JarvisVideoZoomButton: View {
         .accessibilityLabel(JarvisVoiceLocalization.string(.cameraZoom))
         .accessibilityValue(
             framing.unavailable.map { JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: $0) }
+                ?? framing.stalled.map { JarvisVoiceLocalization.string(.cameraZoomStalled, zoom: $0) }
                 ?? jarvisZoomSpoken(framing.zoom, isLens: framing.range.isLensFraming(framing.zoom)))
         .accessibilityIdentifier("voice.video.zoom")
     }

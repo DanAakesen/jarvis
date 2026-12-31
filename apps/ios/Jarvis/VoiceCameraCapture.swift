@@ -22,7 +22,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     private let output = AVCaptureVideoDataOutput()
     private let stillPhotoOutput = AVCapturePhotoOutput()
     private let lock = NSLock()
-    private var latestJPEG: Data?
     private var photoContinuation: CheckedContinuation<Data, any Error>?
     private var lastCapturedAt: CFTimeInterval = 0
 
@@ -100,28 +99,29 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
     var framing: CameraFraming? { queue.sync { currentFraming } }
 
     private var currentFraming: CameraFraming? {
-        device.map { CameraDevice.framing(of: $0, requested: gate.requested) }
+        device.map {
+            CameraDevice.framing(
+                of: $0, requested: gate.requested, stalled: gate.stalled(at: CameraDevice.now(of: session)))
+        }
     }
 
     /// False only when no camera could be opened or put back, so nothing is captured at all.
     var hasInput: Bool { queue.sync { device != nil } }
 
-    /// Posted on the main queue, with the capture as object, when the framing changes without Dan's own choice.
+    /// Posted on the main queue, with the capture as object, when the framing or a pause in it changes.
     static let framingDidChange = Notification.Name("JarvisCameraFramingDidChange")
 
     // Read and changed on the camera queue only.
     private var gate = CameraZoomGate()
     private var reportedFraming: CameraFraming?
 
-    func setZoom(_ zoom: Double) {
+    func setZoom(_ choice: CameraZoomChoice) {
         queue.sync {
-            guard let device else { return }
-            // A choice is one the camera offers now; what it can frame later never rewrites it.
-            let chosen = CameraDevice.range(of: device).clamped(zoom)
-            gate.request(chosen)
-            Self.remember(position: position, zoom: chosen)
+            guard let device,
+                  let zoom = choice.zoom(in: CameraDevice.range(of: device), held: gate.isHeld) else { return }
+            gate.request(zoom)
+            Self.remember(position: position, zoom: zoom)
             applyZoom()
-            discardFrame()
         }
     }
 
@@ -137,11 +137,13 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         guard let device else { return }
         let factor = CameraDevice.setZoom(gate.requested, on: device)
         // Before the session runs, no earlier frame can be on its way.
-        gate.applied(factor: factor, at: session.isRunning ? CameraDevice.now(of: session) : 0)
+        gate.applied(factor: factor, at: factor == nil || session.isRunning ? CameraDevice.now(of: session) : 0)
+        // The next admitted frame is kept at once.
+        lastCapturedAt = 0
+        reportFraming()
     }
 
-    private func reapplyZoom() {
-        applyZoom()
+    private func reportFraming() {
         let framing = currentFraming
         guard framing != reportedFraming else { return }
         reportedFraming = framing
@@ -163,23 +165,15 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
-    /// On the camera queue: the kept frame shows the earlier framing, so the next one is taken at once.
-    private func discardFrame() {
-        lastCapturedAt = 0
-        lock.lock()
-        latestJPEG = nil
-        lock.unlock()
-    }
-
     private func observeInterruptions() {
         let center = NotificationCenter.default
         let report: @Sendable (Bool) -> Void = { [weak self] interrupted in
             self?.queue.async {
                 if interrupted {
                     self?.gate.hold()
-                    self?.discardFrame()
+                    self?.reportFraming()
                 } else {
-                    self?.reapplyZoom()
+                    self?.applyZoom()
                 }
             }
             self?.onInterruption?(interrupted)
@@ -255,7 +249,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                 // Putting the camera back can reset its zoom.
                 gate.hold()
                 applyZoom()
-                discardFrame()
                 result = .failure(VoiceCameraError.unavailable)
                 return
             }
@@ -270,7 +263,6 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             Self.remember(position: newPosition, zoom: 1)
             applyZoom()
             CameraDevice.resetFocus(input.device)
-            discardFrame()
         }
         try result.get()
     }
@@ -287,8 +279,8 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
             if session.isRunning { session.stopRunning() }
             session.inputs.forEach { session.removeInput($0) }
             session.outputs.forEach { session.removeOutput($0) }
+            self.gate.hold()
             self.lock.lock()
-            self.latestJPEG = nil
             let continuation = self.photoContinuation
             self.photoContinuation = nil
             self.lock.unlock()
@@ -296,10 +288,12 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         }
     }
 
+    /// The latest picture at the chosen framing; nil while video is paused and until a new frame is kept.
     func latestFrame() -> Data? {
-        lock.lock()
-        defer { lock.unlock() }
-        return latestJPEG
+        queue.sync {
+            let isCapturing = session.isRunning && !session.isInterrupted
+            return gate.picture(factor: isCapturing ? device?.videoZoomFactor : nil)
+        }
     }
 
     func captureStillPhoto() async throws -> Data {
@@ -310,7 +304,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
                     return
                 }
                 // A photo is only taken at the chosen framing, never at a wider one.
-                if !self.framesChosenZoom { self.reapplyZoom() }
+                if !self.framesChosenZoom { self.applyZoom() }
                 guard self.framesChosenZoom else {
                     continuation.resume(throwing: VoiceCameraError.unavailable)
                     return
@@ -359,7 +353,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
         guard let device else { return }
         let time = CameraDevice.nanoseconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         guard gate.admits(factor: device.videoZoomFactor, at: time) else {
-            if gate.isHeld { reapplyZoom() }
+            if gate.isHeld { applyZoom() }
             return
         }
         guard CACurrentMediaTime() - lastCapturedAt >= VoiceScreenShareContract.frameInterval,
@@ -385,9 +379,7 @@ final class VoiceCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDe
               jpeg.count <= VoiceScreenShareContract.maximumFrameBytes else {
             return
         }
-        lock.lock()
-        latestJPEG = jpeg
-        lock.unlock()
+        gate.keep(jpeg, factor: device.videoZoomFactor)
     }
 }
 
