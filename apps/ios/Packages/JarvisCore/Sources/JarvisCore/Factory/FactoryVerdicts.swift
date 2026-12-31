@@ -167,10 +167,14 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     public let issue: Int
     public let request: FactoryVerdictRequest
     public internal(set) var phase: Phase
-    /// The first request for this test that was sent without a certain answer: it may still be saved.
+    /// The oldest request for this test sent without a certain answer: it may still be saved.
     public internal(set) var unanswered: FactoryVerdictRequest?
     /// When the report he answered from was built. An older one says nothing about this answer.
     public internal(set) var seenAt: String?
+    /// Requests sent since, also without a certain answer.
+    public internal(set) var alsoUnanswered: [FactoryVerdictRequest]?
+    /// An answer the service saved for this test while this one still waited, so this one gives way to it.
+    public internal(set) var savedInstead: FactoryVerdictRequest?
 
     public var id: String { request.requestId }
     public var projectID: String { request.project }
@@ -178,14 +182,27 @@ public struct FactoryVerdictEntry: Codable, Equatable, Identifiable, Sendable {
     /// While it waits, sends or is saved, the test is off the list.
     public var hidesTest: Bool { phase == .holding || phase == .sending || phase == .saved }
 
+    /// Every request for this test that may still be saved, oldest first.
+    var inDoubt: [FactoryVerdictRequest] {
+        get { (unanswered.map { [$0] } ?? []) + (alsoUnanswered ?? []) }
+        set {
+            unanswered = newValue.first
+            alsoUnanswered = newValue.count > 1 ? Array(newValue.dropFirst()) : nil
+        }
+    }
+
+    func isSameTest(as other: Self) -> Bool {
+        projectID == other.projectID && issue == other.issue && request.revision == other.request.revision
+    }
+
     /// The last reply was lost, so asking again with the same request finds out; the server saves it once.
-    var isRecoverable: Bool { phase == .unconfirmed || (phase == .unavailable && unanswered == request) }
+    var isRecoverable: Bool { phase == .unconfirmed || (phase == .unavailable && inDoubt.contains(request)) }
 
     public var draft: FactoryFailureDraft? { request.draft }
 
-    /// The failed answers sent for this test, newest first: what he wrote.
+    /// The failed answers sent for this test, this one first: what he wrote.
     var sentWords: [FactoryVerdictRequest] {
-        [request, unanswered].compactMap { $0 }.filter { $0.verdict == .failed }
+        ([request] + inDoubt.filter { $0.requestId != id }).filter { $0.verdict == .failed }
     }
 
     /// The latest failed answer sent for this test.
@@ -317,6 +334,15 @@ public final class FactoryVerdictStore {
     static let noticeLife: Duration = .seconds(4)
     private static let progressID = UUID()
 
+    /// Something to tell about an answer.
+    private struct Message {
+        let text: String
+        var isProblem = false
+        /// The "project#issue" it is about, and whether it holds only while that may still be saved.
+        var about: String?
+        var isDoubt = false
+    }
+
     public private(set) var entries: [FactoryVerdictEntry]
     public private(set) var notice: FactoryVerdictNotice?
     /// The server answered or an answer is in doubt, so the project is read again, at or after `since`. `reached` is
@@ -336,7 +362,9 @@ public final class FactoryVerdictStore {
     /// The entry each waiting answer took the place of, for Undo.
     @ObservationIgnored private var replaced: [String: FactoryVerdictEntry] = [:]
     /// What happened while a newer verdict's Undo was up.
-    @ObservationIgnored private var covered: (text: String, isProblem: Bool)?
+    @ObservationIgnored private var covered: Message?
+    /// What the notice on screen says, when it is not an Undo.
+    @ObservationIgnored private var shown: Message?
     @ObservationIgnored private let storage: any FactoryVerdictStorage
     @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private var sender: (any FactoryVerdictSending)?
@@ -355,9 +383,15 @@ public final class FactoryVerdictStore {
         entries = storage.load().map { entry in
             var entry = entry
             if entry.phase == .holding { entry.phase = .sending }
-            // An earlier build could keep a refused request as possibly saved, and then send it again.
+            // An earlier build kept one request as possibly saved, at times a refused one and not the answer's own.
             if entry.phase == .stale, entry.unanswered?.requestId == entry.id { entry.unanswered = nil }
+            if entry.phase == .unconfirmed, !entry.inDoubt.contains(entry.request) {
+                entry.inDoubt.append(entry.request)
+            }
             return entry
+        }
+        for index in entries.indices {
+            if entries[index].phase == .sending, let saved = entries[index].savedInstead { giveWay(index, to: saved) }
         }
     }
 
@@ -408,6 +442,7 @@ public final class FactoryVerdictStore {
         concluded = [:]
         replaced = [:]
         covered = nil
+        shown = nil
         notice = nil
         persist()
     }
@@ -481,9 +516,9 @@ public final class FactoryVerdictStore {
         if let previous, previous.hidesTest, previous.request.revision == revision { return false }
         var request = FactoryVerdictRequest(
             project: project, revision: revision, requestID: requestID, verdict: verdict, draft: draft)
-        let unanswered = previous?.unanswered.flatMap { $0.revision == revision ? $0 : nil }
+        let doubts = previous?.inDoubt.filter { $0.revision == revision } ?? []
         // The same answer after a lost reply is the same request, so the server saves it once.
-        let earlier = [unanswered, previous.flatMap { $0.phase == .stale ? nil : $0.request }].compactMap { $0 }
+        let earlier = doubts + [previous.flatMap { $0.phase == .stale ? nil : $0.request }].compactMap { $0 }
         if let same = earlier.first(where: { $0.isSameAnswer(as: request) }) { request = same }
         guard request.isValid else { return false }
         flush()
@@ -492,16 +527,19 @@ public final class FactoryVerdictStore {
         entries.removeAll { $0.projectID == project && $0.issue == item.issue.number && $0.phase != .kept }
         settled.removeAll { $0.project == project && $0.issue == item.issue.number }
         if let previous, previous.id != request.requestId { checking.remove(previous.id) }
-        entries.append(.init(
-            issue: item.issue.number, request: request, phase: .holding, unanswered: unanswered, seenAt: reportedAt))
+        var waiting = FactoryVerdictEntry(
+            issue: item.issue.number, request: request, phase: .holding, seenAt: reportedAt)
+        waiting.inDoubt = doubts
+        entries.append(waiting)
         replaced[request.requestId] = previous
         // An approval keeps what he wrote for a failed one of this test, in case it does not go through.
         let key = Self.key(project, item.issue.number)
-        let written = previous.flatMap { $0.request.revision == revision ? $0.draft : nil } ?? unanswered?.draft
+        let written = previous.flatMap { $0.request.revision == revision ? $0.draft : nil }
+            ?? doubts.compactMap(\.draft).first
         drafts[key] = verdict == .failed ? nil : drafts[key] ?? written
         persist()
         let id = request.requestId
-        if let current = notice, current.undoID == nil { covered = (current.text, false) }
+        if let current = notice, current.undoID == nil { covered = shown ?? Message(text: current.text) }
         let number = item.issue.number
         notice = FactoryVerdictNotice(
             verdict == .approved ? "Approving #\(number)" : "Sending back #\(number)", undoID: id)
@@ -523,33 +561,79 @@ public final class FactoryVerdictStore {
     public func undo(_ id: String) -> Bool {
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .holding }) else { return false }
         holds.removeValue(forKey: id)?.cancel()
-        let entry = entries.remove(at: index)
-        if let draft = entry.draft { drafts[Self.key(entry.projectID, entry.issue)] = draft }
-        if var before = replaced.removeValue(forKey: id), ![.holding, .sending, .saved].contains(before.phase) {
-            // As it stood, with what the service has said since, so Undo never sends a closed request. Only its own
-            // copy of the words goes: words an earlier answer holds stay where he can see them.
-            entries.removeAll { $0.phase == .kept && $0.id == before.id }
-            if let answer = concluded[before.id] { before.phase = answer }
-            if let asked = before.unanswered, before.phase == .saved || concluded[asked.requestId] != nil {
-                before.unanswered = nil
-            }
-            // Its check may still be out, and the reply is for this answer again.
-            if sends[before.id] != nil { checking.insert(before.id) }
-            entries.append(before)
+        let waiting = entries[index]
+        let about = Self.key(waiting.projectID, waiting.issue)
+        if let draft = waiting.draft { drafts[about] = draft }
+        let before = replaced.removeValue(forKey: id)
+        if let saved = waiting.savedInstead {
+            // The test already has a saved answer, so there is nothing to go back to.
+            giveWay(index, to: saved)
+        } else {
+            entries.remove(at: index)
+            if let before, ![.holding, .sending, .saved].contains(before.phase) { restore(before) }
+        }
+        // What the Undo covered about this issue may be old news, so it says where the answer stands now.
+        if covered?.about == about { covered = nil }
+        if let current = entry(project: waiting.projectID, issue: waiting.issue), current.isSameTest(as: waiting),
+           let news = news(of: current), news.isProblem || covered?.isProblem != true {
+            covered = news
         }
         clearUndo(id)
         persist()
         return true
     }
 
+    /// The answer as it stood before Undo's one, less what the service has closed since.
+    private func restore(_ before: FactoryVerdictEntry) {
+        var before = before
+        // Only its own copy of the words goes: words an earlier answer holds stay where he can see them.
+        entries.removeAll { $0.phase == .kept && $0.id == before.id }
+        before.inDoubt.removeAll { concluded[$0.requestId] != nil }
+        if let answer = concluded[before.id] { before.phase = answer }
+        // Its check may still be out, and the reply is for this answer again.
+        if sends[before.id] != nil { checking.insert(before.id) }
+        entries.append(before)
+    }
+
     public func commit(_ id: String) {
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase == .holding }) else { return }
         holds.removeValue(forKey: id)?.cancel()
         replaced[id] = nil
-        entries[index].phase = .sending
+        if let saved = entries[index].savedInstead {
+            giveWay(index, to: saved)
+        } else {
+            entries[index].phase = .sending
+        }
         clearUndo(id)
         persist()
         send(id)
+    }
+
+    /// The saved answer takes the place of another one for its test, which is not sent. Its words stay.
+    private func giveWay(_ index: Int, to saved: FactoryVerdictRequest) {
+        let other = entries[index]
+        entries[index] = .init(issue: other.issue, request: saved, phase: .saved, seenAt: other.seenAt)
+        protect(other, replacedBy: saved)
+        holds.removeValue(forKey: other.id)?.cancel()
+        checking.remove(other.id)
+    }
+
+    /// A receipt for an answer he has since replaced: the service has it, so it is the answer for its test.
+    private func accept(_ sent: FactoryVerdictEntry) {
+        guard let index = entries.lastIndex(where: {
+            $0.projectID == sent.projectID && $0.issue == sent.issue && $0.phase != .kept
+        }) else {
+            entries.append(.init(issue: sent.issue, request: sent.request, phase: .saved, seenAt: sent.seenAt))
+            return
+        }
+        // A newer test of the same work keeps its own answer.
+        guard entries[index].isSameTest(as: sent), entries[index].phase != .saved else { return }
+        if entries[index].phase == .holding {
+            // The waiting choice keeps its Undo and gives way when it would be sent.
+            entries[index].savedInstead = sent.request
+        } else {
+            giveWay(index, to: sent.request)
+        }
     }
 
     /// Leaving the Factory or the app sends what still waits.
@@ -611,6 +695,7 @@ public final class FactoryVerdictStore {
                 }
             }
         }
+        dropFalseWarning()
         if entries != before || settled != settledBefore { persist() }
     }
 
@@ -669,8 +754,8 @@ public final class FactoryVerdictStore {
         }) else { return }
         let entry = entries[index]
         // Marked before it leaves, so a restart mid-flight still knows it may be saved.
-        let earlier = entry.unanswered
-        entries[index].unanswered = earlier ?? entry.request
+        let wasInDoubt = entry.inDoubt.contains(entry.request)
+        if !wasInDoubt { entries[index].inDoubt.append(entry.request) }
         persist()
         let generation = generation
         let sentAt = Date()
@@ -691,12 +776,12 @@ public final class FactoryVerdictStore {
             } catch {
                 phase = .unconfirmed
             }
-            self?.finish(entry, phase, earlier: earlier, sentAt: sentAt, generation: generation)
+            self?.finish(entry, phase, wasInDoubt: wasInDoubt, sentAt: sentAt, generation: generation)
         }
     }
 
     private func finish(
-        _ sent: FactoryVerdictEntry, _ phase: FactoryVerdictEntry.Phase, earlier: FactoryVerdictRequest?, sentAt: Date,
+        _ sent: FactoryVerdictEntry, _ phase: FactoryVerdictEntry.Phase, wasInDoubt: Bool, sentAt: Date,
         generation: Int
     ) {
         guard generation == self.generation else { return }
@@ -707,12 +792,14 @@ public final class FactoryVerdictStore {
         // A receipt or a `409` is the last word on a request, also after Dan has chosen again or taken that back.
         let isFinal = phase == .saved || phase == .stale
         if isFinal { conclude(sent, phase) }
-        let earlier = earlier.flatMap { concluded[$0.requestId] == nil ? $0 : nil }
-        let savedText = "Saved: #\(sent.issue) \(sent.request.verdict == .approved ? "approved" : "sent back")"
         guard let index = entries.firstIndex(where: { $0.id == id && $0.phase != .kept }) else {
-            // Saved although he has chosen again since, so he is told.
             if phase == .saved {
-                show(savedText)
+                accept(sent)
+                persist()
+                // Saved although he has chosen again since, so he is told.
+                var saved = sent
+                saved.phase = .saved
+                if let news = news(of: saved) { show(news) }
                 onAnswer?(sent.projectID, sentAt, true)
             }
             return
@@ -734,15 +821,16 @@ public final class FactoryVerdictStore {
         default: return
         }
         entries[index].phase = phase
-        // Any other answer is certain that this attempt saved nothing; it says nothing about an earlier one.
+        // These are certain that this attempt saved nothing; an earlier attempt of the request may still have.
+        if !wasInDoubt && [.unavailable, .refused, .noAccess].contains(phase) {
+            entries[index].inDoubt.removeAll { $0.requestId == id }
+        }
         if phase == .saved {
             // This receipt proves nothing about words sent before under another answer.
-            if let displaced = entries[index].unanswered, !displaced.isSameAnswer(as: entries[index].request) {
-                protect(displaced, issue: entries[index].issue)
+            for other in entries[index].inDoubt where !other.isSameAnswer(as: entries[index].request) {
+                protect(other, issue: entries[index].issue)
             }
-            entries[index].unanswered = nil
-        } else if phase != .unconfirmed {
-            entries[index].unanswered = earlier
+            entries[index].inDoubt = []
         }
         let entry = entries[index]
         persist()
@@ -753,19 +841,14 @@ public final class FactoryVerdictStore {
         }
         // Still unknown after asking again: the row already says so.
         if wasCheck && (phase == .unconfirmed || phase == .unavailable) { return }
-        if phase == .saved {
-            show(savedText)
-            onAnswer?(entry.projectID, sentAt, true)
-        } else if phase == .stale {
-            show("#\(entry.issue) changed or already answered. Check it again.", isProblem: true)
-            onAnswer?(entry.projectID, Date(), true)
-        } else if entry.mayStillSave {
-            show("#\(entry.issue) not confirmed. It may still go through.", isProblem: true)
-            onAnswer?(entry.projectID, Date(), false)
+        let about = Self.key(entry.projectID, entry.issue)
+        if let news = news(of: entry) {
+            show(news)
+            onAnswer?(entry.projectID, phase == .saved ? sentAt : Date(), isFinal)
         } else if phase == .unavailable {
-            show("Jarvis is unavailable. #\(entry.issue) not saved.", isProblem: true)
+            show("Jarvis is unavailable. #\(entry.issue) not saved.", isProblem: true, about: about)
         } else {
-            show("#\(entry.issue) not saved. It\u{2019}s back in your list.", isProblem: true)
+            show("#\(entry.issue) not saved. It\u{2019}s back in your list.", isProblem: true, about: about)
         }
     }
 
@@ -773,17 +856,40 @@ public final class FactoryVerdictStore {
     /// proves its words arrived.
     private func conclude(_ sent: FactoryVerdictEntry, _ answer: FactoryVerdictEntry.Phase) {
         concluded[sent.id] = answer
-        for index in entries.indices where entries[index].unanswered?.requestId == sent.id {
-            // A later answer stays in doubt only if it was sent itself and has no certain reply.
-            let inDoubt = entries[index].id != sent.id && [.sending, .unconfirmed].contains(entries[index].phase)
-            entries[index].unanswered = inDoubt ? entries[index].request : nil
-        }
+        for index in entries.indices { entries[index].inDoubt.removeAll { $0.requestId == sent.id } }
         if answer == .saved {
-            entries.removeAll {
-                $0.phase == .kept && $0.projectID == sent.projectID && $0.issue == sent.issue && $0.draft == sent.draft
-            }
+            entries.removeAll { $0.phase == .kept && $0.isSameTest(as: sent) && $0.draft == sent.draft }
         }
+        dropFalseWarning()
         persist()
+    }
+
+    private func dropFalseWarning() {
+        if let shown, notice?.undoID == nil, !isStillTrue(shown) { notice = nil }
+    }
+
+    /// Where an answer stands, when that is something to tell him.
+    private func news(of entry: FactoryVerdictEntry) -> Message? {
+        let about = Self.key(entry.projectID, entry.issue)
+        switch entry.phase {
+        case .saved:
+            let answer = entry.request.verdict == .approved ? "approved" : "sent back"
+            return Message(text: "Saved: #\(entry.issue) \(answer)", about: about)
+        case .stale:
+            return Message(
+                text: "#\(entry.issue) changed or already answered. Check it again.", isProblem: true, about: about)
+        default:
+            guard entry.mayStillSave else { return nil }
+            return Message(
+                text: "#\(entry.issue) not confirmed. It may still go through.", isProblem: true, about: about,
+                isDoubt: true)
+        }
+    }
+
+    private func isStillTrue(_ message: Message) -> Bool {
+        !message.isDoubt || entries.contains {
+            $0.phase != .kept && Self.key($0.projectID, $0.issue) == message.about && $0.mayStillSave
+        }
     }
 
     /// The waiting answer under a new request, with its own five seconds of Undo.
@@ -793,8 +899,10 @@ public final class FactoryVerdictStore {
             project: old.projectID, revision: old.request.revision, requestID: UUID(), verdict: old.request.verdict,
             draft: old.draft)
         holds.removeValue(forKey: old.id)?.cancel()
-        entries[index] = .init(
-            issue: old.issue, request: request, phase: .holding, unanswered: old.unanswered, seenAt: old.seenAt)
+        var renewed = FactoryVerdictEntry(issue: old.issue, request: request, phase: .holding, seenAt: old.seenAt)
+        renewed.inDoubt = old.inDoubt
+        renewed.savedInstead = old.savedInstead
+        entries[index] = renewed
         replaced[request.requestId] = replaced.removeValue(forKey: old.id)
         if let current = notice, current.undoID == old.id {
             notice = FactoryVerdictNotice(current.text, undoID: request.requestId)
@@ -803,14 +911,21 @@ public final class FactoryVerdictStore {
         startHold(request.requestId)
     }
 
+    private func show(
+        _ text: String, isProblem: Bool = false, about: String? = nil, replacingUndo: String? = nil
+    ) {
+        show(Message(text: text, isProblem: isProblem, about: about), replacingUndo: replacingUndo)
+    }
+
     /// A newer verdict's Undo is never covered: what happened is said once it is gone, a problem before a success.
-    private func show(_ text: String, isProblem: Bool = false, replacingUndo: String? = nil) {
+    private func show(_ message: Message, replacingUndo: String? = nil) {
         if let undoID = notice?.undoID, undoID != replacingUndo {
-            if isProblem || covered?.isProblem != true { covered = (text, isProblem) }
+            if message.isProblem || covered?.isProblem != true { covered = message }
             return
         }
-        let next = FactoryVerdictNotice(text)
+        let next = FactoryVerdictNotice(message.text)
         notice = next
+        shown = message
         Task { [weak self, sleep] in
             guard (try? await sleep(Self.noticeLife)) != nil, self?.notice?.id == next.id else { return }
             self?.notice = nil
@@ -822,7 +937,7 @@ public final class FactoryVerdictStore {
         notice = nil
         if let waiting = covered {
             covered = nil
-            show(waiting.text, isProblem: waiting.isProblem)
+            if isStillTrue(waiting) { show(waiting) }
         }
     }
 
