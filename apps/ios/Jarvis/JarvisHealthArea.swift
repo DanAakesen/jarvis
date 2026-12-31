@@ -151,6 +151,8 @@ struct JarvisHealthArea: View {
     @State private var returningFromBackground = false
     /// When the app went to the background with this page open.
     @State private var leftAt = Date.distantPast
+    /// A quick return's reads. Leaving, a newer refresh or a change of account access ends them.
+    @State private var quickReturn: Task<Void, Never>?
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
     /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
@@ -313,6 +315,7 @@ struct JarvisHealthArea: View {
             if phase == .background {
                 returningFromBackground = true
                 leftAt = Date()
+                quickReturn?.cancel()
             }
             if phase == .active, observeRefreshEvents, returningFromBackground {
                 returningFromBackground = false
@@ -322,10 +325,16 @@ struct JarvisHealthArea: View {
                 ) {
                     refreshVersion += 1
                 } else {
-                    Task { await readTodayAgain() }
+                    quickReturn?.cancel()
+                    quickReturn = Task { await readTodayAgain() }
                 }
             }
         }
+        .onChange(of: refreshVersion) { _, _ in quickReturn?.cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
+            quickReturn?.cancel()
+        }
+        .onDisappear { quickReturn?.cancel() }
         .task {
             guard observeRefreshEvents else { return }
             while !Task.isCancelled {
@@ -385,6 +394,7 @@ struct JarvisHealthArea: View {
     /// A quick return: today's figures and the iPhone's own readings are read again; histories still fresh are kept.
     @MainActor
     private func readTodayAgain() async {
+        guard !JarvisComposition.accountAccessSuspended, !Task.isCancelled else { return }
         async let dashboard: Void = loadDashboard()
         async let pending: Void = loadPendingTraining(flush: true)
         async let workouts: Void = loadDeviceWorkouts()
@@ -399,6 +409,7 @@ struct JarvisHealthArea: View {
         guard !isRefreshingFromPull else { return }
         isRefreshingFromPull = true
         defer { isRefreshingFromPull = false }
+        quickReturn?.cancel()
         if observeRefreshEvents { now = Date() }
         healthSyncState = await onSyncAppleHealth?()
         scaleRefreshFailed = false
@@ -592,18 +603,26 @@ struct JarvisHealthArea: View {
     }
 
     /// Entries saved on this iPhone that the server has not accepted yet. A flush sends them once, with their own keys.
+    /// A send under way is finished and shown even when its load is superseded: cut off, it would only go out again.
     @MainActor
     private func loadPendingTraining(flush: Bool) async {
         guard let gymModel else { return }
-        if flush, await gymModel.flushTrainingOutbox() > 0 {
-            await JarvisAppCache.invalidateAll(.health)
-            // This runs beside the session load, which may have read before the send finished.
-            async let sessions: Void = loadDeviceWorkouts()
-            await loadLifts()
-            await sessions
-        }
-        guard !Task.isCancelled else { return }
+        var sent = false
+        if flush { sent = await Task(operation: { await sendPendingTraining(gymModel) }).value }
+        guard sent || !Task.isCancelled else { return }
         pendingTraining = await gymModel.pendingTraining()
+    }
+
+    /// Sends what waits and reads what that changed. True when something went through.
+    @MainActor
+    private func sendPendingTraining(_ gymModel: JarvisTodayModel) async -> Bool {
+        guard await gymModel.flushTrainingOutbox() > 0, !JarvisComposition.accountAccessSuspended else { return false }
+        await JarvisAppCache.invalidateAll(.health)
+        // This runs beside the session load, which may have read before the send finished.
+        async let sessions: Void = loadDeviceWorkouts()
+        await loadLifts()
+        await sessions
+        return true
     }
 
     @MainActor

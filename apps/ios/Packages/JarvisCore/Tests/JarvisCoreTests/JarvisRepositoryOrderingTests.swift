@@ -450,6 +450,57 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
+    /// What launch reads ahead: a page opened while that read is on its way joins it instead of asking again.
+    func testAPageOpenedDuringAReadAheadJoinsItAndSendsNothingMore() async throws {
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+        await cache.bind(account: "one")
+        for (kind, scope) in [(JarvisRepositoryKind.notes, "graph"), (.notes, "tree"), (.settings, ""),
+                              (.proactive, "status"), (.proactive, "items")] {
+            let gate = Gate(), calls = Calls()
+            defer { gate.open() }
+            let repository = JarvisRepository<Int>(cache: cache, kind: kind, scope: scope) { _ in
+                let call = await calls.next()
+                if call == 1 { await gate.pause() }
+                return .modified(call, validator: nil)
+            }
+            let readAhead = Task { await repository.resolve().value }
+            try await gate.wait()
+            let page = Task { await repository.resolve().value }
+            let early = try? await withDeadline(.milliseconds(50)) { await page.value }
+            XCTAssertNil(early, "\(kind) \(scope) asked on its own")
+            gate.open()
+            let first = await readAhead.value, second = await page.value
+            XCTAssertEqual([first, second], [1, 1], "\(kind) \(scope)")
+            let count = await calls.count
+            XCTAssertEqual(count, 1, "\(kind) \(scope)")
+        }
+    }
+
+    func testAPullOrASaveReplacesAReadAheadWhoseLateAnswerIsDropped() async throws {
+        for pulls in [true, false] {
+            let gate = Gate(), calls = Calls()
+            defer { gate.open() }
+            let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+            await cache.bind(account: "one")
+            let repository = JarvisRepository<Int>(cache: cache, kind: .settings) { _ in
+                let call = await calls.next()
+                if call == 1 { await gate.pause() }
+                return .modified(call, validator: nil)
+            }
+            let readAhead = Task { await repository.resolve() }
+            try await gate.wait()
+            if !pulls { await cache.invalidate(kind: .settings) }
+            let page = await repository.resolve(force: pulls)
+            XCTAssertEqual(page.value, 2)
+            gate.open()
+            _ = await readAhead.value
+            let kept = await repository.cachedValue()
+            XCTAssertEqual(kept, 2, pulls ? "pull" : "save")
+            let count = await calls.count
+            XCTAssertEqual(count, 2)
+        }
+    }
+
     private static let old = JarvisCacheEntry(data: Data("1".utf8), fetchedAt: Date(), validator: "old")
 
     private func checkWarm(
