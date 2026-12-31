@@ -246,6 +246,7 @@ export interface BrainCommsSend {
   readonly delivery?: { readonly push: boolean };
   /** What the message asks of Dan, recorded on the run so a wake's messages can be counted by it (#2412). */
   readonly needs?: MessageNeed;
+  readonly answerOptions?: readonly string[];
   /** Refuses the message when Dan was already told what it is about. */
   readonly toldCheck?: ProactiveToldCheck;
 }
@@ -313,10 +314,14 @@ export function createBrainComms(options: BrainCommsOptions) {
 
     // The owner has one chat feed: the message goes into the session of the latest message, or into a new one when there is none.
     const latest = (await options.conversations.getHistory({ limit: 1, excludeRuntimeTests: true, omitBlocks: true })).messages[0];
-    const session = latest
-      ? await options.conversations.getSession(latest.sessionId)
-      : await options.conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: options.ownerObjectId });
-    if (!session) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
+    const previous = latest && await options.conversations.getSession(latest.sessionId);
+    if (latest && !previous) throw new BrainCommsRefusal('The chat session could not be found. Nothing was sent.');
+    // Chat can display a closed session or a Voice transcript but cannot take a turn there. Place the
+    // question itself in a writable conversation in the same feed, so its reply never has to move.
+    const question = input.needs === 'decision' || input.needs === 'unsure';
+    const session = !previous || (question && (previous.channel !== 'chat' || previous.endedAt || previous.runtimeTest))
+      ? await options.conversations.createSession({ channel: 'chat', language: previous?.language ?? 'en', ownerObjectId: options.ownerObjectId })
+      : previous;
     let message: Awaited<ReturnType<ConversationStore['addMessage']>>;
     let newlyStored: boolean;
     let pushDeliveries: number | undefined;
@@ -350,6 +355,7 @@ export function createBrainComms(options: BrainCommsOptions) {
         sessionId: session.id,
         text,
         model: 'pi',
+        ...(question ? { questionOptions: input.answerOptions ?? [] } : {}),
         language: session.language,
         ownerObjectId: options.ownerObjectId,
         runId, textHash,

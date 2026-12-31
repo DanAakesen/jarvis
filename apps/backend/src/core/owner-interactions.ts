@@ -53,6 +53,8 @@ export type ConfirmationActionKind = typeof confirmationActionKinds[number];
 export type NotificationKind = 'info' | 'success' | 'warning' | 'error';
 
 export interface BrowserConfirmation {
+  /** Only a tool still waiting in its original turn can take a correction. */
+  readonly canChange?: true;
   readonly id: string;
   readonly actionKind: ConfirmationActionKind;
   readonly summary: string;
@@ -71,7 +73,7 @@ export interface OwnerInteractionService {
   notify(kind: NotificationKind, text: string): Promise<void>;
   expirePendingConfirmations(): Promise<void>;
   pendingBrowserConfirmations(): readonly BrowserConfirmation[];
-  resolveBrowserConfirmation(id: string, decision: ConfirmationDecision): Promise<boolean>;
+  resolveBrowserConfirmation(id: string, decision: ConfirmationDecision, change?: string): Promise<boolean>;
   resolveFoodEstimateReply?(
     message: ConversationMessage,
     decide: ApprovalDecider,
@@ -95,7 +97,7 @@ export interface OwnerInteractionService {
 const confirmationIdPattern = /^[A-Za-z0-9_-]{43}$/u;
 const supportedKinds = new Set<string>(confirmationActionKinds);
 const notificationKinds = new Set<NotificationKind>(['info', 'success', 'warning', 'error']);
-type WaitResult = ConfirmationDecision | 'expired' | 'cancelled';
+type WaitResult = ConfirmationDecision | 'expired' | 'cancelled' | { change: string };
 
 function validText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= 4000;
@@ -229,7 +231,7 @@ export function createOwnerInteractionService({
     browserConfirmations.set(id, {
       view: {
         id, actionKind, summary: action.presentation.summary, expiresAt: action.presentation.expiresAt,
-        ...(turnMessageId === undefined ? {} : { turnMessageId }),
+        ...(turnMessageId === undefined ? {} : { turnMessageId, canChange: true as const }),
       },
       action,
     });
@@ -241,6 +243,10 @@ export function createOwnerInteractionService({
       const resolved = await decision;
       if (resolved !== 'approve') {
         action.cancel();
+        if (typeof resolved === 'object') {
+          // A correction goes back to the waiting tool as a refusal. It never authorizes the proposal.
+          throw new ToolRefusal(`Dan declined this proposal and requested a change: ${resolved.change}`);
+        }
         throw new ToolRefusal(resolved === 'reject'
           ? 'Dan rejected the request.'
           : 'The confirmation was cancelled or expired.');
@@ -280,17 +286,20 @@ export function createOwnerInteractionService({
             actionKind: view.actionKind,
             summary: view.summary,
             expiresAt: view.expiresAt,
+            ...(view.canChange ? { canChange: true as const } : {}),
           };
         });
     },
-    async resolveBrowserConfirmation(id, decision) {
+    async resolveBrowserConfirmation(id, decision, change) {
       const pending = browserConfirmations.get(id);
+      if (change !== undefined && (decision !== 'reject' || !pending?.view.canChange ||
+          typeof change !== 'string' || !change.trim() || change.length > 440)) return false;
       if (!confirmationIdPattern.test(id) || (decision !== 'approve' && decision !== 'reject') ||
         !pending?.action.pending || !waiters.has(id)) return false;
       const status = await store.resolveConfirmation(id, ownerObjectId, browserConversationId, decision);
       if (!pending.action.pending) return false;
       if (status === 'approved' || status === 'rejected') {
-        waiters.get(id)?.(status === 'approved' ? 'approve' : 'reject');
+        waiters.get(id)?.(status === 'approved' ? 'approve' : change ? { change: change.trim() } : 'reject');
         return true;
       }
       if (status === 'expired') waiters.get(id)?.('expired');

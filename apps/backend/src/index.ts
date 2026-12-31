@@ -275,6 +275,8 @@ import { registerItemRoutes } from './proactive/item-routes.js';
 import { registerPushRoutes } from './push/routes.js';
 import { createReminderActions } from './database/reminder-actions.js';
 import { registerReminderActions } from './proactive/reminder-actions.js';
+import { createNotificationUndoStore } from './database/notification-undo.js';
+import { registerNotificationUndo } from './push/notification-undo.js';
 import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushDelivery } from './proactive/push-delivery.js';
@@ -2312,6 +2314,10 @@ try {
   if (webPush) registerPushRoutes(app, true, () => webPush);
   const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
     ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
+  if (database && vaultClient && vaultModule) registerNotificationUndo(app, {
+    receipts: createNotificationUndoStore(database.pool, config.auth.ownerObjectId),
+    vault: vaultClient, remove: vaultModule.removeNotificationTask,
+  });
   if (reminderActions && vaultClient && vaultModule) {
     registerReminderActions(app, {
       actions: reminderActions, vault: vaultClient, complete: vaultModule.completeReminderTask,

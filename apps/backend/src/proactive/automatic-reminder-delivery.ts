@@ -1,5 +1,5 @@
 import type { ReminderActions } from './reminder-actions.js';
-import { reminderFields } from '../push/notification-kind.js';
+import { accepts, reminderFields } from '../push/notification-kind.js';
 import { automaticReminderNotificationId, type AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
 import type { ApprovalNotificationServices } from '../push/approval-notifications.js';
 import { buildPushPayload, reminderBatch, type ReminderResult, type AutomaticReminderOccurrence, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
@@ -9,7 +9,8 @@ export async function sendAutomaticReminders(
   request: SystemPushRequest, occurrences: readonly AutomaticReminderOccurrence[], now: Date, signal: AbortSignal,
   actions?: Pick<ReminderActions, 'prepare'>,
 ): Promise<SystemPushOutcome | undefined> {
-  const devices = new Map((await services.store.list(owner)).map(device => [device.registrationId.toLowerCase(), device]));
+  const devices = new Map((await services.store.list(owner)).filter(device => accepts(device, 'reminder'))
+    .map(device => [device.registrationId.toLowerCase(), device]));
   const claim = await receipts.claim(occurrences, [...devices.keys()], now);
   if (!claim.rows.length) return undefined; // No registered phone for this occurrence. Allow the existing Web Push fallback.
   const byId = new Map(occurrences.map(o => [o.id.toLowerCase(), o]));

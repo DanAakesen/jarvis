@@ -743,6 +743,30 @@ describe('PI is the default engine on the chat turn', () => {
       const id = '0F8FAD5B-D9CB-469F-A165-70867728950E';
       const another = '6B29FC40-CA47-1067-B31D-00DD010662DA';
       const answers: ConversationAgent = { stream: async function* () { yield 'Answer.'; } };
+      it('answers a notification once in the original conversation without consuming an unrelated draft', async () => {
+        const { app, messages, saveDraft, draft } = setup({ piAgent: answers, submissions: true, drafts: true });
+        const questionId = id.toLowerCase();
+        const submission = { submissionId: questionId, notificationQuestionId: questionId, text: 'An hour earlier' };
+        const read = vi.fn(async () => 'Question about the departure reminder');
+        app.proactiveConversationContext = { read, select: async () => false, subscribe: () => () => {} };
+        app.conversationStore!.notificationQuestions = async () => [{ id: questionId, sessionId: '7', messageId: '31',
+          summary: 'When?', options: [], expiresAt: new Date(Date.now() + 60_000).toISOString() }];
+        saveDraft('Unsent words');
+        const original = draft();
+        expect((await post(app, submission, '8')).statusCode).toBe(409);
+        expect((await post(app, { ...submission, submissionId: another })).statusCode).toBe(400);
+        expect((await post(app, { ...submission, draftRevision: 0 })).statusCode).toBe(400);
+        expect(read).not.toHaveBeenCalled();
+        const accepted = await post(app, submission);
+        expect(accepted.statusCode).toBe(200);
+        expect(accepted.body).toContain(questionId);
+        expect(read).toHaveBeenCalledExactlyOnceWith(config.auth.ownerObjectId, { sessionId: '7', messageId: '31' });
+        expect((await post(app, submission)).json()).toMatchObject({ code: 'submission_received', sessionId: '7', submissionId: questionId });
+        expect((await post(app, { ...submission, text: 'Later instead' })).statusCode).toBe(409);
+        expect(sent(messages)).toEqual(['An hour earlier']);
+        expect(draft()).toEqual(original);
+        await app.close();
+      });
       const received = (extra: Record<string, unknown>, submissionId = id) => ({
         error: 'This message was already received. Nothing new was sent.', code: 'submission_received', submissionId, sessionId: '7', ...extra,
       });

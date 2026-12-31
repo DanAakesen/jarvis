@@ -111,7 +111,8 @@ function proactiveAlert(text: string, context: Parameters<typeof fallbackProacti
   return { title: fallbackProactiveTitle(context), body: !body || shouldRedact(body) ? redactedReply : body };
 }
 
-type Presentation = Pick<ClaimedReplyNotificationDelivery, 'reminderActions' | 'factory' | 'morningCheckIn'>;
+type Presentation = Pick<ClaimedReplyNotificationDelivery,
+  'reminderActions' | 'factory' | 'morningCheckIn' | 'interactive' | 'questionId' | 'undoId'>;
 
 function replyPayload(input: Presentation & {
   readonly sessionId: string;
@@ -119,14 +120,20 @@ function replyPayload(input: Presentation & {
   readonly alert: { readonly title: string; readonly body: string };
   readonly proactive?: boolean;
 }): Buffer {
+  const actionable = input.interactive && input.proactive && !input.factory && input.alert.body !== redactedReply;
+  const questionId = actionable && input.questionId;
+  const undoId = actionable && !questionId && input.undoId;
   return Buffer.from(JSON.stringify({
     aps: {
-      alert: input.alert,
-      category: replyCategory,
+      alert: questionId || undoId ? { ...input.alert, subtitle: questionId ? 'Needs you' : 'Done for you' } : input.alert,
+      category: questionId ? 'jarvis.question' : undoId ? 'jarvis.done' : replyCategory,
       ...notificationFields(input.factory ? 'factory' : input.morningCheckIn ? 'morning'
         : input.proactive ? 'proactive' : 'reply', input.reminderActions),
+      ...(questionId ? { 'thread-id': 'jarvis.approval', 'interruption-level': 'time-sensitive' } : {}),
     },
     kind: 'reply',
+    ...(questionId ? { questionID: questionId } : {}),
+    ...(undoId ? { undoID: undoId } : {}),
     // Lets the app show the banner of a message Jarvis started, while it is open on another screen.
     ...(input.proactive ? { proactive: true } : {}),
     sessionID: input.sessionId,

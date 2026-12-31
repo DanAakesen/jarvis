@@ -1,4 +1,4 @@
-import { notificationFields } from './notification-kind.js';
+import { notificationFields, notificationMask } from './notification-kind.js';
 import { connect, type ClientHttp2Session } from 'node:http2';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
@@ -55,6 +55,7 @@ export interface ApprovalNotificationDispatcherOptions {
 }
 
 export interface ApprovalNotificationPayloadInput extends BrowserConfirmation {
+  interactive?: boolean;
   showActions: boolean;
   reminderActions?: boolean;
   timeZone: string;
@@ -92,7 +93,8 @@ export function approvalNotificationPayload(input: ApprovalNotificationPayloadIn
   return Buffer.from(JSON.stringify({
     aps: {
       alert: { title: 'Jarvis', body },
-      category: input.showActions ? approvalCategory : privateApprovalCategory,
+      category: !input.showActions ? privateApprovalCategory
+        : input.interactive && input.canChange ? 'jarvis.approval.edit' : approvalCategory,
       ...notificationFields('approval', input.reminderActions),
     },
     confirmationID: input.id,
@@ -200,7 +202,9 @@ export async function createApprovalNotificationSender(
 function validateRegistration(value: unknown): ApprovalNotificationRegistration | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return;
   const input = value as Record<string, unknown>;
-  if (Object.keys(input).some((key) => !['deviceToken', 'showActions', 'timeZone', 'reminderActions'].includes(key)) ||
+  const mask = notificationMask(input.notificationKinds);
+  if (Object.keys(input).some((key) => !['deviceToken', 'showActions', 'timeZone', 'reminderActions', 'notificationKinds'].includes(key)) ||
+      (input.notificationKinds !== undefined && mask === undefined) ||
       typeof input.deviceToken !== 'string' || !deviceTokenPattern.test(input.deviceToken) ||
       typeof input.showActions !== 'boolean' ||
       (input.reminderActions !== undefined && typeof input.reminderActions !== 'boolean') ||
@@ -210,6 +214,7 @@ function validateRegistration(value: unknown): ApprovalNotificationRegistration 
     deviceToken: input.deviceToken.toLowerCase(),
     showActions: input.showActions,
     ...(input.reminderActions ? { reminderActions: true } : {}),
+    ...(mask === undefined ? {} : { notificationKinds: mask }),
     timeZone: input.timeZone,
   };
 }
@@ -271,6 +276,7 @@ export function createApprovalNotificationDispatcher(
             approvalNotificationPayload({
               ...confirmation,
               showActions: registration.showActions,
+              ...(registration.interactive ? { interactive: true } : {}),
               ...(registration.reminderActions ? { reminderActions: true } : {}),
               timeZone: registration.timeZone,
             }),

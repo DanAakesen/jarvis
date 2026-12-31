@@ -1,4 +1,5 @@
 import { askedOf } from './brain/work.js';
+import { createdTaskTarget } from '../push/notification-undo.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
@@ -582,12 +583,13 @@ export function createPiMcpRoutes(options: {
       return {
         id,
         reused: true as const,
-        async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
+        async settle(certainty: PiActionCertainty, confirmation: string, complete = true, undoTarget?: string): Promise<void> {
           const settled = { certainty, confirmation: line(certainty, confirmation) };
           replace(settled);
           if (persisted) await store!.settle(owner, id, {
-          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
-        }).catch(() => undefined);
+            ...settled, ...(undoTarget ? { undoTarget } : {}),
+            ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+          }).catch(() => undefined);
           if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
         },
         /** Reused receipts stay `unconfirmed` on an unchanged or refused retry because the first attempt may still have committed. */
@@ -632,11 +634,12 @@ export function createPiMcpRoutes(options: {
       id,
       reused: false as const,
       /** The result showed the outcome. A store failure leaves the stored `unconfirmed` text, which is honest. */
-      async settle(certainty: PiActionCertainty, confirmation: string, complete = true): Promise<void> {
+      async settle(certainty: PiActionCertainty, confirmation: string, complete = true, undoTarget?: string): Promise<void> {
         const settled = { certainty, confirmation: line(certainty, confirmation) };
         replace(settled);
         if (persisted) await store!.settle(owner, id, {
-          ...settled, ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
+          ...settled, ...(undoTarget ? { undoTarget } : {}),
+          ...(job?.eventRef && complete && certainty === 'confirmed' ? { eventRef: job.eventRef } : {}),
         }).catch(() => undefined);
         if (certainty === 'confirmed' || certainty === 'reported') await dropRecoveredFailures(id);
       },
@@ -1235,7 +1238,8 @@ export function createPiMcpRoutes(options: {
                 if (ahead.reused) actionReceiptId = ahead.id;
               } else {
                 await ahead.settle(settled.kind === 'changed' ? 'confirmed' : 'unconfirmed', settled.confirmation,
-                  !(isRecord(parsed.result) && parsed.result.retryJourney));
+                  !(isRecord(parsed.result) && parsed.result.retryJourney),
+                  settled.kind === 'changed' ? createdTaskTarget(tool.name, parsed.result) : undefined);
                 actionReceiptId = ahead.id;
               }
             } else if (outcomeUnknown) {

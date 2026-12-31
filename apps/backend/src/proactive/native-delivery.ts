@@ -1,5 +1,5 @@
 import type { ReminderActions } from './reminder-actions.js';
-import { notificationFields, reminderFields } from '../push/notification-kind.js';
+import { accepts, notificationFields, reminderFields } from '../push/notification-kind.js';
 import type { AutomaticReminderReceipts } from '../database/automatic-reminder-receipts.js';
 import { sendAutomaticReminders } from './automatic-reminder-delivery.js';
 import type { ApprovalNotificationPushResult, ApprovalNotificationServices } from '../push/approval-notifications.js';
@@ -246,7 +246,7 @@ export function createNativeProactiveDelivery(
         if (!automaticReceipts) throw new Error('Automatic reminder receipts unavailable');
         return sendAutomaticReminders(owner, services, automaticReceipts, request, request.automaticOccurrences, now(), signal, actions);
       }
-      const registrations = await services.store.list(owner);
+      const registrations = (await services.store.list(owner)).filter(device => accepts(device, 'updates'));
       if (!registrations.length) return undefined; // Web Push remains the fallback when no native device is registered.
       const { title, body } = JSON.parse(buildPushPayload(request, now()).toString('utf8')) as { title: string; body: string };
       const results = await Promise.all(registrations.map(async registration => {

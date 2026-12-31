@@ -280,6 +280,16 @@ Before each unattended background write, the app fetches the authenticated owner
 - `POST /ios/approval-notifications` registers token, timezone and preview actions; `DELETE` removes the registration. The APNs alert carries `confirmationID` and expires with the request. The last registered `showActions` selects whether the category offers actions; denial of notifications does not block in-app decisions.
 - `jarvis.approval` actions require authentication. The handler uses the Keychain session, an eight-second timeout and no retry. In-app Chat suppresses duplicate banners when showing the action bar. An alert resolved elsewhere may remain until refresh; a stale action gets 404. These alerts are not Live Activities.
 
+### Interactive notifications
+
+The owner's `GET /now` advertises `notificationActions: true` when the backend supports these categories. After installing the categories, include `notificationKinds` in the existing device registration. It is an array of enabled kinds, with unique values drawn from `needsYou` (approvals and questions), `reminder` (tasks), `reply`, `factory` and `updates` (other proactive messages). An empty array opts this iPhone out of all five. Omitting the field preserves the older categories with all kinds enabled. Calendar alerts retain their independent controls. Keep the existing preview, Focus and authentication rules.
+
+| Category | Owner action and authoritative result |
+|---|---|
+| `jarvis.approval.edit` | Only for a pending confirmation with `canChange: true`. Change it posts `{"decision":"change","text":"…"}` (1–440 UTF-16 units) to the same confirmation endpoint. A 204 means the original proposal was rejected and the correction passed to its waiting turn. A 404 means it is no longer available. |
+| `jarvis.question` | Match `questionID`, `sessionID` and `messageID` against `GET /now` → `questions[]` (`id,sessionId,messageId,summary,options,expiresAt`). The question closes after 24 hours or an accepted answer. Submit typed text or a supplied option to `POST /conversation/sessions/:sessionId/turns` with `text`, `submissionId` and `notificationQuestionId`. Both IDs must be the same question UUID. A matching Chat submission receipt confirms the answer was saved. Preserve the shared draft. |
+| `jarvis.done` | Send `sessionId`, `messageId` and `operation: "preview"` to `POST /now/actions/:undoID/undo`. Only `ready` returns the exact task title. After the owner chooses Delete task, send `operation: "delete"` to the same target. Only `undone` verifies removal. `gone`, `changed`, `running` and `unverified` never imply success. A claimed write with an unknown result cannot run again. |
+
 ### Reminder buttons and Focus
 
 After registering the `jarvis.reminder` category and its three actions locally, send `reminderActions: true` in `POST /ios/approval-notifications`. This is a per-registration capability. Omission or false restores the existing categories and sound policy, including after a downgrade. The installed client treats an unknown category as a system banner in the foreground and ignores its default tap target. Keep handling `jarvis.proactive` and the existing reply and approval categories.
