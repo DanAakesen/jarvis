@@ -15,8 +15,11 @@ import { createBrain } from '../pi/brain/runner.js';
 import { createMemoryPiStore } from '../pi/store.js';
 import { shutdown } from '../shutdown.js';
 import { registerProactive } from './composition.js';
+import { outreachRevision } from './feedback.js';
+import { registerItemRoutes } from './item-routes.js';
 import { createMemoryProactiveStore } from './store.js';
 import type { EventConsumer } from './events/wiring.js';
+import type { OutreachStore } from './events/outreach-store.js';
 
 const OWNER = '11111111-1111-4111-8111-111111111111';
 // 07:00 in Copenhagen on 16 November 2026.
@@ -516,6 +519,77 @@ describe('proactive composition: Check now while PI\'s route is blocked', () => 
     expect((await checkNow()).statusCode).toBe(202);
     await vi.waitFor(async () => expect((await manualRuns()).map((run) => run.status).sort()).toEqual(['done', 'skipped']));
     expect(wakes).toHaveLength(wakesBefore + 1);
+    await app.close();
+  });
+});
+
+describe('finding detail in the production composition', () => {
+  const finding = (dedupeKey: string) => ({
+    dedupeKey, title: 'Deploy failed', body: 'Main is red', category: 'status' as const, suggestionScope: 'unknown' as const,
+    urgency: 'normal' as const, dueAt: null, evidence: [], runId: null,
+  });
+
+  it.each([true, false])('reads the linked vote and guards both thumbs with push enabled %s', async (pushEnabled) => {
+    const app = bareApp();
+    const store = createMemoryProactiveStore(OWNER);
+    const read = vi.spyOn(store.items, 'get');
+    let outreach: OutreachStore | undefined;
+    // `index.ts` order: the item routes first, then the composition that creates the outreach store.
+    registerItemRoutes(app, { ownerObjectId: OWNER, items: store.items, outreach: () => outreach });
+    registerProactive(app as never, {
+      enabled: true, ownerObjectId: OWNER, store, now: () => SLOT_TIME, pushEnabled,
+      brain: () => brainWith(async (claim) => { await store.runs.finish(claim.run.id, claim.generation, 'done', null, 0, SLOT_TIME); }),
+      registerOutreachStore: (created) => { outreach = created; },
+    });
+    await app.ready();
+    try {
+      const linked = await store.items.upsertFinding(finding('linked'));
+      const loose = await store.items.upsertFinding(finding('loose'));
+      await outreach!.create({
+        decision: { eventIds: ['e'], tier: 'medium', title: 'Deploy failed', body: 'Main is red', why: 'w', category: 'status' },
+        batchId: 'b', itemId: linked.id,
+      }, SLOT_TIME);
+      const detail = (id: string) => app.inject({ method: 'GET', url: `/proactive/items/${id}` });
+      const rate = (id: string, action: string, expectedRevision: unknown) => app.inject({
+        method: 'POST', url: `/proactive/items/${id}/feedback`, payload: { action, expectedRevision },
+      });
+
+      const first = await detail(linked.id);
+      expect(first.headers['cache-control']).toBe('private, no-store');
+      const token = first.json().outreachRevision as string;
+      expect(token).toBe(outreachRevision({ rating: null, ratingNote: null }));
+      expect(read).toHaveBeenLastCalledWith(linked.id, true);
+
+      const down = await rate(linked.id, 'wrong', token);
+      expect(down.json()).toMatchObject({ feedback: 'wrong', outreachRevision: outreachRevision({ rating: 'down', ratingNote: null }) });
+      const stale = await rate(linked.id, 'useful', token);
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json().current).toMatchObject({ rating: 'down' });
+      expect((await detail(linked.id)).json().outreachRevision).toBe(down.json().outreachRevision);
+      expect((await rate(linked.id, 'useful', stale.json().current.revision)).json()).toMatchObject({ feedback: 'useful' });
+      expect(await outreach!.getByItem(linked.id)).toMatchObject({ rating: 'up' });
+
+      expect((await detail(loose.id)).json()).toHaveProperty('outreachRevision', null);
+      expect((await rate(loose.id, 'wrong', null)).json()).toMatchObject({ feedback: 'wrong', outreachRevision: null });
+      expect((await rate(loose.id, 'useful', null)).json()).toMatchObject({ feedback: 'useful', outreachRevision: null });
+
+      vi.spyOn(outreach!, 'getByItem').mockRejectedValueOnce(new Error('database unavailable'));
+      const unknown = (await detail(linked.id)).json();
+      expect(unknown).toMatchObject({ id: linked.id, outreachRevisionUnavailable: true });
+      expect(unknown).not.toHaveProperty('outreachRevision');
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('serves alerts through the delivery read, without a linked vote, when no findings or outreach store exist', async () => {
+    const app = bareApp();
+    const item = { ...finding('alert'), id: '22222222-2222-4222-8222-222222222222' };
+    const readItem = vi.fn(async () => item as never);
+    registerItemRoutes(app, { ownerObjectId: OWNER, delivery: { readItem }, outreach: () => undefined });
+    const response = await app.inject({ method: 'GET', url: `/proactive/items/${item.id}` });
+    expect(response.json()).toEqual(item);
+    expect(readItem).toHaveBeenCalledWith(OWNER, item.id);
     await app.close();
   });
 });

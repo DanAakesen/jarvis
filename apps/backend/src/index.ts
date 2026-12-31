@@ -2302,13 +2302,11 @@ try {
     ? { store: createPushStore(database.pool, itemDelivery), publicOrigin: webOrigin, ownerObjectId: config.auth.ownerObjectId }
     : undefined;
   if (proactiveStore || itemDelivery) {
-    // With push off, the proactive plugin serves detail with outreach revisions. PI alone has no plugin.
-    const proactiveOwnsDetail = config.proactiveEnabled && !config.pushEnabled;
-    registerItemRoutes(app, proactiveOwnsDetail ? undefined : async (owner, id) => {
-      if (proactiveStore && owner.toLowerCase() === config.auth.ownerObjectId.toLowerCase()) {
-        return proactiveStore.items.get(id, true);
-      }
-      return itemDelivery?.readItem(owner, id);
+    registerItemRoutes(app, {
+      ownerObjectId: config.auth.ownerObjectId,
+      ...(proactiveStore ? { items: proactiveStore.items } : {}),
+      ...(itemDelivery ? { delivery: itemDelivery } : {}),
+      outreach: () => proactiveOutreach,
     });
   }
   if (webPush) registerPushRoutes(app, true, () => webPush);
