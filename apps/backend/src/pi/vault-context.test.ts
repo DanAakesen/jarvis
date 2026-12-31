@@ -107,6 +107,18 @@ describe('shared PI Vault context', () => {
     expect(await context.read(signal, { priorities: false, curatedMap: false })).toBe('The Vault map is unavailable.');
   });
 
+  it('marks an earlier Vault map as possibly out of date after a failed refresh', async () => {
+    const mapFiles = vi.fn(async () => [{ path: 'PI/Invented note.md', title: 'Invented note' }]);
+    const context = createVaultPiContext({ mapFiles, searchByPath: vi.fn(async () => []) });
+    const signal = new AbortController().signal;
+    await context.refreshMap(signal);
+    mapFiles.mockRejectedValue(new Error('synthetic outage'));
+    await expect(context.refreshMap(signal)).rejects.toThrow('synthetic outage');
+    const body = await context.read(signal, { priorities: false, curatedMap: false });
+    expect(body).toContain('[The Vault map could not be refreshed, so this earlier copy may be out of date.');
+    expect(body).toContain('Invented note');
+  });
+
   it('excludes credential-shaped indexed content and never performs a Vault write or embedding', async () => {
     const searchByPath = vi.fn(async (path: string) => [{
       path, heading: 'Credentials', content: 'My password is hunter2 and must not enter the prompt.',

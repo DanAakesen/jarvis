@@ -18,6 +18,7 @@ import { createProactiveStore } from './proactive-store.js';
 import { createSqlConversationSelectionStore } from './proactive-conversation-context.js';
 import { createProactiveConversationContext } from '../proactive/conversation-context.js';
 import { OutreachRatingConflictError } from '../proactive/events/outreach-store.js';
+import { picturePath } from '../pi/watch/picture.js';
 import { describePiActionReceiptContract, type PiActionReceiptConversations } from './pi-action-receipt-contract.testkit.js';
 
 const configuration = loadDatabaseConfig();
@@ -1547,6 +1548,23 @@ it('reads an outreach rating with its note and the cited mail’s own words (#29
   expect(await createPiStore(pool).recordProactiveMessageFeedback(owner, report.message.id, 'wrong', new Date(),
     new AbortController().signal)).toBe(true);
   expect((await votes())[0]).toMatchObject({ messageId: report.message.id, about: [], sources: [], originUnknown: true });
+
+  // A derived watch or a follow-up stored without underlying sources could rest on a source it does not name.
+  const watchVote = async (extra: Record<string, unknown>, followUpIds: string[] = []) => {
+    const sent = await conversations.addProactiveMessage!({
+      sessionId: session.id, text: 'Synthetic watch result.', model: 'pi', language: 'en', ownerObjectId: owner,
+      runId: randomUUID(), textHash: randomBytes(32).toString('hex'), followUpIds, at,
+      dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      evidence: [{ source: 'notes', ref: 'watch:synthetic', identity: picturePath, label: 'Synthetic question',
+        observedAt: at.toISOString(), verifiedAt: at.toISOString(), origin: 'event' as const, ...extra }],
+    });
+    if (sent.status !== 'stored') throw new Error(sent.status);
+    await createPiStore(pool).recordProactiveMessageFeedback(owner, sent.message.id, 'wrong', new Date(), new AbortController().signal);
+    return (await votes()).find(vote => vote.messageId === sent.message.id);
+  };
+  expect(await watchVote({})).toMatchObject({ sources: ['notes'], originUnknown: true });
+  expect(await watchVote({ underlyingSources: ['notes', 'mail'] })).toMatchObject({ sources: ['notes', 'mail'], originUnknown: false });
+  expect(await watchVote({ identity: 'PI/Watches/Invented.md' }, ['follow:synthetic'])).toMatchObject({ originUnknown: true });
 });
 
 it('keeps an opened finding beside an action report sent before it was opened, with its receipt, read through the real stores (#2255)', async () => {

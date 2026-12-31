@@ -8,7 +8,7 @@ import { createDecisionLog } from '../brain/decision-log.js';
 import { MIN_WAKE_GAP_MS, createBrain } from '../brain/runner.js';
 import { eventWakeScope } from '../brain/wake.js';
 import { memoryConversations, memoryVault, scriptedGateway, type ScriptedWake } from '../brain/brain.testkit.js';
-import { createMemoryPiStore } from '../store.js';
+import { createMemoryPiStore, voteSources } from '../store.js';
 import { withWakeReadEvidence } from '../brain/read-evidence.js';
 import { createBrainTools } from '../brain/tools.js';
 import { createPiTurnRegistry, type PiBrainRun } from '../turns.js';
@@ -326,6 +326,65 @@ describe('standing watches inside the brain loop', () => {
     expect(gateway.wakes[1]!.body).toContain('last told 2026-11-16T06:01:00.000Z (standing reference: https://example.net/)');
     expect(pushes).toHaveLength(1);
     expect((await picture.active(signal())).find(f => f.id === uncovered.id)?.next).toBe('2026-11-17T09:00:00.000Z');
+  });
+
+  it('keeps a derived watch’s basis sources with what PI sends, so a switched-off source also withholds Dan’s rating (#2997)', async () => {
+    const clock = { t: new Date('2026-11-16T05:00:00Z') };
+    const now = () => clock.t;
+    const piStore = createMemoryPiStore(now);
+    const proactive = createMemoryProactiveStore(owner);
+    const area = createPiArea({ vault: memoryVault() });
+    const conversations = memoryConversations();
+    const comms = createBrainComms({ conversations: conversations.store, ownerObjectId: owner, push: () => {}, announce: () => {}, now });
+    const picture = createPicture({ area, now, settings: async () => proactive.settings.read(), fetch: async () => '<html></html>' });
+    await proactive.settings.patch({ sources: { notes: true, mail: true, news: true } });
+    const seed: PiBrainRun = { runId: 'seed', sent: [], wrote: [], looked: [], reviewWatches: true };
+    withWakeReadEvidence(seed, 'vault_read', { path: 'p0.md', sha: 'sha-p0', content: 'Priority note' }, now());
+    withWakeReadEvidence(seed, 'mail_search', { messages: [{ id: 'msg-42', receivedDateTime: '2026-11-16T04:00:00Z' }] }, now());
+    const track = (name: string, address: string) => picture.reconcile(name, {
+      why: 'Follow up on vendor email', change: 'Window published', inferred: false, refs: ['p0.md', 'gmail-message:msg-42'],
+      stop: 'Delivered', address,
+    }, 'Pending', new Date('2026-11-16T06:00:00Z'), seed, signal());
+    const [first, second] = [await track('Track one shipment', 'https://example.net'), await track('Track two shipment', 'https://example.org')];
+
+    clock.t = new Date('2026-11-16T06:01:00Z');
+    const registry = createPiTurnRegistry();
+    const messageDan = createBrainTools({ registry, comms, picture, proactive, area, now }).find(tool => tool.name === 'message_dan')!;
+    const turn = registry.open({
+      ownerObjectId: owner, sessionId: 'sess', messageId: 'msg', signal: signal(),
+      brain: {
+        runId: 'wake-basis', sent: [], wrote: [], looked: [],
+        evidence: [{
+          source: 'notes', ref: `watch:${first.id}`, identity: picturePath, label: first.title,
+          observedAt: '2026-11-16T06:00:00.000Z', verifiedAt: '2026-11-16T06:01:00.000Z', origin: 'event',
+        }],
+      },
+    });
+    const request = { agentPrincipal: true, headers: { 'x-jarvis-brain': 'wake-basis' } } as unknown as Parameters<typeof messageDan.execute>[1];
+    await messageDan.execute({
+      text: 'Shipment window updated at https://example.net.', title: 'Shipment update', category: 'todo',
+      suggestionScope: 'personal', evidenceSources: ['notes'], eventIds: [`watch:${first.id}`],
+    }, request, signal());
+    registry.close(turn.turn);
+
+    const queue = createMemoryEventQueueStore();
+    const brain = createBrain({
+      queue, proactive, piStore, comms, decisionLog: createDecisionLog({ area }), owner, timeZone: 'Europe/Copenhagen', now,
+      extras: createWatches({ area, store: piStore, now, picture }),
+      gateway: scriptedGateway(async () => ({ text: JSON.stringify({
+        title: 'Slot open', message: 'Second shipment slot opened at https://example.org/slot.', eventIds: [`watch:${second.id}`],
+      }) })),
+    });
+    await piStore.writeBrainSwitch(owner, true, now(), signal());
+    await brain.start();
+    clock.t = new Date('2026-11-16T06:03:00Z');
+    await brain.runScheduled((await proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T07:00', now: now() }))!, signal());
+
+    const sent = [...conversations.proactiveReceipts.values()].map(receipt => voteSources(receipt.evidence, 0));
+    expect(sent).toHaveLength(2);
+    for (const origin of sent) {
+      expect(origin).toEqual({ sources: expect.arrayContaining(['notes', 'mail', 'news']), unproven: false });
+    }
   });
 
   it('blocks derived watch:<id> citations before message_dan, morning delivery, and lastTold when a supporting source is disabled or watch stops mid-wake', async () => {

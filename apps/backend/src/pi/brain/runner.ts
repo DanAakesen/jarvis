@@ -2449,6 +2449,8 @@ export function createBrain(options: BrainOptions) {
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: partial ? 'Open Chat for details.' : safeProactiveNotificationBody(baseText) ?? 'Open Chat for details.' } : undefined;
         try {
+          // What the check-in rested on, a derived watch's basis included, for replaying Dan's rating of it.
+          const underlyingSources = new Set(morningEvidence.map(entry => entry.source));
           if (cited.length || citedWatchEvidence.length) {
             const [latest, sourceStatuses] = await Promise.all([
               proactive.settings.read(),
@@ -2476,8 +2478,12 @@ export function createBrain(options: BrainOptions) {
               if (!watches?.picture) throw new Error('Supporting watch unavailable');
               const check = await watches.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
               if (!check.ok) throw new Error(check.reason);
+              for (const source of check.sources) underlyingSources.add(source);
             }
           }
+          const sourced = (send: BrainCommsSend): BrainCommsSend => morningEvidence.length
+            ? { ...send, evidence: morningEvidence.map(entry => ({ ...entry, underlyingSources: [...underlyingSources] })) }
+            : send;
           // The checks above take time, so the claim is checked again right before the check-in is sent. A send that fails is
           // repeated under the same identity, which finds a message that was stored before its answer was lost.
           const deliver = async (send: BrainCommsSend) => {
@@ -2493,11 +2499,11 @@ export function createBrain(options: BrainOptions) {
           let sent: BrainCommsSent | undefined;
           if (withActions && await holdsEffects()) {
             words = withActions.text;
-            sent = await options.comms.send(withActions, outcome.run, effects).catch(() => undefined);
+            sent = await options.comms.send(sourced(withActions), outcome.run, effects).catch(() => undefined);
           }
           if (!sent) {
             words = baseMessage.text;
-            sent = await deliver(baseMessage);
+            sent = await deliver(sourced(baseMessage));
           }
           if (!sent) morningFailure = await lostTo();
           else {

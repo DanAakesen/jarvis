@@ -163,19 +163,55 @@ export function hasCredentialMarker(value: string): boolean {
     secretValuePattern.test(normalized);
 }
 
-// Digit runs long enough to be a one-time code, PIN or account number, also written "123 456" or "1-2-3-4".
-const codeNumber = /(?<!\p{Nd})(?:\p{Nd}{3}[ -]\p{Nd}{3}|\p{Nd}(?:[ -]\p{Nd}){3,}|\p{Nd}{4,})(?!\p{Nd})/gu;
+// Digit runs long enough to be a one-time code, PIN or account number, also written "123 456", "12 34 56" or "1-2-3-4".
+const codeNumber = /(?<!\p{Nd})(?:\p{Nd}{3}[ -]\p{Nd}{3}|\p{Nd}{2}(?:[ -]\p{Nd}{2}){2,}|\p{Nd}(?:[ -]\p{Nd}){3,}|\p{Nd}{4,})(?!\p{Nd})/gu;
 const codeWord = /(?<!\p{L})(?:code|kode|otp|pin)(?!\p{L})/iu;
 const tokenWithDigit = /[\p{L}\p{N}-]*\p{N}[\p{L}\p{N}-]*/gu;
+const webLink = /(?<![\p{L}\p{N}])(?:https?:\/\/|www\.)[^\s"'<>]+/giu;
 
 /**
- * Stored owner text or source words that a later model call may repeat: undefined when it names a credential, and any
- * number that could be a one-time code or private identifier masked. Beside the word "code" or "PIN", every number is.
+ * Stored owner text or source words that a later model call may repeat: undefined when it names a credential, with links and
+ * any number that could be a one-time code or private identifier masked. Beside the word "code" or "PIN" anywhere in
+ * `context` (the whole of the same message), every token with a digit is.
  */
-export function replayableText(value: string): string | undefined {
+export function replayableText(value: string, context = value): string | undefined {
   if (hasCredentialMarker(value) || ownerNoteHasCredential(value)) return undefined;
-  const masked = value.normalize('NFKC').replace(codeNumber, '[number]');
-  return codeWord.test(masked) ? masked.replace(tokenWithDigit, '[number]') : masked;
+  const masked = value.normalize('NFKC').replace(webLink, '[link]').replace(codeNumber, '[number]');
+  return codeWord.test(context.normalize('NFKC')) ? masked.replace(tokenWithDigit, '[number]') : masked;
+}
+
+// Wording of a message that carries or asks for a one-time code or sign-in link, in English and Danish. An ordinary sign-in
+// notice ("New sign-in on your account … change your password") is not one.
+const verificationWording = [
+  /(?<!\p{L})(?:verification|security|sign[- ]?(?:in|on)|log[- ]?(?:in|on)|authentication|authorization|confirmation|access|one[- ]time|single[- ]use|temporary|recovery|backup|reset|activation|launch|magic|2fa|mfa|two[- ](?:factor|step))[- ]?(?:codes?|pin|password|passcode|links?)(?!\p{L})/iu,
+  /(?<!\p{L})(?:otp|passcode)(?!\p{L})/iu,
+  /(?<!\p{L})(?:your|this) (?:[\p{L}\p{N}-]+ )?(?:code|pin)(?!\p{L}| (?:review|base|changes?|path|of)(?!\p{L}))/iu,
+  /(?<!\p{L})code(?:\s*[:=]\s*[\p{L}\p{N}-]{4,}| (?:expires|will expire|is valid|you requested|below))/iu,
+  /(?<!\p{L})(?:enter|use|type|input|copy)(?!\p{L})[^.!?\n]{0,60}(?<!\p{L})to (?:sign[- ]?(?:in|on)|log[- ]?(?:in|on)|authenticate|verify|finish signing|confirm (?:your )?(?:identity|e-?mail|account|sign|log))/iu,
+  /(?<!\p{L})(?:engangs|bekræftelses|verifikations|sikkerheds|log[- ]?ind|login|godkendelses|adgangs|aktiverings)[- ]?(?:kode|link)/iu,
+  /(?<!\p{L})(?:din|denne) (?:[\p{L}-]+ )?(?:kode|koden|pin)(?!\p{L})/iu,
+  /(?<!\p{L})(?:koden? (?:er|udløber)(?!\p{L})|kode\s*[:=]\s*[\p{L}\p{N}-]{4,})/iu,
+  /(?<!\p{L})(?:indtast|brug|skriv|kopiér|kopier)(?!\p{L})[^.!?\n]{0,60}(?<!\p{L})(?:for|til) at (?:logge (?:ind|på)|bekræfte|verificere|godkende)/iu,
+];
+const signInWording = /(?<!\p{L})(?:sign(?:ed|ing)?[- ]?(?:in|on)|log(?:ged|ging)?[- ]?(?:in|on)|logge[rt]? (?:ind|på)|log[- ]?ind|magic link)/iu;
+
+/**
+ * Whether one message carries or asks for a code, sign-in link or secret value. A code can take any shape and sit in another
+ * field than the words that mark it, so a later model call then gets none of the message's text.
+ */
+export function securityMessage(parts: readonly (string | null | undefined)[]): 'sign-in' | 'other' | undefined {
+  const text = parts.filter(Boolean).join('\n').normalize('NFKC');
+  if (!secretValuePattern.test(text) && !verificationWording.some(pattern => pattern.test(text))) return undefined;
+  return signInWording.test(text) ? 'sign-in' : 'other';
+}
+
+/** An owner note about a security message is repeated only when it can hold no code: no digit, capitals run or stated value. */
+export function noteWithoutCode(note: string): string | undefined {
+  const value = note.normalize('NFKC');
+  if (/\p{N}|\p{Lu}{4}/u.test(value) || /(?<!\p{L})(?:code|kode|pin|password)\s*(?:[:=]|(?:is|was|er|var)(?!\p{L}))\s*\S/iu.test(value)) {
+    return undefined;
+  }
+  return replayableText(value);
 }
 
 export function hasSensitiveMarker(value: string): boolean {

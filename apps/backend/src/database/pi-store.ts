@@ -1,6 +1,6 @@
 import sql from 'mssql';
 import {
-  MAX_PROACTIVE_VOTES, piTurnCostStatus,
+  MAX_PROACTIVE_VOTES, piTurnCostStatus, voteSources,
   type PiConversationRow, type PiProactiveMessageContext, type PiProactiveVote, type PiStore, type PiStoredTurn, type PiTurnKind,
 } from '../pi/store.js';
 import { databaseReadRequest } from './wake-retry.js';
@@ -73,7 +73,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 
 interface VoteRecord {
   messageId: string; text: string; rating: PiProactiveVote['rating']; note: string | null; at: Date; title: string | null;
-  evidence_json: string | null; events_json: string | null;
+  evidence_json: string | null; follow_up_ids_json: string | null; events_json: string | null;
 }
 
 function jsonList(text: string | null): unknown[] {
@@ -88,8 +88,9 @@ interface VoteCitation {
   id?: string; source?: string; summary?: string; content?: string; evidenceSources?: unknown;
 }
 
-function toVote({ evidence_json, events_json, ...vote }: VoteRecord): PiProactiveVote {
+function toVote({ evidence_json, follow_up_ids_json, events_json, ...vote }: VoteRecord): PiProactiveVote {
   const evidence = jsonList(evidence_json).filter(proactiveEvidence);
+  const origin = voteSources(evidence, jsonList(follow_up_ids_json).length);
   const cited = jsonList(events_json) as VoteCitation[];
   const events = cited.filter(row => row.source !== undefined);
   const found = new Set(events.map(event => event.id?.toLowerCase()));
@@ -104,10 +105,10 @@ function toVote({ evidence_json, events_json, ...vote }: VoteRecord): PiProactiv
       ...[...new Set(retained.map(entry => entry.label))].map(summary => ({ summary, content: null })),
     ],
     sources: [...new Set([
-      ...evidence.map(entry => entry.source),
+      ...origin.sources,
       ...events.flatMap(event => eventSourceSwitches({ source: event.source!, detail: { evidenceSources: event.evidenceSources } })),
     ])],
-    originUnknown: (evidence.length === 0 && cited.length === 0) ||
+    originUnknown: (evidence.length === 0 && cited.length === 0) || origin.unproven ||
       cited.some(row => row.source === undefined && !(row.id && labelled.has(row.id.toLowerCase()))),
   };
 }
@@ -350,10 +351,10 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
         .input('limit', sql.Int, MAX_PROACTIVE_VOTES),
       // The rated messages are picked first, so their cited records are read for those alone.
       `SELECT CONVERT(varchar(19), rated.message_id) AS messageId, rated.text, rated.rating, rated.note, rated.rated_at AS at,
-          sent.title, rated.evidence_json, cited.events_json
+          sent.title, rated.evidence_json, rated.follow_up_ids_json, cited.events_json
         FROM (
           SELECT TOP (@limit) receipt.id, receipt.owner_object_id, receipt.message_id, receipt.message_text AS text,
-            receipt.evidence_json, feedback.rating, feedback.note, feedback.rated_at
+            receipt.evidence_json, receipt.follow_up_ids_json, feedback.rating, feedback.note, feedback.rated_at
           FROM dbo.pi_message AS receipt
           INNER JOIN dbo.messages AS message ON message.id = receipt.message_id AND message.jarvis_session_id = receipt.session_id
           ${messageVoteApplySql}

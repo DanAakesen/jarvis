@@ -452,6 +452,7 @@ describe('a brain wake over the Jarvis MCP server', () => {
       verifiedAt: '2026-11-16T09:59:00.000Z',
       origin: 'event',
       materialHash: null,
+      underlyingSources: ['factory'],
     }]);
   });
 

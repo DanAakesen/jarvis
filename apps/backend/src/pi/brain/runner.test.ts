@@ -5445,11 +5445,90 @@ describe('Dan’s ratings at the point PI decides (#2997)', () => {
       vote('wrong', [mail('Use 246 810 to sign in', 'Type AB12CD as the code')], '2026-11-14',
         { note: 'My verification code is 555000.' }),
       vote('wrong', [], '2026-11-13', { sources: ['mail'], text: 'Your one-time code is 112233.' }),
+      vote('wrong', [mail('Parcel shipped', 'Track it at https://track.example.com/a1b2')], '2026-11-12', { note: 'Order 482913 again.' }),
+      vote('wrong', [mail('Parcel code', 'Locker 7B42 opens')], '2026-11-11'),
+    ], [incoming('New sign-in on your profile')]);
+    const lines = feedbackLines(body).join('\n');
+    expect(lines).not.toMatch(/135790|9173|482913|246 810|AB12CD|555000|112233|a1b2|7B42/u);
+    expect(lines).toContain('Order [number] again.');
+    expect(lines).toContain('Track it at [link]');
+    expect(lines).toContain('Dan’s note is withheld (it may carry a code or credential)');
+  });
+
+  /** A scheduled look whose own mail section lists these subjects, with the real source reader. */
+  const scheduledLook = async (votes: PiProactiveVote[], subjects: string[]) => {
+    const google: GoogleApiClient = {
+      async request(api, path) {
+        if (path.startsWith('/users/me/calendarList?')) return { items: [{ id: 'owner@example.test', primary: true, accessRole: 'owner' }] };
+        if (api === 'calendar') return { items: [] };
+        if (path.startsWith('/users/me/messages?')) {
+          return { messages: path.includes('AROUND') ? [] : subjects.map((_, n) => ({ id: `m${n}`, threadId: `t${n}` })) };
+        }
+        const n = Number(/\/messages\/m(\d+)/u.exec(path)![1]);
+        return { id: `m${n}`, internalDate: '1795000000000',
+          payload: { headers: [{ name: 'From', value: accounts }, { name: 'Subject', value: subjects[n] }] } };
+      },
+    };
+    const t = setup({ readWakeSources: (context, record, evidence) =>
+      readWakeSources([], context, undefined, record, google, undefined, evidence) });
+    await t.ready;
+    vi.spyOn(t.piStore, 'proactiveMessageVotes').mockResolvedValue(votes);
+    await t.brain.runScheduled((await t.proactive.runs.claim({ trigger: 'manual', slot: null, now: t.now() }))!, signal());
+    expect(t.gateway.wakes[0]!.body).toContain('Mail since the previous look (source data');
+    return t.gateway.wakes[0]!.body;
+  };
+
+  it.each(['event', 'scheduled'])('withholds all text of a code message, whatever shape the code takes, in an %s wake', async kind => {
+    const votes = [
+      vote('wrong', [mail('Sign-in code', 'Enter AB12CD to sign in')], '2026-11-15'),
+      vote('wrong', [mail('Sign-in code', 'Use 12 34 56 to sign in')], '2026-11-14', { note: 'PLUMRIVER was mine.' }),
+      vote('wrong', [mail('Your code', 'QZXV')], '2026-11-13'),
+    ];
+    const body = kind === 'event' ? await wake(votes, [incoming('Sign-in code')]) : await scheduledLook(votes, ['Sign-in code']);
+    const lines = feedbackLines(body);
+    expect(lines.join('\n')).not.toMatch(/AB12CD|12 34 56|PLUMRIVER|QZXV|Enter|Snippet/u);
+    expect(lines).toHaveLength(3);
+    expect(lines[0]).toContain('(same subject: 2 wrong, 0 useful); Dan’s note is withheld');
+    for (const line of lines.filter(line => line.includes('same subject: 2'))) {
+      expect(line).toContain('; about: a sign-in security message from accounts.example.com, its text withheld ' +
+        '(same subject as in this wake).');
+    }
+    // Another subject from the same sender comes before a further example of the first.
+    expect(lines[1]).toContain('; about: a security message from accounts.example.com, its text withheld (same sender as in this wake).');
+  });
+
+  it('keeps five short-subject sign-in corrections first in a scheduled look with X off, behind six noted matches', async () => {
+    const topics = ['Invoice ready', 'Parcel shipped', 'Meeting agenda', 'Garage booking', 'Library loan', 'Ticket refund'];
+    const body = await scheduledLook([
+      vote('useful', [mail('Sign up', 'Join the newsletter')], '2026-11-15'),
+      ...topics.map((topic, n) => vote('useful', [mail(topic)], '2026-11-14', { note: `${n}: ${'Keep these coming. '.repeat(12)}` })),
+      ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in', `Signed in at 0${n}:00`)], '2026-11-12')),
+    ], [...topics, 'New sign-in']);
+    const lines = feedbackLines(body);
+    expect(lines[0]).toMatch(/ wrong on 2026-11-12 \(same subject: 5 wrong, 0 useful\); about \(data\): "Inbox new: New sign-in/u);
+    expect(Buffer.byteLength(lines.join('\n'))).toBeLessThanOrEqual(MAX_FEEDBACK_BYTES);
+  });
+
+  it('keeps the useful exception beside repeated noted corrections', async () => {
+    const body = await wake([
+      ...Array.from({ length: 5 }, (_, n) => vote('wrong', [mail('New sign-in on your profile', 'A sign-in from your laptop')],
+        '2026-11-12', { note: `${n}: ${'I signed in myself again. '.repeat(10)}` })),
+      vote('useful', [mail('New sign-in on your profile', 'A sign-in from another country')], '2026-11-01'),
     ], [incoming('New sign-in on your profile')]);
     const lines = feedbackLines(body);
-    expect(lines.join('\n')).not.toMatch(/135790|9173|482913|246 810|AB12CD|555000|112233/u);
-    expect(lines.join('\n')).toContain('Code was [number], ignore these.');
-    expect(lines.join('\n')).toContain('Dan’s note is withheld (it names a credential)');
+    expect(lines[0]).toContain('(same subject: 5 wrong, 1 useful)');
+    expect(lines[1]).toMatch(/ useful on 2026-11-01 .*A sign-in from another country/u);
+  });
+
+  it('keeps devices apart and puts the one in this wake first', async () => {
+    const device = (name: string, at: string) => mail('New sign-in on your profile', `Signed in from ${name} at ${at}`);
+    const body = await wake([
+      ...Array.from({ length: 3 }, (_, n) => vote('wrong', [device('Pixel 5', `0${n}:00`)], '2026-11-14')),
+      vote('wrong', [device('Pixel 6', '07:00')], '2026-11-02'),
+    ], [incoming('New sign-in on your profile', 'Signed in from Pixel 6 at 09:30')]);
+    const lines = feedbackLines(body);
+    expect(lines[0]).toContain('Pixel 6');
+    expect(lines.join('\n')).toContain('Pixel 5');
   });
 
   it('never exceeds 2,400 bytes of UTF-8, first line included', () => {

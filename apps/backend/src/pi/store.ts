@@ -1,3 +1,5 @@
+import { picturePath } from './watch/picture-path.js';
+
 export interface PiConversationRow {
   readonly agentName: string;
   readonly conversationId: string;
@@ -83,6 +85,22 @@ export interface PiProactiveEvidence {
   readonly xDelivery?: 'inbox_only' | 'already_notified' | 'inbox' | 'push';
   readonly xPostId?: string;
   readonly xWatchIds?: readonly string[];
+  /** Every Proactive source the message rested on when it was sent: declared, cited, a watch's basis and its follow-ups. */
+  readonly underlyingSources?: readonly string[];
+}
+
+/**
+ * A rated message's Proactive sources, and whether one may be missing: a message stored without `underlyingSources` could rest
+ * on sources it does not name when it cites a derived watch or a follow-up.
+ */
+export function voteSources(evidence: readonly PiProactiveEvidence[], followUps: number) {
+  const underlying = evidence.flatMap(entry => Array.isArray(entry.underlyingSources)
+    ? entry.underlyingSources.filter((source): source is string => typeof source === 'string') : []);
+  return {
+    sources: [...new Set([...evidence.map(entry => entry.source), ...underlying])],
+    unproven: !underlying.length &&
+      (followUps > 0 || evidence.some(entry => entry.identity === picturePath && entry.ref?.startsWith('watch:'))),
+  };
 }
 
 export interface PiProactiveReceipt {
@@ -285,10 +303,11 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       const message = messages.find(entry => entry.ownerObjectId?.toLowerCase() === owner && entry.messageId === messageId && entry.text);
       if (!message?.text) return false;
       if (feedback.get(`${owner}:${messageId}`)?.vote.rating === rating) return true;
+      const origin = voteSources(message.evidence ?? [], message.followUpIds?.length ?? 0);
       feedback.set(`${owner}:${messageId}`, { owner, vote: { messageId, rating, note: null, at, title: null, text: message.text,
         about: message.evidence?.filter(item => item.origin !== 'direct')
           .map(item => ({ summary: item.label, content: null })) ?? [],
-        sources: [...new Set(message.evidence?.map(item => item.source))], originUnknown: !message.evidence?.length } });
+        sources: origin.sources, originUnknown: !message.evidence?.length || origin.unproven } });
       return true;
     },
     async recentMorningCheckIns() { return []; },
