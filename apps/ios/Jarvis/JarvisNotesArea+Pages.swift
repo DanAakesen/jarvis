@@ -88,7 +88,7 @@ extension JarvisNotesArea {
     private var tasksPage: some View {
         JarvisTasksPage(
             client: client, copy: copy, list: taskList, loadError: loadError, retryUnavailable: loadRetryUnavailable,
-            scope: $taskScope, sort: taskSort, pinned: pinnedTaskIDs,
+            scope: $memory.taskScope, sort: taskSort, pinned: pinnedTaskIDs,
             onSort: { mode in Task { await preferences.change(.init(.taskSort, value: mode.rawValue), client: client) } },
             onPin: { task, pinned in
                 Task {
@@ -101,7 +101,9 @@ extension JarvisNotesArea {
             onRefresh: { await loadSelectedTab(force: true) },
             onRevalidate: { await loadSelectedTab(newerThan: $0, onlyIfRequired: $0 == nil) },
             onRetry: refreshCurrent,
-            onOpenSource: { task in Task { await openNote(path: task.path) } }
+            onOpenSource: { task in Task { await openNote(path: task.path) } },
+            controller: memory.tasks,
+            onLeave: { memory.leftTasks = Date() }
         )
     }
 

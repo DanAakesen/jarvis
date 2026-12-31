@@ -18,9 +18,9 @@ public enum JarvisHealthFailure: Error, Equatable, Sendable {
             switch error {
             case .networkFailure:
                 self = .offline
-            case .notOwner:
+            case .notOwner, .signInRequired, .httpStatus(401), .httpStatus(403):
                 self = .denied
-            case .httpStatus(404):
+            case .httpStatus(404), .httpStatus(410):
                 self = .unavailable
             default:
                 self = .failed
@@ -45,6 +45,7 @@ public enum JarvisHealthFailure: Error, Equatable, Sendable {
 public struct JarvisHealthLoadMode: Equatable, Sendable {
     public var cacheOnly: Bool
     public var force: Bool
+    public private(set) var revalidate = false
 
     public init(cacheOnly: Bool = false, force: Bool = false) {
         self.cacheOnly = cacheOnly
@@ -53,7 +54,9 @@ public struct JarvisHealthLoadMode: Equatable, Sendable {
 
     /// Targets, the budget and progress follow Settings on any device, so every network pass asks for them again.
     public var forSharedGoals: JarvisHealthLoadMode {
-        cacheOnly ? self : JarvisHealthLoadMode(force: true)
+        var mode = self
+        if !cacheOnly && !force { mode.revalidate = true }
+        return mode
     }
 }
 
@@ -115,7 +118,7 @@ public struct JarvisHealthRead: Sendable {
 
     public init(error: Error, previous: JarvisHealthRead?) {
         let failure = JarvisHealthFailure(error)
-        if let previous, previous.state == .available || previous.state == .empty {
+        if failure != .denied, failure != .unavailable, let previous, previous.state == .available || previous.state == .empty {
             state = previous.state
             items = previous.items
             hasMore = previous.hasMore

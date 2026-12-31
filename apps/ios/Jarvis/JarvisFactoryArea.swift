@@ -92,6 +92,21 @@ private struct FactoryVisitID: Equatable {
     let client: ObjectIdentifier?
 }
 
+/// Keeps the last page, never a pending confirmation or action. The store replaces it on sign-out.
+@MainActor
+final class FactoryPageMemory {
+    let scroll = JarvisPageScroll()
+    let draft = FactoryNewTaskModel()
+    var newTaskOpen = false
+    var projectID: String?
+    var searchText = ""
+    var searching = false
+    var selectedAgent = ""
+    var selectedState = ""
+    var expandedReleaseID: String?
+    var releaseTab = FactoryReleaseTab.releases
+}
+
 /// The Factory area: every project as a card, then one project's Overview, Tasks and Releases. A task, a
 /// release and the new-task card open in place. Opening anything only reads; every action that starts work needs its
 /// own explicit tap.
@@ -121,7 +136,7 @@ struct JarvisFactoryArea: View {
     @State private var settlingIssue: Int?
     @State private var failing: FactoryFailingItem?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var draft = FactoryNewTaskModel()
+    @ObservedObject private var draft: FactoryNewTaskModel
     @EnvironmentObject private var navigation: JarvisNavigationModel
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
@@ -208,8 +223,20 @@ struct JarvisFactoryArea: View {
         self.previewState = previewState
         self.liveUpdatesEnabled = liveUpdatesEnabled
         self.store = store
-        _searchText = State(initialValue: previewState == .search ? "Synthetic" : "")
-        _searching = State(initialValue: previewState == .search)
+        let kept = store.page
+        self.draft = kept.draft
+        _newTaskOpen = State(initialValue: kept.newTaskOpen)
+        if previewState == .search {
+            _searchText = State(initialValue: "Synthetic")
+            _searching = State(initialValue: true)
+        } else if kept.projectID == store.context.projectID {
+            _searchText = State(initialValue: kept.searchText)
+            _searching = State(initialValue: kept.searching)
+            _selectedAgent = State(initialValue: kept.selectedAgent)
+            _selectedState = State(initialValue: kept.selectedState)
+            _expandedReleaseID = State(initialValue: kept.expandedReleaseID)
+            _releaseTab = State(initialValue: kept.releaseTab)
+        }
     }
 
     private var visitID: FactoryVisitID {
@@ -250,6 +277,10 @@ struct JarvisFactoryArea: View {
             if scenePhase != .background { await store.visit(client: client) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
+            clearFilters()
+            expandedReleaseID = nil
+            releaseTab = .releases
+            newTaskOpen = false
             failing = nil
             settlingIssue = nil
             accessChanges += 1
@@ -295,6 +326,16 @@ struct JarvisFactoryArea: View {
         .onDisappear {
             sendPendingVerdicts()
             store.cancelReveal()
+            let kept = store.page
+            guard kept.draft === draft else { return }
+            kept.projectID = projectID
+            kept.searchText = searchText
+            kept.searching = searching
+            kept.selectedAgent = selectedAgent
+            kept.selectedState = selectedState
+            kept.expandedReleaseID = expandedReleaseID
+            kept.releaseTab = releaseTab
+            kept.newTaskOpen = newTaskOpen
         }
         .onChange(of: store.context.projectID) { _, _ in
             expandedReleaseID = nil
@@ -477,6 +518,8 @@ struct JarvisFactoryArea: View {
                 .padding(.bottom, newTaskOpen
                     ? JarvisShellMetrics.floatingBarHeight + theme.spacing.xxxLarge : theme.spacing.large)
             }
+            .jarvisRememberScroll(store.page.scroll, key: projectID.map { "\($0):\(segment.rawValue)" } ?? "projects",
+                                  directed: scrollTarget != nil || store.revealStatus != nil)
             .refreshable { await refresh() }
             .jarvisRefreshing(refreshing)
             .accessibilityIdentifier("factory.page")
@@ -606,6 +649,7 @@ struct JarvisFactoryArea: View {
                 .padding(.top, theme.spacing.small)
                 .padding(.bottom, theme.spacing.large)
             }
+            .jarvisRememberScroll(store.page.scroll, key: "\(project.id):releases:\(releaseTab.rawValue)")
             .refreshable { await refresh() }
         } else if releaseError && !store.isReadingReleases(project.id) {
             failureView { Task { await store.refreshReleases(project.id) } }
@@ -736,8 +780,12 @@ struct JarvisFactoryArea: View {
     /// Only the Create task button calls this. The model refuses a second call while one is running.
     private func createTask() {
         guard let client else { return }
+        let submitted = draft
         Task {
-            await draft.create(client: client, language: language) {
+            guard store.page.draft === submitted else { return }
+            await submitted.create(client: client, language: language) {
+                guard store.page.draft === submitted else { return }
+                store.page.newTaskOpen = false
                 newTaskOpen = false
                 store.releasesChanged()
                 store.refresh()

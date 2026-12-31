@@ -79,6 +79,14 @@ private struct HomeOpeningUpdates: ViewModifier {
 /// Home: the numbers of the day, the Home briefing card (the same message the Windows Home and the Lock Screen show), the open tasks, and the composer that carries a draft into
 /// Chat and Voice.
 struct JarvisTodayScreen: View {
+    @MainActor @Observable
+    final class Memory {
+        var taskScope = VaultTaskScope.personal
+        var listExpanded = false
+        var composer = ComposerDraft()
+        let scroll = JarvisPageScroll()
+    }
+
     enum Sheet: Identifiable {
         case taskDetail(VaultTask), newTask, pinnedNote(VaultNote), arrange
 
@@ -133,18 +141,16 @@ struct JarvisTodayScreen: View {
     }
 
     @State private var healthSyncState: JarvisHealthSyncState?
-    @State private var taskScope = VaultTaskScope.personal
-    @State private var listExpanded = false
+    @Bindable var memory: Memory = Memory()
     /// The task added from this card, kept in view until the next visit.
     @State private var addedTask: VaultTaskWrite?
     @State private var sheet: Sheet?
     /// The card order on this device (#2689). The arrange sheet edits a draft that is saved only on Done.
     @State private var layout = JarvisHomeLayoutStore().load()
     @State private var draftOrder: [String]?
-    @State private var composerDraft = ComposerDraft()
     private var draft: String {
-        get { composerDraft.text }
-        nonmutating set { composerDraft.replace(with: newValue) }
+        get { memory.composer.text }
+        nonmutating set { memory.composer.replace(with: newValue) }
     }
     @StateObject private var dictation = ChatDictation()
     @State private var dictationFailed = false
@@ -196,6 +202,7 @@ struct JarvisTodayScreen: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .scrollIndicators(.hidden)
+        .jarvisRememberScroll(memory.scroll, key: "today")
         .accessibilityIdentifier("today.list")
         .jarvisPageHeader {
             JarvisHomeHeader(title: dateTitle, freshnessText: freshnessText, freshnessState: freshnessState,
@@ -362,7 +369,7 @@ struct JarvisTodayScreen: View {
     /// Chat takes the message as a chip for the next Send. Words typed here go with it, unsent.
     private func continueInChat(_ item: JarvisHomeBriefingItem) {
         dictation.stop()
-        let words = composerDraft.consume()
+        let words = memory.composer.consume()
         composerFocused = false
         onChat(JarvisChatHandoff(text: words, homeFollowUp: ChatHomeFollowUp(ref: item.ref, headline: item.headline)))
     }
@@ -391,7 +398,7 @@ struct JarvisTodayScreen: View {
 
     private var tasksPanel: some View {
         JarvisHomeTasksCard(
-            model: model, language: language, scope: $taskScope, listExpanded: $listExpanded, addedTask: addedTask,
+            model: model, language: language, scope: $memory.taskScope, listExpanded: $memory.listExpanded, addedTask: addedTask,
             pendingTaskIDs: pendingTaskIDs, onNewTask: { sheet = .newTask },
             onOpenTask: { present(.taskDetail($0)) }, onToggle: { await completeTask($0) },
             onPin: { await setPinned($0, $1) }, onOpenTasks: onOpenTasks
@@ -476,7 +483,7 @@ struct JarvisTodayScreen: View {
     private func sendDraft() {
         guard canSend else { return }
         dictation.stop()
-        let text = composerDraft.consume()
+        let text = memory.composer.consume()
         sendCount += 1
         composerFocused = false
         guard !reduceMotion else {
@@ -496,7 +503,7 @@ struct JarvisTodayScreen: View {
     }
 
     private func handOffPlusAction(_ action: JarvisComposerPlusAction) {
-        let text = composerDraft.consume()
+        let text = memory.composer.consume()
         composerFocused = false
         onChat(JarvisChatHandoff(text: text, action: action))
     }
@@ -530,7 +537,7 @@ struct JarvisTodayScreen: View {
     private func toggleDictation() {
         dictationFailed = false
         dictation.dictate(client: dictationClient) { transcript, sends in
-            if composerDraft.applyDictation(transcript, sends: sends) { sendDraft() }
+            if memory.composer.applyDictation(transcript, sends: sends) { sendDraft() }
         } failed: {
             dictationFailed = true
         }
@@ -538,7 +545,7 @@ struct JarvisTodayScreen: View {
 
     private var composer: some View {
         JarvisHomeComposer(
-            language: language, fixtureMode: fixtureMode, draft: $composerDraft, isFocused: $composerFocused,
+            language: language, fixtureMode: fixtureMode, draft: $memory.composer, isFocused: $composerFocused,
             dictation: dictation, capture: capture, captureDictation: captureDictation, voiceModel: voiceModel,
             dictationClient: dictationClient, dictationFailed: dictationFailed, canSend: canSend,
             isDictateDisabled: dictateUnavailable, announcesVoiceStatus: sheet == nil, sends: sendCount,
@@ -569,11 +576,11 @@ struct JarvisTodayScreen: View {
             arrangeItems: visibleSections.map { JarvisReorderItem(path: $0.rawValue, title: title(of: $0), location: "") },
             onArrangeChanged: { draftOrder = $0 }, onArrangeFinished: { finishArrange(keep: $0) },
             onClose: { sheet = nil },
-            taskScope: taskScope,
+            taskScope: memory.taskScope,
             onTaskAdded: { added in
                 addedTask = added
                 // The scope can be changed in the editor: Home follows it, so the new task is in view.
-                if let scope = added.scope { taskScope = scope }
+                if let scope = added.scope { memory.taskScope = scope }
                 successConfirmation = JarvisSuccessConfirmation(message: JarvisNotesCopy(language: language).saved)
             }
         )

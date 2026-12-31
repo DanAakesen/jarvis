@@ -35,6 +35,7 @@ struct FactoryRevealStatus: Equatable {
 /// quietly, so a busy project never keeps the page reloading.
 @MainActor
 final class JarvisFactoryStore: ObservableObject {
+    @Published private(set) var page = FactoryPageMemory()
     @Published var context = FactoryViewContext() {
         // Where Dan is; a slow lookup only moves him if he stayed there.
         didSet {
@@ -97,6 +98,7 @@ final class JarvisFactoryStore: ObservableObject {
 
     func clear() {
         generation = UUID()
+        page = FactoryPageMemory()
         verdicts.disconnect()
         loops.values.forEach { $0.cancel() }
         loops = [:]
@@ -291,7 +293,9 @@ final class JarvisFactoryStore: ObservableObject {
                     self.feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
                     read = true
                     self.isOffline = false
-                case .failed: read = false
+                case .failed(let error, _):
+                    self.feeds[projectID]?.failedRead(error, boardOnly: true)
+                    read = false
                 case .refreshing: break
                 }
             }
@@ -456,7 +460,12 @@ final class JarvisFactoryStore: ObservableObject {
                 switch update {
                 case .fresh(let value):
                     self.releases[projectID, default: FactoryReleaseFeed()].accept(value, askedAt: askedAt, complete: true)
-                case .failed: self.releases[projectID]?.failHistory()
+                case .failed(let error, _):
+                    if JarvisReadFailure.withdrawsValue(error) {
+                        self.releases[projectID]?.fail(asked: since, error: error)
+                    } else {
+                        self.releases[projectID]?.failHistory()
+                    }
                 case .cached, .refreshing: break
                 }
             }
@@ -485,7 +494,7 @@ final class JarvisFactoryStore: ObservableObject {
                     self.releases[projectID, default: FactoryReleaseFeed()].accept(value, askedAt: askedAt)
                     self.isOffline = false
                 case .failed(let error, _):
-                    self.releases[projectID, default: FactoryReleaseFeed()].fail(asked: since)
+                    self.releases[projectID, default: FactoryReleaseFeed()].fail(asked: since, error: error)
                     // Only a pull says the network is gone; a read behind the page never does.
                     if asked && JarvisFactoryConnectionPolicy.isNetworkFailure(error) { self.isOffline = true }
                 case .refreshing: break
@@ -563,7 +572,9 @@ final class JarvisFactoryStore: ObservableObject {
             case .cached(let value, false), .fresh(let value):
                 succeeded = feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
                 if succeeded { reconcile(projectID) }
-            case .failed: succeeded = false
+            case .failed(let error, _):
+                feeds[projectID]?.failedRead(error, boardOnly: false)
+                succeeded = false
             case .cached, .refreshing: break
             }
         }
@@ -575,7 +586,9 @@ final class JarvisFactoryStore: ObservableObject {
                 switch update {
                 case .cached(let value, false), .fresh(let value):
                     boardRead = feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
-                case .failed: boardRead = false
+                case .failed(let error, _):
+                    feeds[projectID]?.failedRead(error, boardOnly: true)
+                    boardRead = false
                 case .cached, .refreshing: break
                 }
             }
@@ -604,7 +617,13 @@ final class JarvisFactoryStore: ObservableObject {
                 list.received(askedAt: askedAt)
                 listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
                 isOffline = false
-            case .failed: list.fail(asked: since, behind: behind)
+            case .failed(let error, _):
+                if JarvisReadFailure.withdrawsValue(error) {
+                    clear()
+                    list.unavailable()
+                    return
+                }
+                list.fail(asked: since, behind: behind)
             case .refreshing: break
             }
         }
@@ -712,6 +731,7 @@ final class JarvisFactoryStore: ObservableObject {
                 isOffline = false
             case .failed(let error, _):
                 succeeded = false
+                feeds[projectID]?.failedRead(error, boardOnly: false)
                 // One quiet read that fails is not a lost network; one he asked for, or a second, is.
                 if !JarvisFactoryConnectionPolicy.isNetworkFailure(error) {
                     isOffline = false
@@ -741,7 +761,9 @@ final class JarvisFactoryStore: ObservableObject {
                 succeeded = true
                 isOffline = false
             // Only the report says offline: a board that failed beside a good report is not a lost network.
-            case .failed: succeeded = false
+            case .failed(let error, _):
+                feeds[projectID]?.failedRead(error, boardOnly: true)
+                succeeded = false
             case .refreshing: break
             }
         }

@@ -573,6 +573,7 @@ public struct JarvisStatusViewState: Equatable, Sendable {
     }
 
     public mutating func failed(_ error: Error) {
+        if JarvisReadFailure.withdrawsValue(error) { snapshot = nil }
         failure = JarvisInsightsFailure(error)
         isLoading = false
     }

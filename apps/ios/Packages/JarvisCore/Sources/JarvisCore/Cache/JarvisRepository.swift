@@ -31,7 +31,7 @@ public enum JarvisRepositoryKind: String, CaseIterable, Sendable {
     /// fresh, or a new day began. A shorter absence keeps what it shows.
     public func isOutdated(leftAt: Date, now: Date, calendar: Calendar) -> Bool {
         let parts = freshness.components
-        return now.timeIntervalSince(leftAt) >= Double(parts.seconds) || !calendar.isDate(leftAt, inSameDayAs: now)
+        return now < leftAt || now.timeIntervalSince(leftAt) >= Double(parts.seconds) || !calendar.isDate(leftAt, inSameDayAs: now)
     }
 
     /// The storage key for one kind and an optional scope (a project, a period, a folder).
@@ -46,8 +46,25 @@ public enum JarvisFetchResult<Value: Sendable>: Sendable {
     case notModified
 }
 
-/// One state a screen sees while a repository loads. `failed` keeps the last cached value so the screen stays
-/// useful, and carries the error so the failure is visible rather than an empty state.
+/// A temporary failure can keep the previous answer. An explicit refusal or deletion withdraws it,
+/// including from a page that already received the cached update.
+public enum JarvisReadFailure {
+    public static func withdrawsValue(_ error: any Error) -> Bool {
+        switch error {
+        case JarvisClientError.signInRequired, JarvisClientError.notOwner,
+             JarvisClientError.httpStatus(401), JarvisClientError.httpStatus(403),
+             JarvisClientError.httpStatus(404), JarvisClientError.httpStatus(410),
+             JarvisSettingsClientError.signInRequired, JarvisSettingsClientError.notOwner,
+             JarvisSettingsClientError.notFound, JarvisNotesClientError.noteNotFound,
+             WorkspacesClientError.itemNotFound, JarvisFactoryClientError.taskNotFound:
+            true
+        default:
+            false
+        }
+    }
+}
+
+/// One state a screen sees while a repository loads. A failure carries the last usable value, if any.
 public enum JarvisRepositoryUpdate<Value: Sendable>: Sendable {
     case cached(Value, isStale: Bool)
     case refreshing
@@ -262,7 +279,9 @@ public actor JarvisCache {
         guard let account, isCurrent(session) else { return nil }
         for (task, change) in mutations where change.affects(account, key) { await task.value }
         guard isCurrent(session), !Task.isCancelled else { return nil }
-        return await storage.read(account: account, key: key)
+        let entry = await storage.read(account: account, key: key)
+        guard isCurrent(session), !Task.isCancelled else { return nil }
+        return entry
     }
 
     /// An entry is stamped with the moment its request began: it holds nothing changed after that for certain.
@@ -285,6 +304,15 @@ public actor JarvisCache {
     }
 
     fileprivate func timestamp() -> Date { now() }
+
+    /// Remove the copy before the shared request ends. Readers must receive the refusal once,
+    /// without treating it as a new edit and starting another automatic read.
+    fileprivate func withdraw(_ key: String, session: UUID, revision: UUID) async {
+        guard isCurrent(session, key: key, revision: revision), let account else { return }
+        // A dropped notification means a successful write and asks the badge owner to fetch.
+        // A refusal must not schedule that fetch.
+        await persist(.remove(account: account, key: key))
+    }
 
     /// Drops one entry after a write that changed it, so the next open fetches instead of showing the old list.
     public func invalidate(kind: JarvisRepositoryKind, scope: String = "") async {
@@ -341,10 +369,11 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         self.refreshTimeout = refreshTimeout
         self.cache = cache
         self.key = kind.key(scope: scope)
-        // Reads that can overlap: the Factory, the open tasks and what launch reads ahead. An identical read joins the
-        // one on its way; a forced one replaces it.
+        // Join only scopes that identify the complete request. For example, Notes pins still take a
+        // separate set of paths. A forced read replaces the in-flight answer for the same scope.
         self.sharesRefresh = switch (kind, scope) {
-        case (.factory, _), (.tasks, "open"), (.notes, "graph"), (.notes, "tree"), (.settings, ""),
+        case (.factory, _), (.tasks, "open"), (.notes, "graph"), (.notes, "tree"), (.settings, _),
+             (.health, _), (.workspaces, _), (.calendar, _), (.status, _), (.usage, _),
              (.proactive, "status"), (.proactive, "items"): true
         default: false
         }
@@ -381,12 +410,14 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     }
 
     private func updates(
-        force: Bool, newerThan: Requirement? = nil, onlyIfRequired: Bool = false, superseded: SupersededFlag?
+        force: Bool, newerThan: Requirement? = nil, onlyIfRequired: Bool = false, superseded: SupersededFlag?,
+        revalidate: Bool = false
     ) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
         AsyncStream { continuation in
             let task = Task {
                 await run(
-                    force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: superseded
+                    force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: superseded,
+                    revalidate: revalidate
                 ) { update, _ in continuation.yield(update) }
                 continuation.finish()
             }
@@ -415,7 +446,11 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     /// value without any request (instant first paint). Otherwise the call waits for the refresh and keeps the cached
     /// value when it fails, reporting the failure beside it. `newerThan` refreshes a copy asked for before that moment,
     /// joining an identical read already running.
-    public func resolve(cacheOnly: Bool = false, force: Bool = false, newerThan: Date? = nil) async -> JarvisResolved<Value> {
+    /// `revalidate` checks even a young copy, joining a check already in progress. A pull or save uses
+    /// `force` when it needs to replace that earlier check.
+    public func resolve(
+        cacheOnly: Bool = false, force: Bool = false, newerThan: Date? = nil, revalidate: Bool = false
+    ) async -> JarvisResolved<Value> {
         if cacheOnly { return JarvisResolved(value: await cachedValue(), error: nil) }
         guard let session = await cache.session() else { return JarvisResolved(value: nil, error: nil) }
         var value: Value?
@@ -423,7 +458,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         let superseded = SupersededFlag()
         var required: Requirement?
         if let newerThan { required = { (_: Value) -> Date? in newerThan } }
-        for await update in updates(force: force, newerThan: required, superseded: superseded) {
+        for await update in updates(force: force, newerThan: required, superseded: superseded, revalidate: revalidate) {
             switch update {
             case .cached(let cached, _):
                 value = cached
@@ -433,7 +468,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             case .refreshing:
                 break
             case .failed(let failure, let cached):
-                value = cached ?? value
+                value = JarvisReadFailure.withdrawsValue(failure) ? nil : cached ?? value
                 error = failure
             }
         }
@@ -448,7 +483,8 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     }
 
     private func run(
-        force: Bool, newerThan: Requirement?, onlyIfRequired: Bool, superseded: SupersededFlag?, send: @escaping Sink
+        force: Bool, newerThan: Requirement?, onlyIfRequired: Bool, superseded: SupersededFlag?,
+        revalidate: Bool = false, send: @escaping Sink
     ) async {
         let signpost = JarvisSignpost.begin("open", key)
         defer { JarvisSignpost.end("open", signpost) }
@@ -459,7 +495,8 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         while !Task.isCancelled {
             let change = superseded ?? (sharesRefresh ? SupersededFlag() : nil)
             await readRevision(
-                session, force: replace, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: change,
+                session, force: replace || revalidate, replace: replace,
+                newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: change,
                 send: send)
             guard superseded == nil, change?.isSet == true, await cache.isCurrent(session) else { return }
             replace = false
@@ -467,10 +504,10 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     }
 
     private func readRevision(
-        _ session: UUID, force: Bool, newerThan: Requirement?, onlyIfRequired: Bool, superseded: SupersededFlag?,
+        _ session: UUID, force: Bool, replace: Bool, newerThan: Requirement?, onlyIfRequired: Bool, superseded: SupersededFlag?,
         send: @escaping Sink
     ) async {
-        let revision = await cache.revision(for: key, replacingFor: sharesRefresh && force ? session : nil)
+        let revision = await cache.revision(for: key, replacingFor: sharesRefresh && replace ? session : nil)
         let id = JarvisCache.RefreshID(revision: revision, valueType: ObjectIdentifier(Value.self), timeout: refreshTimeout)
         guard sharesRefresh else {
             await read(
@@ -512,7 +549,7 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         if freshness > 0, let entry, let value {
             let required = after ?? newerThan?(value)
             let age = await cache.age(of: entry)
-            isFresh = (onlyIfRequired || age < freshness) && required.map { entry.fetchedAt >= $0 } != false
+            isFresh = age >= 0 && (onlyIfRequired || age < freshness) && required.map { entry.fetchedAt >= $0 } != false
         }
         guard await stillCurrent() else { return }
         if let value {
@@ -527,7 +564,15 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         do {
             let validator = value == nil ? nil : entry?.validator
             let operation: @Sendable (Date) async throws -> Value = { [fetch, refreshTimeout] requestedAt in
-                let result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
+                let result: JarvisFetchResult<Value>
+                do {
+                    result = try await withDeadline(refreshTimeout) { try await fetch(validator) }
+                } catch {
+                    if JarvisReadFailure.withdrawsValue(error) {
+                        await cache.withdraw(key, session: session, revision: revision)
+                    }
+                    throw error
+                }
                 try Task.checkCancellation()
                 switch result {
                 case .modified(let fresh, let validator):
@@ -564,6 +609,10 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
             }
         } catch {
             guard await stillCurrent() else { return }
+            if JarvisReadFailure.withdrawsValue(error) {
+                send(.failed(error, cached: nil), nil)
+                return
+            }
             // A request this read only joined, begun before what it needs, says nothing about now: one is made after it.
             var needed: Date?
             if let value { needed = newerThan?(value) } else if newerThan != nil { needed = askedAt }
@@ -706,7 +755,9 @@ public enum JarvisCardState<Value: Sendable>: Sendable {
         case .refreshing:
             if case .loaded = self {} else { self = .loading }
         case .failed(let error, let cached):
-            if let cached {
+            if JarvisReadFailure.withdrawsValue(error) {
+                self = .failed(error)
+            } else if let cached {
                 self = .loaded(cached, refreshFailed: true)
             } else if let value {
                 self = .loaded(value, refreshFailed: true)

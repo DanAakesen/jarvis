@@ -49,7 +49,10 @@ public struct FactoryReleaseFeed: Equatable, Sendable {
         if let shown = askedAt, let date, date < shown { return }
         var next = value
         if complete { next.historyPending = nil }
-        if next.graph == nil && next.historyPending == true { next.graph = view?.graph }
+        let sameSource = view?.project.id == value.project.id && view?.project.repo == value.project.repo
+            && view?.project.defaultBranch == value.project.defaultBranch
+        if sameSource, next.graph == nil, next.historyPending == true { next.graph = view?.graph }
+        if !sameSource { historyFailed = false }
         if next.historyPending != true { historyFailed = false }
         view = next
         askedAt = date ?? askedAt
@@ -57,7 +60,8 @@ public struct FactoryReleaseFeed: Equatable, Sendable {
     }
 
     /// The read that asked at `asked` failed; what is shown stays.
-    public mutating func fail(asked: Date) {
+    public mutating func fail(asked: Date, error: (any Error)? = nil) {
+        if let error, JarvisReadFailure.withdrawsValue(error) { self = Self() }
         failedSince = failedSince.map { max($0, asked) } ?? asked
     }
 

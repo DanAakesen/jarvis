@@ -2,18 +2,34 @@ import XCTest
 @testable import JarvisCore
 
 final class FactoryReleaseFeedTests: XCTestCase {
-    private func view(_ sha: String, graph: String? = nil, pending: Bool = false) throws -> FactoryReleaseView {
+    private func view(
+        _ sha: String, graph: String? = nil, pending: Bool = false, branch: String = "main"
+    ) throws -> FactoryReleaseView {
         let graphJSON = graph.map {
             #"{"fetchedAt":"2026-03-10T12:00:00Z","truncated":false,"commits":[{"sha":"\#($0)","message":"m","author":"a","committedAt":"2026-03-10T11:00:00Z","parents":[]}]}"#
         } ?? "null"
         return try JSONDecoder().decode(FactoryReleaseView.self, from: Data(#"""
-        {"project":{"id":"1","name":"Example","repo":"example/example","defaultBranch":"main"},
+        {"project":{"id":"1","name":"Example","repo":"example/example","defaultBranch":"\#(branch)"},
         "releases":[{"id":"31","version":"v1","sha":"\#(sha)","createdAt":"2026-03-10T10:00:00Z"}],
         "pullRequests":[],"workflowRuns":[],"deployments":[],"graph":\#(graphJSON)\#(pending ? #","historyPending":true"# : "")}
         """#.utf8))
     }
 
     private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testReturningToReleasesKeepsTheRowsOfflineButNeverBorrowsAnotherBranchOrRevokedData() throws {
+        var feed = FactoryReleaseFeed()
+        feed.accept(try view("a", graph: "a"), askedAt: start)
+        let minute = start.addingTimeInterval(61)
+        feed.fail(asked: minute, error: JarvisClientError.networkFailure)
+        XCTAssertEqual(feed.view?.releases.first?.sha, "a")
+        feed.accept(try view("b", pending: true, branch: "next"), askedAt: minute)
+        XCTAssertNil(feed.view?.graph)
+        XCTAssertEqual(feed.view?.releases.first?.sha, "b")
+        feed.fail(asked: minute, error: JarvisClientError.notOwner)
+        XCTAssertNil(feed.view)
+        XCTAssertTrue(feed.failed)
+    }
 
     func testAnOlderAnswerNeverReplacesAndAPendingHistoryKeepsTheShownOne() throws {
         var feed = FactoryReleaseFeed()

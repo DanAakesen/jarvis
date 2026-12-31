@@ -121,7 +121,22 @@ struct JarvisHealthCopy {
     }
 }
 
+/// A same-day return can draw the dashboard and the Training choices before any async read.
+/// Only settled display data lives here. Edits, confirmations and sends stay with their owners.
+@MainActor
+final class JarvisHealthPageMemory {
+    let scroll = JarvisPageScroll()
+    var tab = JarvisHealthTab.overview
+    var training = JarvisHealthTrainingState()
+    var period: JarvisHealthPeriod?
+    var dashboard: JarvisHealthDashboardData?
+    var lifts: [[String: JSONValue]]?
+    var meals: [JarvisMealLogPage.Meal]?
+    var sleep: JarvisSharedSleepGoal?
+}
+
 struct JarvisHealthArea: View {
+    private let memory: JarvisHealthPageMemory
     let client: JarvisHealthClient?
     let language: JarvisAppLanguage
     let observeRefreshEvents: Bool
@@ -163,6 +178,7 @@ struct JarvisHealthArea: View {
     @State private var mealScan = JarvisMealScan()
     @State private var mealReceipt: Double?
     @State private var todayMeals: [JarvisMealLogPage.Meal] = []
+    @State private var mealsDay: String?
     @State private var mealsLoading = true
     @State private var mealRead = UUID()
     @State private var mealsFailed = false
@@ -212,8 +228,25 @@ struct JarvisHealthArea: View {
         onSyncScale: ((JarvisHealthClient) async throws -> Bool)? = nil,
         onMealPhoto: ((Data) -> Void)? = nil,
         quickAction: Binding<JarvisQuickAction?> = .constant(nil),
-        requestedTab: Binding<JarvisHealthTab?> = .constant(nil)
+        requestedTab: Binding<JarvisHealthTab?> = .constant(nil),
+        memory: JarvisHealthPageMemory = JarvisHealthPageMemory()
     ) {
+        self.memory = memory
+        let current = JarvisHealthPeriod.make(.thirtyDays, now: now)
+        if client != nil, memory.period == current, let kept = memory.dashboard {
+            _dashboard = State(initialValue: kept)
+            _dashboardPeriod = State(initialValue: current)
+            _sharedSleep = State(initialValue: memory.sleep)
+            if let lifts = memory.lifts {
+                _lifts = State(initialValue: lifts)
+                _liftsLoaded = State(initialValue: true)
+            }
+            if let meals = memory.meals {
+                _todayMeals = State(initialValue: meals)
+                _mealsDay = State(initialValue: current.endDate)
+                _mealsLoading = State(initialValue: false)
+            }
+        }
         _quickAction = quickAction
         _requestedTab = requestedTab
         self.client = client
@@ -341,7 +374,14 @@ struct JarvisHealthArea: View {
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
             quickReturn?.cancel()
         }
-        .onDisappear { quickReturn?.cancel() }
+        .onDisappear {
+            quickReturn?.cancel()
+            memory.period = dashboardPeriod
+            memory.dashboard = dashboard
+            memory.sleep = sharedSleep
+            memory.lifts = liftsLoaded ? lifts : nil
+            memory.meals = mealsDay != nil && mealsDay == dashboardPeriod?.endDate ? todayMeals : nil
+        }
         .task {
             guard observeRefreshEvents else { return }
             while !Task.isCancelled {
@@ -446,8 +486,8 @@ struct JarvisHealthArea: View {
     /// Scan meal from Home starts on the Nutrition tab, where its button is.
     private var page: some View {
         JarvisHealthPage(snapshot: snapshot, actions: actions,
-                         tab: quickAction == .scanMeal ? .nutrition : requestedTab ?? .overview,
-                         span: $span, requestedTab: requestedTab)
+                         tab: quickAction == .scanMeal ? .nutrition : requestedTab ?? memory.tab,
+                         span: $span, requestedTab: requestedTab, memory: memory)
     }
 
     private var snapshot: JarvisHealthSnapshot {
@@ -472,7 +512,7 @@ struct JarvisHealthArea: View {
         value.savedWorkoutsFrom = savedWorkoutsFrom
         value.deletingWorkoutID = deletingWorkoutID
         value.workoutWriteFailed = workoutWriteFailed
-        value.meals = todayMeals
+        value.meals = mealsDay == period.endDate ? todayMeals : []
         value.mealsLoading = mealsLoading
         value.mealsFailed = mealsFailed
         value.mealReceipt = mealReceipt
@@ -554,17 +594,25 @@ struct JarvisHealthArea: View {
         }
         let request = UUID()
         mealRead = request
-        mealsLoading = true
+        let day = JarvisHealthPeriod.make(.today, now: now)
+        mealsLoading = mealsDay != day.endDate
         defer { if mealRead == request { mealsLoading = false } }
         do {
-            let page = try await client.mealLog(period: JarvisHealthPeriod.make(.today, now: now), before: nil)
+            let page = try await client.mealLog(period: day, before: nil)
             try Task.checkCancellation()
-            guard mealRead == request else { return }
+            guard mealRead == request, period.endDate == day.endDate else { return }
+            mealsDay = day.endDate
             todayMeals = page.items
             mealsFailed = false
         } catch is CancellationError {
         } catch {
-            if mealRead == request, !Task.isCancelled { mealsFailed = true }
+            if mealRead == request, !Task.isCancelled {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    todayMeals = []
+                    mealsDay = nil
+                }
+                mealsFailed = true
+            }
         }
     }
 
@@ -885,6 +933,9 @@ struct JarvisHealthArea: View {
         liftLoadID = loadID
         guard let client, liftsAvailable else {
             liftsLoading = false
+            lifts = []
+            liftCursor = nil
+            liftsLoaded = false
             liftFailure = .unavailable
             return
         }
@@ -913,6 +964,11 @@ struct JarvisHealthArea: View {
         } catch is CancellationError {
         } catch {
             if liftLoadID == loadID {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    lifts = []
+                    liftCursor = nil
+                    liftsLoaded = false
+                }
                 liftFailure = JarvisHealthFailure(error)
                 liftFailedMore = more
             }
@@ -981,8 +1037,11 @@ struct JarvisHealthArea: View {
         async let budget: Void = loadTodayBudget(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
         async let progress: Void = loadProgress(client: client, mode: goals, period: selectedPeriod, loadID: loadID)
         _ = await (training, nutrition, budget)
-        // A cache-only pass may have found nothing, so only an answer from the network ends the placeholder.
-        if !mode.cacheOnly, ownsDashboardLoad(loadID, period: selectedPeriod) { dashboard?.loading = false }
+        // A complete cached answer also ends the placeholder, including during a slow first check.
+        if ownsDashboardLoad(loadID, period: selectedPeriod),
+           !mode.cacheOnly || (dashboard?.trainingTargets != nil && dashboard?.nutritionTargets != nil && dashboard?.todayBudget != nil) {
+            dashboard?.loading = false
+        }
         _ = await (reads, progress, sleepGoal)
     }
 
@@ -1008,6 +1067,9 @@ struct JarvisHealthArea: View {
         ) { try await client.fetchWeeklyAssessment(validator: $0) }
         let results = await (week, month, weekly)
         guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
+        if results.0.failure == .denied || results.0.failure == .unavailable { dashboard?.progress = nil }
+        if results.1.failure == .denied || results.1.failure == .unavailable { dashboard?.monthProgress = nil }
+        if results.2.failure == .denied || results.2.failure == .unavailable { dashboard?.weekly = nil }
         if let value = results.0.value, value.date == day { dashboard?.progress = value }
         dashboard?.progressFailed = results.0.failure != nil
         if let value = results.1.value, value.date == day { dashboard?.monthProgress = value }
@@ -1023,6 +1085,13 @@ struct JarvisHealthArea: View {
         ) { try await client.fetchCapabilities(validator: $0) }
         guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
         dashboard?.failure = capabilitiesRead.failure
+        if capabilitiesRead.failure == .denied || capabilitiesRead.failure == .unavailable {
+            dashboard = JarvisHealthDashboardData(preset: periodPreset)
+            dashboard?.failure = capabilitiesRead.failure
+            lifts = []
+            liftsLoaded = false
+            liftCursor = nil
+        }
         guard let capabilities = capabilitiesRead.value ?? dashboard?.capabilities else {
             if mode.cacheOnly { return }
             dashboard?.failure = capabilitiesRead.failure ?? .failed
@@ -1084,7 +1153,8 @@ struct JarvisHealthArea: View {
             .health, scope: "training-targets", mode: mode
         ) { try await client.fetchTrainingTargets(validator: $0) }
         guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
-        dashboard?.trainingTargets = result.value ?? dashboard?.trainingTargets
+        if result.failure == .denied || result.failure == .unavailable { dashboard?.trainingTargets = nil }
+        else if let value = result.value { dashboard?.trainingTargets = value }
         dashboard?.trainingTargetFailure = result.failure
     }
 
@@ -1096,7 +1166,8 @@ struct JarvisHealthArea: View {
             .health, scope: "nutrition-targets", mode: mode
         ) { try await client.fetchNutritionTargets(validator: $0) }
         guard ownsDashboardLoad(loadID, period: selectedPeriod) else { return }
-        dashboard?.nutritionTargets = result.value ?? dashboard?.nutritionTargets
+        if result.failure == .denied || result.failure == .unavailable { dashboard?.nutritionTargets = nil }
+        else if let value = result.value { dashboard?.nutritionTargets = value }
         dashboard?.nutritionTargetFailure = result.failure
     }
 
@@ -1154,11 +1225,11 @@ struct JarvisHealthArea: View {
         if mode.cacheOnly {
             // The cached year, else the cached short range: whatever the phone already holds, at once.
             guard await publish(historyPeriod) else { return }
-            if onScreen()?.items.isEmpty != false { _ = await publish(shortPeriod) }
+            if onScreen()?.state == .loading { _ = await publish(shortPeriod) }
             return
         }
         var shortRows: [[String: JSONValue]]?
-        if onScreen()?.items.isEmpty != false {
+        if onScreen()?.state != .empty && onScreen()?.items.isEmpty != false {
             guard await publish(shortPeriod) else { return }
             if let read = onScreen(), read.failure == nil, !read.items.isEmpty { shortRows = read.items }
         }
@@ -1241,8 +1312,9 @@ struct JarvisHealthArea: View {
     ) async -> JarvisHealthAnswer<Value> {
         if mode.cacheOnly { return JarvisHealthAnswer(value: await repository.cachedValue(), error: nil) }
         var outcome = JarvisHealthAnswer<Value>.pending
-        for _ in 0..<Self.answerAttempts {
-            let result = await repository.resolve(force: mode.force)
+        for attempt in 0..<Self.answerAttempts {
+            // A save or pull may have replaced this read. Rejoin it once instead of replacing it again.
+            let result = await repository.resolve(force: attempt == 0 && mode.force, revalidate: attempt == 0 && mode.revalidate)
             if Task.isCancelled { return .pending }
             outcome = JarvisHealthAnswer(value: result.value, error: result.error)
             if result.superseded { continue }
@@ -1287,11 +1359,8 @@ struct JarvisHealthArea: View {
         } catch {
             return JarvisHealthRead(error: error, previous: previous)
         }
-        let scope = [
-            "read", source.rawValue, period?.startDate ?? "-", period?.endDate ?? "-", metric ?? "-",
-        ].joined(separator: ":")
         let repository: JarvisRepository<JarvisHealthStoredRead> = await JarvisAppCache.repository(
-            .health, scope: scope
+            .health, scope: query.historyScope
         ) { _ in try await client.fetchStoredRead(query) }
         let reply = await answer(from: repository, mode: mode)
         if Task.isCancelled { return .pending(previous: previous) }

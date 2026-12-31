@@ -13,6 +13,7 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         }
         XCTAssertFalse(isOutdated(noon, 60), "one minute later")
         XCTAssertFalse(isOutdated(noon, 299))
+        XCTAssertTrue(isOutdated(noon, -1), "clock corrected backwards")
         XCTAssertTrue(isOutdated(noon, 300))
         XCTAssertTrue(isOutdated(beforeMidnight, 90), "a new day, though only moments away")
     }
@@ -455,7 +456,9 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
         await cache.bind(account: "one")
         for (kind, scope) in [(JarvisRepositoryKind.notes, "graph"), (.notes, "tree"), (.settings, ""),
-                              (.proactive, "status"), (.proactive, "items")] {
+                              (.proactive, "status"), (.proactive, "items"), (.health, "training-targets"),
+                              (.settings, "sleepTarget"), (.workspaces, "saved"), (.usage, "2026-12"),
+                              (.status, ""), (.calendar, "week")] {
             let gate = Gate(), calls = Calls()
             defer { gate.open() }
             let repository = JarvisRepository<Int>(cache: cache, kind: kind, scope: scope) { _ in
@@ -473,6 +476,76 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
             XCTAssertEqual([first, second], [1, 1], "\(kind) \(scope)")
             let count = await calls.count
             XCTAssertEqual(count, 1, "\(kind) \(scope)")
+        }
+    }
+
+    func testReturnShowsRowsBeforeTheDelayedCheckThenAcceptsAnEditAndDeletion() async throws {
+        let clock = Clock(), gate = Gate(), calls = Calls()
+        defer { gate.open() }
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "one")
+        let repository = JarvisRepository<[Int]>(cache: cache, kind: .workspaces, scope: "saved") { _ in
+            let call = await calls.next()
+            if call == 2 { await gate.pause() }
+            return .modified(call == 1 ? [1, 2] : [3], validator: nil)
+        }
+        var page = JarvisCardState<[Int]>.loading
+        for await update in repository.updates() { page.apply(update) }
+        for await update in repository.updates() { page.apply(update) }
+        let initialReads = await calls.count
+        XCTAssertEqual(initialReads, 1)
+        clock.advance(61)
+        var updates = repository.updates().makeAsyncIterator()
+        let first = await updates.next()
+        guard case .cached(let rows, isStale: true) = first else { return XCTFail("First paint must be cached") }
+        XCTAssertEqual(rows, [1, 2])
+        try await gate.wait()
+        let joined = Task { await repository.resolve(revalidate: true) }
+        let early = try? await withDeadline(.milliseconds(50)) { await joined.value }
+        XCTAssertNil(early)
+        gate.open()
+        while let update = await updates.next() { page.apply(update) }
+        let checked = await joined.value
+        XCTAssertEqual(page.value, [3])
+        XCTAssertEqual(checked.value, [3])
+        let reads = await calls.count
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testHealthKeepsOnlyMatchingHistoriesAndNeverKeepsRowsAfterDenial() throws {
+        let period = try XCTUnwrap(JarvisHealthPeriod(startDate: "2026-12-01", endDate: "2026-12-30"))
+        let short = try JarvisHealthQuery(source: .metrics, period: period, metric: "steps", limit: 100)
+        let full = try JarvisHealthQuery(source: .metrics, period: period, metric: "steps", limit: 500)
+        XCTAssertNotEqual(short.historyScope, full.historyScope)
+        let rows = JarvisHealthRead(items: [["value": .number(5)]])
+        XCTAssertEqual(JarvisHealthRead(error: JarvisClientError.networkFailure, previous: rows).items, rows.items)
+        XCTAssertTrue(JarvisHealthRead(error: JarvisClientError.notOwner, previous: rows).items.isEmpty)
+    }
+
+    func testOfflineReturnKeepsTheRowsButRevocationRemovesThemFromPageAndCache() async {
+        for error in [JarvisClientError.notOwner, .signInRequired, .httpStatus(403), .httpStatus(404), .httpStatus(410)] {
+            let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+            await cache.bind(account: "one")
+            let calls = Calls()
+            let repository = JarvisRepository<[Int]>(cache: cache, kind: .workspaces, scope: "saved") { _ in
+                switch await calls.next() {
+                case 1: return .modified([1], validator: "before")
+                case 2: throw JarvisClientError.networkFailure
+                default: throw error
+                }
+            }
+            var page = JarvisCardState<[Int]>.loading
+            for await update in repository.updates() { page.apply(update) }
+            for await update in repository.updates(force: true) { page.apply(update) }
+            XCTAssertEqual(page.value, [1])
+            XCTAssertTrue(page.refreshFailed)
+            for await update in repository.updates(force: true) { page.apply(update) }
+            XCTAssertNil(page.value)
+            let stored = await repository.cachedValue()
+            XCTAssertNil(stored)
+            let next = await repository.resolve()
+            XCTAssertNil(next.value)
+            XCTAssertEqual(next.error as? JarvisClientError, error)
         }
     }
 
