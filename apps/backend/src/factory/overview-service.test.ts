@@ -82,7 +82,7 @@ function mergedTask(number: number, pull: number): TaskRecord {
   };
 }
 
-function harness() {
+function harness(answerWithinMs?: number) {
   let now = start;
   const world = {
     issues: [issue(1)] as FactoryBoardIssue[],
@@ -128,13 +128,23 @@ function harness() {
     tokens: { issueForRepositoryRead: async () => { world.onBuild?.(); return 'token'; } },
     deployments: { latestDeployment },
     announce,
+    ...(answerWithinMs === undefined ? {} : { answerWithinMs }),
   });
   return {
     service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
     advance: (ms: number) => { now += ms; },
+    /** Keeps the next GitHub reads waiting until the returned release is called. */
+    hold: () => {
+      let release!: () => void;
+      world.readGate = new Promise<void>((resolve) => { release = resolve; });
+      return () => { world.readGate = null; release(); };
+    },
     item: (overview: FactoryOverview, number: number) => overview.items.find((candidate) => candidate.issue.number === number)!,
   };
 }
+
+/** Lets every already released read finish. */
+const settle = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 describe('Factory overview service', () => {
   it('serves one build to concurrent requests and keeps it for a minute', async () => {
@@ -148,6 +158,116 @@ describe('Factory overview service', () => {
     h.advance(seconds(2));
     await h.service.get(project);
     expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers a slow rebuild with the last reading and says once when a changed or cleared one is in', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    let release = h.hold();
+    h.advance(seconds(61));
+    // Nothing is known to have changed: the reading of a minute ago is given as it is, and unchanged news is not announced.
+    expect((await h.service.get(project)).stale).toBe(false);
+    release();
+    await settle();
+    expect(h.announce).not.toHaveBeenCalled();
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.read).toHaveBeenCalledTimes(2);
+
+    release = h.hold();
+    h.advance(minutes(5));
+    const old = await h.service.get(project);
+    expect(old.stale).toBe(true);
+    expect(old.items.map((item) => item.stale)).toEqual([false]);
+    release();
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, false]]);
+    // The reread that announcement prompts is current and starts nothing, so it cannot announce again.
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.read).toHaveBeenCalledTimes(3);
+
+    // A stale mark is cleared once a minute at most; changed news is sent at once.
+    release = h.hold();
+    h.service.invalidate(project.id);
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    h.world.issues = [issue(1, { labels: ['needs-decision'] })];
+    release = h.hold();
+    h.service.invalidate(project.id);
+    expect(h.item(await h.service.get(project), 1).tone).toBe('queued');
+    release();
+    await settle();
+    expect(h.announce.mock.calls[1]).toEqual([project.id, true]);
+    expect(h.item(await h.service.get(project), 1).tone).toBe('needs_dan');
+  });
+
+  it('never announces a failed refresh, marks its items stale while retrying and announces the recovery', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.world.readFails = true;
+    h.advance(seconds(61));
+    expect((await h.service.get(project)).items.map((item) => item.stale)).toEqual([true]);
+    let release = h.hold();
+    const retrying = await h.service.get(project);
+    expect(retrying.items.map((item) => item.stale)).toEqual([true]);
+    release();
+    await settle();
+    expect(h.announce).not.toHaveBeenCalled();
+
+    h.world.readFails = false;
+    release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    expect((await h.service.get(project)).stale).toBe(false);
+  });
+
+  it.each([
+    ['after what Dan did', (h: ReturnType<typeof harness>) => { h.service.acted(); return h.service.get(project); }],
+    ['for a verdict check', async (h: ReturnType<typeof harness>) => (await h.service.checked(project, 1)).item],
+  ])('waits for new reads %s', async (_case, ask) => {
+    const h = harness(5);
+    await h.service.get(project);
+    const release = h.hold();
+    let answered = false;
+    const reading = Promise.resolve(ask(h)).then(() => { answered = true; });
+    await new Promise((resolve) => { setTimeout(resolve, 30); });
+    expect(answered).toBe(false);
+    release();
+    await reading;
+    expect(h.read).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not make a current reader wait for a reconcile', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    const release = h.hold();
+    const pass = h.service.reconcile();
+    await settle();
+    expect(h.read).toHaveBeenCalledTimes(2);
+    expect((await h.service.get(project)).stale).toBe(false);
+    release();
+    await pass;
+  });
+
+  it('reads a merged pull request that several issues refer to once, until a verdict check asks again', async () => {
+    const h = harness();
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] }), issue(2, { labels: ['awaiting-test'] })];
+    const referring = { ...merged(90, 99), linkedIssues: [], refsIssues: [1, 2], mergedAt: new Date(start - minutes(5)).toISOString() };
+    h.world.pulls.set(1, referring);
+    h.world.pulls.set(2, referring);
+    await h.service.get(project);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(1);
+    // Another merge reads both issues again, but not the merged pull request they refer to.
+    h.world.records = { ...emptyRecords, pullRequests: [mergeRecord(91)] };
+    h.advance(seconds(61));
+    await h.service.get(project);
+    expect(h.issuePullRequests).toHaveBeenCalledTimes(4);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(1);
+    await h.service.checked(project, 1, [90]);
+    expect(h.readPullRequest).toHaveBeenCalledTimes(2);
   });
 
   it('rebuilds after an event, including one that arrives while a build is running', async () => {
@@ -234,7 +354,7 @@ describe('Factory overview service', () => {
     h.world.issues = [issue(1, { labels: ['needs-decision'] })];
     await h.service.reconcile();
     expect(h.announce).toHaveBeenCalledTimes(1);
-    expect(h.announce).toHaveBeenCalledWith(project.id);
+    expect(h.announce).toHaveBeenCalledWith(project.id, true);
     const changed = await h.service.get(project);
     expect(h.item(changed, 1)).toMatchObject({ tone: 'needs_dan' });
     expect(changed.drift).toEqual([{
@@ -474,7 +594,7 @@ describe('Factory overview service', () => {
     } as never;
     await h.service.reconcile();
     expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'working' });
-    expect(h.announce).toHaveBeenCalledWith(project.id);
+    expect(h.announce).toHaveBeenCalledWith(project.id, true);
   });
 
   it.each([
@@ -589,8 +709,12 @@ describe('GET /factory/overview', () => {
   const apps: ReturnType<typeof Fastify>[] = [];
   afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close())); });
 
-  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[] } = {}) {
+  async function route(options: { stores?: boolean; readFails?: boolean; labels?: string[]; owner?: boolean } = {}) {
     const app = Fastify();
+    if (options.owner) {
+      app.decorateRequest('principal', null);
+      app.addHook('onRequest', async (request) => { request.principal = { objectId: 'owner' } as never; });
+    }
     const hub = createEventHub<{ type: 'board'; projectId: string; version: number }>();
     const read = vi.fn(async () => {
       if (options.readFails) throw new Error('GitHub is down');
@@ -607,10 +731,21 @@ describe('GET /factory/overview', () => {
       isStopping: false,
     });
     registerFactoryOverview(app, 60_000);
+    app.post('/factory/action', async () => ({ done: true }));
     await app.ready();
     apps.push(app);
     return { app, read, hub };
   }
+
+  it('reads again for the next answer after Dan does something on a Factory route', async () => {
+    const { app, read } = await route({ owner: true });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(1);
+    await app.inject({ method: 'POST', url: '/factory/action' });
+    await app.inject({ method: 'GET', url: '/factory/overview?project=2' });
+    expect(read).toHaveBeenCalledTimes(2);
+  });
 
   it('refuses a caller who is not the owner before reading any project or GitHub data', async () => {
     const config = loadConfig({});

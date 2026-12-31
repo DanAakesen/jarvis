@@ -35,7 +35,7 @@ import { createGitHubFactoryBoardReader, FactoryBoardCache, type FactoryBoardRea
 import { DeliveryEvidence } from './factory/delivery-evidence.js';
 import type { GitHubAppTokenIssuer, GitHubRepositoryCatalog } from './github-app.js';
 import type { ProjectStore } from './factory/projects.js';
-import type { ReleaseGraphReader, ReleaseViewStore } from './factory/release-view.js';
+import { createReleaseHistory, type ReleaseGraphReader, type ReleaseHistory, type ReleaseViewStore } from './factory/release-view.js';
 import type { TestVerdictStore } from './factory/test-verdict-store.js';
 import type { RepositoryCreator } from './factory/new-project.js';
 import { registerModules, type BackendModule } from './modules.js';
@@ -232,7 +232,7 @@ declare module 'fastify' {
     projectPolicyChanged: (projectId: string) => Promise<void>;
     releaseViewStore: ReleaseViewStore | null;
     testVerdictStore: TestVerdictStore | null;
-    releaseGraphReader: ReleaseGraphReader | null;
+    releaseHistory: ReleaseHistory | null;
     projectRepositoryCreator: RepositoryCreator | null;
     toolCallStore: ToolCallStore | null;
     taskStore: TaskStore | null;
@@ -241,7 +241,9 @@ declare module 'fastify' {
     factoryBoardReader: FactoryBoardReader;
     factoryBoardCache: FactoryBoardCache;
     factoryDeliveryEvidence: DeliveryEvidence;
-    publishFactoryBoardChange(projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile', reqId?: string): void;
+    publishFactoryBoardChange(
+      projectId: string, origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile' | 'overview_ready', reqId?: string,
+    ): void;
     githubRepositoryCatalog: GitHubRepositoryCatalog | null;
     taskController: TaskController | null;
     eventHub: TaskEventHub;
@@ -422,7 +424,7 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('projectPolicyChanged', options.projectPolicyChanged ?? (async () => {}));
   app.decorate('releaseViewStore', options.releaseViewStore ?? null);
   app.decorate('testVerdictStore', options.testVerdictStore ?? null);
-  app.decorate('releaseGraphReader', options.releaseGraphReader ?? null);
+  app.decorate('releaseHistory', options.releaseGraphReader ? createReleaseHistory(options.releaseGraphReader) : null);
   app.decorate('projectRepositoryCreator', options.projectRepositoryCreator ?? null);
   app.decorate('toolCallStore', options.toolCallStore ?? null);
   app.decorate('taskStore', options.taskStore ?? null);
@@ -439,12 +441,13 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   const factoryBoardVersions = new Map<string, number>();
   app.decorate('publishFactoryBoardChange', (
     projectId: string,
-    origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile',
+    origin: 'task_event' | 'github_webhook' | 'factory_action' | 'reconcile' | 'overview_ready',
     reqId?: string,
   ) => {
     const version = (factoryBoardVersions.get(projectId) ?? 0) + 1;
     factoryBoardVersions.set(projectId, version);
-    app.factoryBoardCache.invalidate(projectId);
+    // A finished overview that says nothing new does not make the board old.
+    if (origin !== 'overview_ready') app.factoryBoardCache.invalidate(projectId);
     app.nowEventHub.publish({ type: 'board', projectId, version });
     app.log.info({
       origin,

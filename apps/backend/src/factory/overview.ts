@@ -1,6 +1,6 @@
 import {
   factoryTestDeviceKeys, factoryTestDeviceOf, factoryWorkingStageKeys, type BoardCard, type FactoryBoard,
-  type FactoryOverview, type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout,
+  type FactoryBoardColumnId, type FactoryOverview, type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout,
   type FactoryOverviewStep, type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestDeviceCounts,
   type FactoryTestVerdict, type FactoryWorkingStageCounts,
 } from '@jarvis/contracts';
@@ -552,7 +552,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         ...(derived.awaitingTest ? { awaitingTest: true as const } : {}),
       };
       items.push(item);
-      const detail = detailItem(card, item, evidence, input);
+      const detail = detailItem(card, column.id, item, evidence, input);
       if (detail.lookup) lookups.add(detail.lookup);
       if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
       detailed.push(detail.item);
@@ -638,7 +638,11 @@ function totalsOf(items: readonly FactoryOverviewItem[]) {
     workingStages[stage] += 1;
     if (item.pr?.checks === 'failing') workingFailing[stage] += 1;
   }
-  return { testDevices, workingStages, workingFailing };
+  const queueCounts = {
+    ready: items.filter((item) => item.queueSection === 'ready').length,
+    backlog: items.filter((item) => item.queueSection === 'backlog').length,
+  };
+  return { testDevices, workingStages, workingFailing, queueCounts };
 }
 
 /**
@@ -646,7 +650,8 @@ function totalsOf(items: readonly FactoryOverviewItem[]) {
  * tone, complete it or hold its test back.
  */
 function detailItem(
-  card: BoardCard, base: FactoryOverviewItem, evidence: IssueEvidence | undefined, input: OverviewInput,
+  card: BoardCard, column: FactoryBoardColumnId, base: FactoryOverviewItem, evidence: IssueEvidence | undefined,
+  input: OverviewInput,
 ): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null; legacyRevision: string | null } {
   const { display, verdicts } = input;
   const { number } = card.issue;
@@ -696,6 +701,8 @@ function detailItem(
     }
   }
   if (verdict) item = { ...item, testVerdict: verdict };
+  // Answered work is listed by its verdict, so it is not also counted in a queue.
+  else if (item.tone === 'queued' && (column === 'ready' || column === 'backlog')) item = { ...item, queueSection: column };
   // Its test is withheld until the timeline can be read, so the item is not current.
   if (base.awaitingTest && display?.unread.has(number)) item = { ...item, stale: true };
   const note = display?.notes.get(number);

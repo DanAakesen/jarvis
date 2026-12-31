@@ -104,6 +104,8 @@ export function createGithubWebhookModule(options: WebhookOptions): BackendModul
           return reply.code(400).send({ error: 'Invalid webhook payload' });
         }
         const repository = repositoryName(payload);
+        // A push changes the commit history shown on Releases; it is read again when someone next asks.
+        if (event === 'push' && repository) app.releaseHistory?.invalidate(repository);
         const invalidatesBoard = invalidatesFactoryBoard(event);
         const trackedBoardRepository = repository !== undefined &&
           (!options.isTrackedRepository || options.isTrackedRepository(repository));

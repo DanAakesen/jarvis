@@ -49,7 +49,8 @@ export interface GitHubIssueClient {
   readIssue(repository: string, issue: number): Promise<GitHubIssue | null>;
   readComments(repository: string, issue: number): Promise<readonly GitHubIssueComment[]>;
   /** The whole history of one issue, or a throw: a partial one could hide a newer request. */
-  readTimeline?(repository: string, issue: number): Promise<readonly IssueTimelineEntry[]>;
+  /** `readToken` is a repository read token the caller already holds. */
+  readTimeline?(repository: string, issue: number, readToken?: string): Promise<readonly IssueTimelineEntry[]>;
   readAgentRules(repository: string): Promise<string>;
   listIssueTitles(repository: string): Promise<readonly string[]>;
   findIssueByTitleSuffix(repository: string, suffix: string): Promise<GitHubIssueReference | null>;
@@ -331,13 +332,13 @@ export function createGitHubIssueClient(
       }
       throw new Error('GitHub issue has too many comments to start safely');
     },
-    async readTimeline(repository, issue) {
+    async readTimeline(repository, issue, readToken) {
       const path = repositoryPath(repository);
       if (!Number.isSafeInteger(issue) || issue < 1 || issue > 2_147_483_647) throw new Error('Invalid issue number');
       // Its cross-references to pull requests are part of the reading, so the token may read those too.
-      const token = tokenIssuer.issueWithPermissions
+      const token = readToken ?? (tokenIssuer.issueWithPermissions
         ? await tokenIssuer.issueWithPermissions(repository, { issues: 'read', pull_requests: 'read' })
-        : await issueToken(repository, 'read');
+        : await issueToken(repository, 'read'));
       // Long comments can overflow a page, which is then read in smaller ones; 2,000 entries at most.
       for (const size of [100, 20]) {
         const entries: IssueTimelineEntry[] = [];

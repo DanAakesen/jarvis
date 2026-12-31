@@ -82,6 +82,72 @@ export interface ReleaseGraphReader {
   read(repository: string, defaultBranch: string): Promise<GitGraph>;
 }
 
+/** A read history stays current until a push; this is the backstop for a missed one. */
+const historyTtlMs = 5 * 60_000;
+
+/** The commit history shown beside the releases. Only titles and the commit list come from it; delivery states never do. */
+export interface ReleaseHistory {
+  /** The current history; concurrent readers share one read. */
+  read(repository: string, defaultBranch: string): Promise<GitGraph>;
+  /** What is held now, without waiting; `pending` is the read of a newer one. */
+  peek(repository: string, defaultBranch: string): { graph: GitGraph | null; pending: Promise<GitGraph> | null };
+  /** A push arrived, so the next reader reads again. */
+  invalidate(repository: string): void;
+}
+
+interface RepositoryHistory {
+  readonly branch: string;
+  version: number;
+  held: { readonly graph: GitGraph; readonly version: number; readonly readAt: number } | null;
+  reading: { readonly version: number; readonly promise: Promise<GitGraph> } | null;
+}
+
+export function createReleaseHistory(reader: ReleaseGraphReader, now: () => number = Date.now): ReleaseHistory {
+  const repositories = new Map<string, RepositoryHistory>();
+  const entryOf = (repository: string, branch: string): RepositoryHistory => {
+    const key = repository.toLowerCase();
+    let entry = repositories.get(key);
+    if (entry?.branch !== branch) repositories.set(key, entry = { branch, version: 0, held: null, reading: null });
+    return entry;
+  };
+  const current = ({ held, version }: RepositoryHistory): GitGraph | null =>
+    held && held.version === version && now() - held.readAt < historyTtlMs ? held.graph : null;
+  const refresh = (repository: string, entry: RepositoryHistory): Promise<GitGraph> => {
+    // A read begun before a push may miss it, so a reader after one does not join it.
+    if (entry.reading?.version === entry.version) return entry.reading.promise;
+    const { version } = entry;
+    const readAt = now();
+    const newest = () => !entry.held || version >= entry.held.version;
+    const promise: Promise<GitGraph> = reader.read(repository, entry.branch).then((graph) => {
+      if (newest()) entry.held = { graph, version, readAt };
+      return graph;
+    }, (error: unknown) => {
+      // What a failed read could not confirm, such as after access is withdrawn, is not kept.
+      if (newest()) entry.held = null;
+      throw error;
+    }).finally(() => {
+      if (entry.reading?.promise === promise) entry.reading = null;
+    });
+    entry.reading = { version, promise };
+    return promise;
+  };
+  return {
+    async read(repository, defaultBranch) {
+      const entry = entryOf(repository, defaultBranch);
+      return current(entry) ?? refresh(repository, entry);
+    },
+    peek(repository, defaultBranch) {
+      const entry = entryOf(repository, defaultBranch);
+      const graph = current(entry);
+      return graph ? { graph, pending: null } : { graph: entry.held?.graph ?? null, pending: refresh(repository, entry) };
+    },
+    invalidate(repository) {
+      const entry = repositories.get(repository.toLowerCase());
+      if (entry) entry.version += 1;
+    },
+  };
+}
+
 const maxResponseBytes = 1024 * 1024;
 const maxSqlBigInt = 9_223_372_036_854_775_807n;
 
@@ -123,7 +189,8 @@ export function registerReleaseViewRoutes(app: FastifyInstance) {
     }
   });
 
-  app.get<{ Params: { id: string } }>('/factory/projects/:id/releases', {
+  // `history=defer` sends the releases at once; `historyPending` then says to ask again without it for the newer history.
+  app.get<{ Params: { id: string }; Querystring: { history?: 'defer' } }>('/factory/projects/:id/releases', {
     schema: {
       params: {
         type: 'object',
@@ -131,6 +198,7 @@ export function registerReleaseViewRoutes(app: FastifyInstance) {
         required: ['id'],
         additionalProperties: false,
       },
+      querystring: { type: 'object', properties: { history: { type: 'string', enum: ['defer'] } } },
     },
   }, async (request, reply) => {
     if (!isValidId(request.params.id)) return reply.code(400).send({ error: 'Invalid request' });
@@ -150,11 +218,20 @@ export function registerReleaseViewRoutes(app: FastifyInstance) {
     }
 
     let graph: GitGraph | null = null;
-    if (app.releaseGraphReader) {
-      try {
-        graph = await app.releaseGraphReader.read(project.repo, project.default_branch);
-      } catch {
-        request.log.warn('factory.release_graph_read_failed');
+    let historyPending = false;
+    if (app.releaseHistory) {
+      const failed = () => { request.log.warn('factory.release_graph_read_failed'); };
+      if (request.query.history === 'defer') {
+        const held = app.releaseHistory.peek(project.repo, project.default_branch);
+        graph = held.graph;
+        historyPending = held.pending !== null;
+        held.pending?.catch(failed);
+      } else {
+        try {
+          graph = await app.releaseHistory.read(project.repo, project.default_branch);
+        } catch {
+          failed();
+        }
       }
     }
 
@@ -168,6 +245,7 @@ export function registerReleaseViewRoutes(app: FastifyInstance) {
       ...data,
       releases: describeReleases(data, graph, Date.now()),
       graph,
+      ...(historyPending ? { historyPending: true } : {}),
     });
   });
 }
