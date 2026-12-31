@@ -395,13 +395,22 @@ struct JarvisHealthArea: View {
     @MainActor
     private func readTodayAgain() async {
         guard !JarvisComposition.accountAccessSuspended, !Task.isCancelled else { return }
-        async let dashboard: Void = loadDashboard()
+        async let dashboard: Void = loadDashboardAfterRefresh()
         async let pending: Void = loadPendingTraining(flush: true)
         async let workouts: Void = loadDeviceWorkouts()
         async let steps: Void = loadDeviceSteps()
         async let activity: Void = loadDeviceActivity()
         async let meals: Void = loadTodayMeals()
         _ = await (dashboard, pending, workouts, steps, activity, meals)
+    }
+
+    /// Never takes over a load under way: the forced one after a save or a pull has to keep the page.
+    @MainActor
+    private func loadDashboardAfterRefresh() async {
+        while isLoading || isRefreshingFromPull {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
+        await loadDashboard()
     }
 
     @MainActor
@@ -603,7 +612,7 @@ struct JarvisHealthArea: View {
     }
 
     /// Entries saved on this iPhone that the server has not accepted yet. A flush sends them once, with their own keys.
-    /// A send under way is finished and shown even when its load is superseded: cut off, it would only go out again.
+    /// What a send changed is shown even when the load that started it is superseded.
     @MainActor
     private func loadPendingTraining(flush: Bool) async {
         guard let gymModel else { return }

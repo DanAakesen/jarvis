@@ -169,7 +169,8 @@ public actor JarvisTrainingOutbox {
         guard inFlight.insert(id).inserted else { return .notSent(rejected: entry.isRejected) }
         defer { inFlight.remove(id) }
         do {
-            try await sender.deliver(entry)
+            // Not cancelled with whoever asked: a send cut off midway would only go out again.
+            try await Task { [sender] in try await sender.deliver(entry) }.value
             items.removeAll { $0.id == id }
             persist()
             return .saved

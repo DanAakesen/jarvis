@@ -436,6 +436,38 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertTrue(after.isEmpty)
     }
 
+    private actor HeldSender: JarvisTrainingSending {
+        private(set) var attempts = 0
+        private(set) var cutOff = false
+        func deliver(_ entry: JarvisPendingTraining) async throws {
+            attempts += 1
+            do { try await Task.sleep(for: .milliseconds(200)) } catch {
+                cutOff = true
+                throw error
+            }
+        }
+    }
+
+    /// Leaving a page cancels its task; the send it started still finishes, so it does not go out a second time.
+    func testASendOutlivesTheCancelledPageAndOverlappingFlushesDoNotRepeatIt() async throws {
+        let sender = HeldSender()
+        let storage = JarvisMemoryTrainingStorage()
+        storage.save([JarvisPendingTraining(id: UUID(), createdAt: Date(), payload: lift)])
+        let outbox = JarvisTrainingOutbox(sender: sender, storage: storage)
+
+        let page = Task { await outbox.flush() }
+        while await sender.attempts == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        let overlapping = await outbox.flush()
+        page.cancel()
+        let saved = await page.value
+
+        XCTAssertEqual([saved, overlapping], [1, 0])
+        let cutOff = await sender.cutOff, attempts = await sender.attempts
+        XCTAssertFalse(cutOff)
+        XCTAssertEqual(attempts, 1)
+        XCTAssertTrue(storage.load().isEmpty)
+    }
+
     func testSavedEntriesSurviveANewOutbox() async {
         let storage = JarvisMemoryTrainingStorage()
         let outbox = JarvisTrainingOutbox(sender: FakeSender([.fail(.serviceUnavailable)]), storage: storage)
