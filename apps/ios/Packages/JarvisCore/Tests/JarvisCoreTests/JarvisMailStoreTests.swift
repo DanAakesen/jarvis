@@ -175,6 +175,8 @@ private actor FakeGmail: JarvisMailAdapter {
     /// Labels the service cannot count just now.
     func uncount(_ ids: Set<String>) { uncounted = ids }
     func failLabels(_ value: Bool) { failsLabels = value }
+    private var refusal: JarvisMailError.Code?
+    func refuseNextLabels(_ code: JarvisMailError.Code) { refusal = code }
     /// The next label read answers what was true when asked, once released.
     func holdNextLabels() { holdsNextLabels = true }
     func releaseLabels() { isHoldingLabels = false }
@@ -364,6 +366,10 @@ private actor FakeGmail: JarvisMailAdapter {
         try online()
         labelReads += 1
         if failsLabels { throw JarvisMailError(.unavailable, message: "-") }
+        if let code = refusal {
+            refusal = nil
+            throw JarvisMailError(code, message: "-")
+        }
         let messages = conversations.values.flatMap(\.messages)
         let uncounted = uncounted
         if holdsNextLabels {
@@ -3595,6 +3601,41 @@ final class JarvisMailStoreTests: XCTestCase {
         XCTAssertEqual(JarvisMailFormat.readableText(try message(plain, html: inert)), plain)
         XCTAssertEqual(JarvisMailFormat.readableText(try message("<div>typed code</div>", html: nil)),
                        "<div>typed code</div>", "a plain email is shown as written")
+    }
+
+    /// The icon badge drops a count the moment its Gmail account is gone, even when the labels read is what says so.
+    func testASwitchedOrDisconnectedMailboxNeverKeepsTheOldCount() async throws {
+        let gmail = FakeGmail()
+        let backend = JarvisMailBackend(status: { try await gmail.status() }, adapter: { _ in gmail },
+                                        pendingSends: MemorySends(), followedSends: MemoryFollowed())
+        let store = JarvisMailStore(backend: backend, sleep: { _ in throw CancellationError() })
+        await store.connect()
+        XCTAssertEqual(store.mailbox, .account("acct"))
+
+        for code in [JarvisMailError.Code.reconnect, .notConnected] {
+            await gmail.refuseNextLabels(code)
+            await store.loadLabels()
+            XCTAssertEqual(store.mailbox, .gone, code.rawValue)
+            XCTAssertEqual(store.unreadCounts, [:], code.rawValue)
+            await store.connect()
+            XCTAssertEqual(store.mailbox, .account("acct"), code.rawValue)
+        }
+
+        await gmail.switchAccount()
+        await gmail.failLabels(true)
+        await store.connect()
+        XCTAssertEqual(store.mailbox, .account("other"), "the status says whose mail it is")
+        XCTAssertNil(store.unreadCounts["INBOX"], "and the old account's count is gone")
+
+        await gmail.failLabels(false)
+        await gmail.switchAccount(to: "third")
+        await gmail.refuseNextLabels(.accountChanged)
+        await store.loadLabels()
+        XCTAssertNotEqual(store.mailbox, .account("other"))
+        for _ in 0..<1_000 where store.mailbox != .account("third") || store.unreadCounts.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.mailbox, .account("third"))
     }
 
     func testSwipesNeverDeleteForGoodAndAFlickOnlyDoesTheShortMove() async throws {

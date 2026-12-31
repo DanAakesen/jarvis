@@ -5,7 +5,7 @@ import UIKit
 import UserNotifications
 
 /// Keeps the Home Screen icon and the Mail mark at what waits for Dan (#2992). It counts from the reads the app already
-/// makes, reads only what a write has dropped, and keeps the last figure when a read fails.
+/// makes, asks only for what a write has dropped, and keeps the last figure when a read fails.
 @MainActor
 final class JarvisBadges {
     static let shared = JarvisBadges()
@@ -14,27 +14,45 @@ final class JarvisBadges {
         UNUserNotificationCenter.current().setBadgeCount(total) { _ in }
     }
 
+    private enum Source {
+        /// Asks the server for what is no longer fresh.
+        case server
+        /// The copy, asking only for what a write dropped.
+        case dropped
+        /// The phone's copy alone.
+        case copy
+    }
+
     private var notes: JarvisNotesClient?
     private var factory: JarvisFactoryClient?
     private weak var mail: JarvisMailStore?
-    private var changed = Set<JarvisRepositoryKind>()
+    private var saved = Set<JarvisRepositoryKind>()
+    private var dropped = Set<JarvisRepositoryKind>()
     private var recount: Task<Void, Never>?
-    private var dayChanges: [NSObjectProtocol] = []
+    private var lifecycle: [NSObjectProtocol] = []
 
     private init() {
         Task {
-            await JarvisAppCache.shared.observe { kind in
-                guard kind == .tasks || kind == .factory else { return }
-                Task { @MainActor in JarvisBadges.shared.cacheChanged(kind) }
+            await JarvisAppCache.shared.observe([.tasks, .factory]) { change in
+                Task { @MainActor in JarvisBadges.shared.cacheChanged(change) }
             }
         }
         // A new day makes other tasks due without anything being read.
-        for name in [Notification.Name.NSCalendarDayChanged, UIApplication.significantTimeChangeNotification] {
-            dayChanges.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
-                Task { @MainActor in JarvisBadges.shared.cacheChanged(.tasks) }
-            })
+        observe(.NSCalendarDayChanged) { JarvisBadges.shared.cacheChanged(.stored(.tasks)) }
+        observe(UIApplication.significantTimeChangeNotification) {
+            JarvisBadges.shared.cacheChanged(.stored(.tasks))
         }
+        // Whatever was asked before the app came back is older than what it reads now.
+        observe(UIApplication.willEnterForegroundNotification) { JarvisBadges.shared.figures.outdate() }
+        // iOS ignores a badge set before notifications were allowed, so it is written again on each return.
+        observe(UIApplication.didBecomeActiveNotification) { JarvisBadges.shared.figures.reapply() }
         followVerdicts()
+    }
+
+    private func observe(_ name: Notification.Name, _ action: @escaping @MainActor () -> Void) {
+        lifecycle.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { action() }
+        })
     }
 
     /// Signed in and unlocked. Another sign-in starts from zero; nothing is read here.
@@ -48,7 +66,8 @@ final class JarvisBadges {
     func disconnect() {
         notes = nil
         factory = nil
-        changed = []
+        saved = []
+        dropped = []
         recount?.cancel()
     }
 
@@ -61,8 +80,8 @@ final class JarvisBadges {
 
     /// On launch and each return: copies still fresh are used as they are, so nothing already read is read again.
     func reconcile() async {
-        await countTasks(preferCache: false)
-        await countFactory(preferCache: false)
+        await countTasks(.server)
+        await countFactory(.server)
         if let mail, !JarvisComposition.accountAccessSuspended { await mail.prepareCounts() }
     }
 
@@ -81,13 +100,23 @@ final class JarvisBadges {
     private func follow(_ store: JarvisMailStore, after previous: Int?) {
         guard mail === store else { return }
         let unread = store.unreadCounts["INBOX"]
-        withObservationTracking { _ = store.unreadCounts["INBOX"] } onChange: {
+        withObservationTracking {
+            _ = store.unreadCounts["INBOX"]
+            _ = store.mailbox
+        } onChange: {
             Task { @MainActor in JarvisBadges.shared.follow(store, after: unread) }
         }
-        figures.set(\.mail, to: unread, for: figures.account)
-        // A change made in Chat or Voice dropped the count: ask Gmail once rather than keep the old one.
-        if previous != nil, unread == nil, !JarvisComposition.accountAccessSuspended {
-            Task { await store.loadLabels() }
+        let account = figures.account
+        switch store.mailbox {
+        case .unknown: return
+        case .gone: figures.use(mailbox: nil, for: account)
+        case .account(let id):
+            figures.use(mailbox: id, for: account)
+            figures.set(\.mail, to: unread, for: account)
+            // A change made in Chat or Voice dropped the count: ask Gmail once rather than keep the old one.
+            if previous != nil, unread == nil, !JarvisComposition.accountAccessSuspended {
+                Task { await store.loadLabels() }
+            }
         }
     }
 
@@ -96,85 +125,119 @@ final class JarvisBadges {
         withObservationTracking { _ = JarvisFactoryVerdicts.shared.entries } onChange: {
             Task { @MainActor in
                 JarvisBadges.shared.followVerdicts()
-                JarvisBadges.shared.cacheChanged(.factory)
+                JarvisBadges.shared.cacheChanged(.stored(.factory))
             }
         }
     }
 
-    /// Writes come in bursts, so they are counted once after a short wait.
-    private func cacheChanged(_ kind: JarvisRepositoryKind) {
-        changed.insert(kind)
+    /// Writes come in bursts, so they are counted once after a short wait. Only what a write dropped is asked for; a
+    /// saved read is counted from the copy, so counting never causes another read.
+    private func cacheChanged(_ change: JarvisCacheChange) {
+        switch change {
+        case .stored(let kind): saved.insert(kind)
+        case .dropped(let kind): dropped.insert(kind)
+        }
         guard recount == nil else { return }
         recount = Task {
             defer { recount = nil }
-            while !changed.isEmpty {
+            while !saved.isEmpty || !dropped.isEmpty {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                let kinds = changed
-                changed = []
-                if kinds.contains(.tasks) { await countTasks(preferCache: true) }
-                if kinds.contains(.factory) { await countFactory(preferCache: true) }
+                let (stored, gone) = (saved, dropped)
+                saved = []
+                dropped = []
+                if gone.contains(.tasks) || stored.contains(.tasks) {
+                    await countTasks(gone.contains(.tasks) ? .dropped : .copy)
+                }
+                if gone.contains(.factory) || stored.contains(.factory) {
+                    await countFactory(gone.contains(.factory) ? .dropped : .copy)
+                }
             }
         }
     }
 
-    private func countTasks(preferCache: Bool) async {
+    private func countTasks(_ source: Source) async {
         guard let notes, !JarvisComposition.accountAccessSuspended else { return }
         let repository: JarvisRepository<VaultTaskList> = await JarvisAppCache.repository(.tasks, scope: "open") {
             try await notes.fetchOpenTasks(validator: $0)
         }
-        await figures.countTasks(calendar: JarvisHealthSyncWindow.calendar) {
-            await Self.read(repository, preferCache: preferCache)
+        await figures.countTasks(calendar: JarvisHealthSyncWindow.calendar, fetching: source != .copy) {
+            await Self.read(repository, source)
         }
     }
 
-    private func countFactory(preferCache: Bool) async {
+    private func countFactory(_ source: Source) async {
         guard let factory, !JarvisComposition.accountAccessSuspended else { return }
         await figures.countFactory(
+            fetching: source != .copy,
             projects: {
                 let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
                     .factory, scope: "projects"
                 ) { try await factory.fetchProjects(validator: $0) }
-                return await Self.read(repository, preferCache: preferCache)
+                return await Self.read(repository, source)
             },
             report: { projectID in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
                     .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
                     refreshTimeout: JarvisFactoryClient.readTimeout
                 ) { try await factory.fetchOverview(projectId: projectID, validator: $0) }
-                return await Self.read(repository, preferCache: preferCache)
+                return await Self.read(repository, source)
             },
             answering: { JarvisFactoryVerdicts.shared.answering($0) }
         )
     }
 
-    /// After a write the copy on the phone is taken as it is, and only a dropped one is read.
     private static func read<Value: Codable & Sendable & Equatable>(
-        _ repository: JarvisRepository<Value>, preferCache: Bool
+        _ repository: JarvisRepository<Value>, _ source: Source
     ) async -> JarvisResolved<Value> {
-        if preferCache { return await repository.cachedOrResolved() }
-        return await repository.resolve()
-    }
-
-    /// The system's background refresh. Mail and Home are asked directly, since no page holds them then.
-    func refreshInBackground(client: JarvisClient) async {
-        guard !JarvisComposition.accountAccessSuspended else { return }
-        let account = JarvisOpeningEvidence.account
-        figures.use(account: account)
-        if notes == nil { notes = JarvisNotesClient(client: client) }
-        if factory == nil { factory = JarvisFactoryClient(client: client) }
-        async let inbox = Self.inboxUnread(client: client)
-        async let briefing = try? JarvisHomeBriefingClient(client: client).read()
-        await countTasks(preferCache: false)
-        await countFactory(preferCache: false)
-        figures.set(\.mail, to: await inbox, for: account)
-        if case .briefing(let read)? = await briefing {
-            figures.set(\.messages, to: read.unseenCount(at: Date()), for: account)
+        switch source {
+        case .server: return await repository.resolve()
+        case .dropped: return await repository.cachedOrResolved()
+        case .copy: return await repository.resolve(cacheOnly: true)
         }
     }
 
-    private static func inboxUnread(client: JarvisClient) async -> Int? {
-        guard let accountID = try? await JarvisMailClient.status(client: client).accountId,
-              let labels = try? await JarvisMailClient(client: client, accountId: accountID).labels() else { return nil }
-        return labels.first { $0.id == "INBOX" }?.unread
+    /// The system's background refresh. Mail and Home are asked directly, since no page holds them then. Coming back to
+    /// the front outdates every answer still on its way.
+    func refreshInBackground(client: JarvisClient) async {
+        guard UIApplication.shared.applicationState == .background,
+              !JarvisComposition.accountAccessSuspended else { return }
+        figures.use(account: JarvisOpeningEvidence.account)
+        if notes == nil { notes = JarvisNotesClient(client: client) }
+        if factory == nil { factory = JarvisFactoryClient(client: client) }
+        async let tasks: Void = countTasks(.server)
+        async let delivery: Void = countFactory(.server)
+        async let inbox: Void = countInbox(client: client)
+        async let home: Void = countMessages(client: client)
+        _ = await (tasks, delivery, inbox, home)
+    }
+
+    private func countInbox(client: JarvisClient) async {
+        let ticket = figures.begin(\.mail)
+        guard let status = try? await JarvisMailClient.status(client: client) else { return }
+        var mailbox: String?
+        var unread: Int?
+        switch status.state {
+        case .ready:
+            guard let id = status.accountId else { return }
+            mailbox = id
+            do {
+                let labels = try await JarvisMailClient(client: client, accountId: id).labels()
+                unread = labels.first { $0.id == "INBOX" }?.unread
+            } catch {
+                switch (error as? JarvisMailError)?.code {
+                case .accountChanged, .reconnect, .notConnected: mailbox = nil
+                default: break
+                }
+            }
+        case .reconnect, .notConnected: break
+        case .unavailable: return
+        }
+        figures.finishMail(ticket, mailbox: mailbox, unread: unread)
+    }
+
+    private func countMessages(client: JarvisClient) async {
+        let ticket = figures.begin(\.messages)
+        guard case .briefing(let briefing)? = try? await JarvisHomeBriefingClient(client: client).read() else { return }
+        figures.finish(ticket, with: briefing.unseenCount(at: Date()))
     }
 }

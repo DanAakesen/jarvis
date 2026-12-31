@@ -161,7 +161,10 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         guard settings.authorizationStatus == .notDetermined else {
             return Self.notificationsAllowed(settings.authorizationStatus)
         }
-        return (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) == true
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) == true
+        // The count set before this answer was ignored.
+        if granted { JarvisBadges.shared.figures.reapply() }
+        return granted
     }
 
     func registerForRemoteNotificationsIfAuthorized() async {

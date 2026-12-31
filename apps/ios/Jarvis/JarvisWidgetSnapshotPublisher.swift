@@ -79,6 +79,9 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// Runs taps the widget could not run itself, then rewrites every section and reloads the timelines.
     func refresh() async {
+        // Ahead of the guards below: a refresh already running, or no widget store, must not skip the badge. Reads the
+        // two share are joined.
+        Task { await JarvisBadges.shared.reconcile() }
         let current = generation
         guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
               refreshingGeneration != current else { return }
@@ -127,8 +130,6 @@ final class JarvisWidgetSnapshotPublisher {
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
-        // After the widgets' reads, which the badge then counts without asking again; it does not hold them up.
-        Task { await JarvisBadges.shared.reconcile() }
     }
 
     /// Writes the Home briefing section on its own after the store changed, then reloads the widgets. The Watch glance

@@ -46,7 +46,15 @@ public struct JarvisBadgeCounts: Codable, Equatable, Sendable {
     }
 }
 
-/// Holds the figures of one sign-in, keeps them across launches and hands each new total to the Home Screen icon.
+/// One read of a figure, taken before it starts.
+public struct JarvisBadgeRead {
+    let part: WritableKeyPath<JarvisBadgeCounts, Int?>
+    let account: String
+    let stamp: Int
+}
+
+/// Holds the figures of one sign-in, keeps them across launches and hands each new total to the Home Screen icon. The
+/// newest answer about a figure wins: one that set out before a later read or a change is dropped, whatever it says.
 @MainActor
 @Observable
 public final class JarvisBadgeStore {
@@ -54,11 +62,16 @@ public final class JarvisBadgeStore {
 
     public private(set) var counts = JarvisBadgeCounts()
     public private(set) var account: String
+    /// The Gmail account whose unread is counted.
+    public private(set) var mailbox: String?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let show: @MainActor (Int) -> Void
+    @ObservationIgnored private var shown: Int?
+    @ObservationIgnored private var stamps: [PartialKeyPath<JarvisBadgeCounts>: Int] = [:]
 
     private struct Saved: Codable {
         var account: String
+        var mailbox: String?
         var counts: JarvisBadgeCounts
     }
 
@@ -68,7 +81,16 @@ public final class JarvisBadgeStore {
         self.show = show
         guard let data = defaults.data(forKey: Self.key),
               let saved = try? JSONDecoder().decode(Saved.self, from: data) else { return }
-        if saved.account == account { counts = saved.counts }
+        if saved.account == account {
+            counts = saved.counts
+            mailbox = saved.mailbox
+        }
+        reapply()
+    }
+
+    /// Writes the icon again: iOS ignores a figure set before notifications were allowed.
+    public func reapply() {
+        shown = counts.total
         show(counts.total)
     }
 
@@ -76,12 +98,59 @@ public final class JarvisBadgeStore {
     public func use(account: String) {
         guard account != self.account else { return }
         self.account = account
+        mailbox = nil
+        shown = nil
         apply(JarvisBadgeCounts())
     }
 
-    /// Nil, a read that gave no figure, keeps the last one. An answer asked for another sign-in is dropped.
+    /// Another Gmail account, or none connected, drops the unread of the one before at once.
+    public func use(mailbox: String?, for account: String) {
+        guard account == self.account, mailbox != self.mailbox || (mailbox == nil && counts.mail != nil) else { return }
+        self.mailbox = mailbox
+        outdate(\.mail)
+        var next = counts
+        next.mail = nil
+        apply(next)
+    }
+
+    /// A figure its own source holds now. It outdates every read under way; nil gives no figure and keeps the last.
     public func set(_ part: WritableKeyPath<JarvisBadgeCounts, Int?>, to value: Int?, for account: String) {
-        guard account == self.account, let value else { return }
+        guard account == self.account else { return }
+        outdate(part)
+        write(part, value)
+    }
+
+    /// Starts a read. One that asks the server outdates the reads before it; a count of the phone's copy does not.
+    public func begin(_ part: WritableKeyPath<JarvisBadgeCounts, Int?>, fetching: Bool = true) -> JarvisBadgeRead {
+        if fetching { outdate(part) }
+        return JarvisBadgeRead(part: part, account: account, stamp: stamps[part] ?? 0)
+    }
+
+    public func isCurrent(_ read: JarvisBadgeRead) -> Bool {
+        read.account == account && read.stamp == stamps[read.part] ?? 0
+    }
+
+    /// Nil, a read that gave no figure, keeps the last one. An outdated answer is dropped.
+    public func finish(_ read: JarvisBadgeRead, with value: Int?) {
+        if isCurrent(read) { write(read.part, value) }
+    }
+
+    /// A Gmail read: whose mail it is, nil when none is connected, and its unread when the counts were read.
+    public func finishMail(_ read: JarvisBadgeRead, mailbox: String?, unread: Int?) {
+        guard isCurrent(read) else { return }
+        use(mailbox: mailbox, for: read.account)
+        if mailbox != nil { write(\.mail, unread) }
+    }
+
+    /// Back in front: whatever was asked before, in the background or earlier, no longer counts.
+    public func outdate() {
+        for part in [\JarvisBadgeCounts.messages, \.mail, \.tasks, \.factory] { outdate(part) }
+    }
+
+    private func outdate(_ part: PartialKeyPath<JarvisBadgeCounts>) { stamps[part, default: 0] += 1 }
+
+    private func write(_ part: WritableKeyPath<JarvisBadgeCounts, Int?>, _ value: Int?) {
+        guard let value else { return }
         var next = counts
         next[keyPath: part] = max(0, value)
         if next != counts { apply(next) }
@@ -89,36 +158,40 @@ public final class JarvisBadgeStore {
 
     private func apply(_ next: JarvisBadgeCounts) {
         counts = next
-        defaults.set(try? JSONEncoder().encode(Saved(account: account, counts: next)), forKey: Self.key)
-        show(next.total)
+        defaults.set(
+            try? JSONEncoder().encode(Saved(account: account, mailbox: mailbox, counts: next)), forKey: Self.key)
+        if next.total != shown { reapply() }
     }
 
     /// A failed, dropped or cut-short read keeps the last figure.
     public func countTasks(
-        calendar: Calendar, now: Date = Date(), read: @MainActor () async -> JarvisResolved<VaultTaskList>
+        calendar: Calendar, now: Date = Date(), fetching: Bool = true,
+        read: @MainActor () async -> JarvisResolved<VaultTaskList>
     ) async {
-        let asked = account
+        let ticket = begin(\.tasks, fetching: fetching)
         let result = await read()
         guard !result.superseded, let list = result.value else { return }
-        set(\.tasks, to: JarvisBadgeCounts.tasksDue(list, at: now, calendar: calendar), for: asked)
+        finish(ticket, with: JarvisBadgeCounts.tasksDue(list, at: now, calendar: calendar))
     }
 
     /// Every listed project counts. One without any report keeps the last figure, so a failed read never lowers it.
+    /// Saved verdicts are taken out once every report is in, so one saved while they loaded counts too.
     public func countFactory(
+        fetching: Bool = true,
         projects: @MainActor () async -> JarvisResolved<[FactoryProject]>,
         report: @MainActor (String) async -> JarvisResolved<FactoryOverview>,
         answering: @MainActor (FactoryOverview) -> FactoryOverview
     ) async {
-        let asked = account
+        let ticket = begin(\.factory, fetching: fetching)
         let listed = await projects()
         guard !listed.superseded, let projects = listed.value else { return }
         var reports: [FactoryOverview] = []
         for project in projects {
             let read = await report(project.id)
             guard !read.superseded, let value = read.value else { return }
-            reports.append(answering(value.separatingTests()))
+            reports.append(value)
         }
-        set(\.factory, to: JarvisBadgeCounts.needsDan(reports), for: asked)
+        finish(ticket, with: JarvisBadgeCounts.needsDan(reports.map { answering($0.separatingTests()) }))
     }
 }
 

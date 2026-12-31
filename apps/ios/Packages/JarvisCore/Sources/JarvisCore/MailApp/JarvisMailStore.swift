@@ -83,6 +83,15 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
 
     public private(set) var phase: Phase = .idle
     public private(set) var accountId: String?
+    /// Whose Gmail the counts are, for a figure kept outside the store (the icon badge).
+    public enum Mailbox: Equatable, Sendable {
+        /// Gmail has not answered since sign-in, so a figure kept outside stays.
+        case unknown
+        /// Switched away, disconnected or waiting for a reconnect.
+        case gone
+        case account(String)
+    }
+    public private(set) var mailbox = Mailbox.unknown
     public private(set) var capabilities: JarvisMailCapabilities?
     public private(set) var isOffline = false
     public private(set) var place: JarvisMailPlace = .folder(.inbox)
@@ -344,6 +353,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 // Answers still on their way belong to the other account.
                 generation = UUID()
                 clearContent()
+                mailbox = .gone
             }
             capabilities = status.capabilities
             switch status.state {
@@ -365,9 +375,14 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
                 list.error = nil
                 phase = .ready
                 isConnected = true
+                mailbox = .account(id)
                 return true
-            case .reconnect: phase = .reconnect
-            case .notConnected: phase = .notConnected
+            case .reconnect:
+                phase = .reconnect
+                loseMailbox()
+            case .notConnected:
+                phase = .notConnected
+                loseMailbox()
             case .unavailable:
                 list.error = "Mail is unavailable right now."
                 phase = isLoading ? .failed("Mail is unavailable right now.") : .ready
@@ -608,9 +623,21 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         let version = countsVersion
         let run = generation
         let task = Task { @MainActor [weak self] in
-            let list = try? await adapter.labels()
+            let answer: Result<[JarvisMailLabel], any Error>
+            do { answer = .success(try await adapter.labels()) } catch { answer = .failure(error) }
             guard let self, run == self.generation, version == self.countsVersion else { return }
-            self.land(list)
+            switch answer {
+            case .success(let list): self.land(list)
+            case .failure(let error):
+                // Another account or none: its count must not stay on as if it were this one's.
+                switch (error as? JarvisMailError)?.code {
+                case .accountChanged, .reconnect: self.handle(error)
+                case .notConnected:
+                    self.phase = .notConnected
+                    self.loseMailbox()
+                default: self.land(nil)
+                }
+            }
         }
         labelsRead = (version, task)
         await task.value
@@ -636,6 +663,12 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         // Mail changed somewhere: lists held but not shown may be behind it.
         if !unreadCounts.isEmpty && counts != unreadCounts { staleLists(except: currentKey) }
         unreadCounts = counts
+        if let accountId { mailbox = .account(accountId) }
+    }
+
+    private func loseMailbox() {
+        mailbox = .gone
+        unreadCounts = [:]
     }
 
     private func staleLists(except key: ListKey) {
@@ -1407,9 +1440,12 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
     private func handle(_ error: any Error, in key: ListKey) {
         switch (error as? JarvisMailError)?.code {
         case .network: isOffline = true
-        case .reconnect: phase = .reconnect
+        case .reconnect:
+            phase = .reconnect
+            loseMailbox()
         case .accountChanged:
             clearContent()
+            mailbox = .gone
             adapter = nil
             sends = nil
             isConnected = false
@@ -1436,6 +1472,7 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         clearContent()
         connecting = nil
         accountId = nil
+        mailbox = .unknown
         adapter = nil
         sends = nil
         isConnected = false

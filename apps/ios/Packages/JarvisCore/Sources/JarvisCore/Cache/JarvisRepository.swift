@@ -70,6 +70,12 @@ public struct JarvisResolved<Value: Sendable>: Sendable {
     }
 }
 
+/// A saved read, or entries a write elsewhere dropped, which hold nothing until read again.
+public enum JarvisCacheChange: Equatable, Sendable {
+    case stored(JarvisRepositoryKind)
+    case dropped(JarvisRepositoryKind)
+}
+
 /// Owns the per-account cache. Switching account or signing out removes everything stored for the previous account.
 public actor JarvisCache {
     private let storage: any JarvisCacheStorage
@@ -90,7 +96,7 @@ public actor JarvisCache {
     }
     private var pending: [RefreshID: Pending] = [:]
     private var mutations: [Task<Void, Never>: StorageMutation] = [:]
-    private var observers: [@Sendable (JarvisRepositoryKind) -> Void] = []
+    private var observers: [(kinds: Set<JarvisRepositoryKind>, tell: @Sendable (JarvisCacheChange) -> Void)] = []
 
     public init(storage: any JarvisCacheStorage, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -99,14 +105,19 @@ public actor JarvisCache {
 
     public var currentAccount: String? { account }
 
-    /// Told after an entry of a kind was written or dropped, so a figure counted from it can be counted again.
-    public func observe(_ observer: @escaping @Sendable (JarvisRepositoryKind) -> Void) {
-        observers.append(observer)
+    /// Told what of these kinds was saved or dropped, so a figure counted from it can be counted again.
+    public func observe(
+        _ kinds: Set<JarvisRepositoryKind>, _ observer: @escaping @Sendable (JarvisCacheChange) -> Void
+    ) {
+        observers.append((kinds, observer))
     }
 
-    private func announce(_ kind: JarvisRepositoryKind?) {
-        guard let kind else { return }
-        observers.forEach { $0(kind) }
+    private func observed(_ kind: JarvisRepositoryKind) -> Bool {
+        observers.contains { $0.kinds.contains(kind) }
+    }
+
+    private func announce(_ change: JarvisCacheChange, of kind: JarvisRepositoryKind) {
+        for observer in observers where observer.kinds.contains(kind) { observer.tell(change) }
     }
 
     private static func kind(of key: String) -> JarvisRepositoryKind? {
@@ -261,7 +272,10 @@ public actor JarvisCache {
         guard isCurrent(session), revision == nil || revisions[key] == revision, let account else { return }
         let entry = JarvisCacheEntry(data: data, fetchedAt: requestedAt ?? now(), validator: validator)
         await persist(.write(account: account, key: key, entry: entry))
-        announce(Self.kind(of: key))
+        // Said only for a save that took: a count of the old copy would undo what the read behind it answered.
+        guard let kind = Self.kind(of: key), observed(kind),
+              await storage.read(account: account, key: key) == entry else { return }
+        announce(.stored(kind), of: kind)
     }
 
     func touch(_ entry: JarvisCacheEntry, key: String, session: UUID, revision: UUID, requestedAt: Date) async {
@@ -286,9 +300,9 @@ public actor JarvisCache {
             revisions[key] = UUID()
         }
         await persist(change)
-        announce(kind)
+        announce(.dropped(kind), of: kind)
         // A note write can move task lines, so the open tasks were dropped with it.
-        if kind == .notes { announce(.tasks) }
+        if kind == .notes { announce(.dropped(.tasks), of: .tasks) }
     }
 
     func invalidate(_ key: String) async {
@@ -296,7 +310,7 @@ public actor JarvisCache {
         if let revision = revisions[key] { cancelPending(revision: revision) }
         revisions[key] = UUID()
         await persist(.remove(account: account, key: key))
-        announce(Self.kind(of: key))
+        if let kind = Self.kind(of: key) { announce(.dropped(kind), of: kind) }
     }
 
     func age(of entry: JarvisCacheEntry) -> TimeInterval { now().timeIntervalSince(entry.fetchedAt) }
