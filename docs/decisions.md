@@ -23,6 +23,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2026-12-31 · Verify Chrome tab creation and focus separately ([#2989](https://github.com/DanAakesen/jarvis/pull/2989))
+
+Chrome can create a tab and then fail to bring its window forward. Keep the creation result and check the tab, foreground window, full address and current page before sending input. After a confirmed or uncertain dispatch, suppress a second open for the same owner message and normalized URL. This protection is limited to the running backend process.
+
+Browser progress is optional. Give a silent display one second to respond and keep updates on the original screen. Stop, time limits, permissions and PC failures still apply. In offline tests, a missing phone did not prevent an open and a lost acknowledgement did not lead to input.
+
+A failed lookup cannot confirm a click. Use the existing confirmation for a failed action and preserve useful results, including the names of failed and unattempted bookings. [Mixed replies](https://github.com/DanAakesen/jarvis/issues/2990) still need work when a separate result accompanies a Chrome action.
+
 ### 2026-12-31 · Share Factory refresh work and keep one result per test request ([#2985](https://github.com/DanAakesen/jarvis/pull/2985))
 
 During the reported failures, a board read took about 12 seconds at the median. Parse each pull request body once per board and read release evidence in one SQL batch. Deliver events immediately. If an event overtakes a load, flag that result as stale and let newer readers share the next load. Only simultaneous reads with the same repository and permissions share token issuance. Each write gets its own token.
