@@ -27,6 +27,13 @@ public enum JarvisRepositoryKind: String, CaseIterable, Sendable {
     /// The longest one refresh may take before the page shows its error state and offers a retry.
     public static let refreshTimeout: Duration = .seconds(20)
 
+    /// Whether a page open since `leftAt` must read everything again on return: it was away as long as its reads stay
+    /// fresh, or a new day began. A shorter absence keeps what it shows.
+    public func isOutdated(leftAt: Date, now: Date, calendar: Calendar) -> Bool {
+        let parts = freshness.components
+        return now.timeIntervalSince(leftAt) >= Double(parts.seconds) || !calendar.isDate(leftAt, inSameDayAs: now)
+    }
+
     /// The storage key for one kind and an optional scope (a project, a period, a folder).
     public func key(scope: String = "") -> String {
         scope.isEmpty ? rawValue : "\(rawValue):\(scope)"
@@ -297,7 +304,13 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         self.refreshTimeout = refreshTimeout
         self.cache = cache
         self.key = kind.key(scope: scope)
-        self.sharesRefresh = kind == .factory || (kind == .tasks && scope == "open")
+        // Reads that can overlap: the Factory, the open tasks and what launch reads ahead. An identical read joins the
+        // one on its way; a forced one replaces it.
+        self.sharesRefresh = switch (kind, scope) {
+        case (.factory, _), (.tasks, "open"), (.notes, "graph"), (.notes, "tree"), (.settings, ""),
+             (.proactive, "status"), (.proactive, "items"): true
+        default: false
+        }
         let parts = kind.freshness.components
         self.freshness = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
         self.fetch = fetch
