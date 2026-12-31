@@ -92,6 +92,12 @@ private struct FactoryVisitID: Equatable {
     let client: ObjectIdentifier?
 }
 
+/// The item from a release on its way to its row.
+private struct FactoryRevealStep: Equatable {
+    let reveal: FactoryIssueReveal
+    let status: FactoryIssueReveal.Status
+}
+
 /// The Factory area: every project as a card, then one project's Overview, Tasks and Releases. A task, a
 /// release and the new-task card open in place. Opening anything only reads; every action that starts work needs its
 /// own explicit tap.
@@ -115,6 +121,8 @@ struct JarvisFactoryArea: View {
     @State private var selectedAgent = ""
     @State private var selectedState = ""
     @State private var scrollTarget: String?
+    /// Where the item opened from a release was last scrolled to.
+    @State private var revealedPlace: String?
     @State private var expandedReleaseID: String?
     @State private var releaseTab = FactoryReleaseTab.releases
     @State private var newTaskOpen = false
@@ -531,6 +539,10 @@ struct JarvisFactoryArea: View {
                 }
                 store.endReveal(status.reveal)
             }
+            .task(id: revealStep) {
+                guard let step = revealStep else { return }
+                await follow(step, proxy: proxy)
+            }
         }
     }
 
@@ -582,7 +594,8 @@ struct JarvisFactoryArea: View {
                     context: taskContext,
                     want: { store.wantIssues(project.id, $0) },
                     retry: { store.loadIssues(project.id, since: Date()) }
-                )
+                ),
+                revealNote: store.revealNote.flatMap { $0.projectID == project.id ? $0 : nil }
             )
         } else if let board = feed?.board?.answering(verdicts.answered(project: project.id, report: feed?.report)),
                   let context = taskContext {
@@ -612,15 +625,20 @@ struct JarvisFactoryArea: View {
     /// The timeline where the server has one, else the releases list as before (#3005).
     @ViewBuilder
     private func releasesContent(_ project: FactoryProject) -> some View {
-        if releasesDisplay == .legacy {
+        if releasesDisplay == .failed {
+            ScrollView {
+                JarvisFailureNotice(
+                    title: "Releases did not load",
+                    message: "Nothing was changed. Try again in a moment.",
+                    actionTitle: copy.text(.retry)
+                ) { Task { await store.refreshTimeline(project.id) } }
+                .accessibilityIdentifier("factory.timeline.failure")
+                .padding(theme.spacing.large)
+            }
+            .refreshable { await refresh() }
+        } else if releasesDisplay == .legacy {
             ScrollView {
                 VStack(alignment: .leading, spacing: theme.spacing.small) {
-                    if timelineFeed?.failed == true {
-                        FactoryQuietLine(text: "The timeline did not load.")
-                        JarvisLabelledButton(
-                            title: copy.text(.retry), identifier: "factory.timeline.retry", isCompact: true
-                        ) { Task { await store.refreshTimeline(project.id) } }
-                    }
                     releaseList(project)
                 }
                 .padding(.horizontal, theme.spacing.large)
@@ -664,8 +682,8 @@ struct JarvisFactoryArea: View {
         let feed = timelineFeed
         let report = shownReport(project.id)
         return FactoryTimelineView(
-            header: FactoryTimelineCell.header(timeline: feed?.timeline, overview: report),
-            ledger: timelineLedger(feed?.timeline),
+            header: FactoryTimelineCell.header(timeline: feed?.timeline, overview: report, now: Date()),
+            ledger: timelineLedger(project.id),
             doneHours: feed?.timeline?.doneWindowHours ?? report?.doneWindowHours ?? 48,
             isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             isReadingEarlier: store.isReadingEarlier(project.id),
@@ -686,26 +704,30 @@ struct JarvisFactoryArea: View {
         .id(project.id)
         .refreshable { await refresh() }
         .sheet(item: $timelineSheet) { sheet in timelineSheetView(sheet) }
+        // The project moved to another repository: an open release belongs to the old one.
+        .onChange(of: feed?.timeline?.project.repo) { old, new in
+            if old != nil && old != new { timelineSheet = nil }
+        }
     }
 
-    private func timelineLedger(_ timeline: FactoryReleaseTimeline?) -> FactoryTimelineLedger? {
-        timeline.map {
-            FactoryTimelineLedger(
-                timeline: $0,
-                uploading: FactoryTimelineLedger.uploadingBuilds(releaseView, askedAt: releases?.askedAt, now: Date()),
-                now: Date(), locale: language.locale)
-        }
+    private func timelineLedger(_ projectID: String) -> FactoryTimelineLedger? {
+        let releases = store.releases[projectID]
+        return store.ledger(
+            projectID,
+            uploading: FactoryTimelineLedger.uploadingBuilds(releases?.view, askedAt: releases?.askedAt, now: Date()),
+            now: Date(), locale: language.locale)
     }
 
     private func timelineSheetView(_ sheet: FactoryTimelineSheet) -> some View {
         let key = JarvisFactoryStore.detailKey(sheet.projectID, sheet.pointID)
         let timeline = store.timelines[sheet.projectID]?.timeline
-        let row = timelineLedger(timeline)?.row(sheet.rowID)
+        let row = timelineLedger(sheet.projectID)?.row(sheet.rowID)
         return FactoryTimelineSheetView(
             timeline: timeline,
             row: row,
             feed: store.timelineDetails[key],
             isReading: store.isReadingDetail(key),
+            isOutdated: store.isDetailOutdated(sheet.projectID, pointID: sheet.pointID),
             language: language,
             onRetry: { store.loadTimelineDetail(sheet.projectID, pointID: sheet.pointID, again: true) },
             onRefresh: {
@@ -715,18 +737,53 @@ struct JarvisFactoryArea: View {
             onOpenOverview: { issue, place in openInOverview(issue, place: place, projectID: sheet.projectID) },
             onClose: { timelineSheet = nil }
         )
+        // Items that moved since the detail was read are read again while it is open.
+        .task(id: store.detailChanges[sheet.projectID]) {
+            store.loadTimelineDetail(sheet.projectID, pointID: sheet.pointID)
+        }
         .jarvisSheetChrome(detents: [.medium, .large])
     }
 
-    /// From a release's item to the same item on Overview.
+    /// From a release's item to the same item on Overview, or to where it is listed now.
     private func openInOverview(_ issue: Int, place: FactoryTimelinePlace?, projectID: String) {
         timelineSheet = nil
         clearFilters()
-        let report = shownReport(projectID)
-        let focus = store.context.showInOverview(issue, place: place, report: report, projectID: projectID)
-        store.show(projectID)
-        scrollTarget = report?.items.contains { $0.issue.number == issue } == true
-            ? FactoryOverviewView.anchor(issue: issue) : FactoryOverviewView.anchor(focus.tone)
+        scrollTarget = nil
+        store.revealIssue(issue, place: place, report: shownReport(projectID), projectID: projectID)
+    }
+
+    private var revealStep: FactoryRevealStep? {
+        guard let reveal = store.issueReveal, reveal.projectID == projectID, segment == .floor else { return nil }
+        let feed = store.feeds[reveal.projectID]
+        return FactoryRevealStep(
+            reveal: reveal,
+            status: reveal.status(
+                report: shownReport(reveal.projectID), board: feed?.board,
+                answered: feed?.hasAnswered(since: reveal.since) == true))
+    }
+
+    /// Opens and scrolls to the item as soon as it is known, and again only if it turns out to be elsewhere.
+    private func follow(_ step: FactoryRevealStep, proxy: ScrollViewProxy) async {
+        if step.status.needsBoard { store.readBoard(for: step.reveal) }
+        guard let row = step.status.row else {
+            if step.status.isSettled { store.endIssueReveal(step.reveal) }
+            return
+        }
+        store.placeReveal(row, for: step.reveal, report: shownReport(step.reveal.projectID))
+        let anchor = switch row {
+        case .listed: FactoryOverviewView.anchor(issue: step.reveal.issue)
+        case .beyond(let found): FactoryTaskRows.anchor(found)
+        case .outside, .unread: FactoryOverviewView.noteAnchor
+        }
+        let place = "\(step.reveal.since.timeIntervalSince1970) \(anchor)"
+        if revealedPlace != place {
+            // One beat so a group that just opened is laid out.
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            proxy.scrollTo(anchor, anchor: .top)
+            revealedPlace = place
+        }
+        if step.status.isSettled { store.endIssueReveal(step.reveal) }
     }
 
     /// Only an action Dan has to take gets a banner, so a slow or failed read never pushes the page down; the header

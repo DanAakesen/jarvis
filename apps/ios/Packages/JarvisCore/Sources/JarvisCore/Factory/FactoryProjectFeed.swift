@@ -251,6 +251,8 @@ public struct FactoryViewContext: Equatable, Sendable {
     public var testDevice: FactoryDevice?
     /// What Home or a widget asked for, until another project is opened.
     public private(set) var focus: FactoryWorkFocus?
+    /// An item from a release that only the Board lists; its row leads the part that holds it.
+    public var revealedIssue: Int?
 
     private static let attentionGroups: Set<FactoryOverviewTone> = [.needsDan, .test]
 
@@ -266,6 +268,16 @@ public struct FactoryViewContext: Equatable, Sendable {
         self = FactoryViewContext()
     }
 
+    /// Overview of a project with one item asked for from a release, whichever part turns out to hold it.
+    public mutating func reveal(_ issue: Int, in projectID: String) {
+        open(projectID)
+        segment = .floor
+        focus = nil
+        testDevice = nil
+        expandedIssue = issue
+        revealedIssue = issue
+    }
+
     /// Opens the requested group of one project, with the named item first and open. Without a project it keeps the
     /// open one, else takes the first listed.
     public mutating func apply(_ focus: FactoryWorkFocus, listed: [String]) {
@@ -273,6 +285,7 @@ public struct FactoryViewContext: Equatable, Sendable {
         open(project)
         segment = .floor
         self.focus = focus
+        revealedIssue = nil
         expandedGroups = [focus.tone]
         expandedQueue = focus.tone == .queued ? Set(FactoryQueueSection.allCases) : []
         expandedIssue = focus.issue

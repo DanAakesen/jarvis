@@ -196,12 +196,16 @@ public extension JarvisWidgetBuilder {
 
 /// The ISO timestamps of the overview, with or without fractional seconds.
 public enum FactoryOverviewTime {
+    // Making a formatter costs far more than a parse, and a timeline parses one time per row.
+    nonisolated(unsafe) private static let plain = ISO8601DateFormatter()
+    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions.insert(.withFractionalSeconds)
+        return formatter
+    }()
+
     public static func date(_ value: String) -> Date? {
-        let plain = ISO8601DateFormatter()
-        if let date = plain.date(from: value) { return date }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions.insert(.withFractionalSeconds)
-        return fractional.date(from: value)
+        plain.date(from: value) ?? fractional.date(from: value)
     }
 }
 
