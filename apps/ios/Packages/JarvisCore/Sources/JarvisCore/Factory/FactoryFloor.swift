@@ -113,6 +113,11 @@ public enum FactoryDraftProject {
 }
 
 public extension FactoryBoard {
+    /// Whether one of its cards is that task, so its row can be drawn.
+    func holds(taskID: String) -> Bool {
+        columns.contains { column in column.cards.contains { $0.task?.id == taskID } }
+    }
+
     /// Cards the delivery report does not list: closed ones older than its window, and those a long list left out
     /// (#2761). Matched by issue number within the report's project; the report stays the authority on counts.
     func beyond(_ report: FactoryOverview, search: String = "") -> (open: [FactoryFloorRow], done: [FactoryFloorRow]) {

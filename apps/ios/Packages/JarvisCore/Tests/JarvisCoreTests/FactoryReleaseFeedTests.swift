@@ -48,6 +48,33 @@ final class FactoryReleaseFeedTests: XCTestCase {
         XCTAssertFalse(feed.failed)
     }
 
+    /// A finished answer without history means it could not be read; an empty one was read.
+    func testHistoryIsListedLoadingOrUnavailableNeverGuessedEmpty() throws {
+        var feed = FactoryReleaseFeed()
+        XCTAssertEqual(feed.history(isReading: false), .unavailable)
+        feed.accept(try view("aaa", pending: true), askedAt: start)
+        XCTAssertEqual(feed.history(isReading: false), .loading)
+        feed.accept(try view("aaa"), askedAt: start.addingTimeInterval(1), complete: true)
+        XCTAssertEqual(feed.history(isReading: false), .unavailable)
+        XCTAssertEqual(feed.history(isReading: true), .loading)
+        XCTAssertEqual(feed.view?.releases.count, 1)
+
+        var empty = try view("aaa", graph: "aaa")
+        empty.graph = try JSONDecoder().decode(FactoryCommitList.self, from: Data(
+            #"{"fetchedAt":"2026-03-10T12:00:00Z","truncated":false,"commits":[]}"#.utf8))
+        feed.accept(empty, askedAt: start.addingTimeInterval(2))
+        XCTAssertEqual(feed.history(isReading: false), .listed(behind: false))
+
+        // Kept commits stay while newer ones are pending, say when those failed and go when the answer has none.
+        feed.accept(try view("aaa", graph: "aaa"), askedAt: start.addingTimeInterval(3))
+        feed.accept(try view("bbb", pending: true), askedAt: start.addingTimeInterval(4))
+        feed.failHistory()
+        XCTAssertEqual(feed.history(isReading: false), .listed(behind: true))
+        feed.accept(try view("bbb"), askedAt: start.addingTimeInterval(5))
+        XCTAssertEqual(feed.history(isReading: false), .unavailable)
+        XCTAssertNil(feed.view?.graph)
+    }
+
     func testTheDeferredRequestIsOnlySentWhenAskedFor() async throws {
         let body = String(decoding: try JSONEncoder().encode(try view("aaa")), as: UTF8.self)
         for (deferred, query) in [(true, #"{"history":"defer"}"#), (false, "{}")] {
