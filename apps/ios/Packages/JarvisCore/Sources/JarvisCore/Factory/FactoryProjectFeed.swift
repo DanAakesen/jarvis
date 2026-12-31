@@ -214,6 +214,8 @@ public struct FactoryViewContext: Equatable, Sendable {
     public var segment: FactorySegment = .floor
     public var expandedGroups: Set<FactoryOverviewTone> = Self.attentionGroups
     public var expandedSections: Set<FactoryBoardSectionID> = Self.attentionSections
+    /// Which queued sections are open; the single Queued group is open when any is.
+    public var expandedQueue: Set<FactoryQueueSection> = []
     public var expandedIssue: Int?
     public var expandedTaskID: String?
     /// The device chip picked under To test.
@@ -244,8 +246,18 @@ public struct FactoryViewContext: Equatable, Sendable {
         segment = .floor
         self.focus = focus
         expandedGroups = [focus.tone]
+        expandedQueue = focus.tone == .queued ? Set(FactoryQueueSection.allCases) : []
         expandedIssue = focus.issue
         testDevice = nil
+    }
+
+    /// Opens or folds one queued section, or with nil the single Queued group.
+    public mutating func toggleQueue(_ section: FactoryQueueSection?) {
+        if let section {
+            expandedQueue.formSymmetricDifference([section])
+        } else {
+            expandedQueue = expandedQueue.isEmpty ? Set(FactoryQueueSection.allCases) : []
+        }
     }
 
     /// A card's device line or newest test: that project's Overview with To test open, filtered and on the item.

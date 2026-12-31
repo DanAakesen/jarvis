@@ -511,6 +511,7 @@ struct JarvisFactoryArea: View {
                 feed: feed,
                 report: shownReport(project.id),
                 expandedGroups: $store.context.expandedGroups,
+                context: $store.context,
                 expandedIssue: $store.context.expandedIssue,
                 testDevice: $store.context.testDevice,
                 focus: store.context.focus,

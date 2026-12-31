@@ -9,11 +9,13 @@ final class FactoryOverviewTests: XCTestCase {
 
     private func item(
         _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
-        rollout: String = "null", area: String = "null", pr: String = "null", awaitingTest: Bool = false
+        rollout: String = "null", area: String = "null", pr: String = "null", awaitingTest: Bool = false,
+        section: String? = nil
     ) -> String {
         let actionJSON = action.map { "\"\($0)\"" } ?? "null"
         let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
-        let flag = awaitingTest ? ",\"awaitingTest\":true" : ""
+        let flag = (awaitingTest ? ",\"awaitingTest\":true" : "")
+            + (section.map { ",\"queueSection\":\"\($0)\"" } ?? "")
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)"},\
         "taskId":null,"worker":"CopilotLocal","priority":\(priority),"area":\(area),"milestone":null,"phase":null,\
@@ -104,6 +106,43 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertThrowsError(try parse(overview(items: [test], counts: (1, 0, 0, 0), awaitingTest: 0)))
         let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
         XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
+    }
+
+    // MARK: Ready and Backlog (#2761)
+
+    func testQueuedSplitsByTheServersSectionOrStaysOneGroup() throws {
+        let queued = [
+            item(1, tone: "queued", section: "ready"), item(2, tone: "queued", section: "backlog"),
+            item(3, tone: "queued", section: "ready"),
+        ]
+        // Approved work waits in Ready on the Board but counts as working here, so it is in neither queued group.
+        let approved = item(4, tone: "working")
+        let value = try parse(overview(items: queued + [approved], counts: (0, 1, 3, 0), awaitingTest: 0))
+        let split = try XCTUnwrap(value.queueSplit)
+        XCTAssertEqual(split.map(\.id), [.ready, .backlog])
+        XCTAssertEqual(split.map { $0.items.map(\.id) }, [[1, 3], [2]])
+        // The kept copy keeps them.
+        let kept = try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(value))
+        XCTAssertEqual(kept.queueSplit?.map { $0.items.count }, [2, 1])
+        // A queued issue without a known section, or left out of the list, keeps the single Queued group.
+        for unplaced in [item(5, tone: "queued"), item(5, tone: "queued", section: "later")] {
+            let partial = try parse(overview(items: queued + [unplaced], counts: (0, 0, 4, 0), awaitingTest: 0))
+            XCTAssertNil(partial.queueSplit)
+        }
+        let cut = try parse(overview(items: queued, counts: (0, 0, 70, 0), awaitingTest: 0, truncated: true))
+        XCTAssertNil(cut.queueSplit)
+
+        var context = FactoryViewContext()
+        context.apply(FactoryWorkFocus(projectID: "1", tone: .queued), listed: ["1"])
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog])
+        context.toggleQueue(.ready)
+        XCTAssertEqual(context.expandedQueue, [.backlog])
+        context.toggleQueue(nil)
+        XCTAssertEqual(context.expandedQueue, [])
+        context.toggleQueue(nil)
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog])
+        context.apply(FactoryWorkFocus(projectID: "1", tone: .test), listed: ["1"])
+        XCTAssertEqual(context.expandedQueue, [])
     }
 
     // MARK: Home delivery (#2688)

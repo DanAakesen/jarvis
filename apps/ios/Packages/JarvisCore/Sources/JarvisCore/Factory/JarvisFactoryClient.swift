@@ -71,8 +71,8 @@ public final class JarvisFactoryClient: Sendable {
         return result
     }
 
-    /// One cache entry per representation, so a copy read without the device keys is never revalidated as current.
-    public static func overviewCacheScope(_ projectId: String) -> String { "overview-devices:\(projectId)" }
+    /// One cache entry per representation, so a copy stored without the queue sections is never revalidated as current.
+    public static func overviewCacheScope(_ projectId: String) -> String { "overview-queue:\(projectId)" }
 
     static func parseOverview(_ response: HTTPResponse, projectId: String) throws -> FactoryOverview {
         guard response.statusCode == 200,

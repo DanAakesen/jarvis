@@ -162,7 +162,22 @@ public extension FactoryOverviewItem {
     }
 }
 
+/// Where queued work waits, as the Board files it.
+public enum FactoryQueueSection: String, CaseIterable, Sendable { case ready, backlog }
+
 public extension FactoryOverview {
+    /// Queued told apart into Ready and Backlog, empty ones left out. Nil unless every queued issue is listed and says
+    /// which, so a count is never guessed and Queued stays one group (an older server, a cut list).
+    var queueSplit: [(id: FactoryQueueSection, items: [FactoryOverviewItem])]? {
+        let queued = items(in: .queued)
+        let placed = queued.compactMap { item in item.queueSection.flatMap(FactoryQueueSection.init(rawValue:)) }
+        guard !queued.isEmpty, queued.count == count(of: .queued), placed.count == queued.count else { return nil }
+        return FactoryQueueSection.allCases.compactMap { section in
+            let items = queued.filter { $0.queueSection == section.rawValue }
+            return items.isEmpty ? nil : (section, items)
+        }
+    }
+
     /// Tests per device: the server's count before the list was cut, else the listed ones when none are left out.
     /// A test for several devices counts under each, so these can add up to more than the tests.
     var deviceCounts: [FactoryDevice: Int]? {

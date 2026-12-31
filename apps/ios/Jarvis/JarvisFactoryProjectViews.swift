@@ -279,6 +279,7 @@ struct FactoryOverviewView: View {
     /// The report with Dan's pending verdicts taken out.
     let report: FactoryOverview?
     @Binding var expandedGroups: Set<FactoryOverviewTone>
+    @Binding var context: FactoryViewContext
     @Binding var expandedIssue: Int?
     @Binding var testDevice: FactoryDevice?
     let focus: FactoryWorkFocus?
@@ -330,7 +331,13 @@ struct FactoryOverviewView: View {
                     action: onNewTask
                 )
             }
-            ForEach(shown, id: \.self) { tone in group(tone, report: report) }
+            ForEach(shown, id: \.self) { tone in
+                if tone == .queued, let sections = report.queueSplit {
+                    queue(sections, report: report)
+                } else {
+                    group(tone, report: report)
+                }
+            }
             if isSearching && !shown.contains(where: { !rows($0, report: report).isEmpty }) {
                 FactoryQuietLine(text: copy.text(.noSearchResults))
             }
@@ -374,16 +381,14 @@ struct FactoryOverviewView: View {
     private func group(_ tone: FactoryOverviewTone, report: FactoryOverview) -> some View {
         let listed = rows(tone, report: report)
         if !isSearching || !listed.isEmpty {
-            let isExpanded = isSearching || expandedGroups.contains(tone)
+            let isExpanded = isSearching || isOpen(tone)
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
                 JarvisListGroupHeader(
                     title: title(tone, report: report),
                     count: isSearching ? listed.count : report.count(of: tone),
                     tone: dot(tone), isExpanded: isExpanded, isDisabled: isSearching,
                     identifier: "factory.group.\(tone.rawValue)"
-                ) {
-                    if expandedGroups.contains(tone) { expandedGroups.remove(tone) } else { expandedGroups.insert(tone) }
-                }
+                ) { toggle(tone) }
                 if isExpanded {
                     if tone == .test && !isSearching { deviceChips(report) }
                     if !listed.isEmpty { panel(listed) }
@@ -392,6 +397,44 @@ struct FactoryOverviewView: View {
             }
             .id(Self.anchor(tone))
             .jarvisMotion(.fast, value: expandedGroups)
+            .jarvisMotion(.fast, value: context.expandedQueue)
+        }
+    }
+
+    /// Queued as two adjacent groups, Ready and Backlog; a search hides the one without a match.
+    @ViewBuilder
+    private func queue(
+        _ sections: [(id: FactoryQueueSection, items: [FactoryOverviewItem])], report: FactoryOverview
+    ) -> some View {
+        let listed = sections.map { (id: $0.id, items: $0.items.filter { $0.matches(searchText) }) }
+            .filter { !$0.items.isEmpty }
+        if !listed.isEmpty {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                ForEach(listed, id: \.id) { section in
+                    let isExpanded = isSearching || context.expandedQueue.contains(section.id)
+                    JarvisListGroupHeader(
+                        title: copy.column(section.id == .ready ? .ready : .backlog), count: section.items.count,
+                        tone: dot(.queued), isExpanded: isExpanded, isDisabled: isSearching,
+                        identifier: "factory.group.\(section.id.rawValue)"
+                    ) { context.toggleQueue(section.id) }
+                    if isExpanded { panel(section.items) }
+                }
+                if !isSearching && !context.expandedQueue.isEmpty { notes(.queued, report: report) }
+            }
+            .id(Self.anchor(.queued))
+            .jarvisMotion(.fast, value: context.expandedQueue)
+        }
+    }
+
+    private func isOpen(_ tone: FactoryOverviewTone) -> Bool {
+        tone == .queued ? !context.expandedQueue.isEmpty : expandedGroups.contains(tone)
+    }
+
+    private func toggle(_ tone: FactoryOverviewTone) {
+        if tone == .queued {
+            context.toggleQueue(nil)
+        } else {
+            expandedGroups.formSymmetricDifference([tone])
         }
     }
 
