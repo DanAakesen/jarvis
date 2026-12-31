@@ -251,18 +251,35 @@ export function spellOutLinks(html: string) {
 
 // What opens a quoted original: "On … wrote:" or "Den … skrev …:", a forwarded mark or an Outlook header.
 const forwardMark = /^-{2,}\s*(?:Original|Forwarded|Videresendt|Oprindelig)/;
-// How a dated attribution opens ("On <date>", "Den <date>") and how one ends ("… wrote:", "… skrev <name>:").
-const opening = /^(?:On\s+(?:\d|(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs?)?|Fri|Sat(?:ur)?|Sun)(?:day)?\b|(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\b)|Den\s+(?:\d|(?:man|tirs?|ons|tors?|fre|lør|søn)(?:dag)?[\s.]))/;
-const ending = /(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*)\s*:$/u;
+// Dates as mail apps write them, English or Danish.
+const weekday = "(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|man(?:dag)?|tir(?:s(?:dag)?)?|ons(?:dag)?|tor(?:s(?:dag)?)?|fre(?:dag)?|lør(?:dag)?|søn(?:dag)?)(?!\\p{L})";
+const month = "(?:jan(?:uar|uary)?|feb(?:ruar|ruary)?|mar(?:ts|ch)?|apr(?:il)?|ma[jy]|jun[ie]?|jul[iy]?|aug(?:ust)?|sep(?:t(?:ember)?)?|o[ck]t(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?!\\p{L})";
+const date = `(?:\\d{1,2}(?:\\.|st|nd|rd|th)?\\s+(?:of\\s+)?${month}|${month}\\.?\\s+\\d{1,2}(?!\\d)|\\d{1,4}[./-]\\d{1,2}[./-]\\d{1,4})`;
+const wholeDate = new RegExp(`(?<![\\p{L}\\d])${date}`, "iu");
+// An attribution opens with "On"/"Den" and a day or month, or with the date itself.
+const opening = new RegExp(`^(?:(?:on|den)\\s+(?:\\d|${weekday}|${month})|(?:${weekday}[.,]?\\s+)?${date})`, "iu");
+// It ends with its verb or with the sender's address.
+const ending = /(?:(?:\bwrote|\bskrev\s+(?:\p{Lu}|["'<]|\S+@).*)\s*|@[^<>\s]*>\s*):$/u;
 const addresses = /<[^<>]*>|\S+@\S+/g;
 // The person's own words: outside an address an attribution never says "I", "we" or "my", nor "jeg" or "vi".
 const ownVoice = (words: string) => /\bI(?=[\s'’])|\b(?:we|my|our|me|jeg|vi|mig|min|mit|mine|vores|os)\b/.test(words.replace(addresses, ""));
-const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words);
+// Besides names and addresses, an attribution holds only its date, time and connecting words.
+const headerWord = new RegExp(`^(?:${weekday}|${month}|\\d+(?:[.:/-]\\d+)*(?:st|nd|rd|th|am|pm)?|am|pm|at|kl|d|the|of|on|den|wrote|skrev|via|from|behalf|på|vegne|af|von|van|der|de|da|di|del|la|le|du|el|al|bin|og|and|y)$|^[dl]['’]`, "iu");
+
+/** Whether every word could stand in an attribution, as the words of a sentence cannot. A lower-case name is known by its address. */
+function headerWords(words: string) {
+  const parts = words.replace(/<[^<>]*@[^<>]*>/g, " @ ").split(/\s+/).map(part => part.replace(/^[^\p{L}\p{N}@]+|[^\p{L}\p{N}@]+$/gu, "")).filter(Boolean);
+  return parts.every((part, i) => !/\p{L}/u.test(part) || part.includes("@") || /^[\p{Lu}\p{Lo}]/u.test(part) || headerWord.test(part) || !!parts[i + 1]?.includes("@"));
+}
+/** A whole attribution: "On …"/"Den …" ending in its verb or address, or any opening followed only by what an attribution holds. */
+const attributes = (words: string) => opening.test(words) && ending.test(words) && !ownVoice(words) && (/^(?:On|Den)\s/.test(words) || headerWords(words));
 // Another shape of attribution counts only directly above a marked quote.
-const introduces = (words: string) => (ending.test(words) || /<[^<>\s]+@[^<>\s]+>\s*:$/.test(words)) && !ownVoice(words);
-// A wrapped attribution goes on in the middle of its words: after a finished sentence only its address, a numbered or lower-case
-// piece of its date, or the rest of a name after an initial or title.
-const goesOn = (above: string, next: string) => !/[.!?]$/.test(above) || /\s\p{Lu}\p{Ll}{0,3}\.$/u.test(above) || /^[<\d\p{Ll}]/u.test(next);
+const introduces = (words: string) => ending.test(words) && !ownVoice(words);
+// A full stop after a year, a time or a whole weekday or month ends a sentence, not a wrapped line of an attribution.
+const sentenceEnd = /(?:\d{4}|\d[.:]\d\d|dag|day|januar|februar|marts|april|maj|juni|juli|august|september|oktober|november|december|january|february|march|may|june|july|october)\.$/i;
+
+/** A line among replaced words that reads like an attribution, so the person can check that it was not the original's. */
+export const attributionIn = (text: string) => text.split("\n").map(line => line.trim()).find(introduces) ?? "";
 
 /** The line an attribution starting on line `from` ends on, or -1. A long one may wrap twice. */
 function attributionEnd(lines: Line[], from: number) {
@@ -271,10 +288,11 @@ function attributionEnd(lines: Line[], from: number) {
   if (!opening.test(words)) return -1;
   for (let to = from + 1; to <= from + 2; to++) {
     const next = lines[to];
-    // Lines belong to the nearest date opening above them in their paragraph, so words above it are never drawn in.
-    if (!next || next.gap || opening.test(next.words) || !goesOn(lines[to - 1]!.words, next.words)) break;
+    // A line opening with "On"/"Den", or with a date below words that already hold one, starts an attribution of its own.
+    if (!next || next.gap || sentenceEnd.test(lines[to - 1]!.words) || opening.test(next.words) && (/^(?:On|Den)\s/.test(next.words) || wholeDate.test(words))) break;
     words += " " + next.words;
-    if (attributes(words)) return to;
+    // Lines are one attribution only when every word of them could stand in one, so a sentence above is never drawn in.
+    if (ending.test(words) && headerWords(words) && !ownVoice(words)) return to;
   }
   return -1;
 }

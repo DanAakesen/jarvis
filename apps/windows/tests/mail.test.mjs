@@ -2533,8 +2533,9 @@ test("a dated commitment above a wrapped attribution is replaced, twice, through
   }
 });
 
-// Attributions a mail app wrapped at its address, inside the name, before the time or inside the date.
-const wrappedHeaders = [
+// Attributions as mail apps write them: wrapped at the address, in the name, before the time or inside the date, and dated
+// with or without "On"/"Den".
+const attributionFixtures = [
   ["Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:"],
   ["Den tirs. 29. dec. 2026 skrev Anna", "Andersen <anna@example.test>:"],
   ["Den tirs. 29. dec. 2026", "kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
@@ -2544,17 +2545,27 @@ const wrappedHeaders = [
   ["On Tue, 29 Dec 2026", "at 10:00 Anna Andersen <anna@example.test> wrote:"],
   ["On Tue, 29 Dec 2026 at 10:00, Anna M.", "Andersen <anna@example.test> wrote:"],
   ["On Tue, 29 Dec 2026 at 10:00, Dr.", "Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs.", "29. dec. 2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue,", "29 Dec 2026 at 10:00, Anna Andersen wrote:"],
+  ["29. dec. 2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["tir. 29. dec. 2026 kl. 10.00 skrev Anna:"],
+  ["2026-12-29 10:00 GMT+01:00 Anna Andersen <anna@example.test>:"],
+  ["29/12/2026 10:00 Anna Andersen wrote:"],
+  ["Tue, 29 Dec 2026 at 10:00, Anna Andersen <anna@example.test> wrote:"],
 ];
 
-test("a wrapped attribution keeps its history, quoted or not, and the commitment above it goes", async () => {
+test("an attribution keeps its history, quoted or not, and never takes the commitment above it", async () => {
   const question = "Kan du betale på mandag? https://example.test/A2";
-  for (const [first, second] of wrappedHeaders) {
-    const commitment = first.startsWith("Den") ? "Den 4. januar 2027 overføres 500 kr. som aftalt." : "On Monday 4 January 2027 the 500 kr. will be transferred as agreed.";
-    const header = textToHtml(first + "\n" + second), asked = textToHtml(question);
+  for (const lines of attributionFixtures) {
+    // With and without a full stop, with and without a time, opening with "Den" or with the date itself.
+    const commitments = lines.join(" ").includes("skrev") || lines[0].startsWith("2026")
+      ? ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den 4. januar 2027 kl. 12.00 overføres 500 kr", "4. januar 2027 betales 500 kr."]
+      : ["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Monday 4 January 2027 at 12:00 the 500 kr. go out", "4 January 2027: 500 kr"];
+    const header = textToHtml(lines.join("\n")), asked = textToHtml(question);
     // Marked history straight under the commitment, and unmarked history straight under it or after a blank line.
-    for (const [quote, gap] of [["<blockquote>" + asked + "</blockquote>", ""], [asked, ""], [asked, "<div><br></div>"]]) {
+    for (const commitment of commitments) for (const [quote, gap] of [["<blockquote>" + asked + "</blockquote>", ""], [asked, ""], [asked, "<div><br></div>"]]) {
       for (const plain of [false, true]) {
-        const original = htmlToText(header + asked), at = [first, plain, gap, quote === asked].join(" ");
+        const original = htmlToText(header + asked), at = [commitment, lines[0], plain, gap, quote === asked].join(" | ");
         const { composer, source, html, saved } = await phoneReply(header + quote, textToHtml(commitment) + gap, plain);
         const before = composer.state.fields.text;
         const replace = async () => {
@@ -2579,6 +2590,16 @@ test("a wrapped attribution keeps its history, quoted or not, and the commitment
   }
 });
 
+test("a replaced line that reads like an attribution is pointed out, and Undo brings it back", async () => {
+  const { composer, source, html, saved } = await phoneReply("<div>Kan du betale?</div>", "<div>I cannot.</div><div>Anna &lt;anna@example.test&gt; wrote:</div>");
+  await composer.suggest(source);
+  composer.useAlternative();
+  await saved();
+  assert.ok(composer.state.notice.includes("“Anna <anna@example.test> wrote:”") && composer.state.notice.includes("Undo rewrite"), composer.state.notice);
+  composer.undoRewrite();
+  assert.equal((await saved()).html, html);
+});
+
 test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
   const chain = "<div>On Tue, Anna wrote:</div><div>Can you confirm?</div><div>On Mon, Bo wrote:</div><blockquote><div>Hi</div></blockquote>";
   const quoted = "<blockquote><div>Can you pay?</div></blockquote>";
@@ -2601,7 +2622,7 @@ test("Use alternative replaces exactly the own words: an unmarked chain is kept,
 
 test("the quoted original starts at its own attribution, wrapped or not, in plain and formatted text", () => {
   for (const own of ["Den aftale vi skrev om er på plads:\nJeg betaler 500 kr. på mandag.", "Den 5. maj skrev vi om aftalen:\nJeg betaler.",
-    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks"]) {
+    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks", "4. januar 2027 overføres 500 kr som Anna wrote:"]) {
     assert.equal(quoteAt(own), -1, own);
     assert.equal(quoteAtHtml(textToHtml(own)), -1, own);
   }
@@ -2613,6 +2634,10 @@ test("the quoted original starts at its own attribution, wrapped or not, in plai
     [["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
     [["On Monday 4 January 2027 at 12:00 the 500 kr. go out", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
     [["Fine.", "On Tue, 30 Dec 2026, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["Den 4. januar Betaling 500", "29. dec. 2026 kl. 10.00 skrev Anna", "Andersen <anna@example.test>:", "> Hej"], 1],
+    [["Den tirsdag.", "29. dec. 2026 kl. 10.00 skrev Anna:", "> Hej"], 1],
+    [["Den 4. januar kl. 12.00", "29. dec. 2026 kl. 10.00 skrev Anna:", "> Hej"], 1],
+    [["Den 4. januar kl. 12.00.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
     [["Fint.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna", "Andersen <anna@example.test>:", "> Hej"], 1],
     [["Fine.", "On Tue Anna wrote:", "Can you confirm?", "On Mon, Bo wrote:", "> Hi"], 1],
     [["Fine.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
