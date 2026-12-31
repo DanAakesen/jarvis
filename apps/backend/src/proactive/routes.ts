@@ -56,7 +56,6 @@ export interface ProactiveRouteOptions {
   alertsEnabled: boolean;
   pushEnabled: boolean;
   databaseAvailable: boolean;
-  registerItemDetail: boolean;
   now: () => Date;
   run?: (claim: RunClaim, signal?: AbortSignal) => Promise<ScheduledRunResult>;
   /** False while PI's route blocks new work; a manual run is then refused before it claims anything. */
@@ -723,27 +722,6 @@ function registerRoutes<Logger extends FastifyBaseLogger>(
       const items: Item[] = await options.store.items.list(state, limit, options.now());
       return { items };
     });
-
-    if (options.registerItemDetail) {
-      app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
-        reply.header('Cache-Control', 'private, no-store');
-        if (!owner(request, reply)) return;
-        if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
-        const item = await options.store.items.get(request.params.id, true);
-        if (!item) return reply.code(404).send({ error: 'not_found' });
-        if (!options.outreach) return item;
-        // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
-        // that none is linked. A failed lookup says so with `outreachRevisionUnavailable` and carries no token, so a client
-        // never reads a read failure as "unlinked"; a server without an outreach store sends neither (legacy).
-        try {
-          const linked = await options.outreach.getByItem(item.id);
-          return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
-        } catch {
-          app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
-          return { ...item, outreachRevisionUnavailable: true };
-        }
-      });
-    }
 
     app.post<{ Params: { id: string } }>('/proactive/items/:id/feedback', async (request, reply) => {
       if (!owner(request, reply)) return;

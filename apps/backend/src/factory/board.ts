@@ -164,6 +164,11 @@ export interface FactoryBoardReader {
   searchIssues?(repository: string, token: string, query: string, field?: 'title' | 'body'): Promise<{ numbers: number[]; incomplete: boolean }>;
   issuePullRequests?(repository: string, token: string, issue: number): Promise<number[]>;
   readPullRequest?(repository: string, token: string, number: number): Promise<WorkPullRequest>;
+  /**
+   * What a pull request closes or refers to, from the pull request alone: for a verdict's last check, which must not wait for
+   * checks, rules or reviews.
+   */
+  readPullNaming?(repository: string, token: string, number: number): Promise<PullNaming>;
   /** Whether the files a merged pull request changed on the default branch should have started a Deploy workflow. */
   readDeployNeed?(repository: string, token: string,
     merge: { readonly number: number; readonly mergeSha: string; readonly defaultBranch: string }): Promise<DeployNeed>;
@@ -187,6 +192,8 @@ export interface WorkBranch {
   name: string;
   exists: boolean;
 }
+
+export type PullNaming = Pick<WorkPullRequest, 'number' | 'linkedIssues' | 'refsIssues'>;
 
 export interface WorkPullRequest {
   number: number;
@@ -671,7 +678,24 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       signal: AbortSignal.timeout(10_000), redirect: 'error',
     }));
   }
+  /** The pull request itself, checked to be the one asked for, with what its text names. */
+  async function pullDocument(repository: string, token: string, number: number) {
+    const raw = record(await get(`${root(repository)}/pulls/${number}`, token));
+    const parsed = pullRequestFromGitHub(raw);
+    if (!raw || raw.number !== number || parsed.url !== `https://github.com/${repository}/pull/${number}`) {
+      throw new Error('Invalid pull request');
+    }
+    return {
+      raw, parsed,
+      linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
+      refsIssues: [...refsIssueNumbers(`${parsed.title ?? ''}\n${parsed.body ?? ''}`, repository)],
+    };
+  }
   return {
+    async readPullNaming(repository, token, number) {
+      const { linkedIssues, refsIssues } = await pullDocument(repository, token, number);
+      return { number, linkedIssues, refsIssues };
+    },
     async searchIssues(repository, token, query, field = 'title') {
       root(repository);
       const data = record(await get(`/search/issues?${new URLSearchParams({
@@ -713,11 +737,9 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
     },
     async readPullRequest(repository, token, number) {
       const path = root(repository);
-      const raw = record(await get(`${path}/pulls/${number}`, token));
-      const parsed = pullRequestFromGitHub(raw);
-      const head = record(raw?.head)?.sha;
-      if (!raw || raw.number !== number || parsed.url !== `https://github.com/${repository}/pull/${number}` ||
-          (raw.state !== 'open' && raw.state !== 'closed') ||
+      const { raw, parsed, linkedIssues, refsIssues } = await pullDocument(repository, token, number);
+      const head = record(raw.head)?.sha;
+      if ((raw.state !== 'open' && raw.state !== 'closed') ||
           typeof raw.merged !== 'boolean' || typeof head !== 'string' || !/^[a-f0-9]{40}$/iu.test(head) ||
           (raw.merge_commit_sha !== null && (typeof raw.merge_commit_sha !== 'string' ||
             !/^[a-f0-9]{40}$/iu.test(raw.merge_commit_sha)))) throw new Error('Invalid pull request');
@@ -818,8 +840,8 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         !outcomes.includes('pending');
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
-        linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
-        refsIssues: [...refsIssueNumbers(`${parsed.title ?? ''}\n${parsed.body ?? ''}`, repository)],
+        linkedIssues,
+        refsIssues,
         headSha: head,
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
         ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))

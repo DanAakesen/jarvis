@@ -1,12 +1,24 @@
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
-import { itemIdPattern as uuidPattern } from './feedback.js';
-import type { Item } from './types.js';
+import type { ItemDeliveryStore } from '../database/push-store.js';
+import type { OutreachStore } from './events/outreach-store.js';
+import { itemIdPattern as uuidPattern, outreachRevision } from './feedback.js';
+import type { ProactiveStore } from './store.js';
+
+export interface ItemDetail {
+  ownerObjectId: string;
+  /** The owner's findings, present with Proactive or PI. */
+  items?: Pick<ProactiveStore['items'], 'get'>;
+  /** Push delivery's owner-scoped read, for items the findings above do not serve. */
+  delivery?: Pick<ItemDeliveryStore, 'readItem'>;
+  /** The messages findings were sent as. Read per request: the event path creates this store after the routes. */
+  outreach: () => Pick<OutreachStore, 'getByItem'> | undefined;
+}
 
 /** The same finding opens from native Inbox, a notification or the activity feed. */
 export function registerItemRoutes<Logger extends FastifyBaseLogger>(
   app: FastifyInstance<Server, IncomingMessage, ServerResponse, Logger>,
-  readItem?: (owner: string, id: string) => Promise<Item | undefined>,
+  detail?: ItemDetail,
 ): void {
   app.post<{ Params: { id: string } }>('/proactive/items/:id/conversation', async (request, reply) => {
     const owner = request.principal?.objectId;
@@ -40,13 +52,27 @@ export function registerItemRoutes<Logger extends FastifyBaseLogger>(
     return selected;
   });
 
-  if (!readItem) return;
+  if (!detail) return;
   app.get<{ Params: { id: string } }>('/proactive/items/:id', async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
     const owner = request.principal?.objectId;
     if (!owner) return reply.code(401).send({ error: 'Unauthorized' });
-    if (!uuidPattern.test(request.params.id)) return reply.code(404).send({ error: 'not_found' });
-    const item = await readItem(owner, request.params.id);
+    const { id } = request.params;
+    if (!uuidPattern.test(id)) return reply.code(404).send({ error: 'not_found' });
+    const mine = owner.toLowerCase() === detail.ownerObjectId.toLowerCase();
+    const item = mine && detail.items ? await detail.items.get(id, true) : await detail.delivery?.readItem(owner, id);
     if (!item) return reply.code(404).send({ error: 'not_found' });
-    return item;
+    const outreach = mine ? detail.outreach() : undefined;
+    if (!outreach) return item;
+    // The linked-vote token of the newest outreach for this visible finding: a string, or null once the lookup confirmed
+    // that none is linked. A failed lookup says so with `outreachRevisionUnavailable` and carries no token, so a client
+    // never reads a read failure as "unlinked"; a server without an outreach store sends neither (legacy).
+    try {
+      const linked = await outreach.getByItem(item.id);
+      return { ...item, outreachRevision: linked ? outreachRevision(linked) : null };
+    } catch {
+      app.log.warn({ reason: 'outreach_lookup_failed' }, 'proactive.failed');
+      return { ...item, outreachRevisionUnavailable: true };
+    }
   });
 }
