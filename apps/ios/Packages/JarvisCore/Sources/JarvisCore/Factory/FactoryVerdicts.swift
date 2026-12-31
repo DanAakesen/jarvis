@@ -695,6 +695,9 @@ public final class FactoryVerdictStore {
                 }
                 continue
             }
+            // The receipt has already answered this one. It resolves when its Undo runs out or is taken, so what is said
+            // does not depend on whether a report or the clock comes first.
+            if entry.savedInstead != nil { continue }
             if report.isOlder(than: entry.seenAt) { continue }
             guard let item else {
                 // Gone from the list proves nothing about delivery, so only what holds no words and no doubt goes.

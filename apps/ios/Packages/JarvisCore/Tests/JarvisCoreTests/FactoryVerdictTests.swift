@@ -1097,6 +1097,43 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertEqual(restarted.keptWords(project: "1", issue: 1), [second])
     }
 
+    func testTheSavedAnswerIsSaidWhicheverWayAReportAndItsReceiptArrive() async throws {
+        let words = FactoryFailureDraft(reasons: [.crashes], note: "Synthetic")
+        let newer = try report([item(1, revision: "r2")], extra: ["generatedAt": "2026-03-10T12:10:00Z"])
+        for (refused, reportFirst, undone, offersNewer) in [
+            (false, false, false, false), (true, false, false, false), (false, false, true, false),
+            (true, false, true, false), (false, false, false, true), (false, true, false, false),
+            (true, true, false, false),
+        ] {
+            let name = "refused \(refused), reportFirst \(reportFirst), undone \(undone), newer \(offersNewer)"
+            let (outbox, sender, storage, value, _) = try await checking(.failed, words)
+            if refused {
+                outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+                outbox.flush()
+                await sender.wait(for: 3)
+                await sender.answer(2, .stale)
+                await eventually { outbox.entries.contains { $0.phase == .stale } }
+            }
+            outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+            let hold = try XCTUnwrap(outbox.toast?.undoID)
+            let confirmation = offersNewer ? newer : try answered(1, words)
+            if reportFirst { outbox.reconcile(confirmation) }
+            await sender.answer(1)
+            await outbox.waitForSends()
+            if !reportFirst { outbox.reconcile(confirmation) }
+            if undone { XCTAssertTrue(outbox.undo(hold), name) } else { outbox.commit(hold) }
+            XCTAssertEqual(outbox.toast?.text, "Saved: #1 sent back", name)
+            let sent = await sender.sent
+            XCTAssertEqual(sent.count, refused ? 3 : 2, name)
+
+            outbox.reconcile(newer)
+            XCTAssertEqual(outbox.answering(newer).count(of: .test), 1, name)
+            let restarted = await assertQuietRestart(storage)
+            XCTAssertEqual(restarted.draft(project: "1", issue: 1, revision: "r2"), .init(), name)
+            XCTAssertTrue(restarted.keptWords(project: "1", issue: 1).isEmpty || offersNewer, name)
+        }
+    }
+
     // MARK: Outbox
 
     func testRapidTapsUndoAndTheCountdownSendOnce() async throws {
@@ -1410,8 +1447,9 @@ private final class ManualSleeper: @unchecked Sendable {
         throw CancellationError()
     }
 
+    /// Waits in real time: a fixed number of yields can give up on a busy machine and leave the test waiting forever.
     func wait(for sleeps: Int) async {
-        for _ in 0..<2_000 where lock.withLock({ count < sleeps }) { await Task.yield() }
+        for _ in 0..<2_000 where lock.withLock({ count < sleeps }) { try? await Task.sleep(for: .milliseconds(1)) }
     }
 
     func fire() {
