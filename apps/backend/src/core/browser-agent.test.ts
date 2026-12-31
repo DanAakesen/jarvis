@@ -350,6 +350,14 @@ describe('input to an existing Chrome tab is checked just before it is sent', ()
     expect(pc.inputs()).toEqual(['tab_3']);
   });
 
+  it('blocks nothing after an open that was refused outright', async () => {
+    const pc = chrome();
+    await expect(pc.call('pc_open', { target: 'url', value: 'file:///C:/notes.txt' })).rejects.toBeInstanceOf(ToolRefusal);
+    await pc.read('tab_1');
+    await pc.act('tab_1');
+    expect(pc.inputs()).toEqual(['tab_1']);
+  });
+
   it('sends nothing when Dan stops it during the last check', async () => {
     const pc = chrome();
     await pc.read('tab_3');

@@ -3552,7 +3552,12 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             ...(input.url === undefined ? {} : { url: input.url }),
             ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
           };
-          if (useInternal) return panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision));
+          if (useInternal) {
+            // The pane's outcome is PI's to tell; Chrome's account covers only Chrome.
+            const turn = pcTurn.getStore();
+            if (turn) turn.elsewhere = true;
+            return panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision));
+          }
           const result = await agent.runTask(task, request, signal, vision);
           if (task.url && result.status === 'unverified') noteChromeOpen(request, task.url, result.result);
           return result;

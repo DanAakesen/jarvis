@@ -1404,7 +1404,9 @@ return {
                     next = readNext();
                     continue;
                   }
-                  if (pcReceipt() && !uiDraftCommitToken && !otherResults.has(turnMessageId)) {
+                  // With Chrome's account, PI's words stand only if something else ran; otherwise, if another tool succeeded.
+                  const kept = pc.chrome ? pc.elsewhere === true : otherResults.has(turnMessageId);
+                  if (pcReceipt() && !uiDraftCommitToken && !kept) {
                     next = readNext();
                     continue;
                   }

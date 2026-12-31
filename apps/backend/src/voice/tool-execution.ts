@@ -777,17 +777,21 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // unless another outcome also needs to reach Dan.
       const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown &&
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
+      // Chrome's account stands beside PI's words only when something else ran that only those words can tell.
+      const chromeKept = pcTurn.chrome !== undefined && (!usePcReceipt || pcTurn.elsewhere === true);
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
-          ok: false, message: pcWords(pcTurn)!, doNotRetry: true,
+          ok: false,
+          message: [chromeKept ? result.reply : undefined, pcWords(pcTurn)].filter(Boolean).join('\n\n'),
+          doNotRetry: true,
           ...(pcTurn.refusal !== pcNotOriginComputer
-            ? { status: pcTurn.opened?.length || pcTurn.chrome?.clicked ? 'partial' : 'refused' } : {}),
+            ? { status: chromeKept || pcTurn.opened?.length || pcTurn.chrome?.clicked ? 'partial' : 'refused' } : {}),
         });
-      // The PC's account replaces PI's words when something is unproven or Chrome only opened a page, and otherwise follows them.
-      const account = usePcReceipt && (pcTurn.unverifiedResult !== undefined || pcTurn.chrome) ? pcWords(pcTurn) : undefined;
+      // Otherwise the PC's account replaces PI's words when something is unproven or Chrome alone was worked in.
+      const account = (pcTurn.chrome ? !result.visualShown : usePcReceipt && pcTurn.unverifiedResult !== undefined)
+        ? pcWords(pcTurn) : undefined;
       const answer = account === undefined ? result.reply
-        : pcTurn.unverifiedResult !== undefined || pcTurn.chrome?.doubt || !pcTurn.elsewhere ? account
-          : [result.reply, account].filter(Boolean).join('\n\n');
+        : chromeKept ? [result.reply, account].filter(Boolean).join('\n\n') : account;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({

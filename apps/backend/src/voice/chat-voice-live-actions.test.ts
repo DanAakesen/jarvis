@@ -1183,18 +1183,23 @@ interface Speaker {
   readonly say: (text: string, turn: number) => Promise<() => Promise<void>>;
   /** What the Live model was last handed to say. Live stores no line of its own for a refused turn. */
   readonly told?: () => string;
+  /** The reply text Chat streamed for its last turn. */
+  readonly streamed?: () => string;
   readonly end: () => Promise<void>;
 }
 
 async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
   if (surface === 'chat') {
+    let streamed = '';
     return {
       async say(text) {
         const turn = await world.chat.turn(text);
         expect(turn.status).toBe(200);
+        streamed = turn.events.filter(event => event.name === 'delta').map(event => String(event.data.text)).join('');
         const messageId = latestDan(world).id;
         return async () => { await world.chat.reattach(turn.sessionId, messageId); };
       },
+      streamed: () => streamed,
       end: async () => {},
     };
   }
@@ -2037,6 +2042,11 @@ describe('a Chrome page this request may not act on', () => {
         await sleep(250);
         expect(domain.pc.commands.length, 'redelivery sends nothing').toBe(sent);
         answers.push(client.told?.() ?? world.store.messages.filter(message => message.role === 'jarvis').at(-1)!.text);
+        // Chat's stream and its stored History are the same words.
+        if (client.streamed) {
+          expect((await history(world)).find(message => message.text === answers.at(-1))?.role).toBe('jarvis');
+          expect(client.streamed()).toBe(answers.at(-1));
+        }
       }
       await client.end();
     } finally {
@@ -2047,9 +2057,9 @@ describe('a Chrome page this request may not act on', () => {
     return { outcomes, answers, inputs, commands: domain.pc.commands.map(sent => sent.command) };
   }
 
-  const said = (surface: Surface, answer: string, account: string) => {
+  const said = (_surface: Surface, answer: string, account: string) => {
     expect(answer).toContain(account);
-    if (surface !== 'chat') expect(answer).not.toContain(claim);
+    expect(answer).not.toContain(claim);
   };
 
   const unverified = [
@@ -2160,14 +2170,83 @@ describe('a Chrome page this request may not act on', () => {
     expect(outcomes[2]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('is not verified') } });
   });
 
-  it.each(surfaces)('%s: a verified page that moved on by itself is left alone', { timeout: 120_000 }, async surface => {
+  it.each(surfaces)('%s: a verified page that moved to another port is left alone', { timeout: 120_000 }, async surface => {
     let asked = 0;
     const { inputs, outcomes, answers } = await run(surface, {}, [[visit, ask(made)]], (tool, fake) => {
-      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = landing;
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://www.dmi.dk:444/vejr/';
     });
     expect(inputs).toEqual([]);
     expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(pageLeft) } });
     said(surface, answers[0]!, pageLeft);
+  });
+
+  it.each(['http://www.dmi.dk/vejr/', 'https://dmi.dk/vejr/', 'https://www.dmi.dk/vejr/?day=2', 'https://www.dmi.dk/vejr'])(
+    'the address a verified open asked for is matched exactly, so %s is refused', { timeout: 120_000 }, async moved => {
+      let asked = 0;
+      const { inputs } = await run('chat', {}, [[visit, ask(made)]], (tool, fake) => {
+        if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = moved;
+      });
+      expect(inputs).toEqual([]);
+    });
+
+  it.each(surfaces)('%s: a click that led nowhere does not carry over to a later page', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const { inputs, outcomes, answers } = await run(surface, {}, [[open, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://other.example/';
+    });
+    expect(inputs).toHaveLength(1);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(pageLeft) } });
+    said(surface, answers[0]!, pageLeft);
+    said(surface, answers[0]!, 'Chrome confirmed the click on dmi.dk.');
+  });
+
+  it.each(surfaces)('%s: a scroll does not carry over to another page', { timeout: 120_000 }, async surface => {
+    const scroll: Call = { tool: 'pc_browser_act', args: { tabId: made, snapshotId: snapshotIdFor('tab', made),
+      action: 'scroll', elementIndex: 0, direction: 'down' } };
+    let asked = 0;
+    const { inputs } = await run(surface, {}, [[visit, direct(made)[0]!, scroll, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = 'https://other.example/';
+    });
+    expect(inputs.map(sent => sent.arguments.action)).toEqual(['scroll']);
+  });
+
+  // Extension 1.1.3 makes the tab and then fails, so the PC names no tab. GitHub stays in front throughout.
+  const gitHubStaysInFront = (change?: (fake: FakePc) => void) => {
+    let wrapped = false;
+    return (_tool: string, fake: FakePc) => {
+      if (wrapped) return;
+      wrapped = true;
+      focus(fake, 'tab-103');
+      const pc = fake as unknown as { execute(command: string, args: Result, controlIdentity?: boolean): Result };
+      const execute = pc.execute.bind(fake);
+      pc.execute = (command, args, controlIdentity) => {
+        try {
+          return execute(command, args, controlIdentity);
+        } finally {
+          if (command === 'open_url') { focus(fake, 'tab-103'); change?.(fake); }
+        }
+      };
+    };
+  };
+  const tabList: Call = { tool: 'pc_browser_tabs', args: {} };
+
+  it.each(surfaces)('%s: a tab read before a failed open, still the same, can be used', { timeout: 120_000 }, async surface => {
+    for (const before of [tabList, direct('tab-103')[0]!]) {
+      const { inputs } = await run(surface, { opens: 'unconfirmed' }, [[before, open, ...direct('tab-103')]], gitHubStaysInFront());
+      expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-103']);
+    }
+  });
+
+  it.each(surfaces)('%s: a tab that may be the failed open\'s is left alone', { timeout: 120_000 }, async surface => {
+    // A new tab missing from the earlier list, and a listed tab that no longer shows what it did.
+    const cases = [
+      { call: made, change: (fake: FakePc) => { Object.assign(tabOf(fake, made), { url: 'https://elsewhere.example/', focused: false }); } },
+      { call: 'tab-103', change: (fake: FakePc) => { tabOf(fake, 'tab-103').url = 'https://elsewhere.example/'; } },
+    ];
+    for (const { call, change } of cases) {
+      const { inputs } = await run(surface, { opens: 'unconfirmed' }, [[tabList, open, ...direct(call)]], gitHubStaysInFront(change));
+      expect(inputs).toEqual([]);
+    }
   });
 
   it.each(surfaces)('%s: the page its own click led to can still be used', { timeout: 120_000 }, async surface => {
@@ -2191,7 +2270,7 @@ describe('a Chrome page this request may not act on', () => {
 
   it.each(surfaces)('%s: an open with nothing else done is never reported as a click', { timeout: 120_000 }, async surface => {
     const direct_ = { tool: 'pc_open', args: { target: 'url', value: url } };
-    for (const turn of [[visit, visit, direct_], [direct_, direct_]]) {
+    for (const turn of [[visit, visit, direct_], [direct_, direct_], [tabList, visit, visit]]) {
       const { inputs, answers, commands } = await run(surface, {}, [turn]);
       expect(inputs).toEqual([]);
       expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
@@ -2200,7 +2279,7 @@ describe('a Chrome page this request may not act on', () => {
   });
 
   it.each(surfaces)('%s: what another tool found is kept beside the open', { timeout: 120_000 }, async surface => {
-    const { answers } = await run(surface, {}, [[visit, { tool: 'pc_browser_tabs', args: {} }]]);
+    const { answers } = await run(surface, {}, [[visit, { tool: 'get_settings', args: {} }]]);
     expect(answers[0]).toContain(claim);
     expect(answers[0]).toContain(openedOnly);
   });

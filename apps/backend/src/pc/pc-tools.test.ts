@@ -1204,6 +1204,14 @@ describe('a pc_act run keeps to the window it started in', () => {
       expect(turn.used).toEqual({ windowId, document: { tabId: 'tab-1', url: 'https://example.com/' } });
     });
 
+  it('keeps PI\'s own words for input outside Chrome, which no Chrome account tells', async () => {
+    const pc = scripted('type', 'done');
+    await pc.named();
+    const turn: PcTurn = {};
+    await pcTurn.run(turn, () => pc.call('pc_act', { goal: 'Type "hello"' }));
+    expect(turn.elsewhere).toBe(true);
+  });
+
   it('types in a follow-up while the opened tab is still showing', async () => {
     const { pc, type } = await openedChrome('window');
 
