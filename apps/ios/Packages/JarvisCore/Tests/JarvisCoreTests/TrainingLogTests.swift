@@ -104,14 +104,17 @@ final class TrainingLogTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let entry = JarvisPendingTraining(payload: .workout(muscleGroups: [.core], durationMinutes: nil, startedAt: Date()))
-        JarvisUserDefaultsTrainingStorage(defaults: defaults).save([entry])
+        let storage = JarvisUserDefaultsTrainingStorage(defaults: defaults)
+        let owner = storage.owner
+        storage.save([entry], owner: owner)
         let item = JarvisExerciseSuggestion(exerciseName: "Row", exerciseKey: "row", weightKg: 60, reps: 8, sets: 3, performedAt: "2026-03-05T10:00:00Z")
         JarvisExerciseCache(defaults: defaults).save([item])
         XCTAssertEqual(JarvisUserDefaultsTrainingStorage(defaults: defaults).load().map(\.id), [entry.id])
         XCTAssertEqual(JarvisExerciseCache(defaults: defaults).load(), [item])
 
         JarvisTrainingLocalData.clear(defaults: defaults)
-        XCTAssertTrue(JarvisUserDefaultsTrainingStorage(defaults: defaults).load().isEmpty)
+        storage.save([entry], owner: owner)
+        XCTAssertTrue(JarvisUserDefaultsTrainingStorage(defaults: defaults).load().isEmpty, "a late write from before")
         XCTAssertTrue(JarvisExerciseCache(defaults: defaults).load().isEmpty)
     }
 
@@ -436,36 +439,170 @@ final class TrainingLogTests: XCTestCase {
         XCTAssertTrue(after.isEmpty)
     }
 
+    /// Records each delivery as it starts and holds it until the test lets it through.
     private actor HeldSender: JarvisTrainingSending {
-        private(set) var attempts = 0
+        private(set) var sent: [UUID] = []
         private(set) var cutOff = false
+        private var holds = true
+        private var held: [CheckedContinuation<Void, Never>] = []
+        private var arrivals: [CheckedContinuation<Void, Never>] = []
+
         func deliver(_ entry: JarvisPendingTraining) async throws {
-            attempts += 1
-            do { try await Task.sleep(for: .milliseconds(200)) } catch {
+            sent.append(entry.id)
+            arrivals.forEach { $0.resume() }
+            arrivals = []
+            if holds { await withCheckedContinuation { held.append($0) } }
+            if Task.isCancelled {
                 cutOff = true
-                throw error
+                throw CancellationError()
             }
+        }
+
+        func started() async {
+            while sent.isEmpty { await withCheckedContinuation { arrivals.append($0) } }
+        }
+
+        func release() {
+            holds = false
+            held.forEach { $0.resume() }
+            held = []
         }
     }
 
-    /// Leaving a page cancels its task; the send it started still finishes, so it does not go out a second time.
-    func testASendOutlivesTheCancelledPageAndOverlappingFlushesDoNotRepeatIt() async throws {
+    private actor Permission {
+        var isGiven = true
+        func revoke() { isGiven = false }
+        func give() { isGiven = true }
+    }
+
+    /// Two entries waiting, A then B.
+    private func queued() -> (JarvisMemoryTrainingStorage, UUID, UUID) {
+        let a = JarvisPendingTraining(payload: lift), b = JarvisPendingTraining(payload: lift)
+        return (JarvisMemoryTrainingStorage([a, b]), a.id, b.id)
+    }
+
+    func testLeavingFinishesTheSendUnderWayAndKeepsTheRestForTheNextFlush() async {
+        let (storage, a, b) = queued()
         let sender = HeldSender()
-        let storage = JarvisMemoryTrainingStorage()
-        storage.save([JarvisPendingTraining(id: UUID(), createdAt: Date(), payload: lift)])
         let outbox = JarvisTrainingOutbox(sender: sender, storage: storage)
 
         let page = Task { await outbox.flush() }
-        while await sender.attempts == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        await sender.started()
         let overlapping = await outbox.flush()
+        XCTAssertEqual(overlapping, 0, "covered by the flush under way")
         page.cancel()
+        await sender.release()
         let saved = await page.value
 
-        XCTAssertEqual([saved, overlapping], [1, 0])
-        let cutOff = await sender.cutOff, attempts = await sender.attempts
+        XCTAssertEqual(saved, 1)
+        var sent = await sender.sent
+        let cutOff = await sender.cutOff
         XCTAssertFalse(cutOff)
-        XCTAssertEqual(attempts, 1)
+        XCTAssertEqual(sent, [a], "nothing else starts for a page that has left")
+        XCTAssertEqual(storage.load().map(\.id), [b])
+
+        let next = await outbox.flush()
+        XCTAssertEqual(next, 2, "B, and A again so the next page reads what both changed")
+        sent = await sender.sent
+        XCTAssertEqual(sent, [a, b])
         XCTAssertTrue(storage.load().isEmpty)
+    }
+
+    func testAFlushThatSupersedesACancelledOneSendsTheRestOnceTheFirstIsThrough() async {
+        let (storage, a, b) = queued()
+        let sender = HeldSender()
+        let outbox = JarvisTrainingOutbox(sender: sender, storage: storage)
+
+        let superseded = Task { await outbox.flush() }
+        await sender.started()
+        superseded.cancel()
+        let superseding = Task { await outbox.flush() }
+        let early = try? await withDeadline(.milliseconds(50)) { await superseding.value }
+        XCTAssertNil(early, "it waits for A")
+        await sender.release()
+
+        let saved = await superseding.value
+        _ = await superseded.value
+        XCTAssertEqual(saved, 2)
+        let sent = await sender.sent
+        XCTAssertEqual(sent, [a, b])
+        XCTAssertTrue(storage.load().isEmpty)
+    }
+
+    func testSignOutDuringASendStartsNoOtherAndItsLateAnswerBringsNothingBack() async {
+        for leaves in [false, true] {
+            let (storage, a, _) = queued()
+            let sender = HeldSender()
+            let outbox = JarvisTrainingOutbox(sender: sender, storage: storage)
+            let flush = Task { await outbox.flush() }
+            await sender.started()
+
+            storage.clear()
+            if leaves { flush.cancel() }
+            await sender.release()
+            _ = await flush.value
+
+            let sent = await sender.sent
+            XCTAssertEqual(sent, [a])
+            XCTAssertTrue(storage.load().isEmpty)
+            let shown = await outbox.entries
+            XCTAssertTrue(shown.isEmpty)
+            let late = await outbox.submit(lift)
+            XCTAssertEqual(late, .notSent(rejected: false))
+            XCTAssertTrue(storage.load().isEmpty)
+        }
+    }
+
+    func testALateCompletionNeverTouchesTheNextAccountsEntries() async {
+        let (storage, a, _) = queued()
+        let sender = HeldSender()
+        let earlier = JarvisTrainingOutbox(sender: sender, storage: storage)
+        let flush = Task { await earlier.flush() }
+        await sender.started()
+
+        storage.clear()
+        let offline = FakeSender([.fail(.networkFailure)])
+        let later = JarvisTrainingOutbox(sender: offline, storage: storage)
+        await later.submit(lift)
+        let theirs = storage.load().map(\.id)
+        XCTAssertEqual(theirs.count, 1)
+
+        await sender.release()
+        _ = await flush.value
+        let retried = await earlier.flush()
+
+        XCTAssertEqual(retried, 0)
+        let sent = await sender.sent
+        XCTAssertEqual(sent, [a])
+        XCTAssertEqual(storage.load().map(\.id), theirs)
+    }
+
+    func testNothingStartsWhileSendingIsNotAllowedOrForACallerThatHasLeft() async {
+        let (storage, a, b) = queued()
+        let sender = HeldSender()
+        let permission = Permission()
+        let outbox = JarvisTrainingOutbox(sender: sender, storage: storage, mayDispatch: { await permission.isGiven })
+
+        // A sign-out begins while A is on its way, before anything is cleared.
+        let flush = Task { await outbox.flush() }
+        await sender.started()
+        await permission.revoke()
+        await sender.release()
+        _ = await flush.value
+        var sent = await sender.sent
+        XCTAssertEqual(sent, [a])
+        XCTAssertEqual(storage.load().map(\.id), [b])
+
+        await permission.give()
+        let left = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            await outbox.flush()
+            await outbox.retry(b)
+        }
+        await left.value
+        sent = await sender.sent
+        XCTAssertEqual(sent, [a])
+        XCTAssertEqual(storage.load().map(\.id), [b])
     }
 
     func testSavedEntriesSurviveANewOutbox() async {

@@ -43,8 +43,11 @@ extension JarvisHealthClient: JarvisTrainingSending {
 }
 
 public protocol JarvisTrainingOutboxStorage: Sendable {
+    /// Changes when the entries are cleared at sign-out. An outbox made before then saves and sends nothing more.
+    var owner: String { get }
     func load() -> [JarvisPendingTraining]
-    func save(_ entries: [JarvisPendingTraining])
+    /// Saves only while `owner` still holds, in one step with any clearing.
+    func save(_ entries: [JarvisPendingTraining], owner: String)
 }
 
 /// What the training log keeps on this iPhone besides the server's data: the entries not sent yet, and the last
@@ -53,10 +56,15 @@ public protocol JarvisTrainingOutboxStorage: Sendable {
 public enum JarvisTrainingLocalData {
     public static let outboxKey = "jarvis.training.outbox"
     public static let exercisesKey = "jarvis.training.exercises"
+    static let ownerKey = "jarvis.training.owner"
+    static let lock = NSLock()
 
     public static func clear(defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: outboxKey)
-        defaults.removeObject(forKey: exercisesKey)
+        lock.withLock {
+            defaults.set(UUID().uuidString, forKey: ownerKey)
+            defaults.removeObject(forKey: outboxKey)
+            defaults.removeObject(forKey: exercisesKey)
+        }
     }
 }
 
@@ -69,16 +77,21 @@ public struct JarvisUserDefaultsTrainingStorage: JarvisTrainingOutboxStorage, @u
         self.key = key
     }
 
+    public var owner: String { defaults.string(forKey: JarvisTrainingLocalData.ownerKey) ?? "" }
+
     public func load() -> [JarvisPendingTraining] {
         guard let data = defaults.data(forKey: key) else { return [] }
         return (try? JSONDecoder().decode([JarvisPendingTraining].self, from: data)) ?? []
     }
 
-    public func save(_ entries: [JarvisPendingTraining]) {
-        if entries.isEmpty {
-            defaults.removeObject(forKey: key)
-        } else if let data = try? JSONEncoder().encode(entries) {
-            defaults.set(data, forKey: key)
+    public func save(_ entries: [JarvisPendingTraining], owner: String) {
+        JarvisTrainingLocalData.lock.withLock {
+            guard owner == self.owner else { return }
+            if entries.isEmpty {
+                defaults.removeObject(forKey: key)
+            } else if let data = try? JSONEncoder().encode(entries) {
+                defaults.set(data, forKey: key)
+            }
         }
     }
 }
@@ -86,19 +99,26 @@ public struct JarvisUserDefaultsTrainingStorage: JarvisTrainingOutboxStorage, @u
 public final class JarvisMemoryTrainingStorage: JarvisTrainingOutboxStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [JarvisPendingTraining]
+    private var holder = UUID().uuidString
 
     public init(_ entries: [JarvisPendingTraining] = []) { self.entries = entries }
 
-    public func load() -> [JarvisPendingTraining] {
-        lock.lock()
-        defer { lock.unlock() }
-        return entries
+    public var owner: String { lock.withLock { holder } }
+
+    public func load() -> [JarvisPendingTraining] { lock.withLock { entries } }
+
+    public func save(_ entries: [JarvisPendingTraining], owner: String) {
+        lock.withLock {
+            if owner == holder { self.entries = entries }
+        }
     }
 
-    public func save(_ entries: [JarvisPendingTraining]) {
-        lock.lock()
-        defer { lock.unlock() }
-        self.entries = entries
+    /// Sign-out, as `JarvisTrainingLocalData.clear` does for the phone's copy.
+    public func clear() {
+        lock.withLock {
+            holder = UUID().uuidString
+            entries = []
+        }
     }
 }
 
@@ -109,25 +129,49 @@ public enum JarvisTrainingSendResult: Equatable, Sendable {
     case notSent(rejected: Bool)
 }
 
+/// Set from whichever thread cancels a flush, and read by the next caller.
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
 /// Keeps every entry on this iPhone until the server has accepted it, and sends it again when asked. An entry is
-/// stored before the first send, so an app exit or a lost answer never loses it or saves it twice.
+/// stored before the first send, so an app exit or a lost answer never loses it or saves it twice. A send under way is
+/// finished, but no other starts for a caller that has left, while sending is not allowed, or after sign-out.
 public actor JarvisTrainingOutbox {
     private let sender: any JarvisTrainingSending
     private let storage: any JarvisTrainingOutboxStorage
+    private let mayDispatch: @Sendable () async -> Bool
+    private let owner: String
     private var items: [JarvisPendingTraining]
     private var inFlight: Set<UUID> = []
-    private var isFlushing = false
+    private var flushing: CancelFlag?
+    private var afterFlush: [CheckedContinuation<Void, Never>] = []
+    /// Saves by a flush whose caller left, counted again for the next one so that its caller reads the figures.
+    private var unreported = 0
 
-    public init(sender: any JarvisTrainingSending, storage: any JarvisTrainingOutboxStorage) {
+    public init(
+        sender: any JarvisTrainingSending, storage: any JarvisTrainingOutboxStorage,
+        mayDispatch: @escaping @Sendable () async -> Bool = { true }
+    ) {
         self.sender = sender
         self.storage = storage
+        self.mayDispatch = mayDispatch
+        // Before the load: a sign-out in between leaves this outbox without a hold.
+        owner = storage.owner
         items = storage.load()
     }
 
-    public var entries: [JarvisPendingTraining] { items }
+    private var isOwned: Bool { storage.owner == owner }
+
+    public var entries: [JarvisPendingTraining] { isOwned ? items : [] }
 
     @discardableResult
     public func submit(_ payload: JarvisPendingTraining.Payload, id: UUID = UUID(), now: Date = Date()) async -> JarvisTrainingSendResult {
+        guard isOwned else { return .notSent(rejected: false) }
         items.append(JarvisPendingTraining(id: id, createdAt: now, payload: payload))
         persist()
         return await attempt(id)
@@ -151,22 +195,39 @@ public actor JarvisTrainingOutbox {
     /// because the connection is down. Returns how many were saved.
     @discardableResult
     public func flush() async -> Int {
-        guard !isFlushing else { return 0 }
-        isFlushing = true
-        defer { isFlushing = false }
-        var saved = 0
-        for id in items.filter({ !$0.isRejected }).map(\.id) {
-            switch await attempt(id) {
-            case .saved: saved += 1
-            case .notSent(let rejected): if !rejected { return saved }
-            }
+        // The flush under way covers this one, unless its caller has left: then wait for it and take over the rest.
+        while let running = flushing {
+            guard running.isSet else { return 0 }
+            await withCheckedContinuation { afterFlush.append($0) }
         }
-        return saved
+        guard !Task.isCancelled else { return 0 }
+        let cancelled = CancelFlag()
+        flushing = cancelled
+        defer {
+            flushing = nil
+            afterFlush.forEach { $0.resume() }
+            afterFlush = []
+        }
+        return await withTaskCancellationHandler {
+            var saved = unreported
+            for id in items.filter({ !$0.isRejected }).map(\.id) {
+                let result = await attempt(id)
+                if result == .saved { saved += 1 }
+                if result == .notSent(rejected: false) { break }
+            }
+            unreported = Task.isCancelled ? saved : 0
+            return saved
+        } onCancel: {
+            cancelled.set()
+        }
     }
 
     private func attempt(_ id: UUID) async -> JarvisTrainingSendResult {
+        let isAllowed = await mayDispatch()
         guard let entry = items.first(where: { $0.id == id }) else { return .saved }
-        guard inFlight.insert(id).inserted else { return .notSent(rejected: entry.isRejected) }
+        guard isAllowed, !Task.isCancelled, isOwned, inFlight.insert(id).inserted else {
+            return .notSent(rejected: entry.isRejected)
+        }
         defer { inFlight.remove(id) }
         do {
             // Not cancelled with whoever asked: a send cut off midway would only go out again.
@@ -184,7 +245,7 @@ public actor JarvisTrainingOutbox {
         }
     }
 
-    private func persist() { storage.save(items) }
+    private func persist() { storage.save(items, owner: owner) }
 
     /// Only a refusal of the request itself is final. A lost connection, a timeout, a server fault or a sign-in that
     /// has lapsed keeps the entry for another try with the same key.

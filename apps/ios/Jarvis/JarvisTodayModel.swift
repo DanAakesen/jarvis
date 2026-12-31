@@ -95,7 +95,9 @@ final class JarvisTodayModel: ObservableObject {
     var notesClient: JarvisNotesClient? { dependencies.notes }
     var isFixture: Bool { dependencies.fixture != nil }
     private lazy var trainingOutbox: JarvisTrainingOutbox? = dependencies.healthClient.map {
-        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage())
+        // Nothing goes out while account access is suspended: a lapsed session, or a sign-out under way.
+        JarvisTrainingOutbox(sender: $0, storage: JarvisUserDefaultsTrainingStorage(),
+                             mayDispatch: { @MainActor in !JarvisComposition.accountAccessSuspended })
     }
 
     @Published private(set) var pinnedNotePaths: [String] = []

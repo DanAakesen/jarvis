@@ -612,26 +612,18 @@ struct JarvisHealthArea: View {
     }
 
     /// Entries saved on this iPhone that the server has not accepted yet. A flush sends them once, with their own keys.
-    /// What a send changed is shown even when the load that started it is superseded.
     @MainActor
     private func loadPendingTraining(flush: Bool) async {
         guard let gymModel else { return }
-        var sent = false
-        if flush { sent = await Task(operation: { await sendPendingTraining(gymModel) }).value }
-        guard sent || !Task.isCancelled else { return }
+        if flush, await gymModel.flushTrainingOutbox() > 0 {
+            await JarvisAppCache.invalidateAll(.health)
+            // This runs beside the session load, which may have read before the send finished.
+            async let sessions: Void = loadDeviceWorkouts()
+            await loadLifts()
+            await sessions
+        }
+        guard !Task.isCancelled else { return }
         pendingTraining = await gymModel.pendingTraining()
-    }
-
-    /// Sends what waits and reads what that changed. True when something went through.
-    @MainActor
-    private func sendPendingTraining(_ gymModel: JarvisTodayModel) async -> Bool {
-        guard await gymModel.flushTrainingOutbox() > 0, !JarvisComposition.accountAccessSuspended else { return false }
-        await JarvisAppCache.invalidateAll(.health)
-        // This runs beside the session load, which may have read before the send finished.
-        async let sessions: Void = loadDeviceWorkouts()
-        await loadLifts()
-        await sessions
-        return true
     }
 
     @MainActor
