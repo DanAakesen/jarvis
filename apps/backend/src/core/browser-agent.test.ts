@@ -169,6 +169,62 @@ describe('a browser task whose progress window cannot be shown', () => {
     expect(task.act).not.toHaveBeenCalled();
     expect(task.sent).toEqual([]);
   });
+
+  // The Windows app is one connection for the panel and the PC. Its receipt names the created tab, in front or not.
+  it.each([['desktop', true], ['widget', true], ['desktop', false]] as const)(
+    'opens a Chrome search from the Windows %s once behind a silent panel, new tab in front: %s', async (surface, inFront) => {
+      const clientId = '11111111-1111-4111-8111-111111111111';
+      const url = 'https://www.google.com/search?q=Mac+mini+M4';
+      const broker = new WorkspaceCommandBroker();
+      const panel: string[] = [];
+      const pc: string[] = [];
+      const app = broker.connect(ownerId, (event) => { panel.push(event); return true; }, false, clientId);
+      broker.updateSnapshot(ownerId, app.sessionId, { device: { kind: 'desktop' }, windows: [], contextPanelOpen: false }, clientId);
+      broker.desktopPc.connect(ownerId, app.sessionId, (frame) => {
+        if (frame.event !== 'pc-command') return true;
+        const { id, command } = frame.data;
+        pc.push(command);
+        const tab = (tabId: string, focused: boolean) => ({ id: tabId, title: 'Mac mini M4', url, focused });
+        const result = command === 'open_url' ? { opened: true, tab: 'tab_2' }
+          : command === 'browser_tabs' ? { tabs: [tab('tab_1', !inFront), tab('tab_2', inFront)], nextOffset: null }
+            : { ...snapshot, snapshotId: randomUUID(), tabId: 'tab_2', url,
+              elements: [{ index: 0, role: 'link', name: 'Mac mini', value: '' }] };
+        queueMicrotask(() => { broker.desktopPc.receipt(ownerId, app.sessionId, id, { type: 'result', result }); });
+        return true;
+      }, clientId);
+      broker.desktopPc.updateStatus(ownerId, app.sessionId, { controlPaused: false, wakeWord: false, capabilities: ['chrome'] });
+      const pcTools = new Map(createPcModule({ desktop: broker.desktopPc }).tools.map((tool) => [tool.name, tool]));
+      const request = {
+        headers: {}, log: { info: vi.fn(), warn: vi.fn() }, agentPrincipal: null, principal: { objectId: ownerId },
+        server: { ownerObjectId: ownerId, workspaceCommands: broker, jarvisTools: { get: (name: string) => pcTools.get(name) } },
+      } as unknown as FastifyRequest;
+      const browserDo = createBrowserAgentModule(createBrowserAgent(
+        { decide: async () => ({ operation: 'done', confidence: 1 }) },
+        { generateText: async () => null, verifyCompletion: async () => ({ status: 'complete' }) },
+      )).tools.find((tool) => tool.name === 'browser_do')!;
+      const turn = { overtaken: () => false } as PcTurn;
+      const ask = () => windowsTurn.run({ clientId, ownerId, surface }, () => withConfirmationTurn('301', () => pcTurn.run(turn,
+        () => browserDo.execute({ goal: 'Search Google for Mac mini M4', surface: 'chrome', url }, request, live()))))
+        .catch((error: unknown) => error);
+
+      const result = ask();
+      // A tab left behind is reported before any progress window; otherwise the silent panel costs one second.
+      if (inFront) await expectSettledAt(result, 1_000);
+      else await result;
+      expect(panel.filter((event) => event !== 'pc-command')).toEqual(inFront ? ['workspace-command', 'workspace-cancel'] : []);
+      if (inFront) {
+        await expect(result).resolves.toMatchObject({ status: 'completed', tabId: 'tab_2' });
+      } else {
+        await expect(result).resolves.toMatchObject({ outcomeUnknown: true,
+          message: expect.stringContaining('Chrome created a tab, but I could not confirm it was in front') });
+        expect(pc, 'nothing is read or used on the tab behind').toEqual(['open_url', 'browser_tabs']);
+      }
+      // The model asking again in the same request does not open a second tab.
+      const again = ask();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(again).resolves.toMatchObject({ outcomeUnknown: true });
+      expect(pc.filter((command) => command === 'open_url')).toHaveLength(1);
+    });
 });
 
 describe('a browser task that cannot start says why and what to do', () => {
