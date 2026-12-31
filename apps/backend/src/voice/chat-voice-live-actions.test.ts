@@ -9,6 +9,8 @@ import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-ag
 import { DesktopPcChannel } from '../core/desktop-pc.js';
 import type { foundryProjectFixture } from '../core/foundry-agents.testkit.js';
 import { createOwnerInteractionService } from '../core/owner-interactions.js';
+import { createMemoryWebSearchStore, createWebSearchModule } from '../core/web-search.js';
+import type { BackendModule } from '../modules.js';
 import type { ConfirmationStore } from '../database/confirmation-store.js';
 import { createFakeDrive, driveIds, mailIds as driveMailIds } from '../google/drive-fake.testkit.js';
 import { GoogleApiError } from '../google/api-client.js';
@@ -2016,13 +2018,14 @@ describe('a Chrome page this request may not act on', () => {
 
   async function run(
     surface: Surface, pc: Partial<Pick<FakePc, 'opens' | 'inputNeedsFront' | 'tabs'>>, turns: readonly (readonly Call[])[],
-    onToolRun?: (tool: string, fake: FakePc) => void,
+    onToolRun?: (tool: string, fake: FakePc) => void, extra?: BackendModule,
   ) {
     const domain = pcControl();
     const { tabs, ...switches } = pc;
     Object.assign(domain.pc, switches);
     if (tabs) domain.pc.tabs.splice(0, domain.pc.tabs.length, ...tabs);
     const world = await createParityWorld({ ...domain.options, live: surface === 'live',
+      ...(extra ? { modules: store => [...domain.options.modules!(store), extra] } : {}),
       ...(onToolRun ? { onToolRun: tool => { onToolRun(tool, domain.pc); } } : {}) });
     const outcomes: Result[] = [];
     const answers: string[] = [];
@@ -2321,6 +2324,48 @@ describe('a Chrome page this request may not act on', () => {
     said(surface, answers[0]!, 'Chrome confirmed the click on example.org.');
     expect(answers[0]).toContain('Chrome confirmed the click on github.com.');
     expect(answers[0]).not.toContain('Nothing was clicked or typed and');
+  });
+
+  // A web search answers normally even when its provider fails, with the status `unavailable`.
+  const webSearch = (answers: boolean) => createWebSearchModule({
+    provider: { search: async () => {
+      if (!answers) throw new Error('provider down');
+      return { hits: [{ title: 'DMI', url: 'https://www.dmi.dk/', snippet: 'Rain in Aarhus' }], credits: 1 };
+    } },
+    store: createMemoryWebSearchStore(), monthlyCreditCap: 10,
+  });
+  const search: Call = { tool: 'search_web', args: { query: 'weather in Aarhus' } };
+
+  it.each(surfaces)('%s: a search that found nothing brings back no claimed click', { timeout: 120_000 }, async surface => {
+    const { outcomes, inputs, answers, commands } = await run(surface, { opens: 'unconfirmed' }, [[search, open]],
+      undefined, webSearch(false));
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'unavailable' } });
+    expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+    expect(inputs).toEqual([]);
+    said(surface, answers[0]!, 'When I checked, Chrome\'s focused tab showed the requested address');
+    expect(answers[0]).not.toContain('Nothing was searched');
+  });
+
+  it.each(surfaces)('%s: a search that found something is kept beside the open', { timeout: 120_000 }, async surface => {
+    const { outcomes, answers } = await run(surface, { opens: 'unconfirmed' }, [[search, open]], undefined, webSearch(true));
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'ok' } });
+    expect(answers[0]).toContain(claim);
+    expect(answers[0]).toContain('When I checked');
+  });
+
+  it.each(surfaces)('%s: an action that returns that it did nothing is told with the open', { timeout: 120_000 }, async surface => {
+    for (const returned of [
+      { status: 'failed', reason: 'changed', detail: 'The draft changed, so nothing was deleted.' },
+      { status: 'partial', items: [{ status: 'failed' }, { status: 'not_attempted' }], message: 'Neither draft was deleted.' },
+    ]) {
+      const probe: BackendModule = { id: 'probe', registerRoutes: async () => {}, tools: [{
+        name: 'probe_delete', description: 'Delete the probe drafts.', execution: { defaultEffect: 'action' },
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => returned,
+      }] };
+      const { answers } = await run(surface, {}, [[{ tool: 'probe_delete', args: {} }, visit]], undefined, probe);
+      said(surface, answers[0]!, openedOnly);
+      expect(answers[0]).toContain(returned.detail ?? returned.message);
+    }
   });
 
   it('leaves the front tab alone when a failed open may have made it, whatever it shows', { timeout: 120_000 }, async () => {
