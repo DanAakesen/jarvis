@@ -491,7 +491,11 @@ struct JarvisChatScreen: View {
                     ) {
                         presentedSheet = nil
                     }
-                    .jarvisSheetChrome(detents: [.large], dragIndicator: .visible)
+                    // A calendar result opens halfway, so the conversation stays in view (#2876).
+                    .jarvisSheetChrome(
+                        detents: result.payload.calendarLink == nil ? [.large] : [.medium, .large],
+                        dragIndicator: .visible
+                    )
                     .presentationCornerRadius(theme.radius.scaled(JarvisChatScreenMetrics.chatSheetCornerRadius))
                 } else {
                     EmptyView()
