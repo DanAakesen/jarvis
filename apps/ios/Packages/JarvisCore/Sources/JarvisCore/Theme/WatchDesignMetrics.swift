@@ -22,7 +22,7 @@ public enum WatchDesignMetrics {
     public static let bubbleCornerTail = 4.0
     /// The widest a chat bubble gets, as a share of the screen.
     public static let bubbleMaxShare = 0.86
-    /// Scrolled text fades out over this height below the top bar and above the composer.
+    /// Scrolled text fades out over this height above the composer.
     public static let edgeFade = 12.0
     /// The keyboard, mic and Send sit this far above the screen's bottom edge, and the Jarvis mark this far.
     public static let composerBottom = 11.0

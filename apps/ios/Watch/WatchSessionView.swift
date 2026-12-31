@@ -22,7 +22,6 @@ struct WatchSessionView: View {
     @State private var orbVisible = true
     @State private var endVisible = false
     @State private var composerHeight: CGFloat = CGFloat(WatchDesignMetrics.ringButton)
-    @State private var safeAreaTop: CGFloat = 0
     @State private var contentWidth: CGFloat = 0
     /// The draft open in its editor.
     @State private var draftEdit: WatchDraftEdit?
@@ -61,8 +60,6 @@ struct WatchSessionView: View {
                     conversation
                     composer
                 }
-                .overlay(alignment: .top) { topShield }
-                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: { safeAreaTop = $0 }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         WatchToolbarButton(icon: .squareGrid2x2, label: "Menu",
@@ -93,17 +90,6 @@ struct WatchSessionView: View {
             model.leaveReplyDeepLink()
         }
         .onChange(of: connection.reachable) { _, reachable in if reachable && !model.busy { Task { await loadHistory() } } }
-    }
-
-    /// Black behind Menu and the clock, so scrolled words are never read through them.
-    private var topShield: some View {
-        VStack(spacing: 0) {
-            WatchColor.ground.frame(height: safeAreaTop)
-            WatchEdgeFade(edge: .top).frame(height: CGFloat(WatchDesignMetrics.edgeFade))
-        }
-        .offset(y: -safeAreaTop)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 
     private func loadHistory() async {
@@ -151,6 +137,8 @@ struct WatchSessionView: View {
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
             .ignoresSafeArea(.container, edges: .bottom)
+            // Words scroll to the top of the screen under Menu and the time; soft, so no hard line forms below them.
+            .scrollEdgeEffectStyle(.soft, for: .top)
             .task(id: model.replyTargetMessageID) {
                 guard let messageID = model.replyTargetMessageID else { return }
                 await Task.yield()
