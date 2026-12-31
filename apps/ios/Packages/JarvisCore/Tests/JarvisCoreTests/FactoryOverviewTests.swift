@@ -1439,6 +1439,43 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(40)), FactoryRefreshPacer.burst)
     }
 
+    /// A slow server answers with its earlier reading and sends a board event once the fresh one is ready.
+    func testAStaleAnswerLetsItsEventReadSoonOnceAndAVisitChecksItOnce() throws {
+        var pacer = FactoryRefreshPacer()
+        let start = checkedAt
+        pacer.startedRead("1", at: start)
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(8)), FactoryRefreshPacer.burst)
+        pacer.fired("1")
+        // Still stale: the next event is paced like any other, so a stuck server is never hammered.
+        pacer.startedRead("1", at: start.addingTimeInterval(10))
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(11)), 29)
+        pacer.fired("1")
+        pacer.startedRead("1", at: start.addingTimeInterval(40))
+        pacer.finishedRead("1", succeeded: true)
+        pacer.startedRead("1", at: start.addingTimeInterval(80))
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(81)), FactoryRefreshPacer.burst)
+
+        let stale = try parse(Data(String(
+            decoding: overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0), as: UTF8.self)
+            .replacingOccurrences(of: "\"stale\":false,\"doneWindowHours\"", with: "\"stale\":true,\"doneWindowHours\"")
+            .utf8))
+        XCTAssertTrue(stale.stale)
+        var feed = FactoryProjectFeed()
+        feed.accept(stale)
+        XCTAssertTrue(feed.lastAnswerStale)
+        // A visit checks it once, in case the event was missed; the same visit asking again changes nothing.
+        let visited = start.addingTimeInterval(-60)
+        feed.revisit(since: visited, now: start)
+        XCTAssertEqual(feed.beginRead(), start)
+        feed.accept(stale)
+        feed.finishRead(succeeded: true)
+        feed.revisit(since: visited, now: start.addingTimeInterval(1))
+        XCTAssertNil(feed.beginRead())
+    }
+
     func testASlowAnswerIsNotOfflineAndAnAnsweredTestLeavesTheBoardAndHome() async throws {
         XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(JarvisClientError.timedOut))
         XCTAssertFalse(JarvisFactoryConnectionPolicy.isNetworkFailure(URLError(.timedOut)))

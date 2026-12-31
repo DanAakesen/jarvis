@@ -549,7 +549,8 @@ final class JarvisFactoryStore: ObservableObject {
             pacer.startedRead(projectID, at: Date())
             let succeeded = await read(projectID, client: client, since: since, generation: generation)
             guard generation == self.generation else { return }
-            pacer.finishedRead(projectID, succeeded: succeeded)
+            pacer.finishedRead(
+                projectID, succeeded: succeeded, stale: feeds[projectID]?.lastAnswerStale == true)
             feeds[projectID]?.finishRead(succeeded: succeeded)
         }
         if generation == self.generation { loops[projectID] = nil }
