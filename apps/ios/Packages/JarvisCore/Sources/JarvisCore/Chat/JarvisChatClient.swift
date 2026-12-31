@@ -26,15 +26,18 @@ public final class JarvisChatClient: Sendable {
     private let client: JarvisClient
     private let reattachPolicy: ReattachPolicy
     private let clock: any ChatClock
+    private let messagesHeaders: [String: String]
 
     public init(
         client: JarvisClient,
         reattachPolicy: ReattachPolicy = ReattachPolicy(),
-        clock: any ChatClock = ContinuousChatClock()
+        clock: any ChatClock = ContinuousChatClock(),
+        supportsMessageDrafts: Bool = false
     ) {
         self.client = client
         self.reattachPolicy = reattachPolicy
         self.clock = clock
+        messagesHeaders = supportsMessageDrafts ? ["X-Jarvis-Messages": "1"] : [:]
     }
 
     public func sharedDraft() async throws -> SharedChatDraftSnapshot {
@@ -130,6 +133,7 @@ public final class JarvisChatClient: Sendable {
             method: .post,
             path: ["conversation", "sessions", sessionId, "turns"],
             body: body,
+            headers: messagesHeaders,
             additionalSuccessStatuses: homeBriefingRef == nil ? [409] : [400, 409, 503],
             beforeSend: beforeSend
         )
@@ -229,7 +233,7 @@ public final class JarvisChatClient: Sendable {
         let response = try await client.performAuthenticatedRequest(
             method: .post,
             path: ["conversation", "sessions", sessionId, "steer"],
-            headers: turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:],
+            headers: messagesHeaders.merging(turnId.map { ["X-Jarvis-Turn-Id": $0] } ?? [:]) { _, new in new },
             body: try encode(SteerTurnRequest(
                 draftRevision: draftRevision, text: text, submissionId: submissionId?.rawValue
             )),

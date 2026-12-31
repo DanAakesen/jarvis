@@ -226,6 +226,7 @@ struct ContentView: View {
         })
         // Applied outside the `mailto:` handler, so the proof's links go straight to the system.
         .jarvisMessagesProof(openedURL: openedURL, session: sessionEpoch)
+        .jarvisMessageDraft(runtime: workspaceRuntime)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
@@ -446,6 +447,11 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
                     workspaceRuntime.mapVoice = voiceModel
+                    let page = sessionDependencies.chatPage
+                    let epoch = sessionEpoch
+                    workspaceRuntime.onMessageDraftReceipt = { [weak page] in
+                        Task { await page?.existingModel(epoch: epoch)?.returnedFromCall() }
+                    }
 #if DEBUG && targetEnvironment(simulator)
                     if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()

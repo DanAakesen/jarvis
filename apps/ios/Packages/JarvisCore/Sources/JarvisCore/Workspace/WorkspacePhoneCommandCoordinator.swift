@@ -1,10 +1,11 @@
 import Foundation
 
-/// Distinguishes workspace commands that require an active foreground iPhone (`current-location`, `apple-maps`)
+/// Distinguishes workspace commands that require an active foreground iPhone
 /// from server-capable chat tools (which finish once on the backend even after disconnects) and synchronous UI commands.
 public enum WorkspacePhoneCommandKind: String, Equatable, Sendable {
     case currentLocation = "current-location"
     case appleMaps = "apple-maps"
+    case messageDraft = "message-draft"
 
     public init?(operation: String) {
         self.init(rawValue: operation)
@@ -16,6 +17,8 @@ public enum WorkspacePhoneCommandKind: String, Equatable, Sendable {
             return "Open Jarvis on the iPhone to get your current location."
         case .appleMaps:
             return "Open Jarvis on the iPhone to search Apple Maps."
+        case .messageDraft:
+            return "Unlock the iPhone and open Jarvis to prepare a Messages draft."
         }
     }
 }
@@ -43,7 +46,7 @@ public struct PendingPhoneCommand: Equatable, Sendable {
     }
 }
 
-/// Tracks foreground phone-dependent workspace commands (`current-location`, `apple-maps`) so backgrounding the app
+/// Tracks foreground phone-dependent workspace commands so backgrounding the app
 /// explicitly refuses in-flight commands and waits for all claimed, drained, and immediate-refusal acknowledgements
 /// before `/now/events` closes instead of dropping the socket and triggering `outcomeUnknown` on the backend.
 public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
@@ -75,7 +78,8 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
     /// Keeps `kind == .phone` so Voice/CarPlay and non-location workspace commands stay connected, while omitting
     /// phone-only Apple Maps and precise-location flags (`nil`, never `false`, per `isWorkspaceDevice` contract)
     /// whenever the app is backgrounded, locked, or inactive so the server picks server-capable lookups up front.
-    public func deviceCapabilities(label: String = "iPhone", isAppActive: Bool? = nil) -> WorkspaceDevice {
+    public func deviceCapabilities(label: String = "iPhone", isAppActive: Bool? = nil,
+                                   messageDraftRevision: String? = nil) -> WorkspaceDevice {
         let active = isAppActive ?? self.isAppActive
         let lookupsAvailable = !isBackgrounded && !isLocked && active
         let capability: Bool? = lookupsAvailable ? true : nil
@@ -85,7 +89,9 @@ public struct WorkspacePhoneCommandCoordinator: Equatable, Sendable {
             appleMaps: capability,
             appleMapsNearby: capability,
             appleMapsNearest: capability,
-            preciseLocation: capability
+            preciseLocation: capability,
+            messageDraft: capability,
+            messageDraftRevision: lookupsAvailable ? messageDraftRevision : nil
         )
     }
 
