@@ -9,6 +9,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export interface PhoneTurnOrigin {
   readonly ownerId: string;
   readonly ownerSessionId?: string;
+  /** Opaque phone preview at turn admission. A later model answer cannot target a newer edit. */
+  readonly messageDraftRevision?: string;
   /** Bound only by the authenticated Chat request or the Live grant, never supplied by a tool. */
   readonly messages?: { readonly sessionId: string; readonly grantId?: string };
 }

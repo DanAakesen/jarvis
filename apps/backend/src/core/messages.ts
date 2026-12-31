@@ -32,21 +32,31 @@ export function messageDraftAudit(request: FastifyRequest, outcome: string) {
   return draftBinding && outcome === 'ok' ? { draftBinding, messageDraft: 'prepared' } : undefined;
 }
 
-function validInput(value: unknown): value is { recipient: string; body: string } {
-  if (!value || typeof value !== 'object' || Object.keys(value).length !== 2 ||
-      !('recipient' in value) || !('body' in value)) return false;
-  return typeof value.recipient === 'string' && value.recipient.trim() !== '' && value.recipient.length <= 256 &&
-    !/\p{Cc}/u.test(value.recipient) &&
-    typeof value.body === 'string' && value.body.trim() !== '' && value.body.length <= 20000;
+type DraftInput = { action?: undefined; recipient: string; body: string } |
+  { action: 'revise'; revision: 'current'; recipient?: string; body?: string } |
+  { action: 'approve' | 'cancel'; revision: 'current' };
+
+function validInput(value: unknown): value is DraftInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some(key => !['action', 'revision', 'recipient', 'body'].includes(key))) return false;
+  const { action, revision, recipient, body } = value as Record<string, unknown>;
+  if (recipient !== undefined && (typeof recipient !== 'string' || !recipient.trim() || recipient.length > 256 || /\p{Cc}/u.test(recipient))) return false;
+  if (body !== undefined && (typeof body !== 'string' || !body.trim() || body.length > 20000)) return false;
+  if (action === undefined) return revision === undefined && !!recipient && !!body;
+  if (revision !== 'current') return false;
+  if (action === 'revise') return !!recipient || !!body;
+  return (action === 'approve' || action === 'cancel') && recipient === undefined && body === undefined;
 }
 
 export const draftMessageTool: JarvisTool = {
   name: 'draft_message',
-  description: 'Prepare an editable Messages draft on the requesting iPhone using a name or phone number and message text. The user chooses Send or Cancel in Apple’s composer. Delivery is unconfirmed.',
+  description: 'Prepare an editable Messages draft on the requesting iPhone using a name or phone number and message text. To revise, approve or cancel a preview, use its current revision. Approval opens Apple’s composer, where the user chooses Send or Cancel. Delivery is unconfirmed.',
   sensitive: true,
   inputSchema: {
-    type: 'object', additionalProperties: false, required: ['recipient', 'body'],
+    type: 'object', additionalProperties: false,
     properties: {
+      action: { type: 'string', enum: ['revise', 'approve', 'cancel'] },
+      revision: { type: 'string', enum: ['current'] },
       recipient: { type: 'string', minLength: 1, maxLength: 256 },
       body: { type: 'string', minLength: 1, maxLength: 20000 },
     },
@@ -59,14 +69,20 @@ export const draftMessageTool: JarvisTool = {
         phone.ownerId !== request.server.ownerObjectId) {
       throw new ToolRefusal('Messages drafts open in Chat or Live on the requesting iPhone.');
     }
-    if (!validInput(input)) throw new ToolRefusal('A name or phone number and the message text are needed.');
+    if (!validInput(input)) throw new ToolRefusal('No valid Messages draft or preview action was provided.');
     if (dispatched.has(phone)) throw new ToolRefusal('This request already has a Messages handoff. No second draft was opened.');
     const commandId = randomUUID();
     dispatched.add(phone);
-    await request.server.workspaceCommands.execute(phone.ownerId, {
-      commandId, operation: 'message-draft', target: 'phone', ...phone.messages, messageId,
-      recipient: input.recipient.trim(), body: input.body,
-    }, signal);
+    const command = { commandId, operation: 'message-draft', target: 'phone', ...phone.messages, messageId } as const;
+    if (input.action) {
+      // Capture comes from the authenticated stream at turn admission. The model never gets the phone's revision ID.
+      const revision = phone.messageDraftRevision;
+      if (!revision) throw new ToolRefusal('No current Messages preview was available for that request.');
+      await request.server.workspaceCommands.execute(phone.ownerId, { ...command, ...input, revision }, signal);
+      return { status: input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested',
+        sending: 'unconfirmed', delivery: 'unconfirmed' };
+    }
+    await request.server.workspaceCommands.execute(phone.ownerId, { ...command, recipient: input.recipient.trim(), body: input.body }, signal);
     bindings.set(request, binding(phone.ownerId, phone.ownerSessionId, messageId, commandId));
     return { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' };
   },

@@ -59,7 +59,7 @@ export function createMemoryConversationStore(messageClock?: () => Date): Memory
     ...(message.replyToTurnId ? { replyToTurnId: message.replyToTurnId } : {}),
     channel: message.channel, language: message.language, interrupted: message.interrupted, voiceMinutes: null,
     toolCalls: toolCalls.filter(call => call.messageId === message.id).map((call, index) => ({
-      ...(call.tool === 'draft_message' && call.outcome === 'ok'
+      ...(call.tool === 'draft_message' && call.outcome === 'ok' && (call.result as { messageDraft?: string })?.messageDraft
         ? { itemNames: [messageDraftWords((call.result as { messageDraft?: string }).messageDraft)!] } : {}),
       id: String(index + 1), tool: call.tool, outcome: call.outcome, taskId: null,
       ...((call.result as { outcomeUnknown?: unknown } | null)?.outcomeUnknown === true ? { outcomeUnknown: true as const } : {}),

@@ -867,8 +867,11 @@ export function isWorkspaceView(value) {
 export const workspaceDeviceKinds = Object.freeze(['desktop', 'phone', 'tablet']);
 export const workspaceCommandTargets = Object.freeze(['active', 'desktop', 'phone', 'all']);
 
+const draftRevision = value => typeof value === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/iu.test(value);
+
 function isWorkspaceDevice(value) {
-  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation', 'messageDraft'].includes(key)) &&
+  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation', 'messageDraft', 'messageDraftRevision'].includes(key)) &&
+    (value.messageDraftRevision === undefined || (value.messageDraft === true && draftRevision(value.messageDraftRevision))) &&
     (value.messageDraft === undefined || (value.kind === 'phone' && value.messageDraft === true)) &&
     (value.preciseLocation === undefined || (value.kind === 'phone' && value.preciseLocation === true)) &&
     (value.appleMapsNearest === undefined || (value.appleMaps === true && value.appleMapsNearest === true)) &&
@@ -1609,13 +1612,18 @@ export function isWorkspaceCommand(value, options = {}) {
   switch (value.operation) {
     case 'current-location':
       return hasOnly() && value.target === 'phone';
-    case 'message-draft':
-      return hasOnly('messageId', 'sessionId', 'grantId', 'recipient', 'body') && value.target === 'phone' &&
-        [value.messageId, value.sessionId].every(id => typeof id === 'string' && /^[1-9]\d{0,18}$/u.test(id)) &&
-        (value.grantId === undefined || (typeof value.grantId === 'string' && /^[a-zA-Z0-9_-]{1,128}$/u.test(value.grantId))) &&
-        typeof value.recipient === 'string' && value.recipient.trim().length > 0 && value.recipient.length <= 256 &&
-        !/\p{Cc}/u.test(value.recipient) &&
-        typeof value.body === 'string' && value.body.trim().length > 0 && value.body.length <= 20000;
+    case 'message-draft': {
+      if (!hasOnly('messageId', 'sessionId', 'grantId', 'recipient', 'body', 'action', 'revision') || value.target !== 'phone' ||
+          ![value.messageId, value.sessionId].every(id => typeof id === 'string' && /^[1-9]\d{0,18}$/u.test(id)) ||
+          (value.grantId !== undefined && (typeof value.grantId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(value.grantId)))) return false;
+      const { action, revision, recipient, body } = value;
+      if (recipient !== undefined && (typeof recipient !== 'string' || !recipient.trim() || recipient.length > 256 || /\p{Cc}/u.test(recipient))) return false;
+      if (body !== undefined && (typeof body !== 'string' || !body.trim() || body.length > 20000)) return false;
+      if (action === undefined) return revision === undefined && !!recipient && !!body;
+      if (!draftRevision(revision)) return false;
+      if (action === 'revise') return !!recipient || !!body;
+      return (action === 'approve' || action === 'cancel') && recipient === undefined && body === undefined;
+    }
     case 'apple-maps': {
       const keys = Object.keys(appleMapsQuerySchema.properties);
       const query = Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));

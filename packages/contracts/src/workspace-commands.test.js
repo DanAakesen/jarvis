@@ -24,6 +24,15 @@ test('a Messages draft is a phone wire command, never a generic model or broadca
   assert.ok(isWorkspaceCommand(command));
   assert.ok(isWorkspaceCommand({ ...command, grantId: 'call-1' }));
   assert.equal(isWorkspaceModelCommand(command), false);
+  const { recipient, body, ...base } = command;
+  const approval = { ...base, revision: '8772eb99-537e-4311-bf21-78c18a93556a', action: 'approve' };
+  assert.ok(isWorkspaceCommand(approval));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'cancel' }));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'revise', body }));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'revise', recipient }));
+  for (const change of [{ revision: 'current' }, { action: 'send' }, { action: 'revise' }, { recipient }, { body }]) {
+    assert.equal(isWorkspaceCommand({ ...approval, ...change }), false);
+  }
   for (const change of [{ target: 'all' }, { target: 'desktop' }, { body: ' ' }, { grantId: '' }, { send: true }]) {
     assert.equal(isWorkspaceCommand({ ...command, ...change }), false);
   }

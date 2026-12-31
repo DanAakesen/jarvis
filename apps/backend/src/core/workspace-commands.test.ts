@@ -36,6 +36,19 @@ describe('a workspace command that may already have been applied', () => {
     await expect(pending).rejects.toMatchObject({ outcomeUnknown: true });
     await expect(run('live-1')).rejects.toThrow(/already used/u);
     expect(received).toEqual(['workspace-command']);
+    const revision = randomUUID();
+    const preview = (messageDraftRevision: string) => broker.updateSnapshot(owner, replacement.sessionId, {
+      windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true, messageDraftRevision },
+    });
+    preview(revision);
+    const turn = { ...broker.phoneVoiceOrigin(owner, 'original', true)!, messages: origin.messages };
+    expect(turn.messageDraftRevision).toBe(revision);
+    preview(randomUUID());
+    await expect(phoneTurn.run(turn, () => broker.execute(owner, {
+      commandId: randomUUID(), operation: 'message-draft', target: 'phone', ...origin.messages,
+      messageId: '26', action: 'approve', revision,
+    }, AbortSignal.timeout(5000)))).rejects.toThrow(/preview changed/u);
+    expect(received).toEqual(['workspace-command']);
     replacement.close();
   });
   const failure = (work: Promise<void>) => work.then(() => undefined, (error: unknown) => error as Error);

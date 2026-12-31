@@ -526,7 +526,8 @@ export class WorkspaceCommandBroker {
     const elsewhere = own.some((connection) => connection.browser || connection.windowsClientId !== undefined ||
       (connection.snapshot?.device?.kind !== undefined && connection.snapshot.device.kind !== 'phone'));
     if (elsewhere) return iphoneScope ? { ownerId } : undefined;
-    return { ownerId, ownerSessionId };
+    const revision = this.originatingPhoneConnection({ ownerId, ownerSessionId })?.snapshot?.device?.messageDraftRevision;
+    return { ownerId, ownerSessionId, ...(revision ? { messageDraftRevision: revision } : {}) };
   }
 
   /** The live iPhone stream of the owner session a Voice turn came from; the newest one when a reconnect left two. */
@@ -901,6 +902,10 @@ export class WorkspaceCommandBroker {
     const originating = bound ? this.originatingConnection(bound) : undefined;
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
     const phoneConnection = phoneBound ? this.originatingPhoneConnection(phoneBound) : undefined;
+    if (command.operation === 'message-draft' && command.action && (command.revision !== phoneBound?.messageDraftRevision ||
+        command.revision !== phoneConnection?.snapshot?.device?.messageDraftRevision)) {
+      throw new ToolRefusal('That Messages preview changed or closed. No change was made.');
+    }
     if (command.operation === 'message-draft' && (!phoneConnection?.snapshot?.device?.messageDraft || phoneConnection.windowsClientId ||
         !phoneBound?.messages || command.sessionId !== phoneBound.messages.sessionId ||
         command.grantId !== phoneBound.messages.grantId)) {
@@ -1694,6 +1699,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
               appleMapsNearest: { type: 'boolean' },
               preciseLocation: { const: true, type: 'boolean' },
               messageDraft: { const: true, type: 'boolean' },
+              messageDraftRevision: { type: 'string', format: 'uuid' },
             },
             required: ['kind'], additionalProperties: false,
           },
