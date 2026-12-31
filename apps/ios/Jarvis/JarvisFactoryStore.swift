@@ -46,6 +46,8 @@ final class JarvisFactoryStore: ObservableObject {
     @Published private(set) var releases: [String: FactoryReleaseFeed] = [:]
     /// Reads beside the report that are running, by key.
     @Published private(set) var reading = Set<String>()
+    /// Projects whose unlisted issues could not be read.
+    @Published private(set) var issueFailures = Set<String>()
     private var sideReads: [String: (since: Date, task: Task<Void, Never>)] = [:]
 
     let verdicts: FactoryVerdictStore
@@ -87,6 +89,7 @@ final class JarvisFactoryStore: ObservableObject {
         sideReads.values.forEach { $0.task.cancel() }
         sideReads = [:]
         reading = []
+        issueFailures = []
         feeds = [:]
         projects = []
         context = FactoryViewContext()
@@ -222,7 +225,40 @@ final class JarvisFactoryStore: ObservableObject {
         verdicts.recover()
         let since = Date()
         require(projectID, since: since)
+        let issues = projectID == context.projectID && (context.showsEarlier || context.showsUnlisted)
+            ? loadIssues(projectID, since: since) : nil
         await waitForRead(projectID, since: since)
+        await issues?.value
+    }
+
+    func isReadingIssues(_ projectID: String) -> Bool { reading.contains("issues:\(projectID)") }
+
+    /// Issues the report does not list, from the Board's own read: only when Dan asks or searches a cut list (#2761).
+    /// A recent copy is shown without a request.
+    @discardableResult
+    func loadIssues(_ projectID: String, since: Date? = nil) -> Task<Void, Never>? {
+        guard let client else { return nil }
+        let since = since ?? FactoryReadPolicy.visitSince(Date())
+        issueFailures.remove(projectID)
+        return readAside("issues:\(projectID)", since: since) { generation in
+            let repository = await self.boardRepository(projectID, client)
+            var read = false
+            for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+                guard generation == self.generation else { return }
+                switch update {
+                case .cached(let value, let isStale):
+                    self.feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
+                    if !isStale { read = true }
+                case .fresh(let value):
+                    self.feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
+                    read = true
+                    self.isOffline = false
+                case .failed: read = false
+                case .refreshing: break
+                }
+            }
+            if generation == self.generation && !read { self.issueFailures.insert(projectID) }
+        }
     }
 
     /// Pull to refresh on the list of projects.

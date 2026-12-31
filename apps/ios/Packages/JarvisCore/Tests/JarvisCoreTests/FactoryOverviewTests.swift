@@ -165,6 +165,46 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(context.expandedQueue, [])
     }
 
+    // MARK: Issues beyond the report (#2761)
+
+    func testTheBoardListsOnlyWhatTheReportDoesNotAndStaysSearchable() throws {
+        let listed = (1...150).map { item($0, tone: "queued") }
+        let body = String(
+            decoding: overview(items: listed, counts: (0, 0, 155, 0), awaitingTest: 0, truncated: true), as: UTF8.self)
+        let report = try parse(Data(body.utf8))
+        func card(_ number: Int, column: String = "ready", closed: String? = nil) -> String {
+            let closedAt = closed.map { "\"\($0)\"" } ?? "null"
+            return """
+            {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)",\
+            "title":"Issue \(number)","taskCode":null,"labels":[],"worker":null,\
+            "state":"\(closed == nil ? "open" : "closed")","updatedAt":"2026-03-10T12:00:00Z","closedAt":\(closedAt),\
+            "blockedBy":[]},"pr":null,"task":null}
+            """
+        }
+        let ready = (1...155).map { card($0) }.joined(separator: ",")
+        let done = [
+            card(200, column: "done", closed: "2026-02-28T12:00:00Z"),
+            card(201, column: "done", closed: "2026-03-09T12:00:00Z"), card(1, column: "done"),
+        ].joined(separator: ",")
+        let board = try JSONDecoder().decode(FactoryBoard.self, from: Data("""
+        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T12:00:00Z","stale":false,"columns":[\
+        {"id":"ready","cards":[\(ready)]},{"id":"done","cards":[\(done)]}]}
+        """.utf8))
+        let beyond = board.beyond(report)
+        XCTAssertEqual(beyond.open.map(\.id), [151, 152, 153, 154, 155])
+        XCTAssertEqual(beyond.done.map(\.id), [201, 200], "Newest closed first, without a task, never listed twice")
+        XCTAssertNil(beyond.done.first?.card.task)
+        XCTAssertEqual(board.beyond(report, search: "#153").open.map(\.id), [153])
+        XCTAssertEqual(board.beyond(report, search: "#153").done.map(\.id), [])
+        XCTAssertEqual(board.beyond(report, search: "Issue 200").done.map(\.id), [200])
+        // Another project's board is never mixed in.
+        XCTAssertTrue(board.beyond(try parse(overview(
+            items: [], counts: (0, 0, 0, 0), awaitingTest: 0, project: "2"), project: "2")).open.isEmpty)
+        // Done stays reachable with nothing closed lately.
+        XCTAssertEqual(FactoryOverviewCopy.shownGroups(report), [.queued, .done])
+        XCTAssertEqual(report.count(of: .done), 0)
+    }
+
     // MARK: Home delivery (#2688)
 
     private let checkedAt = FactoryOverviewTime.date("2026-03-10T12:00:00Z")!

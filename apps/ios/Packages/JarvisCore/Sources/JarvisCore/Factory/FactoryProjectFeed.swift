@@ -224,6 +224,10 @@ public struct FactoryViewContext: Equatable, Sendable {
     public var expandedSections: Set<FactoryBoardSectionID> = Self.attentionSections
     /// Which queued sections are open; the single Queued group is open when any is.
     public var expandedQueue: Set<FactoryQueueSection> = []
+    /// Dan asked under Done for closed work older than the report's window.
+    public var showsEarlier = false
+    /// Dan asked for the issues a long list left out.
+    public var showsUnlisted = false
     public var expandedIssue: Int?
     public var expandedTaskID: String?
     /// The device chip picked under To test.

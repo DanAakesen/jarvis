@@ -117,6 +117,26 @@ public enum FactoryBoardSectionID: String, CaseIterable, Sendable {
     case decisions, tests, inProgress, inReview, ready, backlog, done
 }
 
+public extension FactoryBoard {
+    /// Cards the delivery report does not list: closed ones older than its window, and those a long list left out
+    /// (#2761). Matched by issue number within the report's project; the report stays the authority on counts.
+    func beyond(_ report: FactoryOverview, search: String = "") -> (open: [FactoryFloorRow], done: [FactoryFloorRow]) {
+        guard project.id == report.project.id else { return ([], []) }
+        var seen = Set(report.items.map(\.issue.number))
+        let rows = FactoryFloor.rows(from: self, report: nil, search: search).filter { seen.insert($0.id).inserted }
+        let done = rows.filter { $0.column == .done }
+            .sorted { ($0.card.issue.closedAt ?? "") > ($1.card.issue.closedAt ?? "") }
+        return (rows.filter { $0.column != .done }, done)
+    }
+}
+
+public extension FactoryOverviewCopy {
+    /// The groups with work, and Done always, so earlier closed work stays reachable.
+    static func shownGroups(_ report: FactoryOverview) -> [FactoryOverviewTone] {
+        groups.filter { $0 == .done || report.count(of: $0) > 0 }
+    }
+}
+
 public enum FactoryFloor {
     /// Every card, with what waits for Dan placed by the delivery report when it was built after the issue last
     /// changed, so a decision answered since an older board is not still drawn as one and a held test is not counted.

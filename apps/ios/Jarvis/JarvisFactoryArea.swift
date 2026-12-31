@@ -534,7 +534,16 @@ struct JarvisFactoryArea: View {
                 onOpenTask: showTask,
                 onNewTask: openNewTask,
                 onClearSearch: clearFilters,
-                onRetry: { store.require(project.id) }
+                onRetry: { store.require(project.id) },
+                beyond: FactoryBeyondData(
+                    report: feed?.report,
+                    board: feed?.board?.answering(verdicts.answered(project: project.id, report: feed?.report)),
+                    isReading: store.isReadingIssues(project.id),
+                    failed: store.issueFailures.contains(project.id),
+                    context: taskContext,
+                    load: { store.loadIssues(project.id) },
+                    retry: { store.loadIssues(project.id, since: Date()) }
+                )
             )
         } else if let board = feed?.board?.answering(verdicts.answered(project: project.id, report: feed?.report)),
                   let context = taskContext {
