@@ -638,7 +638,7 @@ struct JarvisFactoryArea: View {
         return FactoryFailedSheet(
             title: target.title,
             pending: entry.flatMap { $0.mayStillSave ? $0.explanation : nil },
-            initial: verdicts.draft(project: target.project, issue: target.issue),
+            initial: verdicts.draft(project: target.project, issue: target.issue, revision: target.revision),
             isOnline: isOnline,
             onSend: { sendBack(target, draft: $0) },
             onClose: { failing = nil }
@@ -650,8 +650,7 @@ struct JarvisFactoryArea: View {
         let report = store.feeds[target.project]?.report
         let current = report?.items.first { $0.issue.number == target.issue }
         guard let current, current.canAnswer, current.test?.revision == target.revision else {
-            verdicts.keep(draft, project: target.project, issue: target.issue)
-            verdicts.changedUnderfoot()
+            verdicts.changedUnderfoot(draft, project: target.project, issue: target.issue, revision: target.revision)
             failing = nil
             return
         }
