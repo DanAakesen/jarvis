@@ -108,8 +108,15 @@ enum JarvisFactoryFixtureScenario {
         }
         """#
         let boardResponse = boardInteraction(for: state)
-        // Releases are read ahead behind a project's page, so every state answers them.
-        var interactions = [projectResponse, releasesResponse]
+        // Releases are read ahead behind a project's page, so every state answers them. The fixtures stand for a server
+        // without the timeline, so Releases shows the list.
+        let timelineResponse = #"""
+        {
+          "method":"GET","path":"/api/factory/projects/7/release-timeline",
+          "response":{"statusCode":404,"body":{"error":"Not found"}}
+        }
+        """#
+        var interactions = [projectResponse, releasesResponse, timelineResponse]
         if state.segment != .releases {
             interactions.append(boardResponse)
             if state != .error { interactions.append(overviewInteraction(empty: state == .empty)) }

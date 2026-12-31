@@ -61,6 +61,11 @@ final class JarvisFactoryStore: ObservableObject {
     @Published private(set) var releaseChanges: [String: Int] = [:]
     /// Releases by project, kept so a return shows them at once.
     @Published private(set) var releases: [String: FactoryReleaseFeed] = [:]
+    /// The Releases timeline by project, and the points opened from it.
+    @Published private(set) var timelines: [String: FactoryTimelineFeed] = [:]
+    @Published private(set) var timelineDetails: [String: FactoryTimelineDetailFeed] = [:]
+    /// Where each timeline was scrolled to; the page reads it when it comes back.
+    var timelinePositions: [String: String] = [:]
     /// Reads beside the report that are running, by key.
     @Published private(set) var reading = Set<String>()
     /// Projects whose unlisted issues could not be read.
@@ -91,6 +96,7 @@ final class JarvisFactoryStore: ObservableObject {
         // What the server says about that project changed; the answer itself never waits for this read.
         verdicts.onAnswer = { [weak self] projectID, since, reached in
             if reached { self?.isOffline = false }
+            self?.timelines[projectID, default: FactoryTimelineFeed()].changed(at: since)
             self?.require(projectID, since: since, quiet: true)
         }
     }
@@ -106,6 +112,9 @@ final class JarvisFactoryStore: ObservableObject {
         pacer = FactoryRefreshPacer()
         releaseChanges = [:]
         releases = [:]
+        timelines = [:]
+        timelineDetails = [:]
+        timelinePositions = [:]
         sideReads.values.forEach { $0.task.cancel() }
         sideReads = [:]
         reading = []
@@ -177,6 +186,12 @@ final class JarvisFactoryStore: ObservableObject {
                 let askedAt = await kept.cachedAskedAt()
                 guard generation == self.generation else { return }
                 releases[project.id, default: FactoryReleaseFeed()].accept(cached, askedAt: askedAt)
+            }
+            let timeline = await timelineRepository(project.id, client)
+            if timelines[project.id]?.timeline == nil, let cached = await timeline.cachedValue() {
+                let askedAt = await timeline.cachedAskedAt()
+                guard generation == self.generation else { return }
+                timelines[project.id, default: FactoryTimelineFeed()].accept(cached, askedAt: askedAt)
             }
             let cached = await overviewRepository(project.id, client).cachedValue()
             guard generation == self.generation else { return }
@@ -330,6 +345,7 @@ final class JarvisFactoryStore: ObservableObject {
         eventAt[projectID] = Date()
         issuesChangedAt[projectID] = Date()
         releases[projectID, default: FactoryReleaseFeed()].changed(at: Date())
+        timelines[projectID, default: FactoryTimelineFeed()].changed(at: Date())
         schedulePacedRead(projectID)
     }
 
@@ -416,14 +432,121 @@ final class JarvisFactoryStore: ObservableObject {
         readReleases(projectID, since: (releases[projectID] ?? FactoryReleaseFeed()).required(now: Date()))
     }
 
-    /// Reads releases ahead once the project's report is on screen, so the tab opens on them and never slows it.
+    /// Reads Releases ahead once the project's report is on screen, so the tab opens on it and never slows it. A
+    /// server without the timeline gets the releases list read ahead as before.
     func warmReleases(_ projectID: String) async {
         let generation = generation
         while feeds[projectID]?.report == nil && loops[projectID] != nil {
             guard (try? await Task.sleep(for: .milliseconds(100))) != nil else { return }
         }
         guard !Task.isCancelled, generation == self.generation else { return }
-        showReleases(projectID)
+        await showTimeline(projectID)?.value
+        guard !Task.isCancelled, generation == self.generation else { return }
+        if timelines[projectID]?.display != .timeline { showReleases(projectID) }
+    }
+
+    /// Releases on screen, or read ahead of it: the kept timeline stays and only an old or changed one is read. A
+    /// server without it is asked again only by a pull.
+    @discardableResult
+    func showTimeline(_ projectID: String) -> Task<Void, Never>? {
+        guard timelines[projectID]?.isUnsupported != true else { return nil }
+        return readTimeline(projectID, since: (timelines[projectID] ?? FactoryTimelineFeed()).required(now: Date()))
+    }
+
+    func refreshTimeline(_ projectID: String) async {
+        await readTimeline(projectID, since: Date(), asked: true)?.value
+    }
+
+    func isReadingTimeline(_ projectID: String) -> Bool { reading.contains("timeline:\(projectID)") }
+
+    func isReadingEarlier(_ projectID: String) -> Bool { reading.contains("timeline-earlier:\(projectID)") }
+
+    /// The releases before the oldest loaded one, only when Dan asks.
+    func loadEarlierReleases(_ projectID: String) {
+        guard let client, let cursor = timelines[projectID]?.timeline?.nextBefore else { return }
+        timelines[projectID]?.retryEarlier()
+        readAside("timeline-earlier:\(projectID)", since: .distantPast) { generation in
+            do {
+                let page = try await client.releaseTimeline(projectId: projectID, before: cursor)
+                guard generation == self.generation else { return }
+                self.timelines[projectID]?.append(page, before: cursor)
+            } catch {
+                guard generation == self.generation else { return }
+                self.timelines[projectID]?.failEarlier()
+            }
+        }
+    }
+
+    static func detailKey(_ projectID: String, _ pointID: String) -> String { "\(projectID)/\(pointID)" }
+
+    func isReadingDetail(_ key: String) -> Bool { reading.contains("detail:\(key)") }
+
+    /// Pages of items read for one opened point; more says so in the sheet.
+    private static let detailPages = 20
+
+    /// A point opened from the timeline; a detail read recently is not read again. Items past the first page follow.
+    func loadTimelineDetail(_ projectID: String, pointID: String, again: Bool = false) {
+        guard let client else { return }
+        let key = Self.detailKey(projectID, pointID)
+        if !again, let asked = timelineDetails[key]?.askedAt, asked >= FactoryReadPolicy.visitSince(Date()),
+           timelineDetails[key]?.detail?.itemsPage?.nextOffset == nil { return }
+        timelineDetails[key, default: FactoryTimelineDetailFeed()].retry()
+        readAside("detail:\(key)", since: .distantPast) { generation in
+            let began = Date()
+            do {
+                var page = try await client.releaseTimelineDetail(projectId: projectID, pointId: pointID)
+                guard generation == self.generation else { return }
+                self.timelineDetails[key, default: FactoryTimelineDetailFeed()]
+                    .accept(page, pointID: pointID, askedAt: began)
+                var pages = 1
+                while let offset = page.itemsPage?.nextOffset, offset > page.itemsPage?.offset ?? 0,
+                      pages < Self.detailPages {
+                    page = try await client.releaseTimelineDetail(
+                        projectId: projectID, pointId: pointID, offset: offset)
+                    guard generation == self.generation else { return }
+                    self.timelineDetails[key]?.appendItems(page)
+                    pages += 1
+                }
+            } catch {
+                guard generation == self.generation else { return }
+                let status = error as? JarvisClientError
+                let isGone = status == .httpStatus(404) || status == .httpStatus(410)
+                self.timelineDetails[key, default: FactoryTimelineDetailFeed()].fail(isGone ? .expired : .failed)
+                // An expired observation has been replaced, so the list is read again.
+                if isGone {
+                    self.timelines[projectID, default: FactoryTimelineFeed()].changed(at: Date())
+                    self.showTimeline(projectID)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func readTimeline(_ projectID: String, since: Date, asked: Bool = false) -> Task<Void, Never>? {
+        guard let client else { return nil }
+        return readAside("timeline:\(projectID)", since: since) { generation in
+            let repository = await self.timelineRepository(projectID, client)
+            for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in since }, onlyIfRequired: true) {
+                guard generation == self.generation else { return }
+                switch update {
+                case .cached(let value, _):
+                    self.timelines[projectID, default: FactoryTimelineFeed()].accept(value, askedAt: askedAt)
+                case .fresh(let value):
+                    self.timelines[projectID, default: FactoryTimelineFeed()].accept(value, askedAt: askedAt)
+                    self.isOffline = false
+                case .failed(let error, _):
+                    if error as? JarvisClientError == .httpStatus(404) {
+                        await repository.invalidate()
+                        guard generation == self.generation else { return }
+                        self.timelines[projectID, default: FactoryTimelineFeed()].markUnsupported()
+                    } else {
+                        self.timelines[projectID, default: FactoryTimelineFeed()].fail(asked: since)
+                        if asked && JarvisFactoryConnectionPolicy.isNetworkFailure(error) { self.isOffline = true }
+                    }
+                case .refreshing: break
+                }
+            }
+        }
     }
 
     /// Pull or Retry on Releases asks now and ends with that answer.
@@ -467,6 +590,7 @@ final class JarvisFactoryStore: ObservableObject {
     func releasesChanged() {
         for project in projects {
             releases[project.id, default: FactoryReleaseFeed()].changed(at: Date())
+            timelines[project.id, default: FactoryTimelineFeed()].changed(at: Date())
             issuesChangedAt[project.id] = Date()
         }
     }
@@ -518,6 +642,15 @@ final class JarvisFactoryStore: ObservableObject {
             .modified(
                 try await client.releases(projectId: projectID, deferringHistory: deferringHistory), validator: nil)
         }
+    }
+
+    private func timelineRepository(
+        _ projectID: String, _ client: JarvisFactoryClient
+    ) async -> JarvisRepository<FactoryReleaseTimeline> {
+        await JarvisAppCache.repository(
+            .factory, scope: JarvisFactoryClient.releaseTimelineCacheScope(projectID),
+            refreshTimeout: JarvisFactoryClient.readTimeout
+        ) { _ in .modified(try await client.releaseTimeline(projectId: projectID), validator: nil) }
     }
 
     private func projectsRepository(_ client: JarvisFactoryClient) async -> JarvisRepository<[FactoryProject]> {

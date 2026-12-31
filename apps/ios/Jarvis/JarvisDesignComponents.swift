@@ -7,6 +7,20 @@ import SwiftUI
 
 // MARK: - Lines and counts
 
+/// The page's own ground behind a heading that stays while the list scrolls under it, with the same crop of a
+/// personal backdrop, so rows do not show through.
+extension View {
+    func jarvisPinnedGround() -> some View {
+        background {
+            GeometryReader { proxy in
+                JarvisBackdropLayer(windowOrigin: proxy.frame(in: .global).origin)
+                    .clipped()
+            }
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 /// A hairline in the `line` colour.
 struct JarvisDivider: View {
     var isStrong = false

@@ -241,6 +241,10 @@ public struct FactoryViewContext: Equatable, Sendable {
     public var showsEarlier = false
     /// Dan asked for the issues a long list left out.
     public var showsUnlisted = false
+    /// Release days Dan opened or closed, against the newest one being open.
+    public var toggledDays: Set<String> = []
+    /// The releases, commits, pull requests and runs under the timeline.
+    public var showsHistory = false
     public var expandedIssue: Int?
     public var expandedTaskID: String?
     /// The device chip picked under To test.
