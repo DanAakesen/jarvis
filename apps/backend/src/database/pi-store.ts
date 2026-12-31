@@ -83,21 +83,32 @@ function jsonList(text: string | null): unknown[] {
   } catch { return []; }
 }
 
+/** A cited or acted-on record; one whose row is gone carries its id alone. */
+interface VoteCitation {
+  id?: string; source?: string; summary?: string; content?: string; evidenceSources?: unknown;
+}
+
 function toVote({ evidence_json, events_json, ...vote }: VoteRecord): PiProactiveVote {
   const evidence = jsonList(evidence_json).filter(proactiveEvidence);
-  const events = jsonList(events_json) as { source: string; summary: string; content?: string; evidenceSources?: unknown }[];
+  const cited = jsonList(events_json) as VoteCitation[];
+  const events = cited.filter(row => row.source !== undefined);
+  const found = new Set(events.map(event => event.id?.toLowerCase()));
+  const retained = evidence.filter(entry => entry.origin !== 'direct' && !found.has(entry.ref?.toLowerCase()));
+  const labelled = new Set(evidence.map(entry => entry.ref?.toLowerCase()));
   return {
     ...vote,
-    // Cited events carry the source's own words; an event citation's label stands in if its row is gone. Direct reads are
+    // Cited records carry the source's own words; a citation whose row is gone keeps its stored label. Direct reads are
     // labelled generically ("Gmail message"), so they describe no subject.
-    about: events.length
-      ? events.map(event => ({ summary: event.summary, content: event.content ?? null }))
-      : evidence.filter(entry => entry.origin !== 'direct' && entry.origin !== 'situation')
-        .map(entry => ({ summary: entry.label, content: null })),
+    about: [
+      ...events.map(event => ({ summary: event.summary!, content: event.content ?? null })),
+      ...[...new Set(retained.map(entry => entry.label))].map(summary => ({ summary, content: null })),
+    ],
     sources: [...new Set([
       ...evidence.map(entry => entry.source),
-      ...events.flatMap(event => eventSourceSwitches({ source: event.source, detail: { evidenceSources: event.evidenceSources } })),
+      ...events.flatMap(event => eventSourceSwitches({ source: event.source!, detail: { evidenceSources: event.evidenceSources } })),
     ])],
+    originUnknown: (evidence.length === 0 && cited.length === 0) ||
+      cited.some(row => row.source === undefined && !(row.id && labelled.has(row.id.toLowerCase()))),
   };
 }
 
@@ -356,21 +367,23 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
         ) AS sent
         OUTER APPLY (
           -- The changes the message cited, and those an action report's receipts acted on (an action report cites none).
+          -- One whose row is gone, or a receipt with no source event, stays as a bare entry: its origin is unknown.
           SELECT (
-            SELECT change.source, change.summary, JSON_VALUE(change.detail_json, '$.content') AS content,
+            SELECT LOWER(CONVERT(varchar(36), cites.id)) AS id, change.source, change.summary,
+              JSON_VALUE(change.detail_json, '$.content') AS content,
               JSON_QUERY(change.detail_json, '$.evidenceSources') AS evidenceSources
             FROM (
               SELECT TRY_CONVERT(uniqueidentifier, cite.ref) AS id
                 FROM OPENJSON(CASE WHEN ISJSON(rated.evidence_json) = 1 THEN rated.evidence_json END)
                   WITH (origin varchar(16) '$.origin', ref nvarchar(64) '$.ref') AS cite
-                WHERE cite.origin = 'event'
+                WHERE cite.origin = 'event' AND TRY_CONVERT(uniqueidentifier, cite.ref) IS NOT NULL
               UNION
               SELECT action.source_event_id FROM dbo.pi_action_receipts AS action
                 WHERE action.owner_object_id = rated.owner_object_id AND action.message_id = rated.message_id
             ) AS cites
-            INNER JOIN dbo.proactive_events AS change
+            LEFT JOIN dbo.proactive_events AS change
               ON change.id = cites.id AND change.owner_object_id = rated.owner_object_id
-            ORDER BY change.occurred_at, change.id
+            ORDER BY change.occurred_at, cites.id
             FOR JSON PATH
           ) AS events_json
         ) AS cited

@@ -162,7 +162,7 @@ export function parseMorningCheckIn(text: string): { text: string; notificationT
   }
 }
 
-export const oneLine = (value: string, max: number) => Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
+const oneLine = (value: string, max: number) => Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, max).join('');
 
 function age(event: Pick<QueuedEvent, 'occurredAt'>, now: Date): string {
   const minutes = Math.max(0, Math.round((now.getTime() - event.occurredAt.getTime()) / 60_000));

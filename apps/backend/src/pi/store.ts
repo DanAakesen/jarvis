@@ -116,10 +116,12 @@ export interface PiProactiveVote extends PiProactiveMessageFeedback {
   readonly title: string | null;
   /** The message Dan rated. */
   readonly text: string;
-  /** What it was about: the source records it cited, with mail's stored From, Subject and Snippet. */
+  /** What it was about: every record it cited, with mail's stored From, Subject and Snippet while the record exists. */
   readonly about: readonly { readonly summary: string; readonly content: string | null }[];
   /** Proactive source switches of what it was about. */
   readonly sources: readonly string[];
+  /** It cites nothing, or acted on a record that is gone, so its sources cannot all be established. */
+  readonly originUnknown: boolean;
 }
 
 export const MAX_PROACTIVE_VOTES = 1_000;
@@ -284,9 +286,9 @@ export function createMemoryPiStore(now: () => Date = () => new Date()): PiStore
       if (!message?.text) return false;
       if (feedback.get(`${owner}:${messageId}`)?.vote.rating === rating) return true;
       feedback.set(`${owner}:${messageId}`, { owner, vote: { messageId, rating, note: null, at, title: null, text: message.text,
-        about: message.evidence?.filter(item => item.origin !== 'direct' && item.origin !== 'situation')
+        about: message.evidence?.filter(item => item.origin !== 'direct')
           .map(item => ({ summary: item.label, content: null })) ?? [],
-        sources: [...new Set(message.evidence?.map(item => item.source))] } });
+        sources: [...new Set(message.evidence?.map(item => item.source))], originUnknown: !message.evidence?.length } });
       return true;
     },
     async recentMorningCheckIns() { return []; },

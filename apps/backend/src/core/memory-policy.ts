@@ -159,12 +159,23 @@ export function hasCredentialMarker(value: string): boolean {
   const normalized = normalizeMemoryPolicyText(value);
   return credentialPattern.test(normalized) ||
     tokenFamilyPattern.test(normalized) ||
-    hasSecretValue(value);
+    secretValuePattern.test(value) ||
+    secretValuePattern.test(normalized);
 }
 
-/** An actual key or labelled secret, not merely a word such as "password" in a mail subject. */
-export function hasSecretValue(value: string): boolean {
-  return secretValuePattern.test(value) || secretValuePattern.test(normalizeMemoryPolicyText(value));
+// Digit runs long enough to be a one-time code, PIN or account number, also written "123 456" or "1-2-3-4".
+const codeNumber = /(?<!\p{Nd})(?:\p{Nd}{3}[ -]\p{Nd}{3}|\p{Nd}(?:[ -]\p{Nd}){3,}|\p{Nd}{4,})(?!\p{Nd})/gu;
+const codeWord = /(?<!\p{L})(?:code|kode|otp|pin)(?!\p{L})/iu;
+const tokenWithDigit = /[\p{L}\p{N}-]*\p{N}[\p{L}\p{N}-]*/gu;
+
+/**
+ * Stored owner text or source words that a later model call may repeat: undefined when it names a credential, and any
+ * number that could be a one-time code or private identifier masked. Beside the word "code" or "PIN", every number is.
+ */
+export function replayableText(value: string): string | undefined {
+  if (hasCredentialMarker(value) || ownerNoteHasCredential(value)) return undefined;
+  const masked = value.normalize('NFKC').replace(codeNumber, '[number]');
+  return codeWord.test(masked) ? masked.replace(tokenWithDigit, '[number]') : masked;
 }
 
 export function hasSensitiveMarker(value: string): boolean {

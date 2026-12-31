@@ -684,11 +684,13 @@ export function createBrain(options: BrainOptions) {
     const [related, indexed] = await Promise.all([
       relatedContext(enabled, settings, signal),
       settings.sources.notes && options.readIndexedContext
-        ? bounded(options.readIndexedContext(signal), diagnosticReadMs).catch(() => '') : '',
+        ? bounded(options.readIndexedContext(signal), diagnosticReadMs).catch(() => 'The indexed Vault map is unavailable.') : '',
     ]);
+    // Examples from a source that is off stay out; a failed read is said, never taken as "none".
     const examples = await bounded(options.proactive.items.list('fewer', 8, current), diagnosticReadMs)
-      .catch(() => []);
-    const preference = examples.length ? [
+      .then(items => items.filter(item => item.evidence.every(({ source }) => settings.sources[source])))
+      .catch(() => null);
+    const preference = !examples ? ['Dan’s “Show me fewer like this” examples are unavailable.'] : examples.length ? [
       'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
       JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
     ] : [];
@@ -766,12 +768,13 @@ export function createBrain(options: BrainOptions) {
         ? bounded(options.readChangeRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
         : [],
       settings.sources.x && watchIds.size && options.readXWatchlist
-        ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => undefined) : undefined,
+        ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => null) : undefined,
     ]);
     const active = new Set(watchlist && changes.flatMap(event =>
       currentMatches(watchlist.watches, event.detail.watchIds, event.detail.watchRevision) ?? []));
     const watches = watchlist?.watches.filter(watch => active.has(watch) && !hasCredentialMarker(watch.interest));
-    return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : [])];
+    return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : []),
+      ...(watchlist === null ? ['Watch interests for the matched X posts are unavailable.'] : [])];
   }
 
   /** The hold left by the wake's last `message_dan` call: none when it succeeded or was never called, a retry's success clears an earlier refusal. */
@@ -2032,7 +2035,7 @@ export function createBrain(options: BrainOptions) {
     const resume = resumeHandles(stoppable);
     const freshInput = (events: readonly QueuedEvent[], excluded: ReadonlySet<string> = new Set()): BrainWakeInput => {
       extra = excludeWatches(extra, excluded);
-      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS));
+      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS), settings.sources);
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
@@ -2325,7 +2328,7 @@ export function createBrain(options: BrainOptions) {
     const freshInput = (events: readonly QueuedEvent[], excluded: ReadonlySet<string> = new Set()): BrainWakeInput => {
       extra = excludeWatches(extra, excluded);
       // A scheduled look reviews the sources too, so ratings about what they list count.
-      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS), context.join('\n'));
+      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS), settings.sources, context.join('\n'));
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,

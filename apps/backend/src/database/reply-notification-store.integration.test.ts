@@ -1512,21 +1512,41 @@ it('reads an outreach rating with its note and the cited mail’s own words (#29
   }, at);
   const conversations = createConversationStore(pool);
   const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+  const cite = (ref: string, label: string) => ({ source: 'mail', ref, identity: 'mail:' + ref, label,
+    observedAt: at.toISOString(), verifiedAt: at.toISOString(), origin: 'event' as const });
+  const gone = randomUUID();
   const stored = await conversations.addProactiveMessage!({
     sessionId: session.id, text: 'Example Accounts reports a sign-in.', model: 'pi', language: 'en', ownerObjectId: owner,
     runId: randomUUID(), textHash: randomBytes(32).toString('hex'), followUpIds: [], at,
     dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
-    evidence: [{ source: 'mail', ref: event.id, identity: 'mail:synthetic', label: 'Inbox new: New sign-in — Example Accounts',
-      observedAt: at.toISOString(), verifiedAt: at.toISOString(), origin: 'event' as const }],
+    evidence: [cite(event.id, 'Inbox new: New sign-in — Example Accounts'), cite(gone, 'Inbox new: Removed record')],
     outreachHistory: { tier: 'medium', title: 'New sign-in', why: 'Sent by PI', category: 'status', eventIds: [event.id] },
   });
   if (stored.status !== 'stored' || !stored.outreachId) throw new Error('message was not stored');
   await outreachStore(owner).rate(stored.outreachId, 'down', 'I always sign in myself.');
-  expect(await createPiStore(pool).proactiveMessageVotes(owner, new AbortController().signal)).toEqual([{
+  const votes = () => createPiStore(pool).proactiveMessageVotes(owner, new AbortController().signal);
+  expect(await votes()).toEqual([{
     messageId: stored.message.id, rating: 'wrong', note: 'I always sign in myself.', at: expect.any(Date), title: 'New sign-in',
-    text: 'Example Accounts reports a sign-in.', sources: ['mail'],
-    about: [{ summary: 'Inbox new: New sign-in — Example Accounts', content }],
+    text: 'Example Accounts reports a sign-in.', sources: ['mail'], originUnknown: false,
+    about: [{ summary: 'Inbox new: New sign-in — Example Accounts', content },
+      { summary: 'Inbox new: Removed record', content: null }],
   }]);
+
+  // An action that acted on no recorded change has no source to check.
+  const receipts = createPiActionReceiptStore(pool, owner);
+  const actionId = randomUUID();
+  const runId = randomUUID();
+  await receipts.record({ id: actionId, runId, tool: 'calendar_create_event', certainty: 'unconfirmed', confirmation: 'Synthetic action.' });
+  await receipts.settle(owner, actionId, { certainty: 'confirmed', confirmation: 'Synthetic action.' });
+  const report = await conversations.addProactiveMessage!({
+    sessionId: session.id, text: 'Synthetic action report.', model: 'pi', language: 'en', ownerObjectId: owner, runId,
+    textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000),
+    maxMessages: 100, actionReceipts: { actionIds: [actionId] }, actionReceipt: true,
+  });
+  if (report.status !== 'stored') throw new Error(report.status);
+  expect(await createPiStore(pool).recordProactiveMessageFeedback(owner, report.message.id, 'wrong', new Date(),
+    new AbortController().signal)).toBe(true);
+  expect((await votes())[0]).toMatchObject({ messageId: report.message.id, about: [], sources: [], originUnknown: true });
 });
 
 it('keeps an opened finding beside an action report sent before it was opened, with its receipt, read through the real stores (#2255)', async () => {

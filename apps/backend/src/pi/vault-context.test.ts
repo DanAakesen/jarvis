@@ -98,6 +98,15 @@ describe('shared PI Vault context', () => {
     expect(brain).not.toContain('Prioritize Jarvis and personal context.');
   });
 
+  it('says the Vault map is unavailable after a failed refresh instead of leaving it empty', async () => {
+    const context = createVaultPiContext({
+      mapFiles: vi.fn(async () => { throw new Error('synthetic outage'); }), searchByPath: vi.fn(async () => []),
+    });
+    const signal = new AbortController().signal;
+    await expect(context.refreshMap(signal)).rejects.toThrow('synthetic outage');
+    expect(await context.read(signal, { priorities: false, curatedMap: false })).toBe('The Vault map is unavailable.');
+  });
+
   it('excludes credential-shaped indexed content and never performs a Vault write or embedding', async () => {
     const searchByPath = vi.fn(async (path: string) => [{
       path, heading: 'Credentials', content: 'My password is hunter2 and must not enter the prompt.',
