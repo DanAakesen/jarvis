@@ -176,7 +176,6 @@ export function ProactiveSettings({ backendUrl, getAccessToken, signIn }: {
     const clean = normalizedSettings(value);
     setSaved(clean);
     setConflict(false);
-    return clean;
   };
 
   const setPaused = async (paused: boolean) => {

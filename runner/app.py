@@ -1784,10 +1784,6 @@ async def _turn_commit_sha(state: TaskState, project: Path, env: dict[str, str],
     return after
 
 
-async def _turn_has_commit(state: TaskState, project: Path, env: dict[str, str], before: str) -> bool:
-    return await _turn_commit_sha(state, project, env, before) is not None
-
-
 async def _stop_session_client(session_id: str) -> None:
     client = session_clients.get(session_id)
     if client is not None:
@@ -2039,7 +2035,6 @@ async def _run_task(
             question = state.result.pop("jarvis_needs_attention").strip()
             if question:
                 outcome = "needs_attention"
-                question = question[:MAX_ATTENTION_QUESTION_LENGTH]
                 state.error = state.error or question
                 state.event("needs_attention", question=question)
             else:
@@ -2326,17 +2321,11 @@ async def invoke(request: Request) -> Response:
         task_id = _optional_task_id(payload)
         if os.environ.get("JARVIS_BACKEND_URL") and task_id is None:
             raise ValueError("'task_id' is required")
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    try:
         task = (
             _steering_prompt(_required_string(payload, "message"))
             if mode == "steer"
             else _required_string(payload, "task")
         )
-    except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    try:
         codex_catalogue = _load_codex_catalogue()[0] if agent == "codex" else None
         model = _optional_model(payload, agent, codex_catalogue)
         reasoning = _optional_reasoning(payload, agent, model, codex_catalogue)

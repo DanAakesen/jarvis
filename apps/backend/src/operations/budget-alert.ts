@@ -1,4 +1,6 @@
-import { type AzureQuotaFetch, AzureUsageError, azureRetryAfterMs, queryAzureActualCost } from './azure-cost.js';
+import {
+  type AzureQuotaFetch, AzureUsageError, azureRetryAfterMs, dailyMicroTotals, micro, queryAzureActualCost, reachesPercent,
+} from './azure-cost.js';
 import type { ActivityAlert } from '../alerts.js';
 import type { AlertActivityStore } from '../database/alert-store.js';
 
@@ -202,7 +204,7 @@ export function createArmBudgetReader({
       if (cost < 0 || day < 0 || unit < 0) throw new BudgetCheckError('cost_columns');
       const firstDay = Number(month.replace('-', '') + '01');
       const lastDay = Number(at.toISOString().slice(0, 10).replaceAll('-', ''));
-      let currentSpend = 0;
+      const charges: [day: number, cost: number][] = [];
       for (const row of data.rows) {
         if (!Array.isArray(row)) throw new BudgetCheckError('cost_response');
         if (!Number.isInteger(row[day]) || row[day] < firstDay || row[day] > lastDay) {
@@ -210,9 +212,11 @@ export function createArmBudgetReader({
         }
         if (row[unit] !== currency) throw new BudgetCheckError('unexpected_currency');
         if (typeof row[cost] !== 'number' || !Number.isFinite(row[cost])) throw new BudgetCheckError('unexpected_amount');
-        currentSpend += row[cost];
+        charges.push([row[day], row[cost]]);
       }
-      return { amount, month, currency, currentSpend };
+      // The same daily millionths as Usage, so both show the same state for the same charges.
+      const spentMicros = [...dailyMicroTotals(charges).values()].reduce((sum, value) => sum + value, 0);
+      return { amount, month, currency, currentSpend: spentMicros / 1_000_000 };
     },
   };
 }
@@ -227,7 +231,7 @@ export async function recordBudgetThresholdIfReached(
   const budget = await reader.read(signal, current);
   if (typeof budget === 'string') return budget;
   if (budget.month !== now().toISOString().slice(0, 7)) return 'month_changed';
-  if (budget.currentSpend / budget.amount < 0.8) return 'below_threshold';
+  if (!reachesPercent(micro(budget.currentSpend), budget.amount, 80)) return 'below_threshold';
   const monthLabel = new Intl.DateTimeFormat('en-GB', { month: 'short', year: 'numeric', timeZone: 'UTC' }).format(current);
   const spend = new Intl.NumberFormat('en-GB', { maximumFractionDigits: 2 }).format(budget.currentSpend);
   const alert: ActivityAlert = {

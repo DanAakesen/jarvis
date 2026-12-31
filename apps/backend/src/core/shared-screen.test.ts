@@ -110,7 +110,7 @@ describe('the tool dispatcher hands the shared page only to the PI agent\'s own 
 });
 
 describe('the chat route keeps the page Dan shares for the turn of that message', () => {
-  async function chatTurn(body: Record<string, unknown>, expected = 200) {
+  async function chatTurn(body: Record<string, unknown>, expected = 200, path: 'turns' | 'steer' = 'turns') {
     const messages: ConversationMessage[] = [];
     const store = {
       getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
@@ -147,7 +147,7 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
     });
     apps.push(app);
     if (body.homeBriefingRef) app.homeBriefing = { resolve: async ref => ref.revision === 'r1'
-      ? { headline: 'A new trail', body: 'It opens tomorrow.' } : 'stale' };
+      ? { headline: 'A new trail', body: 'It opens tomorrow.' } : ref.revision === 'down' ? 'unavailable' : 'stale' };
     if (body.mailSelection) app.mailService = {google:{} as never};
     const resolvedBody = body.withWindowsBrowserOrigin
       ? {
@@ -166,12 +166,15 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
         }
       : body;
     const response = await app.inject({
-      method: 'POST', url: '/conversation/sessions/7/turns', payload: { text: 'Can you see the browser window?', ...resolvedBody },
+      method: 'POST', url: '/conversation/sessions/7/' + path, payload: { text: 'Can you see the browser window?', ...resolvedBody },
       headers: { authorization: bearer(ownerToken), 'content-type': 'application/json' },
     });
     expect(response.statusCode).toBe(expected);
     if (expected !== 200) expect(messages).toEqual([]);
-    if (expected === 409) expect(response.json()).toEqual({ error: 'stale_briefing' });
+    if (expected === 409) expect(response.json()).toEqual(body.windowsOrigin
+      ? { error: 'Windows workspace connection changed', code: 'windows_connection_changed' } : { error: 'stale_briefing' });
+    if (expected === 503) expect(response.json()).toEqual({ error: 'briefing_unavailable' });
+    if (expected === 400 && body.homeBriefingRef) expect(response.json()).toEqual({ error: 'invalid_briefing_request' });
     return seen;
   }
 
@@ -187,10 +190,25 @@ describe('the chat route keeps the page Dan shares for the turn of that message'
     expect(JSON.stringify(seen)).not.toContain('A new trail');
     expect(await seen[0]?.agentInput.homeBriefing?.resolve(AbortSignal.timeout(1000))).toEqual({ headline: 'A new trail', body: 'It opens tomorrow.' });
     expect(JSON.stringify(seen)).not.toContain('opaque');
-    await chatTurn({ homeBriefingRef }, 400);
     await chatTurn({ ...body, mailSelection: {} }, 400);
     await chatTurn({ ...body, homeBriefingRef: { ...homeBriefingRef, extra: true } }, 400);
     await chatTurn({ ...body, homeBriefingRef: { ...homeBriefingRef, revision: 'stale' } }, 409);
+  });
+
+  it('takes the same Home item from the iPhone without a Windows origin, and keeps every other check', async () => {
+    const homeBriefingRef = { id: 'opaque', revision: 'r1' };
+    const seen = await chatTurn({ homeBriefingRef });
+    expect(await seen[0]?.agentInput.homeBriefing?.resolve(AbortSignal.timeout(1000))).toEqual({ headline: 'A new trail', body: 'It opens tomorrow.' });
+    expect(JSON.stringify(seen)).not.toContain('opaque');
+    await chatTurn({ homeBriefingRef: { ...homeBriefingRef, revision: 'stale' } }, 409);
+    await chatTurn({ homeBriefingRef: { ...homeBriefingRef, revision: 'down' } }, 503);
+    await chatTurn({ homeBriefingRef: { id: 'opaque' } }, 400);
+    await chatTurn({ homeBriefingRef: null }, 400);
+    await chatTurn({ homeBriefingRef, mailSelection: {} }, 400);
+    // A Windows origin that is named but not connected is still refused, never ignored.
+    await chatTurn({ homeBriefingRef, windowsOrigin: { sessionId: randomUUID(), surface: 'desktop' } }, 409);
+    // A running reply cannot take a Home item: refused, not accepted with the ref dropped.
+    await chatTurn({ homeBriefingRef }, 400, 'steer');
   });
 
   it('binds only the authenticated Chat message to the selected mail and releases it after response', async () => {

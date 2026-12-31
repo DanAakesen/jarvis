@@ -2771,9 +2771,102 @@ const overviewRolloutBases = ['exact', 'later_release', 'no_deploy_run', 'none']
 const overviewWorkers = ['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'];
 const overviewDriftKinds = ['task_issue', 'task_pull_request', 'missed_event'];
 
+export const factoryTestVerdicts = Object.freeze(['approved', 'failed']);
+export const factoryTestReasons = Object.freeze(['not_there', 'doesnt_work', 'looks_wrong', 'crashes', 'too_slow']);
+export const factoryTestDeviceKeys = Object.freeze(['iphone', 'windows', 'watch', 'backend', 'other']);
+export const factoryWorkingStageKeys = Object.freeze(['coding', 'checks', 'review', 'release', 'other']);
+const testRevisionPattern = /^[A-Za-z0-9_-]{8,64}$/;
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function hasExactKeys(value, keys, optional = []) {
   return isObject(value) && keys.every((key) => Object.hasOwn(value, key)) &&
     Object.keys(value).every((key) => keys.includes(key) || optional.includes(key));
+}
+
+function isTestReasons(value) {
+  return Array.isArray(value) && value.length <= factoryTestReasons.length &&
+    value.every((reason) => factoryTestReasons.includes(reason)) && new Set(value).size === value.length;
+}
+
+function isOverviewTest(value) {
+  return hasExactKeys(value, ['revision'], ['try', 'expect', 'build']) && testRevisionPattern.test(value.revision) &&
+    (value.try === undefined || boundedString(value.try, 500, 1)) &&
+    (value.expect === undefined || boundedString(value.expect, 500, 1)) &&
+    (value.build === undefined || boundedString(value.build, 60, 1));
+}
+
+function isTestFeedback(value) {
+  return hasExactKeys(value, ['reasons'], ['note']) && isTestReasons(value.reasons) &&
+    (value.note === undefined || boundedString(value.note, 2000, 1)) &&
+    (value.reasons.length > 0 || value.note !== undefined);
+}
+
+function isCountRecord(value, keys) {
+  return hasExactKeys(value, keys) && keys.every((key) =>
+    Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 10_000);
+}
+
+const sumOf = (record) => Object.values(record).reduce((sum, count) => sum + count, 0);
+
+/** A cut list may leave out rows of any kind, but never lists more of a kind than is counted. */
+function isOverviewWithinCounts({ items, counts }) {
+  const tests = counts.awaitingTest ?? 0;
+  const counted = { needs_dan: counts.needsDan - tests, working: counts.working, queued: counts.queued, done: counts.done };
+  return items.filter((item) => item.awaitingTest).length <= tests && factoryOverviewTones.every((tone) =>
+    items.filter((item) => item.tone === tone && !item.awaitingTest).length <= counted[tone]);
+}
+
+/** The device a single area stands for: where a test without `testDeviceKeys` is counted. */
+export function factoryTestDeviceOf(area) {
+  if (area === 'iphone' || area === 'ios') return 'iphone';
+  if (area === 'watch' || area === 'watchos') return 'watch';
+  return area === 'windows' || area === 'backend' ? area : 'other';
+}
+
+/**
+ * Totals by device, counted before the list is cut. A listed test counts on its `testDeviceKeys`, else on the one device
+ * of its area; only the tests the cut left out may add more.
+ */
+function isOverviewTestDevices({ testDevices, items, counts }) {
+  if (testDevices === undefined) return items.every((item) => item.testDeviceKeys === undefined);
+  if (!isCountRecord(testDevices, factoryTestDeviceKeys)) return false;
+  const total = counts.awaitingTest ?? 0;
+  const tests = items.filter((item) => item.awaitingTest);
+  const keyed = tests.filter((item) => item.testDeviceKeys !== undefined);
+  if (keyed.length !== 0 && keyed.length !== tests.length) return false;
+  const listed = tests.flatMap((item) => item.testDeviceKeys ?? [factoryTestDeviceOf(item.area?.name)]);
+  const unlisted = total - tests.length;
+  // Without keys every test is on one device. A cut list that shows no test does not say which kind of totals these are.
+  const singles = tests.length > 0 && keyed.length === 0;
+  if (singles ? sumOf(testDevices) !== total : sumOf(testDevices) < listed.length + unlisted) return false;
+  return factoryTestDeviceKeys.every((key) => {
+    const shown = listed.filter((entry) => entry === key).length;
+    return testDevices[key] >= shown && testDevices[key] <= shown + unlisted;
+  });
+}
+
+function isTestDeviceKeys(value) {
+  return Array.isArray(value) && value.length > 0 && value.every((key) => factoryTestDeviceKeys.includes(key)) &&
+    new Set(value).size === value.length;
+}
+
+/** A verdict on one tested revision. Failed needs a reason or a note; approved takes neither. */
+export function isFactoryTestVerdictRequest(value) {
+  if (!hasExactKeys(value, ['project', 'revision', 'requestId', 'verdict', 'reasons'], ['note'])) return false;
+  if (!isTaskEventId(value.project) || typeof value.revision !== 'string' || !testRevisionPattern.test(value.revision) ||
+      typeof value.requestId !== 'string' || !uuidPattern.test(value.requestId) ||
+      !factoryTestVerdicts.includes(value.verdict) || !isTestReasons(value.reasons) ||
+      (value.note !== undefined && !boundedString(value.note, 2000))) return false;
+  return value.verdict === 'approved'
+    ? value.reasons.length === 0 && value.note === undefined
+    : value.reasons.length > 0 || (value.note ?? '').trim().length > 0;
+}
+
+export function isFactoryTestVerdictReceipt(value) {
+  return hasExactKeys(value, ['requestId', 'verdict', 'issue', 'project']) &&
+    typeof value.requestId === 'string' && uuidPattern.test(value.requestId) &&
+    factoryTestVerdicts.includes(value.verdict) && Number.isSafeInteger(value.issue) && value.issue > 0 &&
+    isTaskEventId(value.project);
 }
 
 function isOverviewStep(value, index) {
@@ -2795,9 +2888,14 @@ function isOverviewItem(value) {
   if (!hasExactKeys(value, [
     'issue', 'taskId', 'worker', 'priority', 'area', 'milestone', 'phase', 'tone', 'headline', 'action',
     'steps', 'pr', 'rollout', 'updatedAt', 'evidenceAt', 'stale',
-  ], ['awaitingTest'])) return false;
+  ], ['awaitingTest', 'test', 'testVerdict', 'testFeedback', 'testDeviceKeys'])) return false;
   // Sent only to clients that ask for it: work that needs Dan because it is ready for his test.
   if (value.awaitingTest !== undefined && (value.awaitingTest !== true || value.tone !== 'needs_dan')) return false;
+  if (value.test !== undefined && (value.awaitingTest !== true || !isOverviewTest(value.test))) return false;
+  if (value.testDeviceKeys !== undefined && (value.awaitingTest !== true || !isTestDeviceKeys(value.testDeviceKeys))) return false;
+  if (value.testVerdict !== undefined &&
+      (value.awaitingTest !== undefined || !factoryTestVerdicts.includes(value.testVerdict))) return false;
+  if (value.testFeedback !== undefined && (value.testVerdict !== 'failed' || !isTestFeedback(value.testFeedback))) return false;
   const { issue, pr, area } = value;
   return hasExactKeys(issue, ['number', 'url', 'title']) &&
     Number.isSafeInteger(issue.number) && issue.number > 0 &&
@@ -2831,7 +2929,7 @@ export function isFactoryOverview(value) {
   if (!hasExactKeys(value, [
     'project', 'generatedAt', 'reconciledAt', 'reason', 'stale', 'doneWindowHours', 'counts', 'items',
     'truncated', 'drift',
-  ])) return false;
+  ], ['testDevices', 'workingStages', 'workingFailing'])) return false;
   const { project, counts } = value;
   return hasExactKeys(project, ['id', 'repo']) &&
     isTaskEventId(project.id) &&
@@ -2848,10 +2946,17 @@ export function isFactoryOverview(value) {
     // The tests are part of needsDan; the rest of it are decisions.
     (counts.awaitingTest === undefined ||
       Number.isSafeInteger(counts.awaitingTest) && counts.awaitingTest >= 0 && counts.awaitingTest <= counts.needsDan) &&
+    // Totals by device and by stage are counted before the item list is cut.
+    (value.workingStages === undefined || isCountRecord(value.workingStages, factoryWorkingStageKeys) &&
+      sumOf(value.workingStages) === counts.working) &&
+    (value.workingFailing === undefined || value.workingStages !== undefined &&
+      isCountRecord(value.workingFailing, factoryWorkingStageKeys) &&
+      factoryWorkingStageKeys.every((key) => value.workingFailing[key] <= value.workingStages[key])) &&
     Array.isArray(value.items) && value.items.length <= 150 && value.items.length <= counts.total &&
     value.items.every(isOverviewItem) &&
+    isOverviewWithinCounts(value) &&
+    isOverviewTestDevices(value) &&
     new Set(value.items.map((item) => item.issue.number)).size === value.items.length &&
-    value.items.filter((item) => item.awaitingTest).length <= (counts.awaitingTest ?? 0) &&
     typeof value.truncated === 'boolean' &&
     (value.truncated || value.items.length === counts.total &&
       value.items.filter((item) => item.awaitingTest).length === (counts.awaitingTest ?? 0)) &&

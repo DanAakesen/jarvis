@@ -616,7 +616,7 @@ resource gpt6LunaVisionDeployment 'Microsoft.CognitiveServices/accounts/deployme
   ]
   sku: {
     name: 'GlobalStandard'
-    capacity: 50
+    capacity: 300
   }
   properties: {
     model: {
@@ -1036,10 +1036,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployBackend
             {
               name: 'SQL_MANAGED_IDENTITY_CLIENT_ID'
               value: backendIdentity.properties.clientId
-            }
-            {
-              name: 'KEY_VAULT_URI'
-              value: keyVault.properties.vaultUri
             }
             {
               name: 'FOUNDRY_PROJECT_ENDPOINT'

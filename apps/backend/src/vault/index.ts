@@ -67,7 +67,7 @@ import { dayKey } from '../proactive/time.js';
 import { isTodoFileWritable } from '../proactive/todo-lines.js';
 import { parseTodosWithContext, sanitizeFactText, taskLineVersion } from '../proactive/todo-file.js';
 import { encodeTaskMetadata, inheritedTaskScope, setTaskScopeMetadata, type TaskScope, taskLocalInstant, taskMetadataComment } from './task-metadata.js';
-import { completeRepeatingTaskLine, hasRepeatMark, inferRepeatAnchorDay, reopenRepeatingTaskLine } from './task-recurrence.js';
+import { completeRepeatingTaskLine, completeTaskLine, hasRepeatMark, inferRepeatAnchorDay, reopenTaskLine } from './task-recurrence.js';
 import type { ApprovalModelPort } from '../core/approval-interpreter.js';
 import { MANAGED_VAULT_MAP_PATH, splitManagedVaultMapForIndex } from '../pi/managed-vault-map.js';
 import { isOperationalDocumentPath } from '../database/operational-paths.js';
@@ -970,44 +970,38 @@ function setTaskDone(
   if (current === undefined) return { status: 'mismatch' };
   const hasBom = current.startsWith('\uFEFF');
   const rawWithoutBom = hasBom ? current.slice(1) : current;
-  if (hasRepeatMark(rawWithoutBom)) {
-    if (done) {
-      const followingLines: string[] = [];
-      for (let idx = line * 2; idx < parts.length; idx += 2) {
-        followingLines.push(parts[idx]!);
-      }
-      const anchorDay = inferRepeatAnchorDay(rawWithoutBom, followingLines);
-      const repeated = completeRepeatingTaskLine(rawWithoutBom, today, anchorDay === undefined ? {} : { anchorDay });
-      if (!repeated.ok) return { status: 'refused', message: repeated.message };
-      const previousLine = line >= 2 ? parts[(line - 2) * 2]?.replace(/^\uFEFF/u, '') : undefined;
-      if (previousLine === repeated.nextLine) {
-        parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.completedLine}`;
-        return {
-          status: 'changed',
-          content: parts.join(''),
-          version: taskLineVersion(repeated.completedLine),
-          completedLine: line,
-        };
-      }
-      const eol = parts.find((_, index) => index % 2 === 1) ?? '\n';
-      parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.nextLine}${eol}${repeated.completedLine}`;
+  if (done && hasRepeatMark(rawWithoutBom)) {
+    const followingLines: string[] = [];
+    for (let idx = line * 2; idx < parts.length; idx += 2) {
+      followingLines.push(parts[idx]!);
+    }
+    const anchorDay = inferRepeatAnchorDay(rawWithoutBom, followingLines);
+    const repeated = completeRepeatingTaskLine(rawWithoutBom, today, anchorDay === undefined ? {} : { anchorDay });
+    if (!repeated.ok) return { status: 'refused', message: repeated.message };
+    const previousLine = line >= 2 ? parts[(line - 2) * 2]?.replace(/^\uFEFF/u, '') : undefined;
+    if (previousLine === repeated.nextLine) {
+      parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.completedLine}`;
       return {
         status: 'changed',
         content: parts.join(''),
         version: taskLineVersion(repeated.completedLine),
-        completedLine: line + 1,
-        nextLine: line,
+        completedLine: line,
       };
     }
-    const reopened = reopenRepeatingTaskLine(rawWithoutBom);
-    if (reopened === rawWithoutBom) return { status: 'mismatch' };
-    parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${reopened}`;
-    return { status: 'changed', content: parts.join(''), version: taskLineVersion(reopened), completedLine: line };
+    const eol = parts.find((_, index) => index % 2 === 1) ?? '\n';
+    parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${repeated.nextLine}${eol}${repeated.completedLine}`;
+    return {
+      status: 'changed',
+      content: parts.join(''),
+      version: taskLineVersion(repeated.completedLine),
+      completedLine: line + 1,
+      nextLine: line,
+    };
   }
-  const next = current.replace(/^(\uFEFF?\s*[-*]\s+\[)[ xX](\])/u, `$1${done ? 'x' : ' '}$2`);
-  if (next === current) return { status: 'mismatch' };
-  parts[(line - 1) * 2] = next;
-  return { status: 'changed', content: parts.join(''), version: taskLineVersion(next.replace(/^\uFEFF/u, '')) };
+  const next = done ? completeTaskLine(rawWithoutBom, today) : reopenTaskLine(rawWithoutBom);
+  if (next === rawWithoutBom) return { status: 'mismatch' };
+  parts[(line - 1) * 2] = `${hasBom ? '\uFEFF' : ''}${next}`;
+  return { status: 'changed', content: parts.join(''), version: taskLineVersion(next) };
 }
 
 /** Removes one checkbox line, but only when the line is byte-for-byte the one the owner saw. */
@@ -2161,7 +2155,7 @@ export function createVaultModule(options: {
     const store = request.server?.conversationStore;
     if (!store?.getHistory) return undefined;
     try {
-      const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 8 });
+      const page = await store.getHistory({ sessionId: source.sessionId, before: source.id, limit: 8, omitBlocks: true });
       const messages = page.messages.filter(message =>
         message.sessionId === source.sessionId && ['chat', 'voice'].includes(message.channel) &&
         BigInt(message.id) < BigInt(source.id) &&
@@ -3614,6 +3608,47 @@ export function createVaultModule(options: {
             ...(request.query.q === undefined ? {} : { query: request.query.q }),
             state: request.query.state ?? 'open',
           }, maxVaultTaskResults);
+        } catch (error) {
+          const reason = vaultTaskFailureReason(error, signal);
+          return reply.code(503).send({ error: vaultTaskFailureMessage(reason), reason });
+        }
+      });
+
+      // Counts only, over every task in the scan, so a list page limit never changes them and no task text leaves.
+      app.get('/vault/tasks/today-summary', {
+        schema: {
+          response: {
+            200: {
+              type: 'object',
+              properties: {
+                date: { type: 'string', format: 'date' },
+                dueToday: { type: 'integer', minimum: 0 },
+                overdue: { type: 'integer', minimum: 0 },
+                completedToday: { type: 'integer', minimum: 0 },
+              },
+              required: ['date', 'dueToday', 'overdue', 'completedToday'],
+              additionalProperties: false,
+            },
+            403: apiError,
+            503: vaultTaskErrorSchema,
+          },
+        },
+      }, async (request, reply) => {
+        if (!ownerOnly(request, reply)) return;
+        const signal = AbortSignal.timeout(20_000);
+        if (!options.client) {
+          return reply.code(503).send({ error: vaultTaskFailureMessage('not_connected'), reason: 'not_connected' });
+        }
+        try {
+          const todos = await readVaultTasks(options.client, signal);
+          const date = dayKey((options.now ?? (() => new Date()))());
+          const open = todos.filter((todo) => !todo.done);
+          return {
+            date,
+            dueToday: open.filter((todo) => todo.dueDate === date).length,
+            overdue: open.filter((todo) => todo.dueDate !== null && todo.dueDate < date).length,
+            completedToday: todos.filter((todo) => todo.done && todo.doneDate === date).length,
+          };
         } catch (error) {
           const reason = vaultTaskFailureReason(error, signal);
           return reply.code(503).send({ error: vaultTaskFailureMessage(reason), reason });

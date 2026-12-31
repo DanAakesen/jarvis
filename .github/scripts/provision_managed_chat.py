@@ -313,7 +313,6 @@ def read_active_version(azure: Azure, version: str) -> dict:
         require(readback.get("status") == "creating", "agent_version_unverified")
         require(attempt < 11, "agent_activation_incomplete")
         time.sleep(2)
-    raise Blocked("agent_activation_incomplete")
 
 
 def matching_versions(azure: Azure, expected: dict, versions: list[dict]) -> list[tuple[str, dict]]:

@@ -1,15 +1,21 @@
-import type {
-  BoardCard, FactoryBoard, FactoryOverview, FactoryOverviewDrift, FactoryOverviewItem, FactoryOverviewRollout,
-  FactoryOverviewStep, FactoryOverviewStepId, FactoryOverviewTone,
+import {
+  factoryTestDeviceKeys, factoryTestDeviceOf, factoryWorkingStageKeys, type BoardCard, type FactoryBoard,
+  type FactoryOverview, type FactoryOverviewDrift, type FactoryOverviewItem, type FactoryOverviewRollout,
+  type FactoryOverviewStep, type FactoryOverviewStepId, type FactoryOverviewTone, type FactoryTestDeviceCounts,
+  type FactoryTestVerdict, type FactoryWorkingStageCounts,
 } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
 import {
   activelyWorked, awaitingTestActivity, awaitsDanDecision, awaitsDanTest, blockedReason, boardStopActivity, parkedReason,
+  testVerdictOf,
 } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
 import { resolveRollout } from './rollout.js';
+import {
+  approvedHeadline, failedTestHeadline, testDeviceKeysOf, testRevision, type TestNote,
+} from './test-handoff.js';
 
 export const overviewDoneWindowMs = 48 * 60 * 60 * 1000;
 /** Evidence older than two reconcile intervals is shown as stale, never as current. */
@@ -35,6 +41,8 @@ export interface IssueEvidence {
     readonly mergedAt?: string;
     /** The branch it merged into; only the default branch counts as delivery. */
     readonly baseBranch?: string;
+    /** Other merges closing the issue in the same second: their order cannot be told, so all of them name the delivery. */
+    readonly tied?: readonly string[];
   } | null;
   readonly readAt: number;
   /** Part of the read failed or was skipped: `pull` is the best merge confirmed so far and a newer one may be missing. */
@@ -59,14 +67,73 @@ export interface OverviewInput {
   readonly reason: FactoryOverview['reason'];
   readonly reconciledAt: number | null;
   readonly extraDrift?: readonly FactoryOverviewDrift[];
+  /** Saved test verdicts, without what Dan wrote; null when they could not be read, so no test can be versioned. */
+  readonly verdicts?: ReadonlyMap<number, CurrentVerdict> | null;
+  /** What only the detailed overview (`verdicts=1`) shows. It never changes a tone, completion, drift or a held test. */
+  readonly display?: DisplayEvidence;
+}
+
+export interface RefsPull {
+  readonly number: number;
+  readonly url: string;
+  readonly draft: boolean;
+  readonly checks: 'none' | 'pending' | 'passing' | 'failing';
+}
+
+/** The open and the merged-into-default pull requests that only refer to an issue, documentation-only ones left out. */
+export interface RefsDisplay {
+  readonly open?: RefsPull | undefined;
+  /** `tied` are other such merges in the same second as this one. */
+  readonly merged?: (RefsPull & {
+    readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string; readonly tied?: readonly string[];
+  }) | undefined;
+}
+
+/**
+ * The newest delivery of an issue: the merge that closes it, or a later one that only refers to it. Merges of one second cannot be
+ * put in order, so all of them name it.
+ */
+export function deliveredMerge(
+  pull: IssueEvidence['pull'] | undefined, refs: RefsDisplay['merged'],
+): { readonly sha: string; readonly at: number | null } | null {
+  const closedAt = Date.parse(pull?.mergedAt ?? '');
+  const closing = pull?.mergeSha && !(refs && refs.mergedAt > closedAt) ? [pull.mergeSha, ...pull.tied ?? []] : [];
+  const referring = refs && (!pull?.mergeSha || refs.mergedAt >= closedAt) ? [refs.mergeSha, ...refs.tied ?? []] : [];
+  const shas = [...new Set([...closing, ...referring])].sort();
+  if (shas.length === 0) return null;
+  return { sha: shas.join(), at: closing.length === 0 ? refs!.mergedAt : Number.isFinite(closedAt) ? closedAt : null };
+}
+
+export interface CurrentVerdict {
+  /** Null once a later test request replaced it. */
+  readonly verdict: FactoryTestVerdict | null;
+  /** How many verdicts the issue has had, which tells one test round from the next. */
+  readonly rounds: number;
+  readonly completedAt: number;
+  /** The test that verdict answered. */
+  readonly revision: string;
+}
+
+export interface DisplayEvidence {
+  /** Test notes of the open test issues whose timeline could be read, each with the test request that stands. */
+  readonly notes: ReadonlyMap<number, TestNote & { readonly request: string }>;
+  readonly refs: ReadonlyMap<number, RefsDisplay>;
+  /** Open test issues whose timeline could not be read, so their test is withheld. */
+  readonly unread: ReadonlySet<number>;
 }
 
 export interface OverviewBuild {
   readonly overview: FactoryOverview;
+  /** The same work with test, verdict, stage and `Refs` detail for `verdicts=1`. */
+  readonly detailed: FactoryOverview;
+  /** `detailed` with every device of each test, for a client that asks with `X-Jarvis-Test-Devices: 1`. */
+  readonly byDevice: FactoryOverview;
   /** Commits whose rollout needs a GitHub Actions answer before the overview can be final. */
   readonly actionsLookups: readonly string[];
   /** Commits with no Deploy run whose changed files still have to be read. */
   readonly deployNeedLookups: readonly DeployNeedLookup[];
+  /** Each offered test's revision as releases before the test request was part of it built it. */
+  readonly legacyRevisions: ReadonlyMap<number, string>;
 }
 
 export interface DeployNeedLookup {
@@ -75,18 +142,30 @@ export interface DeployNeedLookup {
 }
 
 /**
- * The issues whose delivery evidence is read: closed ones still inside the done window, open ones whose task already merged its pull
- * request (the change is delivered even though the issue cleanup has not happened), and open ones that ask for Dan's test and have no open
- * pull request (he is only invited to try what has shipped, also when no Factory task did the work).
+ * Dan's standing answer to a test: the issue label, else the saved verdict, which still holds after pickup removes the label. A new
+ * test request replaces both.
  */
-export function issuesNeedingEvidence(board: FactoryBoard, tasks: ReadonlyMap<string, TaskRecord>, now: number): BoardCard[] {
-  return board.columns.flatMap((column) => column.cards).filter((card) => card.issue.state === 'closed'
-    ? isRecentlyClosed(card, now)
-    : readsOpenEvidence(card, tasks));
+function verdictOf(card: BoardCard, verdicts: OverviewInput['verdicts']): FactoryTestVerdict | null {
+  if (awaitsDanTest(card.issue)) return null;
+  return testVerdictOf(card.issue) ?? verdicts?.get(card.issue.number)?.verdict ?? null;
 }
 
-function readsOpenEvidence(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): boolean {
-  return mergedTaskOf(card, tasks) !== undefined || (awaitsDanTest(card.issue) && !card.pr);
+/**
+ * The issues whose delivery evidence is read: closed ones still inside the done window, open ones whose task already merged its pull
+ * request (the change is delivered even though the issue cleanup has not happened), and open ones that ask for Dan's test, or carry his
+ * verdict, and have no open pull request (he is only invited to try what has shipped, also when no Factory task did the work).
+ */
+export function issuesNeedingEvidence(
+  board: FactoryBoard, tasks: ReadonlyMap<string, TaskRecord>, now: number, verdicts?: OverviewInput['verdicts'],
+): BoardCard[] {
+  return board.columns.flatMap((column) => column.cards).filter((card) => card.issue.state === 'closed'
+    ? isRecentlyClosed(card, now)
+    : readsOpenEvidence(card, tasks, verdicts));
+}
+
+function readsOpenEvidence(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>, verdicts: OverviewInput['verdicts']): boolean {
+  return mergedTaskOf(card, tasks) !== undefined ||
+    ((awaitsDanTest(card.issue) || verdictOf(card, verdicts) !== null) && !card.pr);
 }
 
 function mergedTaskOf(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): TaskRecord | undefined {
@@ -116,6 +195,11 @@ function priorityOf(card: BoardCard, task: TaskRecord | undefined): FactoryOverv
 }
 
 function areaOf(card: BoardCard): FactoryOverviewItem['area'] {
+  // The device Dan tests on wins over a more general area label.
+  for (const device of ['iphone', 'ios', 'windows', 'watch', 'watchos', 'backend']) {
+    const pattern = new RegExp(`^area:\\s*${device}$`, 'iu');
+    if (card.issue.labels.some((label) => pattern.test(label.trim()))) return { name: device, source: 'label' };
+  }
   const labelled = labelValue(card.issue.labels, /^area:\s*([A-Za-z0-9][A-Za-z0-9 _-]{0,39})$/u);
   if (labelled) return { name: labelled.trim().toLowerCase(), source: 'label' };
   const round = /^(?:refs\/heads\/)?round\/([a-z0-9][a-z0-9-]*?)-\d+$/iu.exec(card.task?.branch ?? '')?.[1];
@@ -144,7 +228,6 @@ function decisionOf(card: BoardCard): Attention | null {
  * nothing here is Dan's to decide, so it is queued with the plain failure text and no action. The board files the same stops under Backlog.
  */
 function stopOf(card: BoardCard, task: TaskRecord | undefined): string | null {
-  if (card.issue.state === 'closed') return null;
   const activity = card.task?.activity ?? null;
   if (!card.pr && card.task && task?.pullRequest?.state !== 'merged' && (
     card.task.state === 'NeedsAttention' || card.task.state === 'Cancelled' ||
@@ -342,6 +425,8 @@ function deriveOpenWithEvidence(
   const shipped = evidence?.failed && !isUndeployed(merge?.rollout) ? null : merge;
   // The merge's open questions are still asked when its reading is set aside.
   const lookups = { lookup: merge?.lookup ?? null, needOf: merge?.needOf ?? null };
+  const verdict = verdictOf(card, input.verdicts);
+  if (verdict && !decisionOf(card)) return deriveHandled(card, column, task, verdict, shipped, lookups);
   if (!awaitsDanTest(card.issue)) return shipped ?? { ...deriveOpen(card, column, task), ...lookups };
   if (shipped && isUndeployed(shipped.rollout)) return shipped;
   const test: Derived = shipped ?? {
@@ -353,9 +438,38 @@ function deriveOpenWithEvidence(
   return { ...test, tone: 'queued', headline: parked, action: null, steps };
 }
 
-function driftOf(card: BoardCard, task: TaskRecord | undefined, evidence: IssueEvidence | undefined): FactoryOverviewDrift[] {
-  // Work awaiting Dan's test is expected to stay open after its merge, and no task state on it asks for a repair.
-  if (!task || awaitsDanTest(card.issue)) return [];
+/** Steps and tone of an approved issue that is still open: it waits to merge, deploy or be closed, never reads as done. */
+function approvedState(mergePending: boolean, rollout: FactoryOverviewRollout | null) {
+  const headline = approvedHeadline(mergePending, rollout);
+  const tone: FactoryOverviewTone = !mergePending && rollout?.status === 'failed' ? 'queued' : 'working';
+  const steps = mergePending || !rollout ? stepsAt(4, 'current', headline)
+    : stepsAt(6, rollout.status === 'unknown' ? 'unknown' : 'current', headline);
+  return { tone, headline, steps };
+}
+
+/**
+ * An open issue Dan has answered. A failed test is queued for rework, whatever had shipped, until an agent takes it up again; an
+ * approved one waits for the Orchestrator to merge or close it.
+ */
+function deriveHandled(
+  card: BoardCard, column: string, task: TaskRecord | undefined, verdict: FactoryTestVerdict, shipped: Derived | null,
+  lookups: Pick<Derived, 'lookup' | 'needOf'>,
+): Derived {
+  const rework = activelyWorked(card.task) || (verdict === 'failed' && card.issue.labels.includes('CopilotLocal'));
+  if (rework) return { ...deriveOpen(card, column, task), ...lookups };
+  const rollout = shipped?.rollout ?? null;
+  if (verdict === 'approved') return { ...approvedState(card.pr !== null, rollout), action: null, rollout, ...lookups };
+  return {
+    tone: 'queued', headline: failedTestHeadline, action: null, rollout,
+    steps: stepsAt(card.pr ? 3 : 0, 'current', failedTestHeadline), ...lookups,
+  };
+}
+
+function driftOf(
+  card: BoardCard, task: TaskRecord | undefined, evidence: IssueEvidence | undefined, verdict: FactoryTestVerdict | null,
+): FactoryOverviewDrift[] {
+  // Work awaiting or answered by Dan's test is expected to stay open after its merge, and no task state on it asks for a repair.
+  if (!task || awaitsDanTest(card.issue) || (card.issue.state === 'open' && verdict)) return [];
   const number = card.issue.number;
   const live = ['Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention'].includes(task.state);
   if (card.issue.state === 'open' && task.state === 'Done') {
@@ -395,17 +509,21 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const needs = new Map<string, DeployNeedLookup>();
   const drift: FactoryOverviewDrift[] = [...(input.extraDrift ?? [])];
   const items: FactoryOverviewItem[] = [];
+  const detailed: FactoryOverviewItem[] = [];
+  const testDevices = new Map<number, (keyof FactoryTestDeviceCounts)[]>();
+  const legacyRevisions = new Map<number, string>();
   let anyStale = board.stale || now - boardFetchedAt > overviewStaleAfterMs;
   for (const column of board.columns) {
     for (const card of column.cards) {
       const closed = card.issue.state === 'closed';
       if (closed && !isRecentlyClosed(card, now)) continue;
       const task = card.task ? input.tasks.get(card.task.id) : undefined;
-      const evidence = closed || readsOpenEvidence(card, input.tasks) ? input.evidence.get(card.issue.number) : undefined;
+      const evidence = closed || readsOpenEvidence(card, input.tasks, input.verdicts)
+        ? input.evidence.get(card.issue.number) : undefined;
       const derived = closed ? deriveClosed(card, evidence, input) : deriveOpenWithEvidence(card, column.id, task, evidence, input);
       if (derived.lookup) lookups.add(derived.lookup);
       if (derived.needOf) needs.set(derived.needOf.sha, derived.needOf);
-      drift.push(...driftOf(card, task, evidence));
+      drift.push(...driftOf(card, task, evidence, verdictOf(card, input.verdicts)));
       // A merged pull request never changes, so its cached read stays valid; only a "no pull request" answer ages.
       const evidenceAt = closed && evidence && (evidence.failed || !evidence.pull) ? evidence.readAt : boardFetchedAt;
       const partial = closed ? !evidence || evidence.failed : Boolean(evidence?.failed && evidence.pull);
@@ -414,7 +532,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       const stale = board.stale || now - evidenceAt > overviewStaleAfterMs || partial || unrefreshed;
       anyStale ||= stale;
       const phase = labelValue(card.issue.labels, /^(P\d{1,2})$/u) ?? null;
-      items.push({
+      const item: FactoryOverviewItem = {
         issue: { number: card.issue.number, url: card.issue.url, title: card.issue.title },
         taskId: card.task?.id ?? null,
         worker: derived.awaitingTest ? null : card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
@@ -432,14 +550,25 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         evidenceAt: new Date(evidenceAt).toISOString(),
         stale,
         ...(derived.awaitingTest ? { awaitingTest: true as const } : {}),
-      });
+      };
+      items.push(item);
+      const detail = detailItem(card, item, evidence, input);
+      if (detail.lookup) lookups.add(detail.lookup);
+      if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
+      detailed.push(detail.item);
+      if (detail.legacyRevision) legacyRevisions.set(card.issue.number, detail.legacyRevision);
+      if (detail.item.awaitingTest) {
+        testDevices.set(card.issue.number, testDeviceKeysOf(card.issue.labels, detail.item.area?.name));
+      }
     }
   }
   const rank = (item: FactoryOverviewItem) => item.priority === null ? unrankedPriorityRank : priorityRank[item.priority];
   // Decisions come before tests.
-  items.sort((left, right) => toneRank[left.tone] - toneRank[right.tone] ||
+  const order = (left: FactoryOverviewItem, right: FactoryOverviewItem) => toneRank[left.tone] - toneRank[right.tone] ||
     Number(Boolean(left.awaitingTest)) - Number(Boolean(right.awaitingTest)) || rank(left) - rank(right) ||
-    Date.parse(right.updatedAt) - Date.parse(left.updatedAt) || right.issue.number - left.issue.number);
+    Date.parse(right.updatedAt) - Date.parse(left.updatedAt) || right.issue.number - left.issue.number;
+  items.sort(order);
+  detailed.sort(order);
   const counts = {
     needsDan: items.filter((item) => item.tone === 'needs_dan').length,
     awaitingTest: items.filter((item) => item.awaitingTest).length,
@@ -448,20 +577,139 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
     done: items.filter((item) => item.tone === 'done').length,
     total: items.length,
   };
+  const overview: FactoryOverview = {
+    project: board.project,
+    generatedAt: new Date(now).toISOString(),
+    reconciledAt: input.reconciledAt === null ? null : new Date(input.reconciledAt).toISOString(),
+    reason: input.reason,
+    stale: anyStale,
+    doneWindowHours: overviewDoneWindowMs / 3_600_000,
+    counts,
+    items: items.slice(0, overviewMaxItems),
+    truncated: items.length > overviewMaxItems,
+    drift: drift.slice(0, 100),
+  };
+  // What Dan sent back keeps its place when the detailed list is cut, so his note stays in reach.
+  const sentBack = new Set(detailed.filter((item) => item.testVerdict === 'failed' && item.tone !== 'done').slice(0, overviewMaxItems));
+  const others = detailed.filter((item) => !sentBack.has(item)).slice(0, overviewMaxItems - sentBack.size);
+  const verdictView = { ...overview, ...totalsOf(detailed), items: [...sentBack, ...others].sort(order) };
   return {
-    overview: {
-      project: board.project,
-      generatedAt: new Date(now).toISOString(),
-      reconciledAt: input.reconciledAt === null ? null : new Date(input.reconciledAt).toISOString(),
-      reason: input.reason,
-      stale: anyStale,
-      doneWindowHours: overviewDoneWindowMs / 3_600_000,
-      counts,
-      items: items.slice(0, overviewMaxItems),
-      truncated: items.length > overviewMaxItems,
-      drift: drift.slice(0, 100),
+    overview,
+    detailed: verdictView,
+    byDevice: {
+      ...verdictView,
+      testDevices: countDevices([...testDevices.values()]),
+      items: verdictView.items.map((item) => {
+        const keys = testDevices.get(item.issue.number);
+        return keys ? { ...item, testDeviceKeys: keys } : item;
+      }),
     },
     actionsLookups: [...lookups],
     deployNeedLookups: [...needs.values()],
+    legacyRevisions,
   };
+}
+
+/** A test is counted on each device listed for it. */
+function countDevices(tests: readonly (readonly (keyof FactoryTestDeviceCounts)[])[]): FactoryTestDeviceCounts {
+  const counts = Object.fromEntries(factoryTestDeviceKeys.map((key) => [key, 0])) as FactoryTestDeviceCounts;
+  for (const key of tests.flat()) counts[key] += 1;
+  return counts;
+}
+
+/** The stage of the pipeline an item is at, read from its steps as the iPhone reads them. */
+function stageOf(steps: readonly FactoryOverviewStep[]): keyof FactoryWorkingStageCounts {
+  const at = steps.find((entry) => entry.state === 'needs_dan') ?? steps.find((entry) => entry.state === 'current') ??
+    [...steps].reverse().find((entry) => entry.state === 'complete');
+  if (!at || at.id === 'queued') return 'other';
+  if (at.id === 'checks' || at.id === 'review') return at.id;
+  return at.id === 'merged' || at.id === 'released' ? 'release' : 'coding';
+}
+
+/** Counted over every item, before the list is cut. */
+function totalsOf(items: readonly FactoryOverviewItem[]) {
+  const testDevices = countDevices(
+    items.filter((item) => item.awaitingTest).map((item) => [factoryTestDeviceOf(item.area?.name)]));
+  const workingStages = Object.fromEntries(factoryWorkingStageKeys.map((key) => [key, 0])) as FactoryWorkingStageCounts;
+  const workingFailing = { ...workingStages };
+  for (const item of items) {
+    if (item.tone !== 'working') continue;
+    const stage = stageOf(item.steps);
+    workingStages[stage] += 1;
+    if (item.pr?.checks === 'failing') workingFailing[stage] += 1;
+  }
+  return { testDevices, workingStages, workingFailing };
+}
+
+/**
+ * The `verdicts=1` additions for one item. Pull requests that only refer to the issue show where its work is; they never change its
+ * tone, complete it or hold its test back.
+ */
+function detailItem(
+  card: BoardCard, base: FactoryOverviewItem, evidence: IssueEvidence | undefined, input: OverviewInput,
+): { item: FactoryOverviewItem; lookup: string | null; needOf: DeployNeedLookup | null; legacyRevision: string | null } {
+  const { display, verdicts } = input;
+  const { number } = card.issue;
+  const current = verdicts?.get(number);
+  const verdict = verdictOf(card, verdicts);
+  const approved = verdict === 'approved' && card.issue.state === 'open' && !activelyWorked(card.task);
+  const coding = !base.awaitingTest && base.tone === 'working' && stageOf(base.steps) === 'coding';
+  let item = base;
+  let lookup: string | null = null;
+  let needOf: DeployNeedLookup | null = null;
+  const refs = !card.pr && !evidence?.pull ? display?.refs.get(number) : undefined;
+  if (refs?.open && (!refs.merged || refs.open.number > refs.merged.number)) {
+    const { number: pr, url, draft, checks } = refs.open;
+    item = { ...item, pr: { number: pr, url, draft, checks } };
+    // The clients draw a test's pipeline, and whether a merge is pending, from these steps.
+    if (base.awaitingTest) item = { ...item, steps: testSteps(item.pr) };
+    else if (approved && item.tone === 'working') {
+      const state = approvedState(true, null);
+      item = { ...item, headline: state.headline, steps: state.steps };
+    } else if (coding && !draft) {
+      const index = checks === 'passing' ? 4 : 3;
+      item = { ...item, steps: stepsAt(index, 'current', checks === 'failing' ? 'Failing' : `PR #${pr}`) };
+    }
+  } else if (refs?.merged) {
+    const { mergeSha, mergedAt, baseBranch, number: pr, url, draft, checks } = refs.merged;
+    const commit = mergeSha.toLowerCase();
+    const { needsActionsLookup, needsDeployNeed, ...rollout } = resolveRollout({
+      mergeSha, mergedAt, now: input.evaluatedAt ?? input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
+      ...(input.actions.has(commit) ? { actionsRun: input.actions.get(commit)! } : {}),
+      ...(input.deployNeeds.has(commit) ? { deployNeed: input.deployNeeds.get(commit)! } : {}),
+    });
+    lookup = needsActionsLookup ? commit : null;
+    needOf = needsDeployNeed ? { sha: commit, number: pr } : null;
+    item = { ...item, pr: { number: pr, url, draft, checks }, rollout };
+    if (base.awaitingTest) {
+      const live = rollout.status === 'verified' || rollout.status === 'not_required';
+      item = {
+        ...item,
+        steps: live ? deliveredSteps(rollout.detail)
+          : stepsAt(6, rollout.status === 'unknown' ? 'unknown' : 'current', rollout.detail),
+      };
+    } else if (approved && item.tone !== 'done') {
+      const state = approvedState(false, rollout);
+      item = { ...item, headline: state.headline, steps: state.steps };
+    } else if (coding && rollout.status === 'pending') {
+      item = { ...item, steps: stepsAt(6, 'current', rollout.detail) };
+    }
+  }
+  if (verdict) item = { ...item, testVerdict: verdict };
+  // Its test is withheld until the timeline can be read, so the item is not current.
+  if (base.awaitingTest && display?.unread.has(number)) item = { ...item, stale: true };
+  const note = display?.notes.get(number);
+  let legacyRevision: string | null = null;
+  if (base.awaitingTest && note && verdicts !== null) {
+    // The revision names the newest delivery, also beside an open pull request or a later one that only refers to the issue.
+    const delivered = deliveredMerge(input.evidence.get(number)?.pull, display?.refs.get(number)?.merged);
+    const { request, ...words } = note;
+    const test = {
+      repository: input.board.project.repo, issue: number, round: current?.rounds ?? 0, merge: delivered?.sha ?? null,
+      pr: item.pr?.number ?? null, note: words,
+    };
+    legacyRevision = testRevision(test);
+    item = { ...item, test: { revision: testRevision({ ...test, request }), ...words } };
+  }
+  return { item, lookup, needOf, legacyRevision };
 }

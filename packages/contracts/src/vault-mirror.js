@@ -16,7 +16,7 @@ export const vaultMirrorStatusSchema = z.object({
   reason: z.enum([
     'auth', 'policy-missing', 'repo-not-private', 'pull-failed', 'guard-tripped',
     'conflict', 'secret-match', 'push-rejected', 'upload-failed', 'state-corrupt',
-    'timeout', 'unexpected',
+    'timeout', 'unexpected', 'upload-paused',
   ]).optional(),
   writeBack: z.enum(['dry-run', 'on']),
   approved: count,

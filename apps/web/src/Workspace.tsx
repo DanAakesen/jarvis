@@ -990,8 +990,6 @@ export const Workspace = forwardRef<WorkspaceController, {
       case 'unpin':
         // Persistent actions use applyPin so callers cannot acknowledge a request before storage confirms it.
         return false;
-      case 'context-panel':
-        return false;
       default:
         // Operations the window manager does not handle (for example `navigate`, which the shell applies) are refused
         // here, so a new contract operation never breaks the build or silently counts as applied.
@@ -1373,12 +1371,6 @@ export const Workspace = forwardRef<WorkspaceController, {
           } : undefined} />
       ) : pinFeedback && <div className="workspace-pin-feedback" role="status">
         <span>{pinFeedback.message}</span>
-        {pinFeedback.retry && <button className="secondary-button" type="button" onClick={() => {
-          const retry = pinFeedback.retry;
-          if (!retry) return;
-          const content = workspaceViews.find((view) => view.id === retry.id)?.content;
-          void requestPinChange(retry.id, retry.pinned, retry.refresh && content?.status === 'generated' ? content.view : undefined);
-        }}>Retry pin change</button>}
       </div>}
       </>, feedbackHost)}
       {tabViews.length > 0 && maybePortal(

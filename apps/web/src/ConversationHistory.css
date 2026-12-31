@@ -18,9 +18,6 @@
 }
 .conversation-latest { position: absolute; bottom: var(--space-3); left: 50%; display: inline-flex; min-height: 40px; align-items: center; gap: var(--space-2); padding: 0 var(--space-4) 0 var(--space-3); border: 1px solid var(--control-rule); border-radius: var(--radius-control); background: color-mix(in srgb, var(--text) 6%, var(--surface)); box-shadow: var(--panel-shadow); color: var(--text); font: inherit; font-size: var(--type-small); font-weight: 650; cursor: pointer; transform: translateX(-50%); animation: conversation-enter var(--motion-state) var(--ease-enter); }
 .conversation-latest svg { width: 18px; height: 18px; flex: 0 0 auto; }
-.conversation-latest:hover { background: color-mix(in srgb, var(--text) 12%, var(--surface)); }
-.conversation-latest:active { transform: translateX(-50%) translateY(1px); background: color-mix(in srgb, var(--text) 18%, var(--surface)); }
-.conversation-latest:focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; box-shadow: 0 0 0 3px var(--page), var(--panel-shadow); }
 /* Typing mode on the Jarvis page: the workspace fills the stage above the composer without its own panel chrome. */
 .app-shell[data-voice-active="false"] .shell-main:is([data-home="true"] > *) { display: flex; flex-direction: column; }
 .app-shell[data-voice-active="false"] .jarvis-page { flex: 1; height: auto; min-height: 0; }
@@ -39,7 +36,6 @@
 .app-shell[data-voice-active="false"] .workspace-heading { flex: 0 0 auto; justify-content: flex-end; }
 .app-shell[data-voice-active="false"] .workspace-heading h2,
 .app-shell[data-voice-active="false"] .workspace-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.app-shell[data-voice-active="false"][data-voice-has-windows="false"] .workspace-arrangements,
 .app-shell[data-voice-active="false"] .workspace-arrangements,
 .app-shell[data-voice-active="false"] .workspace-guidance,
 .app-shell[data-voice-active="false"] .workspace-empty { display: none; }
@@ -127,8 +123,6 @@
 .message-artifact { flex-basis: 100%; min-width: 0; margin: var(--space-1) 0 0; }
 .message-artifact img { display: block; max-width: min(100%, 34rem); max-height: 28rem; border-radius: var(--radius-control); object-fit: contain; }
 .message-artifact figcaption { margin-top: var(--space-1); color: var(--text-muted); font-size: var(--type-small); }
-.tool-call { display: inline-block; padding: var(--space-1) var(--space-2); border-radius: var(--radius-pill); background: var(--surface-muted); color: var(--text); font-size: var(--type-caption); overflow-wrap: anywhere; }
-.tool-call-running { background-image: linear-gradient(110deg, transparent 20%, var(--feedback-sheen) 48%, transparent 76%); background-size: 250% 100%; animation: tool-shimmer calc(var(--motion-panel) * 3) var(--ease-standard) infinite; }
 .task-reference { display: inline-flex; align-items: center; min-height: 44px; font-size: var(--type-small); font-weight: 600; }
 .conversation-history .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto 36px; align-items: center; gap: var(--space-1); min-width: 0; margin: 0; }
 .conversation-history .composer[hidden] { display: none; }
@@ -257,16 +251,13 @@
   .jarvis-page { padding: var(--space-3); }
   .conversation-transcript:has(.conversation-greeting) { padding: 0 var(--space-2) var(--space-6); }
   .conversation-greeting { padding: var(--space-3); }
-  .conversation-greeting h2 { font-size: var(--type-subheading); }
   .conversation-greeting p { margin-top: var(--space-2); font-size: var(--type-caption); line-height: var(--line-heading); }
   .conversation-input { gap: var(--space-2); padding: var(--space-2); }
   .conversation-message, .streaming-message { max-width: 96%; }
   .conversation-message { padding: var(--space-3) var(--space-4); }
   .conversation-window-host > .conversation-transcript { padding: var(--space-7) var(--space-3) var(--space-3); }
-  .conversation-input { border-radius: var(--radius-window); padding: var(--space-2) var(--space-2); }
   .conversation-input[data-voice-active="false"] .voice-controls[data-active="false"] > .action-row { padding-right: var(--space-1); }
   .conversation-history .composer-attach, .conversation-history .composer-more { padding-right: var(--space-1); }
-  .conversation-history .composer { gap: var(--space-1); }
 }
 
 .app-shell .conversation-input[data-voice-active="false"] { grid-template-columns: minmax(0, 1fr); }
@@ -290,7 +281,6 @@
 .app-shell .conversation-history .composer-screen-stop:active { background: var(--glass-pressed); }
 .app-shell .conversation-history .composer-screen-stop:focus-visible { outline: 3px solid var(--focus); outline-offset: 0; }
 .app-shell .conversation-history .composer > .composer-send { display: grid; grid-column: 4; width: 44px; height: 44px; }
-.app-shell .conversation-history .composer-status { grid-column: 1 / -1; }
 .app-shell .conversation-history .composer textarea { max-height: 160px; overflow-y: auto; }
 .app-shell .conversation-history .composer > .composer-dictate:focus-visible { outline-offset: 0; }
 
@@ -336,10 +326,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .conversation-message, .streaming-message, .streaming-caret, .tool-call-running,
+  .conversation-message, .streaming-message, .streaming-caret,
   .history-button, .input-orb, .message-metadata, .voice-end-control,
   .workspace-window .workspace-icon-control, .sidebar-close { transition: none; }
-  .conversation-message, .streaming-message, .streaming-caret, .thinking-dot, .tool-call-running,
+  .conversation-message, .streaming-message, .streaming-caret, .thinking-dot,
   .conversation-latest { animation: none; }
   .voice-status-glyph * { animation: none !important; }
   .message-metadata { opacity: 1; }
@@ -403,15 +393,11 @@
 .conversation-message[data-speaker="dan"] {
   border: 1px solid color-mix(in srgb, var(--glass-glow-warm) 45%, transparent);
   border-bottom-right-radius: 6px;
-  background-image: linear-gradient(160deg, color-mix(in srgb, var(--glass-glow-warm) 16%, transparent), color-mix(in srgb, var(--glass-glow-warm) 6%, transparent));
-  box-shadow: 0 6px 18px -12px color-mix(in srgb, var(--glass-glow-warm) 70%, transparent);
 }
 .conversation-message[data-speaker="jarvis"] {
   padding-left: var(--space-3);
   border: 1px solid color-mix(in srgb, var(--secondary-accent) 22%, transparent);
   border-bottom-left-radius: 6px;
-  background-image: linear-gradient(160deg, color-mix(in srgb, var(--secondary-accent) 10%, transparent), transparent 70%);
-  box-shadow: 0 6px 18px -14px color-mix(in srgb, var(--ink-solid) 60%, transparent);
 }
 .conversation-message[data-speaker="dan"] + .conversation-message[data-speaker="dan"],
 .conversation-message[data-speaker="jarvis"] + .conversation-message[data-speaker="jarvis"] { margin-top: var(--space-1); }
@@ -420,9 +406,8 @@
 .conversation-message .markdown-content > :last-child { margin-bottom: 0; }
 .message-metadata { gap: var(--space-2); margin-top: var(--space-1); font-size: var(--type-caption); }
 
-/* Tool calls: compact glass chips led by the assembling J. Running chips glow orange and their J reassembles. */
+/* Tool calls: compact glass chips led by the working core. Running chips glow orange. */
 .message-tools { gap: var(--space-2); margin: var(--space-2) 0 var(--space-1); }
-.message-tools > li { gap: var(--space-2); }
 .tool-chip {
   display: inline-flex; height: 26px; align-items: center; gap: var(--space-2); padding: 0 var(--space-3) 0 var(--space-2); border-radius: var(--radius-pill);
   border: 1px solid var(--rule); background: var(--glass-hover);
@@ -446,20 +431,6 @@
 @media (pointer: coarse) {
   .input-orb { width: 44px; height: 44px; }
   .message-tools .task-reference { min-height: 44px; }
-}
-.assembling-j { width: 16px; height: 18px; flex: 0 0 auto; overflow: visible; }
-.assembling-j-block { fill: color-mix(in srgb, var(--primary-action) 75%, var(--text)); transform-box: fill-box; transform-origin: center; }
-.tool-chip:not([data-state="running"]) .assembling-j-block { fill: color-mix(in srgb, var(--secondary-accent) 45%, var(--text-muted)); opacity: .9; }
-.tool-chip[data-state="running"] .assembling-j { filter: drop-shadow(0 0 2px var(--primary-action)); }
-.tool-chip[data-state="running"] .assembling-j-block { animation: j-assemble 1.6s cubic-bezier(.5, 0, .3, 1) infinite; animation-delay: calc(var(--i) * 55ms); }
-.assembling-j-mark { fill: none; stroke-width: .75; stroke-linecap: round; stroke-linejoin: round; }
-.tool-chip[data-state="ok"] .assembling-j-mark { stroke: var(--success); }
-.tool-chip:is([data-state="error"], [data-state="refused"]) .assembling-j-mark { stroke: var(--error); }
-@keyframes j-assemble {
-  0%, 16% { transform: none; opacity: 1; }
-  44% { transform: translate(var(--dx), var(--dy)) scale(.5) rotate(45deg); opacity: .35; }
-  72% { transform: translate(calc(var(--dx) * -.08), calc(var(--dy) * -.08)) scale(1.12); opacity: 1; }
-  86%, 100% { transform: none; opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .tool-chip .assembling-j-block, .tool-chip[data-state="running"]::after { animation: none; } }
 :root[data-motion="reduced"] :is(.tool-chip .assembling-j-block, .tool-chip[data-state="running"]::after) { animation: none; }
@@ -486,11 +457,9 @@
 .conversation-message[data-speaker="jarvis"] + .conversation-message[data-speaker="dan"],
 .conversation-messages + .conversation-message, .conversation-message + .live-turn { margin-top: var(--space-4); }
 
-/* Live turn: the assembling J while Jarvis thinks, then one line per tool on a thin lit trail, then the answer. */
+/* Live turn: the working core while Jarvis thinks, then one line per tool on a thin lit trail, then the answer. */
 .live-turn { min-width: 200px; }
 .live-turn-status { display: flex; align-items: center; gap: var(--space-2); margin: 0; color: var(--text-muted); font-size: var(--type-small); }
-.live-turn-status .assembling-j { width: 18px; height: 20px; filter: drop-shadow(0 0 3px var(--primary-action)); }
-.live-turn-status .assembling-j-block { fill: color-mix(in srgb, var(--primary-action) 75%, var(--text)); animation: j-assemble 1.6s cubic-bezier(.5, 0, .3, 1) infinite; animation-delay: calc(var(--i) * 55ms); }
 .live-turn-tools { position: relative; display: grid; gap: var(--space-2); margin: var(--space-2) 0 var(--space-1) var(--space-2); padding: 0 0 0 var(--space-4); list-style: none; }
 .live-turn-tools::before { position: absolute; top: 6px; bottom: 6px; left: 0; width: 2px; border-radius: 0; content: "";
   background: linear-gradient(color-mix(in srgb, var(--primary-action) 70%, transparent), color-mix(in srgb, var(--primary-action) 15%, transparent)); }
@@ -500,34 +469,11 @@
 .live-turn-status + .streaming-reply, .live-turn > .message-author + .streaming-reply { margin-top: 0; }
 @media (prefers-reduced-motion: reduce) { .live-turn-status .assembling-j-block, .live-turn-tools > li { animation: none; } }
 :root[data-motion="reduced"] :is(.live-turn-status .assembling-j-block, .live-turn-tools > li) { animation: none; }
-/* Assembling J v2 (Dan, 7 October): one 2.4 s loop. The blocks scatter and snap together, rest a moment, then the
-   whole J spins round once. Finished tools show a round tick or cross instead of the J. */
-:is(.tool-chip[data-state="running"], .live-turn-status) .assembling-j-block {
-  animation: j-assemble-cycle 2.4s cubic-bezier(.5, 0, .3, 1) infinite; animation-delay: calc(var(--i) * 22ms);
-}
-:is(.tool-chip[data-state="running"], .live-turn-status) .assembling-j-body {
-  transform-box: fill-box; transform-origin: center; animation: j-spin 2.4s cubic-bezier(.45, 0, .25, 1) infinite;
-}
-@keyframes j-assemble-cycle {
-  0%, 6% { transform: none; opacity: 1; }
-  24% { transform: translate(var(--dx), var(--dy)) scale(.5) rotate(45deg); opacity: .35; }
-  42% { transform: translate(calc(var(--dx) * -.08), calc(var(--dy) * -.08)) scale(1.12); opacity: 1; }
-  50%, 100% { transform: none; opacity: 1; }
-}
-@keyframes j-spin {
-  0%, 60% { transform: scaleX(1); }
-  70% { transform: scaleX(0.05); }
-  80% { transform: scaleX(-1); }
-  90% { transform: scaleX(0.05); }
-  100% { transform: scaleX(1); }
-}
 .tool-chip-mark { width: 15px; height: 15px; flex: 0 0 auto; }
 .tool-chip-mark path { fill: none; stroke: var(--tone); stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .tool-chip-mark[data-state="ok"] { --tone: var(--success); }
 .tool-chip-mark:is([data-state="error"], [data-state="refused"]) { --tone: var(--error); }
 .tool-chip:has(.tool-chip-mark) { padding-left: var(--space-2); }
-@media (prefers-reduced-motion: reduce) { :is(.tool-chip, .live-turn-status) :is(.assembling-j-block, .assembling-j-body) { animation: none; } }
-:root[data-motion="reduced"] :is(.tool-chip, .live-turn-status) :is(.assembling-j-block, .assembling-j-body) { animation: none; }
 /* Rotating first-person phrases beside the working core; each new phrase rises in softly. */
 .live-phrase { display: inline-block; animation: live-phrase-in 420ms var(--ease-enter); }
 @keyframes live-phrase-in { from { opacity: 0; transform: translateY(4px); filter: blur(2px); } }
@@ -556,15 +502,6 @@
   -webkit-backdrop-filter: blur(var(--readability-glass-blur));
   box-shadow: none;
 }
-.conversation-message[data-speaker="dan"] {
-  border-color: color-mix(in srgb, var(--glass-glow-warm) 38%, transparent);
-  background-image: linear-gradient(160deg, color-mix(in srgb, var(--glass-glow-warm) 7%, transparent), transparent 70%);
-}
-.conversation-message[data-speaker="jarvis"] {
-  border-color: color-mix(in srgb, var(--secondary-accent) 18%, transparent);
-  background-image: linear-gradient(160deg, color-mix(in srgb, var(--glass-rim-light) 5%, transparent), transparent 60%);
-}
-.conversation-message.live-turn { border-style: dashed; border-color: color-mix(in srgb, var(--glass-edge-cool) 22%, transparent); }
 .conversation-message:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
 /* Jump to latest (Dan, 7 October): a compact glass pill like the tabs and job tabs, gliding up from the bottom edge. */
 .conversation-latest {

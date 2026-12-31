@@ -141,7 +141,6 @@ public sealed class WindowsCommandExecutor : IWindowCaptureProvider
         var app = ProcessName(handle) switch
         {
             "code" => "vscode",
-            "explorer" => "explorer",
             var name => name,
         };
         return new WindowCaptureFrame(

@@ -13,6 +13,7 @@ export interface HealthSectionProps {
   period: HealthPeriod;
   onPeriodChange: (period: HealthPeriod) => void;
   refreshVersion: number;
+  accountKey?: string | undefined;
 }
 
 export interface HealthSectionDefinition {

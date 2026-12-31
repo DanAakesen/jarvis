@@ -33,15 +33,30 @@ describe('structured log export', () => {
     expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
     expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toContain('private');
   });
-  it('exports only the closed source, reason and bounded counters of a Mail detail read', () => {
+  it('exports only the failed format and reason of a refused draft', () => {
+    const records: string[] = [];
+    const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
+    const sink = { ...sdk, trackTrace: vi.fn() };
+    const logger = createLogger({logLevel:'info'},sink,output);
+    const expected = {gap:'alternative',parts:['html:too_large','text:unsupported_encoding']};
+    const privateFields = {draftId:'private',accountId:'private',subject:'private',to:'private',err:'private'};
+    logger.warn({...privateFields,...expected},'mail.draft_unreadable');
+    logger.warn({gap:'private',parts:['text:private','private:incomplete','friend@example.org',{text:'private'}]},'mail.draft_unreadable');
+    logger.warn({parts:'private'},'mail.draft_unreadable');
+    expect(JSON.parse(records[0]!)).toEqual({...expected,msg:'mail.draft_unreadable',service:'jarvis-backend',time:expect.any(Number),level:40});
+    expect(JSON.parse(records[1]!)).toEqual({parts:[],msg:'mail.draft_unreadable',service:'jarvis-backend',time:expect.any(Number),level:40});
+    expect(records.join('') + JSON.stringify(sink.trackTrace.mock.calls)).not.toMatch(/private|example\.org/u);
+    expect(sink.trackTrace.mock.calls[0]![0].properties).toEqual({service:'jarvis-backend',...expected});
+  });
+  it.each(['mail.detail','mail.presentation'])('exports only the closed source, reason and bounded counters of a %s read', msg => {
     const records: string[] = [];
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const logger = createLogger({logLevel:'info'},{ ...sdk, trackTrace: vi.fn() },output);
     const expected = {reason:'throttled',source:'shared',durationMs:120,calls:3,units:122,budget:false};
-    logger.info({...expected,accountId:'private',threadId:'private',messageId:'private',subject:'private',rows:7},'mail.detail');
-    logger.info({reason:'private',source:'private',units:1e6,calls:-1,budget:'yes',durationMs:600001},'mail.detail');
-    expect(JSON.parse(records[0]!)).toEqual({...expected,msg:'mail.detail',service:'jarvis-backend',time:expect.any(Number),level:30});
-    expect(JSON.parse(records[1]!)).toEqual({msg:'mail.detail',service:'jarvis-backend',time:expect.any(Number),level:30});
+    logger.info({...expected,accountId:'private',threadId:'private',messageId:'private',subject:'private',rows:7},msg);
+    logger.info({reason:'private',source:'private',units:1e6,calls:-1,budget:'yes',durationMs:600001},msg);
+    expect(JSON.parse(records[0]!)).toEqual({...expected,msg,service:'jarvis-backend',time:expect.any(Number),level:30});
+    expect(JSON.parse(records[1]!)).toEqual({msg,service:'jarvis-backend',time:expect.any(Number),level:30});
   });
   it('exports only allowlisted Watch transcription stages and timings', () => {
     const records: string[] = [];
@@ -1898,7 +1913,7 @@ describe('structured log export', () => {
     const output = new Writable({ write(chunk: Buffer, _encoding, done) { records.push(chunk.toString()); done(); } });
     const sink = { ...sdk, trackTrace: vi.fn() };
     const logger = createLogger({ logLevel: 'info' }, sink, output);
-    const step = { step: 4, action: 'type', outcome: 'completed' };
+    const step = { step: 4, action: 'blocked', outcome: 'refused', reason: 'name_missing' };
     logger.info({
       ...step,
       goal: 'goal-secret',
@@ -1906,10 +1921,11 @@ describe('structured log export', () => {
       text: 'typed-secret',
       screenshot: 'image-secret',
     }, 'pc_act.step');
-    logger.info({ step: 21, action: 'unknown-secret', outcome: 'unknown-secret' }, 'pc_act.step');
+    logger.info({ step: 21, action: 'unknown-secret', outcome: 'unknown-secret', reason: 'unknown-secret' }, 'pc_act.step');
 
     expect(JSON.parse(records[0]!)).toMatchObject({ ...step, msg: 'pc_act.step' });
     expect(JSON.parse(records[1]!)).toMatchObject({ msg: 'pc_act.step' });
+    expect(JSON.parse(records[1]!)).not.toHaveProperty('reason');
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
       message: 'pc_act.step', properties: { service: 'jarvis-backend', ...step },
     }));

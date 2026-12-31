@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcNotOriginComputer, pcReport, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, pcWords, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -777,12 +777,23 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // unless another outcome also needs to reach Dan.
       const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown &&
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
+      // Chrome's account stands beside PI's words only for what else was actually produced. Receipts do not show that: they
+      // include reads and attempts that failed.
+      const chromeKept = pcTurn.chrome !== undefined &&
+        (pcTurn.elsewhere === true || Boolean(result.retainedResult) || result.itemizedBooking === true);
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
-          ok: false, message: pcReport(pcTurn, pcTurn.refusal), doNotRetry: true,
-          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: pcTurn.opened?.length ? 'partial' : 'refused' } : {}),
+          ok: false,
+          message: [chromeKept ? result.reply : undefined, pcWords(pcTurn)].filter(Boolean).join('\n\n'),
+          doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer
+            ? { status: chromeKept || pcTurn.opened?.length || pcTurn.chrome?.clicked ? 'partial' : 'refused' } : {}),
         });
-      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcReport(pcTurn, pcTurn.unverifiedResult) : result.reply;
+      // Otherwise the PC's account replaces PI's words when something is unproven or Chrome alone was worked in.
+      const account = (pcTurn.chrome ? !result.visualShown : usePcReceipt && pcTurn.unverifiedResult !== undefined)
+        ? pcWords(pcTurn) : undefined;
+      const answer = account === undefined ? result.reply
+        : chromeKept ? [result.reply, account].filter(Boolean).join('\n\n') : account;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({

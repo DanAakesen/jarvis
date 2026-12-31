@@ -43,3 +43,12 @@ test('Home briefing v1 shared wire examples', () => {
   assert.equal(contracts.homeBriefingRefSchema.safeParse(item).success, false);
   assert.equal(contracts.homeBriefingSchema.safeParse({ ...current, items: [item, item] }).success, false);
 });
+
+test('only the negotiated Home read carries seen, and an older answer without it stays valid', () => {
+  const read = { ...current, items: [{ ...item, seen: true }] };
+  contracts.homeBriefingWithSeenSchema.parse(read);
+  contracts.homeBriefingWithSeenSchema.parse(current);
+  assert.equal(contracts.homeBriefingSchema.safeParse(read).success, false);
+  assert.equal(contracts.homeBriefingConflictSchema.safeParse({ error: 'stale_briefing', current: read }).success, false);
+  assert.equal(contracts.homeBriefingWithSeenSchema.safeParse({ ...current, items: [{ ...item, seen: 'true' }] }).success, false);
+});

@@ -455,9 +455,6 @@ export function createBrainTools(options: {
           // The same tuple cited twice (by the model, then by the server for the waking event) is stored once.
           other.source === entry.source && other.ref === entry.ref && other.identity === entry.identity &&
           other.verifiedAt === entry.verifiedAt && other.observedAt === entry.observedAt) === index);
-        if (canonicalEvidence.length === 0) {
-          return refuse('no_evidence', `A proactive message needs exact evidence: cite the waking event in eventIds, or a tuple copied from a read result. ${correctAndRetry}`);
-        }
         const extraWatchSources: SourceId[] = [];
         for (const event of brain.watchChanges ?? []) {
           const citedEntry = canonicalEvidence.find(e => e.origin === 'event' && e.ref === event.id);
@@ -768,7 +765,7 @@ export function createBrainTools(options: {
   tools.push({
     name: 'stage_home_briefing',
     sensitive: true,
-    description: 'Stage a complete Windows Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
+    description: 'Stage a complete Home briefing only when invited by this wake. Cite every supporting current situation ref id, primary first. Use UTC Z expiry within 24 hours. An empty array clears the feed. No messages or actions.',
     execution: { defaultEffect: 'action' },
     inputSchema: { type: 'object', properties: schema.properties, required: ['items'], additionalProperties: false },
     execute: async (input, request) => {

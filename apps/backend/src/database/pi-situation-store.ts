@@ -12,15 +12,19 @@ import {
   piSituationHash,
   projectSourceObservations,
   sanitizeLegacyPiSituationState,
+  situationMark,
+  type SituationMark,
   sourceRefsFor,
   staleReasonsFor,
   PiSituationError,
   type PiActivationType,
   type PiSituationRecord,
+  type PiSituationRefKey,
   type PiSituationStore,
   type PiSituationAuthorityRef,
   type PiSituationSourceObservation,
 } from '../pi/situation.js';
+import type { SourceId } from '../proactive/types.js';
 
 interface SituationRow {
   owner_object_id: string;
@@ -83,6 +87,16 @@ function safeAuthorityRefs(
     .map((ref) => structuredClone(ref));
 }
 
+/** The refs of a stored state, to name their receipts. A state that cannot be read is rejected by `decodeRow` afterwards. */
+function storedRefs(row: SituationRow): readonly PiSituationRefKey[] {
+  try {
+    const refs: unknown = (JSON.parse(row.state_json) as { refs?: unknown } | null)?.refs;
+    return Array.isArray(refs) ? refs.filter((ref): ref is PiSituationRefKey => typeof ref === 'object' && ref !== null) : [];
+  } catch {
+    return [];
+  }
+}
+
 function authorityKey(
   ref: Pick<PiSituationAuthorityRef, 'source' | 'id' | 'verifiedAt' | 'materialHash'>,
 ): string {
@@ -138,37 +152,121 @@ async function query<T>(request: sql.Request, statement: string, signal: AbortSi
   finally { signal.removeEventListener('abort', cancel); }
 }
 
+const authorityColumns = `authority.receipt_id, authority.source_id, authority.ref_id,
+    authority.provider_identity,
+    authority.label, authority.evidence_scope, authority.mail_subject_fingerprint, authority.observed_at, authority.expires_at, authority.material_hash,
+    authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason`;
+// Receipts are never removed, so no load may grow with them: each seeks by ref, and the forced join order keeps that
+// plan whatever the table's size or statistics. A view needs the active receipt of each ref in the state (at most 48).
+const viewAuthoritySelect = `SELECT ${authorityColumns}
+  FROM (SELECT JSON_VALUE(item.[value], '$.source') COLLATE Latin1_General_100_BIN2 AS source_id,
+      JSON_VALUE(item.[value], '$.id') COLLATE Latin1_General_100_BIN2 AS ref_id
+    FROM dbo.pi_situational_state AS current_state CROSS APPLY OPENJSON(current_state.state_json, '$.refs') AS item
+    WHERE current_state.owner_object_id = @owner) AS wanted
+  INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
+    ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id AND authority.ref_id = wanted.ref_id
+      AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL`;
+
+/**
+ * Appended to another owner-scoped read (`@owner`), these statements return what `situationMarkFromRows` needs in the
+ * same round trip, so a reader learns whether its view is still current without another one.
+ */
+export const situationMarkSelect = `
+  SELECT paused, monthly_budget_dkk, background_turns_per_day, daily_outreach_limit, daily_x_watch_checks_limit,
+    sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
+  FROM dbo.proactive_settings WHERE owner_object_id = @owner;
+  SELECT source_id, state, observed_at, verified_at, invalidated_at
+  FROM dbo.proactive_source_status WHERE owner_object_id = @owner;
+  SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id = @owner;
+  ${viewAuthoritySelect};`;
+
+export function situationMarkFromRows([settings, statuses, state, authority]: readonly unknown[][]): SituationMark {
+  const row = (settings as ProactiveSettingsRow[])[0];
+  const stored = (state as { state_json: string }[])[0];
+  const time = (value: Date | string | null) => value === null ? null : date(value).toISOString();
+  try {
+    return situationMark(
+      proactiveSettingsRevision(row ? proactiveSettingsFromRow(row) : defaultProactiveSettings()),
+      (statuses as { source_id: SourceId; state: 'ok' | 'unavailable' | 'stale'; observed_at: Date | string | null;
+        verified_at: Date | string; invalidated_at: Date | string | null }[]).map((status) => ({
+        id: status.source_id, state: status.state, observedAt: time(status.observed_at),
+        verifiedAt: date(status.verified_at).toISOString(), invalidatedAt: time(status.invalidated_at),
+      })),
+      stored ? {
+        state: sanitizeLegacyPiSituationState(JSON.parse(stored.state_json)).state,
+        authoritativeRefs: safeAuthorityRefs((authority as AuthorityRow[]).map(authorityRef)),
+      } : null,
+    );
+  } catch {
+    // Matches no view, and the view read that follows reports what is wrong.
+    return { settings: '', refs: {} };
+  }
+}
+
 /** Bounded, owner-scoped situational state. The row is revision checked; provider conversation state is never used. */
 export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationStore {
   const select = `SELECT owner_object_id, schema_version, revision, state_json, content_hash,
     last_activation_id, last_activation_type, last_activation_source, last_activation_at,
     as_of_at, updated_at FROM dbo.pi_situational_state`;
-  const authoritySelect = `SELECT authority.receipt_id, authority.source_id, authority.ref_id,
-      authority.provider_identity,
-      authority.label, authority.evidence_scope, authority.mail_subject_fingerprint, authority.observed_at, authority.expires_at, authority.material_hash,
-      authority.verified_at, authority.activated_at, authority.invalidated_at, authority.stale_reason
-    FROM dbo.pi_situation_ref_authority AS authority WITH (UPDLOCK, HOLDLOCK)
-    WHERE authority.owner_object_id = @owner`;
+  // Writers can use a ref's active receipt, the exact generation it names (even once superseded) and one unused lookup of
+  // the same material. Other pending generations are never loaded, however many there are. One activated receipt of an
+  // observed source shows it was seen before; the oldest come first, so unused lookups are not walked.
+  const authoritySelect = (lock: string) => {
+    const wanted = `FROM OPENJSON(@refs) WITH (source_id nvarchar(16) '$.source', ref_id nvarchar(120) '$.id',
+        verified_at datetime2(7) '$.verifiedAt', material_hash char(64) '$.materialHash') AS wanted`;
+    const named = `authority.owner_object_id = @owner AND authority.source_id = wanted.source_id COLLATE Latin1_General_100_BIN2
+          AND authority.ref_id = wanted.ref_id COLLATE Latin1_General_100_BIN2`;
+    const of = (hints: string) => `SELECT ${authorityColumns}
+      ${wanted}
+      INNER LOOP JOIN dbo.pi_situation_ref_authority AS authority WITH (${hints}, ${lock}) ON ${named}`;
+    return `SELECT * FROM (SELECT TOP (1) ${authorityColumns}
+        FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, ${lock})
+        WHERE authority.owner_object_id = @owner AND authority.source_id = @observed
+          AND authority.activated_at IS NOT NULL
+        ORDER BY authority.verified_at) AS earlier
+      UNION ALL ${of('FORCESEEK, INDEX(UX_pi_situation_ref_authority_active)')}
+        AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL
+      UNION ALL SELECT lookup.* ${wanted}
+      CROSS APPLY (SELECT TOP (1) ${authorityColumns}
+        FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_pending), ${lock})
+        WHERE ${named} AND authority.material_hash = wanted.material_hash COLLATE Latin1_General_100_BIN2
+          AND authority.activated_at IS NULL AND authority.invalidated_at IS NULL) AS lookup
+      UNION ALL ${of('FORCESEEK(IX_pi_situation_ref_authority_owner_source(owner_object_id, source_id, verified_at))')}
+        AND authority.verified_at >= wanted.verified_at AND authority.verified_at < DATEADD(millisecond, 1, wanted.verified_at)
+        AND (authority.material_hash = wanted.material_hash COLLATE Latin1_General_100_BIN2
+          OR authority.material_hash IS NULL AND wanted.material_hash IS NULL)`;
+  };
+  const lockedSelect = authoritySelect('UPDLOCK, HOLDLOCK');
+  // Outside a transaction nothing is held for a later write, which re-reads under locks.
+  const plannedSelect = authoritySelect('READCOMMITTEDLOCK');
+  const wantedRefs = (request: sql.Request, owner: string, refs: readonly PiSituationRefKey[], observed?: SourceId) => request
+    .input('owner', sql.UniqueIdentifier, owner)
+    .input('refs', sql.NVarChar(sql.MAX), JSON.stringify(refs.map(({ source, id, verifiedAt, materialHash }) =>
+      ({ source, id, verifiedAt, materialHash }))))
+    .input('observed', sql.NVarChar(16), observed ?? null);
+  const receipts = (rows: readonly AuthorityRow[]) => safeAuthorityRefs([...new Map(rows.map(row => [row.receipt_id, row])).values()]
+    // A superseded copy of a generation goes first, so matching by generation ends on the one still standing.
+    .sort((a, b) => Number(!a.invalidated_at) - Number(!b.invalidated_at))
+    .map(authorityRef));
 
   return {
     atomicObservations: true,
-    async read(owner, signal) {
-      const { recordset } = await query<SituationRow>(
+    async read(owner, signal, options) {
+      // A view reads its receipts with the state in one round trip and without update locks, so it never queues behind a commit.
+      const view = options?.view === true;
+      const result = await query<SituationRow>(
         databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
-        `${select} WHERE owner_object_id=@owner;`,
+        view ? `${select} WHERE owner_object_id=@owner; ${viewAuthoritySelect};` : `${select} WHERE owner_object_id=@owner;`,
         signal,
       );
-      const row = recordset[0];
+      const row = result.recordset[0];
       if (!row) return null;
-      const initialAuthority = await query<AuthorityRow>(
-        databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
-        `${authoritySelect};`,
+      const authority = view ? (result.recordsets as unknown as sql.IRecordSet<AuthorityRow>[])[1]! : (await query<AuthorityRow>(
+        wantedRefs(databaseReadRequest(pool), owner, [...storedRefs(row), ...options?.refs ?? []], options?.observed),
+        `${plannedSelect};`,
         signal,
-      );
-      const decoded = decodeRow(
-        row,
-        safeAuthorityRefs(initialAuthority.recordset.map(authorityRef)),
-      );
+      )).recordset;
+      const decoded = decodeRow(row, receipts(authority));
       if (!decoded.changed) return decoded.record;
 
       signal.throwIfAborted();
@@ -189,13 +287,10 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           await transaction.commit();
           return null;
         }
-        const lockedAuthority = await new sql.Request(transaction)
-          .input('owner', sql.UniqueIdentifier, owner)
-          .query<AuthorityRow>(authoritySelect);
-        const safe = decodeRow(
-          current,
-          safeAuthorityRefs(lockedAuthority.recordset.map(authorityRef)),
-        );
+        const lockedRefs = storedRefs(current);
+        const lockedAuthority = receipts((await wantedRefs(new sql.Request(transaction), owner, lockedRefs)
+          .query<AuthorityRow>(lockedSelect)).recordset);
+        const safe = decodeRow(current, lockedAuthority);
         const safeHash = piSituationHash(safe.record.state);
         if (!safe.changed) {
           await transaction.commit();
@@ -231,10 +326,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
         if (!migratedRow) {
           throw new PiSituationError('conflict', 'Situational state changed during credential migration.');
         }
-        const migratedRecord = decodeRow(
-          migratedRow,
-          safeAuthorityRefs(lockedAuthority.recordset.map(authorityRef)),
-        );
+        const migratedRecord = decodeRow(migratedRow, lockedAuthority);
         await transaction.commit();
         return migratedRecord.record;
       } catch (error) {
@@ -258,14 +350,10 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           `${select} WITH (UPDLOCK, HOLDLOCK) WHERE owner_object_id=@owner;`,
         );
         if (current.recordset[0]) {
-          const existingAuthority = await new sql.Request(transaction)
-            .input('owner', sql.UniqueIdentifier, owner)
-            .query<AuthorityRow>(authoritySelect);
+          const existingAuthority = await wantedRefs(new sql.Request(transaction), owner, storedRefs(current.recordset[0]))
+            .query<AuthorityRow>(lockedSelect);
           await transaction.commit();
-          return decodeRow(
-            current.recordset[0],
-            safeAuthorityRefs(existingAuthority.recordset.map(authorityRef)),
-          ).record;
+          return decodeRow(current.recordset[0], receipts(existingAuthority.recordset)).record;
         }
         const hash = piSituationHash(state);
         activeRequest = new sql.Request(transaction)
@@ -333,11 +421,13 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
             row !== undefined && row.content_hash.trim() !== input.expectedHash) {
           throw new PiSituationError('conflict', 'Situational state changed. Read the current revision before committing.');
         }
-        activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, input.owner);
-        const storedAuthority = await activeRequest.query<AuthorityRow>(authoritySelect);
-        const existingAuthority = safeAuthorityRefs(
-          storedAuthority.recordset.map(authorityRef),
-        );
+        // Only the committed state's refs and the new observations are matched against receipts below.
+        const touched = [...input.state.refs, ...input.authoritativeRefs];
+        const loadTouched = async () => {
+          activeRequest = wantedRefs(new sql.Request(transaction), input.owner, touched);
+          return receipts((await activeRequest.query<AuthorityRow>(lockedSelect)).recordset);
+        };
+        const existingAuthority = await loadTouched();
         const existingByGeneration = new Map(existingAuthority.map((ref) =>
           [authorityKey(ref), ref] as const));
         const sourceInvalidations = await new sql.Request(transaction)
@@ -496,7 +586,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
                   AND invalidated_at IS NULL;`);
             continue;
           }
-          await activeRequest.query(`MERGE dbo.pi_situation_ref_authority WITH (HOLDLOCK) AS target
+          await activeRequest.query(`MERGE dbo.pi_situation_ref_authority WITH (HOLDLOCK, INDEX(UX_pi_situation_ref_authority_active)) AS target
             USING (SELECT @owner AS owner_object_id,
               @source COLLATE Latin1_General_100_BIN2 AS source_id,
               @ref COLLATE Latin1_General_100_BIN2 AS ref_id) AS source
@@ -531,11 +621,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
                 AND activated_at IS NULL
                 AND invalidated_at IS NULL;`);
         }
-        activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, input.owner);
-        const refreshedAuthority = await activeRequest.query<AuthorityRow>(authoritySelect);
-        let authoritativeRefs = safeAuthorityRefs(
-          refreshedAuthority.recordset.map(authorityRef),
-        );
+        let authoritativeRefs = await loadTouched();
         const authority = new Map(authoritativeRefs.map((ref) =>
           [authorityKey(ref), ref] as const));
         let state = canonicalizePiSituationState(
@@ -581,12 +667,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
             );
           }
         }
-        const activatedAuthority = await new sql.Request(transaction)
-          .input('owner', sql.UniqueIdentifier, input.owner)
-          .query<AuthorityRow>(authoritySelect);
-        authoritativeRefs = safeAuthorityRefs(
-          activatedAuthority.recordset.map(authorityRef),
-        );
+        authoritativeRefs = await loadTouched();
         const observations = new Map<string, {
           source: PiSituationSourceObservation['source'];
           state: PiSituationSourceObservation['state'];
@@ -661,13 +742,14 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               .input('invalidatedAt', sql.DateTime2, new Date(observation.verifiedAt))
               .input('staleReason', sql.NVarChar(160),
                 effective.reason ?? 'source_unavailable');
-            await activeRequest.query(`UPDATE dbo.pi_situation_ref_authority
+            await activeRequest.query(`UPDATE authority
               SET invalidated_at = @invalidatedAt,
                 stale_reason = @staleReason
-              WHERE owner_object_id = @owner
-                AND source_id = @source
-                AND activated_at IS NOT NULL
-                AND invalidated_at IS NULL;`);
+              FROM dbo.pi_situation_ref_authority AS authority WITH (FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
+              WHERE authority.owner_object_id = @owner
+                AND authority.source_id = @source
+                AND authority.activated_at IS NOT NULL
+                AND authority.invalidated_at IS NULL;`);
           }
           activeRequest = new sql.Request(transaction)
             .input('owner', sql.UniqueIdentifier, input.owner)
@@ -749,11 +831,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
         await activeRequest.query(`INSERT dbo.pi_situation_outbox (
             owner_object_id, situation_revision, actions_json, created_at
           ) VALUES (@owner, @revision, @actions, @createdAt);`);
-        activeRequest = new sql.Request(transaction).input('owner', sql.UniqueIdentifier, input.owner);
-        const finalAuthority = await activeRequest.query<AuthorityRow>(authoritySelect);
-        authoritativeRefs = safeAuthorityRefs(
-          finalAuthority.recordset.map(authorityRef),
-        );
+        authoritativeRefs = await loadTouched();
         activeRequest = undefined;
         await transaction.commit();
         return {
@@ -846,12 +924,10 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
           verified_at: Date | string;
         }>(`
           SELECT provider_identity, material_hash, verified_at
-          FROM dbo.pi_situation_ref_authority WITH (UPDLOCK, HOLDLOCK)
+          FROM dbo.pi_situation_ref_authority WITH (UPDLOCK, HOLDLOCK, FORCESEEK, INDEX(UX_pi_situation_ref_authority_active))
           WHERE owner_object_id = @owner
-            AND source_id COLLATE Latin1_General_100_BIN2 =
-              @source COLLATE Latin1_General_100_BIN2
-            AND ref_id COLLATE Latin1_General_100_BIN2 =
-              @ref COLLATE Latin1_General_100_BIN2
+            AND source_id = @source COLLATE Latin1_General_100_BIN2
+            AND ref_id = @ref COLLATE Latin1_General_100_BIN2
             AND activated_at IS NOT NULL
             AND invalidated_at IS NULL;`);
         const active = existingAuthority.recordset[0];

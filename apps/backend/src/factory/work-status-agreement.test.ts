@@ -157,12 +157,15 @@ function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
 
 function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
   diagnostics: Pick<SystemHealthDiagnostics, 'recordWork'> = { recordWork: () => undefined }, world: World = {}) {
-  const state = world.pull?.state ?? 'merged';
-  const pull: WorkPullRequest = {
-    number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
-    mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
-    ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
-    ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
+  // Read when asked, so a pull request a test opens or merges later reads the way its board shows it.
+  const pull = (): WorkPullRequest => {
+    const state = world.pull?.state ?? 'merged';
+    return {
+      number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
+      mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+      ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
+      ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
+    };
   };
   return {
     projectStore: { list: async () => [{ id: '1', name: 'Jarvis', repo: 'acme/app', active: true, default_branch: 'main' }] },
@@ -179,7 +182,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
       issuePullRequests: async () => world.pull === null ? [] : [77],
       readPullRequest: async () => {
         if (world.unreadable) throw new Error('GitHub cannot be reached');
-        return pull;
+        return pull();
       },
       readDeployNeed: async () => world.deployNeed ?? 'not_needed',
       readBlockedBy: async () => world.blockedBy ?? [],
@@ -265,7 +268,6 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     expect(item.tone === 'done').toBe(status.verdict === 'delivered');
     expect(item.tone).not.toBe('needs_dan');
     expect(item.action).toBeNull();
-    expect(status.verdict).not.toBe('needs_attention');
 
     const english = workStatusReadout(status, {}, 'en') as string;
     const danish = workStatusReadout(status, {}, 'da') as string;
@@ -491,6 +493,13 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Deferred', boardNeedsDan: 1,
         en: ['Status for Jarvis: waiting.', 'It is deferred.'],
         da: ['Status for Jarvis: venter.', 'Sagen er udskudt.'],
+      },
+      {
+        name: 'a delivered change that failed his test',
+        world: { issue: { state: 'open', labels: ['test-failed'] }, tasks: [task({ state: 'Done', activity: 'Done', pullRequest: { ...pullRecord, state: 'merged' } })] },
+        verdict: 'waiting', tone: 'queued', health: 'degraded', headline: 'Failed your test',
+        en: ['Status for Jarvis: waiting.', 'Your test of it failed.'],
+        da: ['Status for Jarvis: venter.', 'Din test af den fejlede.'],
       },
       {
         name: 'delivery evidence that cannot be read',

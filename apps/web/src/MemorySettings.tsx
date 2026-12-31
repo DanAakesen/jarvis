@@ -91,14 +91,31 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Load<MemoryDetail> | null>(null);
   const [draft, setDraft] = useState('');
-  const [busy, setBusy] = useState<'' | 'saving' | 'forgetting'>('');
+  const [busy, setBusy] = useState<ReadonlyMap<string, 'saving' | 'forgetting'>>(() => new Map());
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const [reload, setReload] = useState(0);
+  const [detailRead, setDetailRead] = useState(0);
   const [loadingMore, setLoadingMore] = useState(false);
   const listGeneration = useRef(0);
   const lastMemoryWrite = useRef<string | null>(null);
+  // Which memory the pane shows now, so a late reply is never applied to another one.
+  const shownId = useRef<string | null>(null);
+  const reading = useRef(false);
   const { latestActivity } = useJarvisActivity();
+
+  const select = useCallback((id: string | null) => {
+    shownId.current = id;
+    reading.current = id !== null;
+    setSelectedId(id);
+  }, []);
+  const markBusy = (id: string, kind: 'saving' | 'forgetting' | null) => setBusy((current) => {
+    const next = new Map(current);
+    if (kind) next.set(id, kind); else next.delete(id);
+    return next;
+  });
+  /** Names the memory a late reply belongs to when the pane has moved on. */
+  const about = (memory: MemoryDetail) => shownId.current === memory.id ? '' : ` It was for “${memory.text.slice(0, 60)}”.`;
 
   const call = useCallback(async (path: string, init?: { method: 'PATCH' | 'DELETE'; body?: unknown }) => {
     if (!backendUrl) throw new Unavailable();
@@ -171,10 +188,10 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
   useEffect(() => {
     if (!memoryWrite || lastMemoryWrite.current === memoryWrite) return;
     lastMemoryWrite.current = memoryWrite;
-    setSelectedId(null);
+    select(null);
     setDetail(null);
     setReload((value) => value + 1);
-  }, [memoryWrite]);
+  }, [memoryWrite, select]);
 
   useEffect(() => {
     let active = true;
@@ -183,13 +200,16 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
       if (!response.ok) throw new Error('This memory could not be opened.');
       const value = readDetail(await response.json());
       if (!active) return;
+      reading.current = false;
       setDetail({ status: 'ready', value });
       setDraft(value.text);
     }).catch((reason: unknown) => {
-      if (active) setDetail({ status: 'error', message: reason instanceof Error ? reason.message : 'This memory could not be opened.' });
+      if (!active) return;
+      reading.current = false;
+      setDetail({ status: 'error', message: reason instanceof Error ? reason.message : 'This memory could not be opened.' });
     });
     return () => { active = false; };
-  }, [call, selectedId]);
+  }, [call, selectedId, detailRead]);
 
   // Opening an entry resets its pane here rather than in the fetch effect, so the effect only synchronises with the API.
   const openMemory = (id: string) => {
@@ -197,64 +217,77 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
     setDetail({ status: 'loading' });
     setNotice('');
     setError('');
-    setSelectedId(id);
+    select(id);
   };
   const current = detail?.status === 'ready' ? detail.value : null;
   const draftLimit = maxDurableText;
   const redacted = current?.text === '[redacted]';
+  const working = current ? busy.get(current.id) : undefined;
 
   async function saveCorrection() {
-    if (!current || busy || draft.trim() === current.text.trim() || !draft.trim() || draft.length > draftLimit) return;
-    setBusy('saving');
+    if (!current || working || draft.trim() === current.text.trim() || !draft.trim() || draft.length > draftLimit) return;
+    const { id, text: original } = current;
+    const corrected = draft.trim();
+    markBusy(id, 'saving');
     setNotice('');
     setError('');
     try {
-      const response = await call(`/memory/${encodeURIComponent(current.id)}`, { method: 'PATCH', body: { text: draft.trim() } });
+      const response = await call(`/memory/${encodeURIComponent(id)}`, { method: 'PATCH', body: { text: corrected } });
       if (!response.ok) throw new Error(await errorMessage(response, 'The correction could not be saved.'));
       const body = record(await response.json().catch(() => null));
-      const value = { ...current, text: draft.trim(), updatedAt: date(record(body?.item)?.updatedAt) ?? current.updatedAt };
-      setDetail({ status: 'ready', value });
+      const updatedAt = date(record(body?.item)?.updatedAt) ?? current.updatedAt;
+      setDetail((shown) => shown?.status === 'ready' && shown.value.id === id
+        ? { status: 'ready', value: { ...shown.value, text: corrected, updatedAt } }
+        : shown);
       setList((items) => items.status === 'ready'
         ? { status: 'ready', value: { ...items.value, items: items.value.items.map((item) =>
-          item.id === value.id ? { ...item, text: value.text.slice(0, 240), updatedAt: value.updatedAt } : item) } }
+          item.id === id ? { ...item, text: corrected.slice(0, 240), updatedAt } : item) } }
         : items);
       setReload((count) => count + 1);
-      setNotice('Correction saved. Jarvis uses it from the next reply.');
+      if (shownId.current === id) {
+        // Dan reopened it while saving: refresh an untouched draft, and re-read a pane still loading the older text.
+        setDraft((value) => value === original ? corrected : value);
+        if (reading.current) setDetailRead((count) => count + 1);
+        setNotice('Correction saved. Jarvis uses it from the next reply.');
+      }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The correction could not be saved. Try again.');
+      setError(`${reason instanceof Error ? reason.message : 'The correction could not be saved. Try again.'}${about(current)}`);
     } finally {
-      setBusy('');
+      markBusy(id, null);
     }
   }
 
   async function forget() {
-    if (!current || busy) return;
-    setBusy('forgetting');
+    if (!current || working) return;
+    const { id } = current;
+    markBusy(id, 'forgetting');
     setNotice('');
     setError('');
     try {
-      const response = await call(`/memory/${encodeURIComponent(current.id)}`, { method: 'DELETE' });
+      const response = await call(`/memory/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (response.status === 202) {
-        setNotice('The deletion request is pending. Refresh to check its result.');
+        setNotice(`The deletion request is pending. Refresh to check its result.${about(current)}`);
       } else if (response.status === 409) {
         throw new Error('The memory changed or could not be deleted. Refresh and try again.');
       } else if (response.status === 503) {
         throw new Error('Memory deletion is unavailable right now. Try again shortly.');
       } else if (response.ok) {
         setList((items) => items.status === 'ready'
-          ? { status: 'ready', value: { ...items.value, items: items.value.items.filter((item) => item.id !== current.id) } }
+          ? { status: 'ready', value: { ...items.value, items: items.value.items.filter((item) => item.id !== id) } }
           : items);
-        setSelectedId(null);
-        setDetail(null);
         setReload((count) => count + 1);
-        setNotice('Memory forgotten.');
+        if (shownId.current === id) {
+          select(null);
+          setDetail(null);
+          setNotice('Memory forgotten.');
+        }
       } else {
         throw new Error('Jarvis could not forget this memory. Try again.');
       }
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Jarvis could not forget this memory. Try again.');
+      setError(`${reason instanceof Error ? reason.message : 'Jarvis could not forget this memory. Try again.'}${about(current)}`);
     } finally {
-      setBusy('');
+      markBusy(id, null);
     }
   }
 
@@ -304,7 +337,7 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
                 setQuery(event.target.value);
                 setList({ status: 'loading' });
                 setLoadingMore(false);
-                setSelectedId(null);
+                select(null);
                 setDetail(null);
               }}
               onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault(); }} />
@@ -347,13 +380,13 @@ export function MemorySettings({ backendUrl, getAccessToken }: { backendUrl: str
                     {redacted && <p className="settings-explanation">Text hidden: it looks like a credential.</p>}
                     <div className="settings-field memory-text">
                       <label className="visually-hidden" htmlFor={`${ids}-text`}>Memory text</label>
-                      <textarea id={`${ids}-text`} rows={4} value={draft} disabled={busy !== '' || redacted} maxLength={draftLimit}
+                      <textarea id={`${ids}-text`} rows={4} value={draft} disabled={Boolean(working) || redacted} maxLength={draftLimit}
                         onChange={(event) => setDraft(event.target.value)} />
                     </div>
                     <div className="memory-actions">
-                      <button className="primary-button" type="button" disabled={busy !== '' || redacted || !draft.trim() || draft.trim() === current.text.trim()}
-                        onClick={() => { void saveCorrection(); }}>{busy === 'saving' ? 'Saving…' : 'Save correction'}</button>
-                      <button className="secondary-button danger-button" type="button" disabled={busy !== ''} onClick={() => { void forget(); }}>Forget</button>
+                      <button className="primary-button" type="button" disabled={Boolean(working) || redacted || !draft.trim() || draft.trim() === current.text.trim()}
+                        onClick={() => { void saveCorrection(); }}>{working === 'saving' ? 'Saving…' : 'Save correction'}</button>
+                      <button className="secondary-button danger-button" type="button" disabled={Boolean(working)} onClick={() => { void forget(); }}>Forget</button>
                       <span className="memory-item-meta">{draft.length} / 2,000</span>
                     </div>
                     {notice && <p className="settings-feedback" role="status">{notice}</p>}

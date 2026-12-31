@@ -65,7 +65,7 @@ describe('the PC tools fail cleanly when Dan’s PC is not there', () => {
   it.each(pcTools)('%s fails with a plain message when the PC answers its generic error', async (name) => {
     const done = await failing(name, 'pc-failing');
     expect(done.outcome).toBe('error');
-    expect(done.message).toMatch(/could not complete/iu);
+    expect(done.message).toMatch(name === 'pc_open' ? /may have opened the page/iu : /could not complete/iu);
   });
 
   it.each(pcTools)('%s fails with a plain message when the PC answers something unreadable', async (name) => {
@@ -185,7 +185,7 @@ describe('the PC tools turn what the PC says no to into a plain refusal', () => 
     ['pc_open', { target: 'app', value: 'Code' }, 'Open Code on my PC.', /More than one installed app matches/u],
     ['pc_open', { target: 'folder', value: 'jarvis/missing' }, 'Open the missing folder.', /was not found/u],
     ['pc_browser_snapshot', { tabId: 'tab-999' }, 'What is on tab 999?', /Chrome target cannot be verified/u],
-    ['pc_browser_act', { tabId: 'tab-101', snapshotId: '00000000-0000-4000-8000-000000000001', action: 'click', elementIndex: 0 }, 'Click the first link.', /stale/u],
+    ['pc_browser_act', { tabId: 'tab-101', snapshotId: '00000000-0000-4000-8000-000000000001', action: 'click', elementIndex: 0 }, 'Click the first link.', /page changed, or Chrome was not in front/u],
   ] as const)('%s %j', async (name, args, ownerMessage, message) => {
     const done = await asked(name, { ...args }, ownerMessage);
     expect(done.outcome).toBe('refused');

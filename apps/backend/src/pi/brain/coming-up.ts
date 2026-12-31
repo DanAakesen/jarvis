@@ -334,20 +334,21 @@ async function readComingUpCalendar(
 /**
  * The sections for the wake, in order: the calendar of the whole days and, when it has entries or the mail may add one, the
  * travel check; the mail that mentions them, and the instruction to compare them, which follows only when both were read. Without
- * the calendar the wake is told that the comparison could not be made.
+ * the calendar the wake is told that the comparison could not be made. A `readOnly` look gets no travel or comparison instruction.
  */
 export async function readComingUp(google: GoogleApiClient, now: Date, signal: AbortSignal,
-  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore, briefing?: BriefingEvidence): Promise<string[]> {
+  sources: { readonly calendar: boolean; readonly mail: boolean }, settingsStore?: SettingsStore, briefing?: BriefingEvidence,
+  readOnly = false): Promise<string[]> {
   const dates = comingUpDates(now);
   const [calendar, mail] = await Promise.all([
     sources.calendar ? calendarDiscovery.run(calendarDiscovery.getStore() ?? {}, readComingUpCalendar, google, now, dates, signal, settingsStore, briefing) : undefined,
     sources.mail ? readComingUpMail(google, dates, signal, briefing) : undefined,
   ]);
   const compare = mail?.state !== 'rows' ? []
-    : calendar?.ok ? [mailCalendarCheck]
+    : calendar?.ok ? (readOnly ? [] : [mailCalendarCheck])
       : [`The comparison with the calendar could not be made (${calendar ? 'calendar unavailable' : 'the Calendar source is off'}); do not call a commitment missing from the calendar.`];
   // The travel check follows a calendar that has entries, and any read calendar the mail comparison may add an entry to.
-  const travel = calendar?.ok && (calendar.entries || compare.length) ? [calendarTravelCheck] : [];
+  const travel = !readOnly && calendar?.ok && (calendar.entries || compare.length) ? [calendarTravelCheck] : [];
   return [calendar?.text, ...travel, mail?.text, ...compare]
     .filter((text): text is string => Boolean(text));
 }

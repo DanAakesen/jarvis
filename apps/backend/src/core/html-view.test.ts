@@ -9,6 +9,7 @@ import type { ConversationStore } from './conversation-store.js';
 import { voiceWindowTurn } from './chat-blocks.js';
 import { htmlDeliveryId, voiceWindowSourceItemId } from './html-delivery.js';
 import { createHtmlViewModule } from './html-view.js';
+import { ToolFailure, ToolRefusal } from './tool-registry.js';
 import { coreModule } from './index.js';
 import { WorkspaceCommandBroker } from './workspace-commands.js';
 
@@ -435,6 +436,36 @@ describe('exact history and live identity for an app shown in Voice', () => {
   });
 });
 
+describe('HTML link opening on the PC', () => {
+  const execute = vi.fn();
+  const app = buildApp(config, undefined, {
+    modules: [createHtmlViewModule({} as never), {
+      id: 'pc', tools: [{ name: 'pc_open', description: 'Open a link', inputSchema: { type: 'object' }, execute }],
+      registerRoutes: async () => {},
+    }],
+    auth: async () => ({ objectId: owner, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+  });
+  afterAll(async () => { await app.close(); });
+  const open = () => app.inject({ method: 'POST', url: '/factory/workspace-artifacts/html/open-url',
+    headers: { authorization: 'Bearer a.b.c' }, payload: { url: 'https://example.org/private' } });
+
+  it('distinguishes confirmed, refused and unknown outcomes without returning browser details', async () => {
+    execute.mockResolvedValueOnce({ opened: true, tab: 'tab_12' })
+      .mockRejectedValueOnce(new ToolRefusal('Refused'))
+      .mockRejectedValueOnce(new ToolFailure('https://example.org/private tab_12', { outcomeUnknown: true }))
+      .mockResolvedValueOnce({});
+    expect((await open()).json()).toEqual({ opened: true });
+    expect((await open()).json()).toEqual({ error: 'Chrome could not open the URL' });
+    for (let i = 0; i < 2; i++) {
+      const response = await open();
+      expect(response.statusCode).toBe(503);
+      expect(response.json()).toEqual({ error: 'The link may have opened. Check Chrome before repeating.', outcomeUnknown: true });
+      expect(response.headers['cache-control']).toBe('no-store');
+    }
+    expect(execute).toHaveBeenCalledTimes(4);
+  });
+});
+
 describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
   const stored = (n: number) => ({
     id: artifactId, kind: 'html' as const, title: 'Report', html: page(`revision ${n}`), sources: [], createdAt: '2026-11-18T09:30:00.000Z', pinned: false,
@@ -467,7 +498,6 @@ describe('GET /factory/workspace-artifacts/html/:artifactId', () => {
     const body = response.json() as Record<string, unknown>;
     expect(body.html).toBe(page(`revision ${expected}`));
     expect(Object.keys(body).sort()).toEqual([...legacyKeys].sort());
-    expect(Object.keys(body).every((key) => legacyKeys.includes(key))).toBe(true);
     expect(isHtmlArtifact(body)).toBe(true);
     expect(response.headers['cache-control']).toBe('private, no-store');
     expect(read).not.toHaveBeenCalled();

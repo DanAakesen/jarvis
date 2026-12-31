@@ -1,13 +1,21 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import { buildApp } from '../app.js';
+import { loadConfig } from '../config.js';
 import type { ConversationAgentChunk } from '../core/chat-agent.js';
+import { createConversationModule } from '../core/conversation.js';
+import type { ConversationMessage, ConversationStore } from '../core/conversation-store.js';
 import { defaultSettings } from '../core/settings.js';
 import { confirmToolCall } from '../core/tool-calls.js';
 import { createPiVoiceTurns, PI_VOICE_TURN_DEADLINE_MS } from '../voice/pi-voice.js';
 import { buildPiContext, buildPiContextSnapshot, buildPiEnvironment, readFusedRecallContext } from './context.js';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { PiGatewayError } from './errors.js';
-import { briefingTurn, type HomeBriefingService } from '../home/briefing.js';
+import { briefingTurn, createHomeBriefing, type BriefingStore, type HomeBriefingService } from '../home/briefing.js';
+import { registerBriefingRoutes } from '../home/briefing-routes.js';
+import { createMemoryProactiveStore } from '../proactive/store.js';
+import { createMemoryPiSituationStore, createPiSituationService } from './situation.js';
 import { personalContextNote, showMeNote } from './prompt.js';
 import { createPiGateway, createUnconfiguredPiAgent, type PiToolActivity } from './gateway.js';
 import { createOwnerGreetingContinuity } from './greeting-continuity.js';
@@ -113,6 +121,99 @@ describe('Home selection isolation', () => {
   const item = { headline: 'Private selected lead', body: 'Private background' };
   const signal = new AbortController().signal;
   const ok = () => sse(delta('Published reply'), completed(1, 0, 1));
+
+  it('gives PI the exact card Dan chose after it was read, renewed and reworded, and nothing once it changed', async () => {
+    const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
+    const ownerId = config.auth.ownerObjectId;
+    let clock = new Date('2026-11-16T10:00:00Z');
+    const now = () => clock;
+    const proactive = createMemoryProactiveStore(ownerId, now);
+    const situation = createPiSituationService({ owner: ownerId, proactive, now, store: createMemoryPiSituationStore(), sources: [] });
+    const observe = async (dinner = 'Dinner starts at 18') => {
+      const observedAt = now().toISOString();
+      await situation.observe('calendar', { source: 'calendar', state: 'ok', reason: null, observedAt,
+        facts: ['Walk starts at 14', dinner].map((text, n) => (
+          { ref: 'event:' + n, kind: 'event' as const, text, label: 'Plan', observedAt })) }, signal);
+    };
+    await observe();
+    let row: { revision: string; state: Parameters<BriefingStore['save']>[1] } | null = null;
+    const service = createHomeBriefing({
+      store: {
+        read: async () => row && { ...structuredClone(row), mark: (await situation.read(AbortSignal.timeout(5_000))).mark },
+        async save(expected, state) {
+          if ((row?.revision ?? null) !== expected) return false;
+          row = { revision: randomUUID(), state: structuredClone(state) };
+          return true;
+        },
+      },
+      situation, settings: () => proactive.settings.read(), instruction: async () => '', budget: async () => 'ok', now,
+    });
+    const refs = (await situation.read(signal)).state!.refs.map(r => r.id);
+    const card = (headline: string, word: string, refId: string) => ({ headline, body: `Your ${word} is today.`,
+      highlights: [word], expiresAt: '2026-11-16T20:00:00Z', category: 'suggestion', scope: 'personal', refIds: [refId] });
+    const walk = card('Time for the walk', 'walk', refs[0]!);
+    const dinner = card('Dinner is on tonight', 'dinner', refs[1]!);
+    const publish = async (...items: object[]) => {
+      clock = new Date(clock.getTime() + 16 * 60_000);
+      const assessment = (await service.prepare(await situation.read(signal), true, signal))!;
+      expect(assessment.stage({ items })).toBe(true);
+      expect(await assessment.publish(signal)).toBe('published');
+    };
+    await publish(walk, dinner);
+
+    const { gateway, calls } = setup([ok]);
+    const messages: ConversationMessage[] = [];
+    const conversationStore = {
+      getSession: async (id: string) => ({ id, channel: 'chat', language: 'en', startedAt: new Date(), endedAt: null }),
+      getMessageSessionId: async () => '7',
+      addMessage: async (input: { sessionId: string; role: 'dan' | 'jarvis'; text: string; model: string | null }) => {
+        const message = { ...input, id: String(messages.length + 41), at: new Date() };
+        messages.push(message);
+        return message;
+      },
+      getDanMessagesAfter: async () => [],
+      getDanMessageIdBySourceItemId: async () => null,
+      readRecentUserMessages: async () => [],
+    } as unknown as ConversationStore;
+    const app = buildApp(config, undefined, { modules: [createConversationModule()], conversationStore, piAgent: gateway,
+      auth: async () => ({ objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' }) });
+    registerBriefingRoutes(app, ownerId, service);
+    const headers = { authorization: ['Bearer', 'owner.token.fixture'].join(' ') };
+    const home = async () => (await app.inject({ url: '/home/briefing', headers: { ...headers, 'x-jarvis-home-seen': '1' } }))
+      .json().items as { id: string; revision: string; headline: string; seen: boolean }[];
+    const ask = (chosen: { id: string; revision: string }) => app.inject({ method: 'POST', url: '/conversation/sessions/7/turns',
+      headers, payload: { text: 'What is this?', homeBriefingRef: { id: chosen.id, revision: chosen.revision } } });
+    try {
+      const chosen = (await home())[1]!;
+      expect(chosen.headline).toBe(dinner.headline);
+      expect((await app.inject({ method: 'POST', url: `/home/briefing/${chosen.id}/seen`, headers,
+        payload: { expectedRevision: chosen.revision } })).statusCode).toBe(204);
+      await observe();
+      await publish(walk, { ...dinner, expiresAt: '2026-11-16T21:00:00Z' });
+      expect((await home())[1]).toMatchObject({ id: chosen.id, revision: chosen.revision, seen: true });
+      await publish(walk, { ...dinner, headline: 'Dinner with friends is on' });
+      expect((await home()).find(i => i.headline === 'Dinner with friends is on')).toMatchObject({ seen: false });
+
+      expect((await ask(chosen)).statusCode).toBe(200);
+      const sent = JSON.stringify(calls.filter(c => c.url.includes('/responses')).at(-1)!.body);
+      expect(sent).toContain('Dinner is on tonight');
+      expect(sent).toContain('Your dinner is today.');
+      expect(sent).not.toContain('Dinner with friends');
+      expect(sent).not.toContain(walk.headline);
+      expect(sent).not.toContain(chosen.id);
+
+      await observe('Dinner moved to 20');
+      const stale = await ask(chosen);
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toEqual({ error: 'stale_briefing' });
+      const [remaining] = await home();
+      await proactive.settings.patch({ sources: { calendar: false } });
+      expect((await ask(remaining!)).statusCode).toBe(409);
+      await proactive.settings.patch({ paused: true });
+      expect((await ask(remaining!)).statusCode).toBe(503);
+      expect(calls.filter(c => c.url.includes('/responses'))).toHaveLength(1);
+    } finally { await app.close(); }
+  });
 
   it.each(['chat', 'voice'] as const)('rejects a selection dismissed while %s waited for the owner lock', async channel => {
     const { gateway, calls } = setup([ok]);
@@ -1248,6 +1349,16 @@ describe('PI gateway', () => {
     }
     expect(turns[0]).toContain('SITUATION BLOCK');
     expect(live).toEqual([true, true]);
+  });
+
+  it('keeps the iPhone selected-mail note without a Windows surface, and drops a Windows screen without one', async () => {
+    const { gateway, calls } = setup([() => sse(delta('ok'), completed(1, 0, 1))]);
+    for await (const chunk of gateway.stream({
+      messageId: '42', sessionId: '7', text: 'Summarize this', mailNote: 'MAIL NOTE', windowsScreen: 'SCREEN',
+    }, 'Bearer x', new AbortController().signal)) void chunk;
+    const content = (calls.find(call => call.url.includes('/responses'))!.body!.input as Array<{ content: string }>)[0]!.content;
+    expect(content.split('\n')).toContain('MAIL NOTE');
+    expect(content).not.toContain('SCREEN');
   });
 
   it('hands a Voice turn the recent spoken turns, typed ones included, before Dan\'s own words, and never to Chat', async () => {

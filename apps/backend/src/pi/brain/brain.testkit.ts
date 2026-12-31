@@ -401,6 +401,8 @@ export interface ScriptedWake {
 export function scriptedGateway(
   decide: (wake: ScriptedWake) => Promise<{
     text: string; tools?: PiBrainRunResult['toolResults']; fail?: boolean; inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number;
+    /** The provider detail of a failed wake, such as `http_429`. */
+    detail?: string;
   }>,
 ): Pick<PiGateway, 'runBrain'> & { readonly wakes: ScriptedWake[] } {
   const wakes: ScriptedWake[] = [];
@@ -426,7 +428,7 @@ export function scriptedGateway(
       return {
         ok: decision.fail !== true, text: decision.text, usage, costDkk, capAccountedDkk: costDkk, costStatus: 'verified', estimated: false, outcome: decision.fail ? 'failed' : 'ok',
         firstTextMs: 900, totalMs: 4_000, toolResults: decision.tools ?? [], run,
-        ...(decision.fail ? { error: new (class extends Error { code = 'pi_failed'; })('x') as never } : {}),
+        ...(decision.fail ? { error: new (class extends Error { code = 'pi_failed'; detail = decision.detail; })('x') as never } : {}),
       } as PiBrainRunResult;
     },
   };

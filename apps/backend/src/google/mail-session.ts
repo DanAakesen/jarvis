@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mailIdSchema, type MailStatus } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailStatus } from '@jarvis/contracts';
 import { GoogleApiError, type GmailSession, type GoogleApiClient } from './api-client.js';
 
 export const undoSeconds = 10;
 export const throttleSeconds = 30;
 export const MiB = 1024 * 1024;
 export class MailFault extends Error {
+  /** A sentence shown to the owner in place of the reason's own words. */
+  explanation?: string;
   constructor(readonly code: number, readonly reason: string, readonly unknown = false, readonly retryAfterSeconds = throttleSeconds) { super(reason); }
 }
 /** What Gmail returned for one message or part cannot be proven complete. It comes back the same on every retry, so 422, never 503. */
@@ -46,6 +48,8 @@ export function fault(error: unknown) {
 }
 export const digest = (...values: unknown[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
 export const opaque = (value: unknown) => mailIdSchema.parse(value);
+export const opaqueDraft = (value: unknown) => mailDraftIdSchema.parse(value);
+export const draftPath = (draftId: string) => '/drafts/' + encodeURIComponent(opaqueDraft(draftId));
 export function cursor(scope: string, value: string) {
   return Buffer.from(JSON.stringify([scope, value])).toString('base64url');
 }

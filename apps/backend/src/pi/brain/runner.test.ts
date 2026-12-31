@@ -18,6 +18,7 @@ import { holdingClaims } from '../../proactive/events/lease-guard.js';
 import { groupKey } from '../../proactive/events/priority/signals.js';
 import { createMemoryEventQueueStore } from '../../proactive/events/event-queue.js';
 import { alertEvent, githubEvent, workerEvent } from '../../proactive/events/producers.js';
+import { nextReleaseAt } from '../../proactive/pacing.js';
 import type { ProactiveEventInput, QueuedEvent } from '../../proactive/events/types.js';
 import { readEventRankingContext } from '../watch/store.js';
 import { createPriorityService, type PriorityServiceOptions } from '../../proactive/events/priority/service.js';
@@ -47,12 +48,15 @@ import { createGoogleModule } from '../../google/tools.js';
 import { receiptOutcome } from '../action-outcome.js';
 import type { FastifyRequest } from 'fastify';
 import type { PiActionReceipt } from '../../database/pi-action-receipts.js';
+import type { PiBrainRun } from '../turns.js';
 
 import { workKeys } from './work.js';
 import { createWatches } from '../watch/store.js';
+import { createOwnerWork } from '../../core/owner-work.js';
 
 const owner = '00000000-0000-4000-8000-000000000001';
 const signal = () => new AbortController().signal;
+const HOUR = 60 * 60_000;
 
 /** What the brain tells its logger, with the event name it was logged under. */
 function captureLogs() {
@@ -96,6 +100,7 @@ function setup(options: {
   queue?: ReturnType<typeof createMemoryEventQueueStore>;
   /** As `queue`, for the run rows a restart finds. */
   proactive?: ReturnType<typeof createMemoryProactiveStore>;
+  ownerWork?: BrainOptions['ownerWork'];
 } = {}) {
   const clock = { t: new Date(options.start ?? '2026-11-16T10:00:00Z') };
   const now = () => clock.t;
@@ -138,6 +143,7 @@ function setup(options: {
     ...(options.wasLiveSourceTextPresented ? { wasLiveSourceTextPresented: options.wasLiveSourceTextPresented } : {}),
     ...(options.logger ? { logger: options.logger } : {}),
     ...(options.route ? { route: options.route } : {}),
+    ...(options.ownerWork ? { ownerWork: options.ownerWork } : {}),
   });
   const ready = (async () => {
     await piStore.writeBrainSwitch(owner, options.enabled ?? true, now(), signal());
@@ -160,6 +166,8 @@ const failedReminder: ProactiveEventInput = {
   summary: 'Reminder delivery failed', detail: { evidenceSources: ['todos'] },
   occurredAt: new Date('2026-11-16T09:58:00Z'),
 };
+/** Critical work runs ahead of the day's pace, so it can fill the daily cap in a few ticks. */
+const critical = (input: ProactiveEventInput): ProactiveEventInput => ({ ...input, signals: { importance: 'critical' } });
 const event = (n: number, source = 'calendar', occurredAt = '2026-11-16T09:58:00Z'): ProactiveEventInput => ({
   source, kind: 'event.created', dedupeKey: `k:${n}`, summary: `Meeting ${n} changed`, occurredAt: new Date(occurredAt),
 });
@@ -560,6 +568,257 @@ describe('runs that overlap, and calls that land late', () => {
   });
 });
 
+describe('Dan\'s "Stop" ends the running pass (#2762)', () => {
+  const quiet = (body: string) => ({
+    text: JSON.stringify({ quiet: Object.fromEntries([...body.matchAll(/^- ([\da-f-]{36}) \|/gmu)].map(m => [m[1], 'no_action'])) }),
+  });
+  const until = (signal: AbortSignal) => new Promise<void>(resolve => {
+    if (signal.aborted) resolve();
+    else signal.addEventListener('abort', () => resolve(), { once: true });
+  });
+  const stored = async (t: ReturnType<typeof setup>) => Object.fromEntries(
+    (await t.queue.explain({ limit: 20 })).map(row => [row.source, row.processedAt ? row.outcome : 'open']));
+  /** While `hold.on`, the model pass lasts until its signal aborts, as the gateway's does. */
+  function held(options: Parameters<typeof setup>[0] = {}, act?: (run: PiBrainRun, body: string) => Promise<void>) {
+    const work = createOwnerWork();
+    const hold = { on: true, signal: new AbortController().signal, run: undefined as PiBrainRun | undefined };
+    const t = setup({ ...options, ownerWork: work, decide: async ({ run, body }) => {
+      if (!hold.on) return quiet(body);
+      hold.run = run;
+      await act?.(run, body);
+      await until(hold.signal);
+      return { text: '', fail: true };
+    } });
+    const runBrain = t.gateway.runBrain.bind(t.gateway);
+    vi.spyOn(t.gateway, 'runBrain').mockImplementation((input, abort) => { hold.signal = abort; return runBrain(input, abort); });
+    const thinking = () => vi.waitFor(() => expect(hold.run).toBeDefined());
+    return { t, work, hold, thinking };
+  }
+
+  const nextLook = '2026-11-16T17:01:00Z';
+  const tickAt = async (t: ReturnType<typeof setup>, at: string) => {
+    t.clock.t = new Date(at);
+    t.brain.wake();
+    await t.tick();
+  };
+
+  it('ends the model pass for its owner only, and keeps its unread change for the next regular look', async () => {
+    const { t, work, hold, thinking } = held();
+    await t.enqueue(event(1));
+    const tick = t.tick();
+    await thinking();
+    expect(await work.stopAll(uuid(99))).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
+    expect(hold.signal.aborted).toBe(false);
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
+    await expect(tick).resolves.toMatchObject({ outcome: 'stopped', claimed: 1 });
+    expect(await stored(t)).toEqual({ calendar: 'open' });
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBeGreaterThan(0);
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
+
+    hold.on = false;
+    // Not run again at once, also for a later change; that one gets its own pass.
+    t.advance(HOUR);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    await t.enqueue(event(2));
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(t.gateway.wakes[1]!.body).toContain('Meeting 2');
+    expect(t.gateway.wakes[1]!.body).not.toContain('Meeting 1');
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes).toHaveLength(3);
+    expect(t.gateway.wakes[2]!.body).toContain('Meeting 1');
+    // A pass that has ended on its own is not reported as stopped.
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
+  });
+
+  it('reports only part when a write already landed: its receipt is told and its resume handle never redoes it', async () => {
+    const { t, work, hold, thinking } = held({}, async (run, body) => {
+      await run.startJob!({ key: 'booking', tool: 'calendar_create_event', item: 1,
+        basis: { source: 'mail', identity: 'thread:1', version: '1', verifiedAt: '2026-11-16T09:59:00.000Z' } });
+      run.actions!.push({ id: uuid(1), tool: 'calendar_create_event', certainty: 'confirmed', confirmation: 'Added the booking.',
+        eventRef: /^- ([\da-f-]{36}) \|/mu.exec(body)![1]! });
+    });
+    await t.enqueue(event(1, 'mail'));
+    const tick = t.tick();
+    await thinking();
+    await vi.waitFor(async () => expect(await stored(t)).toHaveProperty('action', 'open'));
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, unconfirmed: [], failures: [] });
+    await tick;
+    expect(await hold.run!.holdsLease!()).toBe(false);
+    expect(sentToDan(t).map(message => message.text)).toEqual([expect.stringContaining('Added the booking.')]);
+    expect(await stored(t)).toEqual({ mail: 'background_outreach:sent', action: 'stopped by owner' });
+
+    hold.on = false;
+    t.advance(HOUR);
+    t.brain.wake();
+    await t.tick();
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
+  it('keeps a failed reminder, the unread change and one that only came along, and tells nothing before the next regular look', async () => {
+    const queue = createMemoryEventQueueStore();
+    const priority = { screen: async (input: { now: Date; limit: number }) => {
+      const ordered = await queue.peekDue(input.now, input.limit);
+      return { ordered, nextForcedAt: null, deferred: 0, decisions: new Map(ordered
+        .filter(item => item.source === 'github').map(item => [item.id, { decision: 'wait' }])) };
+    } } as unknown as NonNullable<BrainOptions['priority']>;
+    const { t, work, hold, thinking } = held({ queue, priority });
+    await t.enqueue(failedReminder);
+    await t.enqueue(event(1));
+    await t.enqueue(event(2, 'github'));
+    const tick = t.tick();
+    await thinking();
+    await work.stopAll(owner);
+    await tick;
+    expect(await stored(t)).toEqual({ reminder: 'open', calendar: 'open', github: 'open' });
+
+    hold.on = false;
+    t.advance(HOUR);
+    t.brain.wake();
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes[1]!.body).toContain('Reminder delivery failed');
+    expect(t.gateway.wakes[1]!.body).toContain('Meeting 1');
+  });
+
+  it('pressed before the model starts, calls no model, returns the day\'s turn and keeps the change unread', async () => {
+    let release!: () => void;
+    let reading = false;
+    const reads = new Promise<void>(resolve => { release = resolve; });
+    const { t, work, hold } = held({ readWakeSources: async () => { reading = true; await reads; return []; } });
+    await t.enqueue(event(1));
+    const tick = t.tick();
+    await vi.waitFor(() => expect(reading).toBe(true));
+    const stopping = work.stopAll(owner);
+    release();
+    expect(await stopping).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
+    await expect(tick).resolves.toMatchObject({ outcome: 'stopped' });
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await t.proactive.spend.monthTotal('2026-11')).toBe(0);
+    expect((await t.brain.status()).used).toBe(0);
+    expect(await stored(t)).toEqual({ calendar: 'open' });
+    hold.on = false;
+    t.advance(HOUR);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(0);
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
+  it('pressed before anything is claimed, does not run the change ten minutes later', async () => {
+    let release!: () => void;
+    let screening = false;
+    const screened = new Promise<void>(resolve => { release = resolve; });
+    const queue = createMemoryEventQueueStore();
+    const priority = { screen: async (input: { now: Date; limit: number }) => {
+      screening = true;
+      await screened;
+      return { ordered: await queue.peekDue(input.now, input.limit), nextForcedAt: null, deferred: 0, decisions: new Map() };
+    } } as unknown as NonNullable<BrainOptions['priority']>;
+    const { t, work, hold } = held({ queue, priority });
+    await t.enqueue(event(1));
+    const tick = t.tick();
+    await vi.waitFor(() => expect(screening).toBe(true));
+    const stopping = work.stopAll(owner);
+    release();
+    expect(await stopping).toEqual({ stopped: 0, partial: 0, unconfirmed: [], failures: [] });
+    await expect(tick).resolves.toMatchObject({ outcome: 'stopped' });
+    hold.on = false;
+    t.advance(11 * 60_000);
+    t.brain.wake();
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(0);
+    expect(await stored(t)).toEqual({ calendar: 'open' });
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes).toHaveLength(1);
+  });
+
+  it('cancels a morning look for good: no check-in, no second run of its slot, and its unread change waits', async () => {
+    const review = vi.fn(async () => undefined);
+    const { t, work, hold, thinking } = held({ start: '2026-11-16T06:00:00Z', afterScheduledWake: review });
+    await t.ready;
+    await t.enqueue(event(1, 'mail'));
+    const slot = { trigger: 'scheduled' as const, slot: '2026-11-16T07:00', now: t.now() };
+    const look = t.brain.runScheduled((await t.proactive.runs.claim(slot))!, signal());
+    await thinking();
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
+    await look;
+    expect(await t.proactive.runs.latest()).toMatchObject({ status: 'cancelled', reason: 'owner_stopped' });
+    expect(sentToDan(t)).toHaveLength(0);
+    expect(review).not.toHaveBeenCalled();
+    expect(await t.proactive.runs.claim({ ...slot, trigger: 'catchup', now: t.now() })).toBeNull();
+    expect(await stored(t)).toEqual({ mail: 'open' });
+    hold.on = false;
+    t.advance(HOUR);
+    await t.tick();
+    expect(t.gateway.wakes).toHaveLength(1);
+    await tickAt(t, nextLook);
+    expect(t.gateway.wakes[1]!.body).toContain('Meeting 1');
+  });
+
+  it.each([
+    ['runs a review Dan stopped before it applied anything at the next regular look', 'deferred' as const, 2],
+    ['never runs a stopped review again once it finished', undefined, 1],
+  ])('%s', async (_name, answer, runs) => {
+    const work = createOwnerWork();
+    let reviews = 0;
+    const t = setup({ ownerWork: work, start: '2026-11-16T17:00:00Z', afterScheduledWake: async context => {
+      reviews += 1;
+      if (reviews === 1) await until(context.signal);
+      return answer;
+    } });
+    await t.ready;
+    const look = t.brain.runScheduled(
+      (await t.proactive.runs.claim({ trigger: 'scheduled', slot: '2026-11-16T18:00', now: t.now() }))!, signal());
+    await vi.waitFor(() => expect(reviews).toBe(1));
+    // The look itself is done; only its review is left to end.
+    expect(await work.stopAll(owner)).toEqual({ stopped: 0, partial: 1, unconfirmed: [], failures: [] });
+    await look;
+    t.advance(HOUR);
+    await t.tick();
+    expect(reviews).toBe(1);
+    await tickAt(t, '2026-11-17T06:01:00Z');
+    expect(reviews).toBe(runs);
+  });
+
+  it('leaves a stopped reflection for tomorrow', async () => {
+    const work = createOwnerWork();
+    let reflections = 0;
+    const late = setup({ ownerWork: work, start: '2026-11-16T20:30:00Z', runReflection: async context => {
+      reflections += 1;
+      await until(context.signal);
+      return 'deferred';
+    } });
+    const tick = late.tick();
+    await vi.waitFor(() => expect(reflections).toBe(1));
+    expect(await work.stopAll(owner)).toEqual({ stopped: 1, partial: 0, unconfirmed: [], failures: [] });
+    await expect(tick).resolves.toMatchObject({ outcome: 'stopped' });
+    late.advance(HOUR);
+    await late.tick();
+    expect(reflections).toBe(1);
+  });
+
+  it('moves a due watch it stopped to the next regular look, not an hour ahead', async () => {
+    let current = new Date('2026-11-16T09:00:00Z');
+    const due = new Date('2026-11-16T10:00:00Z');
+    const vault = memoryVault();
+    const watches = createWatches({ area: createPiArea({ vault }), store: createMemoryPiStore(() => current), now: () => current });
+    await watches.create({ title: 'Release', text: 'Follow this release', nextLook: due }, signal());
+    current = due;
+    const { t, work, thinking } = held({ start: due.toISOString(), extras: watches });
+    t.brain.wake();
+    const tick = t.tick();
+    await thinking();
+    await work.stopAll(owner);
+    await tick;
+    expect((await watches.list(signal()))[0]?.nextLook).toBe('2026-11-16T17:00:00.000Z');
+    expect([...vault.files.values()].join('')).toContain('Dan stopped this look');
+  });
+});
+
 describe('a wake on the direct route, judged only by PI\'s own model', () => {
   const direct = () => createBrainRouteGate({ readInternal: async () => JSON.stringify({ route: 'direct', epoch: 1 }) }, ['legacy', 'direct']);
   const priced = (t: ReturnType<typeof setup>, model: string | null = 'gpt-6.1-terra') => {
@@ -622,6 +881,173 @@ describe('a wake on the direct route, judged only by PI\'s own model', () => {
     await t.tick();
     expect(t.pushes).toHaveLength(9);
     expect(t.pushes[8]!.text).toContain('more sparing');
+  });
+
+  it('rests a change after a late-round rate limit, retries urgent work once and still takes a new change at once', async () => {
+    let limited = 2;
+    const t = priced(setup({ route: direct(), decide: async ({ run }) => {
+      if (limited === 2) {
+        await t.comms.send({ text: 'Mail 4 needs you.', evidence: run.evidence!.filter(item => item.label === 'Mail 4') }, run, signal());
+      }
+      if (limited-- > 0) return { text: '', fail: true, detail: 'http_429' };
+      return { text: JSON.stringify({ quiet: Object.fromEntries((run.sources ?? []).map(id => [id, 'no_action'])) }) };
+    } }));
+    const mail = (n: number) => ({ ...event(n, 'mail'), kind: 'message.new', summary: `Mail ${n}` });
+    for (const change of [mail(1), event(2), failedReminder, mail(4)]) await t.enqueue(change);
+    const open = async () => (await t.queue.explain({ limit: 20 })).filter(row => row.processedAt === null);
+
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'failed', claimed: 4 });
+    // The message already sent settles its change; nothing replays it.
+    expect((await t.queue.explain({ limit: 20 })).filter(row => row.outcome === 'background_outreach:sent')).toHaveLength(1);
+    expect(await open()).toHaveLength(3);
+    // Only the reminder retries promptly, once; the ordinary changes wait for the 14:00 look.
+    t.advance(MIN_WAKE_GAP_MS);
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    expect(await t.queue.nextDueAt()).toEqual(new Date('2026-11-16T13:00:00Z'));
+
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.enqueue({ ...mail(5), occurredAt: t.now() });
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.gateway.wakes.at(-1)!.body).toContain('Mail 5');
+    expect(t.gateway.wakes.at(-1)!.body).not.toContain('Meeting 2');
+
+    t.clock.t = new Date('2026-11-16T13:00:00Z');
+    t.brain.wake();
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'done', claimed: 3 });
+    expect(await open()).toHaveLength(0);
+    expect(t.gateway.wakes).toHaveLength(4);
+    expect(sentToDan(t)).toHaveLength(1);
+  });
+
+  it('backs off a rejected first request as before, since it paid for nothing', async () => {
+    const t = priced(setup({ route: direct(), decide: async () =>
+      ({ text: '', fail: true, detail: 'http_429', inputTokens: 0, outputTokens: 0 }) }));
+    await t.enqueue(event(1));
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'failed', claimed: 1 });
+    expect(await t.queue.nextDueAt()).toEqual(new Date('2026-11-16T10:05:00Z'));
+  });
+
+  /** Turns already taken an hour ago, so the day's pace is where a test needs it (12 a day, 4 open at 11:00 Copenhagen). */
+  const takeTurns = async (t: ReturnType<typeof setup>, count: number) => {
+    await t.ready;
+    for (let index = 0; index < count; index += 1) {
+      await t.queue.startBatch(randomUUID(), new Date(t.now().getTime() - 3_600_000), 1, { activationType: 'event' });
+    }
+  };
+  /** Runs the wake the brain scheduled for itself, as its ticker does. */
+  const nextWake = (t: ReturnType<typeof setup>) => { t.clock.t = t.brain.nextDueAt!; return t.tick(); };
+  const meeting = (subjectAt: string, extra: Partial<ProactiveEventInput> = {}): ProactiveEventInput =>
+    ({ ...event(1), kind: 'event.moved', signals: { subjectAt: new Date(subjectAt) }, ...extra });
+
+  it.each(['paid', 'free'] as const)('wakes again an hour before a meeting whose act-by wake met a %s rate limit', async kind => {
+    let limited = true;
+    const t = priced(setup({ route: direct(), decide: async ({ run }) => {
+      if (limited) {
+        limited = false;
+        return { text: '', fail: true, detail: 'http_429', ...(kind === 'free' ? { inputTokens: 0, outputTokens: 0 } : {}) };
+      }
+      return { text: JSON.stringify({ quiet: Object.fromEntries((run.sources ?? []).map(id => [id, 'no_action'])) }) };
+    } }));
+    await takeTurns(t, 4);
+    await t.enqueue(meeting('2026-11-16T12:30:00Z'));
+    expect((await t.tick()).outcome).toBe('paced');
+    expect(await nextWake(t)).toMatchObject({ outcome: 'failed', claimed: 1 });
+    expect((await nextWake(t)).outcome).toBe('spaced');
+    expect((await nextWake(t)).outcome).toBe('paced');
+    // The next turn opens after the meeting has started, so the last hour before it comes first, also after a restart.
+    expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T11:30:00Z'));
+    const restarted = priced(setup({ route: direct(), queue: t.queue, proactive: t.proactive, start: t.now().toISOString() }));
+    await restarted.ready;
+    await restarted.brain.start();
+    expect((await restarted.tick()).outcome).toBe('paced');
+    expect(restarted.brain.nextDueAt).toEqual(t.brain.nextDueAt);
+    t.clock.t = new Date('2026-11-16T11:29:59Z');
+    expect((await t.tick()).outcome).toBe('idle');
+    expect(await nextWake(t)).toMatchObject({ outcome: 'done', claimed: 1 });
+    expect(t.gateway.wakes).toHaveLength(2);
+    expect(restarted.gateway.wakes).toHaveLength(0);
+  });
+
+  it('keeps trying within that last hour, spaced and backed off, while the provider stays down', async () => {
+    const calls: string[] = [];
+    const t = priced(setup({ route: direct(), decide: async () => {
+      calls.push(t.now().toISOString().slice(11, 16));
+      return { text: '', fail: true, detail: 'http_429', inputTokens: 0, outputTokens: 0 };
+    } }));
+    await takeTurns(t, 4);
+    await t.enqueue(meeting('2026-11-16T12:30:00Z'));
+    await t.tick();
+    while (t.brain.nextDueAt!.getTime() < Date.parse('2026-11-16T12:30:00Z')) await nextWake(t);
+    // The act-by wake, then the backed-off retries and the one try five minutes before the meeting.
+    expect(calls).toEqual(['10:30', '11:30', '11:40', '12:00', '12:25']);
+  });
+
+  const nextTurn = nextReleaseAt(12, 5, new Date('2026-11-16T10:40:00Z'), '07:00').toISOString();
+  it.each([
+    ['an owner change', meeting('2026-11-16T12:30:00Z'), undefined, '2026-11-16T11:30:00.000Z'],
+    ['a high-importance change', meeting('2026-11-16T12:30:00Z', { kind: 'calendar.changed',
+      signals: { subjectAt: new Date('2026-11-16T12:30:00Z'), importance: 'high' } }), undefined, '2026-11-16T11:30:00.000Z'],
+    ['a change aimed at Dan', meeting('2026-11-16T12:30:00Z', { kind: 'calendar.changed',
+      signals: { subjectAt: new Date('2026-11-16T12:30:00Z'), ownerDirect: true } }), undefined, '2026-11-16T11:30:00.000Z'],
+    ['an ordinary change', meeting('2026-11-16T12:30:00Z', { kind: 'calendar.changed' }), undefined, nextTurn],
+    ['a meeting already started', meeting('2026-11-16T09:00:00Z'), undefined, nextTurn],
+    ['a retry still backing off', meeting('2026-11-16T12:30:00Z'), '2026-11-16T11:45:00Z', '2026-11-16T11:45:00.000Z'],
+  ])('looks again for an already reviewed change at the right time: %s', async (_name, change, retryAt, expected) => {
+    const t = priced(setup({ route: direct(), start: '2026-11-16T10:40:00Z' }));
+    await takeTurns(t, 5);
+    const { id } = await t.queue.enqueue(change, new Date('2026-11-16T08:30:00Z'));
+    await t.queue.retryLater([id], new Date(retryAt ?? t.now()), 'deferred', 'assessment failed');
+    t.brain.wake();
+    await t.tick();
+    expect(t.brain.nextDueAt!.toISOString()).toBe(expected);
+    expect(t.gateway.wakes).toHaveLength(0);
+  });
+
+  const dueWatch = {
+    nextDueAt: async () => new Date(0),
+    sections: async () => ({ sections: ['Due watch: Release'], lines: [], due: ['Release'] }),
+    afterRun: async () => {},
+  };
+  const post = (occurredAt = '2026-11-16T09:59:00Z'): ProactiveEventInput => ({ ...event(500, 'x', occurredAt),
+    kind: 'watch.matched', summary: 'Watched account post', detail: { postId: '500', delivery: 'push' } });
+  const ownerChange: ProactiveEventInput = { ...event(2), kind: 'event.moved' };
+  const ordinary: ProactiveEventInput = { ...event(3), kind: 'calendar.changed' };
+
+  it.each([
+    { name: 'a prompt X match', changes: [post()], outcome: 'done', checks: 1 },
+    { name: 'a prompt X match with an ordinary change', changes: [post(), ordinary], outcome: 'done', checks: 1 },
+    { name: 'an owner change past its time', changes: [post(), ownerChange], received: '2026-11-16T08:00:00Z', outcome: 'done', checks: 0 },
+    { name: 'no X match', changes: [ordinary], outcome: 'paced', checks: 0 },
+    { name: 'an owner change not yet due', changes: [post(), ownerChange], outcome: 'paced', checks: 0 },
+    { name: 'a stale X match', changes: [post('2026-11-10T09:00:00Z')], outcome: 'paced', checks: 0 },
+    { name: 'the day\'s X checks switched off', changes: [post()], limit: 0, outcome: 'paced', checks: 0 },
+    { name: 'the turns held back from X', changes: [post()], taken: 6, outcome: 'paced', checks: 0 },
+    { name: 'the morning guard', changes: [post('2026-11-16T05:54:00Z')], start: '2026-11-16T05:55:00Z', taken: 1,
+      outcome: 'paced', checks: 0 },
+  ])('keeps the X exception the same at both steps beside a due watch: $name', async expected => {
+    const t = priced(setup({ route: direct(), extras: dueWatch, start: expected.start }));
+    await takeTurns(t, expected.taken ?? 4);
+    await t.proactive.settings.patch({ sources: { x: true, notes: true },
+      ...(expected.limit === undefined ? {} : { dailyXWatchChecksLimit: expected.limit }) });
+    for (const change of expected.changes) {
+      await t.queue.enqueue(change, expected.received ? new Date(expected.received) : t.now());
+    }
+    t.brain.wake();
+    expect((await t.tick()).outcome).toBe(expected.outcome);
+    expect(t.gateway.wakes).toHaveLength(expected.outcome === 'done' ? 1 : 0);
+    expect((await t.brain.status()).xWatchPromptUsed).toBe(expected.checks);
+  });
+
+  it('wakes on a waking X match beside a due watch while a lower-scored change rides along', async () => {
+    const t = setup({ extras: dueWatch, scorer: createFakeScorer({ answer: ({ inputs }) => ({
+      scores: inputs.map(input => ({ ref: input.ref, score: input.signature.startsWith('x:') ? 80 : 35, reasons: ['policy_match'] })),
+    }) }) });
+    await takeTurns(t, 4);
+    await t.proactive.settings.patch({ sources: { x: true, notes: true } });
+    await t.enqueue(post());
+    await t.enqueue(ordinary);
+    await expect(t.tick()).resolves.toMatchObject({ outcome: 'done', claimed: 2 });
+    expect((await t.brain.status()).xWatchPromptUsed).toBe(1);
   });
 
   it('keeps an unanswered change queued at no attempt cost, backs off, and never closes it', async () => {
@@ -1383,7 +1809,6 @@ describe('autonomous durable action receipts', () => {
     expect(t.conversations.addMessageInputs).toHaveLength(1);
     expect(t.conversations.addMessageInputs[0]?.text).toContain('Updated the 10:00 meeting title.');
     expect(t.conversations.addMessageInputs[0]?.text).toContain('Added a 20 minute travel buffer.');
-    expect(t.conversations.addMessageInputs[0]?.replyNotification).toBeDefined();
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.notificationTitle).toBe('Jarvis made changes');
     expect(t.conversations.addMessageInputs[0]?.replyNotification?.evidence)
       .toMatchObject({ notificationBody: 'Updated the 10:00 meeting title. (+1 more)' });
@@ -2198,6 +2623,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     t.advance(20 * 60_000);
     await t.queue.enqueue({ ...event(331, 'mail', t.now().toISOString()), kind: 'message.new', summary: 'Owner mail' }, t.now());
     restarted.wake();
+    // Today's pace is used up by the X checks, so the mail waits no longer than its usual act-by time.
+    expect((await restarted.tick(signal())).outcome).toBe('paced');
+    t.advance(90 * 60_000);
     expect((await restarted.tick(signal())).outcome).toBe('done');
     const outcomes = settles.mock.calls.flatMap(([items]) => items.map(item => item.outcome));
     expect(outcomes).toContain('unread:text_unavailable');
@@ -2663,7 +3091,6 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     });
     // Settle the previously spaced calendar event cleanly first.
     expect((await t.tick()).outcome).toBe('done');
-    t.advance(MIN_WAKE_GAP_MS);
     // Now only an X prompt wake candidate is queued and dailyXWatchChecksLimit=0 blocks it cleanly.
     const xOnly = setup({ start: '2026-11-16T11:00:00Z' });
     await xOnly.ready;
@@ -3300,7 +3727,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     const t = setup({ start: '2026-11-16T05:30:00Z', afterScheduledWake: review });
     await t.ready;
     await t.proactive.settings.patch({ backgroundTurnsPerDay: 1 });
-    await t.enqueue(event(1, 'calendar', t.now().toISOString()));
+    await t.enqueue(critical(event(1, 'calendar', t.now().toISOString())));
     expect((await t.tick()).outcome).toBe('done');
 
     for (const [slot, at, reason] of [
@@ -3333,6 +3760,23 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
     expect(t.log()).toContain('Told Dan: "The Deploy of main failed.');
     expect(t.log()).toContain(`run ${t.gateway.wakes[0]!.runId} · done`);
     expect(t.log()).toContain(`Chat message IDs: ${t.pushes[0]!.messageId}.`);
+  });
+
+  it('holds ordinary night work for the day\'s pace, never urgent work or an owner change past its time', async () => {
+    const t = setup({ start: '2026-11-16T23:00:00Z' }); // 00:00 Copenhagen
+    await t.ready;
+    await t.proactive.settings.patch({ backgroundTurnsPerDay: 30 });
+    await t.enqueue(event(1, 'calendar', t.now().toISOString()));
+    expect(await t.tick()).toMatchObject({ outcome: 'paced', refusedBy: 'pace', claimed: 0 });
+    // It looks again when the first turn opens at 01:10.
+    expect(Math.abs(t.brain.nextDueAt!.getTime() - Date.parse('2026-11-17T00:10:00Z'))).toBeLessThan(1_000);
+    await t.enqueue({ ...failedReminder, occurredAt: t.now() });
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 2 });
+    t.advance(MIN_WAKE_GAP_MS);
+    await t.enqueue(event(2, 'calendar', t.now().toISOString()));
+    expect((await t.tick()).outcome).toBe('paced');
+    t.advance(90 * 60_000);
+    expect(await t.tick()).toMatchObject({ outcome: 'done', claimed: 1 });
   });
 
   it('spaces wakes and picks up events that arrive in between on the next one, with no event lost or repeated', async () => {
@@ -3406,7 +3850,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
 
     it('wakes for a due owner retry even after a background-only wake was refused in between', async () => {
       // A 1.2 DKK cap leaves about 0.09 DKK a day, already spent, so every background-only wake is held.
-      const t = setup({ start: '2026-11-16T23:00:00Z', budgetDkk: 1.2, spentTodayDkk: 0.1 });
+      const t = setup({ start: '2026-11-16T10:00:00Z', budgetDkk: 1.2, spentTodayDkk: 0.1 });
       await t.ready;
       // An owner mail whose wake failed is retried 15 minutes from now.
       await t.enqueue(mail(1, t.now()));
@@ -3418,9 +3862,9 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
       t.advance(11 * 60_000);
       await t.enqueue(noise(1, t.now()));
       expect(await t.tick()).toMatchObject({ outcome: 'daily_budget', claimed: 0 });
-      expect(await t.queue.nextDueAt('owner')).toEqual(new Date('2026-11-16T23:15:00Z'));
+      expect(await t.queue.nextDueAt('owner')).toEqual(new Date('2026-11-16T10:15:00Z'));
       // The next wake is the retry at +15 minutes, not the next scheduled look.
-      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T23:15:00Z'));
+      expect(t.brain.nextDueAt).toEqual(new Date('2026-11-16T10:15:00Z'));
       t.advance(4 * 60_000);
       expect(await t.tick()).toMatchObject({ outcome: 'done' });
       expect(t.gateway.wakes[0]!.body).toContain('mail:message.new');
@@ -3512,7 +3956,7 @@ describe('the brain loop: exact mechanics around the model\'s decision', () => {
   ])('resumes an untouched capped queue at Copenhagen midnight after %s', async (start, midnight) => {
     const t = setup({ start });
     for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
-      await t.enqueue(event(n, 'calendar', t.now().toISOString()));
+      await t.enqueue(critical(event(n, 'calendar', t.now().toISOString())));
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
     }
@@ -3835,7 +4279,7 @@ describe('priority screening before a wake', () => {
   it('scores events while the daily limit holds the wake, without spending a turn, and closes nothing it cannot answer for', async () => {
     const t = setup({ scorer: byClass({ calendar: 50, github: 3 }) });
     for (let n = 0; n < backgroundTurnAllowance.defaultValue; n += 1) {
-      await t.enqueue(event(n, 'calendar', t.now().toISOString()));
+      await t.enqueue(critical(event(n, 'calendar', t.now().toISOString())));
       expect((await t.tick()).outcome).toBe('done');
       t.advance(MIN_WAKE_GAP_MS);
     }

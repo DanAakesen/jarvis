@@ -13,11 +13,14 @@ export function containsIdentifier(text: string, normalized: string, id: string)
     text.toLowerCase().includes(opaque.toLowerCase());
 }
 
+const passageKey = (text: string) => hash('sha256', text).slice(0, 16);
+
 // One admitted wake only. Keep provider IDs and fingerprints out of serialized prompts, logs and durable state.
 export class BriefingEvidence {
   readonly #identifiers = new Set<string>();
   readonly #mail: EvidencePolicy[] = [];
   readonly #shortQuotes = new Set<string>();
+  readonly #passages = new Set<string>();
   #overflow = false;
 
   // Older direct callers may supply a rendered wake without the runner's source callbacks.
@@ -79,6 +82,38 @@ export class BriefingEvidence {
     for (const part of value.split(/(?:^| \| )(?:Subject|Snippet): /iu).slice(1)) this.correspondence(part);
   }
 
+  // Full mail text is too long for the per-item subject index: no card may share a 24-character passage with it.
+  mailText(value: string) {
+    const text = normalizeEvidence(value);
+    if (text.length >= 12 && text.length <= 300) this.correspondence(text);
+    for (let i = 0; i + 20 <= text.length; i += 5) {
+      if (this.#passages.size >= 131_072) { this.#overflow = true; return; }
+      this.#passages.add(passageKey(text.slice(i, i + 20)));
+    }
+  }
+
+  /**
+   * PI's own mail and calendar reads, screened like the context readers' sections: no card quotes mail or names a provider
+   * ID. Calendar titles stay quotable, since Dan's events are what Home talks about.
+   */
+  read(tool: string, result: unknown) {
+    const mail = tool.startsWith('mail_');
+    if (!mail && !tool.startsWith('calendar_')) return;
+    const visit = (value: unknown, depth: number) => {
+      if (!value || typeof value !== 'object' || depth > 6) return;
+      for (const [key, field] of Object.entries(value)) {
+        if (typeof field !== 'string') visit(field, depth + 1);
+        else if (key === 'threadId') this.identifier(`gmail-thread:${field}`);
+        else if (key === 'messageId' || (mail && key === 'id')) this.identifier(`gmail-message:${field}`);
+        else if (key === 'eventId' || key === 'recurringEventId' || (!mail && key === 'id')) {
+          this.identifier(`calendar-event:${field}`);
+        } else if (mail && (key === 'subject' || key === 'snippet')) this.correspondence(field.slice(0, 300));
+        else if (mail && (key === 'body' || key === 'text')) this.mailText(field);
+      }
+    };
+    visit(result, 0);
+  }
+
   include(events: readonly QueuedEvent[], evidence: readonly PiProactiveEvidence[]) {
     for (const event of events) {
       this.identifier(event.id);
@@ -102,6 +137,9 @@ export class BriefingEvidence {
     const text = headline + ' ' + body;
     const normalized = normalizeEvidence(text);
     for (const id of this.#identifiers) if (containsIdentifier(text, normalized, id)) return true;
+    for (let i = 0; this.#passages.size && i + 20 <= normalized.length; i++) {
+      if (this.#passages.has(passageKey(normalized.slice(i, i + 20)))) return true;
+    }
     return copiesSubject(normalized, this.#mail) || [headline, body, text].some(value => {
       const part = normalizeEvidence(value);
       return part.length >= 12 && part.length < 24 && this.#shortQuotes.has(hash('sha256', part));

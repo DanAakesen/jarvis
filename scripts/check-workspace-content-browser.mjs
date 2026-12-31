@@ -32,7 +32,6 @@ async function noPageOverflow(page, label) {
   }));
   assert(size.document <= size.viewport, `${label}: document overflowed (${JSON.stringify(size)})`);
   assert(size.body <= size.viewport, `${label}: body overflowed (${JSON.stringify(size)})`);
-  return size;
 }
 
 async function foreground(page, title) {

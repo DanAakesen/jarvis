@@ -705,7 +705,7 @@ jobs:
             --backend-app "$BACKEND_APP" --resource-group "$RESOURCE_GROUP" --subscription "$SUBSCRIPTION_ID" \
             --azure-mcp-url "$AZURE_MCP_URL" --azure-mcp-client-id "${JARVIS_AZURE_MCP_CLIENT_ID:-}" \
             --experiment "$PI_EXPERIMENT" --output "$RUNNER_TEMP/pi-agent.json" || status=$?
-          # A reach server whose connection failed fails this step, but only after the agent is defined and written down here.
+          # The script writes its output only on success; without it, fail with the script's status.
           [[ -s "$RUNNER_TEMP/pi-agent.json" ]] || exit "${status:-1}"
           revision=$(jq -er '.backendRevision' "$RUNNER_TEMP/pi-agent.json")
           echo "backend_revision=$revision" >>"$GITHUB_OUTPUT"

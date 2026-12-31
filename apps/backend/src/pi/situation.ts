@@ -202,9 +202,20 @@ export type PiSituationFollowUpAction =
     };
   };
 
+export type PiSituationRefKey = Pick<PiSituationState['refs'][number], 'source' | 'id' | 'verifiedAt' | 'materialHash'>;
+
 export interface PiSituationStore {
   readonly atomicObservations: boolean;
-  read(owner: string, signal: AbortSignal): Promise<PiSituationRecord | null>;
+  /**
+   * Receipts are kept forever, so a record holds only what its refs and those named in `refs` can use: the active receipt,
+   * the exact named generation and one unused lookup of the same material. `observed` adds one activated receipt of that
+   * source, if it has any. A `view` holds only the active ones.
+   */
+  read(owner: string, signal: AbortSignal, options?: {
+    readonly view?: boolean;
+    readonly refs?: readonly PiSituationRefKey[];
+    readonly observed?: SourceId;
+  }): Promise<PiSituationRecord | null>;
   initialize(owner: string, state: PiSituationState, at: Date, signal: AbortSignal): Promise<PiSituationRecord>;
   commit(input: PiSituationCommit, signal: AbortSignal): Promise<PiSituationRecord>;
   recordLookupAuthority(
@@ -252,10 +263,53 @@ export interface PiSituationView {
   readonly asOf: string | null;
   readonly updatedAt: string | null;
   readonly lastActivation: PiSituationRecord['lastActivation'];
+  /** `situationMark` of what this view was built from. */
+  readonly mark: SituationMark;
+}
+
+/** What judging the stored cards depends on: the settings, and each record a view may use, by ref id. */
+export type SituationMark = { readonly settings: string; readonly refs: Readonly<Record<string, string>> };
+
+/**
+ * Marks each receipt-backed record with its material, facts, follow-ups, evidence policy and source availability. A poll
+ * that only verifies the same material again leaves its mark unchanged.
+ */
+export function situationMark(
+  policyRevision: string,
+  statuses: readonly Pick<SourceStatus, 'id' | 'state' | 'observedAt' | 'verifiedAt' | 'invalidatedAt'>[],
+  record: Pick<PiSituationRecord, 'state' | 'authoritativeRefs'> | null,
+): SituationMark {
+  if (!record) return { settings: policyRevision, refs: {} };
+  const receipts = record.authoritativeRefs ?? [];
+  const state = retainAuthoritativePiSituationState(record.state, receipts);
+  const evidence = new Map(receipts
+    .filter((receipt) => receipt.activatedAt !== null && receipt.invalidatedAt === null)
+    .map((receipt) => [authorityKey(receipt), receipt.evidence]));
+  const byStatus = new Map(statuses.map((status) => [status.id, status]));
+  const held = new Map(state.sources.map(({ id, verifiedAt }) => [id, verifiedAt]));
+  const availability = (source: SourceId) => {
+    const status = byStatus.get(source);
+    if (!status) return null;
+    const verified = held.get(source);
+    const at = status.verifiedAt ?? status.observedAt;
+    // A view treats a source as stale while the state holds another generation than its status.
+    return [status.state, status.observedAt === null, status.invalidatedAt ?? null,
+      verified === undefined || at === null || Date.parse(verified) === Date.parse(at)];
+  };
+  return { settings: policyRevision, refs: Object.fromEntries(state.refs.map((ref) => [ref.id,
+    createHash('sha256').update(JSON.stringify([
+      ref.source, ref.identity, ref.label, ref.materialHash, ref.expiresAt, evidence.get(authorityKey(ref)),
+      availability(ref.source),
+      state.facts.filter(({ refIds }) => refIds.includes(ref.id))
+        .map((fact) => [fact.id, fact.refIds, fact.text, fact.stale, fact.expiresAt]).sort(),
+      state.followUps.filter(({ refIds }) => refIds.includes(ref.id))
+        .map((item) => [item.id, item.refIds, item.text, item.dueAt]).sort(),
+    ])).digest('hex')])) };
 }
 
 export interface PiSituationService {
-  read(signal: AbortSignal): Promise<PiSituationView>;
+  /** `settings` is the Proactive settings the caller has just read, so the view does not read them again. */
+  read(signal: AbortSignal, settings?: ProactiveSettings): Promise<PiSituationView>;
   policy(signal: AbortSignal): Promise<{
     readonly revision: string;
     readonly disabledSources: readonly SourceId[];
@@ -719,15 +773,15 @@ export function createPiSituationService(options: {
     return { ...policy, statuses: [...statuses.values()] };
   }
 
-  async function currentPolicy(signal: AbortSignal): Promise<{
+  async function currentPolicy(signal: AbortSignal, known?: ProactiveSettings): Promise<{
     readonly settings: ProactiveSettings;
     readonly revision: string;
     readonly statuses: readonly SourceStatus[];
   }> {
     signal.throwIfAborted();
     const [settings, storedStatuses] = await Promise.all([
-      options.proactive.settings.read(),
-      options.proactive.sources.list(),
+      known ?? options.proactive.settings.read(signal),
+      options.proactive.sources.list(signal),
     ]);
     return { settings, revision: proactiveSettingsRevision(settings), statuses: storedStatuses };
   }
@@ -809,6 +863,7 @@ export function createPiSituationService(options: {
       revision: record?.revision ?? 1,
       hash: record?.hash ?? null,
       policyRevision: proactiveSettingsRevision(settings),
+      mark: situationMark(proactiveSettingsRevision(settings), statuses, record),
       staleSources,
       missingSources,
       disabledSources,
@@ -819,9 +874,9 @@ export function createPiSituationService(options: {
     };
   }
 
-  async function read(signal: AbortSignal): Promise<PiSituationView> {
-    const policy = await currentPolicy(signal);
-    let record = await options.store.read(options.owner, signal);
+  async function read(signal: AbortSignal, settings?: ProactiveSettings): Promise<PiSituationView> {
+    const policy = await currentPolicy(signal, settings);
+    let record = await options.store.read(options.owner, signal, { view: true });
     if (!record) {
       record = await options.store.initialize(
         options.owner,
@@ -969,9 +1024,7 @@ export function createPiSituationService(options: {
       );
     }
     const refIds = new Set(refs.map(({ id: value }) => value));
-    const activeRefIds = new Set(acceptedRefs
-      .filter(({ id: value }) => refIds.has(value))
-      .map(({ id: value }) => value));
+    const activeRefIds = new Set(acceptedRefs.map(({ id: value }) => value));
     const acceptedFacts = next.facts
       .filter(({ source, refIds: values }) =>
         policy.settings.sources[source] && values.every((value) => activeRefIds.has(value)));
@@ -1009,9 +1062,6 @@ export function createPiSituationService(options: {
     }
     const retainedFollowUps = options.preserveInvalidated && current
       ? current.state.followUps.filter((followUp) =>
-        !removedFollowUpIds.has(followUp.id) &&
-        followUp.refIds.every((value) =>
-          refIds.has(value) && !removedRefIds.has(value)) &&
         followUp.refIds.some((value) =>
           current.state.refs.some((ref) => ref.id === value &&
             (invalidatedFor(ref) || staleSource(ref.source)))))
@@ -1209,6 +1259,8 @@ export function createPiSituationService(options: {
     const observedAt = Number.isFinite(Date.parse(result.observedAt))
       ? result.observedAt : now().toISOString();
     const verifiedAt = (directReadAt ?? now()).toISOString();
+    // The receipts this observation can match, besides the stored state's: the refs it may report.
+    const sampled = result.state === 'ok' ? result.facts.slice(0, 8).map((fact) => sourceRef(source, fact, verifiedAt)) : [];
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const policy = await currentPolicy(signal);
       const status = policy.statuses.find((entry) => entry.id === source);
@@ -1220,7 +1272,10 @@ export function createPiSituationService(options: {
         status.invalidatedAt !== null &&
         Date.parse(verifiedAt) <= Date.parse(status.invalidatedAt);
       if (directReadAt && observationInvalidated) return { changed: false, baseline: false, admissible: false };
-      let current = await options.store.read(options.owner, signal);
+      // Receipts answer "was this source seen before" only when its status does not already say so.
+      let current = await options.store.read(options.owner, signal, {
+        refs: sampled, ...(status?.state === 'ok' ? {} : { observed: source }),
+      });
       if (!current) {
         current = await options.store.initialize(
           options.owner,
@@ -1299,13 +1354,6 @@ export function createPiSituationService(options: {
           const current = { ...fact, stale: false };
           delete current.staleReason;
           return current;
-        }
-        if (fact.source === source && result.state !== 'ok') {
-          return {
-            ...fact,
-            stale: true,
-            staleReason: result.reason ?? 'source_unavailable',
-          };
         }
         return fact;
       }).filter((fact) => fact.refIds.every((id) => validRefIds.has(id)));
@@ -1596,7 +1644,9 @@ export function createPiSituationService(options: {
       if (policy.revision !== input.policyRevision) {
         throw new PiSituationError('conflict', 'Proactive policy changed. Read the situation again before committing.');
       }
-      const current = await options.store.read(options.owner, signal);
+      const current = await options.store.read(options.owner, signal, {
+        refs: schema.safeParse(input.state).data?.refs ?? [],
+      });
       if ((current?.revision ?? 0) !== input.expectedRevision ||
           current !== null && current.hash !== input.expectedHash) {
         throw new PiSituationError('conflict', 'Situational state changed. Read the current revision before committing.');
@@ -1646,7 +1696,9 @@ export function createPiSituationService(options: {
       if (policy.revision !== input.policyRevision) {
         throw new PiSituationError('conflict', 'Proactive policy changed. Read the situation again before patching.');
       }
-      let current = await options.store.read(options.owner, signal);
+      let current = await options.store.read(options.owner, signal, {
+        refs: patchSchema.safeParse(input.patch).data?.upsertRefs ?? [],
+      });
       if (!current) {
         current = await options.store.initialize(
           options.owner,

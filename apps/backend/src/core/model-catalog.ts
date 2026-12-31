@@ -29,7 +29,7 @@ const fallback: ModelDeployment[] = [
   },
   {
     name: 'gpt-6-luna', model: 'gpt-6-luna', version: '2026-09-22', sku: 'GlobalStandard',
-    capacity: 50, capabilities: ['chat', 'responses', 'image'],
+    capacity: 300, capabilities: ['chat', 'responses', 'image'],
     reasoningEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   },
 ];
@@ -369,7 +369,6 @@ export const routineModel = 'gpt-6-luna';
 export const copilotModels = [
   'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna',
   'claude-fable-5', 'claude-fable-5.1', 'claude-haiku-4.5', 'claude-haiku-5.5',
-  'claude-opus-4.8', 'claude-opus-5', 'claude-opus-5.5',
   'claude-sonnet-4.6', 'claude-sonnet-5', 'claude-sonnet-5.5',
   'gemini-3.7-flash', 'gemini-3.8-flash', 'mai-code-1.1-flash', 'kimi-k3',
   'grok-4.5', 'grok-4.6', 'grok-4.7',
@@ -384,8 +383,6 @@ export const visionModelRatesDkkPerMillionTokens: ReadonlyMap<string, { input: n
 
 const roleCapabilities: Partial<Record<ModelRole, readonly ModelCapability[]>> = {
   chat: ['chat', 'responses'],
-  vision: ['image'],
-  voice: ['realtime'],
   embedding: ['embeddings'],
 };
 

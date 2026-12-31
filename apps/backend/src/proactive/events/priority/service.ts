@@ -8,7 +8,7 @@ import type { EventQueueStore, EventSettlement } from '../event-queue.js';
 import type { QueuedEvent } from '../types.js';
 import { reviewExhausted } from '../rules.js';
 import { dueForRescore, matchesRanking, rankingPrefix, scoreStamp } from './stamp.js';
-import { planQueue, type QueuePlan, type WakeDecision } from './plan.js';
+import { actByDeadline, planQueue, type QueuePlan, type WakeDecision } from './plan.js';
 import { defaultPriorityPolicySettings, type PriorityPolicy, type PriorityPolicyStore } from './policy.js';
 import { buildScoreInput, clampScore, fallbackScore, signatureOf, type FallbackWeights } from './scoring.js';
 import {
@@ -118,6 +118,8 @@ export interface ScreenResult {
   readonly wait: number;
   /** The earliest moment a waiting event wakes PI by itself, or null when none has such a deadline. */
   readonly nextForcedAt: Date | null;
+  /** By when each open event that concerns the owner must have had PI's attention, whatever it scored. */
+  readonly actBy: ReadonlyMap<string, Date>;
   readonly closed: number;
   readonly collapsed: number;
   /** Closures and folds that were held back because they could not be made safely (no turn available, policy unreadable). */
@@ -423,7 +425,7 @@ export function createPriorityService(options: PriorityServiceOptions) {
       if (delivered.length) await closeUnheld(delivered);
       if (window.length === 0) {
         return {
-          ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null,
+          ordered: fixed.slice(0, limit), decisions: new Map(), wake: fixed.length, wait: 0, nextForcedAt: null, actBy: new Map(),
           closed: 0, collapsed: 0, held: 0, deferred: deferredReads, scoredByModel: 0, scoredByFallback: 0, policyVersion: policy.version,
         };
       }
@@ -491,6 +493,10 @@ export function createPriorityService(options: PriorityServiceOptions) {
       return {
         ordered: [...fixed, ...plan.ordered.filter(({ id }) => taken.has(id))].slice(0, limit), decisions: plan.decisions, wake, wait: waits.length,
         nextForcedAt: forced.length > 0 ? new Date(Math.min(...forced)) : null,
+        actBy: new Map(plan.ordered.flatMap((event): [string, Date][] => {
+          const by = actByDeadline(event, policy);
+          return by ? [[event.id, by]] : [];
+        })),
         closed, collapsed, held, deferred,
         scoredByModel: scored.model, scoredByFallback: scored.fallback, policyVersion: policy.version,
       };

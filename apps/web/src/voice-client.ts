@@ -58,6 +58,8 @@ const CONNECTION_TIMEOUT_MS = 20_000;
 const WARMUP_TIMEOUT_MS = 60_000;
 const MAX_RECONNECTS = 8;
 const STOP_TIMEOUT_MS = 15_000;
+// A browser may only send 1000 or 3000–4999; 4011 is this client's form of the relay's 1011.
+const FAILURE_CLOSE_CODE = 4011;
 
 class VoiceReadinessError extends Error {}
 class VoiceAuthenticationError extends Error {}
@@ -234,6 +236,10 @@ function waitForClose(socket: VoiceSocket, signal: AbortSignal): Promise<void> {
 
 function createSocket(url: string, protocols: string[]): VoiceSocket {
   return new WebSocket(url, protocols);
+}
+
+function closeSocket(socket: VoiceSocket, code: number, reason: string): void {
+  try { socket.close(code, reason); } catch { /* Local teardown must still finish. */ }
 }
 
 function rms(samples: Float32Array): number {
@@ -719,6 +725,7 @@ export class BrowserVoiceClient {
       try {
         await this.audio.prepare();
       } catch {
+        if (signal.aborted) return;
         this.running = false;
         this.setMicrophone('off');
         this.publish('error', 'Audio could not start. Check your browser audio settings and try again.');
@@ -732,11 +739,14 @@ export class BrowserVoiceClient {
           try {
             token = await this.options.getAccessToken();
           } catch {
+            if (signal.aborted) return;
             this.running = false;
             this.setMicrophone('off');
             this.publish('error', 'Your Microsoft sign-in needs attention. Sign in again.');
             return;
           }
+          // Stop may have arrived while the token was on its way.
+          if (signal.aborted) return;
           const url = voiceUrl(this.options.backendUrl);
           socket = this.makeSocket(url, ['jarvis.voice.v2', `jarvis.auth.${token}`]);
           this.socket = socket;
@@ -770,19 +780,22 @@ export class BrowserVoiceClient {
             socket.removeEventListener('message', this.receiveBound);
             if (this.socket === socket) this.socket = undefined;
             if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN) {
-              socket.close(1011, 'Voice connection ended');
+              closeSocket(socket, FAILURE_CLOSE_CODE, 'Voice connection ended');
             }
           }
-          this.microphoneOpen = false;
-          this.sessionReady = false;
-          this.screenSessionReady = false;
-          this.playbackAllowed = false;
-          this.responseFinished = false;
-          this.responseId = undefined;
-          this.relayThinking = false;
-          this.audio.stopPlayback();
-          this.audio.detachInput();
-          if (this.microphone === 'live') this.setMicrophone('granted');
+          // A run retired by Stop must not reset the session started since.
+          if (!signal.aborted || !this.running) {
+            this.microphoneOpen = false;
+            this.sessionReady = false;
+            this.screenSessionReady = false;
+            this.playbackAllowed = false;
+            this.responseFinished = false;
+            this.responseId = undefined;
+            this.relayThinking = false;
+            this.audio.stopPlayback();
+            this.audio.detachInput();
+            if (this.microphone === 'live') this.setMicrophone('granted');
+          }
         }
         if (!this.running || signal.aborted) break;
         if (this.stopping) {
@@ -962,7 +975,7 @@ export class BrowserVoiceClient {
     this.stopOpenHandler = undefined;
     this.controller?.abort();
     this.controller = undefined;
-    this.socket?.close(sessionEnded ? 1000 : 1011, sessionEnded ? 'Voice ended' : 'Voice end failed');
+    if (this.socket) closeSocket(this.socket, sessionEnded ? 1000 : FAILURE_CLOSE_CODE, sessionEnded ? 'Voice ended' : 'Voice end failed');
     this.socket = undefined;
     this.audio.dispose();
     this.setMicrophone('off');

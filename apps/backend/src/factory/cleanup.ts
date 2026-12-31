@@ -286,20 +286,24 @@ export function registerFactoryCleanupRoute(app: FastifyInstance): void {
             const now = Date.now();
             const closedSince = new Date(now - closedIssueWindowMs).toISOString();
             const token = await getToken();
-            const source = await app.factoryBoardReader.read(project.repo, token, closedSince);
+            // This load may replace one a change overtook, so it cannot use the records read above.
+            const [source, currentTasks, currentReleases] = await Promise.all([
+              app.factoryBoardReader.read(project.repo, token, closedSince),
+              tasks.list({ projectId: project.id, limit: 1000, offset: 0 }),
+              releases.read(project.id),
+            ]);
             app.factoryBoardCache.recordSource(project.id, source);
             const board = createFactoryBoard(
               project.id,
               project.repo,
               source,
-              taskRecords,
-              releaseRecords.pullRequests,
+              currentTasks,
+              currentReleases.pullRequests,
               now,
             );
             if (!isFactoryBoard(board)) throw new Error('Invalid factory board response');
             return board;
           });
-          stale = stale || cachedBoard.stale;
           const refreshedSource = cachedBoard.source
             ? { ...cachedBoard.source, stale: cachedBoard.stale }
             : app.factoryBoardCache.getCachedSource(project.id, { allowStale: true });

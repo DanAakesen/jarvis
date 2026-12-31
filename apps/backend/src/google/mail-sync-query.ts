@@ -1,4 +1,5 @@
 import type { MailAddress, MailMessage, MailThread, MailThreadsQuery, MailUnknownSender } from '@jarvis/contracts';
+import { notArchived } from './mail-read.js';
 import type { MirrorMessage, ThreadQuery, Token, TokenKind } from './mail-sync-types.js';
 
 const maxToken = 48;
@@ -162,11 +163,15 @@ export function folderQuery(q: Pick<MailThreadsQuery, 'folder' | 'labelId' | 'q'
     case 'spam': query.labels.push('SPAM'); break;
     case 'trash': query.labels.push('TRASH'); break;
     case 'label': query.labels.push(q.labelId!); break;
-    case 'archive': query.notLabels.push('INBOX', 'DRAFT', 'SENT'); break;
+    // Archive membership is per message: one archived message lists a conversation that also has Inbox or Sent ones.
+    case 'archive': query.anyMessageWithout = [...notArchived, ...(open ? [] : ['TRASH', 'SPAM'])]; break;
     case 'needs_reply': query.labels.push('INBOX'); query.needsReply = true; break;
     case 'waiting': query.labels.push('SENT'); query.waiting = true; break;
     case 'drafts': query.labels.push('DRAFT'); break;
   }
-  if (!open) for (const hidden of ['TRASH', 'SPAM']) if (!query.labels.includes(hidden) && !query.notLabels.includes(hidden)) query.notLabels.push(hidden);
+  // A message in the Inbox is never also in Trash or Spam, Archive excludes them per message above, and Waiting is
+  // decided by the last message alone: in none of these may a binned sibling hide a conversation.
+  const bySibling = q.folder !== 'archive' && q.folder !== 'waiting' && !query.labels.includes('INBOX');
+  if (!open && bySibling) for (const hidden of ['TRASH', 'SPAM']) if (!query.labels.includes(hidden) && !query.notLabels.includes(hidden)) query.notLabels.push(hidden);
   return { query, unsupported: parsed.unsupported };
 }

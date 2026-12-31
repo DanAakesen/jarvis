@@ -1,15 +1,25 @@
 import { z } from 'zod';
-import { mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
+import { mailDraftIdSchema, mailIdSchema, type MailPage, type MailThread, type MailThreadsQuery } from '@jarvis/contracts';
 import { GoogleApiError, type GoogleApiClient } from './api-client.js';
-import { matchesView, readThread, summarize, summaryMessage, message } from './mail-read.js';
+import { matchesView, readThread, summarize, conversationRow, hasDraft, summaryMessage, message, unreadIn, draftsChangedSince } from './mail-read.js';
 import { needsReply, type NeedsReplyOptions } from './mail-needs-reply.js';
 import { createMailReads, type MailReads } from './mail-readable.js';
 import { createCooldown, createLimiter, createQuota, newTally, quotaUnits, type Quota } from './mail-throttle.js';
-import { aborted, bindMailbox, boundedMap, check, cursor, digest, MailFault, resume, type Mailbox } from './mail-session.js';
+import { aborted, bindMailbox, boundedMap, check, cursor, digest, fault, MailFault, resume, type Mailbox } from './mail-session.js';
 
 const rowSchema = z.object({ id:mailIdSchema, historyId:z.unknown().optional(),
   message:z.object({ threadId:mailIdSchema, id:mailIdSchema }).optional() });
+const draftRowSchema = rowSchema.extend({ id:mailDraftIdSchema });
 type Row = z.infer<typeof rowSchema>;
+
+// Gmail's page tokens count positions, so a draft saved, discarded or sent while paging would repeat one draft and drop
+// another, on any later page. A drafts cursor therefore also carries the mailbox position the first page was read at and,
+// for a removal Gmail's history never reports, which drafts the page before it held.
+const draftCursorSchema = z.tuple([z.string(), z.string().regex(/^\d+$/u), z.string(), z.string()]); // page token, first page's history ID, previous page's token and drafts
+function draftCursor(value: string) {
+  try { return draftCursorSchema.parse(JSON.parse(value)); } catch { throw new MailFault(409,'stale_cursor'); }
+}
+const identity = (rows: { id: string }[]) => digest(rows.map(r => r.id)).slice(0,32);
 
 function listPath(box: Mailbox, q: MailThreadsQuery) {
   const scope = digest(box.accountId,q.folder,q.labelId,q.q);
@@ -17,7 +27,9 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
   const label = q.folder === 'label' ? q.labelId : q.folder === 'needs_reply' ? 'INBOX' :
     q.folder === 'waiting' ? 'SENT' : drafts || q.folder === 'archive' ? undefined : q.folder.toUpperCase();
   const params = new URLSearchParams({ maxResults: String(q.limit) });
-  if (q.cursor) params.set('pageToken',resume(scope,q.cursor));
+  const resumed = q.cursor ? resume(scope,q.cursor) : undefined;
+  const [token,since,priorToken,priorDrafts] = drafts && resumed ? draftCursor(resumed) : [resumed];
+  if (token) params.set('pageToken',token);
   if (label) params.set('labelIds',label);
   if (q.folder === 'spam' || q.folder === 'trash') params.set('includeSpamTrash','true');
   // Promotions, social, forum and update tabs never hold a personal request, so Gmail skips them before any thread is read.
@@ -25,23 +37,38 @@ function listPath(box: Mailbox, q: MailThreadsQuery) {
     q.folder === 'needs_reply' ? '-category:promotions -category:social -category:forums -category:updates' : '', q.q].filter(Boolean).join(' ');
   if (search) params.set('q',search);
   params.set('fields',drafts ? 'nextPageToken,drafts(id,message(id,threadId))' : 'nextPageToken,threads(id,historyId)');
-  return {scope,path:(drafts ? '/drafts?' : '/threads?') + params};
+  let prior: { path: string; drafts: string } | undefined;
+  if (priorDrafts !== undefined) {
+    const before = new URLSearchParams(params);
+    if (priorToken) before.set('pageToken',priorToken); else before.delete('pageToken');
+    prior = {path:'/drafts?' + before, drafts:priorDrafts};
+  }
+  return {scope,since,token,prior,path:(drafts ? '/drafts?' : '/threads?') + params};
 }
 
+/** The labels of each unread message, so one cached row can answer for whichever folder lists it. */
+const unreadLabels = (entries: { labelIds: string[] }[]) => entries.filter(m => m.labelIds.includes('UNREAD')).map(m => m.labelIds);
+/** Gmail may match `is:unread` on a message outside the listed folder, and such a row is not part of an unread view. */
+function unreadView(query = '') {
+  const terms = query.replace(/"[^"]*"/gu,' ');
+  return !/[({]|(^|\s)OR(\s|$)/u.test(terms) && /(^|\s)is:unread(\s|$)/iu.test(terms);
+}
 async function hydrate(box: Mailbox, row: Row, folder: MailThreadsQuery['folder'], own: ReadonlySet<string>,
   needs: NeedsReplyOptions = {}) {
   if (folder === 'drafts') {
     check(row.message,503,'incomplete_content');
     const entry = await summaryMessage(box,row.message.id);
     check(entry.threadId === row.message.threadId);
-    return {item:summarize(box,[entry],row.id)};
+    return {item:summarize(box,[entry],row.id), unread:unreadLabels([entry])};
   }
   const {entries,history} = await readThread(box,row.id,'summary');
   // Only a candidate that passes the header checks costs a full message read.
   const wanted = folder === 'needs_reply'
     ? await needsReply(box,entries,own,async id => { const raw = await message(box,id); check(raw.threadId === row.id); return raw; },needs)
     : matchesView(box,entries,folder);
-  return {item:wanted ? summarize(box,entries) : undefined, historyId:history};
+  // The Bin and Spam show what was thrown there; every other view shows the living conversation.
+  const item = !wanted ? undefined : folder === 'trash' || folder === 'spam' ? summarize(box,entries) : conversationRow(box,entries);
+  return {item, unread:unreadLabels(entries), historyId:history, drafted:hasDraft(entries)};
 }
 
 type Stage = 'session' | 'cooldown' | 'profile' | 'list' | 'thread' | 'draft' | 'complete';
@@ -70,7 +97,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
   options: {quota?: Quota, observe?: (account: string, thread: string, history: string) => void, reads?: MailReads} = {}) {
   const quota = options.quota ?? createQuota();
   const reads = options.reads ?? createMailReads();
-  const summaries = new Map<string,{item:MailThread | undefined,expires:number}>();
+  const summaries = new Map<string,{item:MailThread | undefined,unread:string[][],expires:number}>();
   const own = new Map<string,{addresses:Set<string>,expires:number}>();
   const running = new Map<string,Run>();
   // A thread read is 40 quota units and a message read 20 to 60, so starts are spaced by units across every request.
@@ -117,13 +144,14 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
 
   async function loadPage(session: Mailbox, q: MailThreadsQuery, active: AbortSignal, metrics: MailListMetrics) {
     const box: Mailbox = {...session,call:(path,options) => limit(active,() => session.call(path,options),quotaUnits(path,options?.method) / 40)};
-    const {scope,path} = listPath(box,q);
+    const {scope,since,token,prior,path} = listPath(box,q);
     const drafts = q.folder === 'drafts';
-    const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : 'all';
+    const view = q.folder === 'needs_reply' || q.folder === 'waiting' ? q.folder : q.folder === 'trash' || q.folder === 'spam' ? 'bin' : 'all';
     const target = (row: Row) => drafts ? row.message?.id : row.id;
     const known = q.folder === 'needs_reply' ? await ownAddresses(box,active) : {addresses:new Set<string>(),complete:true};
     const aliases = known.addresses;
     let missing: string | undefined;
+    const inFolder = (item: MailThread | undefined, unread: string[][]) => item && {...item,unread:unreadIn(unread,q.folder,q.labelId)};
 
     async function readRow(row: Row) {
       active.throwIfAborted();
@@ -132,7 +160,7 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       const cached = key ? summaries.get(key) : undefined;
       if (cached && cached.expires > Date.now()) {
         metrics.reused++;
-        return cached.item;
+        return inFolder(cached.item,cached.unread);
       }
       metrics.hydrated++;
       let result;
@@ -146,21 +174,34 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
         return undefined;
       }
       active.throwIfAborted();
-      // A summary decided without the aliases is never kept: the next request asks for the aliases again.
-      if (key && known.complete && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
+      // A summary decided without the aliases is never kept: the next request asks for the aliases again. Nor is one of a
+      // conversation with a draft, which can be discarded without moving the history ID.
+      if (key && known.complete && !result.drafted && result.historyId === row.historyId && (!result.item || Buffer.byteLength(JSON.stringify(result.item)) <= 16_384)) {
         if (summaries.size >= 512) summaries.delete(summaries.keys().next().value!);
-        summaries.set(key,{item:result.item,expires:Date.now()+summaryTtl});
+        summaries.set(key,{item:result.item,unread:result.unread,expires:Date.now()+summaryTtl});
         if (!expiry) pruneSummaries();
       }
-      return result.item;
+      return inFolder(result.item,result.unread);
     }
 
     for (let pass = 0; pass < 2; pass++) {
       metrics.stage = 'list';
       const listStart = Date.now();
       const listing = await session.call(path).finally(() => { metrics.listMs += Date.now() - listStart; });
-      const rows = z.array(rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
+      const rows = z.array(drafts ? draftRowSchema : rowSchema).max(q.limit).default([]).parse(listing[drafts ? 'drafts' : 'threads']);
       metrics.rows = rows.length;
+      // Checked after this page is read, so any change that shifted it since the first page is seen. Expired history counts.
+      if (since) {
+        const start = Date.now();
+        const changed = await draftsChangedSince(session,since).catch(error => { if (fault(error).code === 404) return true; throw error; })
+          .finally(() => { metrics.listMs += Date.now() - start; });
+        check(!changed,409,'stale_cursor');
+      }
+      if (prior) {
+        const start = Date.now();
+        const before = await session.call(prior.path).finally(() => { metrics.listMs += Date.now() - start; });
+        check(identity(z.array(draftRowSchema).max(q.limit).default([]).parse(before.drafts)) === prior.drafts,409,'stale_cursor');
+      }
       if (!drafts) for (const row of rows) if (typeof row.historyId === 'string') options.observe?.(box.accountId,row.id,row.historyId);
       metrics.stage = drafts ? 'draft' : 'thread';
       // A 404 only proves a deletion race when the refreshed page no longer lists that resource.
@@ -168,8 +209,9 @@ export function createMailList(google: GoogleApiClient | undefined, owner: strin
       // Finish the in-flight reads so a simultaneous permission or quota failure still surfaces.
       const items = await boundedMap(rows,async row => !pass && missing ? undefined : readRow(row));
       if (!pass && missing) continue;
-      const page = {items:items.filter((i): i is MailThread => !!i),
-        nextCursor:listing.nextPageToken ? cursor(scope,z.string().parse(listing.nextPageToken)) : null,
+      const next = listing.nextPageToken ? z.string().parse(listing.nextPageToken) : undefined;
+      const page = {items:items.filter((i): i is MailThread => !!i && (!unreadView(q.q) || i.unread)),
+        nextCursor:next ? cursor(scope,drafts ? JSON.stringify([next,since ?? resume(session.accountId,session.syncCursor),token ?? '',identity(rows)]) : next) : null,
         syncCursor:session.syncCursor, stale:false, fetchedAt:new Date().toISOString()};
       metrics.stage = 'complete';
       return page;

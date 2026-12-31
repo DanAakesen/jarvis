@@ -91,7 +91,7 @@ function server(store: AzureUsageStore, settings: Settings = {}) {
     const response = await app.inject({ url: '/usage/azure' + query });
     expect(response.statusCode).toBe(200);
     expect(response.headers['cache-control']).toBe('private, no-store');
-    expect(response.body).not.toMatch(/private|groupKeys|token|costs":\{|"scope_hash"/iu);
+    expect(response.body).not.toMatch(/private|groupKeys|dailyMicros|token|costs":\{|"scope_hash"/iu);
     return response.json<AzureUsageResponse>();
   };
   const monitor = createArmBudgetReader({ resourceId: settings.resource ?? resource, quotaFetch,
@@ -224,6 +224,33 @@ describe('Azure Usage across revisions', () => {
     expect(await reader.read()).toMatchObject({ bill: { total: 20, breakdown: { status: 'unavailable' } } });
     expect(reader.calls).toEqual([]);
   });
+
+  // #2912: a restart computes the budget from the stored bill, so its daily millionths must be stored with it.
+  it.each([false, true])('computes the budget from a restored bill without a cost query (saved without exact days: %s)',
+    async legacy => {
+      const store = memory();
+      const older: AzureUsageStore = { ...store, write: (group, slot, version, payload) => store.write(group, slot, version,
+        legacy && payload ? payload.replace(/,"dailyMicros":\[[^\]]*\]/u, '') : payload) };
+      // 99.999999 of 100: each rounded day shows 50, and rounding each service would lift the 19th to 50 too.
+      const rows = () => Response.json({ properties: {
+        columns: ['PreTaxCost', 'UsageDate', 'ServiceName', 'Currency'].map(name => ({ name })),
+        rows: [[50, 20261218, 'Compute', 'DKK'],
+          [24.9999995, 20261219, 'Compute', 'DKK'], [24.9999995, 20261219, 'Storage', 'DKK']],
+      } });
+      await server(older, { respond: step => step === 'bill' ? rows()
+        : step === 'budget' ? new Response(null, { status: 500 }) : undefined }).read();
+      advance(6);
+      const restarted = server(store);
+      const { budget } = await restarted.read();
+      expect(restarted.calls).not.toContain('bill');
+      expect(restarted.calls).not.toContain('actual');
+      // An older snapshot holds only the rounded days until its next refresh.
+      expect(budget).toMatchObject({ status: 'ok', spent: 100,
+        ...(legacy ? {} : { alert: 'forecast_over', forecast: { total: 102, reachedOn: '2026-12-20' } }) });
+      const again = server(store);
+      expect((await again.read()).budget).toEqual(budget);
+      expect(again.calls).not.toContain('budget');
+    });
 
   it('stops waiting for a slow replica without racing its optional calls', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });

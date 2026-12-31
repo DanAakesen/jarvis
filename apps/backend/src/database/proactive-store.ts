@@ -5,7 +5,7 @@ import { backgroundTurnAllowance } from '@jarvis/contracts';
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { readWakeLog } from './proactive-wake-log.js';
-import { databaseReadRequest } from './wake-retry.js';
+import { cancellable, databaseReadRequest } from './wake-retry.js';
 import {
   briefingSlotAliases,
   copenhagenDayStart,
@@ -319,13 +319,13 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
   const { reserveSpend, releaseSpend, recoverSpend, settle, rehearsalTotals } = standaloneSpend(pool, owner);
   const defaults = defaultProactiveSettings();
   const preferenceListeners = new Set<() => void>();
-  const readSettings = async (): Promise<ProactiveSettings> => {
-    const { recordset } = await databaseReadRequest(pool)
-      .input('owner', sql.UniqueIdentifier, owner)
+  const readSettings = async (signal?: AbortSignal): Promise<ProactiveSettings> => {
+    const { recordset } = await cancellable(databaseReadRequest(pool)
+      .input('owner', sql.UniqueIdentifier, owner), signal, request => request
       .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
           daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
           news_feeds_json, brain_instructions, schedule_json
-        FROM dbo.proactive_settings WHERE owner_object_id = @owner;`);
+        FROM dbo.proactive_settings WHERE owner_object_id = @owner;`));
     return recordset[0] ? proactiveSettingsFromRow(recordset[0], defaults) : {
       ...defaults,
       sources: { ...defaults.sources },
@@ -986,10 +986,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
       },
     },
     sources: {
-      async list() {
-        const { recordset } = await databaseReadRequest(pool)
-          .input('owner', sql.UniqueIdentifier, owner)
-          .query<{
+      async list(signal) {
+        const { recordset } = await cancellable(databaseReadRequest(pool)
+          .input('owner', sql.UniqueIdentifier, owner), signal, request => request.query<{
             source_id: SourceId;
             state: SourceStatus['state'];
             reason: string | null;
@@ -998,7 +997,7 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
             invalidated_at: Date | string | null;
           }>(
             `SELECT source_id, state, reason, observed_at, verified_at, invalidated_at
-              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`);
+              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`));
         return recordset.map((row) => ({
           id: row.source_id,
           label: sourceLabels[row.source_id],

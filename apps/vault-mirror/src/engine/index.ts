@@ -1,4 +1,4 @@
-import { contentHash, contentSize, foldPath, isSafePath, isWindowsCompatiblePath, normalizeContent, normalizePath } from './normalize.js';
+import { contentHash, contentSize, foldPath, isSafePath, isWindowsCompatiblePath, normalizeContent, normalizePath, placeInFolders, spellingsByIdentity } from './normalize.js';
 import { isApprovedPath } from './policy.js';
 import type { Action, BaseRecord, FileRecord, GuardReason, Plan, ReconcileInput, Side, SkipReason } from './types.js';
 
@@ -12,7 +12,7 @@ type Index = Map<string, Entry>;
 /** All dependencies, content and time are supplied; this function performs no I/O. */
 export function planReconcile(input: ReconcileInput): Plan {
   const plan: Plan = {
-    actions: [], skipped: [], verdict: 'ok',
+    actions: [], settled: [], unwritten: [], resolved: [], deferred: [], skipped: [], verdict: 'ok',
     counters: {
       approved: 0, pushed: 0, writtenBack: 0, deleted: 0, conflicts: 0,
       skipped: 0, credentialMatches: 0, pendingWriteBack: 0,
@@ -60,6 +60,11 @@ export function planReconcile(input: ReconcileInput): Plan {
   const O = index(input.O, true);
   const G = index(input.G, true);
   const B = index(input.B, false);
+  for (const occupied of input.occupiedPaths ?? []) {
+    const path = normalizePath(occupied);
+    if (isSafePath(path)) filePaths.add(foldPath(path));
+  }
+  for (const path of input.serverCollisions ?? []) collisions.add(foldPath(path));
   for (const path of filePaths) {
     const segments = path.split('/');
     for (let end = 1; end < segments.length; end++) {
@@ -97,13 +102,25 @@ export function planReconcile(input: ReconcileInput): Plan {
     hash: contentHash(text), size: contentSize(text), mode: '100644',
   });
   const writeBackEnabled = input.writeBack === 'on' && !input.baseFreshlyInitialized;
+  const folders = {
+    O: spellingsByIdentity(input.folders?.O ?? []),
+    G: spellingsByIdentity(input.folders?.G ?? []),
+  };
+  const pending = new Map([...input.pending ?? []].map(([path, record]) => [normalizePath(path), record]));
+  const settled: Action[] = [];
+  const retries: Action[][] = [];
+  const held: Action[][] = [];
   const candidates: Action[][] = [];
 
   for (const path of paths) {
     if (collisions.has(foldPath(path))) { skip(path, 'path-collision'); continue; }
     const o = O.get(path);
     const g = G.get(path);
-    const b = B.get(path);
+    const retry = pending.has(path);
+    const intent = pending.get(path);
+    // Obsidian already holds the retry's result, so that result is the base to compare this note with.
+    const landed = retry && o?.record.hash === intent?.hash;
+    const b: Entry | undefined = !landed ? B.get(path) : intent && { sourcePath: path, record: intent };
     const records = [o, g, b].filter((entry): entry is Entry => entry !== undefined);
     if (records.some(({ record }) => !/^[a-f0-9]{64}$/.test(record.hash) ||
       !Number.isSafeInteger(record.size) || record.size < 0)) {
@@ -119,10 +136,15 @@ export function planReconcile(input: ReconcileInput): Plan {
       const propagate = (text: string, sides: readonly ('O' | 'G')[]): void => {
         const normalized = normalizeContent(text);
         if (contentSize(normalized) > input.policy.maxNoteBytes) throw new Error('oversized');
-        if (input.policy.secretPatterns.some(pattern => pattern.test(normalized))) throw new Error('secret-match');
+        // A byte order mark must not hide a match from a start-anchored pattern.
+        const screened = normalized.replace(/^\uFEFF/u, '');
+        if (input.policy.secretPatterns.some(pattern => pattern.test(screened))) throw new Error('secret-match');
         const record = recordFor(normalized);
         for (const side of sides) {
           const present = side === 'O' ? o : g;
+          // A merge can equal one side already; that side needs no write.
+          if (present?.record.hash === record.hash) continue;
+          if (!present && placeInFolders(path, folders[side]) === undefined) throw new Error('path-collision');
           pathActions.push({ kind: present ? `updateOn${side}` : `createOn${side}`, path, text: normalized, record });
         }
         pathActions.push({ kind: 'recordBase', path, record, text: normalized });
@@ -156,17 +178,27 @@ export function planReconcile(input: ReconcileInput): Plan {
           propagate(merged.text, ['G', 'O']);
         } else conflict();
       }
+      if (landed && writeBackEnabled) {
+        settled.push(intent ? { kind: 'recordBase', path, record: intent, text: read('O', o!) } :
+          { kind: 'forgetBase', path });
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : '';
-      skip(path, reason === 'secret-match' || reason === 'oversized' || reason === 'content-mismatch'
-        ? reason : 'content-unavailable');
+      skip(path, reason === 'secret-match' || reason === 'oversized' || reason === 'content-mismatch' ||
+        reason === 'path-collision' ? reason : 'content-unavailable');
       continue;
     }
-    if (resolved) counts.resolvedInObsidianFavor++;
-    if (pathActions.length > 0) candidates.push(pathActions);
+    if (resolved) {
+      counts.resolvedInObsidianFavor++;
+      plan.resolved.push(path);
+    }
+    if (pathActions.length > 0) (!retry ? candidates : input.writeBack === 'on' ? retries : held).push(pathActions);
   }
 
-  const proposed = candidates.flat();
+  // Guards see retries and new work together, against the inventories as the run found them.
+  const proposed = [...retries, ...held, ...candidates].flat();
+  const obsidianPaths = (actions: readonly Action[]): string[] =>
+    actions.filter(action => action.kind.endsWith('OnO')).map(action => action.path);
   for (const action of proposed) {
     if (action.kind.endsWith('OnG')) counts.changedOnG++;
     if (action.kind.endsWith('OnO')) counts.changedOnO++;
@@ -181,8 +213,9 @@ export function planReconcile(input: ReconcileInput): Plan {
     if (counts.deletedOnO > 0) guard('max-deletes-O');
   }
   const tripped = Object.keys(counts.guardReasons).length > 0;
-  counts.pendingWriteBack = !writeBackEnabled || tripped ? counts.changedOnO : 0;
   if (tripped) {
+    plan.unwritten = obsidianPaths(proposed);
+    counts.pendingWriteBack = plan.unwritten.length;
     plan.verdict = 'guard-tripped';
     plan.reason = 'guard-tripped';
     return plan;
@@ -192,7 +225,7 @@ export function planReconcile(input: ReconcileInput): Plan {
   let selectedChangesOnO = 0;
   let selectedDeletesOnG = 0;
   let selectedDeletesOnO = 0;
-  for (const group of candidates) {
+  for (const group of [...retries, ...candidates]) {
     const changesOnG = group.filter(action => action.kind.endsWith('OnG')).length;
     const changesOnO = group.filter(action => action.kind.endsWith('OnO')).length;
     const deletesOnG = group.filter(action => action.kind === 'deleteOnG').length;
@@ -201,6 +234,9 @@ export function planReconcile(input: ReconcileInput): Plan {
         selectedChangesOnO + changesOnO > input.limits.maxChanged ||
         selectedDeletesOnG + deletesOnG > input.limits.maxDeletes ||
         selectedDeletesOnO + deletesOnO > input.limits.maxDeletes) {
+      counts.deferredOnG += changesOnG;
+      counts.deferredOnO += changesOnO;
+      plan.deferred.push(group[0]!.path);
       continue;
     }
     selected.push(...group);
@@ -209,14 +245,15 @@ export function planReconcile(input: ReconcileInput): Plan {
     selectedDeletesOnG += deletesOnG;
     selectedDeletesOnO += deletesOnO;
   }
-  counts.deferredOnG = counts.changedOnG - selectedChangesOnG;
-  counts.deferredOnO = counts.changedOnO - selectedChangesOnO;
-  counts.pendingWriteBack = writeBackEnabled ? counts.deferredOnO : counts.changedOnO;
-  const pendingPaths = new Set(selected.filter(action => action.kind.endsWith('OnO')).map(action => action.path));
+  const selectedOnO = new Set(obsidianPaths(selected));
   plan.actions = selected.filter(action => writeBackEnabled || (
     !action.kind.endsWith('OnO') &&
-    !((action.kind === 'recordBase' || action.kind === 'forgetBase') && pendingPaths.has(action.path))
+    !((action.kind === 'recordBase' || action.kind === 'forgetBase') && selectedOnO.has(action.path))
   ));
+  plan.settled = settled;
+  const written = new Set(obsidianPaths(plan.actions));
+  plan.unwritten = obsidianPaths(proposed).filter(path => !written.has(path));
+  counts.pendingWriteBack = plan.unwritten.length;
   for (const action of plan.actions) {
     if (action.kind === 'createOnG' || action.kind === 'updateOnG') counts.pushed++;
     if (action.kind === 'createOnO' || action.kind === 'updateOnO') counts.writtenBack++;

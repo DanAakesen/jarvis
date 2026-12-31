@@ -727,8 +727,6 @@ export function TaskDetailPage({ backendUrl, getAccessToken, taskId, compact = f
       data-task-state={task?.state}
       {...(compact ? { 'aria-label': `Details for task ${taskId}` } : { 'aria-labelledby': 'task-heading' })}
     >
-      {!compact && <Link className="home-link" to="/factory/kanban">Back to Kanban</Link>}
-      {!compact && <h1 id="task-heading">{task?.title ?? `Task ${taskId}`}</h1>}
       {result.status === 'loading' && <StateMessage variant="loading" loaderVariant="panel" message="Loading task details" />}
       {result.status === 'error' && (
         <StateMessage variant="error" className="task-detail-error" message={result.message}
@@ -824,26 +822,6 @@ export function TaskDetailPage({ backendUrl, getAccessToken, taskId, compact = f
                 : 'Not reported'}</dd></div>
             </dl>
           )}
-          {!compact && <section className="task-detail-section" aria-labelledby="disk-heading">
-            <h2 id="disk-heading">Sandbox disk</h2>
-            {measurements.length === 0
-              ? <p>No measurements</p>
-              : (
-                <ol className="task-disk-list">
-                  {measurements.map(({ event, reading }) => (
-                    <li key={event.id}>
-                      <h3>{event.type === 'disk_low' ? 'Low disk warning' : 'Session snapshot'}</h3>
-                      <p className="task-disk-time">{formatDate(event.at)}</p>
-                      <dl className="task-disk-meta">
-                        <div><dt>Total</dt><dd>{formatDisk(reading.disk_total_bytes)}</dd></div>
-                        <div><dt>Free</dt><dd>{formatDisk(reading.disk_free_bytes)}</dd></div>
-                        <div><dt>Threshold</dt><dd>{formatDisk(reading.threshold_bytes)}</dd></div>
-                      </dl>
-                    </li>
-                  ))}
-                </ol>
-              )}
-          </section>}
           <section className="task-detail-section task-usage" aria-labelledby="usage-heading">
             <h2 id="usage-heading">Usage</h2>
             {task.usage.length === 0

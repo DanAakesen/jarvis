@@ -109,7 +109,8 @@ export interface FindingWriteGuard {
 }
 
 export interface ProactiveSettingsStore {
-  read(): Promise<ProactiveSettings>;
+  /** `signal` cancels a read that no longer has a caller; one still waiting for a database connection is never sent. */
+  read(signal?: AbortSignal): Promise<ProactiveSettings>;
   patch(patch: ProactiveSettingsPatch, expectedRevision?: string): Promise<ProactiveSettings>;
   subscribePreferencesChanged(listener: () => void): () => void;
 }
@@ -154,7 +155,7 @@ export interface ProactiveRunsStore {
   markInterruptedOnStartup(now?: Date): Promise<number>;
 }
 export interface ProactiveSourceStatusStore {
-  list(): Promise<SourceStatus[]>;
+  list(signal?: AbortSignal): Promise<SourceStatus[]>;
   upsert(status: SourceStatus, xStreamHolder?: string): Promise<void>;
 }
 export type ProactiveSpendKind = 'turn' | 'scoring' | 'rehearsal' | 'home';

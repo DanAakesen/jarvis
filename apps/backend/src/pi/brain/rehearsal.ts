@@ -599,7 +599,6 @@ export function createRehearsalRunner(options: RehearsalRunnerOptions) {
         // A hung read, scorer or wake must not hold the real brain: at the deadline the run is aborted and the hold released.
         const deadline = AbortSignal.timeout(REHEARSAL_DEADLINE_MS);
         const attempt = attemptRun(request, deadline);
-        attempt.catch(() => undefined);
         const expired = new Promise<'expired'>((resolve) => deadline.addEventListener('abort', () => resolve('expired'), { once: true }));
         const outcome = await Promise.race([attempt, expired]);
         if (outcome !== 'expired') return outcome;

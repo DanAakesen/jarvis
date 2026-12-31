@@ -13,6 +13,7 @@ import { ConfigurationError, loadConfig } from './config.js';
 import { createLogger, createTelemetry, errorClassName, safeErrorFields } from './logging.js';
 import { shutdown } from './shutdown.js';
 import { loadDatabaseConfig } from './database/config.js';
+import { createCallPresence } from './database/call-presence.js';
 import { createDatabase, registerDatabase } from './database/lifecycle.js';
 import { createToolCallStore } from './database/tool-call-store.js';
 import { createSettingsStore } from './database/settings-store.js';
@@ -92,6 +93,7 @@ import {
 } from './core/approval-interpreter-foundry.js';
 import { jsonReservationDkk, settlementCeiling } from './core/usage-pricing.js';
 import { createWatchTaskSubmissionStore } from './database/watch-task-submission-store.js';
+import { createTestVerdictStore } from './database/test-verdict-store.js';
 import { createDictateCaptureStore } from './database/dictate-capture-store.js';
 import { createJevPcActPlanner } from './pc/pc-act.js';
 import { createRecipeModule } from './core/recipe-management.js';
@@ -248,6 +250,8 @@ import { createNotesFolderOrderModule } from './vault/folder-order.js';
 import { createNotesPreferencesModule } from './vault/notes-preferences.js';
 import { createNotesPreferencesStore } from './database/notes-preferences-store.js';
 import { createNotesFolderOrderStore } from './database/notes-folder-order-store.js';
+import { createGroceriesModule } from './groceries/index.js';
+import { createGroceryStore } from './groceries/store.js';
 import { createWeatherModule } from './core/weather.js';
 import {
   assessVaultIndex, createSystemStatusReader, type SystemStatusReader,
@@ -287,10 +291,10 @@ import type { ProactiveSource } from './proactive/types.js';
 import { sqlBriefingStore } from './database/home-briefing-store.js';
 import { createHomeBriefing } from './home/briefing.js';
 import {
-  createHomeGenerationStore, createHomeGenerator, type HomeGenerator, type HomeModel,
+  createHomeGenerationStore, createHomeGenerator, type HomeGenerator,
 } from './home/generation.js';
 import { composeHomeHealth } from './home/health-composition.js';
-import { createFoundryHomeModel } from './home/model.js';
+import { createPiHomeModel } from './pi/brain/home-look.js';
 import { createSqlHomeBackend } from './database/home-generation-store.js';
 import { registerBriefingRoutes } from './home/briefing-routes.js';
 import { registerHomeBriefRoutes } from './home/brief.js';
@@ -321,6 +325,7 @@ try {
   const telemetry = await createTelemetry(config.applicationInsightsConnectionString);
   const logger = createLogger(config, telemetry);
   const database = databaseConfig ? createDatabase(databaseConfig) : undefined;
+  const callPresence = databaseConfig ? createCallPresence(databaseConfig) : undefined;
   const piActionReceipts = database ? createPiActionReceiptStore(database.pool, config.auth.ownerObjectId) : undefined;
   const activityKitConfig = loadActivityKitConfig();
   if (activityKitConfig && !database) throw new ConfigurationError('JARVIS_ACTIVITYKIT_ENABLED requires the existing SQL pool');
@@ -1177,6 +1182,7 @@ try {
     : undefined;
   const webhookDeliveryStore = database ? createWebhookDeliveryStore(database.pool, alertNotifier) : null;
   const releaseViewStore = database ? createReleaseViewStore(database.pool) : undefined;
+  const testVerdictStore = database ? createTestVerdictStore(database.pool) : undefined;
   const releaseGraphReader = githubAppTokenIssuer
     ? createGitHubReleaseGraphReader(githubAppTokenIssuer)
     : undefined;
@@ -1542,42 +1548,26 @@ try {
   const legacyPiPricingModel = () => piGateway?.activePricingModel ? piGateway.activePricingModel() : piGateway?.activeModel?.();
   const currentPiWakePreflightDkk = () => piBrain.wakePreflightDkk(legacyPiPricingModel);
   let homeGenerator: HomeGenerator | undefined;
-  const homeUsageRecorder = usageStore?.recordFoundryUsage;
-  const homeModel: HomeModel | undefined = approvalEndpoint && credential && homeUsageRecorder ? createFoundryHomeModel({
-    catalogue: modelCatalogue,
-    configuredModel: routineModel,
-    endpoint: approvalEndpoint,
-    scope: FOUNDRY_SCOPE,
-    getToken: async (scope, abortSignal) => {
-      const token = await credential.getToken(scope, { abortSignal });
-      if (!token) throw new Error('Home identity unavailable');
-      return token.token;
-    },
-    recordUsage: homeUsageRecorder,
-    onFailure: onFoundryJsonFailure,
-  }) : undefined;
   const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
     brainComms && piArea && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
       situation: piSituationService,
-      settings: async signal => (await piStore.readBrainSwitch(config.auth.ownerObjectId, signal)).enabled
-        ? proactiveStore.settings.read() : null,
+      settings: async signal => {
+        const [brain, settings] = await Promise.all([
+          piStore.readBrainSwitch(config.auth.ownerObjectId, signal), proactiveStore.settings.read(signal),
+        ]);
+        return brain.enabled ? settings : null;
+      },
       instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
+      aboutMe: async () => (await readSettings(settingsStore)).aboutMe.text,
       now: () => new Date(),
+      log: fields => logger.warn(fields, 'home.briefing_read'),
       // Home has its own admission (sublimit inside the shared cap); it no longer waits on the PI daily allowance.
       budget: async (_settings, at) => homeGenerator ? homeGenerator.admission(at) : 'unavailable',
       onRequested: () => homeGenerator?.wake(),
+      invitationHeld: () => homeGenerator?.looking() ?? false,
       ...composeHomeHealth(config, database.pool, logger),
     }) : undefined;
-  if (briefing && database && homeModel) {
-    homeGenerator = createHomeGenerator({
-      briefing,
-      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
-      model: homeModel,
-      now: () => new Date(),
-      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
-    });
-  }
   const brainControl = piGateway && piStore && brainComms && proactiveStore && piSituationService
     ? createBrainControl({
       owner: config.auth.ownerObjectId,
@@ -1652,6 +1642,7 @@ try {
       ],
     }),
   };
+  const groceryStore = settingsStore ? createGroceryStore(settingsStore, config.auth.ownerObjectId) : undefined;
   const modules: BackendModule[] = createProductionModules({
     core: coreModule,
     memory: memoryModule,
@@ -1685,6 +1676,11 @@ try {
     workspacePins: workspacePinsModule,
     notesFolderOrder: notesFolderOrderModule,
     notesPreferences: notesPreferencesStore ? createNotesPreferencesModule(notesPreferencesStore) : undefined,
+    groceries: groceryStore ? createGroceriesModule({
+      store: groceryStore,
+      ...(approvalNotifications ? { sender: approvalNotifications.sender } : {}),
+      logger,
+    }) : undefined,
     screenVision: screenVisionModule,
     visionWatch: visionWatchModule,
     voiceRelay: voiceRelayModule,
@@ -2136,6 +2132,7 @@ try {
   const app = buildApp(config, logger, {
     piAuth,
     piBudgetSettings,
+    ...(callPresence ? { callPresence } : {}),
     ...(decisionsAvailable ? { uiNavigationDecisionProvider: decisions } : {}),
     ...(appleMapsServer ? { appleMapsServer } : {}),
     ...(piGateway ? { piAgent: piGateway } : {}),
@@ -2212,6 +2209,7 @@ try {
     ...(browserAgent ? { browserAgent } : {}),
     ...(database ? { databaseStatus: () => database.isWaking() } : {}),
     ...(releaseViewStore ? { releaseViewStore } : {}),
+    ...(testVerdictStore ? { testVerdictStore } : {}),
     ...(releaseGraphReader ? { releaseGraphReader } : {}),
     ...(database && taskStore && settingsStore && nowFeedStore ? {
       ...(projectStore ? { projectStore } : {}),
@@ -2645,7 +2643,8 @@ try {
     readWakeSources: (context, recordPriority, evidence) => readWakeSources(piSources, context, vaultClient, recordPriority, googleApiClient, settingsStore, evidence),
     takeLiveSourceContext: liveXContext.take,
     ...(activeXWatches ? { readXWatchlist: activeXWatches } : {}),
-    ...(config.inboxEnabled && inboxIndex ? { readLooseEnds: (signal: AbortSignal) => readLooseEnds(inboxIndex, signal) } : {}),
+    ...(config.inboxEnabled && inboxIndex
+      ? { readLooseEnds: (signal: AbortSignal, readOnly?: boolean) => readLooseEnds(inboxIndex, signal, readOnly) } : {}),
     // The wake reads p0.md directly (readWakeSources), so the indexed copy keeps only the Vault maps.
     ...(vaultPiContext ? { readIndexedContext: (signal: AbortSignal) => vaultPiContext.read(signal, { priorities: false, curatedMap: false }) } : {}),
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
@@ -2680,7 +2679,7 @@ try {
       route: piBrain.route, pi: piBrain.priority, brainSelection: piGateway.brainSelection,
       activePricingModel: piGateway.activePricingModel, wakePreflightDkk: currentPiWakePreflightDkk,
       context: { ...brainContext, takeLiveSourceContext: liveXContext.peek, ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}) },
-      brainBusy: () => heldBrain?.busy ?? false,
+      brainBusy: () => (heldBrain?.busy ?? false) || (homeGenerator?.looking() ?? false),
     })
     : undefined;
   if (rehearsals) {
@@ -2735,6 +2734,7 @@ try {
           briefing, afterScheduledWake, queue, gateway: piGateway, proactive: proactiveStore, piStore, comms: brainComms,
           // Any stored route this build cannot run, or an unreadable one, claims nothing.
           route: piBrain.route,
+          ownerWork: app.ownerWork,
           ...(piActionReceipts ? { actionReceipts: piActionReceipts } : {}),
           ...(runReflection ? { runReflection: piBrain.judgmentWork(runReflection, 'deferred') } : {}),
           ...(readMorningProfileSeed ? { readMorningProfileSeed } : {}),
@@ -2775,11 +2775,39 @@ try {
   });
   // Switching event alerts on (Settings or update_settings in Chat) plans them at once instead of at the next interval.
   app.nowEventHub.subscribe((event) => { if (event.type === 'settings_changed') triggerEventAlertPlanning(); });
+  // PI writes every Home assessment. Where no wake has covered a planned look, this asks PI for one made only for Home.
+  if (briefing && database && piGateway && proactiveStore) {
+    const conversations = conversationStore;
+    homeGenerator = createHomeGenerator({
+      briefing,
+      store: createHomeGenerationStore(createSqlHomeBackend(database.pool, config.auth.ownerObjectId)),
+      model: createPiHomeModel({
+        gateway: piGateway, route: piBrain.route, readers: brainContext, settings: () => proactiveStore.settings.read(),
+        busy: () => (heldBrain?.busy ?? false) || (rehearsals?.active ?? false),
+        ...(piStore?.recentOutreach ? {
+          recentOutreach: (at: Date, signal: AbortSignal) => piStore.recentOutreach!(config.auth.ownerObjectId, at, signal),
+        } : {}),
+        ...(conversations ? {
+          recentConversation: async () => (await conversations.getHistory({
+            limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
+          })).messages,
+        } : {}),
+        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal)).matchesOnly } : {}),
+        timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(),
+      }),
+      now: () => new Date(),
+      log: { info: (fields, message) => logger.info(fields, message), warn: (fields, message) => logger.warn(fields, message) },
+    });
+  }
   registerBriefingRoutes(app, config.auth.ownerObjectId, briefing, homeGenerator);
   if (homeGenerator) {
     const generator = homeGenerator;
     app.addHook('onReady', async () => { generator.start(); });
     app.addHook('onClose', async () => { generator.stop(); });
+    app.ownerWork.add({
+      gap: { key: 'home', en: 'the Home briefing', da: 'Home-briefingen' },
+      stop: owner => (owner === config.auth.ownerObjectId.toLowerCase() ? generator.stopRunning() : 0),
+    });
   }
   if (settingsStore) registerHomeBriefRoutes(app, {
     ownerObjectId: config.auth.ownerObjectId,
@@ -2831,6 +2859,7 @@ try {
   });
   if (database) registerDatabase(app, database);
   else logger.info('database.not_configured');
+  if (callPresence) app.addHook('onClose', async () => { await callPresence.close(); });
   app.addHook('onClose', () => systemStatusReader.flush());
   let stopBudgetMonitor: (() => Promise<void>) | undefined;
   if (budgetReader && budgetAlertStore) {

@@ -59,6 +59,7 @@ const failureEvents = new Set([
   'dispatcher.operation_failed', 'github.checks_loop_recovery_failed', 'pc.status_update_failed',
   'google.refresh_token_expired_alert_unavailable', 'google.refresh_token_expired_alert_persistence_failed',
   'google.calendar_batch_item_failed',
+  'groceries.request_failed', 'groceries.wake_unavailable',
   'daily.health_processing_retry',
   'telemetry.close_failed', 'server.shutdown_failed', 'request.failed', 'connection.upgrade_failed',
   'attachment.extraction_failed',
@@ -144,7 +145,7 @@ const liveEntryEvents = new Set([
   'voice.live_entry.typed_handoff', 'voice.live_entry.typed_speech', 'voice.live_entry.typed_delegation', 'voice.live_entry.proactive_context_unavailable',
   'voice.live_entry.windows_context', 'voice.live_entry.home_briefing', 'voice.live_entry.answer_stored', 'voice.live_entry.speech_stored',
   'voice.live_entry.shared_view', 'voice.live_entry.device_stop_not_sent', 'voice.live_entry.typed_picture',
-  'voice.live_entry.typed_boundary',
+  'voice.live_entry.typed_boundary', 'voice.call_presence_failed',
 ]);
 
 const events = new Set([
@@ -155,7 +156,7 @@ const events = new Set([
   'server.listening', 'server.stopping', 'server.stopped', 'server.failed',
   'database.ready', 'database.not_configured',
   'telemetry.stdout_only', 'telemetry.export_failed',
-  'mail.list', 'mail.detail',
+  'mail.list', 'mail.detail', 'mail.presentation', 'mail.draft_unreadable',
   'sandbox_heartbeat.decision', 'task_reconciliation.decision', 'voice.reflex_metrics',
   'voice.partials_unavailable', 'chat.latency', 'chat.agent_session', 'memory.embedding', 'vault.index', 'vault.write',
   'vault.title_backfill',
@@ -169,7 +170,7 @@ const events = new Set([
   'voice.upstream_event_error', 'voice.turn_timing', 'voice.pi_turn', 'voice.fast_path_turn', 'chat.fast_path_turn', 'pi.turn', 'pi.budget_unreadable', 'pi.budget_cap_unreadable',
   'pi.stream_failed', 'pi.stream_retry', 'pi.stream_cancelled', 'pi.harness_item', 'pi.mcp_list_failed', 'pi.mcp_call_failed', 'pi.mcp_tool',
   'pi.brain', 'pi.brain_tick', 'pi.brain_state', 'pi.brain_run', 'pi.reflection',
-  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation',
+  'pi.home_briefing', 'pi.home_briefing_unavailable', 'home.generation', 'home.briefing_read',
   'pi.unbacked_action_claim',
   'pi.turn_record_failed', 'pi.usage_record_failed', 'pi.mark_warm_failed', 'pi.situation_stale_failed', 'pi.conversation_cleanup_failed',
   'pi.settings_updated', 'pi.settings_synced', 'pi.settings_sync_failed',
@@ -192,6 +193,7 @@ const events = new Set([
   'foundry.json_completion_failed',
   'factory.issue_create_outcome_uncertain',
   'factory.board_phase', 'factory.board_read_timing', 'factory.board_invalidated',
+  'factory.test_verdict', 'factory.test_verdict_failed', 'factory.test_verdict_recovery_failed',
   'system.smoke_check',
   'proactive.reminder_plan', 'proactive.reminder_tick', 'proactive.alert', 'proactive.billing', 'proactive.tibo_stream',
   'budget_alert.checked',
@@ -413,7 +415,17 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   if (input.msg === 'mail.list') {
     return safeMailFields(input, ['durationMs','profileMs','listMs','rows','hydrated','reused','vanished','calls','units']);
   }
-  if (input.msg === 'mail.detail') return safeMailFields(input, ['durationMs','calls','units']);
+  if (input.msg === 'mail.detail' || input.msg === 'mail.presentation') return safeMailFields(input, ['durationMs','calls','units']);
+  // Which body format of a refused draft failed and why: closed words only, never an id, address or content.
+  if (input.msg === 'mail.draft_unreadable') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.gap === 'string' && ['alternative','partial','unavailable','unrepresented'].includes(input.gap)) fields.gap = input.gap;
+    if (Array.isArray(input.parts)) {
+      fields.parts = input.parts.slice(0,8).filter(part => typeof part === 'string' &&
+        /^(?:text|html):(?:incomplete|invalid|unsupported_encoding|too_large|missing)$/u.test(part));
+    }
+    return fields;
+  }
   // Why Windows or Voice routing went the way it did (#2611): booleans, one closed source and a bounded count; never an id, text or tab.
   if (input.msg === 'windows.control_refused') {
     const fields: Record<string, unknown> = {};
@@ -704,6 +716,16 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
         Number(input.version) <= 1_000_000_000) fields.version = input.version;
     if (input.scope === 'all_projects') fields.scope = input.scope;
     if (safeRequestId(input.reqId)) fields.reqId = input.reqId;
+    return fields;
+  }
+  if (input.msg === 'factory.test_verdict') {
+    const fields: Record<string, unknown> = {};
+    if (typeof input.projectId === 'string' && /^[1-9]\d{0,18}$/u.test(input.projectId)) fields.projectId = input.projectId;
+    if (input.verdict === 'approved' || input.verdict === 'failed') fields.verdict = input.verdict;
+    if (['saved', 'unchanged', 'unconfirmed', 'replaced', 'rejected'].includes(input.outcome as string)) fields.outcome = input.outcome;
+    if (Number.isSafeInteger(input.attempts) && Number(input.attempts) >= 0 && Number(input.attempts) <= 1_000) {
+      fields.attempts = input.attempts;
+    }
     return fields;
   }
   if (input.msg === 'visual.path') {
@@ -1002,15 +1024,29 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (typeof input.host === 'string' && weatherHosts.has(input.host)) fields.host = input.host;
     return fields;
   }
+  if (input.msg === 'home.briefing_read') {
+    // Fixed words and timings of a slow or failed Home feed read, never what it read.
+    const fields: Record<string, unknown> = {};
+    if (input.outcome === 'slow' || input.outcome === 'failed' || input.outcome === 'timeout') fields.outcome = input.outcome;
+    if (typeof input.stage === 'string' && /^(?:settings|briefing|situation|health)(?:\+(?:settings|briefing|situation|health))*$/u.test(input.stage)) {
+      fields.stage = input.stage;
+    }
+    for (const key of ['durationMs', 'settingsMs', 'briefingMs', 'situationMs', 'healthMs']) {
+      const value = input[key];
+      if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) fields[key] = value;
+    }
+    return fields;
+  }
   if (input.msg === 'home.generation') {
-    // Fixed words and one amount: what the independent Home generator decided and why, never a prompt, item or evidence.
+    // Fixed words and one amount: what the Home scheduler decided and why, never a prompt, item or evidence.
     const fields: Record<string, unknown> = {};
     const word = (value: unknown, allowed: readonly string[]) => typeof value === 'string' && allowed.includes(value);
     if (word(input.result, ['skipped', 'empty', 'published', 'superseded', 'failed', 'refused', 'lost_lease', 'error'])) fields.result = input.result;
     if (word(input.reason, [
       'unavailable', 'paused', 'idle', 'waiting_for_sources', 'model_unavailable', 'held', 'running', 'disabled', 'backoff',
-      'daily_cap', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'invalid_output', 'error', 'timeout',
-      'internal', 'published', 'superseded', 'skipped', 'prompt_too_large', 'stale_before_dispatch',
+      'daily_cap', 'paced', 'budget', 'ceiling', 'not_dispatched', 'dispatch_unknown', 'no_result', 'rejected', 'error', 'timeout',
+      'internal', 'published', 'superseded', 'skipped', 'stale_before_dispatch', 'wake_running', 'not_staged', 'failed', 'cancelled',
+      'owner_stopped',
     ])) fields.reason = input.reason;
     if (word(input.trigger, ['manual', 'never', 'scheduled', 'material'])) fields.trigger = input.trigger;
     if (typeof input.costDkk === 'number' && Number.isFinite(input.costDkk) && input.costDkk >= 0 && input.costDkk <= 1000) {
@@ -1453,6 +1489,8 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (['click', 'type', 'scroll_up', 'scroll_down', 'wait', 'done', 'blocked']
       .includes(String(input.action))) fields.action = input.action;
     if (['completed', 'refused', 'error'].includes(String(input.outcome))) fields.outcome = input.outcome;
+    if (['intent_unsure', 'intent_none', 'name_conflict', 'name_missing', 'plan_mismatch']
+      .includes(String(input.reason))) fields.reason = input.reason;
   }
   if (input.msg === 'pc_act.document_stop') {
     if (['cancelled', 'write_unconfirmed', 'window_changed', 'pc_refused', 'before_decision', 'decision_unavailable',

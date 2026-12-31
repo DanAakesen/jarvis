@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ToolFailure } from './tool-registry.js';
 import type { FastifyRequest } from 'fastify';
-import { isWorkspaceFastPathOperation, isWorkspaceReflexOperation, registerWorkspaceCommandRoutes, workspaceCommandTool, WorkspaceCommandBroker } from './workspace-commands.js';
+import { isWorkspaceFastPathOperation, isWorkspaceReflexOperation, registerWorkspaceCommandRoutes, workspaceCommandTool, WorkspaceCommandBroker, WorkspaceScreenUnavailable } from './workspace-commands.js';
 import { windowsTurn } from './windows-origin.js';
 import { phoneTurn } from './phone-origin.js';
 import { runFastPathToolCall } from './tool-origin.js';
@@ -230,6 +230,40 @@ describe('an operation on one existing window with no authenticated origin', () 
     expect(received).toEqual([command.commandId]);
     broker.acknowledge(owner, desktop.sessionId, command.commandId, true);
     await pending;
+    broker.dispose();
+  });
+
+  it.each([31, 32])('moves an optional update to no screen that merely lists %i other windows', async (count) => {
+    const broker = new WorkspaceCommandBroker();
+    const sent: Record<'first' | 'other', string[]> = { first: [], other: [] };
+    const connect = (name: 'first' | 'other', windows: number) => {
+      const screen = broker.connect(owner, (event, data) => {
+        if (event !== 'workspace-command') return true;
+        sent[name].push(data.command.operation);
+        queueMicrotask(() => broker.acknowledge(owner, screen.sessionId, data.command.commandId, true));
+        return true;
+      });
+      const listed = Array.from({ length: windows }, (_, index) => ({ viewId: `view_${index}`, title: `View ${index}` }));
+      broker.updateSnapshot(owner, screen.sessionId, { windows: listed, contextPanelOpen: false, device: { kind: 'desktop' } });
+      return screen;
+    };
+    const other = connect('other', count);
+    const first = connect('first', 0);
+    const view = { version: 1, title: 'Browser task', renderer: 'text', source: { id: 'now', status: 'partial' },
+      data: { format: 'plain', content: 'Step 1' } } as const;
+    const publish = (operation: 'create' | 'update') => broker.execute(owner,
+      { commandId: randomUUID(), operation, viewId: 'browserTask_1', view }, new AbortController().signal,
+      { holdingScreenOnly: true });
+    await publish('create');
+    first.close();
+
+    await expect(publish('update')).rejects.toBeInstanceOf(WorkspaceScreenUnavailable);
+    expect(sent).toEqual({ first: ['create'], other: [] });
+    // A screen that lists it is proof.
+    broker.updateSnapshot(owner, other.sessionId, { windows: [{ viewId: 'browserTask_1', title: 'Browser task' }],
+      contextPanelOpen: false, device: { kind: 'desktop' } });
+    await publish('update');
+    expect(sent.other).toEqual(['update']);
     broker.dispose();
   });
 });

@@ -32,6 +32,8 @@ export interface ApprovalNotificationSender {
     expiresAt: number,
     signal: AbortSignal,
     notificationId?: string,
+    /** `background` is a silent hint: no banner or sound, and no notification permission needed on the device. */
+    delivery?: 'alert' | 'background',
   ): Promise<ApprovalNotificationPushResult>;
 }
 
@@ -114,7 +116,7 @@ export async function createApprovalNotificationSender(
     ? 'https://api.sandbox.push.apple.com'
     : 'https://api.push.apple.com';
   return {
-    async send(token, payload, expiresAt, signal, notificationId) {
+    async send(token, payload, expiresAt, signal, notificationId, delivery = 'alert') {
       signal.throwIfAborted();
       if (!deviceTokenPattern.test(token)) throw new TypeError('Invalid APNs device token');
       if (!Buffer.isBuffer(payload) || payload.length === 0 || payload.length > 4096) {
@@ -159,8 +161,8 @@ export async function createApprovalNotificationSender(
             ':path': `/3/device/${token}`,
             authorization: `bearer ${cached!.token}`,
             'apns-topic': 'com.danaakesen.jarvis',
-            'apns-push-type': 'alert',
-            'apns-priority': '10',
+            'apns-push-type': delivery,
+            'apns-priority': delivery === 'background' ? '5' : '10',
             'apns-expiration': String(Math.floor(expiresAt / 1000)),
             'content-type': 'application/json',
             ...(notificationId === undefined ? {} : { 'apns-collapse-id': notificationId }),

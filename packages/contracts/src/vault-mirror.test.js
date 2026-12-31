@@ -54,7 +54,7 @@ test('vault mirror status accepts synthetic completed runs and every documented 
   for (const reason of [
     'auth', 'policy-missing', 'repo-not-private', 'pull-failed', 'guard-tripped',
     'conflict', 'secret-match', 'push-rejected', 'upload-failed', 'state-corrupt',
-    'timeout', 'unexpected',
+    'timeout', 'unexpected', 'upload-paused',
   ]) {
     const document = {
       ...status, outcome: 'needs-attention', reason, writeBack: 'on', conflicts: 1,

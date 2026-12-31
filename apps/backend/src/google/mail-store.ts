@@ -17,6 +17,8 @@ export interface MailStore {
   find(account: string, key: string): Promise<Operation | undefined>;
   reserve(account: string, key: string, fingerprint: string, resource?: string): Promise<boolean>;
   complete(account: string, key: string, replay: Operation['replay'], bytes?: Buffer): Promise<void>;
+  /** Ends the one-writer hold of a reservation whose writes are done. Its key stays reserved until `complete`. */
+  unlock(account: string, key: string): Promise<void>;
   /** Forgets a reservation that did no work, so the same key can be retried. Completed operations are never removed. */
   release(account: string, key: string): Promise<void>;
   upload(account: string, key: string): Promise<Buffer>;
@@ -83,6 +85,9 @@ export function sqlMailStore(pool: Pick<sql.ConnectionPool, 'request'>): MailSto
           SET stage='completed',updated_at=SYSUTCDATETIME(),resource_key=NULL,response_json=@response,upload_bytes=@bytes
           WHERE ${match} AND stage='reserved'`);
       check(result.rowsAffected[0] === 1,503,'uncertain');
+    },
+    async unlock(account,key) {
+      await request(account,key).query(`UPDATE dbo.mail_operations SET resource_key=NULL WHERE ${match} AND stage='reserved'`);
     },
     async release(account,key) {
       await request(account,key).query(`DELETE dbo.mail_operations WHERE ${match} AND stage='reserved' AND cancel_until IS NULL`);

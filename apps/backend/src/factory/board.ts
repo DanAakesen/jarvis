@@ -32,6 +32,9 @@ const workerLabels = ['Jarvis', 'Copilot', 'Codex', 'Dan'] as const;
 // `CopilotLocal` claims an issue like a worker label, but the board contract's `worker` field does not list it, so its cards keep `worker: null`.
 const claimLabels: readonly string[] = [...workerLabels, 'CopilotLocal'];
 const linkedIssuePattern = /\b(?:fixes|closes|resolves)\s+(?:#(\d+)|([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+))\b/giu;
+const reference = '(?:(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)?#\\d+|https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/\\d+)';
+const refsPattern = new RegExp(`\\brefs?\\b:?\\s+(${reference}(?:(?:\\s*,\\s*(?:and\\s+)?|\\s+and\\s+)${reference})*)`, 'giu');
+const referencePattern = /(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)|https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/issues\/(\d+)/giu;
 const decisionLabel = 'needs-decision';
 const deferredLabel = 'deferred';
 const blockedLabel = 'blocked';
@@ -42,7 +45,10 @@ export const boardStopActivity = {
   sessionExpired: 'Session expired',
   stoppedWithoutPullRequest: 'Agent stopped without a pull request',
 } as const;
-const awaitingTestLabel = 'awaiting-test';
+export const awaitingTestLabel = 'awaiting-test';
+/** What Dan's verdict leaves on an issue until the Orchestrator picks it up. */
+export const testFailedLabel = 'test-failed';
+export const testApprovedLabel = 'test-approved';
 const hasLabel = (labels: readonly string[], name: string) => labels.some((label) => label.toLowerCase() === name);
 /** The task text the board shows on work that only waits for Dan to try it. */
 export const awaitingTestActivity = 'Ready for your test';
@@ -52,6 +58,14 @@ export const awaitingTestActivity = 'Ready for your test';
  */
 export function awaitsDanTest(issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] }): boolean {
   return issue.state === 'open' && hasLabel(issue.labels, awaitingTestLabel);
+}
+/** Dan's verdict as the issue labels tell it. A new test request (`awaiting-test`) replaces an earlier verdict. */
+export function testVerdictOf(
+  issue: { readonly state: 'open' | 'closed'; readonly labels: readonly string[] },
+): 'approved' | 'failed' | null {
+  if (awaitsDanTest(issue)) return null;
+  if (hasLabel(issue.labels, testFailedLabel)) return 'failed';
+  return hasLabel(issue.labels, testApprovedLabel) ? 'approved' : null;
 }
 /**
  * The one definition of "Dan has to decide" (red): an open issue with the `needs-decision` label that is not only waiting for his test. The board's
@@ -128,6 +142,7 @@ export interface FactoryBoardIssue {
 
 export interface FactoryBoardPullRequestSource {
   readonly number: number;
+  readonly title?: string;
   readonly body: string | null;
   readonly url: string;
   readonly draft: boolean;
@@ -152,6 +167,8 @@ export interface FactoryBoardReader {
   /** Whether the files a merged pull request changed on the default branch should have started a Deploy workflow. */
   readDeployNeed?(repository: string, token: string,
     merge: { readonly number: number; readonly mergeSha: string; readonly defaultBranch: string }): Promise<DeployNeed>;
+  /** The paths a pull request changes, renames included, or null when the list is incomplete. */
+  readPullFiles?(repository: string, token: string, number: number): Promise<string[] | null>;
   /** The open issues an issue is blocked by. */
   readBlockedBy?(repository: string, token: string, issue: number): Promise<number[]>;
   readIssue?(repository: string, token: string, number: number): Promise<WorkIssue>;
@@ -179,6 +196,8 @@ export interface WorkPullRequest {
   checks: 'pending' | 'passed' | 'failed';
   mergeSha: string | null;
   linkedIssues: number[];
+  /** Issues named with `Refs` in the title or body; display only. */
+  refsIssues?: number[];
   checksIncomplete?: boolean;
   headSha?: string;
   headBranch?: string;
@@ -276,6 +295,7 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
   const headBranch = typeof headRef === 'string' && headRef.length > 0 && headRef.length <= 255 ? headRef : null;
   return {
     number: pullRequest.number as number,
+    ...(typeof pullRequest.title === 'string' ? { title: pullRequest.title.slice(0, 500) } : {}),
     body: pullRequest.body as string | null,
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
@@ -491,8 +511,6 @@ function paginationPage(response: Response, path: string, position: PagePosition
       } else {
         next = { page: linkPageNumber };
       }
-    } else if (relation === 'last') {
-      relations.set(relation, linkPageNumber);
     } else if (pageValues.length === 1) {
       relations.set(relation, linkPageNumber);
     }
@@ -507,7 +525,6 @@ function paginationPage(response: Response, path: string, position: PagePosition
       (relations.has('first') && relations.get('first') !== 1) ||
       (relations.has('prev') && requestedPage !== undefined &&
         (requestedPage < 2 || relations.get('prev') !== requestedPage - 1)) ||
-      (requestedPage === 1 && relations.has('prev')) ||
       (next?.after !== undefined && lastPage !== undefined)) {
     throw new FactoryBoardReadError('source', 'invalid_response');
   }
@@ -556,15 +573,11 @@ async function readPages(
   let pageCount = 1;
   const lastPage = first.links.lastPage;
   if (lastPage !== undefined) {
-    if (lastPage > 1 && next?.page !== 2) {
-      throw new FactoryBoardReadError('source', 'incomplete_response');
-    }
     const pages = await readTogether(
       Array.from({ length: lastPage - 1 }, (_, index) => async (pageSignal) => {
         const page = index + 2;
         const result = await readPage({ page }, pageSignal);
         if (result.links.lastPage !== undefined && result.links.lastPage !== lastPage ||
-            (result.links.next?.page !== undefined && result.links.next.page !== page + 1) ||
             (page < lastPage && result.links.next?.page !== page + 1) ||
             (page === lastPage && result.links.next !== undefined) ||
             (repositoryId !== undefined && result.links.repositoryId !== undefined &&
@@ -806,6 +819,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       return { number, url: parsed.url, state: raw.merged ? 'merged' : raw.state,
         draft: parsed.draft, mergeSha: raw.merged ? raw.merge_commit_sha as string | null : null,
         linkedIssues: [...linkedIssueNumbers(parsed.body, repository)],
+        refsIssues: [...refsIssueNumbers(`${parsed.title ?? ''}\n${parsed.body ?? ''}`, repository)],
         headSha: head,
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
         ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
@@ -951,6 +965,18 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
           ? Buffer.from(file.content, 'base64').toString('utf8') : '';
       }));
       return evaluateDeployNeed(workflows, paths, defaultBranch);
+    },
+    async readPullFiles(repository, token, number) {
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error('Invalid pull request number');
+      const files = await readPages(createRequestLimiter(fetchImpl, token), `${root(repository)}/pulls/${number}/files`,
+        AbortSignal.timeout(25_000));
+      const paths = files.flatMap((value) => {
+        const file = record(value);
+        if (typeof file?.filename !== 'string') return [null];
+        return typeof file.previous_filename === 'string' ? [file.filename, file.previous_filename] : [file.filename];
+      });
+      // GitHub lists at most 3,000 files.
+      return files.length >= 3_000 || paths.includes(null) ? null : paths as string[];
     },
     async readBranch(repository, token, branch) {
       if (!branch || branch.length > 255 || /[\r\n\0\s]/u.test(branch)) throw new Error('Invalid branch');
@@ -1312,6 +1338,9 @@ export class FactoryBoardCache {
     board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   }> {
     const key = projectId;
+    const overtaken = this.pending.get(key);
+    // That load began before a change this request has to see: let it finish, then share one that begins now.
+    if (overtaken?.dirty) await overtaken.promise.catch(() => undefined);
     const cached = this.entries.get(key);
     if (cached && !cached.invalidated && cached.expiresAt > this.now()) {
       onCachePath?.('cache_hit');
@@ -1347,7 +1376,7 @@ export class FactoryBoardCache {
   private result({ entry, ...diagnostic }: FactoryBoardCacheSnapshot): {
     board: FactoryBoard; stale: boolean; source?: CachedFactoryBoardSourceSummary; failure?: unknown;
   } {
-    // Publication can invalidate an entry after loading but before a waiter settles.
+    // An earlier reader is not held for a newer load, so a change since this one began has to show as stale.
     return {
       board: entry.board,
       stale: entry.invalidated || entry.expiresAt <= this.now(),
@@ -1390,17 +1419,23 @@ export class FactoryBoardCache {
     fallback?: CachedFactoryBoard,
   ): Promise<FactoryBoardCacheSnapshot> {
     try {
-      fallback = this.remember(projectId, await load(), owner.dirty);
-      if (owner.dirty) {
-        owner.dirty = false;
-        // One follow-up, not an unbounded drain while live updates continue.
-        fallback = this.remember(projectId, await load(), owner.dirty);
-      }
-      return { entry: fallback };
+      const entry = this.remember(projectId, await load(), owner.dirty);
+      // The overtaken load recorded its source and labels too; neither may pass as current.
+      if (owner.dirty) this.expireSource(projectId);
+      return { entry };
     } catch (error) {
       if (fallback) return { entry: fallback, failure: error };
       throw error;
     }
+  }
+
+  private expireSource(projectId: string): void {
+    const source = this.sources.get(projectId);
+    if (source) {
+      source.invalidated = true;
+      source.expiresAt = Math.min(source.expiresAt, this.now());
+    }
+    this.issueLabels.delete(projectId);
   }
 
   invalidate(projectId: string): void {
@@ -1412,11 +1447,7 @@ export class FactoryBoardCache {
     }
     const pending = this.pending.get(projectId);
     if (pending) pending.dirty = true;
-    const source = this.sources.get(projectId);
-    if (source) {
-      source.invalidated = true;
-      source.expiresAt = Math.min(source.expiresAt, now);
-    }
+    this.expireSource(projectId);
     const branchEntry = this.branches.get(projectId);
     if (branchEntry) {
       branchEntry.invalidated = true;
@@ -1425,7 +1456,6 @@ export class FactoryBoardCache {
     const pendingBranch = this.pendingBranches.get(projectId);
     if (pendingBranch) pendingBranch.dirty = true;
     this.issueLabelGeneration.set(projectId, (this.issueLabelGeneration.get(projectId) ?? 0) + 1);
-    this.issueLabels.delete(projectId);
     this.pendingIssueLabels.delete(projectId);
   }
 
@@ -1514,13 +1544,29 @@ export function linkedIssueNumbers(body: string | null, repository?: string): Se
   }));
 }
 
+/**
+ * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It is for showing where an
+ * issue's work is, never for delivery proof, completion, drift or holding a test back.
+ */
+export function refsIssueNumbers(text: string | null, repository: string): Set<number> {
+  const found = new Set<number>();
+  for (const [, list] of text?.matchAll(refsPattern) ?? []) {
+    for (const [, shortRepo, short, urlRepo, linked] of list!.matchAll(referencePattern)) {
+      const referencedRepo = shortRepo ?? urlRepo;
+      const number = Number(short ?? linked);
+      if ((!referencedRepo || referencedRepo.toLowerCase() === repository.toLowerCase()) &&
+          Number.isSafeInteger(number) && number > 0) found.add(number);
+    }
+  }
+  return found;
+}
+
 export function desiredFactoryBoardStatus(
-  issue: Pick<FactoryBoardIssue, 'number' | 'labels'> & { blockedBy: number | readonly number[] },
-  linkedPullRequests: readonly Pick<FactoryBoardPullRequestSource, 'body' | 'draft'>[],
+  issue: Pick<FactoryBoardIssue, 'labels'> & { blockedBy: number | readonly number[] },
+  linked: readonly Pick<FactoryBoardPullRequestSource, 'draft'>[],
 ): 'Backlog' | 'Needs Dan' | 'Ready' | 'In progress' | 'In review' {
   // An open decision or test comes first: a worker label or a pull request on the issue does not hide that Dan is waited for.
   if (hasLabel(issue.labels, decisionLabel) || hasLabel(issue.labels, awaitingTestLabel)) return 'Needs Dan';
-  const linked = linkedPullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
   if (linked.some((pullRequest) => !pullRequest.draft)) return 'In review';
   const labels = new Set(issue.labels);
   if (issue.labels.some((label) => claimLabels.includes(label))) return 'In progress';
@@ -1603,11 +1649,18 @@ export function createFactoryBoard(
     checks: pullRequestRecords.find((record) => record.number === pullRequest.number)?.checks ?? null,
     taskId: pullRequestRecords.find((record) => record.number === pullRequest.number)?.taskId ?? null,
   }));
+  // Each body is parsed once: parsing it again for every issue held the event loop for seconds on the backend's small CPU share.
+  const linkedByIssue = new Map<number, typeof pullRequests>();
+  for (const pullRequest of pullRequests) {
+    for (const number of linkedIssueNumbers(pullRequest.body)) {
+      linkedByIssue.set(number, [...linkedByIssue.get(number) ?? [], pullRequest]);
+    }
+  }
   const columns: FactoryBoardColumn[] = boardColumns.map(({ id }) => ({ id, cards: [] }));
   for (const issue of source.issues) {
     if (issue.state === 'closed' && (!issue.closedAt || Date.parse(issue.closedAt) < cutoff ||
         Date.parse(issue.closedAt) > now)) continue;
-    const linked = pullRequests.filter((pullRequest) => linkedIssueNumbers(pullRequest.body).has(issue.number));
+    const linked = linkedByIssue.get(issue.number) ?? [];
     const linkedPullRequests = linked.map((pullRequest) => ({
       ...pullRequest,
       record: pullRequestRecords.find((record) => record.number === pullRequest.number),

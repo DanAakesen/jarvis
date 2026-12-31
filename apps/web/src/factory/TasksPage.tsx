@@ -683,7 +683,6 @@ export function TasksPage({ backendUrl, getAccessToken }: Props) {
     window.setTimeout(() => searchInputRef.current?.focus(), 0);
   };
 
-  {
     return (
       <section className="tasks-page kanban-page" aria-labelledby="tasks-heading">
         <header className="kanban-header">
@@ -800,7 +799,6 @@ export function TasksPage({ backendUrl, getAccessToken }: Props) {
             onAction={() => setReloadKey((value) => value + 1)} />
         )}
         {board && (
-          <>
             <div className="task-board kanban-board" role="region" aria-label="Issues by GitHub Project column"
               style={{ '--kanban-columns': columns.map((column) => collapsedColumns.has(column.label) ? '52px' : 'minmax(240px, 1fr)').join(' ') } as CSSProperties}>
               {noFilteredResults && <StateMessage variant="empty" className="kanban-board-empty" message="No matches"
@@ -899,7 +897,6 @@ export function TasksPage({ backendUrl, getAccessToken }: Props) {
                 );
               })}
             </div>
-          </>
         )}
 
         {createDialog}
@@ -921,6 +918,4 @@ export function TasksPage({ backendUrl, getAccessToken }: Props) {
         )}
       </section>
     );
-  }
-
 }

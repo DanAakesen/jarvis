@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { FactoryBoard } from '@jarvis/contracts';
 import type { GitHubAppTokenIssuer } from '../github-app.js';
 import { createGitHubFactoryBoardReader, FactoryBoardCache } from './board.js';
 import { FactoryBoardReadError } from './board-errors.js';
@@ -432,6 +433,72 @@ describe('Factory owner routes', () => {
       // Unknown project returns 404
       const missing = await app.inject({ method: 'GET', url: '/factory/cleanup?project=999' });
       expect(missing.statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('never refills the board with records a clean-up read before the change', async () => {
+    const app = Fastify();
+    const factoryBoardCache = new FactoryBoardCache();
+    const task = {
+      id: '101', projectId: '2', issueNumber: 10, branch: 'jarvis/task-101', title: 'Cancelled', agent: 'codex', attemptCount: 1,
+      activity: null, state: 'Cancelled', workerFinished: false, latestSessionEndReason: 'cancelled',
+      pullRequest: { number: 70, url: 'https://github.com/acme/app/pull/70', state: 'open' },
+      createdAt: '2026-01-01T00:00:00.000Z', startedAt: '2026-01-01T01:00:00.000Z', finishedAt: '2026-01-01T04:00:00.000Z',
+    };
+    const gate = () => {
+      let open!: () => void;
+      return { wait: new Promise<void>((resolve) => { open = resolve; }), open: () => open() };
+    };
+    const [source, cleanupTasks] = [gate(), gate()];
+    let checks = 'passed';
+    let taskReads = 0;
+    const read = vi.fn(async () => {
+      await source.wait;
+      return {
+        issues: [{
+          number: 10, url: 'https://github.com/acme/app/issues/10', title: 'Issue 10', taskCode: null, labels: [], worker: null,
+          state: 'open', updatedAt: '2026-01-01T00:00:00.000Z', closedAt: null, blockedBy: [], blockedByCount: 0, body: null,
+        }],
+        pullRequests: [{ number: 70, body: 'Closes #10', url: 'https://github.com/acme/app/pull/70', draft: false }],
+      };
+    });
+    Object.assign(app, {
+      projectStore: { list: async () => [{ id: '2', name: 'App', repo: 'acme/app', default_branch: 'main', active: true }] },
+      // The clean-up's own task read is the second one, after the board's.
+      taskStore: { list: async () => { if (++taskReads === 2) await cleanupTasks.wait; return [task]; } },
+      releaseViewStore: {
+        read: async () => ({
+          releases: [], workflowRuns: [], deployments: [],
+          pullRequests: [{ number: 70, branch: 'jarvis/task-101', headSha: 'a'.repeat(40), state: 'open', checks, taskId: '101' }],
+        }),
+      },
+      githubAppTokenIssuer: { issueForRepositoryRead: async () => 'read-token' },
+      factoryBoardCache,
+      factoryBoardReader: { read },
+    });
+    await factoryModule.registerRoutes!(app);
+    await app.ready();
+    const board = () => app.inject({ method: 'GET', url: '/factory/board?project=2' }).then((response) => response);
+    const shown = async (response: ReturnType<typeof board>) => {
+      const body = (await response).json() as FactoryBoard;
+      return [body.columns.flatMap((column) => column.cards)[0]!.pr!.checks, body.stale];
+    };
+    try {
+      const first = board();
+      await vi.waitFor(() => expect(read).toHaveBeenCalled());
+      const cleanup = app.inject({ method: 'GET', url: '/factory/cleanup?project=2' }).then((response) => response);
+      await vi.waitFor(() => expect(taskReads).toBe(2));
+      checks = 'failed';
+      factoryBoardCache.invalidate('2');
+      cleanupTasks.open();
+      await new Promise((resolve) => setImmediate(resolve));
+      source.open();
+      expect(await shown(first)).toEqual(['passing', true]);
+      expect((await cleanup).statusCode).toBe(200);
+      expect(await shown(board())).toEqual(['failing', false]);
+      expect(read).toHaveBeenCalledTimes(2);
     } finally {
       await app.close();
     }
@@ -1101,6 +1168,14 @@ describe('POST /factory/tasks modelOverride and reasoningOverride validation', (
         payload: { ...basePayload, agent: 'copilot', modelOverride: 'gpt-6.2-astra', reasoningOverride: 'xhigh' },
       });
       expect(badCopilotEffort.statusCode).toBe(400);
+
+      const unverifiedCopilotModel = await app.inject({
+        method: 'POST',
+        url: '/factory/tasks',
+        payload: { ...basePayload, agent: 'copilot', modelOverride: 'claude-sonnet-5.6' },
+      });
+      expect(unverifiedCopilotModel.statusCode).toBe(400);
+      expect(unverifiedCopilotModel.json().error).toContain('Unsupported copilot model');
 
       expect(claimCreation).not.toHaveBeenCalled();
       expect(createIssue).not.toHaveBeenCalled();

@@ -448,24 +448,6 @@ def as_version(value: object) -> object:
     return str(value) if isinstance(value, int) and not isinstance(value, bool) else value
 
 
-def current_state(azure: Az, name: str, features: str | None = None) -> dict | None:
-    options = {} if features is None else {"features": features}
-    try:
-        agent = azure.rest("GET", f"/agents/{name}", **options)
-    except Blocked as error:
-        if ":not_found" in str(error):
-            return None
-        raise
-    rules = ((agent.get("agent_endpoint") or {}).get("version_selector") or {}).get("version_selection_rules") or []
-    pinned = rules[0].get("agent_version") if rules and isinstance(rules[0], dict) else None
-    if not pinned:
-        return {"pinned": None, "metadata": {}, "skills": {}}
-    version = azure.rest("GET", f"/agents/{name}/versions/{pinned}", **options)
-    skills = {item["name"]: item["version"] for item in (version.get("definition") or {}).get("skills") or []
-              if isinstance(item, dict) and "name" in item and "version" in item}
-    return {"pinned": pinned, "metadata": version.get("metadata") or {}, "skills": skills, "status": version.get("status")}
-
-
 def pin(azure: Az, name: str, version: str, features: str | None = None) -> None:
     selector = {"version_selection_rules": [{"type": "FixedRatio", "agent_version": version, "traffic_percentage": 100}]}
     options = {} if features is None else {"features": features}

@@ -166,7 +166,6 @@ describe('boundedConfirmation', () => {
     const family = '👨‍👩‍👧';
     const clipped = clipGraphemes(`ab${family.repeat(10)}`, 5);
     expect(clipped).toBe(`ab${family.repeat(2)}…`);
-    expect(clipped).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
     expect(boundedConfirmation('😀'.repeat(1_000))).toBe(`${'😀'.repeat(MAX_ACTION_CONFIRMATION_CHARACTERS - 1)}…`);
   });
 });

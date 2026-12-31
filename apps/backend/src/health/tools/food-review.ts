@@ -112,7 +112,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
         const conversation = request.server.conversationStore!;
         const [later, history] = await Promise.all([
           conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
-          conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
+          conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16, omitBlocks: true }),
         ]);
         if (later.length) throw new ToolRefusal('A newer owner message superseded this food reply.');
         if (energyKcal !== undefined && !showsEnergy(history.messages, energyKcal)) return null;
@@ -245,7 +245,7 @@ export function healthFoodReviewTool(nutrition: InternalNutrition, now: () => nu
           const conversation = request.server.conversationStore!;
           const [later, history] = await Promise.all([
             conversation.getDanMessagesAfter({ sessionId: source.sessionId, after: source.id, limit: 1 }),
-            conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16 }),
+            conversation.getHistory({ sessionId: source.sessionId, before: source.id, limit: 16, omitBlocks: true }),
           ]);
           if (later.length) throw new ToolRefusal('A newer owner message superseded this food approval.');
           const between = history.messages.filter(message => message.sessionId === source.sessionId &&

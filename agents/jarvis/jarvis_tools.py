@@ -269,7 +269,6 @@ def _model_settings(value: Any) -> ModelSettings:
             )
         )
         or not isinstance(capability_instructions, str)
-        or len(capability_instructions) > CAPABILITY_INSTRUCTIONS_MAX_CODE_POINTS
         or any(
             ord(character) < 32 and character not in "\n\r\t"
             for character in capability_instructions
@@ -507,8 +506,6 @@ class BackendToolClient:
                 span.set_attribute("cache.hit", False)
                 try:
                     catalogue = await self._load()
-                except asyncio.CancelledError:
-                    raise
                 except Exception as exc:
                     self.last_error = f"catalogue: {type(exc).__name__}"
                     raise BackendUnavailable(
@@ -554,8 +551,6 @@ class BackendToolClient:
             ) as response:
                 if response.status_code != 204:
                     raise RuntimeError(f"POST /usage/foundry returned HTTP {response.status_code}")
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             self.last_error = f"usage: {type(exc).__name__}"
             raise BackendUnavailable(
@@ -574,8 +569,6 @@ class BackendToolClient:
                     )
                 body = json.loads(await _read_bounded(response))
             return _model_settings(body)
-        except asyncio.CancelledError:
-            raise
         except Exception as exc:
             code = _settings_failure_code(exc)
             self.last_error = f"settings: {code}"
@@ -659,8 +652,6 @@ class BackendToolClient:
                         ):
                             raise ValueError("invalid turn context")
                 return body
-            except asyncio.CancelledError:
-                raise
             except Exception as exc:
                 self.last_error = f"context: {type(exc).__name__}"
                 raise BackendUnavailable(
@@ -717,8 +708,6 @@ class BackendToolClient:
             )
         try:
             token = await self._token()
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.warning("Could not get the agent identity token", exc_info=True)
             return _error(name, "I could not authenticate to the backend; nothing was done.")

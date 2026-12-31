@@ -68,6 +68,7 @@ describe('sources on an admitted review', () => {
     expect(sections[0]).toContain('Open Loose Ends');
     expect(sections[1]).toContain('only for one of these returned Inbox items');
     expect(sections[1]).not.toContain('Vault Tasks');
+    expect(await readLooseEnds(inbox, ctx.signal, true)).toEqual([sections[0]]);
   });
   it('provides task guidance with empty Inbox when Todos are enabled, but omits it when Todos are disabled', async () => {
     const ctx = context();
@@ -203,6 +204,9 @@ describe('sources on an admitted review', () => {
     expect(rows[0]).toMatchObject({ from: 'Invented Stays', snippet: 'Invented stay m1 & check-in from 15:00' });
     expect(mail).toContain('1 matching message could not be read. 1 matching message is left out because it carries a credential marker.');
     expect(check).toBe(mailCalendarCheck);
+    // A Home look reads the same calendar and mail and is given no instruction to change anything.
+    expect((await readWakeSources([], { ...ctx, readOnly: true }, undefined, undefined, google()))[0]!.split('\n'))
+      .toEqual([calendar, mail]);
 
     // A calendar with no entries still gets the travel check when the mail comparison may add one.
     expect((await readWakeSources([], ctx, undefined, undefined, google(false, true)))[0]!.split('\n')).toEqual(
