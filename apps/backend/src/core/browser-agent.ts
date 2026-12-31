@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
 import {
-  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, navigatedChromeOpen, noteChromeOpen, pcTurn, provenChromeOpen, requireChromeAddress,
+  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, navigatedChromeOpen, noteChromeOpen, paneRequests, pcTurn,
+  provenChromeOpen, requireChromeAddress,
   startPcUse,
 } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
@@ -3553,9 +3554,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
             ...(input.tabId === undefined ? {} : { tabId: input.tabId }),
           };
           if (useInternal) {
-            // The pane's outcome is PI's to tell; Chrome's account covers only Chrome.
-            const turn = pcTurn.getStore();
-            if (turn) turn.elsewhere = true;
+            paneRequests.add(request);
             return panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision));
           }
           const result = await agent.runTask(task, request, signal, vision);

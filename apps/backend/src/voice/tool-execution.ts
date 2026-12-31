@@ -777,8 +777,10 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
       // unless another outcome also needs to reach Dan.
       const usePcReceipt = !launchProblem && !draftCommitOutcome && !result.visualShown &&
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
-      // Chrome's account stands beside PI's words only when something else ran that only those words can tell.
-      const chromeKept = pcTurn.chrome !== undefined && (!usePcReceipt || pcTurn.elsewhere === true);
+      // Chrome's account stands beside PI's words only for what else was actually produced. Receipts do not show that: they
+      // include reads and attempts that failed.
+      const chromeKept = pcTurn.chrome !== undefined &&
+        (pcTurn.elsewhere === true || Boolean(result.retainedResult) || result.itemizedBooking === true);
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
           ok: false,

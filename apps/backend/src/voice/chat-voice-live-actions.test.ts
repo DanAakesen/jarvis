@@ -2279,9 +2279,36 @@ describe('a Chrome page this request may not act on', () => {
   });
 
   it.each(surfaces)('%s: what another tool found is kept beside the open', { timeout: 120_000 }, async surface => {
-    const { answers } = await run(surface, {}, [[visit, { tool: 'get_settings', args: {} }]]);
-    expect(answers[0]).toContain(claim);
-    expect(answers[0]).toContain(openedOnly);
+    for (const found of ['pc_clipboard_read', 'pc_active_window']) {
+      const { answers, outcomes } = await run(surface, {}, [[visit, { tool: found, args: {} }]]);
+      expect(outcomes[1], found).toMatchObject({ outcome: 'ok' });
+      expect(answers[0]).toContain(claim);
+      expect(answers[0]).toContain(openedOnly);
+    }
+  });
+
+  // The PC answers that one command with its general failure.
+  const failing = (command: string) => (tool: string, fake: FakePc) => { fake.mode = tool === command ? 'failing' : 'healthy'; };
+  const activeWindow: Call = { tool: 'pc_active_window', args: {} };
+
+  it.each(surfaces)('%s: a failed check brings back no claimed click', { timeout: 120_000 }, async surface => {
+    for (const [pc, turn, account] of [
+      [{ opens: 'unconfirmed' }, [activeWindow, open], 'When I checked, Chrome\'s focused tab showed the requested address'],
+      [{}, [activeWindow, visit, visit], openedOnly],
+    ] as const) {
+      const { outcomes, inputs, answers } = await run(surface, pc, [turn], failing('pc_active_window'));
+      expect(outcomes[0]).toMatchObject({ outcome: 'error' });
+      expect(inputs).toEqual([]);
+      said(surface, answers[0]!, account);
+      expect(answers[0]).not.toContain('could not complete');
+    }
+  });
+
+  it.each(surfaces)('%s: another action that failed is told with the open, not a claimed click', { timeout: 120_000 }, async surface => {
+    const { outcomes, answers } = await run(surface, {}, [[{ tool: 'pc_close', args: { app: 'paint' } }, visit]]);
+    expect(outcomes[0]).toMatchObject({ outcome: 'refused' });
+    said(surface, answers[0]!, openedOnly);
+    expect(answers[0]).toContain('No open window of that app was found; nothing was closed.');
   });
 
   it.each(surfaces)('%s: each outcome is said beside an open the PC could not confirm', { timeout: 120_000 }, async surface => {

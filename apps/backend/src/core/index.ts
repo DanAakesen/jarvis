@@ -3,7 +3,7 @@ import { backendLogAuthorizationSchema } from '../operations/backend-log-authori
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
-import { pcTurn, isChromeStep } from '../pc/pc-tools.js';
+import { pcTurn, isChromeStep, paneRequests } from '../pc/pc-tools.js';
 import { classifyResult, classifyResultStatus, receiptOutcome } from '../pi/action-outcome.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
@@ -408,8 +408,6 @@ export const coreModule: BackendModule = {
             turnSignal?.throwIfAborted();
             controller.signal.throwIfAborted();
             dispatched = true;
-            const turn = pcTurn.getStore();
-            if (turn && !isChromeStep(tool.name, request.body)) turn.elsewhere = true;
             return tool.execute(request.body, request, controller.signal);
           };
           const execute = async () => phoneSessionId === undefined
@@ -527,6 +525,17 @@ export const coreModule: BackendModule = {
               result.status === 'unverified' && typeof result.detail === 'string') {
             outcome = 'error';
             result = { ...result, error: result.detail, outcomeUnknown: true };
+          }
+        }
+        // PI's words stand beside Chrome's account only for what another tool actually produced. A failed action is told
+        // with that account instead, and a failed read produced nothing.
+        const turn = pcTurn.getStore();
+        if (turn && (paneRequests.has(request) || !isChromeStep(tool.name, request.body))) {
+          const reported = isObject(result) ? result : {};
+          if (outcome === 'ok' || reported.status === 'partial') turn.elsewhere = true;
+          else if (effect === 'action') {
+            const reason = reported.refused ?? reported.error;
+            if (typeof reason === 'string') (turn.failed ??= new Set()).add(reason);
           }
         }
         if (validMessageId) {

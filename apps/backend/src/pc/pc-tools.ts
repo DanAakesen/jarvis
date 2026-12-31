@@ -246,8 +246,10 @@ export type PcTurn = {
   unverifiedResult?: string;
   /** What this message's opens and inputs in Chrome came to, one outcome each. */
   chrome?: ChromeAccount;
-  /** A tool other than a plain open ran, so PI's words may report something the Chrome account does not. */
+  /** Another tool produced a result, so PI's words may report something the Chrome account does not. */
   elsewhere?: true;
+  /** Why another action failed, told with the Chrome account when it replaces PI's words. */
+  failed?: Set<string>;
   /** Apps the PC proved it opened, told with a later step's refusal or doubt. */
   opened?: string[];
   /** Every input the PC accepted that pressed, typed or changed something: the text it typed, or null for anything else. */
@@ -263,8 +265,8 @@ export const pcReport = (turn: PcTurn, words: string): string =>
 export function pcWords(turn: PcTurn): string | undefined {
   const own = turn.unverifiedResult ?? turn.refusal;
   const words = !turn.chrome ? own
-    : [own !== undefined && !turn.chrome.covered.has(own) ? own : undefined, turn.chrome.text]
-      .filter(Boolean).join(' ');
+    : [own !== undefined && !turn.chrome.covered.has(own) ? own : undefined, turn.chrome.text,
+      ...(turn.elsewhere ? [] : turn.failed ?? [])].filter(Boolean).join(' ');
   return words === undefined ? undefined : pcReport(turn, words);
 }
 const provenOpen = (receipt: unknown): receipt is Record<string, unknown> => isRecord(receipt) &&
@@ -276,6 +278,8 @@ export type PcOpening = {
 };
 export const pcTurn = new AsyncLocalStorage<PcTurn>();
 export const createdChromeTab = Symbol('createdChromeTab');
+/** `browser_do` requests that ran in the internal pane, whose results Chrome's account does not cover. */
+export const paneRequests = new WeakSet<FastifyRequest>();
 
 /** A Chrome step the PC's account already tells; PI's words are kept beside it only when something else ran. */
 export function isChromeStep(toolName: string, input: unknown): boolean {
