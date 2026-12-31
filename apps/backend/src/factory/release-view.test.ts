@@ -87,6 +87,38 @@ describe('release history', () => {
     expect(h.read).toHaveBeenCalledTimes(3);
   });
 
+  it('lets no older read change what a newer one left, however it ends', async () => {
+    const h = await setup();
+    const race = async () => {
+      const from = h.waiting.length;
+      const older = h.get();
+      await vi.waitFor(() => expect(h.waiting).toHaveLength(from + 1));
+      h.history.invalidate(project.repo);
+      const newer = h.get();
+      await vi.waitFor(() => expect(h.waiting).toHaveLength(from + 2));
+      return { older, newer, first: h.waiting[from]!, second: h.waiting[from + 1]! };
+    };
+    // Access is withdrawn, then the older read succeeds late.
+    const withdrawn = await race();
+    withdrawn.second.reject(new Error('Not found'));
+    await withdrawn.newer;
+    withdrawn.first.resolve(graph('Withdrawn'));
+    await withdrawn.older;
+    expect(await h.get('?history=defer')).toMatchObject({ graph: null, historyPending: true });
+    h.waiting.at(-1)!.resolve(graph('Current'));
+    await vi.waitFor(async () => expect((await h.get()).graph).toEqual(graph('Current')));
+
+    h.history.invalidate(project.repo);
+    const late = await race();
+    late.second.resolve(graph('Newest'));
+    await late.newer;
+    late.first.reject(new Error('Timed out'));
+    await late.older;
+    const kept = await h.get('?history=defer');
+    expect(kept.graph).toEqual(graph('Newest'));
+    expect(kept).not.toHaveProperty('historyPending');
+  });
+
   it('drops history a failed read could not confirm, and reads again next time', async () => {
     const h = await setup();
     const cold = h.get();

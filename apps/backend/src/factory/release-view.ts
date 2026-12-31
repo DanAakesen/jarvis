@@ -98,6 +98,8 @@ export interface ReleaseHistory {
 interface RepositoryHistory {
   readonly branch: string;
   version: number;
+  /** How many reads have begun; only the last one may change what is held. */
+  begun: number;
   held: { readonly graph: GitGraph; readonly version: number; readonly readAt: number } | null;
   reading: { readonly version: number; readonly promise: Promise<GitGraph> } | null;
 }
@@ -107,7 +109,7 @@ export function createReleaseHistory(reader: ReleaseGraphReader, now: () => numb
   const entryOf = (repository: string, branch: string): RepositoryHistory => {
     const key = repository.toLowerCase();
     let entry = repositories.get(key);
-    if (entry?.branch !== branch) repositories.set(key, entry = { branch, version: 0, held: null, reading: null });
+    if (entry?.branch !== branch) repositories.set(key, entry = { branch, version: 0, begun: 0, held: null, reading: null });
     return entry;
   };
   const current = ({ held, version }: RepositoryHistory): GitGraph | null =>
@@ -117,16 +119,18 @@ export function createReleaseHistory(reader: ReleaseGraphReader, now: () => numb
     if (entry.reading?.version === entry.version) return entry.reading.promise;
     const { version } = entry;
     const readAt = now();
-    const newest = () => !entry.held || version >= entry.held.version;
+    const read = ++entry.begun;
+    // An older read can finish after a newer one failed, and must not put back what that dropped.
+    const latest = () => read === entry.begun;
     const promise: Promise<GitGraph> = reader.read(repository, entry.branch).then((graph) => {
-      if (newest()) entry.held = { graph, version, readAt };
+      if (latest()) entry.held = { graph, version, readAt };
       return graph;
     }, (error: unknown) => {
       // What a failed read could not confirm, such as after access is withdrawn, is not kept.
-      if (newest()) entry.held = null;
+      if (latest()) entry.held = null;
       throw error;
     }).finally(() => {
-      if (entry.reading?.promise === promise) entry.reading = null;
+      if (latest()) entry.reading = null;
     });
     entry.reading = { version, promise };
     return promise;

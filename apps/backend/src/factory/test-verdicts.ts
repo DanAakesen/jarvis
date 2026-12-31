@@ -233,7 +233,11 @@ async function finish(
       await store.release(record.requestId, owner);
     }
   }
-  if (outcome === 'saved' || outcome === 'replaced') app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
+  if (outcome === 'saved' || outcome === 'replaced') {
+    // Also for a verdict finished by the sweep, which no request of Dan's marks.
+    service.acted();
+    app.publishFactoryBoardChange?.(project.id, 'factory_action', reqId);
+  }
   app.log.info({ projectId: project.id, verdict: record.verdict, outcome, attempts: record.attempts }, 'factory.test_verdict');
   return outcome;
 }

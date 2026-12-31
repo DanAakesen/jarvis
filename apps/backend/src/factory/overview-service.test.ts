@@ -82,7 +82,10 @@ function mergedTask(number: number, pull: number): TaskRecord {
   };
 }
 
-function harness(answerWithinMs?: number) {
+function harness(
+  answerWithinMs?: number, timeline?: FactoryOverviewDeps['timeline'],
+  readPullFiles?: FactoryOverviewDeps['reader']['readPullFiles'],
+) {
   let now = start;
   const world = {
     issues: [issue(1)] as FactoryBoardIssue[],
@@ -124,11 +127,12 @@ function harness(answerWithinMs?: number) {
     projects: { list: async () => [project, { ...project, id: '3', active: false }] },
     tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
-    reader: { read, issuePullRequests, readPullRequest, readDeployNeed },
+    reader: { read, issuePullRequests, readPullRequest, readDeployNeed, ...(readPullFiles ? { readPullFiles } : {}) },
     tokens: { issueForRepositoryRead: async () => { world.onBuild?.(); return 'token'; } },
     deployments: { latestDeployment },
     announce,
     ...(answerWithinMs === undefined ? {} : { answerWithinMs }),
+    ...(timeline ? { timeline } : {}),
   });
   return {
     service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
@@ -268,6 +272,103 @@ describe('Factory overview service', () => {
     expect(h.readPullRequest).toHaveBeenCalledTimes(1);
     await h.service.checked(project, 1, [90]);
     expect(h.readPullRequest).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['the slow read is not waited for', 200],
+    ['the slow read finishes in time', 5_000],
+  ])('never offers a test from before an action that overtook it, when %s', async (_case, wait) => {
+    const h = harness(wait, async () => []);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    expect(h.item(await h.service.detailed(project), 1).test).toBeDefined();
+    h.advance(seconds(61));
+    const release = h.hold();
+    const reading = h.service.detailed(project);
+    await vi.waitFor(() => expect(h.read).toHaveBeenCalledTimes(2));
+    // Dan approves on another device while that read, which saw the test, is still under way.
+    h.world.issues = [issue(1, { labels: ['test-approved'] })];
+    h.service.acted();
+    setTimeout(release, 300);
+    const item = h.item(await reading, 1);
+    expect(item.testVerdict).toBe('approved');
+    expect(item).not.toHaveProperty('awaitingTest');
+  });
+
+  it('offers no test when the read after an action fails', async () => {
+    const h = harness(5, async () => []);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    await h.service.detailed(project);
+    h.world.readFails = true;
+    h.service.acted();
+    const answer = await h.service.detailed(project);
+    expect(answer.stale).toBe(true);
+    expect(h.item(answer, 1)).toMatchObject({ awaitingTest: true, stale: true });
+    expect(h.item(answer, 1)).not.toHaveProperty('test');
+    expect(isFactoryOverview(answer)).toBe(true);
+  });
+
+  it.each([
+    ['at reconciliation', async (h: ReturnType<typeof harness>) => {
+      await h.service.reconcile();
+      return h.item(await h.service.detailed(project), 1);
+    }],
+    ['at a verdict check', async (h: ReturnType<typeof harness>) => (await h.service.checked(project, 1)).item!],
+  ])('drops a merged pull request edited to no longer refer to the issue %s', async (_when, read) => {
+    const h = harness(undefined, undefined, async () => ['src/app.ts']);
+    h.world.issues = [issue(1, { labels: ['awaiting-test'] })];
+    const referring = { ...merged(90, 99), linkedIssues: [], refsIssues: [1], mergedAt: new Date(start - minutes(5)).toISOString() };
+    h.world.pulls.set(1, referring);
+    expect(h.item(await h.service.detailed(project), 1).pr).toMatchObject({ number: 90 });
+    h.world.pulls.set(1, { ...referring, refsIssues: [] });
+    expect(await read(h)).toMatchObject({ pr: null, rollout: null });
+  });
+
+  it('says once that a refresh behind a current-looking answer failed, and once that it recovered', async () => {
+    const h = harness(5);
+    await h.service.get(project);
+    h.advance(seconds(61));
+    let release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(false);
+    h.world.readFails = true;
+    release();
+    await settle();
+    expect(h.announce.mock.calls).toEqual([[project.id, false]]);
+    // The reread it prompts is answered as old, and its own failure prompts nothing.
+    release = h.hold();
+    expect((await h.service.get(project)).stale).toBe(true);
+    release();
+    await settle();
+    expect(h.announce).toHaveBeenCalledTimes(1);
+    h.world.readFails = false;
+    await h.service.get(project);
+    expect(h.announce).toHaveBeenCalledTimes(2);
+    expect((await h.service.get(project)).stale).toBe(false);
+    expect(h.announce).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not present the snapshot as current after a reconcile that failed', async () => {
+    const h = harness();
+    await h.service.get(project);
+    h.world.readFails = true;
+    await h.service.reconcile();
+    expect((await h.service.get(project)).items.map((item) => item.stale)).toEqual([true]);
+    h.world.readFails = false;
+    expect((await h.service.get(project)).stale).toBe(false);
+  });
+
+  it.each([
+    ['title', issue(1, { title: 'Renamed' })],
+    ['phase', issue(1, { labels: ['P1'] })],
+  ])('announces a missed %s change, but not times that only moved', async (_name, changed) => {
+    const h = harness();
+    await h.service.reconcile();
+    h.advance(minutes(15));
+    h.world.issues = [issue(1, { updatedAt: new Date(start).toISOString() })];
+    await h.service.reconcile();
+    expect(h.announce).not.toHaveBeenCalled();
+    h.world.issues = [changed];
+    await h.service.reconcile();
+    expect(h.announce).toHaveBeenCalledTimes(1);
   });
 
   it('rebuilds after an event, including one that arrives while a build is running', async () => {
