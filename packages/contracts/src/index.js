@@ -733,6 +733,16 @@ const htmlArtifactFrameSchemaValue = object({
 });
 export const htmlArtifactFrameSchema = Object.freeze(htmlArtifactFrameSchemaValue);
 const cell = { anyOf: [string(2_000), { type: 'number' }, { type: 'boolean' }, { type: 'null' }] };
+const chartData = y => object({
+  kind: { type: 'string', enum: ['line', 'bar', 'area'] },
+  series: array(object({
+    name: string(100, 1),
+    points: array(object({
+      x: { anyOf: [{ type: 'number' }, string(200)] },
+      y,
+    }), 1_000),
+  }), 5, 1),
+});
 const dataSchemas = {
   map: appleMapsViewSchema,
   'calendar-schedule': scheduleDataSchema,
@@ -758,16 +768,7 @@ const dataSchemas = {
       anyOf: [{ required: ['at'] }, { required: ['label'] }],
     }, rowLimit),
   }),
-  chart: object({
-    kind: { type: 'string', enum: ['line', 'bar', 'area'] },
-    series: array(object({
-      name: string(100, 1),
-      points: array(object({
-        x: { anyOf: [{ type: 'number' }, string(200)] },
-        y: { type: 'number' },
-      }), 1_000),
-    }), 5, 1),
-  }),
+  chart: chartData({ type: 'number' }),
   'task-card': object({
     id: string(64, 1), title: string(200, 1), state: string(50, 1), summary: string(2_000),
   }, ['id', 'title', 'state']),
@@ -814,6 +815,15 @@ export const generatedViewSchema = Object.freeze({
 
 // Map views carry a lookup already performed on the phone. Only apple_maps produces them.
 const modelViewSchema = { oneOf: generatedViewSchema.oneOf.filter(view => !serverOnlyGeneratedViewRenderers.includes(view.properties.renderer.const)) };
+// These two inputs are resolved on the server. No client, pin, saved block or SSE frame accepts either shape.
+const workspaceChartInput = Symbol('workspaceChartInput');
+const forecastId = '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+const workspaceModelViewSchema = { oneOf: modelViewSchema.oneOf.map(view => view.properties.renderer.const !== 'chart' ? view : {
+  ...view, properties: { ...view.properties, data: { anyOf: [
+    object({ forecastId: { type: 'string', pattern: forecastId, description: 'The current Voice turn’s weather result, including all requested dates, hours and gaps.' } }),
+    chartData({ type: ['number', 'null'], description: 'A reading, or null where the reading is missing.' }),
+  ] } },
+}) };
 
 const workspaceCommandId = {
   ...string(128, 1),
@@ -1083,7 +1093,7 @@ export const workspaceCommandSchema = Object.freeze({
     region: { enum: workspaceWindowRegions },
     layout: { enum: workspaceArrangeLayouts },
     viewIds: { type: 'array', minItems: 1, maxItems: 8, items: workspaceViewIdSchema, uniqueItems: true },
-    view: modelViewSchema,
+    view: workspaceModelViewSchema,
     x: { type: 'number', minimum: 0, maximum: 1 },
     y: { type: 'number', minimum: 0, maximum: 1 },
     width: { type: 'number', minimum: 0.32, maximum: 0.92 },
@@ -1250,7 +1260,7 @@ function validSource(source) {
   return true;
 }
 
-function validData(renderer, data, trustedBlobHost) {
+function validData(renderer, data, trustedBlobHost, chartInput = false) {
   if (!isObject(data)) return false;
   switch (renderer) {
     case 'table':
@@ -1298,6 +1308,9 @@ function validData(renderer, data, trustedBlobHost) {
           boundedString(event.title, 200, 1) &&
           (event.description === undefined || boundedString(event.description, 2_000)));
     case 'chart': {
+      if (chartInput && 'forecastId' in data) {
+        return Object.keys(data).length === 1 && typeof data.forecastId === 'string' && new RegExp(forecastId).test(data.forecastId);
+      }
       if (Object.keys(data).some((key) => !['kind', 'series'].includes(key)) ||
         !['line', 'bar', 'area'].includes(data.kind) || !Array.isArray(data.series) ||
         data.series.length < 1 || data.series.length > 5) return false;
@@ -1309,7 +1322,7 @@ function validData(renderer, data, trustedBlobHost) {
         if (points > 1_000 || series.points.some((point) => !isObject(point) ||
           Object.keys(point).some((key) => !['x', 'y'].includes(key)) ||
           !((typeof point.x === 'number' && Number.isFinite(point.x)) || boundedString(point.x, 200)) ||
-          typeof point.y !== 'number' || !Number.isFinite(point.y))) return false;
+          !(Number.isFinite(point.y) || (chartInput && point.y === null)))) return false;
       }
       return true;
     }
@@ -1377,7 +1390,7 @@ export function isGeneratedView(value, options = {}) {
       !['version', 'title', 'renderer', 'source', 'data', 'actions'].includes(key))) return false;
   if (value.version !== generatedViewVersion || !generatedViewRenderers.includes(value.renderer) ||
     !boundedString(value.title, 200, 1) || !validSource(value.source) ||
-    !validData(value.renderer, value.data, options.trustedBlobHost) ||
+    !validData(value.renderer, value.data, options.trustedBlobHost, options[workspaceChartInput]) ||
     (value.actions !== undefined && (!Array.isArray(value.actions) || value.actions.length > 10 ||
       !value.actions.every((action) => validAction(action, options.registeredTools))))) return false;
   return true;
@@ -1753,7 +1766,7 @@ export function isWorkspaceModelCommand(value, options = {}) {
     (typeof value.action !== 'string' || !workspaceControlV1Actions.includes(value.action))) {
     return false;
   }
-  return isWorkspaceCommand(value, options) && value.view?.renderer !== 'calendar-schedule';
+  return isWorkspaceCommand(value, { ...options, [workspaceChartInput]: true }) && value.view?.renderer !== 'calendar-schedule';
 }
 
 const workspaceProblemLimit = 3;
@@ -2064,6 +2077,10 @@ function generatedListItemProblems(item, path, problems, options) {
 }
 
 function generatedDataProblems(renderer, data, options, problems) {
+  if (renderer === 'chart' && options[workspaceChartInput] && isObject(data) && 'forecastId' in data) {
+    if (!validData(renderer, data, undefined, true)) addWorkspaceProblem(problems, 'view.data', 'must contain only a valid forecastId');
+    return;
+  }
   const shape = generatedDataShapes[renderer];
   if (!isObject(data) || Object.keys(data).some((key) => !shape.keys.includes(key)) ||
     shape.required.some((key) => data[key] === undefined)) {
@@ -2175,9 +2192,9 @@ function generatedDataProblems(renderer, data, options, problems) {
         eachWorkspaceItem(series.points, problems, (point, pointIndex) => {
           if (!isObject(point) || Object.keys(point).some((key) => !['x', 'y'].includes(key)) ||
             !((typeof point.x === 'number' && Number.isFinite(point.x)) || boundedString(point.x, 200)) ||
-            typeof point.y !== 'number' || !Number.isFinite(point.y)) {
+            !(Number.isFinite(point.y) || (options[workspaceChartInput] && point.y === null))) {
             addWorkspaceProblem(problems, `${seriesPath}.points[${pointIndex}]`,
-              'must be {"x": a number or a string of at most 200 characters, "y": a number}');
+              `must be {"x": a number or a string of at most 200 characters, "y": a number${options[workspaceChartInput] ? ' or null' : ''}}`);
           }
         });
       });
@@ -2475,7 +2492,7 @@ function collectWorkspaceCommandProblems(value, options, wire) {
  * It returns `[]` when it finds nothing concrete to say.
  */
 export function workspaceCommandProblems(value, options = {}) {
-  return collectWorkspaceCommandProblems(value, options, false);
+  return collectWorkspaceCommandProblems(value, { ...options, [workspaceChartInput]: true }, false);
 }
 
 /**
