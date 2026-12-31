@@ -1335,11 +1335,12 @@ describe('real SQL Server migration contract', () => {
       expect(await store.files(null, signal)).toMatchObject([{ path: legacyPath, titleMissing: false }]);
 
       await store.replaceFile(titleOnlyPath, sha, 'Test 2', [], [], signal);
+      expect(await store.embeddedSections(titleOnlyPath, sha, null, signal)).toEqual([]);
       expect(await store.graphFiles(signal, [titleOnlyPath, 'Missing.md'])).toMatchObject([{ path: titleOnlyPath, title: 'Test 2' }]);
       expect(await store.summary(null, signal)).toMatchObject({ notes: 2, chunks: 1 });
       expect(await store.searchByTerms(['Original'], 5, signal)).toMatchObject([{ path: legacyPath }]);
       await store.deleteFiles([titleOnlyPath], signal);
-      await store.replaceFile(titleOnlyPath, sha, 'Removed note', [], [], signal, { onlyIfCurrent: true });
+      await store.replaceFile(titleOnlyPath, sha, 'Removed note', [], [], signal, { expectedBlobSha: sha });
       expect(await store.graphFiles(signal, [titleOnlyPath])).toEqual([]);
       expect(await store.summary(null, signal)).toMatchObject({ notes: 1, chunks: 1 });
 
@@ -1349,14 +1350,22 @@ describe('real SQL Server migration contract', () => {
         embedding: Array<number>(MEMORY_EMBEDDING_DIMENSIONS).fill(0.25), embeddingModel,
       }];
       expect(await store.files(embeddingModel, signal)).toMatchObject([{ path: legacyPath, embeddingMissing: true }]);
-      await store.replaceFile(legacyPath, sha, 'Edited > title', repaired, [], signal, { onlyIfCurrent: true });
+      await store.replaceFile(legacyPath, sha, 'Edited > title', repaired, [], signal, { expectedBlobSha: sha });
       expect(await store.graphFiles(signal, [legacyPath])).toEqual([{ ...previous, title: 'Edited > title' }]);
       expect(await store.files(embeddingModel, signal)).toMatchObject([{ path: legacyPath, embeddingMissing: false }]);
+      expect(await store.embeddedSections(legacyPath, sha, embeddingModel, signal)).toEqual(repaired);
+      expect(await store.embeddedSections(legacyPath, sha, null, signal)).toEqual(repaired);
+      expect(await store.embeddedSections(titleOnlyPath, sha, null, signal)).toBeUndefined();
+      expect(await store.embeddedSections(legacyPath, sha, embeddingModel.toUpperCase(), signal)).toEqual([]);
+      expect(await store.files(embeddingModel.toUpperCase(), signal)).toMatchObject([{ embeddingMissing: true }]);
       expect(await store.searchByTerms(['Repaired'], 5, signal)).toMatchObject([{ path: legacyPath }]);
       const newSha = 'b'.repeat(40);
       const newer = [{ ...repaired[0]!, content: 'Newer version' }];
-      await store.replaceFile(legacyPath, newSha, 'Newer title', newer, [], signal);
-      await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { onlyIfCurrent: true });
+      await store.replaceFile(legacyPath, newSha, 'Newer title', newer, [], signal, { expectedBlobSha: sha });
+      await store.replaceFile(legacyPath, sha, 'Old title', repaired, [], signal, { expectedBlobSha: sha });
+      await store.replaceFile(legacyPath, 'c'.repeat(40), 'Stale sync', repaired, [], signal, { expectedBlobSha: sha });
+      expect(await store.embeddedSections(legacyPath, sha, embeddingModel, signal)).toBeUndefined();
+      expect(await store.embeddedSections(legacyPath, newSha, embeddingModel, signal)).toEqual(newer);
       expect(await store.graphFiles(signal, [legacyPath])).toMatchObject([{ path: legacyPath, title: 'Newer title', blobSha: newSha }]);
       expect(await store.searchByTerms(['Newer'], 5, signal)).toMatchObject([{ path: legacyPath }]);
 

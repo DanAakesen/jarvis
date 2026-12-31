@@ -1980,12 +1980,18 @@ describe('structured log export', () => {
       outcome: 'ok', folder: 'Customers', path: 'Customers/private-note.md', content: 'note-secret',
     }, 'vault.write');
     logger.info({ outcome: 'error', failed: 2, path: 'Work/private-note.md', content: 'note-secret' }, 'vault.title_backfill');
+    logger.info({ outcome: 'error', reason: 'embedding_lookup_failed', path: 'Work/private-note.md', error: 'note-secret' }, 'vault.index');
+    logger.info({ outcome: 'error', reason: 'note-secret' }, 'vault.index');
 
     expect(JSON.parse(records[0]!)).toMatchObject({
       outcome: 'ok', added: 3, changed: 1, removed: 2, folders: ['Work', 'other'], msg: 'vault.index',
     });
     expect(JSON.parse(records[1]!)).toMatchObject({ outcome: 'ok', folder: 'other', msg: 'vault.write' });
     expect(JSON.parse(records[2]!)).toMatchObject({ outcome: 'error', failed: 2, msg: 'vault.title_backfill' });
+    expect(JSON.parse(records[3]!)).toMatchObject({ outcome: 'error', reason: 'embedding_lookup_failed', msg: 'vault.index' });
+    expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'vault.index', properties: { service: 'jarvis-backend', outcome: 'error', reason: 'embedding_lookup_failed' },
+    }));
     expect(sink.trackTrace).toHaveBeenCalledWith(expect.objectContaining({
       message: 'vault.title_backfill', properties: { service: 'jarvis-backend', outcome: 'error', failed: 2 },
     }));
