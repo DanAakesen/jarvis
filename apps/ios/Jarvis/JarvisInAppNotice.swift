@@ -14,13 +14,29 @@ final class JarvisNotificationResponses {
         let text: String
         let retry: (() -> Void)?
         var transient = false
+        var openTasks = false
     }
 
     private(set) var receipt: Receipt?
     private var running: [String: Task<Void, Never>] = [:]
     private var latestID: String?
+    private var awaitingReminder = Set<String>()
+    // Nothing identifying the item, owner or requested action crosses a lost session.
+    private var lostResult = false
 
-    func reset() {
+    func sessionExpired() {
+        if !awaitingReminder.isEmpty { lostResult = true }
+    }
+
+    func restoreAfterSignIn() {
+        guard lostResult else { return }
+        lostResult = false
+        receipt = Receipt(text: "Couldn’t confirm the reminder change. Check Tasks.", retry: nil, openTasks: true)
+    }
+
+    func reset(signingOut: Bool = false) {
+        if signingOut { lostResult = false }
+        awaitingReminder.removeAll()
         for task in running.values { task.cancel() }
         running.removeAll()
         latestID = nil
@@ -38,6 +54,7 @@ final class JarvisNotificationResponses {
         let key = action.id.lowercased()
         guard running[key] == nil else { return }
         latestID = key
+        awaitingReminder.insert(key)
         receipt = Receipt(text: "Updating reminder…", retry: nil)
         running[key] = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
@@ -45,16 +62,18 @@ final class JarvisNotificationResponses {
             var retryable = false
             do {
                 result = try await JarvisApprovalsClient(client: client).answerReminder(action)
-                retryable = result == .busy
+                retryable = result.canRetry
             } catch {
                 result = .unverified
                 switch error as? JarvisClientError {
-                case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited: retryable = true
+                case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(502...504): retryable = true
+                case .signInRequired where !Task.isCancelled: lostResult = true
                 default: break
                 }
             }
             guard !Task.isCancelled else { return }
-            defer { if !Task.isCancelled { running[key] = nil } }
+            awaitingReminder.remove(key)
+            running[key] = nil
             if latestID == key {
                 let retry: (() -> Void)? = retryable ? { [weak self] in
                     self?.answer(action, client: client)
@@ -63,7 +82,8 @@ final class JarvisNotificationResponses {
                 case .moved, .done, .alreadyDone: true
                 default: false
                 }
-                receipt = Receipt(text: result.message, retry: retry, transient: transient)
+                receipt = Receipt(text: result.message, retry: retry, transient: transient,
+                                  openTasks: !retryable && result.shouldOpenTasks)
             }
             // A timeout may still have committed, and a second device may have answered first.
             await JarvisAppCache.invalidateAll(.proactive)

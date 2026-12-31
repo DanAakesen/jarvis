@@ -304,7 +304,9 @@ Done uses the current line of the unchanged task. Inserting a line above it is s
 | 200 | `{status}` with `done`, `already_done`, `stopped` (no task edit) or `moved` (also `fireAt`, UTC ISO 8601). Repeats report the recorded outcome, including the original snooze time. |
 | 400 / 401 / 403 | Invalid input, missing authentication or non-owner. |
 | 404 / 409 | `gone` if missing or cancelled. A 409 means the answer did not apply. `changed` covers an edited series or stale target, `moved` on Done means another device snoozed it first, and `too_late` means the snooze reaches automatic expiry. Refresh Tasks. |
-| 503 / 502 | `busy` or `completing` means retry the same ID later. On `unverified` or a service error, check Tasks. Never substitute a later occurrence. |
+| 502 / 503 / 504 | `busy`, `completing` or a lost gateway response offers manual retry of the same ID. On `unverified`, check Tasks. Never substitute a later occurrence. |
+
+After a 409 `moved` in response to Done, show that the task was not marked done, the recorded time and an action to open Tasks. On session expiry the iPhone drops the action and its details. After sign-in it can show only a generic reminder to check Tasks. It never submits the earlier tap under a new sign-in.
 
 Every alert carries `aps.thread-id`, including on older clients where only stacking changes. Only capable registrations receive an explicit `aps.interruption-level`. The iPhone target requests the [Time Sensitive Notifications entitlement](apple-capabilities.md). Signing and Focus delivery need device verification. No alert is critical.
 
@@ -738,6 +740,8 @@ Voice and Chat send sampled JPEG frames from a screen share or the camera. A fra
 The app samples a stream every 2,600 ms. A screen frame identical to the previous one is skipped; camera frames always post. A 404 ends the stream, a 429 waits for the next sample and three failures in a row end it.
 
 ## 17. Apple Watch
+
+For [mirrored foreground actions](https://developer.apple.com/documentation/watchos-apps/adding-actions-to-notifications-on-watchos), the Watch receives the tap. Done and both snoozes use `answerReminder` over the paired link, with the original occurrence and the session generation returned by a live dashboard read. The iPhone checks the current generation, posts the normal owner action and relays the typed result. Both devices invalidate their task reads even after a lost response. No reminder action enters the offline Watch task queue.
 
 The Watch reads and writes through the paired iPhone, except dictation: it uploads audio directly to the backend with a short-lived credential and falls back to the phone when the direct route fails. See the [credential client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/WatchDictationCredential.swift), the [task client](../../apps/ios/Packages/JarvisCore/Sources/JarvisCore/Watch/JarvisWatchTasksClient.swift), the [dictation routes](../../apps/backend/src/voice/watch-routes.ts) and the [Vault routes](../../apps/backend/src/vault/index.ts).
 

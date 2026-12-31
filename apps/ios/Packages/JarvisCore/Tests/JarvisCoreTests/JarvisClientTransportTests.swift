@@ -4,6 +4,59 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotificationActionMirroredOnWatchRequiresTheSamePhoneSessionAndReturnsTheWinningReceipt() async throws {
+        let session = UUID()
+        let info = ["reminderActionID": UUID().uuidString, "proactiveItemID": UUID().uuidString]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["status": "done"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T08:00:00Z"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T06:00:00Z"]))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        for decision in JarvisReminderAction.Decision.allCases {
+            let tap = try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+            let request = try WatchRequest.answerReminder(tap, session: session)
+            let wire = try JSONDecoder().decode(WatchRequest.self, from: WatchCodec.encode(request))
+            XCTAssertTrue(wire.isValid)
+            XCTAssertNil(wire.reminder(for: UUID()))
+            let forwarded = try XCTUnwrap(wire.reminder(for: session))
+            XCTAssertEqual(tap, forwarded)
+            let result = try await api.answerReminder(forwarded)
+            let data = try WatchCodec.encode(result)
+            XCTAssertEqual(try JSONDecoder().decode(JarvisReminderOutcome.self, from: data), result)
+            if decision == .done { XCTAssertEqual(result, .done) }
+            else {
+                let expected = decision == .tomorrow ? "2027-01-02T06:00:00Z" : "2027-01-02T08:00:00Z"
+                XCTAssertEqual(result, .moved(try XCTUnwrap(ISO8601DateFormatter().date(from: expected))))
+            }
+            var bad = wire
+            bad.action = .completeWatchTask
+            XCTAssertNil(bad.reminder(for: session))
+            bad = wire
+            bad.itemID = "row"
+            XCTAssertFalse(bad.isValid)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/now/reminders/" + info["reminderActionID"]! })
+    }
+
+    func testNotificationActionLosesAuthenticationOrGatewayResponseWithoutAutomaticReplay() async throws {
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let transport = FakeHTTPTransport([502, 503, 504, 401].map { .response(HTTPResponse(statusCode: $0)) })
+        let tokens = FakeTokenStore(token: "js.fixture")
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: tokens))
+        for _ in 0..<3 {
+            let result = try await api.answerReminder(tap)
+            XCTAssertTrue(result.canRetry)
+            XCTAssertFalse(result.shouldOpenTasks)
+        }
+        do { _ = try await api.answerReminder(tap); XCTFail("Session expired") }
+        catch JarvisClientError.signInRequired {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 4)
+    }
+
     func testNotificationActionUsesOnlyTheOccurrenceAndReportsTheWinningAnswer() async throws {
         let id = UUID().uuidString
         let info = ["reminderActionID": id, "proactiveItemID": UUID().uuidString, "ownerReminderID": UUID().uuidString]
@@ -29,7 +82,10 @@ final class JarvisClientTransportTests: XCTestCase {
         let completed = try await api.answerReminder(tap(.inOneHour))
         let late = try await api.answerReminder(tap(.tomorrow))
         XCTAssertEqual(snooze, .moved(expected))
-        XCTAssertEqual(conflict, .moved(expected))
+        XCTAssertEqual(conflict, .alreadyMoved(expected))
+        XCTAssertTrue(conflict.shouldOpenTasks)
+        XCTAssertTrue(conflict.message.contains("not marked done"))
+        XCTAssertTrue(conflict.message.contains(expected.formatted(date: .abbreviated, time: .shortened)))
         XCTAssertEqual(completed, .alreadyDone)
         XCTAssertEqual(late, .tooLate)
         do { _ = try await api.answerReminder(tap(.tomorrow)); XCTFail("Missing server time") }

@@ -167,6 +167,11 @@ public struct WatchTaskDoneQueue: Sendable {
     /// is not sent. A read must have been asked for at the current revision to count as fresh.
     public var revision: Int { count("revision") }
 
+    /// A notification may have changed a task outside the row queue.
+    public func invalidateTaskRows() {
+        try? write(Data(String(revision + 1).utf8), "revision")
+    }
+
     /// True while the saved Smart Stack preview was read before the last send was settled.
     public var previewIsStale: Bool { count("preview") < revision }
 
@@ -207,7 +212,7 @@ public struct WatchTaskDoneQueue: Sendable {
             let next = await deliver(entry, send: send)
             guard isCurrent() else { return }
             if next.state == .confirmed { delete(next.id) } else { try? save(next) }
-            if next.state != .queued { try? write(Data(String(revision + 1).utf8), "revision") }
+            if next.state != .queued { invalidateTaskRows() }
             settled(next)
             // The link or the iPhone is down: the others wait too.
             if next.state == .queued { return }

@@ -89,7 +89,7 @@ public final class JarvisApprovalsClient: Sendable {
             path: ["now", "reminders", action.id],
             body: try JSONEncoder().encode(["decision": action.decision.rawValue]),
             idempotent: false,
-            additionalSuccessStatuses: [404, 409, 502, 503]
+            additionalSuccessStatuses: [404, 409, 502, 503, 504]
         )
         return try JarvisReminderOutcome(response: response, decision: action.decision)
     }

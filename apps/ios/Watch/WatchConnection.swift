@@ -31,6 +31,17 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     @Published private(set) var taskDones: [WatchTaskDoneEntry] = []
     /// Raised each time a Done is settled. Task rows read before it are not sent; screens read again.
     @Published private(set) var taskRevision = 0
+    struct ReminderReceipt: Identifiable {
+        let id = UUID()
+        let message: String
+        var retry: JarvisReminderAction?
+        var showTasks = false
+    }
+    @Published var reminderReceipt: ReminderReceipt?
+    private var reminderSession: UUID?
+    private var pendingReminder: (action: JarvisReminderAction, receivedAt: Date)?
+    private var sendingReminders = Set<String>()
+    private var foreground = UUID()
     private(set) var credentialStorageFailed = false
     var onEvent: ((WatchEvent) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -335,15 +346,68 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             healthError = (error as? WatchFailure)?.message ?? WatchFailure.failed.message
         }
     }
+    /// Mirrored foreground actions run on the Watch. Only the paired phone can use the owner's Jarvis session.
+    func receiveReminder(_ tap: JarvisReminderAction, receivedAt: Date = Date()) {
+        guard !isSignedOut else {
+            reminderReceipt = ReminderReceipt(message: WatchFailure.signInRequired.message)
+            return
+        }
+        guard !sendingReminders.contains(tap.id), pendingReminder?.action.id != tap.id else { return }
+        reminderReceipt = nil
+        pendingReminder = (tap, receivedAt)
+        if sessionConfirmed { deliverReminder() }
+        else { Task { await refreshDashboard() } }
+    }
+
+    private func deliverReminder() {
+        guard let (tap, receivedAt) = pendingReminder else { return }
+        pendingReminder = nil
+        guard !isSignedOut, sessionConfirmed, let session = reminderSession,
+              Date().timeIntervalSince(receivedAt) <= JarvisHeldLink<JarvisReminderAction>.lifetime else {
+            reminderReceipt = ReminderReceipt(message: "Not sent. Check Jarvis on your iPhone.", retry: isSignedOut ? nil : tap)
+            return
+        }
+        let epoch = cacheGeneration
+        let wake = foreground
+        sendingReminders.insert(tap.id)
+        Task {
+            defer { if epoch == cacheGeneration { sendingReminders.remove(tap.id) } }
+            let result: JarvisReminderOutcome
+            do {
+                let reply = try await request(.answerReminder(tap, session: session), leaving: {
+                    guard self.foreground == wake, self.cacheGeneration == epoch, self.sessionConfirmed,
+                          self.reminderSession == session, !self.isSignedOut,
+                          Date().timeIntervalSince(receivedAt) <= JarvisHeldLink<JarvisReminderAction>.lifetime
+                    else { throw CancellationError() }
+                })
+                guard let data = reply.data else { throw WatchFailure.failed }
+                result = try JSONDecoder().decode(JarvisReminderOutcome.self, from: data)
+            } catch {
+                guard epoch == cacheGeneration else { return }
+                result = .unavailable
+            }
+            guard epoch == cacheGeneration, !isSignedOut else { return }
+            reminderReceipt = ReminderReceipt(message: result.message,
+                retry: result.canRetry && wake == foreground ? tap : nil, showTasks: result.shouldOpenTasks)
+            // A lost response can also mean the task changed. Invalidate rows before asking for a new preview.
+            WatchTaskDoneQueue.appGroup()?.invalidateTaskRows()
+            publishTaskQueue()
+            await refreshDashboard()
+        }
+    }
+
     func refreshDashboard() async {
         guard !dashboardRefreshing else { return }
         dashboardRefreshing = true
-        defer { dashboardRefreshing = false }
+        defer { dashboardRefreshing = false; deliverReminder() }
         let epoch = cacheGeneration
         do {
             let revision = WatchTaskDoneQueue.appGroup()?.revision ?? 0
-            let value: WatchDashboardSnapshot = try await load(.dashboard)
+            let reply = try await request(.init(action: .dashboard))
+            guard let data = reply.data else { throw WatchFailure.failed }
+            let value = try JSONDecoder().decode(WatchDashboardSnapshot.self, from: data)
             guard epoch == cacheGeneration else { return }
+            reminderSession = reply.reminderSession
             // Only a preview asked for after the last send may offer Done again.
             if value.todayTasks != nil { WatchTaskDoneQueue.appGroup()?.previewRead(at: revision) }
             saveDashboard(value)
@@ -365,7 +429,12 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
         await refreshDashboard()
     }
     /// The Watch left the front: whether the iPhone is still signed in must be read again before a link may open.
-    func sessionNeedsRecheck() { sessionConfirmed = false }
+    func sessionNeedsRecheck() {
+        sessionConfirmed = false
+        foreground = UUID()
+        pendingReminder = nil
+        reminderReceipt?.retry = nil
+    }
     func loadAgenda(offset: Int = 0) async throws -> WatchAgendaPage {
         try await page(.agenda, options: .init(offset: offset))
     }
@@ -461,6 +530,11 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     /// cached value, the drafts on disk and the shared snapshots, and publishes `isSignedOut`. Drafts are also refused
     /// by their writers while signed out, because a failed request resumes after this returns.
     func signOut() {
+        reminderReceipt = pendingReminder != nil || !sendingReminders.isEmpty
+            ? ReminderReceipt(message: "Couldn’t confirm the reminder. Sign in on your iPhone and check Tasks.") : nil
+        reminderSession = nil
+        pendingReminder = nil
+        sendingReminders.removeAll()
         cacheGeneration = UUID()
         isSignedOut = true
         sessionConfirmed = false
