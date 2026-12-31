@@ -162,7 +162,7 @@ export function createVaultIndexFake(): VaultIndexStore & {
       signal.throwIfAborted();
       const note = notes.get(path);
       return note?.blobSha === sha ? note.chunks.filter(chunk =>
-        chunk.heading.length < 500 && (model === null || chunk.embeddingModel === model) && chunk.embedding !== null) : [];
+        chunk.heading.length < 500 && (model === null || chunk.embeddingModel === model) && chunk.embedding !== null) : undefined;
     },
     async replaceFile(path, sha, title, chunks, links, signal, options) {
       signal.throwIfAborted();

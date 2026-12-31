@@ -439,7 +439,7 @@ function applyPathTracking(
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
 export interface VaultLogFields {
-  readonly reason?: 'unmatched_legacy_task' | 'notice_failed';
+  readonly reason?: 'unmatched_legacy_task' | 'notice_failed' | 'embedding_lookup_failed';
   readonly outcome: 'ok' | 'error' | 'refused';
   readonly added?: number;
   readonly changed?: number;
@@ -1508,15 +1508,21 @@ export function createVaultModule(options: {
     embedder: MemoryEmbedder | undefined,
     embeddingModel: string | null,
     previous?: Pick<VaultIndexedFile, 'path' | 'blobSha'>,
-  ): Promise<{ chunks: VaultIndexedChunk[]; expectedBlobSha: string | undefined }> {
+    saveEmbeddingSignal?: AbortSignal,
+  ): Promise<{ chunks: VaultIndexedChunk[]; expectedBlobSha: string | undefined } | undefined> {
+    // Saving has a shorter deadline for provider requests. It must still finish
+    // the lexical rows and retain reusable vectors when that deadline expires.
+    const requestSignal = saveEmbeddingSignal ?? signal;
     // Scoped to this note and deployment. A changed order or repeated section still
     // gets its own fresh row. Never copy a position, link or revision from the index.
     const vectors = new Map<string, Pick<VaultIndexedChunk, 'embedding' | 'embeddingModel'>>();
     if (previous && sections.length) {
       try {
-        const read = AbortSignal.any([signal, AbortSignal.timeout(1_000)]);
+        const read = saveEmbeddingSignal ? AbortSignal.any([signal, AbortSignal.timeout(1_000)]) : signal;
         const stored = await options.indexStore.embeddedSections(previous.path, previous.blobSha, embeddingModel, read);
-        for (const chunk of stored) {
+        // Sync can only publish over its original snapshot. A save may be the first insert.
+        if (stored === undefined && !saveEmbeddingSignal) return undefined;
+        for (const chunk of stored ?? []) {
           const { embedding, embeddingModel: model } = chunk;
           if (model && (embeddingModel === null || model === embeddingModel) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) &&
               embedding?.length === MEMORY_EMBEDDING_DIMENSIONS && embedding.every(Number.isFinite) && embedding.some(value => value !== 0)) {
@@ -1524,8 +1530,8 @@ export function createVaultModule(options: {
           }
         }
       } catch {
-        // A missing projection only costs the usual fresh requests. Cancellation still stops the pass.
         signal.throwIfAborted();
+        log('vault.index', { outcome: 'error', reason: 'embedding_lookup_failed' });
       }
     }
     // Only guard an immediate save if we observed that revision in the index.
@@ -1541,10 +1547,10 @@ export function createVaultModule(options: {
         continue;
       }
       let embedding: readonly number[] | null = null;
-      if (embedder && embeddingModel) {
+      if (embedder && embeddingModel && !requestSignal.aborted) {
         const startedAt = performance.now();
         try {
-          const embedded = await embedThrottled(embedder, input, signal);
+          const embedded = await embedThrottled(embedder, input, requestSignal);
           embedding = embedded.embedding;
           vectors.set(input, { embedding, embeddingModel });
           options.logEmbedding?.({
@@ -1568,7 +1574,7 @@ export function createVaultModule(options: {
           }
         } catch (error) {
           options.logEmbedding?.({
-            outcome: signal.aborted ? 'cancelled' : 'fallback',
+            outcome: requestSignal.aborted ? 'cancelled' : 'fallback',
             durationMs: Math.max(0, performance.now() - startedAt),
             ...embeddingFailureStatus(error),
           });
@@ -1696,13 +1702,14 @@ export function createVaultModule(options: {
       const provider = isManagedPiMap(note.path) ? undefined : embedder;
       // A single missing chunk cannot have a reusable sibling on the same revision.
       const reusable = provider && (!sameContent || sections.length > 1) && previous?.path === note.path ? previous : undefined;
-      const { chunks } = await makeChunks(sections, signal, provider, embeddingModel, reusable);
+      const prepared = await makeChunks(sections, signal, provider, embeddingModel, reusable);
       if (!sameContent && options.onIndexChange) {
         const before = !jarvisMade && previous ? await previousContent(previous.blobSha) : !jarvisMade ? '' : undefined;
         const edit = before === undefined ? undefined : noteEdit(before, note.content);
         await record(note.path, previous ? 'changed' : 'added', note.sha, jarvisMade, edit);
       }
-      await options.indexStore.replaceFile(note.path, note.sha, title, chunks, extractLinkTargets(note.content), signal,
+      if (!prepared) continue;
+      await options.indexStore.replaceFile(note.path, note.sha, title, prepared.chunks, extractLinkTargets(note.content), signal,
         previous ? { expectedBlobSha: previous.blobSha } : undefined);
       if (oldByPath.has(note.path)) changed += 1;
       else added += 1;
@@ -1742,11 +1749,12 @@ export function createVaultModule(options: {
         const sections = indexSections(note.path, note.content);
         if (sections.length > remainingBackfillEmbeddings) return;
         remainingBackfillEmbeddings -= sections.length;
-        const { chunks } = await makeChunks(sections, batchSignal, embedder, embeddingModel,
+        const prepared = await makeChunks(sections, batchSignal, embedder, embeddingModel,
           sections.length > 1 ? oldByPath.get(note.path) : undefined);
         batchSignal.throwIfAborted();
+        if (!prepared) return;
         await options.indexStore.replaceFile(
-          note.path, note.sha, title, chunks, extractLinkTargets(note.content), batchSignal, { expectedBlobSha: note.sha },
+          note.path, note.sha, title, prepared.chunks, extractLinkTargets(note.content), batchSignal, { expectedBlobSha: note.sha },
         );
       },
     };
@@ -2379,8 +2387,11 @@ export function createVaultModule(options: {
           // Sync checks it against the active deployment before repairing missing or mismatched rows.
           const embedder = embed ? await activeEmbedder() : undefined;
           const model = embedder ? await activeEmbeddingModel(embedder) : null;
-          ({ chunks, expectedBlobSha } = await makeChunks(sections, bounded, embedder, model, reusable));
+          const prepared = await makeChunks(sections, signal, embedder, model, reusable, bounded);
+          chunks = prepared?.chunks;
+          expectedBlobSha = prepared?.expectedBlobSha;
         } catch (error) {
+          signal.throwIfAborted();
           // makeChunks already logs cancellation; configuration failures need their own record.
           if (embed && !bounded.aborted) {
             options.logEmbedding?.({

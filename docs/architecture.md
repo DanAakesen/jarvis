@@ -269,6 +269,8 @@ Typed Chat and Voice bind a [selection](../apps/backend/src/google/mail-selectio
 
 On an edit or repair, [Vault indexing](../apps/backend/src/vault/index.ts) reuses a section vector only from the same note's indexed revision or the current indexing pass. The model input is the full heading hierarchy, a newline and the section text. An owner save keeps each matching vector's deployment label and makes the new text searchable immediately. Sync embeds missing sections and deployment mismatches. Repeated inputs share a result but retain their positions. The saved Markdown always supplies the links. Only fresh requests contribute to embedding usage.
 
+The five-second tool save deadline stops embedding requests. The index keeps completed and reused vectors, indexes the remaining text for keyword search and checks the prior revision before replacing it. A sync that finds its snapshot already replaced skips the obsolete work and still records the note change.
+
 Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths, outside page or graph limits. Missing or stale metadata uses a readable filename, not a scan or embedding lookup. iPhone can show an account-bound snapshot while revalidating newest-first pages without HTTP cache reuse.
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.

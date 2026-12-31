@@ -1156,6 +1156,13 @@ describe('Vault section embeddings', () => {
   const vector = (value: number) => Array<number>(MEMORY_EMBEDDING_DIMENSIONS).fill(value);
   const section = (i: number) => `## Part ${i}\nText for part ${i}.`;
   const plan = Array.from({ length: 10 }, (_, i) => section(i)).join('\n');
+  function controlSaveDeadline() {
+    const deadline = new AbortController();
+    const nativeTimeout = AbortSignal.timeout;
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === 5_000 && !deadline.signal.aborted ? deadline.signal : nativeTimeout(ms));
+    return { expire: () => deadline.abort(new DOMException('Deadline reached', 'TimeoutError')), restore: () => timeout.mockRestore() };
+  }
 
   it('uses the exact hierarchy and text within one note, retaining new positions, duplicates and links', async () => {
     const vault = createMemoryVault();
@@ -1193,7 +1200,7 @@ describe('Vault section embeddings', () => {
     active = model.toUpperCase();
     await module.synchronize(signal);
     expect(embed).toHaveBeenCalledTimes(10);
-    const stored = await indexStore.embeddedSections(path, vault.shaOf(path)!, active, signal);
+    const stored = (await indexStore.embeddedSections(path, vault.shaOf(path)!, active, signal))!;
     vi.spyOn(indexStore, 'embeddedSections').mockResolvedValueOnce([
       { ...stored[0]!, embedding: [1] }, { ...stored[1]!, embedding: vector(NaN) },
       { ...stored[2]!, embedding: vector(0) }, { ...stored[3]!, embeddingModel: model }, ...stored.slice(4),
@@ -1209,13 +1216,14 @@ describe('Vault section embeddings', () => {
     const vault = createMemoryVault();
     const indexStore = createVaultIndexFake();
     const embed = vi.fn(async () => vector(1));
-    const module = createVaultModule({ client: vault, indexStore, memoryStore: { getSourceMessage: async () => null }, embedder: { model, embed } });
+    const log = vi.fn();
+    const module = createVaultModule({ client: vault, indexStore, memoryStore: { getSourceMessage: async () => null }, embedder: { model, embed }, log });
     vault.seed(path, section(1));
     const before = vault.shaOf(path);
     await module.synchronize(signal);
     embed.mockClear();
     const controller = new AbortController();
-    vi.spyOn(indexStore, 'embeddedSections').mockImplementationOnce(async () => {
+    const lookup = vi.spyOn(indexStore, 'embeddedSections').mockImplementationOnce(async () => {
       controller.abort();
       throw controller.signal.reason;
     }).mockRejectedValueOnce(new Error('unavailable'));
@@ -1225,6 +1233,38 @@ describe('Vault section embeddings', () => {
     expect((await indexStore.files(model, signal))[0]?.blobSha).toBe(before);
     await module.synchronize(signal);
     expect(embed).toHaveBeenCalledTimes(2);
+    expect(lookup.mock.calls[1]?.[3]).toBe(signal);
+    expect(log).toHaveBeenCalledWith('vault.index', { outcome: 'error', reason: 'embedding_lookup_failed' });
+    expect(log.mock.calls.filter(([, fields]) => fields.reason === 'embedding_lookup_failed')).toHaveLength(1);
+  });
+
+  it('skips stale webhook work when an owner save replaces its snapshot before the vector lookup', async () => {
+    const vault = createMemoryVault();
+    const indexStore = createVaultIndexFake();
+    const embed = vi.fn<MemoryEmbedder['embed']>(async () => vector(1));
+    const onIndexChange = vi.fn();
+    const module = createVaultModule({ client: vault, indexStore, memoryStore: { getSourceMessage: async () => null },
+      embedder: { model, embed }, onIndexChange });
+    vault.seed(path, plan);
+    await module.synchronize(signal);
+    const read = indexStore.embeddedSections;
+    const stored = await read(path, vault.shaOf(path)!, model, signal);
+    vault.seed(path, plan + '\n' + section(10));
+    const sha = vault.shaOf(path)!;
+    vi.spyOn(indexStore, 'embeddedSections').mockImplementationOnce(async (...args) => {
+      await indexStore.replaceFile(path, sha, 'Saved', [...stored!,
+        { index: 10, heading: 'Part 10', content: 'Text for part 10.', embedding: null, embeddingModel: null }], [], signal);
+      return read(...args);
+    });
+    embed.mockClear();
+    onIndexChange.mockClear();
+    await module.queueSynchronization({ commit: 'a'.repeat(40) });
+    expect(embed).not.toHaveBeenCalled();
+    expect(onIndexChange).toHaveBeenCalledWith(expect.objectContaining({ path, kind: 'changed', blob: sha }));
+    await module.synchronize(signal);
+    expect(embed.mock.calls.map(([text]) => text)).toEqual(['Part 10\nText for part 10.']);
+    expect(await indexStore.embeddedSections(path, sha, model, signal)).toHaveLength(11);
+    expect(onIndexChange).toHaveBeenCalledTimes(1);
   });
 
   it.each(['repair', 'edit', 'delete'])('does not overwrite a newer index during a concurrent %s', async mode => {
@@ -1302,19 +1342,58 @@ describe('Vault section embeddings', () => {
     expect(embed).toHaveBeenCalledTimes(1);
   });
 
-  it('does not let a slow tool append replace a newer owner save while reusing the prior revision', async () => {
-    const embed = vi.fn(async () => vector(1));
+  it.each([
+    { newer: true, expires: false },
+    { newer: true, expires: true },
+    { newer: false, expires: true },
+  ])('keeps vectors and the revision guard during a tool append (newer owner edit $newer, deadline $expires)', async ({ newer, expires }) => {
+    const embed = vi.fn<MemoryEmbedder['embed']>(async () => vector(1));
     const { call, vault, index, module, releaseReindex } = await fixture(v => v.seed(pergola.path, plan), { model, embed });
-    embed.mockImplementationOnce(async () => {
-      vault.seed(pergola.path, '# Newer');
-      await index.replaceFile(pergola.path, vault.shaOf(pergola.path)!, 'Newer', [], [], signal);
-      return vector(1);
+    const deadline = controlSaveDeadline();
+    embed.mockClear().mockImplementationOnce(async (_text, attempt) => {
+      if (newer) {
+        vault.seed(pergola.path, '# Newer');
+        await index.replaceFile(pergola.path, vault.shaOf(pergola.path)!, 'Newer', [], [], signal);
+      }
+      if (!expires) return vector(1);
+      deadline.expire();
+      attempt.throwIfAborted();
+      throw new Error('Expected the save deadline on the provider request');
     });
     try {
       await call('vault_write', { path: pergola.path, append: '## Terrace\nBuild a pergola.', reason: pergola.reason, automaticCapture: false });
-      expect(await index.graphFiles(signal, [pergola.path])).toMatchObject([{ title: 'Newer', blobSha: vault.shaOf(pergola.path) }]);
-    } finally { releaseReindex(); }
+      expect(embed.mock.calls[0]?.[1].aborted).toBe(expires);
+      if (newer) {
+        expect(await index.graphFiles(signal, [pergola.path])).toMatchObject([{ title: 'Newer', blobSha: vault.shaOf(pergola.path) }]);
+      } else {
+        expect(await index.embeddedSections(pergola.path, vault.shaOf(pergola.path)!, model, signal)).toHaveLength(10);
+        expect(await index.searchByTerms(['Build'], 1, signal)).toMatchObject([{ path: pergola.path, heading: 'Terrace' }]);
+      }
+    } finally { deadline.restore(); releaseReindex(); }
+    embed.mockClear();
     await module.synchronize(signal);
+    expect(embed.mock.calls.map(([text]) => text)).toEqual(newer ? [] : ['Terrace\nBuild a pergola.']);
+  });
+
+  it('keeps completed and later unchanged sections when the save deadline interrupts a multi-section edit', async () => {
+    const embed = vi.fn<MemoryEmbedder['embed']>(async () => vector(1));
+    const { call, vault, index, module, releaseReindex } = await fixture(v => v.seed(pergola.path, plan), { model, embed });
+    const deadline = controlSaveDeadline();
+    embed.mockClear().mockResolvedValueOnce(vector(2)).mockImplementationOnce(async () => {
+      deadline.expire();
+      throw new Error('interrupted');
+    });
+    try {
+      await call('vault_write', { ...pergola, expectedSha: vault.shaOf(pergola.path),
+        content: [section(10), section(11), section(12), plan].join('\n') });
+      expect(embed.mock.calls.map(([text]) => text)).toEqual([10, 11].map(i => section(i).slice(3)));
+      const stored = await index.embeddedSections(pergola.path, vault.shaOf(pergola.path)!, model, signal);
+      expect(stored?.map(row => row.index)).toEqual([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+      expect(stored?.[0]?.embedding?.[0]).toBe(2);
+    } finally { deadline.restore(); releaseReindex(); }
+    embed.mockClear();
+    await module.synchronize(signal);
+    expect(embed.mock.calls.map(([text]) => text)).toEqual([11, 12].map(i => section(i).slice(3)));
   });
 
   it('keeps unchanged vectors on an owner save and repairs only the changed section in the background', async () => {

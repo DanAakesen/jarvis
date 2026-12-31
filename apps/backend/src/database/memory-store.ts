@@ -162,8 +162,8 @@ export interface VaultIndexStore {
   supportsVectorSearch(): boolean;
   summary(embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexSummary>;
   files(embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexedFile[]>;
-  /** One note revision in this owner's index. A lexical save carries the original model label forward. */
-  embeddedSections(path: string, blobSha: string, embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexedChunk[]>;
+  /** Undefined when this revision is gone. An empty array means it has no reusable vectors. */
+  embeddedSections(path: string, blobSha: string, embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexedChunk[] | undefined>;
   replaceFile(
     path: string,
     blobSha: string,
@@ -1001,19 +1001,20 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         .input('embeddingModel', sql.NVarChar(128), embeddingModel)
         .input('take', sql.Int, MAX_VAULT_NOTE_CHUNKS);
       const column = vectorSearchAvailable ? 'chunk.embedding' : 'chunk.embedding_json';
-      // The write stores at most 500 UTF-16 units of heading. At that boundary the
-      // original heading sent to the model could have been longer.
+      // Keep the note row even when every vector is missing or uses another model.
+      // At 500 UTF-16 units the stored heading may be truncated.
       const result = await execute(request, signal, () => request.query<{
-        chunk_index: number; heading: string; content: string; embedding: string; embedding_model: string;
+        chunk_index: number; heading: string; content: string; embedding: string | null; embedding_model: string;
       }>(`SELECT TOP (@take) chunk.chunk_index, chunk.heading, chunk.content, chunk.embedding_model,
             CAST(${column} AS nvarchar(max)) AS embedding
-          FROM dbo.vault_notes AS note JOIN dbo.vault_chunks AS chunk
+          FROM dbo.vault_notes AS note LEFT JOIN dbo.vault_chunks AS chunk
             ON chunk.path_hash = note.path_hash AND chunk.blob_sha = note.blob_sha
-          WHERE note.path_hash = @pathHash AND note.blob_sha = @blobSha
             AND (@embeddingModel IS NULL OR chunk.embedding_model COLLATE Latin1_General_100_BIN2 = @embeddingModel)
             AND chunk.embedding_model IS NOT NULL AND ${column} IS NOT NULL
             AND DATALENGTH(chunk.heading) < 1000
+          WHERE note.path_hash = @pathHash AND note.blob_sha = @blobSha
           ORDER BY chunk.chunk_index;`));
+      if (result.recordset.length === 0) return undefined;
       return result.recordset.flatMap(row => {
         const embedding = parseEmbedding(row.embedding);
         return embedding
