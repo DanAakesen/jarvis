@@ -162,6 +162,8 @@ export interface VaultIndexStore {
   supportsVectorSearch(): boolean;
   summary(embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexSummary>;
   files(embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexedFile[]>;
+  /** One note revision in this owner's index. A lexical save carries the original model label forward. */
+  embeddedSections(path: string, blobSha: string, embeddingModel: string | null, signal: AbortSignal): Promise<VaultIndexedChunk[]>;
   replaceFile(
     path: string,
     blobSha: string,
@@ -169,7 +171,7 @@ export interface VaultIndexStore {
     chunks: readonly VaultIndexedChunk[],
     links: readonly string[],
     signal: AbortSignal,
-    options?: { readonly onlyIfCurrent: boolean },
+    options?: { readonly expectedBlobSha: string },
   ): Promise<void>;
   backfillFileTitle(path: string, blobSha: string, title: string, signal: AbortSignal): Promise<void>;
   deleteFiles(paths: readonly string[], signal: AbortSignal): Promise<void>;
@@ -936,7 +938,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       ensureInitialized();
       const embeddingColumn = vectorSearchAvailable ? 'embedding' : jsonEmbeddingAvailable ? 'embedding_json' : undefined;
       const embeddedChunks = embeddingColumn
-        ? `SUM(CASE WHEN ${embeddingColumn} IS NOT NULL AND embedding_model = @embeddingModel THEN 1 ELSE 0 END)`
+        ? `SUM(CASE WHEN ${embeddingColumn} IS NOT NULL AND embedding_model COLLATE Latin1_General_100_BIN2 = @embeddingModel THEN 1 ELSE 0 END)`
         : '0';
       const request = databaseReadRequest(pool).input('embeddingModel', sql.NVarChar(128), embeddingModel);
       const result = await execute(request, signal, () => request.query<{
@@ -968,7 +970,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       const missingEmbeddings = embeddingColumn && embeddingModel !== null
         ? `CASE WHEN EXISTS (SELECT 1 FROM dbo.vault_chunks AS chunk
             WHERE chunk.path_hash = note.path_hash AND chunk.blob_sha = note.blob_sha
-              AND (chunk.${embeddingColumn} IS NULL OR chunk.embedding_model IS NULL OR chunk.embedding_model <> @embeddingModel))
+              AND (chunk.${embeddingColumn} IS NULL OR chunk.embedding_model IS NULL OR chunk.embedding_model COLLATE Latin1_General_100_BIN2 <> @embeddingModel))
             THEN 1 ELSE 0 END`
         : '0';
       const result = await execute(request, signal, () => request.query<{
@@ -987,9 +989,43 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
       }));
     },
 
+    async embeddedSections(path, blobSha, embeddingModel, signal) {
+      ensureInitialized();
+      if (!vectorSearchAvailable && !jsonEmbeddingAvailable) return [];
+      if (!/^[\da-f]{40}$/u.test(blobSha) || (embeddingModel !== null && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(embeddingModel))) {
+        throw new TypeError('Vault embedding lookup is invalid');
+      }
+      const request = databaseReadRequest(pool)
+        .input('pathHash', sql.VarBinary(32), pathHash(path))
+        .input('blobSha', sql.Char(40), blobSha)
+        .input('embeddingModel', sql.NVarChar(128), embeddingModel)
+        .input('take', sql.Int, MAX_VAULT_NOTE_CHUNKS);
+      const column = vectorSearchAvailable ? 'chunk.embedding' : 'chunk.embedding_json';
+      // The write stores at most 500 UTF-16 units of heading. At that boundary the
+      // original heading sent to the model could have been longer.
+      const result = await execute(request, signal, () => request.query<{
+        chunk_index: number; heading: string; content: string; embedding: string; embedding_model: string;
+      }>(`SELECT TOP (@take) chunk.chunk_index, chunk.heading, chunk.content, chunk.embedding_model,
+            CAST(${column} AS nvarchar(max)) AS embedding
+          FROM dbo.vault_notes AS note JOIN dbo.vault_chunks AS chunk
+            ON chunk.path_hash = note.path_hash AND chunk.blob_sha = note.blob_sha
+          WHERE note.path_hash = @pathHash AND note.blob_sha = @blobSha
+            AND (@embeddingModel IS NULL OR chunk.embedding_model COLLATE Latin1_General_100_BIN2 = @embeddingModel)
+            AND chunk.embedding_model IS NOT NULL AND ${column} IS NOT NULL
+            AND DATALENGTH(chunk.heading) < 1000
+          ORDER BY chunk.chunk_index;`));
+      return result.recordset.flatMap(row => {
+        const embedding = parseEmbedding(row.embedding);
+        return embedding
+          ? [{ index: row.chunk_index, heading: row.heading, content: row.content, embedding, embeddingModel: row.embedding_model }]
+          : [];
+      });
+    },
+
     async replaceFile(path, blobSha, title, chunks, links, signal, options) {
       ensureInitialized();
-      if (!/^[\da-f]{40}$/u.test(blobSha) || !title || title.length > 200 || chunks.length > MAX_VAULT_NOTE_CHUNKS || links.length > 512) {
+      if (!/^[\da-f]{40}$/u.test(blobSha) || (options && !/^[\da-f]{40}$/u.test(options.expectedBlobSha)) ||
+          !title || title.length > 200 || chunks.length > MAX_VAULT_NOTE_CHUNKS || links.length > 512) {
         throw new TypeError('Vault index entry is invalid');
       }
       if (chunks.some(({ embedding, embeddingModel }) =>
@@ -1014,11 +1050,12 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         const embeddingValue = vectorSearchAvailable
           ? ', CASE WHEN chunk.embedding IS NULL THEN NULL ELSE CAST(chunk.embedding AS vector(1536)) END'
           : jsonEmbeddingAvailable ? ', chunk.embedding' : '';
-        // Deferred embedding repair must not replace a concurrent edit or recreate a deleted note.
+        // A slow sync or repair must not replace a concurrent edit or recreate a deleted note.
+        if (options) request.input('expectedBlobSha', sql.Char(40), options.expectedBlobSha);
         const updateNote = `UPDATE dbo.vault_notes SET title = @title,
             updated_at = CASE WHEN blob_sha <> @blobSha THEN SYSUTCDATETIME() ELSE updated_at END,
             blob_sha = @blobSha
-          WHERE path_hash = @pathHash${options?.onlyIfCurrent ? ' AND blob_sha = @blobSha' : ''};`;
+          WHERE path_hash = @pathHash${options ? ' AND blob_sha = @expectedBlobSha' : ''};`;
         const replaceChunks = `DELETE FROM dbo.vault_chunks WHERE path_hash = @pathHash;
           ${chunks.length === 0 ? '' : `INSERT INTO dbo.vault_chunks
             (path_hash, path, blob_sha, chunk_index, heading, content, embedding_model${embeddingColumn})
@@ -1034,7 +1071,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
           ${links.length === 0 ? '' : `INSERT INTO dbo.vault_links (source_path_hash, target_path)
             SELECT @pathHash, link.target_path
             FROM OPENJSON(@links) WITH (target_path nvarchar(180) '$') AS link;`}`;
-        const statement = options?.onlyIfCurrent
+        const statement = options
           ? `${updateNote} IF @@ROWCOUNT > 0 BEGIN ${replaceChunks} ${replaceLinks} END;`
           : `${updateNote} IF @@ROWCOUNT = 0
             INSERT INTO dbo.vault_notes (path_hash, path, blob_sha, title)
@@ -1166,7 +1203,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
             FROM dbo.vault_chunks AS chunk
             INNER JOIN OPENJSON(@paths) AS selected ON selected.value = chunk.path
             CROSS APPLY OPENJSON(CAST(chunk.embedding AS nvarchar(max))) AS component
-            WHERE chunk.embedding IS NOT NULL AND chunk.embedding_model = @embeddingModel
+            WHERE chunk.embedding IS NOT NULL AND chunk.embedding_model COLLATE Latin1_General_100_BIN2 = @embeddingModel
             GROUP BY chunk.path, component.[key]
           ), mean_vectors AS (
             SELECT path,
@@ -1260,7 +1297,7 @@ export function createVaultIndexStore(pool: sql.ConnectionPool): VaultIndexStore
         }>(`SELECT TOP (@take) path, heading, content,
             1.0 - VECTOR_DISTANCE('cosine', embedding, CAST(@embedding AS vector(1536))) AS score
           FROM dbo.vault_chunks
-          WHERE embedding IS NOT NULL AND embedding_model = @embeddingModel
+          WHERE embedding IS NOT NULL AND embedding_model COLLATE Latin1_General_100_BIN2 = @embeddingModel
           ORDER BY VECTOR_DISTANCE('cosine', embedding, CAST(@embedding AS vector(1536))), path, chunk_index;`));
         return result.recordset.map((hit) => ({ ...hit, score: Number(hit.score) }));
       } catch (error) {
