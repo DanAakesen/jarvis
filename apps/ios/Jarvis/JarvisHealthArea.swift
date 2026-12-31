@@ -149,6 +149,8 @@ struct JarvisHealthArea: View {
     @State private var loadedVersion = 0
     @State private var pendingRefresh = false
     @State private var returningFromBackground = false
+    /// When the app went to the background with this page open.
+    @State private var leftAt = Date.distantPast
     @State private var pendingMeal: JarvisManualMeal?
     @State private var mealSheetPresented = false
     /// A quick action from Home (#2523) waiting for this page; cleared once acted on or when the page is left.
@@ -308,11 +310,20 @@ struct JarvisHealthArea: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { returningFromBackground = true }
+            if phase == .background {
+                returningFromBackground = true
+                leftAt = Date()
+            }
             if phase == .active, observeRefreshEvents, returningFromBackground {
                 returningFromBackground = false
                 now = Date()
-                refreshVersion += 1
+                if JarvisRepositoryKind.health.isOutdated(
+                    leftAt: leftAt, now: now, calendar: JarvisHealthSyncWindow.calendar
+                ) {
+                    refreshVersion += 1
+                } else {
+                    Task { await readTodayAgain() }
+                }
             }
         }
         .task {
@@ -369,6 +380,18 @@ struct JarvisHealthArea: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
+    }
+
+    /// A quick return: today's figures and the iPhone's own readings are read again; histories still fresh are kept.
+    @MainActor
+    private func readTodayAgain() async {
+        async let dashboard: Void = loadDashboard()
+        async let pending: Void = loadPendingTraining(flush: true)
+        async let workouts: Void = loadDeviceWorkouts()
+        async let steps: Void = loadDeviceSteps()
+        async let activity: Void = loadDeviceActivity()
+        async let meals: Void = loadTodayMeals()
+        _ = await (dashboard, pending, workouts, steps, activity, meals)
     }
 
     @MainActor
@@ -862,7 +885,7 @@ struct JarvisHealthArea: View {
 
     /// Reads through the repositories. A cache-only pass paints the cached dashboard at once (no request), then the
     /// normal pass reads the shared goals again and refreshes the histories that are stale. `force` (pull to refresh,
-    /// foreground, a saved workout, a sync event) refreshes everything.
+    /// a return after the reads went stale, a saved workout, a sync event) refreshes everything.
     @MainActor
     private func loadDashboard(force: Bool = false) async {
         if observeRefreshEvents { now = Date() }

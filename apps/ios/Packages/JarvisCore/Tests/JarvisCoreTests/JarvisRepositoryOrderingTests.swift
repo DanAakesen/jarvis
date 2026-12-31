@@ -2,6 +2,21 @@ import XCTest
 @testable import JarvisCore
 
 final class JarvisRepositoryOrderingTests: XCTestCase {
+    /// Health reads stay fresh five minutes, so a quick return reads only today's figures again.
+    func testAQuickReturnKeepsWhatIsShownAndALongOrNextDayReturnReadsAgain() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Copenhagen")!
+        let noon = calendar.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 12))!
+        let beforeMidnight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 23, minute: 59))!
+        let isOutdated = { (leftAt: Date, away: TimeInterval) in
+            JarvisRepositoryKind.health.isOutdated(leftAt: leftAt, now: leftAt.addingTimeInterval(away), calendar: calendar)
+        }
+        XCTAssertFalse(isOutdated(noon, 60), "one minute later")
+        XCTAssertFalse(isOutdated(noon, 299))
+        XCTAssertTrue(isOutdated(noon, 300))
+        XCTAssertTrue(isOutdated(beforeMidnight, 90), "a new day, though only moments away")
+    }
+
     private struct Gate: Sendable {
         private let entered = AsyncStream<Void>.makeStream()
         private let released = AsyncStream<Void>.makeStream()

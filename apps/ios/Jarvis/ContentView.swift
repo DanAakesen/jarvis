@@ -836,10 +836,13 @@ struct ContentView: View {
     }
 
     /// Reads the pages Dan opens next, behind the page on screen, so they open on their content. Reads only: nothing is
-    /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The three run independently, so a
-    /// slow service never holds back the others; leaving the foreground or locking cancels them. The opening ticks
-    /// from the Calendar read, and each answer says which sources the next opening shows.
+    /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The Factory starts first and on
+    /// its own; Chat, Calendar and Mail run beside each other, so a slow service never holds back the others, and the
+    /// rest follow one at a time. Leaving the foreground or locking cancels them all. The opening ticks from the
+    /// Calendar read, and each answer says which sources the next opening shows.
     private func warmUp() async {
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        async let factoryRead: Void = warmUpFactory()
         // The launch page draws and starts its own reads first; under the opening there is nothing to draw over.
         if opening == nil {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
@@ -861,8 +864,45 @@ struct ContentView: View {
         async let calendarRead: Void = warmUpCalendar(calendar, account: account)
         async let mailRead: Void = warmUpMail(mail, account: account)
         _ = await (chatRead, calendarRead, mailRead)
+        await warmUpRest()
+        _ = await factoryRead
         guard !Task.isCancelled else { return }
         sessionDependencies.warmedEpoch = epoch
+    }
+
+    private func warmUpFactory() async {
+        await sessionDependencies.factory.prepareForDisplay(client: factoryClient)
+    }
+
+    /// The other everyday pages, one read at a time so they never compete with the first ones. Notes reads again on
+    /// every visit, so only a missing copy is fetched; Settings and Proactive only when no longer fresh.
+    private func warmUpRest() async {
+        if let notesClient {
+            await prefetch(.notes, scope: "graph", onlyIfMissing: true) { _ in
+                .modified(try await notesClient.graph(), validator: nil)
+            }
+            await prefetch(.notes, scope: "tree", onlyIfMissing: true) {
+                try await notesClient.fetchFolderTree(validator: $0)
+            }
+        }
+        if let settingsClient {
+            await prefetch(.settings) { try await settingsClient.fetchSettings(validator: $0) }
+        }
+        if let proactiveClient {
+            await prefetch(.proactive, scope: "status") { try await proactiveClient.fetchStatus(validator: $0) }
+            await prefetch(.proactive, scope: "items") { try await proactiveClient.fetchItems(validator: $0) }
+        }
+    }
+
+    /// Fills the cache entry a page reads, under the same key and type. The page itself shows any failure.
+    private func prefetch<Value: Codable & Sendable & Equatable>(
+        _ kind: JarvisRepositoryKind, scope: String = "", onlyIfMissing: Bool = false,
+        fetch: @escaping JarvisRepository<Value>.Fetch
+    ) async {
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
+        if onlyIfMissing, await repository.cachedValue() != nil { return }
+        _ = await repository.resolve()
     }
 
     private func warmUpChat(_ chat: JarvisChatModel, account: String) async {

@@ -27,6 +27,13 @@ public enum JarvisRepositoryKind: String, CaseIterable, Sendable {
     /// The longest one refresh may take before the page shows its error state and offers a retry.
     public static let refreshTimeout: Duration = .seconds(20)
 
+    /// Whether a page open since `leftAt` must read everything again on return: it was away as long as its reads stay
+    /// fresh, or a new day began. A shorter absence keeps what it shows.
+    public func isOutdated(leftAt: Date, now: Date, calendar: Calendar) -> Bool {
+        let parts = freshness.components
+        return now.timeIntervalSince(leftAt) >= Double(parts.seconds) || !calendar.isDate(leftAt, inSameDayAs: now)
+    }
+
     /// The storage key for one kind and an optional scope (a project, a period, a folder).
     public func key(scope: String = "") -> String {
         scope.isEmpty ? rawValue : "\(rawValue):\(scope)"
