@@ -244,6 +244,10 @@ export type PcTurn = {
   /** Factual PC outcome shared across all entry points. A verified correction replaces a refusal. */
   refusal?: string;
   unverifiedResult?: string;
+  /** What this message's opens and inputs in Chrome came to, one outcome each. */
+  chrome?: ChromeAccount;
+  /** A tool other than a plain open ran, so PI's words may report something the Chrome account does not. */
+  elsewhere?: true;
   /** Apps the PC proved it opened, told with a later step's refusal or doubt. */
   opened?: string[];
   /** Every input the PC accepted that pressed, typed or changed something: the text it typed, or null for anything else. */
@@ -254,6 +258,15 @@ export type PcTurn = {
 /** What Dan hears about a PC turn: a later step's outcome never takes back the opens the PC proved. */
 export const pcReport = (turn: PcTurn, words: string): string =>
   turn.opened?.length ? `Opened ${listedApps(turn.opened)}. ${words}` : words;
+
+/** The PC's own account of a turn, which follows or replaces PI's words. */
+export function pcWords(turn: PcTurn): string | undefined {
+  const own = turn.unverifiedResult ?? turn.refusal;
+  const words = !turn.chrome ? own
+    : [own !== undefined && !turn.chrome.covered.has(own) ? own : undefined, turn.chrome.text]
+      .filter(Boolean).join(' ');
+  return words === undefined ? undefined : pcReport(turn, words);
+}
 const provenOpen = (receipt: unknown): receipt is Record<string, unknown> => isRecord(receipt) &&
   receipt.opened !== false && receipt.inFront !== false && receipt.verified !== false && receipt.newDocument !== false;
 // `verified`: what the open proved it landed on, if anything. `refused`: nothing opened. `newDocumentOf`: the app it
@@ -278,22 +291,44 @@ const proofRank: Record<ChromeProof, number> = { uncertain: 0, visible: 1, creat
 const unprovenPage = 'The page this request opened is not verified, so nothing was clicked or typed. Check Chrome, then ask again.';
 const tabNotInFront = 'That tab is no longer the one in front, so nothing was clicked or typed. Check Chrome, then ask again.';
 const pageMoved = 'The page changed after it was read, so nothing was clicked or typed. Read it again before acting.';
+const pageLeft = 'The tab no longer shows the page this request opened, so nothing was clicked or typed. Check Chrome, then ask again.';
 
 interface ChromeOpen {
   readonly url: string;
   tabId?: string;
   proof: ChromeProof;
-  /** browser_do opened it, so nothing is sent to its tab until that tab shows exactly this address. */
+  /** browser_do opened it, so input on its tab needs the address it asked for, or one a confirmed input led to. */
   exact?: true;
   /** The PC could not say whether it opened. */
   failed?: true;
+  /** Nothing but opening it was asked of it. */
+  navigated?: true;
   /** Where its tab was last seen instead. */
   seenAt?: string;
+  /** Where its latest confirmed input went, which may still be loading another page. */
+  inputAt?: string;
+  /** The page a confirmed input led to, where input is allowed too. */
+  movedTo?: string;
   /** What Dan is told about it, and the proof behind those words. */
   note?: { readonly text: string; readonly proof: ChromeProof } | undefined;
 }
-/** One message's Chrome work: the pages it opened by address, the tabs it saw in front and its last refused input. */
-interface ChromeWork { readonly opens: Map<string, ChromeOpen>; readonly front: Set<string>; refusal?: string }
+/** What this message's inputs on one tab came to. */
+interface ChromeTabInputs { readonly site: string; done?: Set<string>; refused?: string; unknown?: string }
+/** One message's Chrome work: the pages it opened by address, the tabs it saw in front and its inputs by tab. */
+interface ChromeWork {
+  readonly opens: Map<string, ChromeOpen>; readonly front: Set<string>; readonly inputs: Map<string, ChromeTabInputs>;
+}
+export interface ChromeAccount {
+  readonly text: string;
+  /** Something is unproven, so PI's words cannot stand. */
+  readonly doubt: boolean;
+  /** Chrome confirmed some input. */
+  readonly clicked: boolean;
+  /** Refusals the text already tells. */
+  readonly covered: ReadonlySet<string>;
+  /** This account is why the turn is unconfirmed. */
+  readonly marked?: true;
+}
 /** A PC module's Chrome work by owner message. `pages`: the tab and address behind each snapshot. */
 export interface ChromeRecords {
   readonly work: () => ChromeWork | undefined;
@@ -316,8 +351,8 @@ function createChromeRecords(): ChromeRecords {
     pages: new Map(),
     work: () => {
       const key = currentConfirmationTurn() ?? pcTurn.getStore();
-      return key === undefined ? undefined
-        : messages.get(key) ?? bounded(messages, key, { opens: new Map(), front: new Set() }, maxTurnTargets);
+      return key === undefined ? undefined : messages.get(key)
+        ?? bounded(messages, key, { opens: new Map(), front: new Set(), inputs: new Map() }, maxTurnTargets);
     },
   };
 }
@@ -336,27 +371,74 @@ function raiseProof(open: ChromeOpen, proof: ChromeProof): void {
   if (proofRank[proof] > proofRank[open.proof]) open.proof = proof;
 }
 
-function sayOpen(open: ChromeOpen, text: string): void {
-  const previous = open.note?.text;
-  if (!open.note || proofRank[open.proof] > proofRank[open.note.proof]) open.note = { text, proof: open.proof };
+/**
+ * Every operation's outcome, each said for its own site. A plain success says nothing, unless a page was only opened or
+ * something else is in doubt.
+ */
+function chromeAccount(work: ChromeWork): ChromeAccount | undefined {
+  const lines: { readonly text: string; readonly site?: string }[] = [];
+  const covered = new Set<string>();
+  const noted = new Set<string>();
+  let doubt = false;
+  for (const open of work.opens.values()) {
+    if (!open.note) continue;
+    lines.push({ text: open.note.text, site: siteName(open.url) });
+    if (open.tabId) noted.add(open.tabId);
+    covered.add(unprovenPage);
+    doubt = true;
+  }
+  const noteCoversRefusal = doubt;
+  for (const [tabId, input] of work.inputs) {
+    if (input.unknown) {
+      lines.push({ text: `Jarvis may have ${input.unknown} on ${input.site}; Chrome did not confirm it. Check the page before repeating.` });
+      doubt = true;
+    }
+    if (input.refused === undefined) continue;
+    covered.add(input.refused);
+    if (!input.unknown && !noted.has(tabId) && !(noteCoversRefusal && input.refused === unprovenPage)) {
+      lines.push({ text: input.refused, site: input.site });
+    }
+  }
+  for (const open of work.opens.values()) {
+    if (!open.navigated || open.note) continue;
+    const site = siteName(open.url);
+    const used = [...work.inputs].some(([tabId, input]) => (input.done || input.unknown) &&
+      (tabId === open.tabId || tabId === '' || input.site === site));
+    if (used) continue;
+    const refused = open.tabId !== undefined && work.inputs.get(open.tabId)?.refused !== undefined;
+    lines.push({ text: `Opened ${site} in Chrome${refused ? '.' : '; nothing was clicked or typed there.'}` });
+  }
+  if (!lines.length) return undefined;
+  let clicked = false;
+  for (const input of work.inputs.values()) {
+    if (!input.done?.size) continue;
+    clicked = true;
+    lines.push({ text: `Chrome confirmed ${[...input.done].join(' and ')} on ${input.site}.` });
+  }
+  const text = [...new Set(lines.map(line => lines.length > 1 && line.site ? `${line.site}: ${line.text}` : line.text))];
+  return { text: text.join(' '), doubt, clicked, covered };
+}
+
+function recompose(work: ChromeWork): void {
   const turn = pcTurn.getStore();
   if (!turn) return;
-  turn.unconfirmed = true;
-  if (!turn.unverifiedResult || turn.unverifiedResult === previous) turn.unverifiedResult = open.note.text;
+  const account = chromeAccount(work);
+  const marked = turn.chrome?.marked === true || (account?.doubt === true && turn.unconfirmed !== true);
+  if (account?.doubt) turn.unconfirmed = true;
+  else if (marked && turn.unverifiedResult === undefined) delete turn.unconfirmed;
+  if (account) turn.chrome = marked ? { ...account, marked: true } : account;
+  else delete turn.chrome;
 }
 
-function unsayOpen(open: ChromeOpen): void {
-  const turn = pcTurn.getStore();
-  if (turn && open.note && turn.unverifiedResult === open.note.text) {
-    delete turn.unverifiedResult;
-    delete turn.unconfirmed;
-  }
-  open.note = undefined;
+function sayOpen(work: ChromeWork, open: ChromeOpen, text: string): void {
+  if (!open.note || proofRank[open.proof] > proofRank[open.note.proof]) open.note = { text, proof: open.proof };
+  recompose(work);
 }
 
-function proveOpen(open: ChromeOpen): void {
+function proveOpen(work: ChromeWork, open: ChromeOpen): void {
   raiseProof(open, 'verified');
-  unsayOpen(open);
+  open.note = undefined;
+  recompose(work);
 }
 
 /** browser_do opened this address, so input waits for the created tab to show exactly it. */
@@ -374,18 +456,29 @@ export function noteChromeOpen(
   const open = chromeOpen(work, url);
   if (found.proof) raiseProof(open, found.proof);
   if (found.seenAt) open.seenAt = found.seenAt;
-  sayOpen(open, text);
+  sayOpen(work, open, text);
 }
 
 /** The created tab was in front at the requested address and its page was read. */
 export function provenChromeOpen(request: FastifyRequest, url: string): void {
   const work = chromeWorkOf(request);
-  if (work) proveOpen(chromeOpen(work, url));
+  if (work) proveOpen(work, chromeOpen(work, url));
+}
+
+/** browser_do had nothing to do on the page beyond opening it. */
+export function navigatedChromeOpen(request: FastifyRequest, url: string): void {
+  const work = chromeWorkOf(request);
+  if (!work) return;
+  chromeOpen(work, url).navigated = true;
+  recompose(work);
 }
 
 const sameChromeAddress = (tabUrl: string, requested: string): boolean =>
   tabUrl.length < 2_048 && requested.length < 2_048 && validateUrl(tabUrl) === requested;
 const siteOf = (value: URL) => value.hostname.toLowerCase().replace(/^www\./u, '');
+const siteName = (url: string | undefined): string => {
+  try { return siteOf(new URL(url!)) || 'the page'; } catch { return 'the page'; }
+};
 function sameSite(left: string, right: string): boolean {
   try { return siteOf(new URL(left)) === siteOf(new URL(right)); } catch { return true; }
 }
@@ -402,35 +495,97 @@ function samePage(tabUrl: string, requested: string): boolean {
   }
 }
 
+// A tab's existence is no leave to act on whatever it shows now: only the requested address, that page once verified, or
+// the page a confirmed input led to.
+function inputAllowed(open: ChromeOpen, url: string | undefined): boolean {
+  const at = url === undefined || url.length >= 2_048 ? undefined : validateUrl(url);
+  if (at === undefined) return false;
+  if (open.inputAt !== undefined && at !== open.inputAt) {
+    open.movedTo = at;
+    delete open.inputAt;
+  }
+  return sameChromeAddress(at, open.url) || at === open.movedTo || (open.proof === 'verified' && samePage(at, open.url));
+}
+
 /**
- * Keeps input off a page an unproven open of this message could be mistaken for. `named`: the caller chose the tab by its
- * id; pc_act only takes what is in front. An open browser_do could not verify, or one the PC could not confirm, allows
- * only its own tab at the requested address, or another site named while its own tab is known.
+ * Keeps input where this message's opens allow it, and returns the open whose own tab it goes to, which only the input's
+ * receipt may prove. `named`: the caller chose the tab by its id; pc_act only takes what is in front. Elsewhere an open
+ * browser_do could not verify, or the PC could not confirm, blocks its own site and, while its tab is unknown, the front.
  */
-function refuseUnprovenInput(work: ChromeWork, tabId: string | undefined, url: string | undefined, named: boolean): void {
+function refuseUnprovenInput(
+  work: ChromeWork, tabId: string | undefined, url: string | undefined, focused: boolean, named: boolean,
+): ChromeOpen | undefined {
   const opens = [...work.opens.values()];
-  if (tabId !== undefined && opens.some(open => open.tabId === tabId && open.proof === 'verified')) return;
+  const own = tabId === undefined ? undefined : opens.find(open => open.tabId === tabId);
+  if (own) {
+    if (own.exact && !inputAllowed(own, url)) throw new ToolRefusal(own.proof === 'verified' ? pageLeft : unprovenPage);
+    return own;
+  }
   for (const open of opens) {
     if (open.proof === 'verified') continue;
     const doubted = open.exact === true || open.failed === true;
     // A plain acknowledged pc_open keeps pc_act's own held-window rules.
     if (!doubted && !named) continue;
-    if (tabId !== undefined && open.tabId === tabId) {
-      if (!open.exact) continue;
-      if (url !== undefined && sameChromeAddress(url, open.url)) {
-        proveOpen(open);
-        continue;
-      }
-    } else if (named && open.tabId !== undefined && url !== undefined &&
+    // A named tab on another site is another action, unless it may be the one a failed open just brought forward.
+    if (named && url !== undefined && !(open.failed && open.tabId === undefined && focused) &&
         !(doubted ? sameSite(url, open.url) || (open.seenAt !== undefined && sameSite(url, open.seenAt))
           : samePage(url, open.url))) continue;
     throw new ToolRefusal(unprovenPage);
   }
+  return undefined;
 }
 
-// An input answers the earlier doubt whether the rest of the task on that page was done.
-function answerCompletionDoubt(work: ChromeWork, tabId: string): void {
-  for (const open of work.opens.values()) if (open.tabId === tabId && open.note?.proof === 'verified') unsayOpen(open);
+// What a confirmed or unconfirmed input is called; a scroll changes nothing worth telling.
+const inputKinds: Record<string, readonly [confirmed: string, unconfirmed: string]> = {
+  click: ['the click', 'clicked'], type: ['the typing', 'typed'], type_focused: ['the typing', 'typed'],
+  select: ['the selection', 'selected an option'], keys: ['the key press', 'pressed keys'],
+};
+
+function tabInputs(work: ChromeWork, tabId: string, url: string | undefined): ChromeTabInputs {
+  const found = work.inputs.get(tabId) ?? { site: siteName(url) };
+  work.inputs.set(tabId, found);
+  return found;
+}
+
+function inputRefused(work: ChromeWork, tabId: string, url: string | undefined, message: string): void {
+  tabInputs(work, tabId, url).refused = message;
+  // Chat and Voice say that nothing was done there, whatever PI goes on to claim.
+  const turn = pcTurn.getStore();
+  if (turn) turn.refusal = message;
+  recompose(work);
+}
+
+function inputUnconfirmed(work: ChromeWork, tabId: string, url: string | undefined, action: string): void {
+  const kind = inputKinds[action];
+  if (!kind) return;
+  tabInputs(work, tabId, url).unknown = kind[1];
+  recompose(work);
+}
+
+/** A valid receipt for this input. Nothing else proves an open or answers an earlier doubt. */
+function inputConfirmed(
+  work: ChromeWork, open: ChromeOpen | undefined, tabId: string, url: string | undefined, action: string,
+): void {
+  if (open) {
+    const at = url === undefined ? undefined : validateUrl(url);
+    if (at !== undefined) open.inputAt = at;
+    if (open.exact && open.proof !== 'verified') proveOpen(work, open);
+  }
+  // It also answers whether the rest of the task on that page was done.
+  for (const other of work.opens.values()) if (other.tabId === tabId && other.note?.proof === 'verified') other.note = undefined;
+  const input = tabInputs(work, tabId, url);
+  const kind = inputKinds[action];
+  if (kind) (input.done ??= new Set()).add(kind[0]);
+  const turn = pcTurn.getStore();
+  // A later confirmed input on the same site answers an earlier refusal there; another site's stands.
+  for (const other of work.inputs.values()) {
+    if (other.site !== input.site || other.refused === undefined) continue;
+    if (turn?.refusal === other.refused) delete turn.refusal;
+    delete other.refused;
+  }
+  const standing = [...work.inputs.values()].find(other => other.refused !== undefined)?.refused;
+  if (turn && standing !== undefined) turn.refusal ??= standing;
+  recompose(work);
 }
 
 /** An implicit continuation must not follow focus to a different Chrome tab. */
@@ -772,6 +927,11 @@ export class PcDispatcher {
     if (request && sendsInput(command)) inputDispatched.add(request);
     try {
       const result = await this.run(host, command, signal, windowOnly);
+      // A receipt naming another action leaves this one unknown, so nothing more is sent for this request.
+      if (command.name === 'browser_act' && result.acted === true && result.action !== command.arguments.action) {
+        pcLedger.getStore()?.seal();
+        throw new ToolFailure(pcUnreadable, mayHaveHappened);
+      }
       outcome = 'ok';
       const turn = pcTurn.getStore();
       if (turn && sendsInput(command) && !scrolls(command)) (turn.inputs ??= []).push(typedText(command));
@@ -1008,6 +1168,10 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
               open.tabId = tabId;
               raiseProof(open, 'created');
             }
+            // browser_do says itself when opening was all it had to do; a direct open is only that. An older PC app's
+            // note can name another browser, so PI's words carry it instead.
+            if (!open.exact && !(isRecord(result) && 'note' in result)) open.navigated = true;
+            recompose(work);
           }
           return result;
         }, failed);
@@ -1040,9 +1204,7 @@ export function createPcModule(options: PcModuleOptions = {}): PcModule {
             delete turn.unverifiedResult;
           }
           // Work elsewhere proves nothing about a page that is still unverified.
-          for (const open of work?.opens.values() ?? []) {
-            if (open.note && open.proof !== 'verified') sayOpen(open, open.note.text);
-          }
+          if (work) recompose(work);
         }
         return result;
       }, (error: unknown) => {
@@ -2305,14 +2467,22 @@ function guardedPcActBridge(
     signal.throwIfAborted();
     const work = chromeScope.getStore()?.work;
     // The checks above read the tab in front; an older PC app cannot name it.
-    if (work && inChrome) refuseUnprovenInput(work, shown?.id, shown?.url, false);
+    const own = work && inChrome ? refuseUnprovenInput(work, shown?.id, shown?.url, true, false) : undefined;
+    const action = command.name === 'uia_act' ? command.arguments.action : command.name === 'click_point' ? 'click'
+      : command.name === 'scroll_point' ? `scroll_${command.arguments.direction}` : '';
+    const at = shown?.url;
     try {
       const result = await pc.execute(command, signal, logger);
       if (result.acted === true) sent ??= { evidence };
+      if (work && inChrome && result.acted === true) {
+        if (result.action === action) inputConfirmed(work, own, shown?.id ?? '', at, action);
+        else inputUnconfirmed(work, shown?.id ?? '', at, action);
+      }
       const turn = pcTurn.getStore();
       if (turn && result.acted === true && typedText(command) !== null && observedApplication) turn.typedIn = observedApplication;
       return result;
     } catch (error) {
+      if (work && inChrome && !(error instanceof ToolRefusal)) inputUnconfirmed(work, shown?.id ?? '', at, action);
       // The PC calls a step stale when the window lost the front as well, so read the window again to tell.
       if (windowId && command.name === 'uia_act' && error instanceof ToolRefusal && error.message === staleControl)
         await read('uia_snapshot', signal).catch(() => undefined);
@@ -2389,37 +2559,45 @@ async function executeBrowserAction(
   const { tabId, snapshotId, action } = command.arguments;
   const chrome = chromeScope.getStore();
   const work = chrome?.work;
+  const read = chrome?.records.pages.get(snapshotId);
+  let own: ChromeOpen | undefined;
+  // The address the input was checked against and sent to.
+  let at: string | undefined;
+  let sent = false;
   const send = async () => {
-    const target = await readBrowserTarget(pc, tabId, signal, logger);
+    // A page this message opened, or saw in front, must still be there: this listing is the last word before the input,
+    // and the address it gives is the one checked.
+    const front = action !== 'wait' && work !== undefined &&
+      (work.front.has(tabId) || [...work.opens.values()].some(open => open.tabId === tabId));
+    const target = front
+      ? await readBrowserTarget(pc, undefined, signal, logger, true).then((found) => {
+        if (!found.alone || found.id !== tabId) throw new ToolRefusal(tabNotInFront);
+        return found;
+      }, (error: unknown) => {
+        if (error instanceof ToolRefusal) throw new ToolRefusal(tabNotInFront);
+        throw error;
+      })
+      : await readBrowserTarget(pc, tabId, signal, logger);
     if (action !== 'wait') {
-      const read = chrome?.records.pages.get(snapshotId);
+      at = target.url;
       if (read && (read.tabId !== tabId || read.url !== target.url)) throw new ToolRefusal(pageMoved);
-      // Checked last, just before the input: a page this message opened, or saw in front, must still be there.
-      if (work && (work.front.has(tabId) || [...work.opens.values()].some(open => open.tabId === tabId))) {
-        const front = await readBrowserTarget(pc, undefined, signal, logger, true).catch((error: unknown) => {
-          if (error instanceof ToolRefusal) throw new ToolRefusal(tabNotInFront);
-          throw error;
-        });
-        if (!front.alone || front.id !== tabId) throw new ToolRefusal(tabNotInFront);
-      }
-      if (work) refuseUnprovenInput(work, tabId, target.url, true);
+      if (work) own = refuseUnprovenInput(work, tabId, target.url, target.focused, true);
+      sent = true;
     }
     return pc.execute(command, signal, logger);
   };
   if (action === 'wait') return send();
-  const turn = pcTurn.getStore();
   let result: Record<string, unknown>;
   try {
     result = await send();
   } catch (error) {
-    // Chat and Voice say that nothing was done, whatever PI goes on to claim.
-    if (turn && work && error instanceof ToolRefusal) turn.refusal = work.refusal = error.message;
+    if (work) {
+      if (error instanceof ToolRefusal) inputRefused(work, tabId, at ?? read?.url, error.message);
+      else if (sent) inputUnconfirmed(work, tabId, at, action);
+    }
     throw error;
   }
-  if (work && result.acted === true) {
-    answerCompletionDoubt(work, tabId);
-    if (turn && turn.refusal === work.refusal) delete turn.refusal;
-  }
+  if (work && result.acted === true) inputConfirmed(work, own, tabId, at, action);
   return result;
 }
 

@@ -15,7 +15,7 @@ import { GoogleApiError } from '../google/api-client.js';
 import { createGoogleDriveModule } from '../google/drive-tools.js';
 import { travelLegIds } from '../google/tools.js';
 import { createPcModule } from '../pc/pc-tools.js';
-import { FakePc, snapshotIdFor } from '../pi/conformance/groups/pc-fake.testkit.js';
+import { FakePc, snapshotIdFor, type ChromeTab } from '../pi/conformance/groups/pc-fake.testkit.js';
 import {
   createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
   fakePcActVisionModel,
@@ -2117,6 +2117,111 @@ describe('a Chrome page this request may not act on', () => {
     expect(commands).not.toContain('focus_window');
     expect(outcomes[0]).toMatchObject({ outcome: 'refused', result: { refused } });
     said(surface, answers[0]!, refused);
+  });
+
+  // Changes what happens as the first page input reaches the PC, or what it answers.
+  const onFirstInput = (input: (send: () => Result, tab: ChromeTab) => Result) => {
+    let wrapped = false;
+    return (_tool: string, fake: FakePc) => {
+      if (wrapped) return;
+      wrapped = true;
+      const pc = fake as unknown as { execute(command: string, args: Result, controlIdentity?: boolean): Result };
+      const execute = pc.execute.bind(fake);
+      let done = false;
+      pc.execute = (command, args, controlIdentity) => {
+        const send = () => execute(command, args, controlIdentity);
+        if (command !== 'browser_act' || done) return send();
+        done = true;
+        return input(send, fake.tabs.find(tab => tab.id === args.tabId)!);
+      };
+    };
+  };
+  const tabOf = (fake: FakePc, id: string) => fake.tabs.find(tab => tab.id === id)!;
+  const landing = new URL('landing', url).href;
+  const visit: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Open dmi.dk/vejr', url } };
+  const openedOnly = 'Opened dmi.dk in Chrome; nothing was clicked or typed there.';
+  const pageLeft = 'The tab no longer shows the page this request opened';
+
+  it.each(surfaces)('%s: a redirected page that comes back and moves again is not clicked on a retry', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const moving = onFirstInput((send, tab) => {
+      // The page moves on as the click arrives, so the PC refuses it as stale.
+      Object.assign(tab, { url: landing, focused: false });
+      try { return send(); } finally { tab.focused = true; }
+    });
+    const { inputs, outcomes } = await run(surface, { opens: 'redirected', inputNeedsFront: true },
+      [[open, ask(made), ask(made)]], (tool, fake) => {
+        if (tool !== 'browser_do' || ++asked !== 2) return;
+        tabOf(fake, made).url = url;
+        moving(tool, fake);
+      });
+    expect(inputs).toHaveLength(1);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('was not in front') } });
+    expect(outcomes[2]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('is not verified') } });
+  });
+
+  it.each(surfaces)('%s: a verified page that moved on by itself is left alone', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const { inputs, outcomes, answers } = await run(surface, {}, [[visit, ask(made)]], (tool, fake) => {
+      if (tool === 'browser_do' && ++asked === 2) tabOf(fake, made).url = landing;
+    });
+    expect(inputs).toEqual([]);
+    expect(outcomes[1]).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(pageLeft) } });
+    said(surface, answers[0]!, pageLeft);
+  });
+
+  it.each(surfaces)('%s: the page its own click led to can still be used', { timeout: 120_000 }, async surface => {
+    const { inputs, outcomes, answers } = await run(surface, {}, [[open, ask(made)]], onFirstInput((send, tab) => {
+      const receipt = send();
+      tab.url = landing;
+      return receipt;
+    }));
+    expect(inputs).toHaveLength(2);
+    expect(outcomes[1]).toMatchObject({ outcome: 'ok' });
+    expect(answers[0]).toContain(claim);
+  });
+
+  it.each(surfaces)('%s: a receipt for another action leaves the click unconfirmed and sends no more', { timeout: 120_000 }, async surface => {
+    const { inputs, answers } = await run(surface, {},
+      [[ask(), ask(), ...direct('tab-101'), { tool: 'pc_act', args: { goal: 'Click the Reload button' } }]],
+      onFirstInput(send => ({ ...send(), action: 'wait' })));
+    expect(inputs).toHaveLength(1);
+    said(surface, answers[0]!, 'Jarvis may have clicked on jarvis.example.net; Chrome did not confirm it.');
+  });
+
+  it.each(surfaces)('%s: an open with nothing else done is never reported as a click', { timeout: 120_000 }, async surface => {
+    const direct_ = { tool: 'pc_open', args: { target: 'url', value: url } };
+    for (const turn of [[visit, visit, direct_], [direct_, direct_]]) {
+      const { inputs, answers, commands } = await run(surface, {}, [turn]);
+      expect(inputs).toEqual([]);
+      expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+      said(surface, answers[0]!, openedOnly);
+    }
+  });
+
+  it.each(surfaces)('%s: what another tool found is kept beside the open', { timeout: 120_000 }, async surface => {
+    const { answers } = await run(surface, {}, [[visit, { tool: 'pc_browser_tabs', args: {} }]]);
+    expect(answers[0]).toContain(claim);
+    expect(answers[0]).toContain(openedOnly);
+  });
+
+  it.each(surfaces)('%s: each outcome is said beside an open the PC could not confirm', { timeout: 120_000 }, async surface => {
+    let asked = 0;
+    const other: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Click the search button', url: 'https://example.org/find' } };
+    const { inputs, answers } = await run(surface, { opens: 'unconfirmed' }, [[open, other, ...direct('tab-103')]],
+      (tool, fake) => { if (tool === 'browser_do' && ++asked === 2) fake.opens = 'front'; });
+    expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-105', 'tab-103']);
+    said(surface, answers[0]!, 'dmi.dk: When I checked');
+    said(surface, answers[0]!, 'Chrome confirmed the click on example.org.');
+    expect(answers[0]).toContain('Chrome confirmed the click on github.com.');
+    expect(answers[0]).not.toContain('Nothing was clicked or typed and');
+  });
+
+  it('leaves the front tab alone when a failed open may have made it, whatever it shows', { timeout: 120_000 }, async () => {
+    const { inputs } = await run('chat', { opens: 'unconfirmed' }, [[open, ...direct(made)]], (tool, fake) => {
+      if (tool === 'pc_browser_snapshot') tabOf(fake, made).url = 'https://elsewhere.example/';
+    });
+    expect(inputs).toEqual([]);
   });
 });
 

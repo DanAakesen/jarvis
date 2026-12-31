@@ -272,6 +272,7 @@ describe('input to an existing Chrome tab is checked just before it is sent', ()
     const sent: { command: string; args: Record<string, unknown> }[] = [];
     let onList = () => {};
     let held = false;
+    let receipt = (args: Record<string, unknown>): Record<string, unknown> => ({ acted: true, action: args.action });
     const snapshots = new Map<string, string>();
     channel.connect('owner', session, (frame) => {
       if (frame.event !== 'pc-command') return true;
@@ -284,7 +285,7 @@ describe('input to an existing Chrome tab is checked just before it is sent', ()
         : command === 'browser_tabs' ? { tabs: tabs.map(entry => ({ ...entry })), nextOffset: null }
           : command === 'browser_snapshot'
             ? { ...snapshot, snapshotId: snapshots.set(String(args.tabId), randomUUID()).get(String(args.tabId)), tabId: args.tabId, url: found!.url }
-            : { acted: true, action: args.action };
+            : receipt(args);
       if (command === 'open_url') {
         for (const entry of tabs) entry.focused = false;
         tabs.push(tab('tab_2', String(args.url), true));
@@ -309,6 +310,7 @@ describe('input to an existing Chrome tab is checked just before it is sent', ()
       opens: () => sent.filter(entry => entry.command === 'open_url').length,
       onList: (run: () => void) => { onList = run; },
       hold: () => { held = true; },
+      answer: (make: typeof receipt) => { receipt = make; },
       front: (id: string) => { for (const entry of tabs) entry.focused = entry.id === id; },
     };
   }
@@ -335,14 +337,27 @@ describe('input to an existing Chrome tab is checked just before it is sent', ()
     expect(pc.inputs()).toEqual([]);
   });
 
+  it('sends nothing more once an approved keyboard input is answered with another action', async () => {
+    const pc = chrome();
+    pc.answer(() => ({ acted: true, action: 'wait' }));
+    const press = async () => {
+      const read = await pc.read('tab_3') as { snapshotId: string };
+      return pc.call('pc_browser_act', { tabId: 'tab_3', snapshotId: read.snapshotId, action: 'keys', keys: ['Enter'],
+        closeIntent: false, requiresConfirmation: true });
+    };
+    await expect(press()).rejects.toMatchObject({ outcomeUnknown: true });
+    await expect(press()).rejects.toBeInstanceOf(ToolRefusal);
+    expect(pc.inputs()).toEqual(['tab_3']);
+  });
+
   it('sends nothing when Dan stops it during the last check', async () => {
     const pc = chrome();
     await pc.read('tab_3');
     const stop = new AbortController();
     let listings = 0;
-    pc.onList(() => { if (++listings === 2) { pc.hold(); queueMicrotask(() => stop.abort()); } });
+    pc.onList(() => { if (++listings === 1) { pc.hold(); queueMicrotask(() => stop.abort()); } });
     await expect(pc.act('tab_3', 'click', stop.signal)).rejects.toThrow();
-    expect(listings).toBe(2);
+    expect(listings).toBe(1);
     expect(pc.inputs()).toEqual([]);
   });
 
@@ -427,9 +442,9 @@ describe('a Chrome open the PC could not confirm may still have made the tab', (
     const h = chrome(command => command === 'open_url' ? confirmedOpen : tabs(tab('tab_1', url, !created.focused), created));
     const error = await h.search();
     expect(error).toMatchObject({ outcomeUnknown: true, message: expect.stringContaining(why) });
-    expect(h.turn).toMatchObject({ unconfirmed: true, unverifiedResult: expect.stringContaining('Chrome created a tab'),
+    expect(h.turn).toMatchObject({ unconfirmed: true, chrome: { text: expect.stringContaining('Chrome created a tab'), doubt: true },
       used: { document: { tabId: 'tab_2' } } });
-    expect(h.turn.unverifiedResult).not.toMatch(/google|mac|example|tab_/iu);
+    expect(h.turn.chrome!.text).not.toMatch(/google|mac|example|tab_/iu);
     if (!created.focused) await expect(h.follow()).rejects.toBeInstanceOf(ToolRefusal);
     await h.open();
     expect(h.count('open_url')).toBe(1);

@@ -9,7 +9,7 @@ import {
 } from '../core/reflex.js';
 import { appLaunchProblem } from '../core/app-launch.js';
 import {
-  pcNotOriginComputer, pcReport, pcTurn as pcTurnScope, pcUsedWindow, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
+  pcNotOriginComputer, pcTurn as pcTurnScope, pcUsedWindow, pcWords, type PcDocument, type PcOpening, type PcTurn, type PcWindowUse,
   type PcWritten,
 } from '../pc/pc-tools.js';
 import { executeUiNavigationToolRequest } from '../ui-navigation/tool.js';
@@ -779,10 +779,15 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         !result.writeReceipts?.length && !result.retainedResult && !result.itemizedBooking;
       if (usePcReceipt && pcTurn.refusal && !pcTurn.unconfirmed)
         return output({
-          ok: false, message: pcReport(pcTurn, pcTurn.refusal), doNotRetry: true,
-          ...(pcTurn.refusal !== pcNotOriginComputer ? { status: pcTurn.opened?.length ? 'partial' : 'refused' } : {}),
+          ok: false, message: pcWords(pcTurn)!, doNotRetry: true,
+          ...(pcTurn.refusal !== pcNotOriginComputer
+            ? { status: pcTurn.opened?.length || pcTurn.chrome?.clicked ? 'partial' : 'refused' } : {}),
         });
-      const answer = usePcReceipt && pcTurn.unverifiedResult ? pcReport(pcTurn, pcTurn.unverifiedResult) : result.reply;
+      // The PC's account replaces PI's words when something is unproven or Chrome only opened a page, and otherwise follows them.
+      const account = usePcReceipt && (pcTurn.unverifiedResult !== undefined || pcTurn.chrome) ? pcWords(pcTurn) : undefined;
+      const answer = account === undefined ? result.reply
+        : pcTurn.unverifiedResult !== undefined || pcTurn.chrome?.doubt || !pcTurn.elsewhere ? account
+          : [result.reply, account].filter(Boolean).join('\n\n');
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
       const settlement = output({

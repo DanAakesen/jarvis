@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
 import {
-  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, noteChromeOpen, pcTurn, provenChromeOpen, requireChromeAddress,
+  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, navigatedChromeOpen, noteChromeOpen, pcTurn, provenChromeOpen, requireChromeAddress,
   startPcUse,
 } from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
@@ -1920,7 +1920,7 @@ async function scanFocusedTab(
   return { outcome: new ChromeOpenVisible(), finished };
 }
 
-const visibleOpenWords = 'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked or typed and I did not open it again.';
+const visibleOpenWords = 'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked or typed there, and I did not open it again.';
 
 /** The address was seen, which is more than "may have opened" and less than a tab this request made or read. */
 class ChromeOpenVisible extends ToolFailure {
@@ -3009,6 +3009,7 @@ export function createBrowserAgent(
           const displayUrl = cleanObservedText(redactObservedUrl(snapshot.url), 160);
           last = { browser: target.label, step: 1, action: 'open', detail: 'Opened the requested page.' };
           await publishProgress(request, viewId, { ...last, final: true }, deadline, created);
+          if (!panelTask.getStore()) navigatedChromeOpen(request, progress.navigatedUrl);
           return {
             status: 'completed',
             acted: false,

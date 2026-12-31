@@ -3,6 +3,7 @@ import { backendLogAuthorizationSchema } from '../operations/backend-log-authori
 import { randomUUID } from 'node:crypto';
 import { generatedViewSchema, isGeneratedView, type JarvisToolCallStatus } from '@jarvis/contracts';
 import { isOpenedUnverifiedBrowserResult } from './browser-agent.js';
+import { pcTurn } from '../pc/pc-tools.js';
 import { classifyResult, classifyResultStatus, receiptOutcome } from '../pi/action-outcome.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
@@ -67,6 +68,13 @@ import { safeErrorFields } from '../logging.js';
 
 const readOnlyToolsWithoutMessage = new Set(['memory_search', 'vault_search', 'vault_read']);
 const smokeTools = new Set(['get_system_health', 'github_read', 'list_jobs', 'workspace_command']);
+
+// An open alone says nothing of what the page holds or what was done there.
+function opensOnly(toolName: string, input: unknown): boolean {
+  if (!isObject(input)) return false;
+  return (toolName === 'browser_do' && typeof input.url === 'string' && input.mode !== 'observe') ||
+    (toolName === 'pc_open' && input.target === 'url');
+}
 
 function smokeToolAllowed(toolName: string, input: unknown): boolean {
   if (!smokeTools.has(toolName)) return false;
@@ -407,6 +415,8 @@ export const coreModule: BackendModule = {
             turnSignal?.throwIfAborted();
             controller.signal.throwIfAborted();
             dispatched = true;
+            const turn = pcTurn.getStore();
+            if (turn && !opensOnly(tool.name, request.body)) turn.elsewhere = true;
             return tool.execute(request.body, request, controller.signal);
           };
           const execute = async () => phoneSessionId === undefined
