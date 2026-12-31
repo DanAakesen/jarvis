@@ -94,6 +94,7 @@ enum JarvisViewTypeCatalog {
         ("JarvisComposerTrailingButton", { JarvisComposerTrailingButton.Body.self }),
         ("JarvisConnectionsSheet", { JarvisConnectionsSheet.Body.self }),
         ("JarvisCount", { JarvisCount.Body.self }),
+        ("JarvisCountBadge", { JarvisCountBadge.Body.self }),
         ("JarvisCountLink", { JarvisCountLink.Body.self }),
         ("JarvisCredentialsSettingsView", { JarvisCredentialsSettingsView.Body.self }),
         ("JarvisDashboardDisclosure", { JarvisDashboardDisclosure.Body.self }),
