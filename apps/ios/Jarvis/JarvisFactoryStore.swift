@@ -546,7 +546,7 @@ final class JarvisFactoryStore: ObservableObject {
     }
 
     private func showsBoard(_ projectID: String) -> Bool {
-        projectID == context.projectID && (context.segment == .board || context.segment == .tasks)
+        projectID == context.projectID && context.segment == .tasks
     }
 
     private func startLoop(_ projectID: String, client: JarvisFactoryClient) {

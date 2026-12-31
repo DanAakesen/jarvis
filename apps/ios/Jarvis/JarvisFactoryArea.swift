@@ -92,7 +92,7 @@ private struct FactoryVisitID: Equatable {
     let client: ObjectIdentifier?
 }
 
-/// The Factory area: every project as a card, then one project's Overview, Board, Tasks and Releases. A task, a
+/// The Factory area: every project as a card, then one project's Overview, Tasks and Releases. A task, a
 /// release and the new-task card open in place. Opening anything only reads; every action that starts work needs its
 /// own explicit tap.
 struct JarvisFactoryArea: View {
@@ -547,29 +547,16 @@ struct JarvisFactoryArea: View {
             )
         } else if let board = feed?.board?.answering(verdicts.answered(project: project.id, report: feed?.report)),
                   let context = taskContext {
-            if segment == .board {
-                FactoryBoardView(
-                    board: board,
-                    report: shownReport(project.id),
-                    searchText: searchText,
-                    context: context,
-                    expandedTaskID: $store.context.expandedTaskID,
-                    expandedSections: $store.context.expandedSections,
-                    onJump: { section in scrollTarget = FactoryBoardView.anchor(section) },
-                    onClearSearch: clearFilters
-                )
-            } else {
-                FactoryTasksView(
-                    board: board,
-                    report: shownReport(project.id),
-                    searchText: searchText,
-                    selectedAgent: $selectedAgent,
-                    selectedState: $selectedState,
-                    context: context,
-                    expandedTaskID: $store.context.expandedTaskID,
-                    onClearFilters: clearFilters
-                )
-            }
+            FactoryTasksView(
+                board: board,
+                report: shownReport(project.id),
+                searchText: searchText,
+                selectedAgent: $selectedAgent,
+                selectedState: $selectedState,
+                context: context,
+                expandedTaskID: $store.context.expandedTaskID,
+                onClearFilters: clearFilters
+            )
         } else if let feed, !feed.isReading, feed.state == .lastAvailable || feed.state == .unavailable {
             JarvisFailureNotice(
                 title: "Factory did not load",
@@ -768,7 +755,7 @@ struct JarvisFactoryArea: View {
         if projectID == nil, previewState != .floor, previewState != .loading, previewState != .newtask {
             store.openProject(first.id)
             store.context.segment = previewState.segment
-            if previewState == .needs { store.context.expandedSections = [.decisions] }
+            if previewState == .needs { store.context.expandedGroups = [.needsDan] }
         }
         switch previewState {
         case .detail, .steer, .merge:
@@ -892,7 +879,6 @@ private struct FactoryHeader: View {
     private func title(_ value: FactorySegment) -> String {
         switch value {
         case .floor: "Overview"
-        case .board: copy.text(.board)
         case .tasks: "Tasks"
         case .releases: copy.text(.releases)
         }
@@ -990,18 +976,6 @@ private struct FactoryHeader: View {
         language: .en,
         onRetryConfiguration: {},
         previewState: .floor,
-        liveUpdatesEnabled: false,
-        store: JarvisFactoryStore()
-    )
-    .environmentObject(JarvisNavigationModel())
-}
-
-#Preview("Factory · Board") {
-    JarvisFactoryArea(
-        client: try? JarvisFactoryFixtureScenario.makeClient(state: .board),
-        language: .en,
-        onRetryConfiguration: {},
-        previewState: .board,
         liveUpdatesEnabled: false,
         store: JarvisFactoryStore()
     )

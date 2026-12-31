@@ -112,11 +112,6 @@ public enum FactoryDraftProject {
     }
 }
 
-/// The Board's named sections. Decisions and tests are apart, so no count mixes them.
-public enum FactoryBoardSectionID: String, CaseIterable, Sendable {
-    case decisions, tests, inProgress, inReview, ready, backlog, done
-}
-
 public extension FactoryBoard {
     /// Cards the delivery report does not list: closed ones older than its window, and those a long list left out
     /// (#2761). Matched by issue number within the report's project; the report stays the authority on counts.
@@ -157,21 +152,6 @@ public enum FactoryFloor {
         .filter { row in
             state.map { !row.isAwaitingTest && row.card.task?.state == $0 } ?? true
         }
-    }
-
-    /// The non-empty sections in order. A held test waits in Backlog: it is neither a decision nor a test.
-    public static func sections(_ rows: [FactoryFloorRow]) -> [(id: FactoryBoardSectionID, rows: [FactoryFloorRow])] {
-        let grouped = Dictionary(grouping: rows) { row -> FactoryBoardSectionID in
-            switch row.column {
-            case .needsDan: row.isAwaitingTest ? .tests : row.needsDecision ? .decisions : .backlog
-            case .inProgress: .inProgress
-            case .inReview: .inReview
-            case .ready: .ready
-            case .backlog: .backlog
-            case .done: .done
-            }
-        }
-        return FactoryBoardSectionID.allCases.compactMap { id in grouped[id].map { (id, $0) } }
     }
 
     private static func column(

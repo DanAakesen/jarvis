@@ -232,7 +232,7 @@ struct FactoryTasksView: View {
             if all.isEmpty {
                 JarvisEmptyState(
                     title: "No tasks yet.",
-                    message: "Cards without a task are on the Board."
+                    message: "Issues without a task are on Overview."
                 )
             } else {
                 if agents.count > 1 {

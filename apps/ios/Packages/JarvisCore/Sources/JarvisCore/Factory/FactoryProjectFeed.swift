@@ -221,7 +221,6 @@ public struct FactoryViewContext: Equatable, Sendable {
     public private(set) var projectID: String?
     public var segment: FactorySegment = .floor
     public var expandedGroups: Set<FactoryOverviewTone> = Self.attentionGroups
-    public var expandedSections: Set<FactoryBoardSectionID> = Self.attentionSections
     /// Which queued sections are open; the single Queued group is open when any is.
     public var expandedQueue: Set<FactoryQueueSection> = []
     /// Dan asked under Done for closed work older than the report's window.
@@ -236,7 +235,6 @@ public struct FactoryViewContext: Equatable, Sendable {
     public private(set) var focus: FactoryWorkFocus?
 
     private static let attentionGroups: Set<FactoryOverviewTone> = [.needsDan, .test]
-    private static let attentionSections: Set<FactoryBoardSectionID> = [.decisions, .tests]
 
     public init() {}
 

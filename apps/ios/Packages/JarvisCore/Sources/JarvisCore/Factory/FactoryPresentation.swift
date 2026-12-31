@@ -4,7 +4,6 @@ public enum JarvisFactoryLocalizationKey: String, CaseIterable, Sendable {
     case title = "factory.title"
     case refresh = "factory.refresh"
     case refreshing = "factory.refreshing"
-    case board = "factory.board"
     case needsDan = "factory.needsDan"
     case releases = "factory.releases"
     case project = "factory.project"
@@ -219,27 +218,24 @@ public enum JarvisFactoryLocalization {
 
 public enum FactorySegment: String, CaseIterable, Identifiable, Sendable {
     case floor
-    case board
     case tasks
     case releases
 
     public var id: String { rawValue }
 }
 
-/// Preserve old Needs Dan links while showing those tasks in the Board's column.
+/// Old Board and Needs Dan links open Overview, the latter at what needs him.
 public struct FactoryNavigationTarget: Equatable, Sendable {
     public let segment: FactorySegment
     public let column: FactoryBoardColumnID?
 
     public init(legacySegment: String) {
-        let needsColumn = ["needs", "needsDan", "needs_dan"].contains(legacySegment)
         switch legacySegment {
         case "releases": segment = .releases
         case "tasks": segment = .tasks
-        case "board": segment = .board
-        default: segment = needsColumn ? .board : .floor
+        default: segment = .floor
         }
-        column = needsColumn ? .needsDan : nil
+        column = ["needs", "needsDan", "needs_dan"].contains(legacySegment) ? .needsDan : nil
     }
 }
 

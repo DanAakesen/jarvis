@@ -8,7 +8,6 @@ enum JarvisViewTypeCatalog {
         ("ContentView", { ContentView.Body.self }),
         ("FactoryActivityRail", { FactoryActivityRail.Body.self }),
         ("FactoryBeyondSection", { FactoryBeyondSection.Body.self }),
-        ("FactoryBoardView", { FactoryBoardView.Body.self }),
         ("FactoryChipRow", { FactoryChipRow.Body.self }),
         ("FactoryDeliveryHomeCard", { FactoryDeliveryHomeCard.Body.self }),
         ("FactoryDeliveryRow", { FactoryDeliveryRow.Body.self }),

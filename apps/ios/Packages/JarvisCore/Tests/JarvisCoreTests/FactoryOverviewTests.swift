@@ -1398,9 +1398,9 @@ final class FactoryOverviewTests: XCTestCase {
 
     func testAnOlderBoardNeverRedrawsAnsweredDecisionsOrCountsHeldTests() throws {
         let value = try answeredSinceTheBoard()
-        let labelsOnly = FactoryFloor.sections(FactoryFloor.rows(from: value.board, report: nil))
-        XCTAssertEqual(labelsOnly.map(\.id), [.decisions, .tests])
-        XCTAssertEqual(labelsOnly.map(\.rows.count), [2, 3])
+        let labelsOnly = FactoryFloor.rows(from: value.board, report: nil)
+        XCTAssertEqual(labelsOnly.filter(\.needsDecision).map(\.id), [2634, 2762])
+        XCTAssertEqual(labelsOnly.filter(\.isAwaitingTest).map(\.id), [1, 2, 2730])
 
         var feed = FactoryProjectFeed()
         feed.accept(value.board)
@@ -1408,9 +1408,9 @@ final class FactoryOverviewTests: XCTestCase {
         let shown = try XCTUnwrap(feed.report)
         XCTAssertEqual([shown.count(of: .needsDan), shown.count(of: .test)], [0, 2])
         let rows = FactoryFloor.rows(from: value.board, report: shown)
-        let sections = FactoryFloor.sections(rows)
-        XCTAssertEqual(sections.map(\.id), [.tests, .inProgress, .backlog])
-        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[1, 2], [2634], [2762, 2730]])
+        XCTAssertEqual(rows.filter(\.isAwaitingTest).map(\.id), [1, 2])
+        XCTAssertEqual(rows.filter { $0.column == .inProgress }.map(\.id), [2634])
+        XCTAssertEqual(rows.filter { $0.column == .backlog }.map(\.id), [2762, 2730])
         XCTAssertFalse(rows.contains(where: \.needsDecision))
         XCTAssertEqual(rows.filter(\.needsYou).map(\.id), [1, 2])
     }
@@ -1421,9 +1421,9 @@ final class FactoryOverviewTests: XCTestCase {
             [item(1, tone: "working"), item(2, tone: "working")], counts: (0, 2, 0, 0), awaitingTest: 0,
             at: "2026-03-10T07:00:00Z"
         )
-        let sections = FactoryFloor.sections(FactoryFloor.rows(from: newBoard, report: older.separatingTests()))
-        XCTAssertEqual(sections.map(\.id), [.decisions, .tests])
-        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[2], [1]])
+        let rows = FactoryFloor.rows(from: newBoard, report: older.separatingTests())
+        XCTAssertEqual(rows.filter(\.needsDecision).map(\.id), [2])
+        XCTAssertEqual(rows.filter(\.isAwaitingTest).map(\.id), [1])
     }
 
     func testEventReadsHappenQuietlyAndOnlyAskedForOrRepeatedFailuresShow() throws {
@@ -1711,11 +1711,11 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(context.expandedGroups, [.test])
         XCTAssertEqual(context.expandedIssue, 10)
         XCTAssertEqual(context.focus?.elsewhere, 3)
-        context.segment = .board
-        context.expandedSections = [.backlog]
+        context.segment = .tasks
+        context.expandedQueue = [.backlog]
         context.open("2")
-        XCTAssertEqual(context.segment, .board, "The same project keeps where Dan was")
-        XCTAssertEqual(context.expandedSections, [.backlog])
+        XCTAssertEqual(context.segment, .tasks, "The same project keeps where Dan was")
+        XCTAssertEqual(context.expandedQueue, [.backlog])
         context.open("1")
         XCTAssertEqual(context.segment, .floor)
         XCTAssertNil(context.focus)

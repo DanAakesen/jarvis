@@ -499,8 +499,8 @@ final class FactoryVerdictTests: XCTestCase {
         func counts(_ outbox: FactoryVerdictStore, _ report: FactoryOverview?) -> [Int] {
             let shown = report.map { outbox.answering($0) }
             let cards = board.answering(outbox.answered(project: "1", report: report))
-            let sections = FactoryFloor.sections(FactoryFloor.rows(from: cards, report: shown))
-            return [shown?.count(of: .test) ?? 0, sections.first { $0.id == .tests }?.rows.count ?? 0]
+            let rows = FactoryFloor.rows(from: cards, report: shown)
+            return [shown?.count(of: .test) ?? 0, rows.filter(\.isAwaitingTest).count]
         }
         let unreadable = try report([item(1, revision: nil)], extra: ["generatedAt": "2026-03-10T12:06:00Z"])
         let restarted = store(FakeVerdictSender(), storage: storage)
