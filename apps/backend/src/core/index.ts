@@ -527,23 +527,6 @@ export const coreModule: BackendModule = {
             result = { ...result, error: result.detail, outcomeUnknown: true };
           }
         }
-        // PI's words stand beside Chrome's account only for what another tool actually produced. A failed or empty-handed
-        // action is told with that account instead, and such a read produced nothing.
-        const turn = pcTurn.getStore();
-        if (turn && (paneRequests.has(request) || !isChromeStep(tool.name, request.body))) {
-          const reported = isObject(result) ? result : {};
-          const category = classifyResult(reported);
-          // A tool can return normally and say it did nothing, also for every item of a batch.
-          const notDone = category === 'not_done' || (category === 'partial' && Array.isArray(reported.items) &&
-            reported.items.length > 0 &&
-            reported.items.every(item => isObject(item) && classifyResultStatus(item.status) === 'not_done'));
-          if (!notDone && (outcome === 'ok' || category === 'partial')) turn.elsewhere = true;
-          else if (effect === 'action') {
-            // Only a sentence: a returned result's reason or error can be a code or a provider's text.
-            const reason = outcome === 'ok' ? reported.message ?? reported.detail : reported.refused ?? reported.error;
-            (turn.failed ??= new Set()).add(typeof reason === 'string' ? reason : 'Another action was not done.');
-          }
-        }
         if (validMessageId) {
           const toolCallStatus: JarvisToolCallStatus | undefined = outcome === 'ok' &&
             (((tool.name === 'browser_do' || tool.name === 'browser_do_shared') && isOpenedUnverifiedBrowserResult(result)) ||
@@ -599,6 +582,15 @@ export const coreModule: BackendModule = {
           ...(tool.receipt ? { receipt: tool.receipt } : {}),
           input: request.body,
         });
+        // PI's words stand beside Chrome's account only for what another tool actually produced; a batch that says which
+        // items it attempted is such a result even when none succeeded. Otherwise a failed action is told with that account
+        // in its own confirmation, and a failed read produced nothing.
+        const turn = pcTurn.getStore();
+        if (turn && (paneRequests.has(request) || !isChromeStep(tool.name, request.body))) {
+          const category = isObject(result) ? classifyResult(result) : undefined;
+          if (category !== 'not_done' && (outcome === 'ok' || category === 'partial')) turn.elsewhere = true;
+          else if (effect === 'action') (turn.failed ??= new Set()).add(confirmation);
+        }
         // Voice counts only a window a client confirmed: a staged card or schedule may exist only in the archive there, and CarPlay
         // has no screen. In Chat every attached visual counts.
         const visual = outcome === 'ok' && !carPlay &&

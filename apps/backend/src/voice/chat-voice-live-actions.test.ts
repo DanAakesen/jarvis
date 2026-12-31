@@ -2018,14 +2018,17 @@ describe('a Chrome page this request may not act on', () => {
 
   async function run(
     surface: Surface, pc: Partial<Pick<FakePc, 'opens' | 'inputNeedsFront' | 'tabs'>>, turns: readonly (readonly Call[])[],
-    onToolRun?: (tool: string, fake: FakePc) => void, extra?: BackendModule,
+    onToolRun?: (tool: string, fake: FakePc) => void,
+    also: { module?: BackendModule; google?: NonNullable<WorldOptions['google']>; words?: string } = {},
   ) {
     const domain = pcControl();
     const { tabs, ...switches } = pc;
     Object.assign(domain.pc, switches);
     if (tabs) domain.pc.tabs.splice(0, domain.pc.tabs.length, ...tabs);
+    const { module, google: calendar, words = claim } = also;
     const world = await createParityWorld({ ...domain.options, live: surface === 'live',
-      ...(extra ? { modules: store => [...domain.options.modules!(store), extra] } : {}),
+      ...(module ? { modules: store => [...domain.options.modules!(store), module] } : {}),
+      ...(calendar ? { google: calendar } : {}),
       ...(onToolRun ? { onToolRun: tool => { onToolRun(tool, domain.pc); } } : {}) });
     const outcomes: Result[] = [];
     const answers: string[] = [];
@@ -2036,7 +2039,7 @@ describe('a Chrome page this request may not act on', () => {
         const action = { ...turn[0]!, said: `Do step ${index + 1} in Chrome`, then: turn.slice(1) };
         let tools: readonly McpRecord[] = [];
         world.foundry.enqueue({ steps: [...script(action, () => {}).steps.slice(0, -1),
-          { say: (seen: readonly McpRecord[]) => { tools = seen; return claim; } }] });
+          { say: (seen: readonly McpRecord[]) => { tools = seen; return words; } }] });
         const replay = await client.say(action.said, index + 1);
         outcomes.push(...tools.filter(record => record.tool === 'call_tool').slice(-turn.length)
           .map(record => record.outcome.body as Result));
@@ -2338,7 +2341,7 @@ describe('a Chrome page this request may not act on', () => {
 
   it.each(surfaces)('%s: a search that found nothing brings back no claimed click', { timeout: 120_000 }, async surface => {
     const { outcomes, inputs, answers, commands } = await run(surface, { opens: 'unconfirmed' }, [[search, open]],
-      undefined, webSearch(false));
+      undefined, { module: webSearch(false) });
     expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'unavailable' } });
     expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
     expect(inputs).toEqual([]);
@@ -2347,25 +2350,47 @@ describe('a Chrome page this request may not act on', () => {
   });
 
   it.each(surfaces)('%s: a search that found something is kept beside the open', { timeout: 120_000 }, async surface => {
-    const { outcomes, answers } = await run(surface, { opens: 'unconfirmed' }, [[search, open]], undefined, webSearch(true));
+    const found = 'DMI says rain in Aarhus today.';
+    const { outcomes, answers } = await run(surface, { opens: 'unconfirmed' }, [[search, open]],
+      undefined, { module: webSearch(true), words: found });
     expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'ok' } });
-    expect(answers[0]).toContain(claim);
-    expect(answers[0]).toContain('When I checked');
+    expect(answers[0]).toMatch(new RegExp(`^${found}\\n\\nWhen I checked`, 'u'));
   });
 
-  it.each(surfaces)('%s: an action that returns that it did nothing is told with the open', { timeout: 120_000 }, async surface => {
-    for (const returned of [
-      { status: 'failed', reason: 'changed', detail: 'The draft changed, so nothing was deleted.' },
-      { status: 'partial', items: [{ status: 'failed' }, { status: 'not_attempted' }], message: 'Neither draft was deleted.' },
-    ]) {
-      const probe: BackendModule = { id: 'probe', registerRoutes: async () => {}, tools: [{
-        name: 'probe_delete', description: 'Delete the probe drafts.', execution: { defaultEffect: 'action' },
-        inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute: async () => returned,
-      }] };
-      const { answers } = await run(surface, {}, [[{ tool: 'probe_delete', args: {} }, visit]], undefined, probe);
-      said(surface, answers[0]!, openedOnly);
-      expect(answers[0]).toContain(returned.detail ?? returned.message);
+  // Google answers each event read with the given event under the id asked for, and refuses every write.
+  const googleCalendar = (event?: Record<string, unknown>): NonNullable<WorldOptions['google']> => async (_api, path, method) => {
+    if (method !== 'GET') throw new GoogleApiError('forbidden');
+    const id = /\/events\/([^/?]+)(?:\?|$)/u.exec(path)?.[1];
+    return event && id ? { ...event, id: decodeURIComponent(id) } : { items: [] };
+  };
+
+  it.each(surfaces)('%s: travel Dan removed is told in the calendar\'s own words', { timeout: 120_000 }, async surface => {
+    const travel: Call = { tool: 'calendar_add_travel_buffer', args: { legKey: 'dentist', summary: 'Travel to dentist',
+      startDateTime: '2026-11-24T13:42:00+01:00', endDateTime: '2026-11-24T14:00:00+01:00' } };
+    const { outcomes, answers } = await run(surface, {}, [[travel, visit]], undefined,
+      { google: googleCalendar({ id: 'removed', status: 'cancelled', summary: 'Travel to dentist' }) });
+    expect(outcomes[0]).toMatchObject({ outcome: 'ok', result: { status: 'conflict', detail: expect.stringContaining('say nothing') } });
+    said(surface, answers[0]!, openedOnly);
+    expect(answers[0]).toContain('The calendar change was not made because of a conflict. Nothing was changed.');
+    expect(answers[0]).not.toMatch(/say nothing|Leave it removed/u);
+  });
+
+  it.each(surfaces)('%s: a batch where nothing was booked keeps which bookings were tried, once', { timeout: 120_000 }, async surface => {
+    const batch: Call = { tool: 'calendar_create_events', args: { events: [
+      { subject: 'Meeting with Mette', startDateTime: '2026-11-24T15:00:00+01:00', endDateTime: '2026-11-24T16:00:00+01:00' },
+      { subject: 'Training', startDateTime: '2026-11-24T17:30:00+01:00', endDateTime: '2026-11-24T18:30:00+01:00' },
+    ] } };
+    const { outcomes, answers } = await run(surface, {}, [[batch, visit]], undefined, { google: googleCalendar() });
+    expect(outcomes[0]).toMatchObject({ outcome: 'error', result: { status: 'partial', items: [
+      { summary: expect.stringContaining('Meeting with Mette'), status: 'failed' },
+      { summary: expect.stringContaining('Training'), status: 'not_attempted' },
+    ] } });
+    // The server writes an incomplete batch out item by item; each booking and count is said once, beside the open.
+    said(surface, answers[0]!, openedOnly);
+    for (const tally of [/events confirmed/gu, /\b1 failed\b/gu, /\b1 not attempted\b/gu]) {
+      expect(answers[0]!.match(tally), tally.source).toHaveLength(1);
     }
+    expect(answers[0]).toContain('1 failed (Meeting with Mette). 1 not attempted (Training).');
   });
 
   it('leaves the front tab alone when a failed open may have made it, whatever it shows', { timeout: 120_000 }, async () => {
