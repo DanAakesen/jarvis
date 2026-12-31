@@ -1429,6 +1429,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
   }
   if (input.msg === 'vault.index') {
+    if (input.reason === 'embedding_lookup_failed') fields.reason = input.reason;
     if (['ok', 'error', 'refused'].includes(String(input.outcome))) fields.outcome = input.outcome;
     for (const key of ['added', 'changed', 'removed']) {
       const value = input[key];

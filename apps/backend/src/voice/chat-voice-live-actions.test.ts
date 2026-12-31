@@ -22,6 +22,7 @@ import {
   createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
   fakePcActVisionModel,
 } from '../pi/conformance/groups/pc-stubs.testkit.js';
+import { withCalendarWriteSignal } from '../proactive/calendar-event-alerts.js';
 import { dayKey, nextCopenhagenDayStart } from '../proactive/time.js';
 import { createVisionWatchModule, VisionWatchService } from '../vision/watch.js';
 import {
@@ -1703,10 +1704,11 @@ function pcControl(): Domain & { pc: FakePc } {
 
 function driveFiles(): Domain {
   const fake = createFakeDrive();
+  const google = { ...withCalendarWriteSignal(fake.client, () => {}) };
   const changes = () => fake.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`);
   return {
     options: {
-      modules: () => [createGoogleDriveModule(fake.client, { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024 })],
+      modules: () => [createGoogleDriveModule(google, { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024 })],
     },
     writes: changes,
     state: async () => [...fake.files.values()],

@@ -245,7 +245,7 @@ Typed Chat and Voice bind a [selection](../apps/backend/src/google/mail-selectio
 
 ### Google Drive
 
-[drive-tools.ts](../apps/backend/src/google/drive-tools.ts) gives Chat and Voice three tools over the existing Google connection (same OAuth client, refresh token and [Google client](../apps/backend/src/google/api-client.ts)); it is its own module (`googleDrive` in [production-modules.ts](../apps/backend/src/production-modules.ts)), composed only when Google is configured.
+When Google is configured, [`googleDrive`](../apps/backend/src/production-modules.ts) gives Chat and Voice three [Drive tools](../apps/backend/src/google/drive-tools.ts) on the same [Google client](../apps/backend/src/google/api-client.ts) and OAuth grant as Gmail and Calendar. The [calendar alert wrapper](../apps/backend/src/proactive/calendar-event-alerts.ts) keeps read sessions, Gmail sessions and both Drive transfer methods bound to the original client. It requests a fresh alert plan only after a Calendar write, even if the outcome is uncertain.
 
 - **Scopes.** `drive.readonly` for search and reading and `drive.file` for the files Jarvis creates; never the full `drive` scope. The client reads why Google answered 403 (the `insufficient_scope` challenge, or the `ACCESS_TOKEN_SCOPE_INSUFFICIENT`/`insufficientPermissions` or `SERVICE_DISABLED`/`accessNotConfigured` reason in a body of at most 16 KiB) and keeps only that reason. A Drive call refused for that reason answers `{status: 'needs_consent', message}` with one sentence shared by Chat and Voice; Gmail, Calendar and the calendar list are unchanged.
 - **`drive_search`** runs Drive's `files.list` on the owner's own corpus (`corpora=user`, no shared drives) with `name contains` or `fullText contains`, an optional parent folder and type, at most 20 per page with Drive's `nextPageToken`. Without a query the order is newest first; Drive cannot sort a full-text search, so its pages come in relevance order and each page is sorted newest first. Each result has name, folder path (at most 30 folder reads per search), type, modified time and a `https://drive.google.com/open?id=` link built from the id.
@@ -267,6 +267,10 @@ Typed Chat and Voice bind a [selection](../apps/backend/src/google/mail-selectio
 ### Vault note inventory and title repair
 
 [`dbo.vault_notes`](../db/migrations/0103_vault_note_metadata.sql) indexes path, blob SHA, title and content-update time apart from search chunks, including title-only notes. Sync marks inventory ready before title backfill (up to 32 newest-first legacy reads, 20-second deadline). Repair updates only the matching SHA and leaves the content date. A write or Vault push during sync schedules a fresh-tree pass. A Git commit can succeed before its index update; sync repairs it.
+
+On an edit or repair, [Vault indexing](../apps/backend/src/vault/index.ts) reuses a section vector only from the same note's indexed revision or the current indexing pass. The model input is the full heading hierarchy, a newline and the section text. An owner save keeps each matching vector's deployment label and makes the new text searchable immediately. Sync embeds missing sections and deployment mismatches. Repeated inputs share a result but retain their positions. The saved Markdown always supplies the links. Only fresh requests contribute to embedding usage.
+
+The five-second tool save deadline stops embedding requests. The index keeps completed and reused vectors, indexes the remaining text for keyword search and checks the prior revision before replacing it. A sync that finds its snapshot already replaced skips the obsolete work and still records the note change.
 
 Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths, outside page or graph limits. Missing or stale metadata uses a readable filename, not a scan or embedding lookup. iPhone can show an account-bound snapshot while revalidating newest-first pages without HTTP cache reuse.
 
