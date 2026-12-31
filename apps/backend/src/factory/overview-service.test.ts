@@ -128,7 +128,10 @@ function harness(
     projects: { list: async () => [project, { ...project, id: '3', active: false }] },
     tasks: { list: async () => world.tasks },
     releases: { read: async () => world.records },
-    reader: { read, issuePullRequests, readPullRequest, readDeployNeed, ...(readPullFiles ? { readPullFiles } : {}) },
+    reader: {
+      read, issuePullRequests, readPullRequest, readPullNaming: readPullRequest, readDeployNeed,
+      ...(readPullFiles ? { readPullFiles } : {}),
+    },
     tokens: { issueForRepositoryRead: async () => { world.onBuild?.(); return 'token'; } },
     deployments: { latestDeployment },
     announce,

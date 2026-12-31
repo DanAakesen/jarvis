@@ -8,7 +8,7 @@ import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import type { IssueTimelineEntry } from '../github/issues.js';
 import {
   awaitsDanTest, createFactoryBoard, refsIssueNumbers, type FactoryBoardPullRequestSource, type FactoryBoardReader,
-  type WorkPullRequest,
+  type WorkPullRequest, type PullNaming,
 } from './board.js';
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
@@ -57,7 +57,7 @@ export interface FactoryOverviewDeps {
   readonly tasks: Pick<TaskStore, 'list'>;
   readonly releases: Pick<ReleaseViewStore, 'read'>;
   readonly reader: Pick<FactoryBoardReader,
-    'read' | 'issuePullRequests' | 'readPullRequest' | 'readDeployNeed' | 'readPullFiles'>;
+    'read' | 'issuePullRequests' | 'readPullRequest' | 'readPullNaming' | 'readDeployNeed' | 'readPullFiles'>;
   readonly tokens: Pick<GitHubAppTokenIssuer, 'issueForRepositoryRead'>;
   readonly deployments: {
     latestDeployment(repository: string, branch: string, signal?: AbortSignal, sha?: string): Promise<GitHubActionsDeploymentRun | null>;
@@ -107,7 +107,7 @@ export const unreadBasis: TestBasis = {
 };
 
 /** How a pull request names an issue, which can be edited even after the merge. */
-const namesOf = (pull: WorkPullRequest | undefined, issue: number): string =>
+const namesOf = (pull: PullNaming | undefined, issue: number): string =>
   `${pull?.linkedIssues.includes(issue) ?? false} ${pull?.refsIssues?.includes(issue) ?? false}`;
 
 interface Built {
@@ -1025,13 +1025,19 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return state;
   };
 
+  /** Reads the pull requests alone, all at once: the caller is about to write, and nothing else must hold this up. */
   async function edited(project: Project, issue: number, { associations }: TestBasis): Promise<boolean> {
-    if (!deps.reader.readPullRequest || associations.size === 0) return false;
+    if (associations.size === 0) return false;
+    const { reader } = deps;
+    if (!reader.readPullNaming) throw new Error('What a pull request names cannot be read');
     const token = await deps.tokens.issueForRepositoryRead(project.repo);
-    const pulls = await mapLimited([...associations.keys()], evidenceConcurrency,
-      (number) => deps.reader.readPullRequest!(project.repo, token, number));
-    for (const pull of pulls) confirmed.recordPull(project.repo, pull);
-    if (pulls.every((pull) => namesOf(pull, issue) === associations.get(pull.number))) return false;
+    const pulls = await Promise.all([...associations.keys()].map((number) => reader.readPullNaming!(project.repo, token, number)));
+    const changed = pulls.filter((pull) => namesOf(pull, issue) !== associations.get(pull.number));
+    if (changed.length === 0) return false;
+    for (const pull of changed) {
+      const known = confirmed.mergedPull(project.repo, pull.number);
+      if (known) confirmed.recordPull(project.repo, { ...known, ...pull });
+    }
     recheck(expire(project.id), issue);
     return true;
   }
