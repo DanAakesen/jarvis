@@ -1,4 +1,5 @@
 import MapKit
+import MessageUI
 import JarvisCore
 import SwiftUI
 import UIKit
@@ -66,6 +67,9 @@ final class WorkspaceRuntime: ObservableObject {
     private var lastPresentedViewId: String?
     private var activeSessionID: String? {
         didSet {
+            if let draft = messageHandoff.presented, !draft.composing, draft.origin.sessionId != activeSessionID {
+                finishMessageDraft(draft, .unavailable)
+            }
             htmlDeliveries.setActiveSession(activeSessionID)
             refreshHiddenDeliveries()
         }
@@ -80,6 +84,11 @@ final class WorkspaceRuntime: ObservableObject {
     private let suspensionCoordinator = WorkspaceBackgroundSuspensionCoordinator()
     private var phoneCommands = WorkspacePhoneCommandCoordinator()
     private var deviceLookups: [String: Task<Void, Never>] = [:]
+    @Published private(set) var messageHandoff = JarvisMessageHandoff()
+    private var visibleMessageRevision: String?
+    private var pendingDraftChange: String?
+    private var messageReceipts: [String: Task<Void, Never>] = [:]
+    var onMessageDraftReceipt: (() -> Void)?
     private var isVoiceToolWorkActive = false
     weak var mapVoice: VoiceScreenModel? {
         didSet {
@@ -570,6 +579,12 @@ final class WorkspaceRuntime: ObservableObject {
     }
 
     func resetSession() {
+        messageHandoff = JarvisMessageHandoff()
+        visibleMessageRevision = nil
+        pendingDraftChange = nil
+        for task in messageReceipts.values { task.cancel() }
+        messageReceipts.removeAll()
+        onMessageDraftReceipt = nil
         stopStream()
         suspensionCoordinator.cancelAll()
         cancelDeviceLookups()
@@ -829,6 +844,10 @@ final class WorkspaceRuntime: ObservableObject {
                     }
                 }
                 do {
+                    if pending.kind == .messageDraft {
+                        try await prepareMessageDraft(command, expiresAt: expiresAt, origin: origin, using: client)
+                        return
+                    }
                     if pending.kind == .currentLocation {
                         try await acknowledgeCurrentLocation(
                             command,
@@ -947,6 +966,100 @@ final class WorkspaceRuntime: ObservableObject {
         }
         try await ackTask.value
         return true
+    }
+
+    // The short workspace acknowledgement and the user's time reviewing the draft have separate lifetimes.
+    private var canShowMessages: Bool {
+        effectivePhoneLookupsAvailable && !JarvisComposition.accountAccessSuspended &&
+            !LiveVoiceCall.shared.isSharingScreen && !VoiceScreenModel.shared.isScreenSharing &&
+            MFMessageComposeViewController.canSendText()
+    }
+
+    private func prepareMessageDraft(
+        _ command: WorkspaceCommand, expiresAt: Int64, origin: WorkspaceConnectionOrigin, using client: JarvisWorkspaceClient
+    ) async throws {
+        func acknowledge(_ reason: String? = nil) async throws -> Bool {
+            try await acknowledgePhoneCommand(
+                id: command.commandId, expiresAt: expiresAt, sessionId: origin.sessionId, using: client,
+                applied: reason == nil, outcome: reason == nil ? nil : .refused, reason: reason
+            )
+        }
+        let call = LiveVoiceCall.shared.messagesCall
+        guard matches(origin), canShowMessages, VoiceScreenShareBridge().runningOwner == nil else {
+            _ = try await acknowledge("Messages needs an unlocked iPhone with messaging available and screen sharing off.")
+            return
+        }
+        if command.fields["action"] != nil {
+            guard let draft = messageHandoff.presented, draft.origin == origin, draft.call == call,
+                  visibleMessageRevision == draft.revision,
+                  let change = draft.change(for: command), pendingDraftChange == nil else {
+                _ = try await acknowledge("That preview changed, is missing a number or has already closed.")
+                return
+            }
+            pendingDraftChange = command.commandId
+            defer { if pendingDraftChange == command.commandId { pendingDraftChange = nil } }
+            guard try await acknowledge(), !Task.isCancelled else { return }
+            changeMessageDraft(draft, change)
+            return
+        }
+        guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call),
+              messageHandoff.reserve(draft) else {
+            _ = try await acknowledge("The call changed, the draft is incomplete or there is already a Messages draft open.")
+            return
+        }
+        defer { messageHandoff.abandon(draft.id) }
+        guard try await acknowledge() else { return }
+        if let receipt = messageHandoff.accepted(
+            draft.id, current: currentConnectionOrigin(), call: LiveVoiceCall.shared.messagesCall,
+            available: !Task.isCancelled && canShowMessages && VoiceScreenShareBridge().runningOwner == nil
+        ) {
+            reportMessageDraft(receipt, draft: draft)
+        }
+    }
+
+    func changeMessageDraft(_ draft: JarvisMessageDraft, _ change: JarvisMessageDraft.Change) {
+        guard messageHandoff.presented?.revision == draft.revision, !draft.composing else { return }
+        if change == .cancel {
+            finishMessageDraft(draft, .cancelled)
+            return
+        }
+        guard matches(draft.origin), draft.call == LiveVoiceCall.shared.messagesCall, canShowMessages,
+              change != .approve || VoiceScreenShareBridge().runningOwner == nil else {
+            finishMessageDraft(draft, .unavailable)
+            return
+        }
+        if messageHandoff.apply(change, to: draft.revision) { visibleMessageRevision = nil }
+    }
+
+    func messagePreviewChanged(_ draft: JarvisMessageDraft?) {
+        guard draft?.revision == messageHandoff.presented?.revision else { return }
+        visibleMessageRevision = draft?.composing == false && draft?.picking == false ? draft?.revision : nil
+        guard activeSessionID != nil else { return }
+        enqueueSnapshotPublish(origin: currentConnectionOrigin(), force: true, updateStatusOnSuccess: false, updateStatusOnError: true)
+    }
+
+    func finishMessageDraft(_ draft: JarvisMessageDraft, _ outcome: JarvisMessageDraft.Outcome) {
+        guard let receipt = messageHandoff.finish(
+            draft.id, outcome: outcome, session: sessionGeneration, call: LiveVoiceCall.shared.messagesCall
+        ) else { return }
+        messagePreviewChanged(nil)
+        reportMessageDraft(receipt, draft: draft)
+    }
+
+    private func reportMessageDraft(_ receipt: JarvisMessageDraft.Receipt, draft: JarvisMessageDraft) {
+        guard let workspaceClient, !JarvisComposition.accountAccessSuspended else { return }
+        let generation = sessionGeneration
+        let call = draft.call
+        messageReceipts[receipt.commandId] = Task { [weak self] in
+            defer { self?.messageReceipts[receipt.commandId] = nil }
+            let recorded = (try? await workspaceClient.reportMessageDraft(receipt)) != nil
+            guard let self, !Task.isCancelled, self.sessionGeneration == generation,
+                  !JarvisComposition.accountAccessSuspended else { return }
+            if recorded { self.onMessageDraftReceipt?() }
+            guard call == LiveVoiceCall.shared.messagesCall else { return }
+            let text = receipt.outcome.notice + (recorded ? "" : " Couldn’t update History.")
+            JarvisInAppNoticeCenter.shared.post(text: text, kind: .reply)
+        }
     }
 
     private func acknowledgeCurrentLocation(
@@ -1142,7 +1255,8 @@ final class WorkspaceRuntime: ObservableObject {
         }
         let device = phoneCommands.deviceCapabilities(
             label: "iPhone",
-            isAppActive: available
+            isAppActive: available,
+            messageDraftRevision: visibleMessageRevision
         )
         try await workspaceClient.register(
             WorkspaceSnapshot(

@@ -2349,6 +2349,38 @@ final class JarvisClientTransportTests: XCTestCase {
         ])
     }
 
+    func testMessagesEventAndPrivateReceiptRetryKeepTheOriginalRequest() async throws {
+        let session = UUID().uuidString
+        let id = UUID().uuidString
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"\(session)\"}\n\n",
+            "event: workspace-command\ndata: " +
+            #"{"command":{"commandId":"\#(id)","operation":"message-draft","target":"phone","recipient":"Alex","body":"Ten minutes.","sessionId":"7","messageId":"23"},"expiresAt":1060000}"# +
+            "\n\n",
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+        guard case .workspaceReady? = try await iterator.next(),
+              case .workspaceCommand(let command, _, _, let stream, _)? = try await iterator.next()
+        else { return XCTFail("Missing phone command") }
+        XCTAssertEqual(stream, session)
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 1, sessionId: stream)
+        let draft = try XCTUnwrap(JarvisMessageDraft(command: command, origin: origin, call: nil))
+        var handoff = JarvisMessageHandoff()
+        XCTAssertTrue(handoff.reserve(draft))
+        XCTAssertNil(handoff.accepted(id, current: origin, call: nil, available: true))
+        let receipt = try XCTUnwrap(handoff.finish(id, outcome: .cancelled, session: 1, call: nil))
+        let responses = FakeHTTPTransport([.response(HTTPResponse(statusCode: 409)), .response(HTTPResponse(statusCode: 204))])
+        let api = JarvisWorkspaceClient(client: try makeClient(transport: responses, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.reportMessageDraft(receipt)
+        let requests = await responses.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            XCTAssertEqual(request.url.path, "/api/now/workspace/messages/receipt")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
+                           ["commandId": id, "messageId": "23", "outcome": "cancelled"])
+        }
+    }
+
     func testWorkspaceEventsAskForHTMLDeliveryAndSurfaceItOnlyForAnAnnouncedVoiceVisual() async throws {
         let session = "11111111-1111-1111-1111-111111111111"
         func command(_ id: String, _ operation: String, delivery: String?) -> String {

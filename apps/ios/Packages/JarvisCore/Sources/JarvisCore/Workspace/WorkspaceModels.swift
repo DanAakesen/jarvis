@@ -20,19 +20,24 @@ public struct WorkspaceDevice: Codable, Equatable, Sendable {
     public let appleMapsNearby: Bool?
     public let appleMapsNearest: Bool?
     public let preciseLocation: Bool?
+    public let messageDraft: Bool?
+    public let messageDraftRevision: String?
 
     public enum Kind: String, Codable, Equatable, Sendable {
         case phone
     }
 
     public init(kind: Kind = .phone, label: String? = nil, appleMaps: Bool? = nil, appleMapsNearby: Bool? = nil,
-                appleMapsNearest: Bool? = nil, preciseLocation: Bool? = nil) {
+                appleMapsNearest: Bool? = nil, preciseLocation: Bool? = nil, messageDraft: Bool? = nil,
+                messageDraftRevision: String? = nil) {
         self.kind = kind
         self.label = label
         self.appleMaps = appleMaps
         self.appleMapsNearby = appleMapsNearby
         self.appleMapsNearest = appleMapsNearest
         self.preciseLocation = preciseLocation
+        self.messageDraft = messageDraft
+        self.messageDraftRevision = messageDraftRevision
     }
 }
 

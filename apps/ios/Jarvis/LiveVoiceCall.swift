@@ -196,6 +196,11 @@ final class LiveVoiceCall {
 
     /// Dan's Start behind the live call, so a later call is told apart even when it continues the same conversation.
     var liveStartNumber: Int? { isLive ? attempt : nil }
+    var messagesCall: JarvisMessageDraft.Call? {
+        guard let sessionID = conversationID, let start = liveStartNumber,
+              let grantID = call?.session.callGrantID else { return nil }
+        return .init(sessionID: sessionID, grantID: grantID, start: start)
+    }
     /// A screen share goes on behind other apps, so it sees whatever they show.
     var isSharingScreen: Bool { status(.screen).isBusy }
 
