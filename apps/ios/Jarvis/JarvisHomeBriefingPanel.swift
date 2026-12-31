@@ -1,6 +1,6 @@
 import JarvisCore
 import SwiftUI
-import UIKit.UIGestureRecognizerSubclass
+import UIKit
 
 /// The Home briefing card on Home: the same messages, in the same order, that the Windows Home and the Lock Screen
 /// widget show. Dan swipes anywhere on the card between them and presses the eye on the one he has seen, which then
@@ -48,10 +48,14 @@ struct JarvisHomeBriefingPanel: View {
             }
         }
         .overlay(alignment: .topTrailing) { overlayEye }
-        // A finger on the card (reading, swiping or pressing) keeps a late read from moving it.
-        .gesture(JarvisTouchObserver { if $0 { store.readerHolds() } })
-        // Sideways only, so Home still scrolls; the whole card pages, not just the text.
-        .gesture(JarvisSwipeThroughPan(isEnabled: store.pages.count > 1, onMove: follow, onEnd: swipe, onCancel: settle))
+        // Text, padding and foot all take the finger.
+        .contentShape(Rectangle())
+        // Sideways only, so Home still scrolls. It stays the card's only recogniser: a second `.gesture` ranks below the
+        // first, so one that waits for the finger to lift would keep a later swipe from ever starting. A finger on the
+        // card (reading, swiping or pressing) keeps a late read from moving it.
+        .gesture(JarvisSwipeThroughPan(
+            isEnabled: true, onMove: follow, onEnd: swipe, onCancel: settle, onTouch: { store.readerHolds() }
+        ))
         .jarvisMotion(.base, value: store.phase)
         .task { await store.beginVisit() }
         .onChange(of: scenePhase) { _, phase in
@@ -236,23 +240,19 @@ struct JarvisHomeBriefingPanel: View {
         .accessibilityRepresentation { spoken(item) }
     }
 
-    /// The message the swipe leads to; nothing wraps.
-    private func neighbour(_ translation: CGFloat) -> String? {
-        let index = store.selectedIndex + (translation < 0 ? 1 : -1)
-        return store.pages.indices.contains(index) ? store.pages[index].id : nil
-    }
-
     private func follow(_ translation: CGFloat) {
         guard !reduceMotion else { return }
-        drag = neighbour(translation) == nil ? translation / JarvisBriefingPaging.endResistance : translation
+        drag = JarvisHomeBriefingPaging.travel(translation, index: store.selectedIndex, count: store.pages.count)
     }
 
     private func swipe(_ translation: CGFloat, _ velocity: CGFloat) {
-        let flicked = abs(velocity) > JarvisBriefingPaging.flickSpeed && velocity * translation > 0
-        let turns = flicked || abs(translation) > width * JarvisBriefingPaging.turnShare
+        let pages = store.pages
+        let turn = JarvisHomeBriefingPaging.turn(
+            translation, velocity: velocity, width: width, index: store.selectedIndex, count: pages.count
+        )
         JarvisMotion.animate(.snappy, profileScale: theme.motion.scale, reduceMotion: reduceMotion) {
             drag = 0
-            if turns, let id = neighbour(translation) { store.select(id: id) }
+            if let turn { store.select(id: pages[turn].id) }
         }
     }
 
@@ -338,51 +338,5 @@ private struct JarvisBriefingPageRow: Layout {
             let x = bounds.minX + (CGFloat(index) - position) * bounds.width + drag
             subview.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading, proposal: page)
         }
-    }
-}
-
-private enum JarvisBriefingPaging {
-    /// A swipe turns the page past this share of the card, or with a flick.
-    static let turnShare: CGFloat = 0.25
-    static let flickSpeed: CGFloat = 400
-    /// How much less the card follows the finger where there is no further message.
-    static let endResistance: CGFloat = 3
-}
-
-/// Reports whether a finger is on the view and never claims the touch, so buttons and scrolling work as before.
-private struct JarvisTouchObserver: UIGestureRecognizerRepresentable {
-    let onChange: @MainActor (Bool) -> Void
-
-    final class Recognizer: UIGestureRecognizer {
-        var onChange: (@MainActor (Bool) -> Void)?
-
-        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { onChange?(true) }
-        override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { finishIfLifted(event) }
-        override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { finishIfLifted(event) }
-
-        private func finishIfLifted(_ event: UIEvent) {
-            let touches = event.touches(for: self) ?? []
-            if touches.allSatisfy({ $0.phase == .ended || $0.phase == .cancelled }) { state = .failed }
-        }
-
-        override func reset() {
-            super.reset()
-            onChange?(false)
-        }
-
-        override func canPrevent(_ other: UIGestureRecognizer) -> Bool { false }
-        override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
-    }
-
-    func makeUIGestureRecognizer(context: Context) -> Recognizer {
-        let recognizer = Recognizer(target: nil, action: nil)
-        recognizer.cancelsTouchesInView = false
-        recognizer.delaysTouchesEnded = false
-        recognizer.onChange = onChange
-        return recognizer
-    }
-
-    func updateUIGestureRecognizer(_ recognizer: Recognizer, context: Context) {
-        recognizer.onChange = onChange
     }
 }

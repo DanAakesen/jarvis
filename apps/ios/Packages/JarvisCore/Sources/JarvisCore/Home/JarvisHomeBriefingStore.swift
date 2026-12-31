@@ -67,6 +67,33 @@ public enum JarvisHomeBriefingSelection {
     }
 }
 
+/// How a sideways swipe moves the Home card. Nothing wraps: where there is no further message, with a single message
+/// too, the card gives a little and springs back.
+public enum JarvisHomeBriefingPaging {
+    /// A released swipe turns the page past this share of the card, or with a flick.
+    public static let turnShare = 0.25
+    public static let flickSpeed = 400.0
+    /// How much less the card follows the finger where there is no further message.
+    public static let endResistance = 3.0
+
+    /// How far the card follows a finger that has travelled `translation` on page `index` of `count`.
+    public static func travel(_ translation: Double, index: Int, count: Int) -> Double {
+        page(after: translation, index: index, count: count) == nil ? translation / endResistance : translation
+    }
+
+    /// The page a released swipe turns to, or nil when the card springs back. A flick decides by its own direction, so
+    /// flicking back cancels a long drag.
+    public static func turn(_ translation: Double, velocity: Double, width: Double, index: Int, count: Int) -> Int? {
+        let turns = abs(velocity) > flickSpeed ? velocity * translation > 0 : abs(translation) > width * turnShare
+        return turns ? page(after: translation, index: index, count: count) : nil
+    }
+
+    private static func page(after translation: Double, index: Int, count: Int) -> Int? {
+        let next = index + (translation < 0 ? 1 : -1)
+        return translation != 0 && (0..<count).contains(next) ? next : nil
+    }
+}
+
 /// Home's one refresh for a message a Voice call could not use: refused at the start, or lost while the call ran.
 public struct JarvisHomeBriefingRefusal {
     private var refresh: (@MainActor () -> Void)?

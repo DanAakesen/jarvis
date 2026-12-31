@@ -473,6 +473,24 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.watchBriefing(sentAt: start).messages(at: start).map(\.ref.id), ["b"])
     }
 
+    /// The card's swipe rule, with one message and with several.
+    func testASwipeTurnsPastAQuarterOrWithAFlickAndSpringsBackWhereNothingFollows() {
+        typealias Paging = JarvisHomeBriefingPaging
+        for translation in [-200.0, 200] {
+            XCTAssertEqual(Paging.travel(translation, index: 0, count: 1), translation / Paging.endResistance)
+            XCTAssertNil(Paging.turn(translation, velocity: translation * 10, width: 320, index: 0, count: 1))
+        }
+        XCTAssertEqual(Paging.travel(-90, index: 0, count: 3), -90)
+        XCTAssertEqual(Paging.travel(90, index: 0, count: 3), 30, "nothing before the first")
+        XCTAssertEqual(Paging.turn(-90, velocity: 0, width: 320, index: 0, count: 3), 1)
+        XCTAssertEqual(Paging.turn(90, velocity: 0, width: 320, index: 1, count: 3), 0)
+        XCTAssertEqual(Paging.turn(-20, velocity: -900, width: 320, index: 0, count: 3), 1, "a flick")
+        XCTAssertNil(Paging.turn(-70, velocity: -100, width: 320, index: 0, count: 3), "short and slow")
+        XCTAssertNil(Paging.turn(-200, velocity: 900, width: 320, index: 0, count: 3), "flicked back")
+        XCTAssertNil(Paging.turn(90, velocity: 0, width: 320, index: 0, count: 3), "no wrap")
+        XCTAssertNil(Paging.turn(-90, velocity: 0, width: 320, index: 2, count: 3), "no wrap")
+    }
+
     // MARK: Expiry and selection
 
     func testExpiryDropsMessagesInOrderAndPublishes() async {

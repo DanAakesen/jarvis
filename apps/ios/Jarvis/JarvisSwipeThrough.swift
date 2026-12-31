@@ -194,6 +194,8 @@ struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
     let onMove: (CGFloat) -> Void
     let onEnd: (CGFloat, CGFloat) -> Void
     let onCancel: () -> Void
+    /// Any finger that lands, also one that never swipes.
+    var onTouch: () -> Void = {}
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
 
@@ -201,11 +203,12 @@ struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
         let pan = UIPanGestureRecognizer()
         pan.maximumNumberOfTouches = 1
         pan.delegate = context.coordinator
-        pan.isEnabled = isEnabled
+        updateUIGestureRecognizer(pan, context: context)
         return pan
     }
 
     func updateUIGestureRecognizer(_ pan: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.onTouch = onTouch
         pan.isEnabled = isEnabled
     }
 
@@ -220,6 +223,8 @@ struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTouch: () -> Void = {}
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
             let velocity = pan.velocity(in: pan.view?.window)
@@ -227,6 +232,7 @@ struct JarvisSwipeThroughPan: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            onTouch()
             guard let window = touch.window else { return true }
             let x = touch.location(in: window).x
             let inset = CGFloat(JarvisSidebarGesturePolicy.edgeWidth)
