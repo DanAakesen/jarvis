@@ -7,10 +7,6 @@ import UIKit
 // controls, the message frame for a camera that is starting, refused or unavailable, and the window that holds a
 // picture taken in the camera screen. The screen (`VoiceScreenView`) decides which one is shown.
 
-enum VoiceVideoMode: Equatable {
-    case none, small, expanded, starting, refused, unavailable
-}
-
 private enum VoiceVideoMetrics {
     static let tileRing: CGFloat = 1
     static let tileShadowOpacity = 0.18
@@ -38,6 +34,9 @@ private enum VoiceVideoMetrics {
     static let messageGap: CGFloat = 12
     static let messageButtonGap: CGFloat = 8
     static let startingIcon: CGFloat = 34
+
+    /// A swipe this soon after a pinch is the fingers leaving, not a wish to shrink the picture.
+    static let pinchSettles: TimeInterval = 0.5
 }
 
 private func videoText(_ key: JarvisVoiceLocalizationKey) -> String {
@@ -45,6 +44,25 @@ private func videoText(_ key: JarvisVoiceLocalizationKey) -> String {
 }
 
 // MARK: - Picture
+
+/// The full screen picture lies behind the controls, so a tap arrives above it and is handed down to the view that
+/// draws it.
+@MainActor
+final class VoiceVideoFocusTarget {
+    private weak var view: UIView?
+    private var handler: ((UIView, CGPoint) -> Bool)?
+
+    func attach(_ view: UIView, focus: @escaping (UIView, CGPoint) -> Bool) {
+        self.view = view
+        handler = focus
+    }
+
+    /// False when there is no picture there, or its camera cannot focus.
+    func focus(atWindowPoint point: CGPoint) -> Bool {
+        guard let view, let handler, view.window != nil else { return false }
+        return handler(view, view.convert(point, from: nil))
+    }
+}
 
 /// What the camera sees. The simulator has no camera, so a fixture shows a drawn stand-in (`session` is nil there). A
 /// Live call hands its `feed` instead: the picture is the track it sends.
@@ -55,6 +73,9 @@ private struct VoiceVideoPicture: View {
     /// Crops to fill the area instead of drawing the whole picture. A Realtime preview always fills.
     var fills = false
     var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
+    var focusTarget: VoiceVideoFocusTarget?
+    /// Focuses a Realtime camera at a point in its own space.
+    var onFocus: ((CGPoint) -> Bool)?
 
     @Environment(\.jarvisDesign) private var design
 
@@ -62,11 +83,23 @@ private struct VoiceVideoPicture: View {
         ZStack {
             design.palette.surfaceSunken // design-guard: allow opaqueSurfaceFill — ground under live video
             if let feed {
-                LiveCameraPreview(feed: feed, fills: fills, onPictureSize: onPictureSize)
-                    .id(ObjectIdentifier(feed))
-                    .allowsHitTesting(false)
+                LiveCameraPreview(
+                    feed: feed, fills: fills, onPictureSize: onPictureSize,
+                    onView: { view in
+                        focusTarget?.attach(view) { [weak feed] view, point in
+                            feed?.focusCamera(at: point, in: view) ?? false
+                        }
+                    }
+                )
+                .id(ObjectIdentifier(feed))
+                .allowsHitTesting(false)
             } else if let session {
-                VoiceCameraPreview(session: session)
+                VoiceCameraPreview(session: session, onView: { view in
+                    focusTarget?.attach(view) { view, point in
+                        guard let preview = view as? VoiceCameraPreview.PreviewView, let onFocus else { return false }
+                        return onFocus(preview.previewLayer.captureDevicePointConverted(fromLayerPoint: point))
+                    }
+                })
             } else {
                 JarvisStandInPictureView()
             }
@@ -97,6 +130,8 @@ struct VoiceVideoTile: View {
     let onStop: () -> Void
     let onSwitch: () -> Void
     var onHidePreview: (() -> Void)?
+    var framing: CameraFraming?
+    var onZoom: (Double) -> Void = { _ in }
 
     @Environment(\.jarvisTheme) private var theme
     @GestureState private var dragTranslation: CGSize = .zero
@@ -117,6 +152,7 @@ struct VoiceVideoTile: View {
         let center = layout.center(at: dragged(by: dragTranslation))
         picture
             .overlay(alignment: .topTrailing) { expandButton }
+            .overlay(alignment: .topLeading) { zoomButton }
             .overlay(alignment: .bottom) { buttons }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(videoText(.videoPreview))
@@ -176,6 +212,15 @@ struct VoiceVideoTile: View {
         .padding(VoiceVideoMetrics.tileExpandInset)
     }
 
+    /// The small picture's tap expands it, so its zoom is one button; focus and the full choice are on full screen.
+    @ViewBuilder
+    private var zoomButton: some View {
+        if let framing, framing.range.steps.count > 1 {
+            JarvisVideoZoomButton(framing: framing, onSelect: onZoom)
+                .padding(VoiceVideoMetrics.tileExpandInset)
+        }
+    }
+
     /// Stop, hide and flip in equal columns along the bottom edge.
     private var buttons: some View {
         HStack(spacing: 0) {
@@ -221,18 +266,23 @@ struct VoiceFullScreenVideo: View {
     let session: AVCaptureSession?
     var feed: (any LiveCameraFeed)?
     let isPaused: Bool
+    var focusTarget: VoiceVideoFocusTarget?
+    var onFocus: ((CGPoint) -> Bool)?
 
     var body: some View {
-        VoiceVideoPicture(session: session, feed: feed, isPaused: isPaused, fills: true)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .ignoresSafeArea()
+        VoiceVideoPicture(
+            session: session, feed: feed, isPaused: isPaused, fills: true, focusTarget: focusTarget, onFocus: onFocus
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .ignoresSafeArea()
     }
 }
 
 /// What lies on the full screen video above the call's controls: the state pill at the top with the captions under
-/// it, the camera icons down the right side and any notice at the bottom. A swipe down on the picture, or Minimize,
-/// goes back to the small preview; the camera and the call go on.
+/// it, the camera icons down the right side, the zoom between them and any notice at the bottom. A tap on the picture
+/// focuses there and a pinch zooms. A swipe down, or Minimize, goes back to the small preview; the camera and the call
+/// go on.
 struct VoiceFullScreenVideoControls: View {
     /// The state pill, the captions and the notices. The screen owns what they say.
     let status: AnyView
@@ -251,6 +301,17 @@ struct VoiceFullScreenVideoControls: View {
     let onMinimize: () -> Void
     let onStop: () -> Void
     var onHidePreview: (() -> Void)?
+    var framing: CameraFraming?
+    var onZoom: (Double) -> Void = { _ in }
+    var onPinch: (_ scale: CGFloat, _ began: Bool) -> Void = { _, _ in }
+    /// Focuses at a point of the screen; false when nothing there can be focused.
+    var onFocus: (CGPoint) -> Bool = { _ in false }
+
+    @State private var focusMark: JarvisFocusMark?
+    @State private var surfaceOrigin = CGPoint.zero
+    @GestureState private var isPinching = false
+    @State private var pinchStarted = false
+    @State private var pinchedAt = Date.distantPast
 
     var body: some View {
         ZStack {
@@ -265,7 +326,10 @@ struct VoiceFullScreenVideoControls: View {
                     .frame(
                         maxWidth: .infinity, minHeight: captionsMinimumHeight, maxHeight: .infinity, alignment: .top
                     )
-                rail.layoutPriority(1)
+                cameraRow
+                    // The buttons keep their 44 pt size, so their marks stop growing before they would meet.
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .layoutPriority(1)
                 // Large text or a long notice scrolls here, so the camera buttons never leave the screen.
                 ViewThatFits(in: .vertical) {
                     notices
@@ -283,12 +347,19 @@ struct VoiceFullScreenVideoControls: View {
     private var swipeSurface: some View {
         Color.clear
             .contentShape(Rectangle())
-            .onTapGesture {
-                if isTyping { onDismissKeyboard() }
+            .onGeometryChange(for: CGPoint.self) { $0.frame(in: .global).origin } action: { surfaceOrigin = $0 }
+            .onTapGesture(coordinateSpace: .global) { location in
+                if isTyping {
+                    onDismissKeyboard()
+                } else if onFocus(location) {
+                    focusMark = JarvisFocusMark(
+                        point: CGPoint(x: location.x - surfaceOrigin.x, y: location.y - surfaceOrigin.y))
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance)
                     .onEnded { value in
+                        guard Date.now.timeIntervalSince(pinchedAt) > VoiceVideoMetrics.pinchSettles else { return }
                         let direction = VoiceVerticalSwipe(
                             translation: value.translation,
                             minimumDistance: VoiceScreenMetrics.voiceVerticalSwipeDistance
@@ -297,10 +368,55 @@ struct VoiceFullScreenVideoControls: View {
                         if isTyping { onDismissKeyboard() } else { onMinimize() }
                     }
             )
+            .simultaneousGesture(pinch)
+            .onChange(of: isPinching) { _, pinching in
+                if !pinching {
+                    pinchStarted = false
+                    pinchedAt = .now
+                }
+            }
+            .jarvisFocusRing($focusMark)
             .accessibilityElement()
             .accessibilityLabel(videoText(.videoPreview))
             .accessibilityIdentifier("voice.video.fullscreen")
             .accessibilityAction(named: Text(videoText(.videoSmaller)), onMinimize)
+    }
+
+    private var pinch: some Gesture {
+        MagnifyGesture()
+            .updating($isPinching) { _, pinching, _ in pinching = true }
+            .onChanged { value in
+                guard !isTyping else { return }
+                onPinch(value.magnification, !pinchStarted)
+                pinchStarted = true
+                pinchedAt = .now
+            }
+    }
+
+    /// The zoom sits between the camera buttons at the bottom. Stop's column is kept free, mirrored on the left so the
+    /// zoom stays centred; where that does not fit, the zoom takes a row of its own above the buttons.
+    @ViewBuilder
+    private var cameraRow: some View {
+        if !isTyping, let framing, framing.range.steps.count > 1 {
+            ViewThatFits {
+                HStack(alignment: .bottom, spacing: VoiceVideoMetrics.railGap) {
+                    Color.clear
+                        .frame(width: JarvisPictureMetrics.touchTarget, height: JarvisPictureMetrics.touchTarget)
+                        .allowsHitTesting(false)
+                    Spacer(minLength: 0)
+                    JarvisZoomSelector(framing: framing, onSelect: onZoom)
+                    Spacer(minLength: 0)
+                    VStack(spacing: VoiceVideoMetrics.railGap) { railButtons }
+                }
+                VStack(spacing: VoiceVideoMetrics.chromeGap) {
+                    JarvisZoomSelector(framing: framing, onSelect: onZoom)
+                    HStack(spacing: VoiceVideoMetrics.railGap) { railButtons }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+        } else {
+            rail
+        }
     }
 
     /// Bare icons down the right side; a short screen lays them in one row instead, so none is ever cut off.

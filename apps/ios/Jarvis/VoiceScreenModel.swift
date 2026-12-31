@@ -53,6 +53,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The system paused the camera (a call, another app); the preview holds its last frame.
     private(set) var isCameraInterrupted = false
     private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    /// The zoom choices of the Realtime camera and what it frames; nil while there is none.
+    private(set) var cameraFraming: CameraFraming?
+    // The last switch failed and the old camera is still the one on.
+    private(set) var cameraSwitchFailed = false
+    @ObservationIgnored private var videoZoomOrigin = 1.0
     private(set) var isTorchOn = false
     private(set) var cameraPermissionDenied = false
     private var screenInspections: [String: Task<Void, Never>] = [:]
@@ -75,7 +80,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var assistantCaption: String { captions.assistant }
     var captionEntries: [VoiceCaptionEntry] { captions.entries }
     private(set) var errorMessage: String?
-    private(set) var camera: VoiceCameraCapture?
+    private(set) var camera: VoiceCameraCapture? {
+        didSet { cameraFraming = camera?.framing }
+    }
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
@@ -116,6 +123,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
+    @ObservationIgnored private var cameraFramingObserver: AnyCancellable?
     /// Bound to one Live call: created when it starts and dropped by every path that ends it. It hears Dan leaving the app
     /// and the phone locking (`liveAppLeft`, `LiveVoiceCall.phoneLocked`).
     @ObservationIgnored private var liveBackgroundObserver: AnyCancellable?
@@ -332,6 +340,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 default: break
                 }
             }
+            // The fixture has no camera; the most choices a phone offers, so the layout is checked at its widest.
+            if isCameraEnabled { cameraFraming = JarvisStandInPicture.framing }
             if arguments.contains("--screenshot-voice-photo") {
                 sharedPhoto = JarvisStandInPicture.jpegData()
                 photoIsSent = true
@@ -1255,6 +1265,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func releaseCamera() {
+        cameraSwitchFailed = false
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
@@ -1368,6 +1379,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 Task { @MainActor in self?.isCameraInterrupted = interrupted }
             }
             isCameraEnabled = true
+            // The camera can take the zoom again by itself, after a failed configuration or an interruption.
+            cameraFramingObserver = NotificationCenter.default
+                .publisher(for: VoiceCameraCapture.framingDidChange, object: capture)
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.cameraFraming = self?.camera?.framing } }
             cameraBackgroundObserver = NotificationCenter.default
                 .publisher(for: UIApplication.didEnterBackgroundNotification)
                 .sink { [weak self] _ in
@@ -1382,10 +1397,28 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } catch {
             guard sessionGeneration == generation else { return }
             capture.stop()
-            camera = nil
-            isCameraEnabled = false
-            cameraUnavailable = true
+            failCamera()
         }
+    }
+
+    /// The camera can send nothing, or must not: it is turned off before Voice says it is unavailable.
+    private func failCamera() {
+        releaseCamera()
+        updateLiveStream()
+        cameraUnavailable = true
+        let client = sessionClient
+        Task { try? await client?.setCameraState(on: false) }
+    }
+
+    /// What needs saying about the Realtime camera while it is on.
+    var cameraNotice: String? {
+        guard callModel != .live, isCameraEnabled else { return nil }
+        if let zoom = cameraFraming?.unavailable {
+            return JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: zoom)
+        }
+        guard cameraSwitchFailed else { return nil }
+        return JarvisVoiceLocalization.string(
+            cameraPosition == .back ? .cameraSwitchFailedBack : .cameraSwitchFailedFront)
     }
 
     /// Closes the "cannot use the camera" or "unavailable" message; voice carries on without video.
@@ -1399,18 +1432,51 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let target: AVCaptureDevice.Position = camera.position == .back ? .front : .back
         guard VoiceCameraCapture.hasCamera(position: target) else { return }
         do {
-            try camera.select(position: target, lens: .wide)
+            try camera.select(position: target)
+            cameraSwitchFailed = false
             cameraPosition = camera.position
+            cameraFraming = camera.framing
             isTorchOn = false
         } catch {
-            cameraUnavailable = true
+            // The old camera stays on, with its picture and Stop, unless it could not be put back either.
+            guard camera.hasInput else { return failCamera() }
+            cameraSwitchFailed = true
+            cameraFraming = camera.framing
+            isTorchOn = camera.isTorchLit
         }
     }
 
-    /// After the camera screen shared this camera: it may have switched lens or side, which turns the light off.
+    /// The zoom choices of the video being shared, in either kind of call.
+    var videoFraming: CameraFraming? { callModel == .live ? live.cameraFraming : cameraFraming }
+
+    /// Changes what both the preview and Jarvis see, in the running call.
+    func setVideoZoom(_ zoom: Double) {
+        if callModel == .live {
+            live.setCameraZoom(zoom)
+        } else if let camera {
+            camera.setZoom(zoom)
+            cameraFraming = camera.framing
+        }
+    }
+
+    func pinchVideo(scale: CGFloat, began: Bool) {
+        if began { videoZoomOrigin = videoFraming?.zoom ?? 1 }
+        setVideoZoom(videoZoomOrigin * Double(scale))
+    }
+
+    /// Focuses the Realtime camera at a point in its own space; a Live call's preview focuses its own.
+    func focusVideo(atDevicePoint point: CGPoint) -> Bool {
+        callModel != .live && camera?.focus(atDevicePoint: point) == true
+    }
+
+    /// After the camera screen shared this camera: it may have switched zoom or side, which turns the light off.
     func refreshCameraPosition() {
         guard let camera else { return }
+        // A switch there that left no camera at all turns video off here.
+        guard camera.hasInput else { return failCamera() }
+        cameraSwitchFailed = false
         cameraPosition = camera.position
+        cameraFraming = camera.framing
         isTorchOn = camera.isTorchLit
     }
 
@@ -1431,6 +1497,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func stopCamera() async {
         let generation = sessionGeneration
+        cameraSwitchFailed = false
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
