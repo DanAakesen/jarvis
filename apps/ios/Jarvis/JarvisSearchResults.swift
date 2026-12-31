@@ -194,11 +194,18 @@ struct JarvisSearchResultsOverlay: View {
                     }
                     .opacity(shouldShowPanel ? 1 : 0)
                     .accessibilityIdentifier("search.results")
-                    if opened == nil { kindBar.jarvisTypeBoundary() }
-                    JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
-                        .gesture(DragGesture(minimumDistance: 12).onEnded { value in
-                            if value.translation.height > 40 { shell.dismissSearch() }
-                        })
+                    // The minimised call stands between the results and the field (#2994).
+                    if shell.callDockHeight > 0 {
+                        Color.clear.frame(height: shell.callDockHeight).allowsHitTesting(false)
+                    }
+                    VStack(spacing: theme.spacing.small) {
+                        if opened == nil { kindBar.jarvisTypeBoundary() }
+                        JarvisSearchBar(text: $shell.query) { shell.dismissSearch() }
+                            .gesture(DragGesture(minimumDistance: 12).onEnded { value in
+                                if value.translation.height > 40 { shell.dismissSearch() }
+                            })
+                    }
+                    .jarvisScreenPanel()
                 }
                 .padding(.horizontal, theme.spacing.medium)
                 .padding(.top, proxy.safeAreaInsets.top + JarvisSearchMetrics.headerClearance)

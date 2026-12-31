@@ -411,7 +411,8 @@ extension JarvisNotesArea {
             .padding(.horizontal, theme.spacing.large)
             .padding(
                 .bottom,
-                showsNotesFloatingActions
+                // A shown call dock already stands above the floating buttons.
+                showsNotesFloatingActions && shell?.callDockTop == nil
                     ? theme.size.touchTarget + theme.spacing.small + CGFloat(NoteSpace.s2)
                     : CGFloat(NoteSpace.s2)
             )

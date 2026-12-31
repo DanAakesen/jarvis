@@ -47,6 +47,7 @@ struct JarvisMailArea: View {
         let isOpen = store.conversation != nil
         ZStack {
             listPage
+                .jarvisDockHidden(isOpen)
                 .offset(x: isOpen ? -width * JarvisMailAreaMetrics.parallax * (1 - backProgress) : 0)
                 .allowsHitTesting(!isOpen)
                 .accessibilityHidden(isOpen)

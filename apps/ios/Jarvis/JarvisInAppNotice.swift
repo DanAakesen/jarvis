@@ -2,6 +2,13 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+/// How far page panels and the call dock reach above the navigation, so a notice is drawn above them, not over them.
+@MainActor @Observable
+final class JarvisBottomStack {
+    static let shared = JarvisBottomStack()
+    var height: CGFloat = 0
+}
+
 /// The toast for a notification that arrives while Jarvis is open (see `JarvisForegroundNotificationPolicy`). One
 /// notice at a time, for a few seconds; a new one replaces the old. It reads the notification aloud to VoiceOver.
 @MainActor
@@ -60,6 +67,7 @@ struct JarvisInAppNoticeHost: View {
                     .id(notice.id)
             }
         }
+        .padding(.bottom, JarvisBottomStack.shared.height)
         .jarvisAnimation(.easeOut(duration: 0.2), value: center.current)
     }
 

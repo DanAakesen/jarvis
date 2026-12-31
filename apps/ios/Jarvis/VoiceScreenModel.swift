@@ -1113,6 +1113,12 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         stoppedWhileMinimized = false
     }
 
+    /// Dan closed that notice: it and the same call's usage check stay closed everywhere. Nothing starts.
+    func closeStoppedNotice() {
+        acknowledgeStop()
+        liveUsageOffer.dismiss()
+    }
+
     /// The notice for a call that stopped while minimised: why, when known.
     var stoppedNotice: String {
         let stopped = JarvisVoiceLocalization.string(.voiceStopped)
@@ -1817,7 +1823,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// The usage page is open or Dan closed the offer: Chat, Home and Voice stop offering it for this call.
     func dismissLiveUsageCheck() {
-        liveUsageOffer.withdraw()
+        liveUsageOffer.dismiss()
     }
 
     /// The host ended this Live call because a newer one took its place. Voice shows it as a notice, not a fault, and it

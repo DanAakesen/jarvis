@@ -6,7 +6,6 @@ import SwiftUI
 import UIKit
 
 enum VoiceScreenMetrics {
-    static let voiceControlBottomInset: CGFloat = 24
     static let voiceVerticalSwipeDistance: CGFloat = 32
     static let voicePanelEdgeInset: CGFloat = 14
     static let panelMotion: Animation = .smooth(duration: 0.55)
@@ -870,7 +869,8 @@ private struct VoiceMinimizeAction: ViewModifier {
 }
 
 /// A call that ended or failed while minimised: the bar has gone and the composer is back, so this notice says why
-/// and offers Start voice again (which opens the voice screen). It stays until the owner acts or starts a new call.
+/// and offers Start voice again (which opens the voice screen). It stays until the owner acts, closes it or starts a
+/// new call.
 struct VoiceStoppedNotice: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     let model: VoiceScreenModel
@@ -887,7 +887,10 @@ struct VoiceStoppedNotice: View {
                 action: {
                     model.acknowledgeStop()
                     onOpen()
-                }
+                },
+                dismissLabel: JarvisChatLocalization.string(.dismiss),
+                onDismiss: { model.closeStoppedNotice() },
+                isStacked: true
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voice.stopped")
@@ -915,7 +918,8 @@ struct LiveUsageNotice: View {
                 actionTitle: LiveVoiceCopy.checkUsage,
                 action: openUsage,
                 dismissLabel: LiveVoiceCopy.dismissUsageCheck,
-                onDismiss: { model.dismissLiveUsageCheck() }
+                onDismiss: { model.dismissLiveUsageCheck() },
+                isStacked: true
             )
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("voice.live.usageNotice")

@@ -28,6 +28,7 @@ struct JarvisTasksPage: View {
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.jarvisShell) private var shell
     @StateObject private var controller = JarvisTasksController()
     @State private var openID: String?
     @State private var draft: JarvisTaskDraft?
@@ -107,9 +108,12 @@ struct JarvisTasksPage: View {
                         content(sections)
                     }
                     .padding(.horizontal, JarvisTaskMetrics.pageGutter)
-                    .padding(.bottom, showsFloating ? JarvisTaskMetrics.touch + JarvisTaskMetrics.inset * 2 : 0)
+                    // While the call dock is shown, its room already ends the rows above the floating add button.
+                    .padding(.bottom, showsFloating && shell?.callDockTop == nil
+                        ? JarvisTaskMetrics.touch + JarvisTaskMetrics.inset * 2 : 0)
                     .environment(\.jarvisOpenSwipeRow, $openSwipe)
                 }
+                .jarvisDockArea()
                 .overlay(alignment: .bottom) {
                     if showsFloating { floating }
                 }
@@ -454,12 +458,12 @@ struct JarvisTasksPage: View {
     @ViewBuilder private var floating: some View {
         HStack(alignment: .bottom, spacing: JarvisTaskMetrics.gap) {
             if let toast = controller.toast {
-                toastView(toast)
+                toastView(toast).jarvisDockRaised()
             } else {
                 Spacer(minLength: 0)
             }
             if draft == nil, openID == nil, !editingGroceries {
-                addButton
+                addButton.jarvisScreenPanel()
             }
         }
         .padding(.horizontal, JarvisTaskMetrics.pageGutter)

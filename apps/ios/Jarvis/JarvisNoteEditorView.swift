@@ -53,6 +53,7 @@ struct JarvisNoteEditorSheet: View {
                 client: client, copy: copy, initial: note, graph: graph,
                 onSaved: onSaved, onDeleted: onDeleted, onRelatedChanged: onRelatedChanged
             )
+            .jarvisDockExcluded()
         }
     }
 }

@@ -1066,9 +1066,10 @@ struct JarvisChatScreen: View {
             if let title = dockedNowTitle {
                 nowDock(title).jarvisTypeBoundary()
             }
-            if let voiceModel, voiceModel.isMinimized, composerKeepsExtras {
-                VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
-                    .jarvisPadding(.horizontal, .large)
+            // Only when there is a row to show, so an empty stack never adds a gap above the composer.
+            if let voiceModel, composerKeepsExtras,
+               voiceModel.isMinimized || voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered {
+                chatCallRows(voiceModel).jarvisTypeBoundary()
             }
             JarvisChatComposerEditor(draft: model.composerDraft) { draft in
                 JarvisComposerBar(
@@ -1114,6 +1115,16 @@ struct JarvisChatScreen: View {
     /// The composer holds files or a Home message, so a minimised call stands above it instead of in its place.
     private var composerKeepsExtras: Bool {
         !model.pendingAttachments.isEmpty || model.homeFollowUp != nil
+    }
+
+    /// Above such a composer: the minimised call, or the notice left when it stopped.
+    private func chatCallRows(_ voiceModel: VoiceScreenModel) -> some View {
+        VStack(spacing: JarvisChatScreenMetrics.chatComposerSpacing) {
+            VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
+            VoiceStoppedNotice(model: voiceModel, onOpen: { onNavigate(.voice) })
+            LiveUsageNotice(model: voiceModel)
+        }
+        .jarvisPadding(.horizontal, .large)
     }
 
     @ViewBuilder

@@ -729,7 +729,8 @@ extension JarvisKpiTile where Foot == EmptyView {
 // MARK: - Toast, empty, loading, failed, offline
 
 /// A short confirmation with an optional action (`.jv-ptoast`): surface-raised, a strong ring and the float shadow.
-/// `onDismiss` adds a small close button for a toast that stays until it is dealt with.
+/// `onDismiss` adds a small close button for a toast that stays until it is dealt with. A stacked toast is such a
+/// notice: its whole text beside the close button, and the action below.
 struct JarvisToast: View {
     let text: String
     var systemImage: String?
@@ -739,44 +740,73 @@ struct JarvisToast: View {
     var onDismiss: (() -> Void)?
     /// Seconds left to act, drawn as a line that runs out under the toast.
     var countdown: TimeInterval?
+    var isStacked = false
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var remaining: CGFloat = 1
 
+    @ViewBuilder private var message: some View {
+        if let systemImage {
+            Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
+                .foregroundStyle(design.palette.inkMuted).accessibilityHidden(true)
+        }
+        Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(design.palette.ink)
+            .lineLimit(isStacked ? nil : 2)
+            .fixedSize(horizontal: false, vertical: isStacked)
+        Spacer(minLength: 0)
+    }
+
+    @ViewBuilder private var actionButton: some View {
+        if let actionTitle, let action {
+            Button(action: action) {
+                Text(actionTitle).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(design.palette.accentInk)
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
+                           minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder private var closeButton: some View {
+        if let dismissLabel, let onDismiss {
+            Button(action: onDismiss) {
+                Image(systemName: "xmark").font(JarvisFont.font(size: 12, weight: .semibold))
+                    .foregroundStyle(design.palette.inkMuted)
+                    .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
+                           minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(dismissLabel)
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if isStacked {
+            VStack(alignment: .trailing, spacing: 0) {
+                HStack(spacing: 8) {
+                    message
+                    closeButton
+                }
+                actionButton
+            }
+        } else {
+            HStack(spacing: 8) {
+                message
+                actionButton
+                closeButton
+            }
+        }
+    }
+
     var body: some View {
         let palette = design.palette
         let shape = RoundedRectangle(cornerRadius: theme.radius.scaled(14), style: .continuous)
-        HStack(spacing: 8) {
-            if let systemImage {
-                Image(systemName: systemImage).font(JarvisFont.font(size: 14, weight: .medium))
-                    .foregroundStyle(palette.inkMuted).accessibilityHidden(true)
-            }
-            Text(text).font(JarvisFont.font(size: 13)).foregroundStyle(palette.ink).lineLimit(2)
-            Spacer(minLength: 0)
-            if let actionTitle, let action {
-                Button(action: action) {
-                    Text(actionTitle).font(JarvisFont.font(size: 13, weight: .semibold)).foregroundStyle(palette.accentInk)
-                        .padding(.horizontal, 10)
-                        .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
-                               minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            if let dismissLabel, let onDismiss {
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark").font(JarvisFont.font(size: 12, weight: .semibold))
-                        .foregroundStyle(palette.inkMuted)
-                        .frame(minWidth: JarvisSwiftUITheme.baseline.size.touchTarget,
-                               minHeight: JarvisSwiftUITheme.baseline.size.touchTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(dismissLabel)
-            }
-        }
+        content.jarvisTypeBoundary()
         .padding(.leading, 14)
         .padding(.trailing, 6)
         .frame(minHeight: 44)
@@ -799,7 +829,7 @@ struct JarvisToast: View {
                 .overlay { shape.strokeBorder(palette.lineStrong, lineWidth: 1) }
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.6 : 0.16), radius: 15, y: 14)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: isStacked ? .contain : .combine)
     }
 }
 

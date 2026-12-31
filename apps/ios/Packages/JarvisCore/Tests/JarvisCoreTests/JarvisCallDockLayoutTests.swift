@@ -1,42 +1,64 @@
 import XCTest
 @testable import JarvisCore
 
-/// The minimised call is drawn over the page, so the page must leave it room (#2915).
+/// Page panels stay above the navigation and the minimised call, or the stopped-call notice, stacks above them (#2994).
 final class JarvisCallDockLayoutTests: XCTestCase {
-    private let navigation = 52.0
+    /// A phone at rest: the screen's bottom at 900, a 34 pt home indicator and the 52 pt navigation, so it starts at 814.
+    private let shellBottom = 900.0, safeArea = 34.0, navigation = 52.0, gap = 8.0
+    private let navigationTop = 814.0
 
-    /// Where the pages' own bars and last rows end: the shell's home-indicator padding and navigation clearance, which
-    /// both give way to a keyboard, plus the room left for the call.
-    private func pageBottom(_ layout: JarvisCallDockLayout, safeArea: Double, keyboard: Bool) -> Double {
-        (keyboard ? 0 : safeArea + navigation) + layout.pageClearance
+    private func layout(height: Double = 50, keyboard: Bool = false, shellBottom: Double? = nil,
+                        panelTops: [Double] = []) -> JarvisCallDockLayout {
+        JarvisCallDockLayout(height: height, shellBottom: shellBottom ?? self.shellBottom, safeAreaBottom: safeArea,
+                             navigationHeight: navigation, isKeyboardVisible: keyboard, panelTops: panelTops, gap: gap)
     }
 
-    func testPageBarsAndLastRowsStayAboveTheCallBar() {
-        // Without and with a home indicator; the bar at its drawn height and grown by larger type.
-        for safeArea in [0.0, 34] {
+    private func dockBottom(_ layout: JarvisCallDockLayout) -> Double { shellBottom - layout.bottomPadding }
+
+    func testWithoutPanelsTheDockSitsJustAboveTheNavigation() {
+        let dock = layout()
+        XCTAssertEqual(dockBottom(dock), navigationTop - gap, "16 pt lower than the former 24 pt gap")
+        XCTAssertEqual(dock.top, navigationTop - gap - 50)
+        XCTAssertEqual(dock.stackHeight, gap + 50)
+    }
+
+    func testTheDockStacksAboveThePagesPanelAndEveryFloatingButton() {
+        // A floating bar starting 60 pt above the navigation, and a plus button reaching higher still.
+        for tops in [[navigationTop - 60], [navigationTop - 60, navigationTop - 112]] {
             for height in [50.0, 96] {
-                for keyboard in [false, true] {
-                    let layout = JarvisCallDockLayout(
-                        height: height, safeAreaBottom: safeArea, navigationHeight: navigation,
-                        isKeyboardVisible: keyboard, restingGap: 24, keyboardGap: 8
-                    )
-                    XCTAssertGreaterThanOrEqual(pageBottom(layout, safeArea: safeArea, keyboard: keyboard),
-                                                layout.bottomPadding + height,
-                                                "safe area \(safeArea), bar \(height), keyboard \(keyboard)")
-                }
+                let dock = layout(height: height, panelTops: tops)
+                XCTAssertEqual(dockBottom(dock), tops.min()! - gap, "\(tops), \(height)")
+                XCTAssertEqual(dock.top, tops.min()! - gap - height)
+                // Content ending at the panel leaves exactly the dock's room above it, never a second one.
+                XCTAssertEqual(JarvisCallDockLayout.room(below: navigationTop - 60, dockTop: dock.top),
+                               navigationTop - 60 - (tops.min()! - gap - height))
             }
         }
+        XCTAssertEqual(JarvisCallDockLayout.room(below: navigationTop - 60, dockTop: layout(panelTops: [754]).top),
+                       50 + gap, "the dock and its gap")
     }
 
-    func testNoCallReservesNothingAndTheBarSitsOnTheKeyboard() {
-        let idle = JarvisCallDockLayout(height: 0, safeAreaBottom: 34, navigationHeight: navigation,
-                                        isKeyboardVisible: false, restingGap: 24, keyboardGap: 8)
-        XCTAssertEqual(idle.pageClearance, 0)
-        XCTAssertEqual(idle.bottomPadding, 110, "where the bar has always rested")
+    func testAPanelBelowTheNavigationChangesNothing() {
+        XCTAssertEqual(layout(panelTops: [880]), layout())
+    }
 
-        let typing = JarvisCallDockLayout(height: 50, safeAreaBottom: 34, navigationHeight: navigation,
-                                          isKeyboardVisible: true, restingGap: 24, keyboardGap: 8)
-        XCTAssertEqual(typing.bottomPadding, 8)
-        XCTAssertEqual(typing.pageClearance, 58)
+    func testWithTheKeyboardTheDockStacksOnItOrOnTheBarAboveIt() {
+        // The shell ends at the keyboard, and the navigation is behind it.
+        XCTAssertEqual(layout(keyboard: true, shellBottom: 560).bottomPadding, gap)
+        let searching = layout(keyboard: true, shellBottom: 560, panelTops: [500])
+        XCTAssertEqual(560 - searching.bottomPadding, 500 - gap)
+    }
+
+    func testNothingShownReservesNothingAndStillSaysHowHighThePanelsReach() {
+        let dock = layout(height: 0, panelTops: [navigationTop - 60])
+        XCTAssertNil(dock.top)
+        XCTAssertEqual(dock.stackHeight, 60)
+        XCTAssertEqual(JarvisCallDockLayout.room(below: navigationTop, dockTop: dock.top), 0)
+    }
+
+    func testAnUnmeasuredShellMovesNothing() {
+        let dock = layout(shellBottom: 0, panelTops: [754])
+        XCTAssertNil(dock.top)
+        XCTAssertEqual(dock.stackHeight, 0)
     }
 }

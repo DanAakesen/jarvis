@@ -146,6 +146,11 @@ private struct JarvisSearchPlacementKey: EnvironmentKey {
     var isEditingNavigation = false
     /// The navigation's row on screen, measured by the bar. More's drop lands in the slots the bar previews.
     var navigationRow: CGRect = .zero
+    /// Where pages' bottom panels and floating buttons begin, on screen; the call dock stacks above the highest.
+    var dockEdges: [UUID: CGFloat] = [:]
+    /// The shown call dock's top edge on screen and its height; nil and 0 while nothing is shown.
+    var callDockTop: CGFloat?
+    var callDockHeight: CGFloat = 0
     /// The page being lifted out of the More wheel to pin it, with where the finger is and how far it has travelled
     /// toward the navigation (0 in the wheel, 1 at the bar).
     var lifted: JarvisDestination?
@@ -184,6 +189,157 @@ extension View {
     /// the shell's navigation stack applies it to its destination, because the stack does not pass it on.
     func jarvisDockClearance() -> some View {
         modifier(JarvisDockClearance())
+    }
+}
+
+// MARK: - Call dock stacking (#2994)
+
+private struct JarvisDockAreaClaimedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct JarvisPageOwnsDockAreaKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct JarvisDockExcludedKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private struct JarvisDockHiddenKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+private extension EnvironmentValues {
+    /// Set by a page area for its content, so a nested one never reserves the dock's room twice.
+    var jarvisDockAreaClaimed: Bool {
+        get { self[JarvisDockAreaClaimedKey.self] }
+        set { self[JarvisDockAreaClaimedKey.self] = newValue }
+    }
+
+    var jarvisPageOwnsDockArea: Bool {
+        get { self[JarvisPageOwnsDockAreaKey.self] }
+        set { self[JarvisPageOwnsDockAreaKey.self] = newValue }
+    }
+
+    var jarvisDockExcluded: Bool {
+        get { self[JarvisDockExcludedKey.self] }
+        set { self[JarvisDockExcludedKey.self] = newValue }
+    }
+
+    var jarvisDockHidden: Bool {
+        get { self[JarvisDockHiddenKey.self] }
+        set { self[JarvisDockHiddenKey.self] = newValue }
+    }
+}
+
+/// Tells the shell where a panel begins, only while it is on screen.
+private struct JarvisDockEdge: ViewModifier {
+    let id: UUID
+    let position: CGFloat?
+    @Environment(\.jarvisShell) private var shell
+    @State private var isOnScreen = false
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { isOnScreen = true }
+            .onDisappear {
+                isOnScreen = false
+                shell?.dockEdges[id] = nil
+            }
+            .onChange(of: isOnScreen ? position : nil, initial: true) { _, value in shell?.dockEdges[id] = value }
+    }
+}
+
+/// A floating button or bar the page keeps in place: the call dock stacks above it.
+private struct JarvisScreenPanel: ViewModifier {
+    @Environment(\.jarvisDockHidden) private var isHidden
+    @Environment(\.jarvisDockExcluded) private var isExcluded
+    @State private var id = UUID()
+    @State private var top: CGFloat?
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).minY }, action: { top = $0 })
+            .modifier(JarvisDockEdge(id: id, position: isHidden || isExcluded ? nil : top))
+    }
+}
+
+/// A page's content above its own bottom panels. It reports where they begin and keeps its scroll content clear of
+/// the call dock stacked there. The room is an inset at its own bottom, so the panels never move.
+private struct JarvisDockArea: ViewModifier {
+    let isEnabled: Bool
+    let isPageChrome: Bool
+    @Environment(\.jarvisShell) private var shell
+    @Environment(\.jarvisDockAreaClaimed) private var isClaimed
+    @Environment(\.jarvisPageOwnsDockArea) private var pageOwnsArea
+    @Environment(\.jarvisDockExcluded) private var isExcluded
+    @Environment(\.jarvisDockHidden) private var isHidden
+    @State private var id = UUID()
+    @State private var floor: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        let isActive = shell != nil && isEnabled && !isClaimed && !isExcluded && !(isPageChrome && pageOwnsArea)
+        let room = isActive
+            ? JarvisCallDockLayout.room(below: Double(floor), dockTop: shell?.callDockTop.map { Double($0) })
+            : 0
+        content
+            .environment(\.jarvisDockAreaClaimed, isClaimed || isActive)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                Color.clear
+                    .frame(height: CGFloat(room))
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }, action: { floor = $0 })
+                    .modifier(JarvisDockEdge(id: id, position: isActive && !isHidden && floor > 0 ? floor : nil))
+            }
+    }
+}
+
+/// A toast drawn over a page, kept above the call dock.
+private struct JarvisDockRaised: ViewModifier {
+    @Environment(\.jarvisShell) private var shell
+    @State private var floor: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        let room = JarvisCallDockLayout.room(below: Double(floor), dockTop: shell?.callDockTop.map { Double($0) })
+        content
+            .padding(.bottom, CGFloat(room))
+            .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }, action: { floor = $0 })
+    }
+}
+
+extension View {
+    /// The page's scroll content above its bottom panels; apply it inside any bottom inset the page adds itself.
+    func jarvisDockArea(isEnabled: Bool = true) -> some View {
+        modifier(JarvisDockArea(isEnabled: isEnabled, isPageChrome: false))
+    }
+
+    /// The shared page chrome's area. A page that places its own sets `jarvisOwnsDockArea`.
+    func jarvisPageDockArea() -> some View {
+        modifier(JarvisDockArea(isEnabled: true, isPageChrome: true))
+    }
+
+    func jarvisOwnsDockArea() -> some View {
+        environment(\.jarvisPageOwnsDockArea, true)
+    }
+
+    func jarvisScreenPanel() -> some View {
+        modifier(JarvisScreenPanel())
+    }
+
+    func jarvisDockRaised() -> some View {
+        modifier(JarvisDockRaised())
+    }
+
+    /// Sheets have no call dock.
+    func jarvisDockExcluded() -> some View {
+        environment(\.jarvisDockExcluded, true)
+    }
+
+    /// Content still mounted but covered or invisible reports nothing to stack above.
+    func jarvisDockHidden(_ isHidden: Bool) -> some View {
+        transformEnvironment(\.jarvisDockHidden) { $0 = $0 || isHidden }
     }
 }
 

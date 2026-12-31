@@ -41,6 +41,7 @@ struct JarvisMailMessagePage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.top, JarvisMailMessageMetrics.top)
         }
+        .jarvisDockArea()
         .background { JarvisScreenBackground().ignoresSafeArea() }
         // Scrolled mail passes behind the status bar blurred, as under Chat's header. The fade ends where the
         // heading begins, so nothing moves or dims at rest.

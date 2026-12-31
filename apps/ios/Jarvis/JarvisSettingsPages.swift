@@ -313,6 +313,8 @@ struct JarvisSettingsModelsPage: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .refreshable { await refreshAll(bypassCaches: true) }
+        // The tab bar is this page's own panel, so the area sits inside it.
+        .jarvisDockArea()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: theme.spacing.small) {
                 if model.undoSteps != nil {
@@ -352,6 +354,7 @@ struct JarvisSettingsModelsPage: View {
                 }
             }
         }
+        .jarvisOwnsDockArea()
         .jarvisPageBackground()
         .onAppear {
             deploymentsController.setSceneActive(scenePhase == .active)

@@ -66,6 +66,7 @@ struct JarvisNotesArea: View {
     @Environment(\.jarvisDesign) var design
     @Environment(\.colorScheme) var colorScheme
     @Environment(\.dynamicTypeSize) var libraryTypeSize
+    @Environment(\.jarvisShell) var shell
     @StateObject var keyboard = JarvisKeyboardObserver()
     let client: JarvisNotesClient?
     let language: JarvisAppLanguage
@@ -151,25 +152,30 @@ struct JarvisNotesArea: View {
                         .opacity(isSearching && selectedTab != .graph ? 0 : 1)
                         .allowsHitTesting(!(isSearching && selectedTab != .graph))
                         .accessibilityHidden(isSearching && selectedTab != .graph)
+                        .jarvisDockHidden(isSearching && selectedTab != .graph)
                     if isSearching && selectedTab != .graph {
                         searchContent
                             .jarvisTypeBoundary()
+                            .jarvisDockArea()
                             .background { JarvisScreenBackground() }
                     }
                 }
+                .jarvisTypeBoundary()
+                // Back and + keep their place; lists end above the dock, which stacks above them. Tasks places its own.
+                .jarvisDockArea(isEnabled: selectedTab != .tasks)
                 .overlay(alignment: .bottomLeading) {
                     if showsNotesFloatingActions, !selectedFolder.isEmpty {
-                        notesFolderBackButton.jarvisTypeBoundary()
+                        notesFolderBackButton.jarvisTypeBoundary().jarvisScreenPanel()
                     }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if showsNotesFloatingActions {
-                        notesNewNoteOverlayButton.jarvisTypeBoundary()
+                        notesNewNoteOverlayButton.jarvisTypeBoundary().jarvisScreenPanel()
                     }
                 }
                 .overlay(alignment: .bottom) {
                     if toast != nil {
-                        toastOverlay.jarvisTypeBoundary()
+                        toastOverlay.jarvisTypeBoundary().jarvisDockRaised()
                     }
                 }
                 .jarvisMotion(.base, value: toast?.id)
@@ -181,6 +187,7 @@ struct JarvisNotesArea: View {
             },
             footer: { dock }
         )
+        .jarvisOwnsDockArea()
         .toolbarBackground(.hidden, for: .bottomBar)
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {

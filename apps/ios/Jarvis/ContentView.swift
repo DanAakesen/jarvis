@@ -16,8 +16,6 @@ struct ContentView: View {
     @State private var chatHandoff: JarvisChatHandoff?
     /// A `mailto:` link waiting for Mail to open it as a new message.
     @State private var mailLink: JarvisMailLink?
-    /// The height of the minimised call or its notice over the current page.
-    @State private var callDockHeight: CGFloat = 0
     /// Chat turn recovery is owned above ContentView by the gate model so sign-out and 401 expiry invalidate it
     /// synchronously even when off Chat or while `signOutGeneration` replaces the shell.
     private let injectedChatTurnRecovery: JarvisChatTurnRecoveryStore?
@@ -363,14 +361,6 @@ struct ContentView: View {
             let showsCallBar = ![.chat, .today].contains(navigation.currentDestination) && voiceModel.isMinimized
             let showsCallNotice = ![.chat, .today, .voice].contains(navigation.currentDestination)
                 && (voiceModel.stoppedWhileMinimized || voiceModel.liveUsageCheckOffered)
-            let callDock = JarvisCallDockLayout(
-                height: showsCallBar || showsCallNotice ? Double(callDockHeight) : 0,
-                safeAreaBottom: Double(safeAreaInsets.bottom),
-                navigationHeight: Double(JarvisShellMetrics.navHeight),
-                isKeyboardVisible: keyboard.isVisible,
-                restingGap: Double(VoiceScreenMetrics.voiceControlBottomInset),
-                keyboardGap: Double(JarvisSwiftUITheme.baseline.spacing.small)
-            )
             return ZStack(alignment: .trailing) {
                 // The stack hosts only nested pushes (Factory task detail, note editor). The visible root screen
                 // is chosen directly from the root-owned destination, so a root-level destination can never fail
@@ -422,10 +412,11 @@ struct ContentView: View {
                 // ScreenPhoneNoteOpen draw, while lists scroll on under the dock's fade. A safe-area inset on the
                 // stack does not reach pushed pages, so each page applies the clearance itself. The stack stops at the
                 // home indicator, where the fade is densest, so the pages see no system bottom inset of their own.
-                // While a minimised call or its notice is over a page, the page clears that too.
+                // A minimised call or its notice stacks above those docks, and pages keep their lists clear of it.
                 .padding(.bottom, showsNavigation ? safeAreaInsets.bottom : 0)
-                .environment(\.jarvisDockClearance,
-                             (showsNavigation ? JarvisShellMetrics.navHeight : 0) + CGFloat(callDock.pageClearance))
+                .environment(\.jarvisDockClearance, showsNavigation ? JarvisShellMetrics.navHeight : 0)
+                // While search covers the page, only the search field and its filter are stacked above.
+                .jarvisDockHidden(shell.isSearchPresented)
                 .environment(\.jarvisCarryOver, carryOver)
                 .task(id: sessionEpoch) {
                     if appliedSessionEpoch != sessionEpoch {
@@ -496,21 +487,6 @@ struct ContentView: View {
                 .jarvisComposerCovered(navigation.isSidebarOpen || shell.isSearchPresented
                     || workspaceSheet.wrappedValue != nil)
 
-                if showsCallBar || showsCallNotice {
-                    JarvisShellCallDock(
-                        model: voiceModel, showsBar: showsCallBar, showsNotice: showsCallNotice,
-                        onRestore: {
-                            voiceModel.restore()
-                            navigate(to: .voice)
-                        },
-                        onOpenVoice: { navigate(to: .voice) }
-                    )
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { callDockHeight = $0 })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .padding(.bottom, CGFloat(callDock.bottomPadding))
-                    .accessibilityHidden(navigation.isSidebarOpen || shell.isEditingNavigation)
-                }
-
                 if shell.isSearchPresented {
                     JarvisSearchResultsOverlay(
                         shell: shell,
@@ -528,6 +504,22 @@ struct ContentView: View {
                     )
                     .transition(.opacity)
                 }
+
+                // Above the search too, so the call stays in reach between the results and the field.
+                JarvisShellCallDockPlacement(
+                    shell: shell, model: voiceModel, showsBar: showsCallBar, showsNotice: showsCallNotice,
+                    safeAreaBottom: safeAreaInsets.bottom, isKeyboardVisible: keyboard.isVisible,
+                    onRestore: {
+                        shell.dismissSearch()
+                        voiceModel.restore()
+                        navigate(to: .voice)
+                    },
+                    onOpenVoice: {
+                        shell.dismissSearch()
+                        navigate(to: .voice)
+                    }
+                )
+                .accessibilityHidden(navigation.isSidebarOpen || shell.isEditingNavigation)
 
                 if navigation.isSidebarOpen {
                     JarvisMoreSheet(
@@ -1137,6 +1129,7 @@ struct ContentView: View {
     }
 
     private func openLiveUsage() {
+        shell.dismissSearch()
         usageOpensLiveCheck = true
         voiceModel.dismissLiveUsageCheck()
         // Back from Usage must not land on the Voice screen, where opening it again would start another call.
@@ -1607,6 +1600,49 @@ private struct JarvisShellCallDock: View {
             }
         }
         .jarvisPadding(.horizontal, .large)
+    }
+}
+
+/// The minimised call and the stopped-call notice, stacked above whatever the page keeps at its bottom (#2994). It
+/// measures where the shell ends, tells pages where the dock begins and lets other notices rise above it.
+private struct JarvisShellCallDockPlacement: View {
+    let shell: JarvisShellModel
+    let model: VoiceScreenModel
+    let showsBar: Bool
+    let showsNotice: Bool
+    let safeAreaBottom: CGFloat
+    let isKeyboardVisible: Bool
+    let onRestore: () -> Void
+    let onOpenVoice: () -> Void
+    @Environment(\.jarvisTheme) private var theme
+    @State private var height: CGFloat = 0
+    @State private var shellBottom: CGFloat = 0
+
+    var body: some View {
+        let isShown = showsBar || showsNotice
+        let layout = JarvisCallDockLayout(
+            height: isShown ? Double(height) : 0, shellBottom: Double(shellBottom),
+            safeAreaBottom: Double(safeAreaBottom), navigationHeight: Double(JarvisShellMetrics.navHeight),
+            isKeyboardVisible: isKeyboardVisible, panelTops: shell.dockEdges.values.map { Double($0) },
+            gap: Double(theme.spacing.small)
+        )
+        ZStack {
+            Color.clear.allowsHitTesting(false)
+            if isShown {
+                JarvisShellCallDock(model: model, showsBar: showsBar, showsNotice: showsNotice,
+                                    onRestore: onRestore, onOpenVoice: onOpenVoice)
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: { height = $0 })
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    .padding(.bottom, CGFloat(layout.bottomPadding))
+            }
+        }
+        .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .global).maxY }, action: { shellBottom = $0 })
+        .onChange(of: layout, initial: true) { _, layout in
+            shell.callDockTop = layout.top.map { CGFloat($0) }
+            shell.callDockHeight = layout.top == nil ? 0 : height
+            JarvisBottomStack.shared.height = CGFloat(layout.stackHeight)
+        }
+        .onDisappear { JarvisBottomStack.shared.height = 0 }
     }
 }
 

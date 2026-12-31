@@ -5,8 +5,7 @@ import SwiftUI
 /// fold into one row between edits, and two lights run on its edge (`JarvisComposerLights`). While a voice call is
 /// minimised its bar takes the composer's place on Home and Chat; the two are never shown together and a minimised
 /// call takes no typing. The composer comes back when the call ends.
-/// Rows above it (`notices`, the stopped-voice notice, the Live usage check) end where the composer field ends while
-/// the folded composer shows its accessory, so whatever floats above that accessory (Home's +) never covers them.
+/// Rows above it (`notices`, the stopped-voice notice, the Live usage check) span the whole row, Home's + included.
 struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAccessory: View, Notices: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
@@ -34,8 +33,6 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
     let compactAccessory: CompactAccessory
     let notices: Notices
     @State private var lights = JarvisComposerLightsDriver()
-    /// The folded composer's accessory column, measured so it follows the text size.
-    @State private var accessoryWidth: CGFloat = 0
 
     init(
         placeholder: String,
@@ -87,16 +84,12 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
         let inCall = voice?.isMinimized == true
         let compact = collapsesWhenUnfocused && !isFocused.wrappedValue && waveformLevels == nil
         let spacing = JarvisChatScreenMetrics.chatComposerSpacing
-        let clearance = compact && !inCall && accessoryWidth > 0 ? accessoryWidth + spacing : 0
         VStack(spacing: spacing) {
-            Group {
-                notices
-                if let voice, !inCall {
-                    VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
-                    LiveUsageNotice(model: voice)
-                }
+            notices
+            if let voice, !inCall {
+                VoiceStoppedNotice(model: voice, announces: announcesVoiceStatus, onOpen: onRestoreVoice)
+                LiveUsageNotice(model: voice)
             }
-            .padding(.trailing, clearance)
             Group {
                 if let voice, inCall {
                     VoiceMiniBar(model: voice, announcesStatus: announcesVoiceStatus, onRestore: onRestoreVoice)
@@ -104,10 +97,7 @@ struct JarvisComposerBar<Header: View, Leading: View, Actions: View, CompactAcce
                 } else {
                     HStack(spacing: spacing) {
                         composer(compact: compact)
-                        if compact {
-                            compactAccessory
-                                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { accessoryWidth = $0 }
-                        }
+                        if compact { compactAccessory }
                     }
                     .jarvisAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: compact)
                     .transition(.opacity)

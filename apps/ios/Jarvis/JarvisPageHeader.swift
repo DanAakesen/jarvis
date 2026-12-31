@@ -147,6 +147,7 @@ private struct JarvisPageHeaderModifier: ViewModifier {
         // The title and passive information at the top; the same header's back button and actions in a floating
         // bar at the bottom. Insets keep the first and last rows reachable while the scroller draws behind both.
         content
+            .jarvisPageDockArea()
             .safeAreaBar(edge: .top, spacing: 0) { header.environment(\.jarvisHeaderSlot, .top) }
             .jarvisFloatingFooter { header.environment(\.jarvisHeaderSlot, .bottom) }
             .scrollEdgeEffectStyle(.soft, for: .top)
