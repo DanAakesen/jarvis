@@ -451,6 +451,58 @@ public final class JarvisFactoryClient: Sendable {
         return view
     }
 
+    /// The Releases timeline (#3005), newest page first; `before` asks for older releases. A server without it
+    /// answers 404.
+    public func releaseTimeline(projectId: String, before: String? = nil) async throws -> FactoryReleaseTimeline {
+        guard isValidFactoryID(projectId), before.map(Self.isValidPointID) != false else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["factory", "projects", projectId, "release-timeline"],
+            queryItems: before.map { [URLQueryItem(name: "before", value: $0)] } ?? [],
+            idempotent: true, timeout: Self.readTimeout, limitToConfiguredTimeout: false
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let timeline = try? JSONDecoder().decode(FactoryReleaseTimeline.self, from: response.body),
+              timeline.project.id == projectId,
+              timeline.days.reduce(0, { $0 + $1.points.count }) <= 500 else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return timeline
+    }
+
+    /// What one release, or Now, moved and carried; `offset` asks for later items.
+    public func releaseTimelineDetail(
+        projectId: String, pointId: String, offset: Int = 0
+    ) async throws -> FactoryTimelineDetail {
+        guard isValidFactoryID(projectId), Self.isValidPointID(pointId), offset >= 0 else {
+            throw JarvisFactoryClientError.invalidRequest
+        }
+        let response = try await client.performAuthenticatedRequest(
+            method: .get,
+            path: ["factory", "projects", projectId, "release-timeline", pointId],
+            queryItems: offset > 0 ? [URLQueryItem(name: "offset", value: String(offset))] : [],
+            idempotent: true, timeout: Self.readTimeout, limitToConfiguredTimeout: false
+        )
+        guard response.statusCode == 200,
+              response.body.count <= Self.maximumResponseBytes,
+              let detail = try? JSONDecoder().decode(FactoryTimelineDetail.self, from: response.body),
+              detail.project.id == projectId,
+              detail.items.count <= 5_000 else {
+            throw JarvisFactoryClientError.invalidResponse
+        }
+        return detail
+    }
+
+    public static func releaseTimelineCacheScope(_ projectId: String) -> String { "release-timeline:\(projectId)" }
+
+    /// The server's point ids are opaque; they only may not reshape the path.
+    static func isValidPointID(_ id: String) -> Bool {
+        id != "." && id != ".." && id.range(of: #"^[A-Za-z0-9._:~=+-]{1,200}$"#, options: .regularExpression) != nil
+    }
+
     /// `onConnected` runs once the stream is open, so the caller can tell an established connection from a failed
     /// one even when no board event arrives for a while.
     public func listenForBoardUpdates(

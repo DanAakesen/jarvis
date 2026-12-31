@@ -20,6 +20,19 @@ enum JarvisFactoryLayout {
     static let closeTouch: CGFloat = 44
     static let formLabel: CGFloat = 64
     static let fieldMinHeight: CGFloat = 40
+    /// The Releases timeline's rail: the time, then the line with a mark for each release.
+    static let timeRail: CGFloat = 54
+    static let railLine: CGFloat = 43
+    static let nodeTop: CGFloat = 12
+    static let node: CGFloat = 9
+    static let ringNode: CGFloat = 11
+    static let nodeCorner: CGFloat = 2
+    static let nodeGap: CGFloat = 3
+    static let ring: CGFloat = 2
+    static let dash: CGFloat = 3
+    static let dashGap: CGFloat = 4
+    /// A figure nothing came into or left.
+    static let unchangedOpacity: Double = 0.7
 }
 
 /// Symbol names the Factory screens draw directly.

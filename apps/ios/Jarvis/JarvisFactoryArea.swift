@@ -120,6 +120,7 @@ struct JarvisFactoryArea: View {
     @State private var newTaskOpen = false
     @State private var settlingIssue: Int?
     @State private var failing: FactoryFailingItem?
+    @State private var timelineSheet: FactoryTimelineSheet?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var draft = FactoryNewTaskModel()
     @EnvironmentObject private var navigation: JarvisNavigationModel
@@ -136,6 +137,13 @@ struct JarvisFactoryArea: View {
     private var releaseView: FactoryReleaseView? { releases?.view }
     private var project: FactoryProject? { store.projects.first { $0.id == projectID } }
     private var releaseError: Bool { releases?.failed ?? false }
+    private var timelineFeed: FactoryTimelineFeed? { projectID.flatMap { store.timelines[$0] } }
+    private var releasesDisplay: FactoryTimelineFeed.Display { timelineFeed?.display ?? .loading }
+    /// The releases list itself: for a server without the timeline, or History under it.
+    private var needsReleaseList: Bool {
+        isReleases && (releasesDisplay == .legacy || store.context.showsHistory || !searchText.isEmpty
+            || expandedReleaseID != nil)
+    }
     private var contentKey: String {
         "\(projectID ?? "")-\(isReleases)-\(projectID.flatMap { store.releaseChanges[$0] } ?? 0)"
     }
@@ -143,7 +151,7 @@ struct JarvisFactoryArea: View {
     private var warmID: String? { isReleases || scenePhase == .background ? nil : projectID }
     /// Set while Releases shows something that needs the history a deferred answer left out.
     private var historyKey: String? {
-        guard isReleases, let projectID, releaseView?.historyPending == true,
+        guard needsReleaseList, let projectID, releaseView?.historyPending == true,
               releaseTab == .commits || expandedReleaseID != nil || !searchText.isEmpty else { return nil }
         return "\(projectID)-\(releases?.askedAt?.timeIntervalSince1970 ?? 0)"
     }
@@ -164,6 +172,15 @@ struct JarvisFactoryArea: View {
     /// One status for the page on screen: when its figures were checked, or why not. It never claims "Live", since
     /// an open event stream says nothing about what is shown, and quiet background reads do not change it.
     private var freshness: (state: JarvisFreshnessState, text: String)? {
+        if isReleases && releasesDisplay != .legacy {
+            guard let timeline = timelineFeed?.timeline else { return nil }
+            let read = JarvisFactoryTime.date(timeline.now.observedAt ?? timeline.generatedAt)
+                .map { JarvisFactoryTime.checked($0, language: language) }
+            func dated(_ word: String) -> String { read.map { "\(word), as of \($0)" } ?? word }
+            if isOffline { return (.failed, dated(copy.text(.offline))) }
+            if timelineFeed?.failed == true { return (.partial, dated("Last available")) }
+            return (timeline.now.stale == true ? .partial : .stale, read.map { "As of \($0)" } ?? "Time unknown")
+        }
         let releasesRead = isReleases && releaseView != nil
             ? releases?.askedAt.map { JarvisFactoryTime.checked($0, language: language) }
             : nil
@@ -252,6 +269,7 @@ struct JarvisFactoryArea: View {
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
             failing = nil
             settlingIssue = nil
+            timelineSheet = nil
             accessChanges += 1
         }
         .sheet(item: $failing) { item in failedSheet(item) }
@@ -271,7 +289,10 @@ struct JarvisFactoryArea: View {
             navigation.consumeFactoryFocus(focus)
         }
         .task(id: scenePhase == .background ? nil : contentKey) {
-            if scenePhase != .background, isReleases, let projectID { store.showReleases(projectID) }
+            if scenePhase != .background, isReleases, let projectID { store.showTimeline(projectID) }
+        }
+        .task(id: scenePhase != .background && needsReleaseList ? contentKey : nil) {
+            if scenePhase != .background, needsReleaseList, let projectID { store.showReleases(projectID) }
         }
         .task(id: warmID) {
             if let warmID { await store.warmReleases(warmID) }
@@ -299,6 +320,7 @@ struct JarvisFactoryArea: View {
         .onChange(of: store.context.projectID) { _, _ in
             expandedReleaseID = nil
             settlingIssue = nil
+            timelineSheet = nil
         }
     }
 
@@ -587,31 +609,124 @@ struct JarvisFactoryArea: View {
         }
     }
 
+    /// The timeline where the server has one, else the releases list as before (#3005).
     @ViewBuilder
     private func releasesContent(_ project: FactoryProject) -> some View {
-        if let releaseView {
+        if releasesDisplay == .legacy {
             ScrollView {
-                FactoryReleasesView(
-                    project: project,
-                    releaseView: releaseView,
-                    language: language,
-                    searchText: searchText,
-                    tab: $releaseTab,
-                    expandedReleaseID: $expandedReleaseID,
-                    history: releases?.history(isReading: store.isReadingHistory(project.id)) ?? .loading,
-                    onRetryHistory: { store.retryReleaseHistory(project.id) },
-                    onOpenTask: { showTask($0) }
-                )
+                VStack(alignment: .leading, spacing: theme.spacing.small) {
+                    if timelineFeed?.failed == true {
+                        FactoryQuietLine(text: "The timeline did not load.")
+                        JarvisLabelledButton(
+                            title: copy.text(.retry), identifier: "factory.timeline.retry", isCompact: true
+                        ) { Task { await store.refreshTimeline(project.id) } }
+                    }
+                    releaseList(project)
+                }
                 .padding(.horizontal, theme.spacing.large)
                 .padding(.top, theme.spacing.small)
                 .padding(.bottom, theme.spacing.large)
             }
             .refreshable { await refresh() }
-        } else if releaseError && !store.isReadingReleases(project.id) {
-            failureView { Task { await store.refreshReleases(project.id) } }
         } else {
-            loadingView(releases: true)
+            timelineContent(project)
         }
+    }
+
+    @ViewBuilder
+    private func releaseList(_ project: FactoryProject) -> some View {
+        if let releaseView {
+            FactoryReleasesView(
+                project: project,
+                releaseView: releaseView,
+                language: language,
+                searchText: searchText,
+                tab: $releaseTab,
+                expandedReleaseID: $expandedReleaseID,
+                history: releases?.history(isReading: store.isReadingHistory(project.id)) ?? .loading,
+                onRetryHistory: { store.retryReleaseHistory(project.id) },
+                onOpenTask: { showTask($0) }
+            )
+        } else if releaseError && !store.isReadingReleases(project.id) {
+            JarvisFailureNotice(
+                title: "Factory did not load",
+                message: "Nothing was changed. Try again in a moment.",
+                actionTitle: copy.text(.retry)
+            ) { Task { await store.refreshReleases(project.id) } }
+            .accessibilityIdentifier("factory.failure")
+        } else {
+            JarvisLoadingPlaceholder(shape: .rows(4), label: copy.text(.loadingReleases))
+                .accessibilityIdentifier("factory.loading")
+        }
+    }
+
+    private func timelineContent(_ project: FactoryProject) -> some View {
+        let feed = timelineFeed
+        let report = shownReport(project.id)
+        return FactoryTimelineView(
+            header: FactoryTimelineCell.header(timeline: feed?.timeline, overview: report),
+            ledger: timelineLedger(feed?.timeline),
+            doneHours: feed?.timeline?.doneWindowHours ?? report?.doneWindowHours ?? 48,
+            isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isReadingEarlier: store.isReadingEarlier(project.id),
+            earlierFailed: feed?.earlierFailed ?? false,
+            position: Binding(
+                get: { store.timelinePositions[project.id] },
+                set: { store.timelinePositions[project.id] = $0 }),
+            toggledDays: $store.context.toggledDays,
+            showsHistory: $store.context.showsHistory,
+            onOpen: { rowID, pointID in
+                timelineSheet = FactoryTimelineSheet(projectID: project.id, rowID: rowID, pointID: pointID)
+                store.loadTimelineDetail(project.id, pointID: pointID)
+            },
+            onEarlier: { store.loadEarlierReleases(project.id) }
+        ) {
+            releaseList(project)
+        }
+        .id(project.id)
+        .refreshable { await refresh() }
+        .sheet(item: $timelineSheet) { sheet in timelineSheetView(sheet) }
+    }
+
+    private func timelineLedger(_ timeline: FactoryReleaseTimeline?) -> FactoryTimelineLedger? {
+        timeline.map {
+            FactoryTimelineLedger(
+                timeline: $0,
+                uploading: FactoryTimelineLedger.uploadingBuilds(releaseView, askedAt: releases?.askedAt, now: Date()),
+                now: Date(), locale: language.locale)
+        }
+    }
+
+    private func timelineSheetView(_ sheet: FactoryTimelineSheet) -> some View {
+        let key = JarvisFactoryStore.detailKey(sheet.projectID, sheet.pointID)
+        let timeline = store.timelines[sheet.projectID]?.timeline
+        let row = timelineLedger(timeline)?.row(sheet.rowID)
+        return FactoryTimelineSheetView(
+            timeline: timeline,
+            row: row,
+            feed: store.timelineDetails[key],
+            isReading: store.isReadingDetail(key),
+            language: language,
+            onRetry: { store.loadTimelineDetail(sheet.projectID, pointID: sheet.pointID, again: true) },
+            onRefresh: {
+                timelineSheet = nil
+                Task { await store.refreshTimeline(sheet.projectID) }
+            },
+            onOpenOverview: { issue, place in openInOverview(issue, place: place, projectID: sheet.projectID) },
+            onClose: { timelineSheet = nil }
+        )
+        .jarvisSheetChrome(detents: [.medium, .large])
+    }
+
+    /// From a release's item to the same item on Overview.
+    private func openInOverview(_ issue: Int, place: FactoryTimelinePlace?, projectID: String) {
+        timelineSheet = nil
+        clearFilters()
+        let report = shownReport(projectID)
+        let focus = store.context.showInOverview(issue, place: place, report: report, projectID: projectID)
+        store.show(projectID)
+        scrollTarget = report?.items.contains { $0.issue.number == issue } == true
+            ? FactoryOverviewView.anchor(issue: issue) : FactoryOverviewView.anchor(focus.tone)
     }
 
     /// Only an action Dan has to take gets a banner, so a slow or failed read never pushes the page down; the header
@@ -778,6 +893,7 @@ struct JarvisFactoryArea: View {
         case .detail, .steer, .merge:
             if feed?.board != nil { store.context.expandedTaskID = "21" }
         case .release:
+            store.context.showsHistory = true
             if let release = releaseView?.releases.first { expandedReleaseID = release.id }
         case .newtask:
             if !newTaskOpen {
@@ -794,7 +910,12 @@ struct JarvisFactoryArea: View {
         guard !refreshing else { return }
         refreshing = true
         if isReleases, let projectID {
-            await store.refreshReleases(projectID)
+            // Now's figures come from the Overview until the timeline answers, so both are read at once.
+            let timeline = Task { await store.refreshTimeline(projectID) }
+            let report = Task { await store.refreshProject(projectID) }
+            if needsReleaseList { await store.refreshReleases(projectID) }
+            await timeline.value
+            await report.value
         } else if let projectID {
             await store.refreshProject(projectID)
         } else {

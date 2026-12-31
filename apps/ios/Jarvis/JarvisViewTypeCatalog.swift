@@ -33,6 +33,7 @@ enum JarvisViewTypeCatalog {
         ("FactoryTaskActivitySurface", { FactoryTaskActivitySurface.Body.self }),
         ("FactoryTaskRows", { FactoryTaskRows.Body.self }),
         ("FactoryTasksView", { FactoryTasksView.Body.self }),
+        ("FactoryTimelineSheetView", { FactoryTimelineSheetView.Body.self }),
         ("GeneratedViewContent", { GeneratedViewContent.Body.self }),
         ("GeneratedWorkspaceSheet", { GeneratedWorkspaceSheet.Body.self }),
         ("HTMLAppRenderer", { HTMLAppRenderer.Body.self }),
