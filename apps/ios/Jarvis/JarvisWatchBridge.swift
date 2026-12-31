@@ -453,7 +453,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             guard awaitingFirstConfiguration, !JarvisComposition.accountAccessSuspended else {
                 return .init(id: request.id, failure: .signInRequired)
             }
-            guard [.dashboard, .answerReminder].contains(request.action),
+            guard [.dashboard, .answerReminder, .respondToNotification].contains(request.action),
                   let background = try? JarvisComposition.makeClient(
                     accessTokenProvider: JarvisBackgroundAccessTokenProvider(),
                     requestTimeout: .seconds(18), retryPolicy: RetryPolicy(maximumRetries: 0)
