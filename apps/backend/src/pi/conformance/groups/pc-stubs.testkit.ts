@@ -114,8 +114,8 @@ export function createFakeVisionUsage(): { readonly screen: ScreenFrameUsageStor
 }
 
 /**
- * Dan's signed-in workspace tab: it applies every command the backend sends and acknowledges it. The browser agent shows its
- * progress in the workspace, so a browser task needs one tab open, as it does whenever Dan is chatting in the web app.
+ * Dan's signed-in workspace tab: it applies every command the backend sends and acknowledges it, as whenever Dan is chatting
+ * in the web app. The browser agent shows its progress there.
  */
 export function ensureWorkspaceTab(broker: WorkspaceCommandBroker, owner: string): void {
   if (broker.isConnected(owner)) return;

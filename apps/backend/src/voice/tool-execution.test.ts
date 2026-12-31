@@ -237,6 +237,17 @@ describe('Voice tool execution boundary', () => {
       });
     });
 
+    it('keeps PI\'s words beside the Chrome account only for a result, not for the receipts of failed attempts', async () => {
+      const chrome = { text: 'Opened dmi.dk in Chrome; nothing was clicked or typed there.', doubt: false, clicked: false,
+        covered: new Set<string>() };
+      // With UI context Voice asks for receipts, and they include reads and attempts that failed.
+      const failed = { ...okTurn, writeReceipts: [{ tool: 'pc_active_window', effect: 'read', outcome: 'error', changed: false }] } as const;
+      expect(await settle({ chrome }, failed)).toMatchObject({ output: { answer: chrome.text } });
+      expect(await settle({ chrome, elsewhere: true }, failed)).toMatchObject({
+        output: { answer: `${okTurn.reply}\n\n${chrome.text}` },
+      });
+    });
+
     it.each([
       ['partial_change', booking.reply],
       ['failed_booking', 'Neither appointment was booked.'],

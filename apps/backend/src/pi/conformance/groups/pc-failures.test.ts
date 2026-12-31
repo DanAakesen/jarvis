@@ -185,7 +185,7 @@ describe('the PC tools turn what the PC says no to into a plain refusal', () => 
     ['pc_open', { target: 'app', value: 'Code' }, 'Open Code on my PC.', /More than one installed app matches/u],
     ['pc_open', { target: 'folder', value: 'jarvis/missing' }, 'Open the missing folder.', /was not found/u],
     ['pc_browser_snapshot', { tabId: 'tab-999' }, 'What is on tab 999?', /Chrome target cannot be verified/u],
-    ['pc_browser_act', { tabId: 'tab-101', snapshotId: '00000000-0000-4000-8000-000000000001', action: 'click', elementIndex: 0 }, 'Click the first link.', /stale/u],
+    ['pc_browser_act', { tabId: 'tab-101', snapshotId: '00000000-0000-4000-8000-000000000001', action: 'click', elementIndex: 0 }, 'Click the first link.', /page changed, or Chrome was not in front/u],
   ] as const)('%s %j', async (name, args, ownerMessage, message) => {
     const done = await asked(name, { ...args }, ownerMessage);
     expect(done.outcome).toBe('refused');

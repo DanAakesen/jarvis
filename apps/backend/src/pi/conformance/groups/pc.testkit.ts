@@ -108,7 +108,11 @@ export const pcGroup: GroupFactory = (context) => {
         { label: 'goal on the focused tab', arguments: { goal: 'Click the search button on this page' },
           ownerMessage: 'Click the search button on the page in my Chrome.', check: done({ status: 'completed', steps: 2 }) },
         { label: 'open a URL first', arguments: { goal: 'Open the forecast and read tomorrow', url: 'https://www.dmi.dk/vejr/' },
-          ownerMessage: 'Go to dmi.dk/vejr in Chrome and read tomorrow’s forecast.', check: done({ status: 'completed', tabId: 'tab-102' }) },
+          ownerMessage: 'Go to dmi.dk/vejr in Chrome and read tomorrow’s forecast.', check: result => {
+            const created = pc.tabs.at(-1)!;
+            expect(created.id).not.toBe('tab-102');
+            expect(result).toMatchObject({ status: 'completed', tabId: created.id });
+          } },
         { label: 'a listed tab', arguments: { goal: 'Open the Issues page', tabId: 'tab-103' },
           ownerMessage: 'On my GitHub tab, open the Issues page.', check: done({ status: 'completed', tabId: 'tab-103' }) },
       ],
