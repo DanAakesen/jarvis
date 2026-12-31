@@ -53,6 +53,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     /// The system paused the camera (a call, another app); the preview holds its last frame.
     private(set) var isCameraInterrupted = false
     private(set) var cameraPosition: AVCaptureDevice.Position = .back
+    /// The zoom choices of the Realtime camera and what it frames; nil while there is none.
+    private(set) var cameraFraming: CameraFraming?
+    // The last switch failed and the old camera is still the one on.
+    private(set) var cameraSwitchFailed = false
+    @ObservationIgnored private var videoZoomOrigin = 1.0
     private(set) var isTorchOn = false
     private(set) var cameraPermissionDenied = false
     private var screenInspections: [String: Task<Void, Never>] = [:]
@@ -75,7 +80,9 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     var assistantCaption: String { captions.assistant }
     var captionEntries: [VoiceCaptionEntry] { captions.entries }
     private(set) var errorMessage: String?
-    private(set) var camera: VoiceCameraCapture?
+    private(set) var camera: VoiceCameraCapture? {
+        didSet { cameraFraming = camera?.framing }
+    }
     /// Images and video frames handed to the assistant this session, newest last, shown with the transcript.
     private(set) var sentMedia: [VoiceSentMedia] = []
     /// True while Jarvis runs a tool for the current turn, so the orb acts (#2323) and the state line says Working
@@ -116,6 +123,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private let screenShareBridge = VoiceScreenShareBridge()
     @ObservationIgnored private var audioRouteObserver: AnyCancellable?
     @ObservationIgnored private var cameraBackgroundObserver: AnyCancellable?
+    @ObservationIgnored private var cameraFramingObserver: AnyCancellable?
     /// Bound to one Live call: created when it starts and dropped by every path that ends it. It hears Dan leaving the app
     /// and the phone locking (`liveAppLeft`, `LiveVoiceCall.phoneLocked`).
     @ObservationIgnored private var liveBackgroundObserver: AnyCancellable?
@@ -136,8 +144,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     private var liveStreamTask: Task<Void, Never>?
     private var activeResponseID: String?
     /// The picture taken in the camera screen, shown in the window slot while and after it goes to Jarvis.
-    private(set) var sharedPhoto: Data?
-    private(set) var photoIsSent = false
+    private(set) var photoSlot = VoicePhotoSlot()
+    var sharedPhoto: Data? { photoSlot.photo }
     private var sessionGeneration = 0
     private var isStarting = false
     /// One Voice start at a time reads this device's setting. It is the gate between the tap and the microphone, so a
@@ -332,9 +340,11 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 default: break
                 }
             }
-            if arguments.contains("--screenshot-voice-photo") {
-                sharedPhoto = JarvisStandInPicture.jpegData()
-                photoIsSent = true
+            // The fixture has no camera; the most choices a phone offers, so the layout is checked at its widest.
+            if isCameraEnabled { cameraFraming = JarvisStandInPicture.framing }
+            if arguments.contains("--screenshot-voice-photo"), let picture = JarvisStandInPicture.jpegData() {
+                photoSlot.begin(picture, id: "fixture", sessionID: "fixture")
+                photoSlot.delivered("fixture")
             }
 #endif
         }
@@ -1255,6 +1265,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func releaseCamera() {
+        cameraSwitchFailed = false
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
@@ -1368,6 +1379,10 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                 Task { @MainActor in self?.isCameraInterrupted = interrupted }
             }
             isCameraEnabled = true
+            // The camera can take the zoom again by itself, after a failed configuration or an interruption.
+            cameraFramingObserver = NotificationCenter.default
+                .publisher(for: VoiceCameraCapture.framingDidChange, object: capture)
+                .sink { [weak self] _ in MainActor.assumeIsolated { self?.cameraFraming = self?.camera?.framing } }
             cameraBackgroundObserver = NotificationCenter.default
                 .publisher(for: UIApplication.didEnterBackgroundNotification)
                 .sink { [weak self] _ in
@@ -1382,10 +1397,34 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         } catch {
             guard sessionGeneration == generation else { return }
             capture.stop()
-            camera = nil
-            isCameraEnabled = false
-            cameraUnavailable = true
+            failCamera()
         }
+    }
+
+    /// The camera can send nothing, or must not: it is turned off before Voice says it is unavailable.
+    private func failCamera() {
+        releaseCamera()
+        updateLiveStream()
+        cameraUnavailable = true
+        let client = sessionClient
+        Task { try? await client?.setCameraState(on: false) }
+    }
+
+    /// The chosen zoom while the Realtime camera keeps refusing it, which holds its video.
+    var stalledCameraZoom: Double? { callModel != .live && isCameraEnabled ? cameraFraming?.stalled : nil }
+
+    /// What needs saying about the Realtime camera while it is on.
+    var cameraNotice: String? {
+        guard callModel != .live, isCameraEnabled else { return nil }
+        if let zoom = cameraFraming?.unavailable {
+            return JarvisVoiceLocalization.string(.cameraZoomUnavailable, zoom: zoom)
+        }
+        if let zoom = stalledCameraZoom {
+            return JarvisVoiceLocalization.string(.cameraZoomStalled, zoom: zoom)
+        }
+        guard cameraSwitchFailed else { return nil }
+        return JarvisVoiceLocalization.string(
+            cameraPosition == .back ? .cameraSwitchFailedBack : .cameraSwitchFailedFront)
     }
 
     /// Closes the "cannot use the camera" or "unavailable" message; voice carries on without video.
@@ -1399,18 +1438,51 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let target: AVCaptureDevice.Position = camera.position == .back ? .front : .back
         guard VoiceCameraCapture.hasCamera(position: target) else { return }
         do {
-            try camera.select(position: target, lens: .wide)
+            try camera.select(position: target)
+            cameraSwitchFailed = false
             cameraPosition = camera.position
+            cameraFraming = camera.framing
             isTorchOn = false
         } catch {
-            cameraUnavailable = true
+            // The old camera stays on, with its picture and Stop, unless it could not be put back either.
+            guard camera.hasInput else { return failCamera() }
+            cameraSwitchFailed = true
+            cameraFraming = camera.framing
+            isTorchOn = camera.isTorchLit
         }
     }
 
-    /// After the camera screen shared this camera: it may have switched lens or side, which turns the light off.
+    /// The zoom choices of the video being shared, in either kind of call.
+    var videoFraming: CameraFraming? { callModel == .live ? live.cameraFraming : cameraFraming }
+
+    /// Changes what both the preview and Jarvis see, in the running call.
+    func setVideoZoom(_ choice: CameraZoomChoice) {
+        if callModel == .live {
+            live.setCameraZoom(choice)
+        } else if let camera {
+            camera.setZoom(choice)
+            cameraFraming = camera.framing
+        }
+    }
+
+    func pinchVideo(scale: CGFloat, began: Bool) {
+        if began { videoZoomOrigin = videoFraming?.chosen ?? 1 }
+        setVideoZoom(.pinch(videoZoomOrigin * Double(scale)))
+    }
+
+    /// Focuses the Realtime camera at a point in its own space; a Live call's preview focuses its own.
+    func focusVideo(atDevicePoint point: CGPoint) -> Bool {
+        callModel != .live && camera?.focus(atDevicePoint: point) == true
+    }
+
+    /// After the camera screen shared this camera: it may have switched zoom or side, which turns the light off.
     func refreshCameraPosition() {
         guard let camera else { return }
+        // A switch there that left no camera at all turns video off here.
+        guard camera.hasInput else { return failCamera() }
+        cameraSwitchFailed = false
         cameraPosition = camera.position
+        cameraFraming = camera.framing
         isTorchOn = camera.isTorchLit
     }
 
@@ -1431,6 +1503,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     func stopCamera() async {
         let generation = sessionGeneration
+        cameraSwitchFailed = false
         cameraBackgroundObserver = nil
         camera?.stop()
         camera = nil
@@ -1464,35 +1537,37 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             errorMessage = JarvisVoiceLocalization.string(.unavailable)
             return
         }
-        sharedPhoto = frame
-        photoIsSent = false
         let generation = sessionGeneration
         let itemID = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        photoSlot.begin(frame, id: itemID, sessionID: voiceSessionID)
         let question = JarvisVoiceLocalization.string(.photoQuestion)
         Task { @MainActor in
             do {
-                let uploaded = try await httpClient.uploadVoiceFrame(
-                    sessionId: voiceSessionID, jpeg: frame, question: question, turnId: itemID
-                )
+                // Sent once, to the session it was taken for; a reconnect never sends it on by itself.
+                let delivered = try await httpClient.sendVoicePhoto(
+                    frame, question: question, itemID: itemID, sessionID: voiceSessionID, to: sessionClient)
                 guard self.sessionGeneration == generation else { return }
-                try await sessionClient.sendScreenContext(try VoiceScreenContext(
-                    source: .camera, capturedAt: uploaded.capturedAt, question: question,
-                    frameId: uploaded.frameId, itemId: itemID
-                ))
-                guard self.sessionGeneration == generation else { return }
+                // Asked again here: the session can be replaced while the answer comes back to the screen.
+                guard delivered, sessionClient.isCurrentSession(voiceSessionID) else {
+                    photoSlot.interrupted(itemID)
+                    return
+                }
                 record(media: .photo, jpeg: frame)
-                if sharedPhoto == frame { photoIsSent = true }
+                photoSlot.delivered(itemID)
             } catch {
                 guard self.sessionGeneration == generation else { return }
+                guard sessionClient.isCurrentSession(voiceSessionID) else {
+                    photoSlot.interrupted(itemID)
+                    return
+                }
                 errorMessage = JarvisVoiceLocalization.string(.frameUnavailable)
-                if sharedPhoto == frame { closePhoto() }
+                photoSlot.failed(itemID)
             }
         }
     }
 
     func closePhoto() {
-        sharedPhoto = nil
-        photoIsSent = false
+        photoSlot.close()
     }
 
     private func setScreenShare(_ id: String?) {
@@ -1511,13 +1586,18 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         liveStreamTask = nil
         guard let httpClient, let voiceSessionID else { return }
         let source: VoiceScreenSource
-        let capture: @Sendable () async -> Data?
+        let capture: @Sendable () async -> SharedFrame?
         if let shareID = screenBroadcast?.shareID {
             source = .screen
-            capture = { VoiceScreenShareBridge().latestShareFrame(matching: shareID)?.jpeg }
+            capture = { VoiceScreenShareBridge().latestShareFrame(matching: shareID).map { SharedFrame(jpeg: $0.jpeg) } }
         } else if isCameraEnabled, let camera {
             source = .camera
-            capture = { camera.latestFrame() }
+            // Sent only while the camera still shows what was taken, also after a slow sign-in token.
+            capture = {
+                camera.latestPicture().map { picture in
+                    SharedFrame(jpeg: picture.jpeg) { camera.isShared(picture) }
+                }
+            }
         } else {
             return
         }
@@ -1526,7 +1606,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             let feedId = UUID().uuidString
             await LiveFrameStreamer(
                 source: source,
-                capture: capture,
+                shared: capture,
                 post: { try await watch.post(sessionId: voiceSessionID, source: source, jpeg: $0, feedId: feedId) }
             ).run()
             await Task { await watch.stop(sessionId: voiceSessionID, source: source, feedId: feedId) }.value
@@ -1972,6 +2052,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
             clearToolActivity()
             screenBroadcast = nil
             voiceSessionID = String(sessionID)
+            photoSlot.sessionReady(String(sessionID))
             callSettings = ready
             updateLiveStream()
             refreshScreenShareState()
@@ -2323,25 +2404,41 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     }
 
     private func inspectCameraTurn(_ question: String, itemID: String) {
-        guard let sessionClient, let httpClient, let voiceSessionID,
-              let jpeg = camera?.latestFrame() else {
-            Task { try? await sessionClient?.sendScreenContextUnavailable(
+        guard let sessionClient, let voiceSessionID else { return }
+        guard let httpClient, let camera, let picture = camera.latestPicture() else {
+            Task { try? await sessionClient.sendScreenContextUnavailable(
                 itemID: itemID,
-                reason: .captureFailed
+                reason: .captureFailed,
+                sessionID: voiceSessionID
             ) }
             return
         }
-        record(media: .video, jpeg: jpeg)
         let generation = sessionGeneration
         Task { @MainActor in
+            // The question stays with the session it was asked in: once a reconnect or another call replaces that,
+            // nothing of it is sent, shown or answered.
             do {
-                let frame = try await httpClient.uploadVoiceFrame(
-                    sessionId: voiceSessionID,
-                    jpeg: jpeg,
-                    question: question,
-                    turnId: itemID
-                )
-                guard self.sessionGeneration == generation else { return }
+                guard self.sessionGeneration == generation, sessionClient.isCurrentSession(voiceSessionID) else { return }
+                // Only what Dan still shares is sent or answered about; the same zoom coming back does not revive it.
+                var frame: VoiceScreenFrame?
+                if self.camera === camera {
+                    frame = try await httpClient.uploadVoiceFrame(
+                        sessionId: voiceSessionID,
+                        jpeg: picture.jpeg,
+                        question: question,
+                        turnId: itemID,
+                        whileShared: { camera.isShared(picture) && sessionClient.isCurrentSession(voiceSessionID) }
+                    )
+                }
+                guard self.sessionGeneration == generation, sessionClient.isCurrentSession(voiceSessionID) else { return }
+                // Asked again here: Dan may have acted while the answer was on its way back.
+                guard let frame, self.camera === camera, camera.isShared(picture) else {
+                    // Jarvis answers the question without a picture.
+                    try? await sessionClient.sendScreenContextUnavailable(
+                        itemID: itemID, reason: .captureFailed, sessionID: voiceSessionID
+                    )
+                    return
+                }
                 let context = try VoiceScreenContext(
                     source: .camera,
                     capturedAt: frame.capturedAt,
@@ -2349,13 +2446,17 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
                     frameId: frame.frameId,
                     itemId: itemID
                 )
-                try await sessionClient.sendScreenContext(context)
+                if try await sessionClient.sendScreenContext(context, sessionID: voiceSessionID),
+                   self.sessionGeneration == generation, sessionClient.isCurrentSession(voiceSessionID) {
+                    record(media: .video, jpeg: picture.jpeg)
+                }
             } catch {
-                guard self.sessionGeneration == generation else { return }
+                guard self.sessionGeneration == generation, sessionClient.isCurrentSession(voiceSessionID) else { return }
                 errorMessage = JarvisVoiceLocalization.string(.frameUnavailable)
                 try? await sessionClient.sendScreenContextUnavailable(
                     itemID: itemID,
-                    reason: .visionFailed
+                    reason: .visionFailed,
+                    sessionID: voiceSessionID
                 )
             }
         }

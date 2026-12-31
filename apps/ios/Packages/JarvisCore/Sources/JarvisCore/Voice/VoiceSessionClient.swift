@@ -245,6 +245,24 @@ public protocol WebSocketTransport: Sendable {
     func close(code: UInt16) async
 }
 
+/// The open connection's session ID, readable from any thread.
+private final class VoiceOpenSession: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: String?
+
+    func set(_ id: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.id = id
+    }
+
+    func matches(_ id: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return self.id == id
+    }
+}
+
 public actor VoiceSessionClient {
     private let baseURL: URL
     private let transport: any WebSocketTransport
@@ -281,7 +299,10 @@ public actor VoiceSessionClient {
     private var typedAcceptsMicrophoneSuspended = false
     private var isMuted = false
     private var cameraState: Bool?
-    private var screenSessionID: String?
+    private var screenSessionID: String? {
+        didSet { openSession.set(screenSessionID) }
+    }
+    private let openSession = VoiceOpenSession()
     private var screenShareID: String?
     private var supportsScreenState = false
     private var endTask: Task<Void, Error>?
@@ -393,14 +414,24 @@ public actor VoiceSessionClient {
         }
     }
 
-    public func sendScreenContext(_ context: VoiceScreenContext) async throws {
+    /// Whether the open connection still is `sessionID`'s: false from a drop until a session is ready again, and for good
+    /// once another took its place. Readable while a request of that session waits to leave.
+    public nonisolated func isCurrentSession(_ sessionID: String) -> Bool { openSession.matches(sessionID) }
+
+    /// The picture for a question asked in `sessionID`: nothing is written once that is not the open session. True when
+    /// written.
+    public func sendScreenContext(_ context: VoiceScreenContext, sessionID: String) async throws -> Bool {
+        guard sessionID == screenSessionID else { return false }
         try await send(.screenContext(context))
+        return true
     }
 
     public func sendScreenContextUnavailable(
         itemID: String? = nil,
-        reason: VoiceScreenUnavailableReason? = nil
+        reason: VoiceScreenUnavailableReason? = nil,
+        sessionID: String
     ) async throws {
+        guard sessionID == screenSessionID else { return }
         try await send(.screenContextUnavailable(itemID: itemID, reason: reason))
     }
 

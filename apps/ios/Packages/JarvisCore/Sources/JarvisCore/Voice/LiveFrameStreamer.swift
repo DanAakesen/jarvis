@@ -60,6 +60,17 @@ private struct WatchStopBody: Encodable {
     let feedId: String
 }
 
+/// A sampled frame and whether it still is what Dan shares.
+public struct SharedFrame: Sendable {
+    public let jpeg: Data
+    public let isShared: @Sendable () -> Bool
+
+    public init(jpeg: Data, isShared: @escaping @Sendable () -> Bool = { true }) {
+        self.jpeg = jpeg
+        self.isShared = isShared
+    }
+}
+
 /// Samples frames at a bounded rate for as long as the share lasts.
 public struct LiveFrameStreamer: Sendable {
     public static let interval: Duration = .milliseconds(2_600)
@@ -70,13 +81,23 @@ public struct LiveFrameStreamer: Sendable {
     public typealias Sleep = @Sendable (Duration) async throws -> Void
 
     private let source: VoiceScreenSource
-    private let capture: Capture
+    private let capture: @Sendable () async -> SharedFrame?
     private let post: Post
     private let sleep: Sleep
 
     public init(
         source: VoiceScreenSource,
         capture: @escaping Capture,
+        post: @escaping Post,
+        sleep: @escaping Sleep = { try await Task.sleep(for: $0) }
+    ) {
+        self.init(source: source, shared: { await capture().map { SharedFrame(jpeg: $0) } }, post: post, sleep: sleep)
+    }
+
+    /// For frames that can be withdrawn after they are taken: each is checked again just before it leaves.
+    public init(
+        source: VoiceScreenSource,
+        shared capture: @escaping @Sendable () async -> SharedFrame?,
         post: @escaping Post,
         sleep: @escaping Sleep = { try await Task.sleep(for: $0) }
     ) {
@@ -93,15 +114,15 @@ public struct LiveFrameStreamer: Sendable {
         var failures = 0
         var previous: Data?
         while !Task.isCancelled {
-            if let frame = await capture(), !Task.isCancelled, source == .camera || frame != previous {
+            if let frame = await capture(), !Task.isCancelled, source == .camera || frame.jpeg != previous {
                 do {
-                    switch try await post(frame) {
-                    case .accepted:
-                        previous = frame
+                    switch try await JarvisDispatch.whileShared(frame.isShared, operation: { try await post(frame.jpeg) }) {
+                    case .accepted?:
+                        previous = frame.jpeg
                         failures = 0
-                    case .rateLimited:
+                    case .rateLimited?, nil:
                         break
-                    case .stop:
+                    case .stop?:
                         return true
                     }
                 } catch is CancellationError {

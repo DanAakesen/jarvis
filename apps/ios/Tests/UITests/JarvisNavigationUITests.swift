@@ -395,6 +395,31 @@ final class JarvisNavigationUITests: XCTestCase {
         }
     }
 
+    /// The zoom choices stay clear of Stop camera, also at a large accessibility size (#2995). Synthetic fixture with
+    /// five choices, no camera or live session.
+    func testVoiceCameraZoomNeverCoversStop() {
+        for size in [nil, "UICTContentSizeCategoryAccessibilityXL"] as [String?] {
+            app.terminate()
+            app.launchArguments = [
+                "--screenshot-chat-fixture", "--screenshot-voice-fixture", "--screenshot-voice-state=listening",
+                "--screenshot-voice-video=expanded",
+            ] + (size.map { ["-UIPreferredContentSizeCategoryName", $0] } ?? [])
+            app.launch()
+            let stop = element("voice.video.stop")
+            guard stop.waitForExistence(timeout: 30) else {
+                attachTree("voice-camera-zoom-no-stop")
+                return XCTFail("Stop camera is missing")
+            }
+            XCTAssertTrue(stop.isHittable, "Stop camera is covered")
+            for zoom in [".5", "1", "2", "3", "5"] {
+                let choice = element("camera.zoom.\(zoom)")
+                XCTAssertTrue(choice.waitForExistence(timeout: 5), "Zoom \(zoom) is missing")
+                XCTAssertFalse(choice.frame.intersects(stop.frame), "Zoom \(zoom) overlaps Stop camera")
+            }
+            picture(size == nil ? "design-voice-camera-zoom" : "design-voice-camera-zoom-large")
+        }
+    }
+
     /// The expanded camera fills the screen with one set of captions above its buttons. A swipe down or Minimize brings
     /// the small preview back, it opens again, and the call is never left. Synthetic fixture, no camera or live session.
     func testVoiceCameraFullScreenGoesBackToTheSmallPreview() {

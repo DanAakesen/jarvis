@@ -48,6 +48,7 @@ struct VoiceScreenView: View {
 
     @State private var showsCameraScreen = false
     @State private var videoExpanded = false
+    @State private var videoFocus = VoiceVideoFocusTarget()
     @State private var previewPosition: VoiceVideoPreviewPosition?
     @State private var previewHidden = false
     @State private var showsLookups = false
@@ -114,7 +115,9 @@ struct VoiceScreenView: View {
                     VoiceFullScreenVideo(
                         session: model.camera?.session,
                         feed: model.liveCameraPreviewFeed,
-                        isPaused: model.isCameraInterrupted
+                        isPaused: model.isCameraInterrupted,
+                        focusTarget: videoFocus,
+                        onFocus: { model.focusVideo(atDevicePoint: $0) }
                     )
                     .transition(.opacity)
                 }
@@ -343,7 +346,8 @@ struct VoiceScreenView: View {
                         area: CGSize(width: size.width, height: max(size.height, previewBottom)),
                         bottomClearance: 0, position: $previewPosition, belowActions: below, targetWidth: target,
                         onExpand: { videoExpanded = true }, onStop: stopVideo,
-                        onSwitch: switchVideo, onHidePreview: hideVideoPreview
+                        onSwitch: switchVideo, onHidePreview: hideVideoPreview,
+                        framing: model.videoFraming, onZoom: { model.setVideoZoom(.step($0)) }
                     )
                     .transition(videoTransition)
                 }
@@ -357,19 +361,18 @@ struct VoiceScreenView: View {
     }
 
     private var videoMode: VoiceVideoMode {
-        if model.showsConnectionRecovery { return .none }
         // A call that ended or failed keeps its message and Start voice again in view, with the preview small.
-        let running: VoiceVideoMode = videoExpanded && !isError ? .expanded : .small
+        let isExpanded = videoExpanded && !isError
         // A Live call shows the video it is sending, unless Dan put it away. Its camera notes are the source notice.
         if model.callModel == .live {
-            guard model.liveCameraPreviewFeed != nil, !model.isLivePreviewHidden else { return .none }
-            return running
+            return .showing(
+                isSharing: model.liveCameraPreviewFeed != nil, isHidden: model.isLivePreviewHidden,
+                isExpanded: isExpanded)
         }
-        if model.isCameraStarting { return .starting }
-        if model.cameraPermissionDenied { return .refused }
-        if model.cameraUnavailable { return .unavailable }
-        if model.isCameraEnabled && !previewHidden { return running }
-        return .none
+        return .showing(
+            isSharing: model.isCameraEnabled, isHidden: previewHidden, isExpanded: isExpanded,
+            isRecovering: model.showsConnectionRecovery, isStarting: model.isCameraStarting,
+            isRefused: model.cameraPermissionDenied, isUnavailable: model.cameraUnavailable)
     }
 
     private var showsFullScreenVideo: Bool { videoMode == .expanded }
@@ -392,7 +395,11 @@ struct VoiceScreenView: View {
             onTorch: { model.toggleTorch() },
             onMinimize: { videoExpanded = false },
             onStop: stopVideo,
-            onHidePreview: hideVideoPreview
+            onHidePreview: hideVideoPreview,
+            framing: model.videoFraming,
+            onZoom: { model.setVideoZoom(.step($0)) },
+            onPinch: { model.pinchVideo(scale: $0, began: $1) },
+            onFocus: { videoFocus.focus(atWindowPoint: $0) }
         )
     }
 
@@ -507,7 +514,9 @@ struct VoiceScreenView: View {
                     )
                 case .none, .small, .expanded:
                     if let photo = photoWindowData {
-                        VoicePhotoWindow(photo: photo, isSent: model.photoIsSent, onClose: { model.closePhoto() })
+                        VoicePhotoWindow(
+                            photo: photo, delivery: model.photoSlot.delivery ?? .sending,
+                            onClose: { model.closePhoto() })
                     }
                 }
             }
@@ -614,6 +623,20 @@ struct VoiceScreenView: View {
                 actionTitle: LiveVoiceCopy.dismissNotice,
                 actionIdentifier: "voice.live.briefing.dismiss",
                 action: { model.dismissLiveBriefingNotice() }
+            )
+        }
+        if let cameraNotice = model.cameraNotice {
+            // A paused camera brings its ways out with it, as the preview and its Stop can be hidden.
+            let stalled = model.stalledCameraZoom
+            VoiceMessageBox(
+                tone: .caution,
+                text: cameraNotice,
+                actionTitle: stalled == nil ? nil : LiveVoiceCopy.tryAgain,
+                actionIdentifier: "voice.camera.retry",
+                action: stalled.map { zoom in { model.setVideoZoom(.step(zoom)) } },
+                secondActionTitle: stalled == nil ? nil : LiveVoiceCopy.stopVideo,
+                secondActionIdentifier: "voice.camera.stop",
+                secondAction: stalled == nil ? nil : { stopVideo() }
             )
         }
         if (model.liveCameraPreviewFeed != nil && model.isLivePreviewHidden) || previewHidden {
