@@ -552,11 +552,16 @@ export class WorkspaceCommandBroker {
     return `${kinds.join(' and ')} connected; commands go to the ${active}`;
   }
 
-  /** A device holds a window when its own snapshot lists it, or when it acknowledged or is still applying a view command for it. */
-  private holdsView(ownerRecords: ReadonlyMap<string, CommandRecord>, connection: WorkspaceConnection, viewId: string): boolean {
+  /**
+   * A device holds a window when its own snapshot lists it, or when it acknowledged or is still applying a view command for it.
+   * `proven`: an optional update goes only where one of those is true, never to a screen that merely cannot rule it out.
+   */
+  private holdsView(ownerRecords: ReadonlyMap<string, CommandRecord>, connection: WorkspaceConnection, viewId: string,
+    proven = false): boolean {
     const windows = connection.snapshot?.windows;
     // A full snapshot list cannot prove the window is absent.
-    if (windows && (windows.length >= maxWorkspaceSnapshotWindows || windows.some((window) => window.viewId === viewId))) return true;
+    if (windows?.some((window) => window.viewId === viewId) ||
+        (!proven && windows && windows.length >= maxWorkspaceSnapshotWindows)) return true;
     for (const record of ownerRecords.values()) {
       if (record.view?.viewId === viewId && record.sessionIds.has(connection.sessionId) &&
           (record.state === 'pending' || record.state === 'applied')) return true;
@@ -918,7 +923,9 @@ export class WorkspaceCommandBroker {
           (!mapSession || mapSession.has(connection.sessionId)) &&
           (target === 'active' || target === 'all' || connection.snapshot?.device?.kind === target);
     });
-    const holders = viewScoped ? candidates.filter((connection) => this.holdsView(ownerRecords, connection, viewScoped)) : candidates;
+    const holders = viewScoped
+      ? candidates.filter((connection) => this.holdsView(ownerRecords, connection, viewScoped, options?.holdingScreenOnly))
+      : candidates;
     const latest = this.latestConnection(holders);
     const recipients = target === 'all' ? candidates : latest ? [latest] : [];
     if (!recipients.length) {

@@ -118,6 +118,13 @@ export class FakePc {
   mode: PcMode = 'healthy';
   /** The Chrome extension is switched off in the app's settings (every browser command answers `browser_off`). */
   chromeOff = false;
+  /**
+   * What the extension does with a page it opens. `redirected` lands on another address; `behind` leaves the new tab
+   * unfocused, as extension 1.1.4 reports it; `unconfirmed` makes the tab and then fails, as extension 1.1.3 does.
+   */
+  opens: 'front' | 'redirected' | 'behind' | 'unconfirmed' = 'front';
+  /** The PC app sends page input only to the page in front, and answers `stale` or `blocked` otherwise. */
+  inputNeedsFront = false;
   clipboard = 'Meeting notes: call Anna at 10 about the invoice';
   readonly tabs: ChromeTab[] = initialTabs();
   readonly typed: string[] = [];
@@ -418,13 +425,15 @@ export class FakePc {
   // ---- Chrome and its extension --------------------------------------------------------------------------------------------
 
   private openUrl(url: string): Result {
-    for (const tab of this.tabs) tab.focused = false;
+    if (this.opens !== 'behind') for (const tab of this.tabs) tab.focused = false;
     // The extension creates a new tab even when an older one already shows the same URL.
     const id = `tab-${this.nextTab++}`;
-    this.tabs.push({ id, title: new URL(url).hostname, url, focused: true, elements: [
-      ['link', 'Home', ''], ['textbox', 'Search', ''], ['button', 'Search', ''],
-    ] });
+    this.tabs.push({ id, title: new URL(url).hostname, url: this.opens === 'redirected' ? new URL('landing', url).href : url,
+      focused: this.opens !== 'behind', elements: [
+        ['link', 'Home', ''], ['textbox', 'Search', ''], ['button', 'Search', ''],
+      ] });
     this.bringToFront('chrome');
+    if (this.opens === 'unconfirmed') throw new Refused('failed');
     return { opened: true, tab: id };
   }
 
@@ -455,6 +464,9 @@ export class FakePc {
     if (command !== 'browser_act') throw new Refused('not_allowed');
     if (args.snapshotId !== snapshotIdFor('tab', tab.id)) throw new Refused('stale');
     const action = asString(args.action);
+    if (this.inputNeedsFront && action !== 'wait' && !tab.focused) {
+      throw new Refused(action === 'keys' || action === 'type_focused' ? 'blocked' : 'stale');
+    }
     if (action === 'keys' || action === 'type_focused') {
       if (action === 'type_focused') this.typed.push(asString(args.text));
       return { acted: true, action };

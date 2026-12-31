@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertImplicitWindowsTargetAllowed, assertScrollStopStillMeant, scrollStopCue, windowsTurn, type WindowsTurnOrigin } from './windows-origin.js';
 import { pcActionScope, pcNotOpen } from './desktop-pc.js';
-import { ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, noteChromeUnverified, pcTurn, startPcUse } from '../pc/pc-tools.js';
+import {
+  ChromeOpenUnconfirmed, createdChromeTab, heldChromeTab, noteChromeOpen, pcTurn, provenChromeOpen, requireChromeAddress,
+  startPcUse,
+} from '../pc/pc-tools.js';
 import { refuseGmailComputerAccess } from './gmail-access-policy.js';
 import { randomUUID } from 'node:crypto';
 import type { FastifyRequest } from 'fastify';
@@ -1719,6 +1722,7 @@ function browserExecutor(request: FastifyRequest, progress?: BrowserRunProgress)
       if (!(createdChromeTab in result) || typeof result[createdChromeTab] !== 'string') {
         throw new ToolFailure('The PC acknowledged the open but could not identify the new Chrome tab. I did not read or act on another tab. Check Chrome before repeating.', { outcomeUnknown: true });
       }
+      requireChromeAddress(request, safe);
       return result[createdChromeTab];
     },
     async listTabs(signal) {
@@ -1913,13 +1917,19 @@ async function scanFocusedTab(
   const shown = focused.length === 1 && requested.length < maxTabUrlLength && focused[0]!.url.length < maxTabUrlLength &&
     sameAddress(focused[0]!.url, requested);
   if (!shown) return { outcome: unknown, finished };
-  return {
-    outcome: new ToolFailure(
+  return { outcome: new ChromeOpenVisible(), finished };
+}
+
+const visibleOpenWords = 'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked or typed and I did not open it again.';
+
+/** The address was seen, which is more than "may have opened" and less than a tab this request made or read. */
+class ChromeOpenVisible extends ToolFailure {
+  constructor() {
+    super(
       'When I checked, Chrome\'s focused tab showed the requested address, but the open was not confirmed, so I do not know whether this request made that tab or what the page holds, and it may have changed since. Nothing was clicked, typed or read there and I did not open it again; say only that the address was visible.',
       { outcomeUnknown: true },
-    ),
-    finished,
-  };
+    );
+  }
 }
 
 function sameAddress(tabUrl: string, requested: string): boolean {
@@ -1962,7 +1972,7 @@ async function chooseTab(
     const tab = matches.length === 1 ? matches[0] : undefined;
     if (!tab) throw new ChromeTabUnverified('I could not find that tab again');
     if (!tab.focused || tabs.some(other => other !== tab && other.focused)) {
-      throw new ChromeTabUnverified('I could not confirm it was in front');
+      throw new ChromeTabUnverified('I could not confirm it was in front', tab.url);
     }
     checkChromeAddress(input.url!, tab.url);
     return tab;
@@ -1988,15 +1998,15 @@ async function chooseTab(
 }
 
 class ChromeTabUnverified extends ToolFailure {
-  constructor(reason: string) {
-    super(`Chrome created a tab, but ${reason}. I could not verify the page contents. Nothing was clicked or typed. Check Chrome before repeating.`, { outcomeUnknown: true });
+  constructor(reason: string, readonly seenAt?: string) {
+    super(`Chrome created a tab, but ${reason}. I could not verify the page contents. I did not click or type on it. Check Chrome before repeating.`, { outcomeUnknown: true });
   }
 }
 
 function checkChromeAddress(requested: string, observed: string): void {
   if (!observed || observed === 'about:blank') throw new ChromeTabUnverified('the page may still be loading');
   if (observed.length >= maxTabUrlLength || !sameAddress(observed, safeUrl(requested) ?? requested)) {
-    throw new ChromeTabUnverified('I could not confirm the requested address after navigation');
+    throw new ChromeTabUnverified('I could not confirm the requested address after navigation', observed);
   }
 }
 
@@ -2290,6 +2300,7 @@ export function createBrowserAgent(
       if (step === 1 && requested && !panelTask.getStore()) {
         if (detectBrowserInterstitial(snapshot)) throw new BrowserDecisionUnavailable('Chrome reached an interstitial page.');
         checkChromePage(requested, snapshot);
+        provenChromeOpen(request, requested);
       }
       const jevStartedAt = performance.now();
       const internalOriginForScroll = panelTask.getStore() ? windowsTurn.getStore() : undefined;
@@ -2985,7 +2996,10 @@ export function createBrowserAgent(
         progress.phase = 'reading';
         const snapshot = progress.initialSnapshot ?? await executor.snapshot(tab.id, deadline);
         refuseGmailComputerAccess(snapshot.url, snapshot.title);
-        if (!panelTask.getStore()) checkChromePage(progress.navigatedUrl, snapshot);
+        if (!panelTask.getStore()) {
+          checkChromePage(progress.navigatedUrl, snapshot);
+          if (!detectBrowserInterstitial(snapshot)) provenChromeOpen(request, progress.navigatedUrl);
+        }
         runState.lastSnapshot = snapshot;
         if (isNavigationOnlyGoal(input.goal)
             && snapshot.tabId === tab.id
@@ -3332,7 +3346,11 @@ export function createBrowserAgent(
       const failureMessage = partial ?? inFlightAbort;
       if (!panelTask.getStore() && input.url) {
         const unknown = failureMessage ?? (error instanceof ToolFailure && error.outcomeUnknown ? error.message : undefined);
-        if (unknown) noteChromeUnverified(unknown);
+        if (error instanceof ChromeOpenVisible) noteChromeOpen(request, input.url, visibleOpenWords, { proof: 'visible' });
+        else if (unknown) {
+          noteChromeOpen(request, input.url, unknown,
+            { seenAt: error instanceof ChromeTabUnverified ? error.seenAt : undefined });
+        }
       }
       last = {
         ...last,
@@ -3535,7 +3553,7 @@ export function createBrowserAgentModule(agent: BrowserAgent): BackendModule {
           };
           if (useInternal) return panelTask.run({ navigated: false }, () => agent.runTask(task, request, signal, vision));
           const result = await agent.runTask(task, request, signal, vision);
-          if (task.url && result.status === 'unverified') noteChromeUnverified(result.result);
+          if (task.url && result.status === 'unverified') noteChromeOpen(request, task.url, result.result);
           return result;
         }),
       },

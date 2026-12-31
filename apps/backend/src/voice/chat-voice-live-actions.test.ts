@@ -1181,6 +1181,8 @@ interface Said { readonly tool: string; readonly result: unknown; readonly state
 interface Speaker {
   /** Says it and waits for the turn to finish; returns a redelivery of that same request. */
   readonly say: (text: string, turn: number) => Promise<() => Promise<void>>;
+  /** What the Live model was last handed to say. Live stores no line of its own for a refused turn. */
+  readonly told?: () => string;
   readonly end: () => Promise<void>;
 }
 
@@ -1213,6 +1215,10 @@ async function speaker(surface: Surface, world: ParityWorld): Promise<Speaker> {
       const delegation = call.say(text);
       await liveTurn(world, call, turn);
       return async () => { call.redeliver(delegation); };
+    },
+    told: () => {
+      const output = call.outputs().at(-1)?.output;
+      return String(output?.answer ?? output?.message ?? '');
     },
     end: () => call.end(),
   };
@@ -1987,6 +1993,131 @@ describe('browser_do asked from the iPhone, by the state of that phone\'s screen
         domain.close?.();
       }
     });
+});
+
+/** Chat adds the PC's account to PI's words; speech says it in their place. */
+describe('a Chrome page this request may not act on', () => {
+  const url = 'https://www.dmi.dk/vejr/';
+  // tab-102 already shows the requested address; the fake PC names the new tab tab-104.
+  const made = 'tab-104';
+  const claim = 'Done, I clicked Search for you.';
+  const open: Call = { tool: 'browser_do', args: { surface: 'chrome', goal: 'Search for the forecast', url } };
+  const ask = (tabId?: string): Call =>
+    ({ tool: 'browser_do', args: { surface: 'chrome', goal: 'Click the search button', ...(tabId ? { tabId } : {}) } });
+  const direct = (tabId: string): readonly Call[] => [
+    { tool: 'pc_browser_snapshot', args: { tabId } },
+    { tool: 'pc_browser_act', args: { tabId, snapshotId: snapshotIdFor('tab', tabId), action: 'click', elementIndex: 2 } },
+  ];
+
+  async function run(
+    surface: Surface, pc: Partial<Pick<FakePc, 'opens' | 'inputNeedsFront' | 'tabs'>>, turns: readonly (readonly Call[])[],
+    onToolRun?: (tool: string, fake: FakePc) => void,
+  ) {
+    const domain = pcControl();
+    const { tabs, ...switches } = pc;
+    Object.assign(domain.pc, switches);
+    if (tabs) domain.pc.tabs.splice(0, domain.pc.tabs.length, ...tabs);
+    const world = await createParityWorld({ ...domain.options, live: surface === 'live',
+      ...(onToolRun ? { onToolRun: tool => { onToolRun(tool, domain.pc); } } : {}) });
+    const outcomes: Result[] = [];
+    const answers: string[] = [];
+    try {
+      await domain.connect!(world);
+      const client = await speaker(surface, world);
+      for (const [index, turn] of turns.entries()) {
+        const action = { ...turn[0]!, said: `Do step ${index + 1} in Chrome`, then: turn.slice(1) };
+        let tools: readonly McpRecord[] = [];
+        world.foundry.enqueue({ steps: [...script(action, () => {}).steps.slice(0, -1),
+          { say: (seen: readonly McpRecord[]) => { tools = seen; return claim; } }] });
+        const replay = await client.say(action.said, index + 1);
+        outcomes.push(...tools.filter(record => record.tool === 'call_tool').slice(-turn.length)
+          .map(record => record.outcome.body as Result));
+        const sent = domain.pc.commands.length;
+        await replay();
+        await sleep(250);
+        expect(domain.pc.commands.length, 'redelivery sends nothing').toBe(sent);
+        answers.push(client.told?.() ?? world.store.messages.filter(message => message.role === 'jarvis').at(-1)!.text);
+      }
+      await client.end();
+    } finally {
+      await world.close();
+      domain.close?.();
+    }
+    const inputs = domain.pc.commands.filter(sent => sent.command === 'browser_act' || sent.command === 'uia_act');
+    return { outcomes, answers, inputs, commands: domain.pc.commands.map(sent => sent.command) };
+  }
+
+  const said = (surface: Surface, answer: string, account: string) => {
+    expect(answer).toContain(account);
+    if (surface !== 'chat') expect(answer).not.toContain(claim);
+  };
+
+  const unverified = [
+    ['redirected', 'Chrome created a tab, but I could not confirm the requested address'],
+    ['behind', 'Chrome created a tab, but I could not confirm it was in front'],
+    ['unconfirmed', 'Chrome\'s focused tab showed the requested address, but the open was not confirmed'],
+  ] as const;
+
+  it.each(surfaces.flatMap(surface => unverified.map(([opens, account]) => [surface, opens, account] as const)))(
+    '%s: after a %s open nothing is clicked by any route', { timeout: 120_000 }, async (surface, opens, account) => {
+      const { outcomes, answers, inputs, commands } = await run(surface, { opens }, [[
+        open, ask(), ask(made), ask('tab-102'), ...direct(made), ...direct('tab-102'),
+        { tool: 'pc_act', args: { goal: 'Click the Reload button' } },
+      ]]);
+      expect(inputs).toEqual([]);
+      expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+      expect(outcomes[0]).toMatchObject({ outcome: 'error', result: { outcomeUnknown: true } });
+      expect([1, 2, 3, 5, 7].map(at => outcomes[at]!.outcome)).not.toContain('ok');
+      said(surface, answers[0]!, account);
+    });
+
+  it.each(surfaces)('%s: another page Dan names, and his next message, are still served', { timeout: 120_000 }, async surface => {
+    const { inputs, answers } = await run(surface, { opens: 'redirected' }, [[open, ...direct('tab-103')], [...direct(made)]]);
+    expect(inputs.map(sent => sent.arguments.tabId)).toEqual(['tab-103', made]);
+    said(surface, answers[0]!, 'I did not click or type on it.');
+    expect(answers[1]).not.toContain('could not');
+  });
+
+  it.each(surfaces)('%s: repeating a verified open keeps what was verified', { timeout: 120_000 }, async surface => {
+    const { outcomes, answers, inputs, commands } = await run(surface, {}, [[
+      open, open, { tool: 'pc_open', args: { target: 'url', value: url } },
+    ]]);
+    expect(commands.filter(command => command === 'open_url')).toHaveLength(1);
+    expect(inputs).toHaveLength(1);
+    expect(outcomes.map(outcome => outcome.outcome)).toEqual(['ok', 'refused', 'refused']);
+    expect(outcomes[1]!.result.refused).toBe('This request already opened and verified that page, so it was not opened again.');
+    expect(answers[0]).toContain(claim);
+    expect(answers[0]).not.toMatch(/not confirmed|could not|may have/iu);
+  });
+
+  const focus = (fake: FakePc, id: string) => { for (const tab of fake.tabs) tab.focused = tab.id === id; };
+  const lostFront = 'That tab is no longer the one in front, so nothing was clicked or typed.';
+
+  it.each(surfaces)('%s: a tab that loses the front before the click is left alone', { timeout: 120_000 }, async surface => {
+    for (const turn of [[ask()], [...direct('tab-101')], [ask('tab-101')]]) {
+      let clicking = 0;
+      const { answers, inputs, outcomes } = await run(surface, {}, [[{ tool: 'pc_browser_tabs', args: {} }, ...turn]],
+        (tool, fake) => { if (tool === 'pc_browser_act') { clicking += 1; focus(fake, 'tab-102'); } });
+      expect(clicking, 'the task does not retry').toBe(1);
+      expect(inputs).toEqual([]);
+      expect(outcomes.at(-1)).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining(lostFront) } });
+      said(surface, answers[0]!, lostFront);
+    }
+  });
+
+  it.each(surfaces)('%s: a PC that refuses background input is reported, without focusing or retrying', { timeout: 120_000 }, async surface => {
+    const behind = () => [
+      { id: 'tab-101', title: 'Jarvis – Home', url: 'https://jarvis.example.net/', focused: false,
+        elements: [['button', 'Search', '']] as const },
+      { id: 'tab-102', title: 'DMI', url, focused: false, elements: [['button', 'Search', '']] as const },
+    ];
+    const refused = 'The element or page changed, or Chrome was not in front, so nothing was clicked or typed there.';
+    const { answers, inputs, commands, outcomes } = await run(surface, { inputNeedsFront: true, tabs: behind() }, [[ask('tab-101')]]);
+    expect(inputs).toHaveLength(1);
+    expect(commands).not.toContain('focus_window');
+    expect(outcomes[0]).toMatchObject({ outcome: 'refused', result: { refused } });
+    said(surface, answers[0]!, refused);
+  });
 });
 
 describe('action receipts in History', () => {

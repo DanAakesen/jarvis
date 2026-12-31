@@ -219,10 +219,12 @@ describe('a browser task whose progress window cannot be shown', () => {
           message: expect.stringContaining('Chrome created a tab, but I could not confirm it was in front') });
         expect(pc, 'nothing is read or used on the tab behind').toEqual(['open_url', 'browser_tabs']);
       }
-      // The model asking again in the same request does not open a second tab.
+      // The model asking again in the same request does not open a second tab, and hears what the first one proved.
       const again = ask();
       await vi.advanceTimersByTimeAsync(1_000);
-      await expect(again).resolves.toMatchObject({ outcomeUnknown: true });
+      await expect(again).resolves.toMatchObject(inFront
+        ? { message: 'This request already opened and verified that page, so it was not opened again.' }
+        : { outcomeUnknown: true, message: expect.stringContaining('in front') });
       expect(pc.filter((command) => command === 'open_url')).toHaveLength(1);
     });
 });
@@ -254,6 +256,109 @@ describe('a browser task that cannot start says why and what to do', () => {
     expect(error.message).toBe(
       'The external browser (Chrome) has no single focused tab, so I cannot tell which one to use. Give the url to open, or the tabId of a tab listed by pc_browser_tabs.',
     );
+  });
+});
+
+describe('input to an existing Chrome tab is checked just before it is sent', () => {
+  const owner = '11111111-2222-4333-8444-555555555555';
+  const url = 'https://www.dmi.dk/vejr/';
+
+  /** The real PC tools with Dan's tabs; a case moves them between a read and the input. */
+  function chrome() {
+    const channel = new DesktopPcChannel();
+    const session = randomUUID();
+    const tab = (id: string, pageUrl: string, focused: boolean) => ({ id, title: pageUrl, url: pageUrl, focused });
+    const tabs = [tab('tab_1', url, false), tab('tab_3', 'https://example.org/', true)];
+    const sent: { command: string; args: Record<string, unknown> }[] = [];
+    let onList = () => {};
+    let held = false;
+    const snapshots = new Map<string, string>();
+    channel.connect('owner', session, (frame) => {
+      if (frame.event !== 'pc-command') return true;
+      const { id, command, arguments: args } = frame.data;
+      sent.push({ command, args });
+      if (command === 'browser_tabs') onList();
+      if (command === 'browser_tabs' && held) return true;
+      const found = tabs.find(candidate => candidate.id === args.tabId);
+      const result = command === 'open_url' ? { opened: true, tab: 'tab_2' }
+        : command === 'browser_tabs' ? { tabs: tabs.map(entry => ({ ...entry })), nextOffset: null }
+          : command === 'browser_snapshot'
+            ? { ...snapshot, snapshotId: snapshots.set(String(args.tabId), randomUUID()).get(String(args.tabId)), tabId: args.tabId, url: found!.url }
+            : { acted: true, action: args.action };
+      if (command === 'open_url') {
+        for (const entry of tabs) entry.focused = false;
+        tabs.push(tab('tab_2', String(args.url), true));
+      }
+      setImmediate(() => { channel.receipt('owner', session, id, { type: 'result', result }); });
+      return true;
+    });
+    channel.updateStatus('owner', session, { controlPaused: false, wakeWord: false, capabilities: ['chrome'] });
+    const tools = new Map(createPcModule({ desktop: channel }).tools.map(tool => [tool.name, tool]));
+    const request = {
+      log: { info: () => undefined, warn: () => undefined }, agentPrincipal: null, principal: { objectId: owner },
+      server: { ownerObjectId: owner },
+    } as unknown as FastifyRequest;
+    const call = (name: string, input: unknown, signal = live(), turnId = '401') => withConfirmationTurn(turnId,
+      () => tools.get(name)!.execute(input, request, signal) as Promise<unknown>);
+    const read = (tabId: string) => call('pc_browser_snapshot', { tabId });
+    const act = (tabId: string, action = 'click', signal = live(), turnId = '401') => call('pc_browser_act',
+      { tabId, snapshotId: snapshots.get(tabId), action, elementIndex: 0, ...(action === 'wait' ? { waitMs: 1 } : {}) }, signal, turnId);
+    return {
+      tabs, call, read, act,
+      inputs: () => sent.filter(entry => entry.command === 'browser_act').map(entry => entry.args.tabId),
+      opens: () => sent.filter(entry => entry.command === 'open_url').length,
+      onList: (run: () => void) => { onList = run; },
+      hold: () => { held = true; },
+      front: (id: string) => { for (const entry of tabs) entry.focused = entry.id === id; },
+    };
+  }
+
+  it('clicks a tab Dan names that was never in front, and waits on any tab', async () => {
+    const pc = chrome();
+    await pc.read('tab_1');
+    await pc.act('tab_1');
+    await pc.read('tab_3');
+    pc.front('tab_1');
+    await pc.act('tab_3', 'wait');
+    expect(pc.inputs()).toEqual(['tab_1', 'tab_3']);
+  });
+
+  it.each([
+    ['the page changed after it was read', 'The page changed after it was read', (pc: ReturnType<typeof chrome>) => { pc.tabs[1]!.url = `${url}landing`; }],
+    ['another tab came in front', 'no longer the one in front', (pc: ReturnType<typeof chrome>) => { pc.front('tab_1'); }],
+    ['Chrome went behind', 'no longer the one in front', (pc: ReturnType<typeof chrome>) => { pc.front(''); }],
+  ])('sends nothing once %s', async (_case, message, change) => {
+    const pc = chrome();
+    await pc.read('tab_3');
+    change(pc);
+    await expect(pc.act('tab_3')).rejects.toThrow(message);
+    expect(pc.inputs()).toEqual([]);
+  });
+
+  it('sends nothing when Dan stops it during the last check', async () => {
+    const pc = chrome();
+    await pc.read('tab_3');
+    const stop = new AbortController();
+    let listings = 0;
+    pc.onList(() => { if (++listings === 2) { pc.hold(); queueMicrotask(() => stop.abort()); } });
+    await expect(pc.act('tab_3', 'click', stop.signal)).rejects.toThrow();
+    expect(listings).toBe(2);
+    expect(pc.inputs()).toEqual([]);
+  });
+
+  // pc_open does not check what it opened, so an older tab of the same page is not taken for the new one.
+  it('after a plain pc_open, leaves an older tab of the same page alone until Dan asks again', async () => {
+    const pc = chrome();
+    await pc.call('pc_open', { target: 'url', value: url });
+    await pc.read('tab_1');
+    await expect(pc.act('tab_1')).rejects.toThrow('is not verified');
+    await pc.read('tab_3');
+    await pc.act('tab_3');
+    expect(pc.inputs()).toEqual(['tab_3']);
+    await pc.read('tab_1');
+    await pc.act('tab_1', 'click', live(), '402');
+    expect(pc.inputs()).toEqual(['tab_3', 'tab_1']);
+    expect(pc.opens()).toBe(1);
   });
 });
 
