@@ -1404,7 +1404,10 @@ function piRecords(): Domain {
   const searches: Result[] = [];
   const read = { read: true } as const;
   const signal = () => AbortSignal.timeout(1_000);
-  const rating = async () => await feedback.latestProactiveMessageFeedback(parityOwner, signal()) ?? null;
+  const rating = async () => {
+    const [vote] = await feedback.proactiveMessageVotes(parityOwner, signal());
+    return vote ? { messageId: vote.messageId, rating: vote.rating, text: vote.text } : null;
+  };
   const queued = () => [...account.queues].map(([name, messages]) => ({ name, messages: messages.map(message => ({ ...message })) }));
   let received!: Result;
 

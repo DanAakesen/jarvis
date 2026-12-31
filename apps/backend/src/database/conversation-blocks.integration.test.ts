@@ -798,10 +798,10 @@ describe('conversation blocks in the message store', () => {
     const stranger = randomUUID();
     expect(await piStore.recordProactiveMessageFeedback(stranger, first.message!.id, 'wrong', claimAt, signal)).toBe(false);
     expect(await piStore.recordProactiveMessageFeedback(owner, first.message!.id, 'useful', claimAt, signal)).toBe(true);
-    expect(await piStore.latestProactiveMessageFeedback(owner, signal)).toEqual({
-      messageId: first.message!.id, text: input.text, rating: 'useful',
-    });
-    expect(await piStore.latestProactiveMessageFeedback(stranger, signal)).toBeUndefined();
+    expect(await piStore.proactiveMessageVotes(owner, signal)).toMatchObject([{
+      messageId: first.message!.id, text: input.text, rating: 'useful', note: null,
+    }]);
+    expect(await piStore.proactiveMessageVotes(stranger, signal)).toEqual([]);
   });
 
   it('stores an X watch finding through the brain comms once, under a run id the receipt column holds (#2527)', async () => {

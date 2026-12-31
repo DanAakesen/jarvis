@@ -26,7 +26,7 @@ export function sqlRehearsalSources(pool: sql.ConnectionPool, owner: string, pro
     proactive,
     piStore: {
       readBrainSwitch: livePiStore.readBrainSwitch,
-      latestProactiveMessageFeedback: livePiStore.latestProactiveMessageFeedback,
+      proactiveMessageVotes: livePiStore.proactiveMessageVotes,
       recentMorningCheckIns: livePiStore.recentMorningCheckIns,
       recentOutreach: livePiStore.recentOutreach,
     },

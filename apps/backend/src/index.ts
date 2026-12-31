@@ -2648,6 +2648,7 @@ try {
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);
+      if (result.status === 'unavailable') return ['Relevant memory context is unavailable.'];
       return result.count ? [result.context] : [];
     } } : {}),
   };

@@ -83,6 +83,7 @@ describe('sources on an admitted review', () => {
   });
   it('includes active-vault tasks and current priorities only when their switches allow it', async () => {
     const ctx = context();
+    expect(await readWakeSources([], ctx)).toContain('Current vault priorities unavailable.');
     const path = 'General/Workshop.md';
     const vault = { tree: async () => [{ path, sha: 'a'.repeat(40), size: 90 }],
       read: vi.fn(async (name: string) => name === 'p0.md' ? file(name, 'Workshop on Tuesday') : file(path, '- [ ] Print slides')) };
