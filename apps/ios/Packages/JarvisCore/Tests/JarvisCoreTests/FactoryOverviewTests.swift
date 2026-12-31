@@ -9,11 +9,13 @@ final class FactoryOverviewTests: XCTestCase {
 
     private func item(
         _ number: Int, tone: String, action: String? = nil, priority: String = "null", steps stepList: String? = nil,
-        rollout: String = "null", area: String = "null", pr: String = "null", awaitingTest: Bool = false
+        rollout: String = "null", area: String = "null", pr: String = "null", awaitingTest: Bool = false,
+        section: String? = nil
     ) -> String {
         let actionJSON = action.map { "\"\($0)\"" } ?? "null"
         let stepJSON = stepList ?? steps(Array(repeating: "pending", count: 7))
-        let flag = awaitingTest ? ",\"awaitingTest\":true" : ""
+        let flag = (awaitingTest ? ",\"awaitingTest\":true" : "")
+            + (section.map { ",\"queueSection\":\"\($0)\"" } ?? "")
         return """
         {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)","title":"Issue \(number)"},\
         "taskId":null,"worker":"CopilotLocal","priority":\(priority),"area":\(area),"milestone":null,"phase":null,\
@@ -104,6 +106,103 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertThrowsError(try parse(overview(items: [test], counts: (1, 0, 0, 0), awaitingTest: 0)))
         let body = String(decoding: overview(items: [], counts: (0, 0, 0, 0)), as: UTF8.self)
         XCTAssertThrowsError(try parse(Data(body.replacingOccurrences(of: ":72,", with: ":400,").utf8)))
+    }
+
+    // MARK: Ready and Backlog (#2761)
+
+    func testQueuedSplitsByTheServersSectionOrStaysOneGroup() throws {
+        let queued = [
+            item(1, tone: "queued", section: "ready"), item(2, tone: "queued", section: "backlog"),
+            item(3, tone: "queued", section: "ready"),
+        ]
+        // Approved work waits in Ready on the Board but counts as working here, so it is in neither queued group.
+        let approved = item(4, tone: "working")
+        let value = try parse(overview(items: queued + [approved], counts: (0, 1, 3, 0), awaitingTest: 0))
+        let split = try XCTUnwrap(value.queueSplit)
+        XCTAssertEqual(split.map(\.id), [.ready, .backlog])
+        XCTAssertEqual(split.map { $0.items.map(\.id) }, [[1, 3], [2]])
+        XCTAssertEqual(split.map(\.count), [2, 1])
+        // The kept copy keeps them.
+        let kept = try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(value))
+        XCTAssertEqual(kept.queueSplit?.map(\.count), [2, 1])
+        // Without the server's counts, a queued issue without a section or left out keeps the single group.
+        for unplaced in [item(5, tone: "queued"), item(5, tone: "queued", section: "later")] {
+            let partial = try parse(overview(items: queued + [unplaced], counts: (0, 0, 4, 0), awaitingTest: 0))
+            XCTAssertNil(partial.queueSplit)
+        }
+        let cut = try parse(overview(items: queued, counts: (0, 0, 70, 0), awaitingTest: 0, truncated: true))
+        XCTAssertNil(cut.queueSplit)
+
+        // With them, totals cover what a cut list leaves out, and the rest (a failed test) is its own part.
+        func counted(_ items: [String], queued: Int, ready: Int, backlog: Int) throws -> FactoryOverview {
+            let body = String(
+                decoding: overview(items: items, counts: (0, 0, queued, 0), awaitingTest: 0, truncated: true),
+                as: UTF8.self)
+            return try parse(Data(body.replacingOccurrences(
+                of: "\"items\":", with: "\"queueCounts\":{\"ready\":\(ready),\"backlog\":\(backlog)},\"items\":").utf8))
+        }
+        let all = try counted(queued + [item(5, tone: "queued")], queued: 70, ready: 43, backlog: 26)
+        let groups = try XCTUnwrap(all.queueSplit)
+        XCTAssertEqual(groups.map(\.id), [.ready, .backlog, .other])
+        XCTAssertEqual(groups.map(\.count), [43, 26, 1])
+        XCTAssertEqual(groups.map { $0.items.map(\.id) }, [[1, 3], [2], [5]])
+        XCTAssertEqual(
+            try JSONDecoder().decode(FactoryOverview.self, from: JSONEncoder().encode(all)).queueSplit, groups)
+        // Figures that contradict the list are not shown as totals.
+        XCTAssertNil(try counted(queued, queued: 70, ready: 1, backlog: 26).queueSplit)
+        XCTAssertNil(try counted(queued, queued: 60, ready: 43, backlog: 26).queueSplit)
+
+        var context = FactoryViewContext()
+        context.apply(FactoryWorkFocus(projectID: "1", tone: .queued), listed: ["1"])
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog, .other])
+        context.toggleQueue(.ready)
+        XCTAssertEqual(context.expandedQueue, [.backlog, .other])
+        context.toggleQueue(nil)
+        XCTAssertEqual(context.expandedQueue, [])
+        context.toggleQueue(nil)
+        XCTAssertEqual(context.expandedQueue, [.ready, .backlog, .other])
+        context.apply(FactoryWorkFocus(projectID: "1", tone: .test), listed: ["1"])
+        XCTAssertEqual(context.expandedQueue, [])
+    }
+
+    // MARK: Issues beyond the report (#2761)
+
+    func testTheBoardListsOnlyWhatTheReportDoesNotAndStaysSearchable() throws {
+        let listed = (1...150).map { item($0, tone: "queued") }
+        let body = String(
+            decoding: overview(items: listed, counts: (0, 0, 155, 0), awaitingTest: 0, truncated: true), as: UTF8.self)
+        let report = try parse(Data(body.utf8))
+        func card(_ number: Int, column: String = "ready", closed: String? = nil) -> String {
+            let closedAt = closed.map { "\"\($0)\"" } ?? "null"
+            return """
+            {"issue":{"number":\(number),"url":"https://github.com/example/example/issues/\(number)",\
+            "title":"Issue \(number)","taskCode":null,"labels":[],"worker":null,\
+            "state":"\(closed == nil ? "open" : "closed")","updatedAt":"2026-03-10T12:00:00Z","closedAt":\(closedAt),\
+            "blockedBy":[]},"pr":null,"task":null}
+            """
+        }
+        let ready = (1...155).map { card($0) }.joined(separator: ",")
+        let done = [
+            card(200, column: "done", closed: "2026-02-28T12:00:00Z"),
+            card(201, column: "done", closed: "2026-03-09T12:00:00Z"), card(1, column: "done"),
+        ].joined(separator: ",")
+        let board = try JSONDecoder().decode(FactoryBoard.self, from: Data("""
+        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T12:00:00Z","stale":false,"columns":[\
+        {"id":"ready","cards":[\(ready)]},{"id":"done","cards":[\(done)]}]}
+        """.utf8))
+        let beyond = board.beyond(report)
+        XCTAssertEqual(beyond.open.map(\.id), [151, 152, 153, 154, 155])
+        XCTAssertEqual(beyond.done.map(\.id), [201, 200], "Newest closed first, without a task, never listed twice")
+        XCTAssertNil(beyond.done.first?.card.task)
+        XCTAssertEqual(board.beyond(report, search: "#153").open.map(\.id), [153])
+        XCTAssertEqual(board.beyond(report, search: "#153").done.map(\.id), [])
+        XCTAssertEqual(board.beyond(report, search: "Issue 200").done.map(\.id), [200])
+        // Another project's board is never mixed in.
+        XCTAssertTrue(board.beyond(try parse(overview(
+            items: [], counts: (0, 0, 0, 0), awaitingTest: 0, project: "2"), project: "2")).open.isEmpty)
+        // Done stays reachable with nothing closed lately.
+        XCTAssertEqual(FactoryOverviewCopy.shownGroups(report), [.queued, .done])
+        XCTAssertEqual(report.count(of: .done), 0)
     }
 
     // MARK: Home delivery (#2688)
@@ -1299,9 +1398,9 @@ final class FactoryOverviewTests: XCTestCase {
 
     func testAnOlderBoardNeverRedrawsAnsweredDecisionsOrCountsHeldTests() throws {
         let value = try answeredSinceTheBoard()
-        let labelsOnly = FactoryFloor.sections(FactoryFloor.rows(from: value.board, report: nil))
-        XCTAssertEqual(labelsOnly.map(\.id), [.decisions, .tests])
-        XCTAssertEqual(labelsOnly.map(\.rows.count), [2, 3])
+        let labelsOnly = FactoryFloor.rows(from: value.board, report: nil)
+        XCTAssertEqual(labelsOnly.filter(\.needsDecision).map(\.id), [2634, 2762])
+        XCTAssertEqual(labelsOnly.filter(\.isAwaitingTest).map(\.id), [1, 2, 2730])
 
         var feed = FactoryProjectFeed()
         feed.accept(value.board)
@@ -1309,9 +1408,9 @@ final class FactoryOverviewTests: XCTestCase {
         let shown = try XCTUnwrap(feed.report)
         XCTAssertEqual([shown.count(of: .needsDan), shown.count(of: .test)], [0, 2])
         let rows = FactoryFloor.rows(from: value.board, report: shown)
-        let sections = FactoryFloor.sections(rows)
-        XCTAssertEqual(sections.map(\.id), [.tests, .inProgress, .backlog])
-        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[1, 2], [2634], [2762, 2730]])
+        XCTAssertEqual(rows.filter(\.isAwaitingTest).map(\.id), [1, 2])
+        XCTAssertEqual(rows.filter { $0.column == .inProgress }.map(\.id), [2634])
+        XCTAssertEqual(rows.filter { $0.column == .backlog }.map(\.id), [2762, 2730])
         XCTAssertFalse(rows.contains(where: \.needsDecision))
         XCTAssertEqual(rows.filter(\.needsYou).map(\.id), [1, 2])
     }
@@ -1322,9 +1421,9 @@ final class FactoryOverviewTests: XCTestCase {
             [item(1, tone: "working"), item(2, tone: "working")], counts: (0, 2, 0, 0), awaitingTest: 0,
             at: "2026-03-10T07:00:00Z"
         )
-        let sections = FactoryFloor.sections(FactoryFloor.rows(from: newBoard, report: older.separatingTests()))
-        XCTAssertEqual(sections.map(\.id), [.decisions, .tests])
-        XCTAssertEqual(sections.map { $0.rows.map(\.id) }, [[2], [1]])
+        let rows = FactoryFloor.rows(from: newBoard, report: older.separatingTests())
+        XCTAssertEqual(rows.filter(\.needsDecision).map(\.id), [2])
+        XCTAssertEqual(rows.filter(\.isAwaitingTest).map(\.id), [1])
     }
 
     func testEventReadsHappenQuietlyAndOnlyAskedForOrRepeatedFailuresShow() throws {
@@ -1378,6 +1477,43 @@ final class FactoryOverviewTests: XCTestCase {
         pacer.fired("1")
         pacer.finishedRead("1", succeeded: true)
         XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(40)), FactoryRefreshPacer.burst)
+    }
+
+    /// A slow server answers with its earlier reading and sends a board event once the fresh one is ready.
+    func testAStaleAnswerLetsItsEventReadSoonOnceAndAVisitChecksItOnce() throws {
+        var pacer = FactoryRefreshPacer()
+        let start = checkedAt
+        pacer.startedRead("1", at: start)
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(8)), FactoryRefreshPacer.burst)
+        pacer.fired("1")
+        // Still stale: the next event is paced like any other, so a stuck server is never hammered.
+        pacer.startedRead("1", at: start.addingTimeInterval(10))
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(11)), 29)
+        pacer.fired("1")
+        pacer.startedRead("1", at: start.addingTimeInterval(40))
+        pacer.finishedRead("1", succeeded: true)
+        pacer.startedRead("1", at: start.addingTimeInterval(80))
+        pacer.finishedRead("1", succeeded: true, stale: true)
+        XCTAssertEqual(pacer.delay(for: "1", now: start.addingTimeInterval(81)), FactoryRefreshPacer.burst)
+
+        let stale = try parse(Data(String(
+            decoding: overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0), as: UTF8.self)
+            .replacingOccurrences(of: "\"stale\":false,\"doneWindowHours\"", with: "\"stale\":true,\"doneWindowHours\"")
+            .utf8))
+        XCTAssertTrue(stale.stale)
+        var feed = FactoryProjectFeed()
+        feed.accept(stale)
+        XCTAssertTrue(feed.lastAnswerStale)
+        // A visit checks it once, in case the event was missed; the same visit asking again changes nothing.
+        let visited = start.addingTimeInterval(-60)
+        feed.revisit(since: visited, now: start)
+        XCTAssertEqual(feed.beginRead(), start)
+        feed.accept(stale)
+        feed.finishRead(succeeded: true)
+        feed.revisit(since: visited, now: start.addingTimeInterval(1))
+        XCTAssertNil(feed.beginRead())
     }
 
     func testASlowAnswerIsNotOfflineAndAnAnsweredTestLeavesTheBoardAndHome() async throws {
@@ -1575,11 +1711,11 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(context.expandedGroups, [.test])
         XCTAssertEqual(context.expandedIssue, 10)
         XCTAssertEqual(context.focus?.elsewhere, 3)
-        context.segment = .board
-        context.expandedSections = [.backlog]
+        context.segment = .tasks
+        context.expandedQueue = [.backlog]
         context.open("2")
-        XCTAssertEqual(context.segment, .board, "The same project keeps where Dan was")
-        XCTAssertEqual(context.expandedSections, [.backlog])
+        XCTAssertEqual(context.segment, .tasks, "The same project keeps where Dan was")
+        XCTAssertEqual(context.expandedQueue, [.backlog])
         context.open("1")
         XCTAssertEqual(context.segment, .floor)
         XCTAssertNil(context.focus)

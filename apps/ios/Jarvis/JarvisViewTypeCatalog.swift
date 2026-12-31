@@ -7,7 +7,7 @@ enum JarvisViewTypeCatalog {
     static let bodies: [(name: String, body: () -> Any.Type)] = [
         ("ContentView", { ContentView.Body.self }),
         ("FactoryActivityRail", { FactoryActivityRail.Body.self }),
-        ("FactoryBoardView", { FactoryBoardView.Body.self }),
+        ("FactoryBeyondSection", { FactoryBeyondSection.Body.self }),
         ("FactoryChipRow", { FactoryChipRow.Body.self }),
         ("FactoryDeliveryHomeCard", { FactoryDeliveryHomeCard.Body.self }),
         ("FactoryDeliveryRow", { FactoryDeliveryRow.Body.self }),

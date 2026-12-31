@@ -197,7 +197,8 @@ final class FactoryFloorTests: XCTestCase {
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "tasks").segment, .tasks)
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "detail").segment, .floor)
         let needs = FactoryNavigationTarget(legacySegment: "needs_dan")
-        XCTAssertEqual(needs.segment, .board)
+        XCTAssertEqual(needs.segment, .floor)
         XCTAssertEqual(needs.column, .needsDan)
+        XCTAssertEqual(FactoryNavigationTarget(legacySegment: "board").segment, .floor)
     }
 }

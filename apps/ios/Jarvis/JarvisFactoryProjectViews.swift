@@ -279,6 +279,7 @@ struct FactoryOverviewView: View {
     /// The report with Dan's pending verdicts taken out.
     let report: FactoryOverview?
     @Binding var expandedGroups: Set<FactoryOverviewTone>
+    @Binding var context: FactoryViewContext
     @Binding var expandedIssue: Int?
     @Binding var testDevice: FactoryDevice?
     let focus: FactoryWorkFocus?
@@ -289,6 +290,7 @@ struct FactoryOverviewView: View {
     let onNewTask: () -> Void
     let onClearSearch: () -> Void
     let onRetry: () -> Void
+    let beyond: FactoryBeyondData
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.openURL) private var openURL
 
@@ -315,14 +317,20 @@ struct FactoryOverviewView: View {
     }
 
     private func content(_ report: FactoryOverview) -> some View {
-        let shown = FactoryOverviewCopy.groups.filter { report.count(of: $0) > 0 }
+        let shown = FactoryOverviewCopy.shownGroups(report)
+        let isQuiet = report.openCount == 0 && report.count(of: .done) == 0
         let hidden = hiddenNeeds(report)
+        let extra = beyond.board.map { $0.beyond(beyond.report ?? report, search: searchText) }
+        let searchesBeyond = isSearching && (context.showsEarlier || report.truncated)
+        let unlisted = [FactoryOverviewTone.needsDan, .test, .working, .queued]
+            .reduce(0) { $0 + report.unlisted(of: $1) }
+        let wantsBeyond = context.showsEarlier || context.showsUnlisted || searchesBeyond
         return VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            if !shown.isEmpty && !isSearching { summary(report) }
+            if !isQuiet && !isSearching { summary(report) }
             if let focus, report.count(of: focus.tone) == 0, focus.tone == .needsDan || focus.tone == .test {
                 FactoryQuietLine(text: copy.text(focus.tone == .test ? .focusNoTests : .focusNoDecisions))
             }
-            if shown.isEmpty {
+            if isQuiet {
                 JarvisEmptyState(
                     title: "Nothing is in flight.",
                     actionTitle: copy.text(.newTask),
@@ -330,15 +338,69 @@ struct FactoryOverviewView: View {
                     action: onNewTask
                 )
             }
-            ForEach(shown, id: \.self) { tone in group(tone, report: report) }
-            if isSearching && !shown.contains(where: { !rows($0, report: report).isEmpty }) {
-                FactoryQuietLine(text: copy.text(.noSearchResults))
+            ForEach(shown, id: \.self) { tone in
+                if tone == .queued, let sections = report.queueSplit {
+                    queue(sections, report: report)
+                } else {
+                    group(tone, report: report, earlier: extra?.done ?? [])
+                }
+            }
+            if searchesBeyond {
+                beyondSection(searchParts(extra, truncated: report.truncated), emptyText: "No other matches.")
+            } else if isSearching {
+                searchEarlier(found: shown.contains { !rows($0, report: report).isEmpty })
+            } else if report.truncated && unlisted > 0 {
+                unlistedIssues(unlisted, rows: extra?.open)
             }
             if hidden.decisions + hidden.tests > 0 {
                 FactoryHiddenNeedsLine(decisions: hidden.decisions, tests: hidden.tests, onClear: onClearSearch)
             }
         }
         .accessibilityIdentifier("factory.overview")
+        // One read for what is asked for or searched in a cut list; typing never asks again.
+        .task(id: wantsBeyond) {
+            if wantsBeyond { beyond.load() }
+        }
+    }
+
+    private static let earlierTitle = "Earlier \u{B7} 14 days"
+
+    private func searchParts(
+        _ extra: (open: [FactoryFloorRow], done: [FactoryFloorRow])?, truncated: Bool
+    ) -> [(title: String, rows: [FactoryFloorRow])] {
+        var parts: [(title: String, rows: [FactoryFloorRow])] = []
+        if truncated { parts.append((title: "Not listed above", rows: extra?.open ?? [])) }
+        parts.append((title: Self.earlierTitle, rows: extra?.done ?? []))
+        return parts
+    }
+
+    @ViewBuilder
+    private func searchEarlier(found: Bool) -> some View {
+        JarvisLabelledButton(
+            title: "Search earlier \u{B7} 14 days", identifier: "factory.search.earlier", isCompact: true
+        ) { context.showsEarlier = true }
+        .padding(.horizontal, theme.spacing.xSmall)
+        if !found { FactoryQuietLine(text: copy.text(.noSearchResults)) }
+    }
+
+    private func beyondSection(_ parts: [(title: String, rows: [FactoryFloorRow])], emptyText: String) -> some View {
+        FactoryBeyondSection(
+            parts: parts, emptyText: emptyText, data: beyond, expandedTaskID: $context.expandedTaskID)
+    }
+
+    @ViewBuilder
+    private func unlistedIssues(_ count: Int, rows: [FactoryFloorRow]?) -> some View {
+        JarvisLabelledButton(
+            title: context.showsUnlisted ? "Hide the issues not listed" : "Show the \(count) not listed",
+            identifier: "factory.unlisted", isCompact: true
+        ) { context.showsUnlisted.toggle() }
+        .padding(.horizontal, theme.spacing.xSmall)
+        if context.showsUnlisted {
+            beyondSection([(title: "Not listed above", rows: rows ?? [])], emptyText: "None could be matched.")
+            if let rows, !rows.isEmpty, rows.count < count {
+                FactoryQuietLine(text: "\(count - rows.count) more could not be matched.")
+            }
+        }
     }
 
     private func summary(_ report: FactoryOverview) -> some View {
@@ -371,27 +433,93 @@ struct FactoryOverviewView: View {
     }
 
     @ViewBuilder
-    private func group(_ tone: FactoryOverviewTone, report: FactoryOverview) -> some View {
+    private func group(
+        _ tone: FactoryOverviewTone, report: FactoryOverview, earlier: [FactoryFloorRow]
+    ) -> some View {
         let listed = rows(tone, report: report)
         if !isSearching || !listed.isEmpty {
-            let isExpanded = isSearching || expandedGroups.contains(tone)
+            let isExpanded = isSearching || isOpen(tone)
             VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
                 JarvisListGroupHeader(
                     title: title(tone, report: report),
                     count: isSearching ? listed.count : report.count(of: tone),
                     tone: dot(tone), isExpanded: isExpanded, isDisabled: isSearching,
                     identifier: "factory.group.\(tone.rawValue)"
-                ) {
-                    if expandedGroups.contains(tone) { expandedGroups.remove(tone) } else { expandedGroups.insert(tone) }
-                }
+                ) { toggle(tone) }
                 if isExpanded {
                     if tone == .test && !isSearching { deviceChips(report) }
                     if !listed.isEmpty { panel(listed) }
                     if !isSearching { notes(tone, report: report) }
+                    if tone == .done && !isSearching { earlierWork(earlier) }
                 }
             }
             .id(Self.anchor(tone))
             .jarvisMotion(.fast, value: expandedGroups)
+            .jarvisMotion(.fast, value: context.expandedQueue)
+        }
+    }
+
+    /// Closed work older than the report's window, read only when asked for.
+    @ViewBuilder
+    private func earlierWork(_ rows: [FactoryFloorRow]) -> some View {
+        JarvisLabelledButton(
+            title: context.showsEarlier ? "Hide earlier" : Self.earlierTitle,
+            identifier: "factory.done.earlier", isCompact: true
+        ) { context.showsEarlier.toggle() }
+        .padding(.horizontal, theme.spacing.xSmall)
+        if context.showsEarlier {
+            beyondSection([(title: Self.earlierTitle, rows: rows)], emptyText: "No earlier issues.")
+        }
+    }
+
+    /// Queued as adjacent groups, Ready, Backlog and the rest; a search hides a group without a match.
+    @ViewBuilder
+    private func queue(_ groups: [FactoryQueueGroup], report: FactoryOverview) -> some View {
+        let listed = groups.map { group in (group: group, items: group.items.filter { $0.matches(searchText) }) }
+            .filter { !isSearching || !$0.items.isEmpty }
+        if !listed.isEmpty {
+            VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+                ForEach(listed, id: \.group.id) { entry in
+                    let isExpanded = isSearching || context.expandedQueue.contains(entry.group.id)
+                    JarvisListGroupHeader(
+                        title: title(entry.group.id), count: isSearching ? entry.items.count : entry.group.count,
+                        tone: dot(.queued), isExpanded: isExpanded, isDisabled: isSearching,
+                        identifier: "factory.group.\(entry.group.id.rawValue)"
+                    ) { context.toggleQueue(entry.group.id) }
+                    if isExpanded {
+                        if !entry.items.isEmpty { panel(entry.items) }
+                        if !isSearching && entry.group.count > entry.group.items.count {
+                            FactoryQuietLine(
+                                text: counted(.focusUnlisted, entry.group.count - entry.group.items.count))
+                        }
+                    }
+                }
+                if let focus, focus.tone == .queued, focus.elsewhere > 0, !context.expandedQueue.isEmpty {
+                    FactoryQuietLine(text: counted(.focusElsewhere, focus.elsewhere))
+                }
+            }
+            .id(Self.anchor(.queued))
+            .jarvisMotion(.fast, value: context.expandedQueue)
+        }
+    }
+
+    private func title(_ section: FactoryQueueSection) -> String {
+        switch section {
+        case .ready: copy.column(.ready)
+        case .backlog: copy.column(.backlog)
+        case .other: "Other queued"
+        }
+    }
+
+    private func isOpen(_ tone: FactoryOverviewTone) -> Bool {
+        tone == .queued ? !context.expandedQueue.isEmpty : expandedGroups.contains(tone)
+    }
+
+    private func toggle(_ tone: FactoryOverviewTone) {
+        if tone == .queued {
+            context.toggleQueue(nil)
+        } else {
+            expandedGroups.formSymmetricDifference([tone])
         }
     }
 

@@ -37,6 +37,8 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// The latest copy offered was built before the one shown.
     private var reportRejected = false
     private var boardRejected = false
+    /// The server's last report was an earlier reading; a fresh one follows.
+    public private(set) var lastAnswerStale = false
 
     public init() {}
 
@@ -54,10 +56,15 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     /// Dan came back or opened the project: read what is older than `date` behind what is shown. A read that finds the
     /// kept copy recent enough asks the server nothing, and one that was dropped from the phone is fetched again. The
-    /// same visit asking twice changes nothing.
-    public mutating func revisit(since date: Date, board: Bool = false) {
-        require(since: date, board: board, quiet: true)
-        if !isReading && revisitedSince != date { attemptedFor = nil }
+    /// same visit asking twice changes nothing. An earlier reading the server gave while busy (`stale`) is checked
+    /// once more, in case its event was missed.
+    public mutating func revisit(since date: Date, board: Bool = false, now: Date = Date()) {
+        guard revisitedSince != date else {
+            wantsBoard = board
+            return
+        }
+        require(since: overview?.stale == true ? max(date, now) : date, board: board, quiet: true)
+        if !isReading { attemptedFor = nil }
         revisitedSince = date
     }
 
@@ -110,6 +117,7 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// False when the value was built before the one already shown.
     @discardableResult
     public mutating func accept(_ value: FactoryOverview) -> Bool {
+        lastAnswerStale = value.stale
         reportRejected = Self.isOlder(value.generatedAt, than: overview?.generatedAt)
         if reportRejected { return false }
         overview = value.keepingFeedback(of: overview)
@@ -213,7 +221,12 @@ public struct FactoryViewContext: Equatable, Sendable {
     public private(set) var projectID: String?
     public var segment: FactorySegment = .floor
     public var expandedGroups: Set<FactoryOverviewTone> = Self.attentionGroups
-    public var expandedSections: Set<FactoryBoardSectionID> = Self.attentionSections
+    /// Which queued sections are open; the single Queued group is open when any is.
+    public var expandedQueue: Set<FactoryQueueSection> = []
+    /// Dan asked under Done for closed work older than the report's window.
+    public var showsEarlier = false
+    /// Dan asked for the issues a long list left out.
+    public var showsUnlisted = false
     public var expandedIssue: Int?
     public var expandedTaskID: String?
     /// The device chip picked under To test.
@@ -222,7 +235,6 @@ public struct FactoryViewContext: Equatable, Sendable {
     public private(set) var focus: FactoryWorkFocus?
 
     private static let attentionGroups: Set<FactoryOverviewTone> = [.needsDan, .test]
-    private static let attentionSections: Set<FactoryBoardSectionID> = [.decisions, .tests]
 
     public init() {}
 
@@ -244,8 +256,18 @@ public struct FactoryViewContext: Equatable, Sendable {
         segment = .floor
         self.focus = focus
         expandedGroups = [focus.tone]
+        expandedQueue = focus.tone == .queued ? Set(FactoryQueueSection.allCases) : []
         expandedIssue = focus.issue
         testDevice = nil
+    }
+
+    /// Opens or folds one queued section, or with nil the single Queued group.
+    public mutating func toggleQueue(_ section: FactoryQueueSection?) {
+        if let section {
+            expandedQueue.formSymmetricDifference([section])
+        } else {
+            expandedQueue = expandedQueue.isEmpty ? Set(FactoryQueueSection.allCases) : []
+        }
     }
 
     /// A card's device line or newest test: that project's Overview with To test open, filtered and on the item.

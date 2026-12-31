@@ -75,7 +75,7 @@ enum JarvisFactoryFixtureScenario {
         }
         let releasesResponse = #"""
         {
-          "method":"GET","path":"/api/factory/projects/7/releases",
+          "method":"GET","path":"/api/factory/projects/7/releases","query":{"history":"defer"},
           "response":{"statusCode":200,"body":{
             "project":{"id":"7","name":"Example project","repo":"example/example","defaultBranch":"main"},
             "releases":[{
@@ -108,10 +108,9 @@ enum JarvisFactoryFixtureScenario {
         }
         """#
         let boardResponse = boardInteraction(for: state)
-        var interactions = [projectResponse]
-        if state.segment == .releases {
-            interactions.append(releasesResponse)
-        } else {
+        // Releases are read ahead behind a project's page, so every state answers them.
+        var interactions = [projectResponse, releasesResponse]
+        if state.segment != .releases {
             interactions.append(boardResponse)
             if state != .error { interactions.append(overviewInteraction(empty: state == .empty)) }
         }
@@ -284,9 +283,10 @@ enum JarvisFactoryFixtureScenario {
                  steps: stepList(["complete", "current"] + Array(repeating: pending, count: 5))),
             item(14, "Synthetic ready issue", taskID: nil, worker: nil, priority: "low", area: nil,
                  tone: "queued", headline: "Ready to start.",
-                 steps: stepList(["current"] + Array(repeating: pending, count: 6))),
+                 steps: stepList(["current"] + Array(repeating: pending, count: 6)),
+                 extra: #","queueSection":"ready""#),
             item(15, "Synthetic backlog issue", taskID: nil, worker: nil, priority: nil, area: nil,
-                 tone: "queued", headline: "In the backlog.", steps: ""),
+                 tone: "queued", headline: "In the backlog.", steps: "", extra: #","queueSection":"backlog""#),
             item(7, "Synthetic finished task", taskID: nil, worker: "Copilot", priority: "normal", area: "Backend",
                  tone: "done", headline: "Released and live.",
                  steps: stepList(Array(repeating: "complete", count: 7)),
