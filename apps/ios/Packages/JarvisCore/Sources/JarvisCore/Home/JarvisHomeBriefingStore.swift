@@ -309,6 +309,12 @@ public final class JarvisHomeBriefingStore {
         item.seen == true || confirmedSeen.contains(item.ref)
     }
 
+    /// Messages not yet marked seen, for the icon badge; nil until the server has answered for this account.
+    public var unseenCount: Int? {
+        guard isConnected, server == .ready || server == .empty else { return nil }
+        return items.filter { !isSeen($0) }.count
+    }
+
     public var phase: Phase {
         if !pages.isEmpty { return .ready }
         if let failure { return expiredUnderWait ? .unconfirmed : .failed(failure) }

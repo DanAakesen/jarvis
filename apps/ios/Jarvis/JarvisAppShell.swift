@@ -18,6 +18,10 @@ enum JarvisShellMetrics {
     static let navSpacing: CGFloat = 26
     static let navIcon: CGFloat = 22
     static let touch: CGFloat = 44
+    /// Where Mail's unread count sits in its 44 pt slot: the accent capsule starts at x 25, y 0, over the envelope's
+    /// upper trailing corner, and the ring reaches just past it. A longer count grows into the gap to the right.
+    static let navBadge = CGSize(width: 25 - JarvisControlMetrics.countBadgeRing,
+                                 height: -JarvisControlMetrics.countBadgeRing)
     /// Where the bottom backdrop reaches the controls' strength, measured down from the top of the navigation row:
     /// the icons' centre. The fade starts at the row's top edge, so it only covers the row (#2455).
     static var navFade: CGFloat { navHeight - touch / 2 }
@@ -258,8 +262,10 @@ enum JarvisMorePages {
     }
 
     /// The short note beside a title. Only facts the app has without a request are shown; Banking is not built yet.
-    static func note(_ destination: JarvisDestination) -> (text: String, isAccent: Bool)? {
-        destination.isNavigable ? nil : ("Later", false)
+    /// Mail's unread count shows here while Mail is not pinned on the bar.
+    static func note(_ destination: JarvisDestination, unreadMail: Int = 0) -> (text: String, isAccent: Bool)? {
+        if destination == .mail, unreadMail > 0 { return ("\(unreadMail) unread", true) }
+        return destination.isNavigable ? nil : ("Later", false)
     }
 }
 
@@ -293,6 +299,8 @@ struct JarvisBottomNavigation: View {
     let language: JarvisAppLanguage
     /// The home indicator's inset: the row sits above it and the fade reaches the bottom of the screen.
     var bottomInset: CGFloat = 0
+    /// Mail's unread count when a preview gives it; otherwise the app's own.
+    var unreadMail: Int?
     let onNavigate: (JarvisDestination) -> Void
     let onMore: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
@@ -387,7 +395,9 @@ struct JarvisBottomNavigation: View {
         let isSelected = slot == .more ? isMoreOpen : slot == .page(current)
         let isInk = isHeld || (slot == .more ? isMoreOpen : !isMoreOpen && slot == .page(current))
         let title = self.title(slot)
-        return icon(symbol(slot), isCurrent: isInk)
+        let unread = slot == .page(.mail) ? unreadMail ?? JarvisBadges.shared.figures.counts.mail ?? 0 : 0
+        // While the row is being arranged a pin's minus takes that corner, so the count steps aside.
+        return JarvisNavigationIcon(systemName: symbol(slot), isCurrent: isInk, unread: isEditing ? 0 : unread)
             .background { if isHeld { heldTile } }
             .scaleEffect(isHeld ? 1.15 : 1)
             .opacity(isFaded ? 0.3 : 1)
@@ -395,7 +405,7 @@ struct JarvisBottomNavigation: View {
             .onTapGesture { activate(slot) }
             .gesture(hold(slot))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(title)
+            .accessibilityLabel(unread > 0 ? "\(title), \(unread) unread" : title)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { activate(slot) }
             .accessibilityActions {
@@ -473,14 +483,6 @@ struct JarvisBottomNavigation: View {
         return slot.pin == nil ? "navigation.\(destination.rawValue)" : "navigation.pin.\(destination.rawValue)"
     }
 
-    private func icon(_ systemName: String, isCurrent: Bool) -> some View {
-        Image(systemName: systemName)
-            .font(.system(size: JarvisShellMetrics.navIcon, weight: .light))
-            .foregroundStyle(isCurrent ? design.palette.ink : design.palette.inkFaint)
-            .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
-            .contentShape(Rectangle())
-    }
-
     /// The tile under a dragged icon, as under the page lifted out of More (`.jv-plift`).
     private var heldTile: some View {
         JarvisFloatingFill(shape: Circle())
@@ -547,6 +549,26 @@ struct JarvisBottomNavigation: View {
                 .frame(maxHeight: .infinity, alignment: .bottom)
                 .transition(.opacity)
         }
+    }
+}
+
+/// One icon of the navigation row. Mail's unread count lies over the envelope's upper trailing corner and takes no
+/// room and no touches, so the slot stays as it is.
+private struct JarvisNavigationIcon: View {
+    let systemName: String
+    let isCurrent: Bool
+    let unread: Int
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        Image(systemName: systemName)
+            .font(.system(size: JarvisShellMetrics.navIcon, weight: .light))
+            .foregroundStyle(isCurrent ? design.palette.ink : design.palette.inkFaint)
+            .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
+            .contentShape(Rectangle())
+            .overlay(alignment: .topLeading) {
+                if unread > 0 { JarvisCountBadge(count: unread).offset(JarvisShellMetrics.navBadge) }
+            }
     }
 }
 
@@ -783,7 +805,7 @@ struct JarvisMoreSheet: View {
 
     private func row(_ destination: JarvisDestination, in pages: [JarvisDestination]) -> some View {
         let palette = design.palette
-        let note = JarvisMorePages.note(destination)
+        let note = JarvisMorePages.note(destination, unreadMail: JarvisBadges.shared.figures.counts.mail ?? 0)
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
         let isCurrent = current == destination

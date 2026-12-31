@@ -931,6 +931,7 @@ struct ContentView: View {
 
     private func warmUpMail(_ mail: JarvisMailStore?, account: String) async {
         guard let mail else { return }
+        JarvisBadges.shared.watch(mail: mail)
         await mail.prepareForDisplay()
         if let connected = mail.openingConnection {
             JarvisOpeningEvidence.record(.mail, connected: connected, account: account)

@@ -90,6 +90,7 @@ public actor JarvisCache {
     }
     private var pending: [RefreshID: Pending] = [:]
     private var mutations: [Task<Void, Never>: StorageMutation] = [:]
+    private var observers: [@Sendable (JarvisRepositoryKind) -> Void] = []
 
     public init(storage: any JarvisCacheStorage, now: @escaping @Sendable () -> Date = { Date() }) {
         self.storage = storage
@@ -97,6 +98,20 @@ public actor JarvisCache {
     }
 
     public var currentAccount: String? { account }
+
+    /// Told after an entry of a kind was written or dropped, so a figure counted from it can be counted again.
+    public func observe(_ observer: @escaping @Sendable (JarvisRepositoryKind) -> Void) {
+        observers.append(observer)
+    }
+
+    private func announce(_ kind: JarvisRepositoryKind?) {
+        guard let kind else { return }
+        observers.forEach { $0(kind) }
+    }
+
+    private static func kind(of key: String) -> JarvisRepositoryKind? {
+        JarvisRepositoryKind(rawValue: String(key.prefix { $0 != ":" }))
+    }
 
     /// Binds the cache to the signed-in account. A different account clears all cached data first.
     public func bind(account newAccount: String) async {
@@ -246,6 +261,7 @@ public actor JarvisCache {
         guard isCurrent(session), revision == nil || revisions[key] == revision, let account else { return }
         let entry = JarvisCacheEntry(data: data, fetchedAt: requestedAt ?? now(), validator: validator)
         await persist(.write(account: account, key: key, entry: entry))
+        announce(Self.kind(of: key))
     }
 
     func touch(_ entry: JarvisCacheEntry, key: String, session: UUID, revision: UUID, requestedAt: Date) async {
@@ -270,6 +286,9 @@ public actor JarvisCache {
             revisions[key] = UUID()
         }
         await persist(change)
+        announce(kind)
+        // A note write can move task lines, so the open tasks were dropped with it.
+        if kind == .notes { announce(.tasks) }
     }
 
     func invalidate(_ key: String) async {
@@ -277,6 +296,7 @@ public actor JarvisCache {
         if let revision = revisions[key] { cancelPending(revision: revision) }
         revisions[key] = UUID()
         await persist(.remove(account: account, key: key))
+        announce(Self.kind(of: key))
     }
 
     func age(of entry: JarvisCacheEntry) -> TimeInterval { now().timeIntervalSince(entry.fetchedAt) }

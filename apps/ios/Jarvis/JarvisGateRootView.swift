@@ -688,7 +688,7 @@ private final class JarvisGateModel: ObservableObject {
         // because the line above does nothing while access is already suspended.
         JarvisWidgetSnapshotPublisher.shared.briefing.signOut()
         // Before anything can fail: the opening drops what it knows, and reads still on their way record nothing.
-        openingMemory.startAccount()
+        JarvisBadges.shared.signOut(to: openingMemory.startAccount())
         openingRun.summary = JarvisOpeningSummary()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()

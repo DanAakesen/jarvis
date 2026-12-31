@@ -39,6 +39,23 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
 
     // MARK: Reading
 
+    func testTheBadgeCountsUnseenMessagesOnceTheServerHasAnswered() async {
+        let reader = FakeBriefingReader(reads: [
+            .success(.briefing(briefing([item("a"), item("b"), item("c", seen: true)]))),
+        ])
+        let store = makeStore(reader)
+        XCTAssertNil(store.unseenCount, "no answer yet is not zero")
+        await store.reload()
+        XCTAssertEqual(store.unseenCount, 2)
+        store.markSeen(store.items[0].ref)
+        await settle { store.unseenCount == 1 }
+        XCTAssertEqual(store.unseenCount, 1)
+        store.disconnect()
+        XCTAssertNil(store.unseenCount)
+        XCTAssertEqual(briefing([item("a"), item("b", seen: true), item("old", expires: -1)]).unseenCount(at: start), 1)
+        XCTAssertNil(briefing([], state: .unavailable).unseenCount(at: start))
+    }
+
     func testTheReadAfterAFinishedLookIsOneSharedReadAndWaitsForAReadInFlight() async {
         let reader = FakeBriefingReader(reads: [
             .success(.briefing(briefing([item("a")], generated: -60))),

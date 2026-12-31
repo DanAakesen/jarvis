@@ -4,6 +4,8 @@ import SwiftUI
 import UIKit
 
 enum JarvisControlMetrics {
+    /// The page-colour ring around a count on an icon's corner (`JarvisCountBadge`).
+    static let countBadgeRing: CGFloat = 1.5
     /// The hit target of an icon or menu button (44 pt); the visible button is `iconButtonVisible` (40 pt) with a
     /// 20 pt glyph (#2436). Every icon button, the floating plus and Search in the header share these.
     static let iconButtonDiameter: CGFloat = 44

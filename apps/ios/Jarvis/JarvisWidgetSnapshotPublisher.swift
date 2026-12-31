@@ -41,6 +41,7 @@ final class JarvisWidgetSnapshotPublisher {
         notesClient = nil
         calendarSource = nil
         briefing.disconnect()
+        JarvisBadges.shared.disconnect()
         JarvisFactoryWidgetActions.handler = nil
         _ = JarvisFactoryWidgetActions.queue?.drain()
         JarvisFactoryWidgetActions.queue = nil
@@ -49,12 +50,18 @@ final class JarvisWidgetSnapshotPublisher {
     }
 
     func configure(client: JarvisClient) {
-        guard !JarvisComposition.accountAccessSuspended, factoryClient == nil else { return }
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        guard factoryClient == nil else {
+            // Unlocked again: the icon catches up with what changed while the app was locked.
+            Task { await JarvisBadges.shared.reconcile() }
+            return
+        }
         factoryClient = JarvisFactoryClient(client: client)
         approvalsClient = JarvisApprovalsClient(client: client)
         healthClient = JarvisHealthClient(client: client)
         notesClient = JarvisNotesClient(client: client)
         calendarSource = JarvisBackendCalendarSource(client: client)
+        JarvisBadges.shared.configure(client: client)
         briefing.connect(JarvisHomeBriefingClient(client: client))
         // At once, not behind the widget reads below: Home shows the briefing first.
         briefing.prefetch()
@@ -120,11 +127,14 @@ final class JarvisWidgetSnapshotPublisher {
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
+        // After the widgets' reads, which the badge then counts without asking again; it does not hold them up.
+        Task { await JarvisBadges.shared.reconcile() }
     }
 
     /// Writes the Home briefing section on its own after the store changed, then reloads the widgets. The Watch glance
     /// gets the same copy, also when the store was disconnected, so a sign-out or account change clears it there too.
     private func publishBriefing() {
+        JarvisBadges.shared.messagesChanged(briefing.unseenCount)
         JarvisWatchBridge.shared.homeBriefingChanged(briefing.watchBriefing(sentAt: Date()))
         guard let store, briefing.isConnected, !JarvisComposition.accountAccessSuspended else { return }
         var snapshot: JarvisWidgetSnapshot

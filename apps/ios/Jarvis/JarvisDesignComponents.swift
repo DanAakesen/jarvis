@@ -2086,6 +2086,32 @@ struct JarvisSourceChip: View {
     }
 }
 
+/// A count on an icon's upper trailing corner, such as Mail's unread messages: accent, tabular figures and a thin ring
+/// of the page colour, so it stands apart from the glyph and from whatever is behind the row. Like the icon it keeps
+/// one size at every text size; whoever draws it says the full number to VoiceOver.
+struct JarvisCountBadge: View {
+    let count: Int
+    @Environment(\.jarvisDesign) private var design
+
+    var body: some View {
+        let palette = design.palette
+        Text(JarvisBadgeCounts.compact(count))
+            .font(JarvisFont.font(size: 10, weight: .semibold))
+            .monospacedDigit()
+            .foregroundStyle(palette.onAccent)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(palette.accent, in: Capsule())
+            .padding(JarvisControlMetrics.countBadgeRing)
+            .background(palette.page, in: Capsule())
+            .fixedSize()
+            .dynamicTypeSize(.large)
+            .transaction { $0.animation = nil }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 /// The opening's progress marks: accent for a current answer, critical for a failed read, faint for nothing to read
 /// here, the track while waiting. The screen that shows them says the same in words to VoiceOver.
 struct JarvisStepTicks: View {

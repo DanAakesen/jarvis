@@ -275,6 +275,13 @@ public struct JarvisMailConversation: Identifiable, Equatable, Sendable {
         if await freshenInbox() { await loadLabelsIfStale() }
     }
 
+    /// The counts alone, for the icon badge. Counts read within the last minute are used as they are.
+    public func prepareCounts() async {
+        await restoreSnapshot()
+        if adapter == nil, await !establish() { return }
+        await loadLabelsIfStale()
+    }
+
     /// Inbox All and Unread, each only if what is held may be old. False when one failed or the account changed.
     @discardableResult
     private func freshenInbox() async -> Bool {

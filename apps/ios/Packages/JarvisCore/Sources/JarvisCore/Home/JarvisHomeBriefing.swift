@@ -68,6 +68,12 @@ public struct JarvisHomeBriefing: Equatable, Sendable {
         items.filter { $0.expiresAt > date }
     }
 
+    /// Live messages the server has not recorded as seen; nil when it could not say.
+    public func unseenCount(at date: Date) -> Int? {
+        guard state == .ready || state == .empty else { return nil }
+        return live(at: date).filter { $0.seen != true }.count
+    }
+
     /// The first moment after `date` when a live message expires and the next one takes its place.
     public func nextExpiry(after date: Date) -> Date? {
         items.map(\.expiresAt).filter { $0 > date }.min()
