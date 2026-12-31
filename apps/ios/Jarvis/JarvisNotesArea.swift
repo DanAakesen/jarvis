@@ -207,6 +207,9 @@ struct JarvisNotesArea: View {
             if let client { await preferences.resendDrafts(client) }
         }
         .onChange(of: preferences.draftSendRevision) { refreshVersion += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReminderAnswered)) { _ in
+            if selectedTab == .tasks { refreshVersion += 1 }
+        }
         .onAppear { reloadDrafts() }
         .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
             reloadDrafts()

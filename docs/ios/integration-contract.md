@@ -283,7 +283,7 @@ Before each unattended background write, the app fetches the authenticated owner
 
 ### Reminder buttons and Focus
 
-After registering the `jarvis.reminder` category and its three actions locally, send `reminderActions: true` in `POST /ios/approval-notifications`. This is a per-registration capability. Omission or false restores the existing categories and sound policy, including after a downgrade. The installed client treats an unknown category as a system banner in the foreground and ignores its default tap target. Keep handling `jarvis.proactive` and the existing reply and approval categories.
+The iPhone registers the `jarvis.reminder` category and its three authenticated foreground actions before sending `reminderActions: true` in `POST /ios/approval-notifications`. This is a per-registration capability. Omission or false restores the existing categories and sound policy, including after a downgrade. A tap waits in the existing in-memory unlock gate. Failed authentication, sign-out, expiry or backgrounding drops a held tap. The app submits once, offers manual retry of the same ID on a transient failure and refreshes Tasks and reminder reads. Existing proactive, reply and approval categories remain supported.
 
 Only a single task reminder with this capability and `showActions: true` carries `aps.category = jarvis.reminder` and a top-level `reminderActionID` (opaque UUID). Its default tap opens the existing `proactiveItemID`. Other task alerts keep `jarvis.proactive` with no buttons, including when the server cannot save the action record. Never derive an action from a title, an item ID, a link or `ownerReminderID`. Calendar alerts have no task actions.
 
@@ -306,7 +306,7 @@ Done uses the current line of the unchanged task. Inserting a line above it is s
 | 404 / 409 | `gone` if missing or cancelled. A 409 means the answer did not apply. `changed` covers an edited series or stale target, `moved` on Done means another device snoozed it first, and `too_late` means the snooze reaches automatic expiry. Refresh Tasks. |
 | 503 / 502 | `busy` or `completing` means retry the same ID later. On `unverified` or a service error, check Tasks. Never substitute a later occurrence. |
 
-Every alert carries `aps.thread-id`, including on older clients where only stacking changes. Only capable registrations receive an explicit `aps.interruption-level`. The iPhone app still needs the [Time Sensitive Notifications entitlement](apple-capabilities.md) before relying on Focus delivery. No alert is critical.
+Every alert carries `aps.thread-id`, including on older clients where only stacking changes. Only capable registrations receive an explicit `aps.interruption-level`. The iPhone target requests the [Time Sensitive Notifications entitlement](apple-capabilities.md). Signing and Focus delivery need device verification. No alert is critical.
 
 | Thread | Level with capability |
 | --- | --- |

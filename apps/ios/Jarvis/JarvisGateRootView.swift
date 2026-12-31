@@ -181,6 +181,7 @@ private final class JarvisGateModel: ObservableObject {
     let chatTurnRecovery = JarvisChatTurnRecoveryStore()
 
     private var heldLink = JarvisHeldLink<JarvisGateItem>()
+    let responses = JarvisNotificationResponses()
     private var heldLinkExpiry: Task<Void, Never>?
     private let policy = JarvisGatePolicy()
     private let tokenStore: KeychainTokenStore?
@@ -254,8 +255,8 @@ private final class JarvisGateModel: ObservableObject {
         apply(heldLink.receive(.link(url), access: linkAccess, now: Date()))
     }
 
-    func receive(_ target: JarvisNotificationTarget, at receivedAt: Date = Date()) {
-        apply(heldLink.receive(.notification(target), access: linkAccess, now: receivedAt))
+    func receive(_ item: JarvisGateItem, at receivedAt: Date = Date()) {
+        apply(heldLink.receive(item, access: linkAccess, now: receivedAt))
     }
 
     /// Hands taps that arrived before this model existed (a cold start from a notification) to the gate, then every
@@ -272,6 +273,7 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func linkAccessMayHaveChanged() {
+        if linkAccess == .signedOut { responses.reset() }
         apply(heldLink.accessChanged(linkAccess, now: Date()))
     }
 
@@ -300,6 +302,8 @@ private final class JarvisGateModel: ObservableObject {
             switch item {
             case .link(let url): openedLink = JarvisOpenedURL(url: url)
             case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
+            case .reminder(let action):
+                responses.answer(action, client: client)
             }
         case .dropped:
             heldLinkExpiry?.cancel()
@@ -730,6 +734,7 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func sessionRevoked() {
+        responses.reset()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
         Task { await signOut() }
@@ -938,10 +943,31 @@ struct JarvisGateRootView: View {
         .environmentObject(navigation)
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {
-            JarvisInAppNoticeHost(center: notices)
-                .jarvisPadding(.horizontal, .large)
-                .padding(.bottom, JarvisShellMetrics.navHeight)
-                .jarvisPadding(.bottom, .medium)
+            Group {
+                if !model.isOverlayVisible, model.linkAccess == .open, let receipt = model.responses.receipt {
+                    JarvisToast(
+                        text: receipt.text,
+                        actionTitle: receipt.retry == nil ? nil : "Retry",
+                        action: receipt.retry,
+                        dismissLabel: "Dismiss",
+                        onDismiss: { model.responses.dismiss(receipt.id) },
+                        isStacked: true
+                    )
+                    .padding(.bottom, JarvisBottomStack.shared.height)
+                    .id(receipt.id)
+                    .onAppear { AccessibilityNotification.Announcement(receipt.text).post() }
+                    .task(id: receipt.id) {
+                        guard receipt.transient else { return }
+                        do { try await Task.sleep(for: JarvisInAppNoticeCenter.lifetime) } catch { return }
+                        model.responses.dismiss(receipt.id)
+                    }
+                } else {
+                    JarvisInAppNoticeHost(center: notices)
+                }
+            }
+            .jarvisPadding(.horizontal, .large)
+            .padding(.bottom, JarvisShellMetrics.navHeight)
+            .jarvisPadding(.bottom, .medium)
         }
         // The first frames after the static launch screen show the gate's own background, never a flash of Home.
         .overlay { launchCover }

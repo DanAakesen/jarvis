@@ -4,6 +4,50 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotificationActionUsesOnlyTheOccurrenceAndReportsTheWinningAnswer() async throws {
+        let id = UUID().uuidString
+        let info = ["reminderActionID": id, "proactiveItemID": UUID().uuidString, "ownerReminderID": UUID().uuidString]
+        func tap(_ decision: JarvisReminderAction.Decision) throws -> JarvisReminderAction {
+            try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+        }
+        let at = "2026-12-30T06:00:00.000Z"
+        let moved = ["status": "moved", "fireAt": at]
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(jsonResponse(status: 200, body: moved)),
+            .response(jsonResponse(status: 409, body: moved)),
+            .response(jsonResponse(status: 200, body: ["status": "already_done"])),
+            .response(jsonResponse(status: 409, body: ["status": "too_late"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved"])),
+            .failure(.network), .response(HTTPResponse(statusCode: 403)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.registerDeviceToken(String(repeating: "fa", count: 32), showActions: true,
+                                          timeZone: "Europe/Copenhagen", reminderActions: true)
+        let expected = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-30T06:00:00Z"))
+        let snooze = try await api.answerReminder(tap(.tomorrow))
+        let conflict = try await api.answerReminder(tap(.done))
+        let completed = try await api.answerReminder(tap(.inOneHour))
+        let late = try await api.answerReminder(tap(.tomorrow))
+        XCTAssertEqual(snooze, .moved(expected))
+        XCTAssertEqual(conflict, .moved(expected))
+        XCTAssertEqual(completed, .alreadyDone)
+        XCTAssertEqual(late, .tooLate)
+        do { _ = try await api.answerReminder(tap(.tomorrow)); XCTFail("Missing server time") }
+        catch JarvisApprovalsClientError.invalidResponse {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Offline") }
+        catch JarvisClientError.networkFailure {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Wrong account") }
+        catch JarvisClientError.notOwner {}
+        let requests = await transport.recordedRequests()
+        let registration = try JSONSerialization.jsonObject(with: XCTUnwrap(requests.first?.body)) as? [String: Any]
+        XCTAssertEqual(registration?["reminderActions"] as? Bool, true)
+        XCTAssertEqual(requests.count, 8, "No automatic retry of a write")
+        for (request, answer) in zip(requests.dropFirst(), ["tomorrow", "done", "in_one_hour"]) {
+            XCTAssertEqual(request.url.path, "/api/now/reminders/" + id)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)), ["decision": answer])
+        }
+    }
+
     func testXWatchReadsCanonicalSettingsAndSendsAnExpectedSnapshot() async throws {
         let serverWatch: [String: Any] = ["id": "fixture", "handle": "demo_account", "interest": "Release dates",
                                            "delivery": "push", "enabled": true]

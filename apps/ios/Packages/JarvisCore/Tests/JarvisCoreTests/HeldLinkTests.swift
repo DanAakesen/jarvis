@@ -114,6 +114,32 @@ final class HeldLinkTests: XCTestCase {
     private var proactive: JarvisGateItem {
         .notification(JarvisNotificationTarget(proactiveItemID: itemID)!)
     }
+
+    func testReminderOnlySurvivesItsOwnUnlockOnce() throws {
+        let identifier = JarvisReminderAction.Decision.done.identifier
+        let info = ["reminderActionID": UUID().uuidString, "proactiveItemID": itemID]
+        func tap(_ fields: [String: String], category: String = "jarvis.reminder") -> JarvisReminderAction? {
+            JarvisReminderAction(category: category, identifier: identifier, userInfo: fields)
+        }
+        XCTAssertNil(tap(["ownerReminderID": itemID, "proactiveItemID": itemID]))
+        XCTAssertNil(tap(info, category: "jarvis.proactive"))
+        XCTAssertNil(tap(info.merging(["calendarEventID": "meeting"]) { _, new in new }))
+        let item = JarvisGateItem.reminder(try XCTUnwrap(tap(info)))
+        var gate = JarvisHeldLink<JarvisGateItem>()
+        let start = Date()
+        XCTAssertEqual(gate.receive(item, access: .authenticating, now: start), .held)
+        XCTAssertEqual(gate.accessChanged(.open, now: start), .open(item))
+        XCTAssertEqual(gate.accessChanged(.open, now: start), .nothing)
+        for access in [JarvisLinkAccess.refused, .signedOut] {
+            XCTAssertEqual(gate.receive(item, access: .authenticating, now: start), .held)
+            XCTAssertEqual(gate.accessChanged(access, now: start), .dropped(item))
+            XCTAssertEqual(gate.accessChanged(.open, now: start), .nothing)
+        }
+        XCTAssertEqual(gate.receive(item, access: .authenticating, now: start), .held)
+        XCTAssertEqual(gate.movedToBackground(), .dropped(item))
+        XCTAssertEqual(gate.receive(item, access: .authenticating, now: start), .held)
+        XCTAssertEqual(gate.accessChanged(.open, now: start.addingTimeInterval(61)), .dropped(item))
+    }
     private var reply: JarvisGateItem {
         .notification(.reply(JarvisReplyNotificationTarget(sessionID: "41", messageID: "42")!))
     }

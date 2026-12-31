@@ -300,6 +300,10 @@ struct ContentView: View {
             }
         }
         .modifier(JarvisWriteReceiptRefresh(receipts: sessionDependencies.receipts, refresh: refreshShownPage))
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReminderAnswered)) { _ in
+            guard warmsUp else { return }
+            Task { await todayModel.refreshTasks(newerThan: Date()) }
+        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }

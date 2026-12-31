@@ -83,10 +83,22 @@ public final class JarvisApprovalsClient: Sendable {
         }
     }
 
+    public func answerReminder(_ action: JarvisReminderAction) async throws -> JarvisReminderOutcome {
+        let response = try await client.performAuthenticatedRequest(
+            method: .post,
+            path: ["now", "reminders", action.id],
+            body: try JSONEncoder().encode(["decision": action.decision.rawValue]),
+            idempotent: false,
+            additionalSuccessStatuses: [404, 409, 502, 503]
+        )
+        return try JarvisReminderOutcome(response: response, decision: action.decision)
+    }
+
     public func registerDeviceToken(
         _ token: String,
         showActions: Bool,
-        timeZone: String
+        timeZone: String,
+        reminderActions: Bool = false
     ) async throws {
         guard Self.validDeviceToken(token) else { throw JarvisApprovalsClientError.invalidResponse }
         let response = try await client.performAuthenticatedRequest(
@@ -95,7 +107,8 @@ public final class JarvisApprovalsClient: Sendable {
             body: try JSONEncoder().encode(DeviceTokenRegistration(
                 deviceToken: token.lowercased(),
                 showActions: showActions,
-                timeZone: timeZone
+                timeZone: timeZone,
+                reminderActions: reminderActions ? true : nil
             )),
             idempotent: true
         )
@@ -137,6 +150,7 @@ private struct DeviceTokenRegistration: Encodable {
     let deviceToken: String
     let showActions: Bool
     let timeZone: String
+    let reminderActions: Bool?
 }
 
 private struct DeviceTokenRemoval: Encodable {
