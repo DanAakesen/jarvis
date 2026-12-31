@@ -327,25 +327,33 @@ final class JarvisFactoryStore: ObservableObject {
         let generation = generation
         let reports = await overviewRepository(projectID, client)
         let required = FactoryReadPolicy.requirement(since: since, shown: feeds[projectID]?.overview)
+        var succeeded = false
         for await update in reports.updates(newerThan: required, onlyIfRequired: true) {
             guard !Task.isCancelled, generation == self.generation else { return }
             switch update {
             case .cached(let value, false), .fresh(let value):
-                if feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value) { reconcile(projectID) }
-            case .failed: feeds[projectID, default: FactoryProjectFeed()].checkFailed()
+                succeeded = feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
+                if succeeded { reconcile(projectID) }
+            case .failed: succeeded = false
             case .cached, .refreshing: break
             }
         }
-        guard showsBoard(projectID) || feeds[projectID]?.overview?.namesTests == false else { return }
-        let boards = await boardRepository(projectID, client)
-        for await update in boards.updates(newerThan: { _ in since }, onlyIfRequired: true) {
-            guard !Task.isCancelled, generation == self.generation else { return }
-            switch update {
-            case .cached(let value, false), .fresh(let value):
-                feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
-            case .failed, .cached, .refreshing: break
+        if showsBoard(projectID) || feeds[projectID]?.overview?.namesTests == false {
+            var boardRead = false
+            let boards = await boardRepository(projectID, client)
+            for await update in boards.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+                guard !Task.isCancelled, generation == self.generation else { return }
+                switch update {
+                case .cached(let value, false), .fresh(let value):
+                    boardRead = feeds[projectID, default: FactoryProjectFeed()].acceptChecked(value)
+                case .failed: boardRead = false
+                case .cached, .refreshing: break
+                }
             }
+            succeeded = succeeded && boardRead
         }
+        guard !Task.isCancelled, generation == self.generation else { return }
+        feeds[projectID, default: FactoryProjectFeed()].finishCheck(succeeded: succeeded)
     }
 
     /// `behind` checks a list already confirmed this visit, so one failure changes nothing shown.
@@ -355,17 +363,17 @@ final class JarvisFactoryStore: ObservableObject {
         let generation = generation
         defer { if generation == self.generation { list.end(read, completed: !Task.isCancelled) } }
         let repository = await projectsRepository(client)
-        for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+        for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in since }, onlyIfRequired: true) {
             guard !Task.isCancelled, generation == self.generation, list.owns(read) else { return }
             switch update {
-            case .cached(let value, let isStale):
-                list.received(current: !isStale)
+            case .cached(let value, _):
+                list.received(askedAt: askedAt)
                 listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
             case .fresh(let value):
-                list.received(current: true)
+                list.received(askedAt: askedAt)
                 listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
                 isOffline = false
-            case .failed: list.fail(behind: behind)
+            case .failed: list.fail(asked: since, behind: behind)
             case .refreshing: break
             }
         }

@@ -1869,10 +1869,11 @@ final class FactoryOverviewTests: XCTestCase {
     }
 
     func testAPullKeepsTheListAndAKnownListStaysWhileItIsChecked() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
         var list = FactoryListReads()
         let visit = try XCTUnwrap(list.begin(quiet: true))
         XCTAssertTrue(list.isLoading)
-        list.received(current: true)
+        list.received(askedAt: start)
         list.end(visit, completed: true)
 
         // The list may be empty: checking it shows nothing new.
@@ -1885,23 +1886,29 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertNil(list.begin(quiet: true))
         XCTAssertTrue(list.owns(pull))
         XCTAssertFalse(list.isLoading)
-        list.fail()
+        list.fail(asked: start.addingTimeInterval(30))
         list.end(pull, completed: true)
         XCTAssertTrue(list.failed)
 
+        // A list kept from before the failed pull does not undo it, and neither does a silent check failing.
         let later = try XCTUnwrap(list.begin(quiet: true, behind: true))
-        list.fail(behind: true)
+        list.received(askedAt: start.addingTimeInterval(10))
+        list.fail(asked: start.addingTimeInterval(60), behind: true)
         list.end(later, completed: true)
+        XCTAssertTrue(list.failed)
         let retry = try XCTUnwrap(list.begin(quiet: false))
         XCTAssertTrue(list.isLoading, "Retry after a failure says it is loading")
+        XCTAssertTrue(list.failed)
         list.end(retry, completed: false)
         XCTAssertTrue(list.isLoading, "A cancelled read answered nothing")
         XCTAssertNotNil(list.begin(quiet: true))
+        list.received(askedAt: start.addingTimeInterval(31))
+        XCTAssertFalse(list.failed, "A list asked for since the failure recovers")
 
         var unlisted = FactoryListReads()
         unlisted.kept()
         let lookup = try XCTUnwrap(unlisted.begin(quiet: true, missing: true))
-        unlisted.received(current: false)
+        unlisted.received(askedAt: start)
         XCTAssertTrue(unlisted.isLoading, "An older list does not say the project is unavailable")
         unlisted.end(lookup, completed: true)
         XCTAssertFalse(unlisted.isLoading)
@@ -1910,19 +1917,21 @@ final class FactoryOverviewTests: XCTestCase {
     func testAReadBesideTheFeedConfirmsItsCopyAndNeverHidesAFailedPull() throws {
         let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
         var feed = FactoryProjectFeed()
-        feed.checkFailed()
+        feed.finishCheck(succeeded: false)
         XCTAssertEqual(feed.state, .unavailable, "Nothing to show is said, not loading forever")
         XCTAssertTrue(feed.acceptChecked(value))
+        feed.finishCheck(succeeded: true)
         XCTAssertEqual(feed.state, .current)
         XCTAssertTrue(feed.hasConfirmed)
         XCTAssertNil(feed.beginRead(), "It owes nothing")
-        feed.checkFailed()
+        feed.finishCheck(succeeded: false)
         XCTAssertEqual(feed.state, .current)
 
         feed.require(since: Date())
         _ = feed.beginRead()
         feed.finishRead(succeeded: false)
         XCTAssertTrue(feed.acceptChecked(value))
+        feed.finishCheck(succeeded: true)
         XCTAssertEqual(feed.state, .lastAvailable)
     }
 
@@ -1969,6 +1978,14 @@ final class FactoryOverviewTests: XCTestCase {
         _ = feed.beginRead()
         feed.finishRead(succeeded: false)
         XCTAssertEqual(feed.state, .lastAvailable, "A board that never came is not loading forever")
+        // The delayed check brings the report but not the board: Retry stays until the board itself arrives.
+        XCTAssertTrue(feed.acceptChecked(value))
+        feed.finishCheck(succeeded: false)
+        XCTAssertEqual(feed.state, .lastAvailable)
+        XCTAssertNil(feed.board)
+        XCTAssertTrue(feed.acceptChecked(try board()))
+        feed.finishCheck(succeeded: true)
+        XCTAssertEqual(feed.state, .current)
         feed.hideBoard()
         XCTAssertEqual(feed.state, .current, "One failed background read changes nothing")
 

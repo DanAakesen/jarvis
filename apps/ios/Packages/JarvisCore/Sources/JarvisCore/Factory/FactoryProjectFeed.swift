@@ -124,13 +124,12 @@ public struct FactoryProjectFeed: Equatable, Sendable {
         return true
     }
 
-    /// A copy from a read made beside the page's own, for what a visit kept: it confirms what it brings and leaves the
-    /// running or owed read alone.
+    /// A copy from a read made beside the page's own, for what a visit kept: it is taken in and leaves the running or
+    /// owed read alone. False when it is older than the one shown.
     @discardableResult
     public mutating func acceptChecked(_ value: FactoryOverview) -> Bool {
         guard !Self.isOlder(value.generatedAt, than: overview?.generatedAt) else { return false }
         overview = value.keepingFeedback(of: overview)
-        confirmChecked()
         return true
     }
 
@@ -138,16 +137,17 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     public mutating func acceptChecked(_ value: FactoryBoard) -> Bool {
         guard !Self.isOlder(value.fetchedAt, than: board?.fetchedAt) else { return false }
         board = value
-        confirmChecked()
         return true
     }
 
-    /// Such a read failing says something only where there is nothing to show.
-    public mutating func checkFailed() {
-        if overview == nil && board == nil { failures += 1 }
-    }
-
-    private mutating func confirmChecked() {
+    /// Settles such a read once every part it needed has answered or failed; `succeeded` only when all answered. A
+    /// part still missing keeps the failure, and so Retry, until it arrives.
+    public mutating func finishCheck(succeeded: Bool) {
+        if (report == nil && board == nil) || (wantsBoard && board == nil) {
+            if !succeeded { failures = max(failures, 1) }
+            return
+        }
+        guard succeeded else { return }
         hasRead = true
         if !isOwed { failures = 0 }
     }

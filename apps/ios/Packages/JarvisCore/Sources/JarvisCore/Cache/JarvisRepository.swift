@@ -330,14 +330,14 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         updates(force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: nil)
     }
 
-    /// `updates(force:)` with the moment the request behind each value began, so a screen can say how old it is. A
-    /// slow answer or a saved copy is never dated by its arrival.
+    /// `updates` with the moment the request behind each value began, so a screen can say how old it is. A slow
+    /// answer or a saved copy is never dated by its arrival.
     public func datedUpdates(
-        force: Bool = false
+        force: Bool = false, newerThan: Requirement? = nil, onlyIfRequired: Bool = false
     ) -> AsyncStream<(update: JarvisRepositoryUpdate<Value>, askedAt: Date?)> {
         AsyncStream { continuation in
             let task = Task {
-                await run(force: force, newerThan: nil, onlyIfRequired: false, superseded: nil) {
+                await run(force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: nil) {
                     continuation.yield(($0, $1))
                 }
                 continuation.finish()
