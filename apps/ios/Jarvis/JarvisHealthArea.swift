@@ -615,6 +615,8 @@ struct JarvisHealthArea: View {
     @MainActor
     private func loadPendingTraining(flush: Bool) async {
         guard let gymModel else { return }
+        // Shown before the flush, which may wait for a send that another read started.
+        if flush { pendingTraining = await gymModel.pendingTraining() }
         if flush, await gymModel.flushTrainingOutbox() > 0 {
             await JarvisAppCache.invalidateAll(.health)
             // This runs beside the session load, which may have read before the send finished.

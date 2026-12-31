@@ -149,8 +149,8 @@ public actor JarvisTrainingOutbox {
     private var items: [JarvisPendingTraining]
     private var inFlight: Set<UUID> = []
     private var flushing: CancelFlag?
-    private var afterFlush: [CheckedContinuation<Void, Never>] = []
-    /// Saves by a flush whose caller left, counted again for the next one so that its caller reads the figures.
+    private(set) var afterFlush: [CheckedContinuation<Void, Never>] = []
+    /// Saves not yet read: their flush's caller had left, or did not read the count while another waited for it.
     private var unreported = 0
 
     public init(
@@ -192,13 +192,19 @@ public actor JarvisTrainingOutbox {
     }
 
     /// Sends the waiting entries one after another, oldest first, and stops at the first one that cannot be sent
-    /// because the connection is down. Returns how many were saved.
+    /// because the connection is down. Returns how many were saved. A caller that acts on that count waits for a
+    /// flush under way and reads what it saved. One that does not passes false, and does not wait for it.
     @discardableResult
-    public func flush() async -> Int {
+    public func flush(readsCount: Bool = true) async -> Int {
         // The flush under way covers this one, unless its caller has left: then wait for it and take over the rest.
         while let running = flushing {
-            guard running.isSet else { return 0 }
+            guard readsCount || running.isSet else { return 0 }
             await withCheckedContinuation { afterFlush.append($0) }
+            if !running.isSet {
+                guard !Task.isCancelled else { return 0 }
+                defer { unreported = 0 }
+                return unreported
+            }
         }
         guard !Task.isCancelled else { return 0 }
         let cancelled = CancelFlag()
@@ -209,14 +215,19 @@ public actor JarvisTrainingOutbox {
             afterFlush = []
         }
         return await withTaskCancellationHandler {
-            var saved = unreported
+            var saved = 0
             for id in items.filter({ !$0.isRejected }).map(\.id) {
                 let result = await attempt(id)
                 if result == .saved { saved += 1 }
                 if result == .notSent(rejected: false) { break }
             }
-            unreported = Task.isCancelled ? saved : 0
-            return saved
+            let total = unreported + saved
+            if readsCount, !Task.isCancelled {
+                unreported = 0
+            } else if Task.isCancelled || !afterFlush.isEmpty {
+                unreported = total
+            }
+            return total
         } onCancel: {
             cancelled.set()
         }

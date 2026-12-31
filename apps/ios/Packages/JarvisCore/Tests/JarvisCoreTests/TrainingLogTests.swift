@@ -443,9 +443,12 @@ final class TrainingLogTests: XCTestCase {
     private actor HeldSender: JarvisTrainingSending {
         private(set) var sent: [UUID] = []
         private(set) var cutOff = false
+        private let failure: JarvisClientError?
         private var holds = true
         private var held: [CheckedContinuation<Void, Never>] = []
         private var arrivals: [CheckedContinuation<Void, Never>] = []
+
+        init(failing failure: JarvisClientError? = nil) { self.failure = failure }
 
         func deliver(_ entry: JarvisPendingTraining) async throws {
             sent.append(entry.id)
@@ -456,6 +459,7 @@ final class TrainingLogTests: XCTestCase {
                 cutOff = true
                 throw CancellationError()
             }
+            if let failure { throw failure }
         }
 
         func started() async {
@@ -488,7 +492,7 @@ final class TrainingLogTests: XCTestCase {
 
         let page = Task { await outbox.flush() }
         await sender.started()
-        let overlapping = await outbox.flush()
+        let overlapping = await outbox.flush(readsCount: false)
         XCTAssertEqual(overlapping, 0, "covered by the flush under way")
         page.cancel()
         await sender.release()
@@ -603,6 +607,59 @@ final class TrainingLogTests: XCTestCase {
         sent = await sender.sent
         XCTAssertEqual(sent, [a])
         XCTAssertEqual(storage.load().map(\.id), [b])
+    }
+
+    /// Health flushes while the workouts read is already sending, as after a return to the app.
+    func testAFlushThatReadsTheCountWaitsForTheSendUnderWayAndSendsNothingAgain() async {
+        for failure in [nil, JarvisClientError.networkFailure] {
+            let a = JarvisPendingTraining(payload: lift)
+            let sender = HeldSender(failing: failure)
+            let outbox = JarvisTrainingOutbox(sender: sender, storage: JarvisMemoryTrainingStorage([a]))
+            let workouts = Task { await outbox.flush(readsCount: false) }
+            await sender.started()
+            let health = Task { (saved: await outbox.flush(), shown: await outbox.entries.map(\.id)) }
+            await waitsBehind(outbox)
+            await sender.release()
+
+            let read = await health.value
+            _ = await workouts.value
+            XCTAssertEqual(read.saved, failure == nil ? 1 : 0)
+            XCTAssertEqual(read.shown, failure == nil ? [] : [a.id])
+            let sent = await sender.sent
+            XCTAssertEqual(sent, [a.id])
+        }
+    }
+
+    func testACountNobodyReadStaysForTheNextFlushThatReadsIt() async {
+        let sender = HeldSender()
+        let outbox = JarvisTrainingOutbox(
+            sender: sender, storage: JarvisMemoryTrainingStorage([JarvisPendingTraining(payload: lift)])
+        )
+        let workouts = Task { await outbox.flush(readsCount: false) }
+        await sender.started()
+        let page = Task { await outbox.flush() }
+        await waitsBehind(outbox)
+        page.cancel()
+        await sender.release()
+        _ = await workouts.value
+        let left = await page.value
+        XCTAssertEqual(left, 0)
+
+        await outbox.flush(readsCount: false)
+        let next = await outbox.flush()
+        XCTAssertEqual(next, 1)
+        let later = await outbox.flush()
+        XCTAssertEqual(later, 0)
+    }
+
+    /// Returns once a flush is waiting for the one under way, and fails rather than hangs if none does.
+    private func waitsBehind(_ outbox: JarvisTrainingOutbox) async {
+        let limit = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < limit {
+            if await !outbox.afterFlush.isEmpty { return }
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+        XCTFail("no flush is waiting")
     }
 
     func testSavedEntriesSurviveANewOutbox() async {

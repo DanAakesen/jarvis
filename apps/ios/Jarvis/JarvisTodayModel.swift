@@ -468,7 +468,7 @@ final class JarvisTodayModel: ObservableObject {
     }
 
     private func loadWorkouts() async {
-        await trainingOutbox?.flush()
+        await trainingOutbox?.flush(readsCount: false)
         let today = timeCalendar.startOfDay(for: now)
         let since = timeCalendar.date(byAdding: .day, value: -29, to: today) ?? today
         let result = await fetch { try await self.dependencies.gym.entries(since: since) }
