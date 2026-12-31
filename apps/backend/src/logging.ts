@@ -71,7 +71,8 @@ const failureEvents = new Set([
   'factory.board_webhook_update_failed', 'factory.issue_backfill_failed', 'factory.issue_create_failed',
   'factory.issue_executor_handoff_failed', 'factory.release_data_read_failed', 'factory.release_graph_read_failed',
   'factory.task_submission_claim_failed', 'factory.linked_task_create_failed', 'factory.task_submission_result_failed',
-  'factory.release_project_lookup_failed', 'folio.delete_failed', 'folio.open_failed',
+  'factory.release_project_lookup_failed', 'factory.release_timeline_unavailable', 'factory.release_capture_failed',
+  'factory.release_evidence_unavailable', 'folio.delete_failed', 'folio.open_failed',
   'folio.job_result_open_failed', 'folio.search_failed',
   'activitykit.push_not_accepted', 'activitykit.push_unavailable', 'activitykit.snapshot_unavailable',
   'activitykit.push_retry_exhausted', 'activitykit.registration_unavailable',
@@ -1326,6 +1327,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     }
     if (input.msg === 'request.failed' && typeof input.route === 'string' &&
         /^\/[\w/:-]{0,100}$/u.test(input.route)) fields.route = input.route;
+    if (input.msg === 'factory.release_evidence_unavailable' && (input.stage === 'jobs' || input.stage === 'contents')) {
+      fields.stage = input.stage;
+    }
     return fields;
   }
   const fields: Record<string, unknown> = {};

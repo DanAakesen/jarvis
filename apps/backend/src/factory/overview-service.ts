@@ -14,10 +14,12 @@ import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
   buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs, withoutTestMarkers,
-  type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewInput, type RefsDisplay,
-  type RefsPull,
+  type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewBuild, type OverviewInput,
+  type RefsDisplay, type RefsPull,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
+import type { ReleaseCapture } from './release-capture.js';
+import type { IncomingObservation } from './release-timeline.js';
 import type { ReleaseViewRecords, ReleaseViewStore } from './release-view.js';
 import type { TaskRecord, TaskStore } from './task-store.js';
 import {
@@ -74,6 +76,8 @@ export interface FactoryOverviewDeps {
    * reacts to its own announcement.
    */
   readonly announce: (projectId: string, changed: boolean) => void;
+  /** Told of every completed reading, so release history can record it without anyone opening a page. */
+  readonly observe?: (project: Project, observation: IncomingObservation) => void;
   readonly answerWithinMs?: number;
   /** Shared with Chat/Voice work status; a private one when omitted. */
   readonly confirmed?: DeliveryEvidence | undefined;
@@ -117,6 +121,10 @@ interface Built {
   /** See `OverviewBuild.byDevice`. */
   readonly byDevice: FactoryOverview;
   readonly basis: ReadonlyMap<number, TestBasis>;
+  /** The Overview's groups over every item, when it was read and whether all of it was confirmed. */
+  readonly members: OverviewBuild['members'];
+  readonly observedAt: number;
+  readonly complete: boolean;
   /** The generation its reads began at. */
   readonly generation: number;
   /** GitHub could not be read, so this is an earlier answer. */
@@ -210,6 +218,12 @@ export interface FactoryOverviewService {
    */
   edited(project: Project, issue: number, basis: TestBasis): Promise<boolean>;
   invalidate(projectId: string): void;
+  /** The same groups as `get`, over every item; null while the first reading is still running. */
+  classification(project: Project): Promise<{
+    readonly members: OverviewBuild['members']; readonly observedAt: number; readonly complete: boolean; readonly stale: boolean;
+  } | null>;
+  /** Reads now, from reads that begin after this call. */
+  refresh(project: Project): Promise<void>;
   /** Dan changed something here: the next answer waits for reads that begin now. */
   acted(): void;
   reconcile(): Promise<void>;
@@ -450,7 +464,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
    * deployment is known to be running or failed. Reads nothing; the snapshot's own overview is returned when nothing differs.
    */
   async function retold(
-    project: Project, { overview, detailed, byDevice, basis, generation, input, weighed }: Snapshot,
+    project: Project, { overview, detailed, byDevice, basis, members, observedAt, complete: whole, generation, input, weighed }: Snapshot,
   ): Promise<Built> {
     // A pull request the snapshot saw open may have merged since.
     const merged = (card: BoardCard) =>
@@ -475,10 +489,11 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const evaluatedAt = deps.now();
     const actions = new Map([...input.actions, ...confirmed.actions(project.repo, evaluatedAt, true, input.now)]);
     const again = buildFactoryOverview({ ...input, board, evidence, actions, evaluatedAt });
-    const same = JSON.stringify([again.overview, again.byDevice]) === JSON.stringify([overview, byDevice]) &&
+    const same = JSON.stringify([again.overview, again.byDevice, again.members]) === JSON.stringify([overview, byDevice, members]) &&
       JSON.stringify(again.detailed) === JSON.stringify(detailed);
-    return same ? { overview, detailed, byDevice, basis, generation } : {
+    return same ? { overview, detailed, byDevice, basis, members, observedAt, complete: whole, generation } : {
       overview: again.overview, detailed: again.detailed, byDevice: again.byDevice, generation,
+      members: again.members, observedAt, complete: whole,
       basis: new Map([...basis].map(([number, read]) =>
         [number, { ...read, legacyRevision: again.legacyRevisions.get(number) ?? null }])),
     };
@@ -739,6 +754,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const board = createFactoryBoard(project.id, project.repo, source, tasks, records.pullRequests, now);
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
+      const opened = new Map(source.issues.flatMap((issue) => issue.openedAt ? [[issue.number, issue.openedAt] as const] : []));
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
       const verdicts = await readVerdicts(project);
@@ -783,7 +799,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       let unrefreshed: ReadonlySet<string> = new Set();
       const assemble = () => {
         const input: OverviewInput = {
-          board, milestones, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
+          board, milestones, opened, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
           deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
           reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift), verdicts: setAside ? verdicts : null, display,
         };
@@ -837,8 +853,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         }];
       }));
       if (reason === 'reconcile') state.reconciledAt = now;
+      const observedAt = deps.now();
+      // What the release history needs to trust: the groups do not depend on test notes or pull request descriptions.
+      const complete = !evidenceIncomplete && !lookupsIncomplete && verdicts !== null && setAside;
       state.snapshot = {
-        overview, detailed, byDevice, basis, input, weighed, builtAt: deps.now(), generation, changes,
+        overview, detailed, byDevice, basis, members: built.members, observedAt, complete,
+        input, weighed, builtAt: observedAt, generation, changes,
         incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || unclassified.size > 0 || verdicts === null || !setAside,
         boardSignature: signature,
       };
@@ -858,7 +878,9 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         projectId: project.id, reason, items: overview.counts.total, needsDan: overview.counts.needsDan,
         stale: overview.stale, drift: overview.drift.length, durationMs: Math.max(0, deps.now() - startedAt),
       }, 'factory.overview_built');
-      return { overview, detailed, byDevice, basis, generation, news };
+      // Only what was read now is recorded: a failed read below keeps the old answer and tells no one.
+      deps.observe?.(project, { startedAt, observedAt, complete, members: built.members });
+      return { overview, detailed, byDevice, basis, members: built.members, observedAt, complete, generation, news };
     } catch (error) {
       state.events += events;
       state.failing = true;
@@ -1074,6 +1096,20 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     invalidate(projectId) {
       expire(projectId).changes += 1;
     },
+    async classification(project) {
+      const reading = current(project);
+      // The first reading after a start can take long, so the page says "pending" rather than wait for it.
+      const built = stateOf(project.id).snapshot ? await reading : await within(reading, deps.answerWithinMs ?? answerWithinMs);
+      if (!built) {
+        reading.catch(() => undefined);
+        return null;
+      }
+      return { members: built.members, observedAt: built.observedAt, complete: built.complete, stale: built.overview.stale };
+    },
+    async refresh(project) {
+      expire(project.id);
+      await freshest(project);
+    },
     acted() {
       for (const projectId of states.keys()) {
         const state = expire(projectId);
@@ -1106,7 +1142,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
  * accessor, which answers null until everything it reads is available.
  */
 export function registerFactoryOverview(
-  app: FastifyInstance, reconcileMs = overviewReconcileMs,
+  app: FastifyInstance, reconcileMs = overviewReconcileMs, capture?: ReleaseCapture,
 ): () => FactoryOverviewService | null {
   let service: FactoryOverviewService | null = null;
   let announcing = false;
@@ -1139,11 +1175,15 @@ export function registerFactoryOverview(
           announcing = false;
         }
       },
+      ...(capture ? { observe: capture.observed } : {}),
       log: app.log,
     });
     service = created;
     stopListening = nowEventHub.subscribe((event) => {
-      if (event.type === 'board' && !announcing) created.invalidate(event.projectId);
+      if (event.type === 'board' && !announcing) {
+        created.invalidate(event.projectId);
+        capture?.boardChanged(event.projectId, (project) => created.refresh(project));
+      }
     });
     timer = setInterval(() => {
       if (!app.isStopping) void created.reconcile().catch(() => undefined);

@@ -85,7 +85,7 @@ function mergedTask(number: number, pull: number): TaskRecord {
 
 function harness(
   answerWithinMs?: number, timeline?: FactoryOverviewDeps['timeline'],
-  readPullFiles?: FactoryOverviewDeps['reader']['readPullFiles'],
+  readPullFiles?: FactoryOverviewDeps['reader']['readPullFiles'], observe?: FactoryOverviewDeps['observe'],
 ) {
   let now = start;
   const world = {
@@ -137,6 +137,7 @@ function harness(
     announce,
     ...(answerWithinMs === undefined ? {} : { answerWithinMs }),
     ...(timeline ? { timeline } : {}),
+    ...(observe ? { observe } : {}),
   });
   return {
     service, world, read, issuePullRequests, readPullRequest, latestDeployment, readDeployNeed, announce,
@@ -155,6 +156,22 @@ function harness(
 const settle = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 describe('Factory overview service', () => {
+  it('records each completed reading for release history and classifies the same items', async () => {
+    const observed = vi.fn();
+    const h = harness(undefined, undefined, undefined, observed);
+    h.world.issues = [issue(1), issue(2, { labels: ['CopilotLocal'] })];
+    const overview = await h.service.get(project);
+    const read = (await h.service.classification(project))!;
+    expect(read.members.map((member) => [member.number, member.group]).sort())
+      .toEqual(overview.items.map((item) => [item.issue.number, item.tone]).sort());
+    expect(observed).toHaveBeenCalledWith(project, expect.objectContaining({ complete: true, members: read.members }));
+    await h.service.refresh(project);
+    h.world.readFails = true;
+    // A failed read keeps the last answer and records nothing.
+    await h.service.refresh(project);
+    expect(observed).toHaveBeenCalledTimes(2);
+  });
+
   it('serves one build to concurrent requests and keeps it for a minute', async () => {
     const h = harness();
     const [first, second] = await Promise.all([h.service.get(project), h.service.get(project)]);

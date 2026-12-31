@@ -20,6 +20,7 @@ import { createSettingsStore } from './database/settings-store.js';
 import { createProfileReflectionCursorStore } from './database/profile-reflection-store.js';
 import { createProjectStore } from './database/project-store.js';
 import { createReleaseViewStore } from './database/release-view-store.js';
+import { createReleaseTimelineStore } from './database/release-timeline-store.js';
 import { createConversationStore } from './database/conversation-store.js';
 import { createRuntimeSessionStore } from './database/runtime-session-store.js';
 import { createManagedTargetReader } from './core/managed-target-reader.js';
@@ -1182,6 +1183,7 @@ try {
     : undefined;
   const webhookDeliveryStore = database ? createWebhookDeliveryStore(database.pool, alertNotifier) : null;
   const releaseViewStore = database ? createReleaseViewStore(database.pool) : undefined;
+  const releaseTimelineStore = database ? createReleaseTimelineStore(database.pool) : undefined;
   const testVerdictStore = database ? createTestVerdictStore(database.pool) : undefined;
   const releaseGraphReader = githubAppTokenIssuer
     ? createGitHubReleaseGraphReader(githubAppTokenIssuer)
@@ -2209,6 +2211,7 @@ try {
     ...(browserAgent ? { browserAgent } : {}),
     ...(database ? { databaseStatus: () => database.isWaking() } : {}),
     ...(releaseViewStore ? { releaseViewStore } : {}),
+    ...(releaseTimelineStore ? { releaseTimelineStore } : {}),
     ...(testVerdictStore ? { testVerdictStore } : {}),
     ...(releaseGraphReader ? { releaseGraphReader } : {}),
     ...(database && taskStore && settingsStore && nowFeedStore ? {

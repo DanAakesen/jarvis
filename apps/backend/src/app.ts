@@ -36,6 +36,8 @@ import { DeliveryEvidence } from './factory/delivery-evidence.js';
 import type { GitHubAppTokenIssuer, GitHubRepositoryCatalog } from './github-app.js';
 import type { ProjectStore } from './factory/projects.js';
 import { createReleaseHistory, type ReleaseGraphReader, type ReleaseHistory, type ReleaseViewStore } from './factory/release-view.js';
+import type { ReleaseTimelineStore } from './factory/release-timeline.js';
+import type { ReleaseEvidenceReader } from './github/release-evidence.js';
 import type { TestVerdictStore } from './factory/test-verdict-store.js';
 import type { RepositoryCreator } from './factory/new-project.js';
 import { registerModules, type BackendModule } from './modules.js';
@@ -137,6 +139,9 @@ export interface BuildAppOptions {
   readonly projectStore?: ProjectStore;
   readonly projectPolicyChanged?: (projectId: string) => Promise<void>;
   readonly releaseViewStore?: ReleaseViewStore;
+  readonly releaseTimelineStore?: ReleaseTimelineStore;
+  /** Replaces the GitHub reader of release jobs and changes; the app's GitHub App tokens are used otherwise. */
+  readonly releaseEvidenceReader?: ReleaseEvidenceReader;
   readonly testVerdictStore?: TestVerdictStore;
   readonly releaseGraphReader?: ReleaseGraphReader;
   readonly projectRepositoryCreator?: RepositoryCreator;
@@ -231,6 +236,8 @@ declare module 'fastify' {
     projectStore: ProjectStore | null;
     projectPolicyChanged: (projectId: string) => Promise<void>;
     releaseViewStore: ReleaseViewStore | null;
+    releaseTimelineStore: ReleaseTimelineStore | null;
+    releaseEvidenceReader: ReleaseEvidenceReader | null;
     testVerdictStore: TestVerdictStore | null;
     releaseHistory: ReleaseHistory | null;
     projectRepositoryCreator: RepositoryCreator | null;
@@ -423,6 +430,8 @@ export function buildApp(config: BackendConfig, logger: Logger = createLogger(co
   app.decorate('projectStore', options.projectStore ?? null);
   app.decorate('projectPolicyChanged', options.projectPolicyChanged ?? (async () => {}));
   app.decorate('releaseViewStore', options.releaseViewStore ?? null);
+  app.decorate('releaseTimelineStore', options.releaseTimelineStore ?? null);
+  app.decorate('releaseEvidenceReader', options.releaseEvidenceReader ?? null);
   app.decorate('testVerdictStore', options.testVerdictStore ?? null);
   app.decorate('releaseHistory', options.releaseGraphReader ? createReleaseHistory(options.releaseGraphReader) : null);
   app.decorate('projectRepositoryCreator', options.projectRepositoryCreator ?? null);

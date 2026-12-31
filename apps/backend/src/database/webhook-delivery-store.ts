@@ -3,6 +3,8 @@ import sql from 'mssql';
 import type { AlertNotifier, ActivityAlert } from '../alerts.js';
 import { deploymentFailureTitle, notifyAlert } from '../alerts.js';
 import { insertActivityAlert } from './alert-store.js';
+import { recordReleasePoint } from './release-timeline-store.js';
+import { releasePointOf } from '../factory/release-capture.js';
 import type { WebhookDeliveryStore } from '../github/webhook-delivery.js';
 import type { GithubWebhookMapping } from '../github/webhook-mapping.js';
 
@@ -20,6 +22,10 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
   // Nothing to store for these: onMapping starts a task or queues a proactive event from them.
   if (mapping.kind === 'issue_labeled' || mapping.kind === 'issue' || mapping.kind === 'issue_comment' ||
       mapping.kind === 'release') return undefined;
+
+  // Written with the webhook so a release is kept even when nothing is open and nothing else succeeds.
+  const release = releasePointOf(mapping);
+  if (release) await recordReleasePoint(transaction, mapping.repository, release, new Date());
 
   if (mapping.kind === 'pull_request') {
     request

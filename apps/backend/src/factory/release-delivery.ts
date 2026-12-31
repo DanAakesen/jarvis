@@ -14,9 +14,9 @@ export interface ReleaseSummary extends ReleaseRecord {
 
 // "Deploy" and "Runner deploy" are this repository's production deployments. Any other deploy-named workflow,
 // such as a preview or staging one, is reported but proves nothing about production.
-const productionWorkflows = new Set(['deploy', '.github/workflows/deploy.yml', 'runner deploy', '.github/workflows/runner-deploy.yml']);
+export const productionWorkflows = new Set(['deploy', '.github/workflows/deploy.yml', 'runner deploy', '.github/workflows/runner-deploy.yml']);
 const otherDeployWorkflow = /^deploy\b|^\.github\/workflows\/deploy/iu;
-const testFlightUpload = /^Upload TestFlight build (\d{1,9})$/iu;
+export const testFlightUpload = /^Upload TestFlight build (\d{1,9})$/iu;
 // Its receipt-only check records the current main commit, not the build's source, so only an upload run proves anything.
 const testFlightEnvironment = 'ios-testflight';
 /** The backend deploy and production records; a runner deploy never makes a release the current one. */
