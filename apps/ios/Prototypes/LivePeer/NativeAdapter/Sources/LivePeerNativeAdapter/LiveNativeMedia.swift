@@ -152,13 +152,7 @@ public final class LiveNativeMedia: LiveMedia {
     private var cameraSource: RTCVideoSource?
     private var cameraTrack: RTCVideoTrack?
     private var cameraCapturer: RTCCameraVideoCapturer?
-    private var cameraFrames: LiveCameraFrames?
-    // The device that is sending, once its capture has started.
-    private var cameraDevice: AVCaptureDevice?
-    // Which camera Dan has and his zoom on it, kept for a restart in this call.
-    private var cameraSelection: CameraSelection<AVCaptureDevice.Position>
-    private var cameraRun = 0
-    private var cameraInterruptions: [any NSObjectProtocol] = []
+    private var cameraPosition: AVCaptureDevice.Position
     private var previews: [RTCMTLVideoView] = []
     // The views hold their delegate weakly.
     private var previewSizes: [ObjectIdentifier: LivePreviewSize] = [:]
@@ -187,7 +181,7 @@ public final class LiveNativeMedia: LiveMedia {
         onEvent: @escaping @MainActor (LiveNativeEvent) -> Void
     ) {
         self.configuration = configuration
-        self.cameraSelection = CameraSelection(side: configuration.cameraPosition)
+        self.cameraPosition = configuration.cameraPosition
         self.handoff = handoff
         self.screenFeed = screenFeed
         self.onEvent = onEvent
@@ -446,56 +440,23 @@ public final class LiveNativeMedia: LiveMedia {
 
     private func startCamera(_ factory: RTCPeerConnectionFactory, _ sender: RTCRtpSender) {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-              let choice = Self.cameraChoice(
-                  position: cameraSelection.target.side, framesPerSecond: configuration.cameraFramesPerSecond)
+              let choice = Self.cameraChoice(position: cameraPosition, framesPerSecond: configuration.cameraFramesPerSecond)
         else { return deliver(.captureFailed(.camera)) }
         let source = cameraSource ?? factory.videoSource()
         cameraSource = source
         let track = cameraTrack ?? factory.videoTrack(with: source, trackId: "live-camera")
         if cameraTrack == nil { previews.forEach { track.add($0) } }
         cameraTrack = track
-        let frames = LiveCameraFrames(source: source) { [weak self] in
-            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.applyCameraZoom() } }
-        }
-        let capturer = RTCCameraVideoCapturer(delegate: frames)
-        cameraFrames = frames
+        let capturer = RTCCameraVideoCapturer(delegate: source)
         cameraCapturer = capturer
-        // Jarvis Camera can reframe the shared device while this capture is paused, so nothing goes until the call's zoom
-        // is applied again. The hold runs on the posting thread, ahead of any frame.
-        let center = NotificationCenter.default
-        cameraInterruptions = [
-            center.addObserver(
-                forName: AVCaptureSession.wasInterruptedNotification, object: capturer.captureSession, queue: nil
-            ) { [weak frames] _ in frames?.hold() },
-            center.addObserver(
-                forName: AVCaptureSession.interruptionEndedNotification, object: capturer.captureSession, queue: .main
-            ) { [weak self] _ in MainActor.assumeIsolated { self?.applyCameraZoom() } },
-        ]
         sender.track = track
         run(capturer, choice)
     }
 
     private func run(_ capturer: RTCCameraVideoCapturer, _ choice: CameraChoice) {
-        cameraRun += 1
-        let run = cameraRun
-        cameraDevice = nil
-        cameraFrames?.reset()
-        startCapture(capturer, choice) { [weak self] failed in
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated { self?.cameraStarted(capturer, choice, run: run, failed: failed) }
-            }
+        startCapture(capturer, choice) { [weak self] in
+            DispatchQueue.main.async { [weak self] in MainActor.assumeIsolated { self?.cameraFailed(capturer) } }
         }
-    }
-
-    private func cameraStarted(_ capturer: RTCCameraVideoCapturer, _ choice: CameraChoice, run: Int, failed: Bool) {
-        guard !closed, cameraCapturer === capturer, run == cameraRun else { return }
-        // The library reports a start even when its session did not take the new input, and the old one would go on.
-        let input = capturer.captureSession.inputs.first as? AVCaptureDeviceInput
-        guard !failed, input?.device.uniqueID == choice.device.uniqueID else { return cameraFailed(capturer) }
-        cameraDevice = choice.device
-        cameraSelection.started()
-        CameraDevice.resetFocus(choice.device)
-        applyCameraZoom()
     }
 
     private func cameraFailed(_ capturer: RTCCameraVideoCapturer) {
@@ -506,14 +467,8 @@ public final class LiveNativeMedia: LiveMedia {
     }
 
     private func stopCamera() {
-        // A switch that never ran leaves the side and zoom as they were.
-        cameraSelection.failed()
-        cameraInterruptions.forEach { NotificationCenter.default.removeObserver($0) }
-        cameraInterruptions = []
         cameraCapturer?.stopCapture()
         cameraCapturer = nil
-        cameraFrames = nil
-        cameraDevice = nil
     }
 
     public var canFlipCamera: Bool {
@@ -521,46 +476,14 @@ public final class LiveNativeMedia: LiveMedia {
         return positions.contains(.front) && positions.contains(.back)
     }
 
-    /// Moves the running capturer to the other camera at 1×: the same track keeps sending and no second capture starts.
+    /// Moves the running capturer to the other camera: the same track keeps sending and no second capture starts.
     public func flipCamera() {
         guard !closed, let capturer = cameraCapturer else { return }
-        let position: AVCaptureDevice.Position = cameraSelection.target.side == .back ? .front : .back
+        let position: AVCaptureDevice.Position = cameraPosition == .back ? .front : .back
         guard let choice = Self.cameraChoice(position: position, framesPerSecond: configuration.cameraFramesPerSecond)
         else { return }
-        cameraSelection.switching(to: position)
+        cameraPosition = position
         run(capturer, choice)
-    }
-
-    /// The zoom choices of the camera that is sending and what it frames, read from the device itself.
-    public var cameraFraming: CameraFraming? {
-        cameraDevice.map { CameraDevice.framing(of: $0, requested: cameraSelection.running.zoom) }
-    }
-
-    /// Changes what is sent without restarting the capture. Frames are held until the camera has taken it, and what the
-    /// sending camera can frame never rewrites a tapped choice.
-    public func setCameraZoom(_ choice: CameraZoomChoice) {
-        guard !closed, let cameraDevice, let cameraFrames,
-              let zoom = choice.zoom(in: cameraDevice.zoomRange, held: cameraFrames.isHeld)
-        else { return }
-        cameraSelection.choose(zoom: zoom)
-        applyCameraZoom()
-    }
-
-    private func applyCameraZoom() {
-        guard let cameraDevice, let cameraFrames, let session = cameraCapturer?.captureSession else { return }
-        cameraFrames.apply(cameraSelection.running.zoom, to: cameraDevice, of: session)
-    }
-
-    /// Focuses where `point` of one of this call's preview views lies. False outside the picture, or when the camera
-    /// cannot focus there.
-    public func focusCamera(at point: CGPoint, in view: UIView) -> Bool {
-        guard let cameraDevice, let cameraFrames, let preview = previewSizes[ObjectIdentifier(view)],
-              let picture = preview.size,
-              let target = CameraTap.sensorPoint(
-                  for: point, view: view.bounds.size, picture: picture, fills: preview.fills,
-                  rotation: cameraFrames.rotation)
-        else { return false }
-        return CameraDevice.focus(cameraDevice, at: target)
     }
 
     /// A view of the track being sent, drawn unmirrored so it shows what leaves the phone. `fills` crops the picture to
@@ -572,7 +495,7 @@ public final class LiveNativeMedia: LiveMedia {
         let view = RTCMTLVideoView(frame: .zero)
         view.videoContentMode = fills ? .scaleAspectFill : .scaleAspectFit
         view.clipsToBounds = true
-        let size = LivePreviewSize(fills: fills, report: onPictureSize)
+        let size = LivePreviewSize(report: onPictureSize)
         view.delegate = size
         previewSizes[ObjectIdentifier(view)] = size
         previews.append(view)
@@ -603,10 +526,11 @@ public final class LiveNativeMedia: LiveMedia {
         let framesPerSecond: Int
     }
 
-    /// The call's camera on the wanted side only, in the supported format nearest 1280x720, at a frame rate that format
-    /// allows.
+    /// The device at the wanted position (else any), and the supported format nearest 1280x720, at a frame rate that
+    /// format allows.
     private static func cameraChoice(position: AVCaptureDevice.Position, framesPerSecond: Int) -> CameraChoice? {
-        guard let device = CameraDevice.on(position) else { return nil }
+        let devices = RTCCameraVideoCapturer.captureDevices()
+        guard let device = devices.first(where: { $0.position == position }) ?? devices.first else { return nil }
         func area(_ format: AVCaptureDevice.Format) -> Int {
             let size = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             return Int(size.width) * Int(size.height)
@@ -667,69 +591,10 @@ private func setRemoteDescription(_ peer: RTCPeerConnection, _ description: RTCS
 }
 
 private func startCapture(
-    _ capturer: RTCCameraVideoCapturer, _ choice: LiveNativeMedia.CameraChoice,
-    completion: @escaping @Sendable (_ failed: Bool) -> Void
+    _ capturer: RTCCameraVideoCapturer, _ choice: LiveNativeMedia.CameraChoice, onFailure: @escaping @Sendable () -> Void
 ) {
     capturer.startCapture(with: choice.device, format: choice.format, fps: choice.framesPerSecond) { error in
-        completion(error != nil)
-    }
-}
-
-/// Stands between the camera and the video source: a frame passes only while the chosen zoom is applied (see
-/// `CameraZoomGate`), and each one's turn is noted for taps on the preview.
-private final class LiveCameraFrames: NSObject, RTCVideoCapturerDelegate, @unchecked Sendable {
-    private let source: RTCVideoSource
-    /// Asks for the zoom to be applied again; at most one ask is outstanding.
-    private let onHeld: @Sendable () -> Void
-    private let lock = NSLock()
-    private var gate = CameraZoomGate()
-    private var device: AVCaptureDevice?
-    private var asking = false
-    private var turn = 90
-
-    init(source: RTCVideoSource, onHeld: @escaping @Sendable () -> Void) {
-        self.source = source
-        self.onHeld = onHeld
-    }
-
-    var rotation: Int { lock.withLock { turn } }
-
-    /// The camera is starting or changing side: nothing passes, and there is no device to ask about yet.
-    func reset() {
-        lock.withLock {
-            gate.hold()
-            device = nil
-            asking = false
-        }
-    }
-
-    func hold() { lock.withLock { gate.hold() } }
-
-    var isHeld: Bool { lock.withLock { gate.isHeld } }
-
-    func apply(_ zoom: Double, to device: AVCaptureDevice, of session: AVCaptureSession) {
-        lock.withLock {
-            self.device = device
-            gate.request(zoom)
-        }
-        let factor = device.applyZoom(zoom)
-        lock.withLock {
-            gate.applied(factor: factor, at: CameraDevice.now(of: session))
-            asking = false
-        }
-    }
-
-    func capturer(_ capturer: RTCVideoCapturer, didCapture frame: RTCVideoFrame) {
-        let (passes, asks) = lock.withLock { () -> (Bool, Bool) in
-            turn = frame.rotation.rawValue
-            guard let device else { return (false, false) }
-            let passes = gate.admits(factor: device.videoZoomFactor, at: frame.timeStampNs)
-            let asks = gate.isHeld && !asking
-            if asks { asking = true }
-            return (passes, asks)
-        }
-        if passes { source.capturer(capturer, didCapture: frame) }
-        if asks { onHeld() }
+        if error != nil { onFailure() }
     }
 }
 
@@ -787,20 +652,16 @@ private func liveAudioOutput() -> LiveAudioOutput {
     }
 }
 
-/// Keeps and passes on the picture size a preview draws.
+/// Passes on the picture size a preview draws.
 private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
-    let fills: Bool
-    private(set) var size: CGSize?
     private let report: @MainActor (CGSize) -> Void
 
-    init(fills: Bool, report: @escaping @MainActor (CGSize) -> Void) {
-        self.fills = fills
+    init(report: @escaping @MainActor (CGSize) -> Void) {
         self.report = report
     }
 
     /// The library calls this on the main queue.
     func videoView(_ videoView: any RTCVideoRenderer, didChangeVideoSize size: CGSize) {
-        self.size = size
         let report = report
         MainActor.assumeIsolated { report(size) }
     }

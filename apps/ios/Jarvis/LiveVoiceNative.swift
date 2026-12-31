@@ -2,7 +2,6 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 import ImageIO
-import JarvisCore
 import LivePeerNativeAdapter
 import LivePeerPrototype
 import SwiftUI
@@ -13,14 +12,9 @@ import UIKit
 @MainActor
 protocol LiveCameraFeed: AnyObject {
     var canFlipCamera: Bool { get }
-    /// The zoom choices of the camera that is sending and what it frames; nil until it runs.
-    var cameraFraming: CameraFraming? { get }
     func makeCameraPreview(fills: Bool, onPictureSize: @escaping @MainActor (CGSize) -> Void) -> UIView
     func releaseCameraPreview(_ view: UIView)
     func flipCamera()
-    func setCameraZoom(_ choice: CameraZoomChoice)
-    /// Focuses where `point` of a preview view lies; false when nothing there can be focused.
-    func focusCamera(at point: CGPoint, in view: UIView) -> Bool
 }
 
 extension LiveNativeMedia: LiveCameraFeed {}
@@ -30,20 +24,14 @@ struct LiveCameraPreview: UIViewRepresentable {
     let feed: any LiveCameraFeed
     var fills = false
     var onPictureSize: @MainActor (CGSize) -> Void = { _ in }
-    /// The view that draws the picture, for a tap that arrives on a layer above it.
-    var onView: (UIView) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(feed: feed) }
 
     func makeUIView(context: Context) -> UIView {
-        let view = context.coordinator.feed.makeCameraPreview(fills: fills, onPictureSize: onPictureSize)
-        onView(view)
-        return view
+        context.coordinator.feed.makeCameraPreview(fills: fills, onPictureSize: onPictureSize)
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
-        onView(uiView)
-    }
+    func updateUIView(_ uiView: UIView, context: Context) {}
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         coordinator.feed.releaseCameraPreview(uiView)

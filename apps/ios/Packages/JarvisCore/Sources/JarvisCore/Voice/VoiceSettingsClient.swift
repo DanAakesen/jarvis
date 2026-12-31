@@ -84,22 +84,6 @@ public enum VoiceScreenUnavailableReason: String, Codable, Equatable, Sendable {
 }
 
 public extension JarvisClient {
-    /// A camera picture for Dan's question, sent and answered only while `isShared` holds: it is not sent once that
-    /// stops, also while the sign-in token is being read, and an answer that arrives afterwards is dropped. Nil then.
-    /// A request already on its way is not recalled.
-    func uploadVoiceFrame(
-        sessionId: String,
-        jpeg: Data,
-        question: String,
-        turnId: String,
-        whileShared isShared: @escaping @Sendable () -> Bool
-    ) async throws -> VoiceScreenFrame? {
-        let frame = try await JarvisDispatch.whileShared(isShared) {
-            try await uploadVoiceFrame(sessionId: sessionId, jpeg: jpeg, question: question, turnId: turnId)
-        }
-        return isShared() ? frame : nil
-    }
-
     func uploadVoiceFrame(
         sessionId: String,
         jpeg: Data,

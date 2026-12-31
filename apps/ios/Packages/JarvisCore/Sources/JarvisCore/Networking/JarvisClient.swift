@@ -18,25 +18,6 @@ public enum JarvisClientError: Error, Equatable, Sendable {
 /// Set around a request that must not leave once its owner is gone; asked again just before every attempt.
 enum JarvisDispatch {
     @TaskLocal static var check: (@Sendable () throws -> Void)?
-
-    private struct Withdrawn: Error {}
-
-    /// Runs `operation` only while `isShared` holds, asked again just before each request leaves, after its sign-in token
-    /// has been read. Nil when what it carries was withdrawn, so it was not sent.
-    nonisolated(nonsending) static func whileShared<Value>(
-        _ isShared: @escaping @Sendable () -> Bool, operation: nonisolated(nonsending) () async throws -> Value
-    ) async throws -> Value? {
-        let outer = check
-        let asked: @Sendable () throws -> Void = {
-            try outer?()
-            if !isShared() { throw Withdrawn() }
-        }
-        do {
-            return try await $check.withValue(asked, operation: operation)
-        } catch is Withdrawn {
-            return nil
-        }
-    }
 }
 
 public struct RetryPolicy: Sendable {
