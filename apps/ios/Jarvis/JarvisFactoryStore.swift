@@ -1,6 +1,7 @@
 import Combine
 import JarvisCore
 import SwiftUI
+import UIKit
 
 /// One outbox for the app, so a lapsed session pauses it and sign-out clears it wherever the Factory is.
 @MainActor
@@ -89,13 +90,22 @@ final class JarvisFactoryStore: ObservableObject {
     }
 
     /// The Factory came on screen or to the front: what is kept shows at once and only older copies are read again,
-    /// quietly. Events are not watched while Dan is elsewhere, so copies kept on entry are read once more as they age.
+    /// quietly. Events are not watched while Dan is elsewhere, so what was kept from before is checked once more, the
+    /// list too, as it stops being fresh. Cancelling the caller (leaving, the background, another account) ends that.
     func visit(client: JarvisFactoryClient?) async {
+        let enteredAt = Date()
+        guard await present(client: client, since: FactoryReadPolicy.visitSince(enteredAt), quiet: true),
+              let client else { return }
         let generation = generation
-        await present(client: client, since: FactoryReadPolicy.visitSince(Date()), quiet: true)
-        guard (try? await Task.sleep(for: .seconds(FactoryReadPolicy.freshFor))) != nil,
-              generation == self.generation else { return }
-        refresh(since: FactoryReadPolicy.visitSince(Date()), quiet: true)
+        guard let due = FactoryReadPolicy.catchUp(keptAt: await askedTimes(client), enteredAt: enteredAt),
+              (try? await Task.sleep(for: .seconds(max(due.timeIntervalSinceNow, 0)))) != nil else { return }
+        // A glance at Control Center only delays it.
+        while UIApplication.shared.applicationState != .active {
+            guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+        }
+        guard !Task.isCancelled, generation == self.generation else { return }
+        refresh(since: enteredAt, quiet: true)
+        await loadProjects(since: enteredAt, quiet: true, behind: true)
     }
 
     /// Retry and pull: the list and every project are read again and said to be updating.
@@ -139,23 +149,37 @@ final class JarvisFactoryStore: ObservableObject {
         }
     }
 
-    private func present(client: JarvisFactoryClient?, since: Date, quiet: Bool) async {
+    /// False without access or a client, when nothing may follow.
+    @discardableResult
+    private func present(client: JarvisFactoryClient?, since: Date, quiet: Bool) async -> Bool {
         guard !JarvisComposition.accountAccessSuspended else {
             clear()
-            return
+            return false
         }
         self.client = client
         guard let client else {
             isLoadingProjects = false
             projectsFailed = true
-            return
+            return false
         }
         isShown = true
         verdicts.connect(client)
         for projectID in unreconciled { reconcile(projectID) }
         unreconciled = []
+        let generation = generation
         refresh(since: since, quiet: quiet)
         await loadProjects(since: since, quiet: quiet)
+        return !Task.isCancelled && generation == self.generation
+    }
+
+    /// When each copy on screen was asked for.
+    private func askedTimes(_ client: JarvisFactoryClient) async -> [Date] {
+        var dates = [await projectsRepository(client).cachedAskedAt()]
+        for project in projects { dates.append(await overviewRepository(project.id, client).cachedAskedAt()) }
+        if let open = context.projectID, showsBoard(open) {
+            dates.append(await boardRepository(open, client).cachedAskedAt())
+        }
+        return dates.compactMap { $0 }
     }
 
     /// Reads every listed project, the open one with its board when that is on screen. Quietly, only copies older
@@ -279,7 +303,16 @@ final class JarvisFactoryStore: ObservableObject {
         ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
     }
 
-    private func loadProjects(since: Date, quiet: Bool, warming: Bool = false) async {
+    private func boardRepository(
+        _ projectID: String, _ client: JarvisFactoryClient
+    ) async -> JarvisRepository<FactoryBoard> {
+        await JarvisAppCache.repository(
+            .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
+        ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
+    }
+
+    /// `behind` checks a list already confirmed this visit, so one failure changes nothing shown.
+    private func loadProjects(since: Date, quiet: Bool, warming: Bool = false, behind: Bool = false) async {
         guard let client else { return }
         let request = UUID()
         projectsRequest = request
@@ -298,7 +331,7 @@ final class JarvisFactoryStore: ObservableObject {
                 listed(value, since: since, quiet: quiet, warming: warming)
                 projectsFailed = false
                 isOffline = false
-            case .failed: projectsFailed = true
+            case .failed: if !behind { projectsFailed = true }
             case .refreshing: break
             }
         }
@@ -422,9 +455,7 @@ final class JarvisFactoryStore: ObservableObject {
         wanted: Bool, _ projectID: String, client: JarvisFactoryClient, since: Date, generation: UUID
     ) async -> Bool {
         guard wanted else { return true }
-        let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
-            .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
-        ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
+        let repository = await boardRepository(projectID, client)
         var succeeded = false
         for await update in repository.updates(newerThan: { _ in since }, onlyIfRequired: true) {
             guard generation == self.generation else { return false }

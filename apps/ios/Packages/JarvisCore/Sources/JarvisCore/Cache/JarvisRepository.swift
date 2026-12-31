@@ -368,6 +368,12 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         return value
     }
 
+    /// When the request behind the cached copy began; nil without a copy. Makes no request.
+    public func cachedAskedAt() async -> Date? {
+        guard let session = await cache.session() else { return nil }
+        return await cache.read(key, session: session)?.fetchedAt
+    }
+
     /// One-shot access for loaders that assemble several reads into a single screen. `cacheOnly` returns the cached
     /// value without any request (instant first paint). Otherwise the call waits for the refresh and keeps the cached
     /// value when it fails, reporting the failure beside it. `newerThan` refreshes a copy asked for before that moment,

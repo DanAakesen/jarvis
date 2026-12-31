@@ -84,6 +84,14 @@ enum JarvisFactoryPreviewState: String {
     }
 }
 
+/// A visit ends, and its delayed check with it, when the page leaves, the app goes to the background or the account or
+/// client changes.
+private struct FactoryVisitID: Equatable {
+    let isBackground: Bool
+    let access: Int
+    let client: ObjectIdentifier?
+}
+
 /// The Factory area: every project as a card, then one project's Overview, Board, Tasks and Releases. A task, a
 /// release and the new-task card open in place. Opening anything only reads; every action that starts work needs its
 /// own explicit tap.
@@ -108,6 +116,7 @@ struct JarvisFactoryArea: View {
     @State private var boardEventFailures = 0
     @State private var boardRetrySeconds = 1
     @State private var refreshVersion = 0
+    @State private var accessChanges = 0
     @State private var changedReleases = Set<String>()
     @State private var searchText = ""
     @State private var searching = false
@@ -200,6 +209,11 @@ struct JarvisFactoryArea: View {
         _searching = State(initialValue: previewState == .search)
     }
 
+    private var visitID: FactoryVisitID {
+        FactoryVisitID(
+            isBackground: scenePhase == .background, access: accessChanges, client: client.map { ObjectIdentifier($0) })
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             banners
@@ -229,13 +243,13 @@ struct JarvisFactoryArea: View {
         }
         .toolbar(.hidden, for: .navigationBar)
         .environment(\.locale, language.locale)
-        .task(id: scenePhase == .background) {
+        .task(id: visitID) {
             if scenePhase != .background { await store.visit(client: client) }
         }
         .onReceive(NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)) { _ in
             failing = nil
             settlingIssue = nil
-            Task { await store.visit(client: client) }
+            accessChanges += 1
         }
         .sheet(item: $failing) { item in failedSheet(item) }
         .task(id: navigation.requestedFactoryTaskID) {

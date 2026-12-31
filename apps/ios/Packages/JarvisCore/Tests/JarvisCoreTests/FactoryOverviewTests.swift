@@ -1766,6 +1766,63 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    // A load at t=0 and a return a minute later: the store's visit, built from the shared policy and repository.
+    func testAReturnAsksNothingAndThenChecksTheListAndReportsAsTheyAge() async throws {
+        let clock = MovingClock()
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "test")
+        let requests = Requests()
+        await requests.release()
+        let value = try parse(overview(items: [], counts: (0, 0, 0, 0), awaitingTest: 0))
+        let added = project("2")
+        let projects = JarvisRepository<[FactoryProject]>(cache: cache, kind: .factory, scope: "projects") { _ in
+            await requests.record("projects")
+            return .modified(clock.now > Date(timeIntervalSince1970: 1_800_000_000) ? [added] : [], validator: nil)
+        }
+        let report = Self.overviewRepository(cache, "1", requests, value: value)
+        @Sendable func read(since: Date) async -> [FactoryProject] {
+            var listed: [FactoryProject] = []
+            for await update in projects.updates(newerThan: { _ in since }, onlyIfRequired: true) {
+                if case .cached(let value, _) = update { listed = value }
+                if case .fresh(let value) = update { listed = value }
+            }
+            for await _ in report.updates(newerThan: { _ in since }, onlyIfRequired: true) {}
+            return listed
+        }
+        func keptAt() async -> [Date] {
+            [await projects.cachedAskedAt(), await report.cachedAskedAt()].compactMap { $0 }
+        }
+        let loaded = clock.now
+        _ = await read(since: FactoryReadPolicy.visitSince(clock.now))
+        var kept = await keptAt()
+        XCTAssertNil(FactoryReadPolicy.catchUp(keptAt: kept, enteredAt: loaded), "All read by this visit")
+
+        await requests.clear()
+        clock.advance(60)
+        let entered = clock.now
+        var listed = await read(since: FactoryReadPolicy.visitSince(entered))
+        var paths = await requests.paths
+        XCTAssertEqual(paths, [], "A minute later nothing is asked")
+        XCTAssertEqual(listed, [])
+        kept = await keptAt()
+        let due = try XCTUnwrap(FactoryReadPolicy.catchUp(keptAt: kept, enteredAt: entered))
+        XCTAssertEqual(due, loaded.addingTimeInterval(FactoryReadPolicy.freshFor), "What is left, not a new wait")
+
+        clock.advance(due.timeIntervalSince(entered))
+        listed = await read(since: entered)
+        paths = await requests.paths
+        XCTAssertEqual(paths.sorted(), ["1", "projects"])
+        XCTAssertEqual(listed, [added], "A project added while away is seen")
+        kept = await keptAt()
+        XCTAssertNil(FactoryReadPolicy.catchUp(keptAt: kept, enteredAt: entered), "Once, then events")
+
+        // A copy too old on entry is read by the visit, so a failure is not tried again behind it.
+        XCTAssertNil(FactoryReadPolicy.catchUp(keptAt: [loaded], enteredAt: loaded.addingTimeInterval(121)))
+        XCTAssertEqual(
+            FactoryReadPolicy.catchUp(keptAt: [loaded], enteredAt: loaded.addingTimeInterval(119)),
+            loaded.addingTimeInterval(120))
+    }
+
     func testAKeptReportWithoutFeedbackIsNotReadAgainWhileTheShownOneHoldsIt() async throws {
         var failed = item(1, tone: "queued")
         failed.removeLast()

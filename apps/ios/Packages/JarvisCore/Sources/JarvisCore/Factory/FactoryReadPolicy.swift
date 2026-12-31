@@ -14,6 +14,13 @@ public enum FactoryReadPolicy {
     /// The oldest request a visit, a tap or the warm-up accepts.
     public static func visitSince(_ now: Date) -> Date { now.addingTimeInterval(-freshFor) }
 
+    /// When a visit checks once more what it showed from before it: as the oldest copy it accepted stops being fresh.
+    /// Nil when there is none: a copy asked for since `enteredAt` holds what changed while away, and one too old on
+    /// entry was already read by the visit itself.
+    public static func catchUp(keptAt: [Date], enteredAt: Date) -> Date? {
+        keptAt.filter { $0 >= visitSince(enteredAt) && $0 < enteredAt }.min()?.addingTimeInterval(freshFor)
+    }
+
     /// A kept copy leaves Dan's feedback out, so it is asked for again unless the report on screen still holds it.
     public static func requirement(
         since: Date, shown: FactoryOverview?
