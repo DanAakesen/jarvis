@@ -476,12 +476,17 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
     /// The card's swipe rule, with one message and with several.
     func testASwipeTurnsPastAQuarterOrWithAFlickAndSpringsBackWhereNothingFollows() {
         typealias Paging = JarvisHomeBriefingPaging
+        func travel(_ translation: Double, count: Int, scale: Double = 1, reduceMotion: Bool = false) -> Double {
+            Paging.travel(translation, index: 0, count: count, motionScale: scale, reduceMotion: reduceMotion)
+        }
         for translation in [-200.0, 200] {
-            XCTAssertEqual(Paging.travel(translation, index: 0, count: 1), translation / Paging.endResistance)
+            XCTAssertEqual(travel(translation, count: 1), translation / Paging.endResistance)
             XCTAssertNil(Paging.turn(translation, velocity: translation * 10, width: 320, index: 0, count: 1))
         }
-        XCTAssertEqual(Paging.travel(-90, index: 0, count: 3), -90)
-        XCTAssertEqual(Paging.travel(90, index: 0, count: 3), 30, "nothing before the first")
+        XCTAssertEqual(travel(-90, count: 3), -90)
+        XCTAssertEqual(travel(90, count: 3), 30, "nothing before the first")
+        XCTAssertEqual(travel(-90, count: 3, scale: 0), 0, "Jarvis Motion off")
+        XCTAssertEqual(travel(-90, count: 3, reduceMotion: true), 0)
         XCTAssertEqual(Paging.turn(-90, velocity: 0, width: 320, index: 0, count: 3), 1)
         XCTAssertEqual(Paging.turn(90, velocity: 0, width: 320, index: 1, count: 3), 0)
         XCTAssertEqual(Paging.turn(-20, velocity: -900, width: 320, index: 0, count: 3), 1, "a flick")
@@ -866,7 +871,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.widgetSection().value?.state, .empty)
     }
 
-    func testStepWrapsAndSelectionSurvivesAReplacement() async {
+    func testStepStopsAtTheEndsAndSelectionSurvivesAReplacement() async {
         let reader = FakeBriefingReader(reads: [
             .success(.briefing(briefing([item("a"), item("b"), item("c")], generated: -60))),
             .success(.briefing(briefing([item("x"), item("c"), item("b")], generated: -30))),
@@ -874,9 +879,11 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         let store = makeStore(reader)
         await store.reload()
         store.step(-1)
-        XCTAssertEqual(store.selected?.id, "c")
-        store.step(1)
         XCTAssertEqual(store.selected?.id, "a")
+        store.step(1)
+        store.step(1)
+        store.step(1)
+        XCTAssertEqual(store.selected?.id, "c")
         store.select(id: "b")
         await store.reload()
         XCTAssertEqual(store.selected?.id, "b")

@@ -196,6 +196,14 @@ final class JarvisNavigationUITests: XCTestCase {
         element("today.briefing.item").swipeRight()
         XCTAssertEqual(element("today.briefing.item").label, first, "One message stays through a swipe")
         XCTAssertFalse(element("today.briefing.seen").isSelected, "Swiping marks nothing")
+        // The card takes a sideways drag also with one message, so one across Continue in Chat never presses it. With
+        // the card's swipe off, the button gets the whole drag and opens Chat.
+        let chat = element("today.briefing.chat")
+        XCTAssertTrue(waitUntil(timeout: 5) { chat.isEnabled }, "Continue in Chat is offered")
+        let button = chat.frame
+        point(button.minX + 10, button.midY)
+            .press(forDuration: 0.05, thenDragTo: point(button.maxX - 10, button.midY))
+        XCTAssertFalse(screen(.chat).waitForExistence(timeout: 3), "A swipe is not a press")
         for gone in ["today.briefing.previous", "today.briefing.next", "today.briefing.position", "today.briefing.up",
                      "today.briefing.down", "today.briefing.dismiss", "today.briefing.openHealth"] {
             XCTAssertFalse(element(gone).exists, gone)
@@ -204,6 +212,18 @@ final class JarvisNavigationUITests: XCTestCase {
         element("today.briefing.seen").tap()
         XCTAssertTrue(element("today.briefing.caughtUp").waitForExistence(timeout: 5), "All seen says so")
         XCTAssertFalse(element("today.briefing.seen").exists, "No eye without a message")
+    }
+
+    /// Continue in Chat after paging carries the message on screen, not the one the card opened on.
+    func testHomeBriefingContinueCarriesThePagedMessage() {
+        launch(["--ui-test-navigation", "--ui-test-today"])
+        XCTAssertTrue(element("today.briefing.item").waitForExistence(timeout: 10), "The Home briefing card shows a message")
+        element("today.briefing.item").swipeLeft()
+        XCTAssertTrue(waitUntil(timeout: 5) { self.element("today.briefing.item").value as? String == "2 of 3" })
+        element("today.briefing.chat").tap()
+        XCTAssertTrue(screen(.chat).waitForExistence(timeout: 5), "Chat opens")
+        let named = NSPredicate(format: "label ENDSWITH %@", ": The Novaro invoice is due Friday")
+        XCTAssertTrue(app.staticTexts.matching(named).firstMatch.waitForExistence(timeout: 5), "Chat names that message")
     }
 
     func testHomeDeliveryCardOpensTheFactory() {

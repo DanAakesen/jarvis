@@ -241,8 +241,10 @@ struct JarvisHomeBriefingPanel: View {
     }
 
     private func follow(_ translation: CGFloat) {
-        guard !reduceMotion else { return }
-        drag = JarvisHomeBriefingPaging.travel(translation, index: store.selectedIndex, count: store.pages.count)
+        drag = JarvisHomeBriefingPaging.travel(
+            translation, index: store.selectedIndex, count: store.pages.count,
+            motionScale: theme.motion.scale, reduceMotion: reduceMotion
+        )
     }
 
     private func swipe(_ translation: CGFloat, _ velocity: CGFloat) {

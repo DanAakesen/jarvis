@@ -76,9 +76,13 @@ public enum JarvisHomeBriefingPaging {
     /// How much less the card follows the finger where there is no further message.
     public static let endResistance = 3.0
 
-    /// How far the card follows a finger that has travelled `translation` on page `index` of `count`.
-    public static func travel(_ translation: Double, index: Int, count: Int) -> Double {
-        page(after: translation, index: index, count: count) == nil ? translation / endResistance : translation
+    /// How far the card follows a finger that has travelled `translation` on page `index` of `count`. It stays put when
+    /// nothing may move: Reduce Motion, or Jarvis Motion off (a scale of 0).
+    public static func travel(
+        _ translation: Double, index: Int, count: Int, motionScale: Double, reduceMotion: Bool
+    ) -> Double {
+        guard !reduceMotion, motionScale > 0 else { return 0 }
+        return page(after: translation, index: index, count: count) == nil ? translation / endResistance : translation
     }
 
     /// The page a released swipe turns to, or nil when the card springs back. A flick decides by its own direction, so
@@ -647,11 +651,12 @@ public final class JarvisHomeBriefingStore {
         selectedID = id
     }
 
-    /// Steps to the previous (-1) or next (+1) message, wrapping.
+    /// Steps to the previous (-1) or next (+1) message. It stops at the ends, as a swipe does.
     public func step(_ offset: Int) {
         let pages = pages
-        guard pages.count > 1 else { return }
-        select(id: pages[JarvisHomeBriefingSelection.step(from: selectedIndex, by: offset, count: pages.count)].id)
+        let index = selectedIndex + offset
+        guard pages.indices.contains(index) else { return }
+        select(id: pages[index].id)
     }
 
     /// Applies a change to what Home pages through and keeps the selection: the same message, else the one that took
