@@ -2079,33 +2079,57 @@ ${selected.description}`,
       .toBeGreaterThanOrEqual(1);
   });
 
-  it('adds the leg beside an entry that only mentions the route, and still counts real travel there', async () => {
+  it('adds each leg unless an entry states that very trip, in both directions and languages', async () => {
     const padel = event('padel', 'Padel', '18:00', '19:00');
-    const leg = { toEventId: 'padel', from: 'Home', to: 'Nørre Hall', summary: 'Drive to padel',
+    const there = { toEventId: 'padel', from: 'Home', to: 'Nørre Hall', summary: 'Drive to padel',
       startDateTime: '2026-11-23T17:40:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00' };
-    const destinationOnly = { ...leg, from: undefined };
-    const other = (summary: string, extra: Json = {}, id = 'other') => event(id, summary, '17:30', '18:00', extra);
-    const add = async (entry: Json, input: Json) => (await tools({ events: [padel, entry] }).call('calendar_add_travel_buffer', input)).result;
+    const back = { fromEventId: 'padel', from: 'Nørre Hall', to: 'Home', summary: 'Drive home',
+      startDateTime: '2026-11-23T19:00:00+01:00', endDateTime: '2026-11-23T19:20:00+01:00' };
+    const destinationOnly = { ...there, from: undefined };
+    type Case = readonly [summary: string, input: Json, extra?: Json, id?: string];
+    const add = async ([summary, input, extra = {}, id = 'other']: Case) => {
+      const entry = input === back ? event(id, summary, '19:00', '19:30', extra) : event(id, summary, '17:30', '18:00', extra);
+      return (await tools({ events: [padel, entry] }).call('calendar_add_travel_buffer', input)).result;
+    };
+    const jarvisThread = { extendedProperties: { private: { jarvisMailThread: 't' } } };
 
-    for (const [entry, input] of [
-      [other('Plan the move from Home to Nørre Hall'), leg],
-      [other('Planning call', { description: 'Agenda: Home → Nørre Hall' }), leg],
-      [other('Welcome to Nørre Hall'), destinationOnly],
-      [other('Introduction', { location: 'Bus to Nørre Hall' }), destinationOnly],
-      // A confirmation Jarvis added is an appointment, not a travel block.
-      [other('Booking', { description: 'Home to Nørre Hall', extendedProperties: { private: { jarvisMailThread: 't' } } }, 'b'.repeat(64)), leg],
-    ] as const) {
-      expect(await add(entry, input), String(entry.summary)).toMatchObject({ status: 'completed', detail: expect.stringContaining('saved') });
+    const mentions: Case[] = [
+      ['Train station planning', there, { description: 'Home to Nørre Hall' }],
+      ['Train station planning', destinationOnly, { description: 'Bus to Nørre Hall' }],
+      ['Train station planning', back, { description: 'Nørre Hall to Home' }],
+      ['Trip budget', there, { description: 'Home til Nørre Hall' }],
+      ['Train', there, { description: 'Agenda for the Home to Nørre Hall project' }],
+      ['Plan the move from Home to Nørre Hall', there],
+      ['Drive to Nørre Hall planning', destinationOnly],
+      ['Tur til Nørre Hall planlægning', destinationOnly],
+      ['Kør fra Nørre Hall til Home planlægning', back],
+      ['Welcome to Nørre Hall', destinationOnly],
+      ['Planning call', there, { description: 'Agenda: Home → Nørre Hall' }],
+      ['Introduction', destinationOnly, { location: 'Bus to Nørre Hall' }],
+      ['Planning', there, { description: 'From Home to Nørre Hall.' }],
+      // Jarvis made it, but that alone does not make it this leg.
+      ['Planning', there, { description: 'Home to Nørre Hall' }, 'c'.repeat(64)],
+      ['Booking', there, { description: 'From Home to Nørre Hall.', ...jarvisThread }, 'b'.repeat(64)],
+    ];
+    for (const entry of mentions) {
+      expect(await add(entry), entry[0]).toMatchObject({ status: 'completed', detail: expect.stringContaining('saved') });
     }
-    for (const [entry, input] of [
-      [other('Home → Nørre Hall'), leg],
-      [other('Home to Nørre Hall'), destinationOnly],
-      [other('Tur fra Home til Nørre Hall'), leg],
-      [other('Train', { description: 'Home to Nørre Hall' }), leg],
-      [other('Kør til Nørre Hall'), destinationOnly],
-      [other('Outbound estimate', { description: 'From Home to Nørre Hall.' }, 'a'.repeat(64)), leg],
-    ] as const) {
-      expect(await add(entry, input), String(entry.summary)).toMatchObject({ changed: false, eventId: entry.id, detail: 'Travel already exists.' });
+    const trips: Case[] = [
+      ['Home → Nørre Hall', there],
+      ['Home to Nørre Hall', destinationOnly],
+      ['Drive to Nørre Hall for padel', destinationOnly],
+      ['Kør til Nørre Hall (estimate)', destinationOnly],
+      ['Kør fra Home til Nørre Hall', there],
+      ['Nørre Hall → Home', back],
+      ['Drive from Nørre Hall to Home', back],
+      ['Kør fra Nørre Hall til Home', back],
+      ['Train', there, { description: 'Home to Nørre Hall' }],
+      ['Flight SK1234', there, { description: 'Booking 7\nHome → Nørre Hall' }],
+      ['Tog', back, { description: 'Nørre Hall til Home' }],
+      ['Outbound estimate', there, { description: 'From Home to Nørre Hall.\nAbout 20 minutes.' }, 'a'.repeat(64)],
+    ];
+    for (const entry of trips) {
+      expect(await add(entry), entry[0]).toMatchObject({ changed: false, eventId: entry[3] ?? 'other', detail: 'Travel already exists.' });
     }
   });
 

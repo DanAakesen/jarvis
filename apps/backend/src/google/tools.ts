@@ -332,34 +332,33 @@ function refuseInWake(request: FastifyRequest, refusal: string): void {
 /** The private event property that ties an event a wake created to the mail thread it came from. */
 const mailThreadProperty = 'jarvisMailThread';
 
-const travelTitle = /^ (?:drive|driving|travel|trip|train|flight|fly|bus|taxi|ride|commute|kørsel|kør|kører|køretur|tur|tog|rejse|transport) /u;
+// A word that names a trip. A title of only such words and codes with digits, such as a flight number, says nothing else.
+const travelWord = '(?:drive|driving|travel|trip|train|flight|fly|bus|taxi|ride|commute|kørsel|kør|kører|køretur|tur|tog|rejse|transport)';
+const bareTravelTitle = new RegExp(`^ ${travelWord} (?:(?:${travelWord}|\\p{L}*\\p{N}[\\p{L}\\p{N}]*) )*$`, 'u');
 
-// The owner's own travel can be marked free. Require the same direction, overlapping times and an entry that is travel:
-// Jarvis's block, a travel title or a title that starts with the route. Other text mentioning the route is not travel.
+// The owner's own travel can be marked free. Skip a leg only when an overlapping entry states that very trip: its title
+// does, or it is titled only as travel and a detail line does, or it is Jarvis's block with the route line this tool
+// writes. Text that mentions the route, and Jarvis having made the entry, prove nothing.
 // Chat's phone route knows only the destination, so require an explicit arrival there.
 function coversDrive(event: Record<string, unknown>, from?: string, to?: string) {
-  if (!to || !words(to).trim()) return false;
-  const destination = words(to);
-  const origin = from && words(from);
+  const origin = from ? words(from).trim() : '';
+  const destination = to ? words(to).trim() : '';
+  if (!destination) return false;
+  const travel = `(?:${travelWord} )+`;
+  const start = origin
+    ? `(?:${travel}(?:(?:from|fra) )?${origin} (?:(?:to|til) )?|(?:(?:from|fra) )?${origin} (?:to|til) )`
+    : `(?:${travel}|(?:home|hjem) )(?:to|til) `;
+  // The trip opens the text and may go on only with its purpose or the estimate mark. words() leaves no regex characters.
+  const trip = new RegExp(`^ ${start}${destination} (?:$|(?:for|to|til|before|after|with|via|by|med|før|efter|and|og|estimate|anslået|ca) )`, 'u');
   const routeWords = (value: string) => words(value.replace(/(?:[-=]>|→|–|—| - )/gu, ' to '));
-  const title = typeof event.summary === 'string' ? routeWords(event.summary) : '';
-  const jarvisBlock = madeByJarvis(String(event.id), event) &&
-    object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined;
-  if (!jarvisBlock && !travelTitle.test(title) &&
-      !(origin ? [origin] : [' home ', ' hjem ']).some(start => ['to', 'til'].some(at => title.startsWith(start + at + destination)))) {
-    return false;
-  }
-  return [event.summary, event.description, event.location].some(field => {
-    if (typeof field !== 'string') return false;
-    const route = routeWords(field);
-    const at = route.indexOf(destination);
-    if (at < 0) return false;
-    const before = route.slice(0, at + 1);
-    if (!origin) return /(?: to | til )$/u.test(before);
-    const start = before.indexOf(origin);
-    return start >= 0 && (/ (?:to|til) /u.test(before.slice(start + origin.length - 1)) ||
-      / (?:drive|driving|travel|kørsel|kør|tur) /u.test(before));
-  });
+  const text = (value: unknown) => typeof value === 'string' ? value : '';
+  const title = routeWords(text(event.summary));
+  if (trip.test(title)) return true;
+  const details = [...text(event.description).split('\n'), text(event.location)];
+  if (bareTravelTitle.test(title)) return details.some(line => trip.test(routeWords(line)));
+  return Boolean(origin) && madeByJarvis(String(event.id), event) &&
+    object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined &&
+    details.some(line => words(line) === words(`From ${from} to ${to}.`));
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
