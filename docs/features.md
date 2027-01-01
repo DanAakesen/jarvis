@@ -1,6 +1,6 @@
 ## Messages on iPhone
 
-Ask in Chat or Live for a Messages draft by name or number. Review the recipient and text on the asking iPhone. In Live, dictate revisions, cancel or approve the preview. Approval opens Apple’s composer for final edits and Send or Cancel. History on iPhone and Windows can show cancellation, failure or acceptance by Messages. Delivery and existing Messages conversations are unavailable.
+Ask in Chat or Live for a Messages draft by name or number. Review the recipient and text on the asking iPhone. In Live, dictate revisions, cancel or approve the preview. Approval opens Apple’s composer for final edits and Send or Cancel. History records the outcome on the original request. Updated iPhone and Windows apps show it when they load that history. Delivery and existing Messages conversations are unavailable.
 
 ## Apple Maps on iPhone
 

@@ -21,7 +21,7 @@ export function messageDraftWords(value: unknown): string | undefined {
 
 // The PI turn owns the action. Its request and grant, the user-entered text and the selected number
 // never go into the receipt. An identical tool replay is handled by PI's action ledger.
-const dispatched = new WeakSet<PhoneTurnOrigin>();
+const dispatched = new WeakMap<PhoneTurnOrigin, Set<string>>();
 const bindings = new WeakMap<FastifyRequest, string>();
 function binding(owner: string, login: string, message: string, command: string): string {
   return createHash('sha256').update(JSON.stringify([owner.toLowerCase(), login, message, command])).digest('hex');
@@ -67,22 +67,37 @@ export const draftMessageTool: JarvisTool = {
     const messageId = currentConfirmationTurn();
     if (request.jarvisPi !== 'turn' || !messageId || !phone?.messages || !phone.ownerSessionId ||
         phone.ownerId !== request.server.ownerObjectId) {
-      throw new ToolRefusal('Messages drafts open in Chat or Live on the requesting iPhone.');
+      throw new ToolRefusal('Messages drafts need an up-to-date Jarvis app on the requesting iPhone. Ask in Chat or Live there.');
     }
     if (!validInput(input)) throw new ToolRefusal('No valid Messages draft or preview action was provided.');
-    if (dispatched.has(phone)) throw new ToolRefusal('This request already has a Messages handoff. No second draft was opened.');
+    // The preview belongs to the turn that saw it. Never take a newer revision during a retry.
+    const revision = phone.messageDraftRevision;
+    if (input.action && !revision) throw new ToolRefusal('No current Messages preview was available for that request.');
+    const key = createHash('sha256').update(JSON.stringify([
+      messageId, input.action, input.action ? revision : null,
+      'recipient' in input ? input.recipient?.trim() : null, 'body' in input ? input.body : null,
+    ])).digest('hex');
+    const attempts = dispatched.get(phone) ?? new Set<string>();
+    if (attempts.has(key)) throw new ToolRefusal('This Messages request was already attempted. No second draft was opened.');
+    dispatched.set(phone, attempts);
+    attempts.add(key);
     const commandId = randomUUID();
-    dispatched.add(phone);
     const command = { commandId, operation: 'message-draft', target: 'phone', ...phone.messages, messageId } as const;
-    if (input.action) {
-      // Capture comes from the authenticated stream at turn admission. The model never gets the phone's revision ID.
-      const revision = phone.messageDraftRevision;
-      if (!revision) throw new ToolRefusal('No current Messages preview was available for that request.');
-      await request.server.workspaceCommands.execute(phone.ownerId, { ...command, ...input, revision }, signal);
-      return { status: input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested',
-        sending: 'unconfirmed', delivery: 'unconfirmed' };
+    try {
+      if (input.action) {
+        await request.server.workspaceCommands.execute(phone.ownerId, { ...command, ...input, revision: revision! }, signal);
+        return { status: input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested',
+          sending: 'unconfirmed', delivery: 'unconfirmed' };
+      }
+      await request.server.workspaceCommands.execute(phone.ownerId, { ...command, recipient: input.recipient.trim(), body: input.body }, signal);
+    } catch (error) {
+      // Only a definite refusal or an undelivered frame permits the same request to run again.
+      // A timeout, disconnect or unexpected error can follow delivery. Keep its reservation.
+      if (error instanceof ToolRefusal || (error instanceof Error && 'dispatchState' in error && error.dispatchState === 'not_sent')) {
+        attempts.delete(key);
+      }
+      throw error;
     }
-    await request.server.workspaceCommands.execute(phone.ownerId, { ...command, recipient: input.recipient.trim(), body: input.body }, signal);
     bindings.set(request, binding(phone.ownerId, phone.ownerSessionId, messageId, commandId));
     return { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' };
   },

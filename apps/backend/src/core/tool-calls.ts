@@ -241,7 +241,15 @@ export function confirmToolCall(
 ): string {
   if (outcome === 'ok') {
     if (tool === 'apple_maps') return confirmAppleMaps(result);
-    if (tool === 'draft_message') return 'Draft prepared on iPhone. Sending and delivery are unconfirmed.';
+    if (tool === 'draft_message') {
+      switch ((result as { status?: unknown } | null)?.status) {
+        case 'ready': return 'Draft prepared on iPhone. Sending and delivery are unconfirmed.';
+        case 'revised': return 'Messages preview revised on iPhone. Nothing sent.';
+        case 'composer_requested': return 'Apple’s composer requested on iPhone. Sending and delivery are unconfirmed.';
+        case 'cancellation_requested': return 'Messages preview cancelled on iPhone. Nothing sent.';
+        default: return 'Messages outcome unconfirmed.';
+      }
+    }
     if (tool === 'get_work_status') return workStatusText;
     if (tool === 'pc_open') {
       const opened = result as { verified?: unknown; inFront?: unknown; app?: unknown } | null;

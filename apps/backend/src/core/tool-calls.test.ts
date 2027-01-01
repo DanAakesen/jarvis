@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { confirmToolCall, unexpectedToolFailure } from './tool-calls.js';
 
+it.each([
+  ['ready', 'Draft prepared on iPhone. Sending and delivery are unconfirmed.'],
+  ['revised', 'Messages preview revised on iPhone. Nothing sent.'],
+  ['composer_requested', 'Apple’s composer requested on iPhone. Sending and delivery are unconfirmed.'],
+  ['cancellation_requested', 'Messages preview cancelled on iPhone. Nothing sent.'],
+])('confirms the acknowledged Messages action %s', (status, words) => {
+  expect(confirmToolCall('draft_message', 'ok', { status })).toBe(words);
+});
+
 describe('the confirmation of a failed or refused tool call', () => {
   it("relays the tool's own plain cause and does not name the tool", () => {
     const cause = 'The weather provider did not answer in time at the forecast step after 2 tries.';

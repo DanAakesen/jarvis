@@ -909,7 +909,7 @@ export class WorkspaceCommandBroker {
     if (command.operation === 'message-draft' && (!phoneConnection?.snapshot?.device?.messageDraft || phoneConnection.windowsClientId ||
         !phoneBound?.messages || command.sessionId !== phoneBound.messages.sessionId ||
         command.grantId !== phoneBound.messages.grantId)) {
-      throw new ToolRefusal('Open Jarvis on the requesting iPhone and unlock it to prepare a Messages draft.');
+      throw new ToolRefusal('Unlock the requesting iPhone and open Jarvis. Update the app if it lacks Messages support.');
     }
     if (phoneBound && !phoneConnection) {
       throw new WorkspaceScreenUnavailable('The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.');

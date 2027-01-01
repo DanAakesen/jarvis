@@ -620,6 +620,8 @@ The Usage reader and the UTC alert monitor share Cost Management quota deadlines
 
 An opaque phone revision binds each follow-up to the exact preview visible when its turn started. A recipient selection or edit rotates the revision. The broker and the phone reject stale requests. A spoken revision updates the preview, approval opens Apple’s editor and cancellation dismisses the preview. Only the original request records the terminal outcome.
 
+Within one turn, the broker can retry a definite preflight refusal or an undelivered frame. The tool holds an identical request while it runs, after acceptance or when the outcome is uncertain. Distinct recipients and text are separate requests. An existing iPhone preview stays in place until edited or dismissed.
+
 The shared PI tool `draft_message` sends a private `message-draft` workspace command to the iPhone that asked. Chat binds each saved request or correction to its authenticated owner session. Live also binds the conversation and the call’s grant. This command has no generic workspace tool, broadcast or other-device destination. Neither composing nor editing waits on a running model turn.
 
 The workspace acknowledgement says only that the phone prepared the handoff. A separate [terminal receipt](ios/integration-contract.md#messages-draft) updates the original redacted tool call once, without a new conversation turn. History and PI continuity read its status. The command carries the requested recipient and text, while the tool audit, activity feed and result contain neither. The original conversation still contains Dan’s own words.
