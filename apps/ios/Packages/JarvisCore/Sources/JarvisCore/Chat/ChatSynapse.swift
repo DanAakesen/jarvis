@@ -74,10 +74,12 @@ public struct SynapseStep: Equatable, Sendable, Identifiable {
         self.end = end
         // History attaches the redacted Apple result to the original, successful preparation.
         // A Messages step has no source card. Its outcome belongs in the turn summary.
-        if tool == "draft_message", outcome == .ok, !unknown, items.count == 1,
-           let text = items.first {
+        if tool == "draft_message", outcome == .ok, !unknown {
             names = []
-            if text == "Draft prepared on iPhone. Sending unconfirmed." {
+            // Until History has Apple's outcome, the phone only holds the preview: pending, never done.
+            let pending = "Passed to iPhone. Sending unconfirmed."
+            let text = items.count == 1 ? items[0] : pending
+            if text == pending || text == "Draft prepared on iPhone. Sending unconfirmed." {
                 status = .unconfirmed
                 note = text
             } else {

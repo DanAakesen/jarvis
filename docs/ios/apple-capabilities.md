@@ -27,6 +27,8 @@ Type during a call and revise, approve or cancel by voice on the same call. The 
 
 **Real iPhone check, pending.** Use only fictional contacts and Cancel. Ask in Live to draft a message to Alex about running ten minutes late. Check a unique match, duplicate names, multiple numbers and a denied lookup. Correct the name or number and dictate a new time. Say “send it”, verify the final version in Apple’s editor, edit there and cancel. Check one cancellation in the original conversation, then speak again on the same call. Repeat from typed Chat during Live with a fictional number. Check spoken cancellation, a lock, a dropped or changed call and a reconnect. A stale request must never reopen the editor. Compare mirroring with starting a Jarvis broadcast mid-review, in the picker and in the composer. Check the first and last shared frames for private content.
 
+For a text to yourself, ask in Danish (“skriv til mig selv”), give the text in the next turn and check that no contact search runs. Type or pick your number, remember it, cancel in Apple’s editor, then ask again in English (“text myself”) and check it is filled in. Leave the app while the preview is open and return: it must still be there and Chat must still say sending is unconfirmed. Forget the number at the end.
+
 ## Shortcuts and Messages handoff
 
 What Apple publicly supports:

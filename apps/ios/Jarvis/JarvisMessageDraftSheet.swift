@@ -72,6 +72,8 @@ private struct MessageDraftSheet: View {
     @State private var grant: Grant?
     @State private var result: Draft.Outcome?
     @State private var editorVisible = false
+    @State private var typedNumber: String?
+    @State private var saveFailed = false
 
     private struct Grant: Equatable {
         let searchID: UUID
@@ -88,8 +90,7 @@ private struct MessageDraftSheet: View {
         let live = LiveVoiceCall.shared
         return !draft.matchesCall(live.messagesCall, editorVisible: editorVisible && live.liveStartNumber == nil) ||
             live.isSharingScreen ||
-            VoiceScreenModel.shared.isScreenSharing || JarvisComposition.accountAccessSuspended ||
-            (!draft.composing && runtime.connectionStatus != .connected)
+            VoiceScreenModel.shared.isScreenSharing || JarvisComposition.accountAccessSuspended
     }
 
     private var obscured: Bool { invalid || phase != .active || covered }
@@ -128,11 +129,13 @@ private struct MessageDraftSheet: View {
             if expired { close() }
         }
         .onChange(of: phase) { _, value in
-            if value == .background { close() }
+            // The preview waits for him, for example while he looks up a number. Only Apple's editor closes here.
+            if value == .background && draft?.composing == true { close() }
         }
         .task { await observeBroadcast() }
         .onChange(of: draft?.searchID) { _, _ in
             choices = []
+            typedNumber = nil
         }
         .task(id: draft?.revision) {
             guard let draft else { return }
@@ -156,7 +159,10 @@ private struct MessageDraftSheet: View {
         })) { original in
             MessagePhonePicker { choice in
                 guard let current = draft, !obscured, current.revision == original.revision else { return }
-                runtime.changeMessageDraft(current, choice.map(Draft.Change.choose) ?? .pick(false))
+                typedNumber = nil
+                runtime.changeMessageDraft(current, choice.map {
+                    current.isToSelf ? Draft.Change.ownNumber($0.number) : .choose($0)
+                } ?? .pick(false))
             }
             .messagePrivacy(obscured)
             .task { await observeBroadcast() }
@@ -214,7 +220,25 @@ private struct MessageDraftSheet: View {
             get: { self.draft?.recipient ?? "" },
             set: { value in edit(.revise(recipient: value, body: nil)) }
         ), placeholder: "Name or phone number", identifier: "messages.to")
-        if let choice = draft.choice {
+        if draft.isToSelf {
+            JarvisField(label: "My number", text: Binding(
+                get: {
+                    // Keep his spacing while it still spells the chosen number; otherwise show the draft's.
+                    let number = self.draft?.choice?.number
+                    if let typedNumber, Draft.phoneNumber(typedNumber) == number { return typedNumber }
+                    return number ?? ""
+                },
+                set: { value in
+                    guard !obscured else { return }
+                    typedNumber = value
+                    saveFailed = false
+                    edit(.ownNumber(value))
+                }
+            ), placeholder: "Phone number", error: saveFailed ? "Couldn’t update the saved number." : nil,
+                        identifier: "messages.myNumber")
+                .keyboardType(.phonePad)
+                .textContentType(.telephoneNumber)
+        } else if let choice = draft.choice {
             Text(subtitle(choice)).jarvisType(.body).foregroundStyle(design.palette.ink)
         } else {
             if !choices.isEmpty {
@@ -237,8 +261,31 @@ private struct MessageDraftSheet: View {
                 }
             }
         }
-        JarvisLabelledButton(title: "Choose from Contacts", systemImage: "person.crop.circle", identifier: "messages.pick") {
+        JarvisLabelledButton(title: draft.isToSelf ? "Choose my number from Contacts" : "Choose from Contacts",
+                             systemImage: "person.crop.circle", identifier: "messages.pick") {
             runtime.changeMessageDraft(draft, .pick(true))
+        }
+        if draft.isToSelf {
+            if let choice = draft.choice, choice.number != draft.ownNumber {
+                JarvisLabelledButton(title: "Remember as my number on this iPhone", systemImage: "checkmark",
+                                     identifier: "messages.myNumber.remember") {
+                    keep(choice.number, for: draft)
+                }
+            }
+            if draft.ownNumber != nil {
+                JarvisLabelledButton(title: "Forget saved number", systemImage: "trash",
+                                     identifier: "messages.myNumber.forget", isDestructive: true) {
+                    keep(nil, for: draft)
+                }
+            }
+        }
+    }
+
+    private func keep(_ number: String?, for draft: Draft) {
+        guard !obscured else { return }
+        saveFailed = false
+        Task {
+            if await runtime.keepOwnNumber(number, for: draft) { typedNumber = nil } else { saveFailed = true }
         }
     }
 

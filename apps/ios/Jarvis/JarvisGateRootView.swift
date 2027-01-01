@@ -672,6 +672,8 @@ private final class JarvisGateModel: ObservableObject {
 
         do {
             _ = try await client.createOwnerSession()
+            // Reading under the new owner removes a previous owner's saved number.
+            _ = await MessageOwnNumber.read()
             // The server judges a new sign-in again.
             JarvisFactoryVerdicts.shared.allow()
             openingMemory.startAccount()
@@ -716,6 +718,7 @@ private final class JarvisGateModel: ObservableObject {
         presentation = .loading
         if openingState == .visible { finishOpening() }
         refreshOverlay()
+        await MessageOwnNumber.keep(nil)
         let watchRevoked = await JarvisWatchBridge.shared.disconnect()
         // While the session still exists, so Jarvis can be told the grocery list is unlinked.
         let groceriesUnlinked = await JarvisGroceryCoordinator.shared.signOut()

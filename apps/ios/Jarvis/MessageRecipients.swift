@@ -10,7 +10,9 @@ enum MessageRecipients {
 
     static func find(_ name: String, granted: [String]? = nil) async -> Matches {
         let access = CNContactStore.authorizationStatus(for: .contacts)
-        guard access == .authorized || access == .limited, !name.isEmpty else { return Matches() }
+        guard access == .authorized || access == .limited, !name.isEmpty, !JarvisMessageDraft.isSelf(name) else {
+            return Matches()
+        }
         return await Task.detached(priority: .userInitiated) {
             let keys = [CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey,
                         CNContactNicknameKey, CNContactPhoneNumbersKey] as [CNKeyDescriptor]
@@ -34,6 +36,35 @@ enum MessageRecipients {
             }
             return Matches(choices: choices, contactCount: people.count, numberCount: people.first?.phoneNumbers.count ?? 0)
         }.value
+    }
+}
+
+/// The Keychain copy of Dan's own number for the signed-in owner. iOS offers no way to read it from the system.
+enum MessageOwnNumber {
+    static func read() async -> String? {
+        await store?.read(owner: owner())
+    }
+
+    /// Saves the number Dan chose, or removes the saved one when nil.
+    @discardableResult
+    static func keep(_ number: String?) async -> Bool {
+        guard let store else { return false }
+        do {
+            if let number { try await store.save(number, owner: owner()) } else { try await store.remove() }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static var store: JarvisOwnNumberStore? {
+        (try? KeychainTokenStore(account: "messages-own-number")).map { JarvisOwnNumberStore(storage: $0) }
+    }
+
+    private static func owner() async -> String? {
+        guard let session = try? await KeychainTokenStore().readSession() else { return nil }
+        // A sign-in saved by an older build carries no account ID. The server only issues sessions to its one owner.
+        return session.ownerID.flatMap { $0.isEmpty ? nil : $0 } ?? "owner"
     }
 }
 

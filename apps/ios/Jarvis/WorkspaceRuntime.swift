@@ -67,9 +67,8 @@ final class WorkspaceRuntime: ObservableObject {
     private var lastPresentedViewId: String?
     private var activeSessionID: String? {
         didSet {
-            if let draft = messageHandoff.presented, !draft.composing, draft.origin.sessionId != activeSessionID {
-                finishMessageDraft(draft, .unavailable)
-            }
+            // A preview stays pending through a reconnect. Only Cancel, Apple's editor or a privacy boundary ends it.
+            if activeSessionID != nil { messageHandoff.rebind(currentConnectionOrigin()) }
             htmlDeliveries.setActiveSession(activeSessionID)
             refreshHiddenDeliveries()
         }
@@ -1004,7 +1003,8 @@ final class WorkspaceRuntime: ObservableObject {
             _ = try await acknowledge()
             return
         }
-        guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call),
+        let ownNumber = await MessageOwnNumber.read()
+        guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call, ownNumber: ownNumber),
               messageHandoff.reserve(draft) else {
             _ = try await acknowledge("The call changed, the draft is incomplete or there is already a Messages draft open.")
             return
@@ -1025,12 +1025,22 @@ final class WorkspaceRuntime: ObservableObject {
             finishMessageDraft(draft, .cancelled)
             return
         }
-        guard matches(draft.origin), draft.call == LiveVoiceCall.shared.messagesCall, canShowMessages,
-              VoiceScreenShareBridge().runningOwner == nil else {
+        guard draft.origin.sessionGeneration == sessionGeneration, draft.call == LiveVoiceCall.shared.messagesCall,
+              canShowMessages, VoiceScreenShareBridge().runningOwner == nil else {
             finishMessageDraft(draft, .unavailable)
             return
         }
         if messageHandoff.apply(change, to: draft.revision) { visibleMessageRevision = nil }
+    }
+
+    /// Only a tap in the preview saves or removes Dan's own number. Nothing learns it from words or other recipients.
+    func keepOwnNumber(_ number: String?, for draft: JarvisMessageDraft) async -> Bool {
+        guard messageHandoff.presented?.id == draft.id, !JarvisComposition.accountAccessSuspended,
+              await MessageOwnNumber.keep(number) else { return false }
+        let revision = messageHandoff.presented?.revision
+        messageHandoff.ownNumberChanged(to: number, draft: draft.id)
+        if messageHandoff.presented?.revision != revision { visibleMessageRevision = nil }
+        return true
     }
 
     func messagePreviewChanged(_ draft: JarvisMessageDraft?) {

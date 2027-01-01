@@ -112,6 +112,12 @@ final class JarvisMessageDraftTests: XCTestCase {
         let unexpected = SynapseStep(saved: try saved("Alex +12025550100"))
         XCTAssertEqual(unexpected.note, Draft.Outcome.unknown.notice)
         XCTAssertEqual(unexpected.names, [])
+        // The live step, before History knows what Dan did in the preview, is pending and never done.
+        let live = SynapseStep(live: try JSONDecoder().decode(ChatToolActivity.self, from: Data(
+            #"{"type":"tool-call-finished","source":"chat","activityId":"00000000-0000-4000-8000-000000000001","messageId":"23","toolName":"draft_message","outcome":"ok"}"#.utf8
+        )), started: nil, finished: nil)
+        XCTAssertEqual(live.status, .unconfirmed)
+        XCTAssertEqual(live.note, "Passed to iPhone. Sending unconfirmed.")
     }
 
     func testRecipientInputsAndExactMatching() throws {
@@ -126,6 +132,108 @@ final class JarvisMessageDraftTests: XCTestCase {
         XCTAssertTrue(direct.canCompose)
         XCTAssertEqual(direct.choice?.number, "+12025550101")
         XCTAssertEqual(direct.body, "I’ll be ten minutes late.\nSee you soon!")
+    }
+
+    func testSelfIsTheWholeRecipientInDanishAndEnglish() {
+        for phrase in ["mig selv", " Mig  Selv. ", "til mig selv", "mig", "mit eget nummer", "myself", "Me", "to myself", "my number"] {
+            XCTAssertTrue(Draft.isSelf(phrase), phrase)
+        }
+        for other in ["Mig Hansen", "Mimi", "Call me Maybe", "me and Alex", "selvi", "my number two", "+12025550100", ""] {
+            XCTAssertFalse(Draft.isSelf(other), other)
+        }
+    }
+
+    func testDraftToSelfKeepsOneChosenNumberAcrossCorrections() throws {
+        let request = command(["recipient": .string("mig selv")])
+        var handoff = JarvisMessageHandoff()
+        let draft = try XCTUnwrap(Draft(command: request, origin: origin, call: call))
+        XCTAssertTrue(handoff.reserve(draft))
+        XCTAssertNil(handoff.accepted(draft.id, current: origin, call: call, available: true))
+        var shown = try XCTUnwrap(handoff.presented)
+        func apply(_ change: Draft.Change, file: StaticString = #filePath, line: UInt = #line) throws {
+            XCTAssertTrue(handoff.apply(change, to: shown.revision), file: file, line: line)
+            shown = try XCTUnwrap(handoff.presented, file: file, line: line)
+        }
+        // No saved number: nothing is guessed and nothing can be approved.
+        XCTAssertNil(shown.choice)
+        XCTAssertNil(shown.change(for: spoken("approve", shown)))
+        try apply(.ownNumber("+1 202"))
+        try apply(.ownNumber("+1 202 555 0100 ext 4"))
+        XCTAssertNil(shown.choice)
+        try apply(.ownNumber("+1 202 555 0100"))
+        XCTAssertEqual(shown.recipient, "mig selv")
+        XCTAssertEqual(shown.choice?.number, "+12025550100")
+        XCTAssertNil(shown.ownNumber, "A one-time number is not learned")
+        for change in [Draft.Change.revise(recipient: nil, body: "Buy milk."), .revise(recipient: "myself", body: nil),
+                       .pick(true), .pick(false)] { try apply(change) }
+        XCTAssertEqual(shown.choice?.number, "+12025550100")
+        XCTAssertEqual(shown.body, "Buy milk.")
+        // Another recipient never becomes Dan's number, and he has to choose it again afterwards.
+        try apply(.revise(recipient: "+1 202 555 0101", body: nil))
+        XCTAssertFalse(handoff.apply(.ownNumber("+12025550100"), to: shown.revision))
+        try apply(.revise(recipient: "mig selv", body: nil))
+        XCTAssertNil(shown.choice)
+
+        try apply(.ownNumber("+12025550100"))
+        handoff.ownNumberChanged(to: "+12025550100", draft: "other")
+        XCTAssertNil(handoff.presented?.ownNumber)
+        handoff.ownNumberChanged(to: "+12025550100", draft: shown.id)
+        XCTAssertEqual(handoff.presented?.revision, shown.revision, "Remembering changes nothing in the message")
+        try apply(.revise(recipient: "Taylor", body: nil))
+        try apply(.revise(recipient: "me", body: nil))
+        XCTAssertEqual(shown.choice?.number, "+12025550100")
+        handoff.ownNumberChanged(to: nil, draft: shown.id)
+        XCTAssertNil(handoff.presented?.choice)
+        XCTAssertNil(handoff.presented?.ownNumber)
+        XCTAssertNotEqual(handoff.presented?.revision, shown.revision)
+    }
+
+    func testSavedNumberAddressesLaterDraftsAndPreviewSurvivesReconnect() throws {
+        let request = command(["recipient": .string("Myself")], live: false)
+        var handoff = JarvisMessageHandoff()
+        let draft = try XCTUnwrap(Draft(command: request, origin: origin, call: nil, ownNumber: "+12025550100"))
+        XCTAssertTrue(draft.canCompose)
+        XCTAssertEqual(draft.choice, Draft.Choice(name: "Myself", label: "My number", number: "+12025550100"))
+        let other = try XCTUnwrap(Draft(command: command(live: false), origin: origin, call: nil, ownNumber: "+12025550100"))
+        XCTAssertNil(other.choice)
+        XCTAssertTrue(handoff.reserve(draft))
+        XCTAssertNil(handoff.accepted(draft.id, current: origin, call: nil, available: true))
+
+        let replaced = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 3, sessionId: "phone-2")
+        handoff.rebind(WorkspaceConnectionOrigin(sessionGeneration: 2, streamGeneration: 3, sessionId: "account"))
+        XCTAssertEqual(handoff.presented?.origin, origin)
+        handoff.rebind(replaced)
+        let shown = try XCTUnwrap(handoff.presented)
+        let later = command(["action": .string("revise"), "revision": .string(shown.revision), "messageId": .string("24"),
+                             "body": .string("Later.")], live: false)
+        XCTAssertNil(handoff.applyFollowUp(later, current: origin, call: nil, visibleRevision: shown.revision))
+        XCTAssertEqual(handoff.applyFollowUp(later, current: replaced, call: nil, visibleRevision: shown.revision), .changed)
+    }
+
+    func testOwnNumberIsReadOnlyByTheOwnerWhoSavedIt() async throws {
+        let storage = MemoryTokenStore()
+        let store = JarvisOwnNumberStore(storage: storage)
+        try await store.save("+1 202 555 0100", owner: "first")
+        var saved = await store.read(owner: "first")
+        XCTAssertEqual(saved, "+12025550100")
+        saved = await store.read(owner: nil)
+        XCTAssertNil(saved)
+        saved = await store.read(owner: "first")
+        XCTAssertEqual(saved, "+12025550100", "An unreadable session removes nothing")
+        saved = await store.read(owner: "second")
+        XCTAssertNil(saved)
+        saved = await store.read(owner: "first")
+        XCTAssertNil(saved, "Another account removed it")
+        for (number, owner) in [("Alex", "first"), ("+12025550100", "")] {
+            do {
+                try await store.save(number, owner: owner)
+                XCTFail("Saved \(number) for \(owner)")
+            } catch {}
+        }
+        try await store.save("+12025550100", owner: "first")
+        try await store.remove()
+        saved = await store.read(owner: "first")
+        XCTAssertNil(saved)
     }
 
     func testAmbiguityRequiresSelectionEvenWhenOneNumberIsUnusable() throws {
@@ -241,4 +349,11 @@ final class JarvisMessageDraftTests: XCTestCase {
         let second = try XCTUnwrap(handoff.presented)
         XCTAssertNil(handoff.finish(second.id, outcome: .cancelled, session: 2, call: call))
     }
+}
+
+private actor MemoryTokenStore: TokenStore {
+    private var value: String?
+    func read() async throws -> String? { value }
+    func write(_ token: String) async throws { value = token }
+    func delete() async throws { value = nil }
 }

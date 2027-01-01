@@ -45,10 +45,12 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
     public private(set) var searchID = UUID()
     public private(set) var composing = false
     public private(set) var picking = false
-    public let origin: WorkspaceConnectionOrigin
+    /// Dan's own number as he last saved it on this device; nil until he chooses to remember one.
+    public private(set) var ownNumber: String?
+    public fileprivate(set) var origin: WorkspaceConnectionOrigin
     public let call: Call?
 
-    public init?(command: WorkspaceCommand, origin: WorkspaceConnectionOrigin, call: Call?) {
+    public init?(command: WorkspaceCommand, origin: WorkspaceConnectionOrigin, call: Call?, ownNumber: String? = nil) {
         let fields = command.fields
         guard command.operation == "message-draft", UUID(uuidString: command.commandId) != nil,
               origin.sessionId != nil, fields["target"] == .string("phone"),
@@ -71,12 +73,38 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         body = text
         self.origin = origin
         self.call = call
-        choice = Choice(name: recipient, label: "", number: recipient)
+        self.ownNumber = ownNumber.flatMap(Self.phoneNumber)
+        choice = Self.directChoice(recipient, ownNumber: self.ownNumber)
+    }
+
+    public var isToSelf: Bool { Self.isSelf(recipient) }
+
+    /// Only the whole recipient counts, so a name that merely contains "mig" or "me" stays an ordinary contact.
+    public static func isSelf(_ recipient: String) -> Bool {
+        selfRecipients.contains(recipient.lowercased()
+            .split(whereSeparator: { $0.isWhitespace || $0.isPunctuation }).joined(separator: " "))
+    }
+
+    private static let selfRecipients: Set<String> = [
+        "mig", "mig selv", "til mig", "til mig selv", "mit nummer", "mit eget nummer", "mit telefonnummer",
+        "mit eget telefonnummer", "mit mobilnummer", "mit eget mobilnummer", "min telefon", "min egen telefon",
+        "min mobil", "min egen mobil", "me", "myself", "my self", "to me", "to myself", "my number", "my own number",
+        "my phone", "my own phone", "my phone number", "my own phone number", "my mobile", "my own mobile",
+        "my mobile number", "my own mobile number",
+    ]
+
+    private static let ownNumberLabel = "My number"
+
+    private static func directChoice(_ recipient: String, ownNumber: String?) -> Choice? {
+        guard isSelf(recipient) else { return Choice(name: recipient, label: "", number: recipient) }
+        return ownNumber.flatMap { Choice(name: recipient, label: ownNumberLabel, number: $0) }
     }
 
     public enum Change: Equatable, Sendable {
         case revise(recipient: String?, body: String?)
         case choose(Choice)
+        /// A number Dan typed or picked for a draft to himself. The draft stays addressed to himself.
+        case ownNumber(String)
         case pick(Bool)
         case approve
         case cancel
@@ -126,8 +154,13 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         switch change {
         case .revise(let name, let text):
             if let name, name != recipient {
+                // Another way of saying "me" keeps the number already chosen for it.
+                if isToSelf, Self.isSelf(name), let current = choice {
+                    choice = Choice(name: name, label: current.label, number: current.number)
+                } else {
+                    choice = Self.directChoice(name, ownNumber: ownNumber)
+                }
                 recipient = name
-                choice = Choice(name: name, label: "", number: name)
                 searchID = UUID()
             }
             if let text { body = text }
@@ -136,6 +169,10 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
             choice = selection
             recipient = selection.name
             searchID = UUID()
+        case .ownNumber(let number):
+            guard isToSelf else { return false }
+            picking = false
+            choice = Choice(name: recipient, label: Self.ownNumberLabel, number: number)
         case .pick(let isPicking):
             picking = isPicking
         case .approve:
@@ -145,6 +182,16 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         }
         revision = UUID().uuidString
         return true
+    }
+
+    fileprivate mutating func ownNumberChanged(to number: String?) {
+        guard !composing else { return }
+        // Forgetting the saved number also takes it off this preview.
+        if number == nil, isToSelf, choice?.number == ownNumber, choice != nil {
+            choice = nil
+            revision = UUID().uuidString
+        }
+        ownNumber = number
     }
 
     private static func validID(_ value: String) -> Bool {
@@ -213,6 +260,18 @@ public struct JarvisMessageHandoff: Equatable, Sendable {
 
     public mutating func abandon(_ id: String) {
         if preparing?.id == id { preparing = nil }
+    }
+
+    /// A replacement stream of the same sign-in takes over the open preview, which stays pending.
+    public mutating func rebind(_ origin: WorkspaceConnectionOrigin) {
+        guard presented?.origin.sessionGeneration == origin.sessionGeneration else { return }
+        presented?.origin = origin
+    }
+
+    /// After Dan remembered or removed his number on this device.
+    public mutating func ownNumberChanged(to number: String?, draft id: String) {
+        guard presented?.id == id else { return }
+        presented?.ownNumberChanged(to: number)
     }
 
     /// Also used for local edits. Even changing a number back to its previous value creates a new revision.

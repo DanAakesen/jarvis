@@ -657,7 +657,9 @@ The iPhone keeps a note or calendar edit that is not yet confirmed by the server
 
 ## iPhone Messages preview
 
-`WorkspaceRuntime` takes the authenticated phone command once. `JarvisMessageHandoff` keeps the draft in memory, scoped to the login, stream and Live call. `JarvisMessageDraftSheet` presents over the existing conversation. Contacts lookup stays on the phone and uses only already shared contacts or an explicit selection. Each edit or number change replaces the opaque revision advertised with the workspace snapshot. The editor receives the chosen number and text once. Only its delegate can report submission. The original action gets the [receipt](ios/integration-contract.md#messages-draft) and Chat refreshes History. No new call or microphone starts.
+`WorkspaceRuntime` takes the authenticated phone command once. `JarvisMessageHandoff` keeps the draft in memory, scoped to the login and Live call. A preview stays pending when the app is backgrounded or the workspace stream reconnects; the replacement stream takes it over. `JarvisMessageDraftSheet` presents over the existing conversation. Contacts lookup stays on the phone and uses only already shared contacts or an explicit selection. Each edit or number change replaces the opaque revision advertised with the workspace snapshot. The editor receives the chosen number and text once. Only its delegate can report submission. The original action gets the [receipt](ios/integration-contract.md#messages-draft) and Chat refreshes History. No new call or microphone starts.
+
+A recipient that is only a Danish or English word for the owner ("mig selv", "myself") never reaches Contacts search. The phone resolves it to the number Dan chose to remember, or asks him to type or pick it; iOS offers no way to read it. `JarvisOwnNumberStore` keeps it in the device-only, non-synchronizable Keychain, tied to the signed-in account. Only an explicit tap saves or removes it, and sign-out removes it. It never goes to the backend, receipts or logs.
 
 ## iPhone Messages handoff proof
 
