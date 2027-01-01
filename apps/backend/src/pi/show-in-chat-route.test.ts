@@ -983,6 +983,23 @@ describe('Apple Maps through the shared PI door', () => {
     }
   });
 
+  it('keeps a failed forecast visual when the retry drew none', async () => {
+    const provider = createOpenMeteoStub();
+    const empty = (async (url: URL) => {
+      const body = await (await provider.fetch(url)).json() as Json;
+      for (const values of Object.values((body.daily ?? {}) as Record<string, unknown[]>)) if (typeof values[0] === 'number') values.fill(null);
+      return Response.json(body);
+    }) as unknown as typeof fetch;
+    const { registry, tool } = setup('chat', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), empty)]);
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'weather' });
+    const args = { location: 'Aarhus', days: 3, present: 'visual' };
+    await tool('call_tool', { turn: grant.turn, name: 'weather', arguments: args });
+    const retried = await tool('call_tool', { turn: grant.turn, name: 'weather', arguments: { ...args, report: false } });
+    expect(retried.result.confirmation).toContain('no chart was added');
+    expect(grant.receipts.map(receipt => [receipt.failed === true, receipt.superseded === true])).toEqual([[true, false], [false, false]]);
+  });
+
   it('keeps the forecast after a retry only once across tools, without suppressing a different chart or location', async () => {
     const artifacts = new InMemoryHtmlArtifacts();
     const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch);
@@ -1015,9 +1032,11 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
   const find = (query: string) => ({ mcp: { tool: 'find_tools' as const, args: { query } } });
   /** The name the last read's answer gave, as a model copies it into `shows`. */
   const lastRef = (tools: readonly McpRecord[]) => [...tools].reverse().find(tool => tool.outcome.body?.resultRef)!.outcome.body!.resultRef as string;
-  const call = (name: string, args: Record<string, unknown>, shows = false) => [find(name), { mcp: { tool: 'call_tool' as const,
-    args: shows ? (tools: readonly McpRecord[]) => ({ name, arguments: args, shows: [lastRef(tools)] }) : { name, arguments: args } } }];
-  const draw = (block: Record<string, unknown>, shows = false) => call('show_in_chat', { version: 1, source: { label: 'Jarvis' }, ...block }, shows);
+  const call = (name: string, args: Record<string, unknown>, shows: boolean | string[] = false) => [find(name), { mcp: { tool: 'call_tool' as const,
+    args: shows ? (tools: readonly McpRecord[]) => ({ name, arguments: args, shows: shows === true ? [lastRef(tools)] : shows })
+      : { name, arguments: args } } }];
+  const draw = (block: Record<string, unknown>, shows: boolean | string[] = false) =>
+    call('show_in_chat', { version: 1, source: { label: 'Jarvis' }, ...block }, shows);
   const viewOf = (title: string, renderer: string, data: unknown) => ({
     type: 'view', title, summary: title, data: { view: { version: 1, title, renderer, source: { id: 'now', status: 'complete' }, data } },
   });
@@ -1110,18 +1129,48 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     await expectReopened(world, [distinct, unrelated, firstOnly, cutOff, partial, interrupted]);
   }, 60_000);
 
-  it('stays silent after a redraw of the same results, and keeps the words of mixed and ordinary questions', async () => {
+  it('keeps a failed visual in the words unless the same one is redrawn, and ignores a name given before its read', async () => {
+    const world = await createParityWorld();
+    const points: Array<[string, number]> = [['16/11', 100], ['17/11', 120]];
+    const broken = (title: string, unit: string) => draw(chartOf(title, unit, 'line', []), true);
+    const chart = (title: string, unit: string) => draw(chartOf(title, unit, 'line', points), true);
+    const table = (title: string) => draw(viewOf(title, 'table', { columns: ['Løft', 'kg'], rows: [['Squat', 100]] }), true);
+    // One read, two requests: the drawn one never stands for the failed one.
+    const cases: ReadonlyArray<readonly [string, ReturnType<typeof draw>, ReturnType<typeof draw>, string]> = [
+      ['Show me a budget trend and the monthly totals', broken('Budget trend', 'DKK'), table('Monthly totals'), recoveryCopy.generic.en],
+      ['Vis mig mine løft som graf og tabel', broken('Løft', 'kg'), table('Løft'), recoveryCopy.generic.da],
+      ['Show me my weight and my reps', broken('Reps', 'reps'), chart('Weight', 'kg'), recoveryCopy.generic.en],
+      ['Vis mig mine løft i kilo og gentagelser', broken('Løft', 'reps'), chart('Løft', 'kg'), recoveryCopy.generic.da],
+    ];
+    const answers = [];
+    for (const [text, failed, drawn, words] of cases) {
+      const answer = await ask(world, text, [...lifts, ...failed, ...drawn]);
+      expect(answer.blocks).toHaveLength(1);
+      expect(answer.text).toContain(words);
+      answers.push(answer);
+    }
+
+    // A guessed or early name covers nothing: the chart says r2 before the tasks are read as r2.
+    const early = await ask(world, 'Show me a plan and my open tasks', [...draw(chartOf('Plan', 'kg', 'line', points), ['r2', 'r9']), ...tasks]);
+    expect(early.blocks).toEqual(['chart:Plan']);
+    expect(early.text).toContain('Pay rent');
+    await expectReopened(world, [...answers, early]);
+  }, 60_000);
+
+  it('stays silent after the same chart is corrected, draws it once, and keeps the words of mixed and ordinary questions', async () => {
     const world = await createParityWorld();
 
-    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...lifts, ...brokenChart(true),
-      ...draw(chartOf('Løfteudvikling', 'kg', 'line', [['16/11', 100]]), true)]);
-    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løfteudvikling']]);
+    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...lifts, ...brokenChart(true), ...liftChart(true), ...liftChart(true)]);
+    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løft']]);
+
+    const repaired = await ask(world, 'Show me my lifts again', [...lifts, ...draw(chartOf('Løft', 'kg', 'line', []), true), ...liftChart(true)]);
+    expect([repaired.text, repaired.blocks]).toEqual(['', ['chart:Løft']]);
 
     const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks', true), { say: 'Pay rent is first.' }]);
     expect([mixed.text, mixed.blocks]).toEqual(['Pay rent is first.', ['view:Open tasks']]);
 
     const ordinary = await ask(world, 'What do I need to do today?', [...tasks, { say: 'Pay rent.' }]);
     expect([ordinary.text, ordinary.blocks]).toEqual(['Pay rent.', []]);
-    await expectReopened(world, [redrawn, mixed, ordinary]);
+    await expectReopened(world, [redrawn, repaired, mixed, ordinary]);
   }, 60_000);
 });

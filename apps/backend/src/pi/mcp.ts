@@ -35,6 +35,7 @@ import { safeActionConfirmation } from './brain/comms.js';
 import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
 import { boundedConfirmation, classifyResult, classifyResultStatus, hasNoChangeFlag, receiptOutcome, saysSomethingIsMissing, unconfirmedOutcome } from './action-outcome.js';
 import { partialNote } from '../core/list-readout.js';
+import { wantsVisualPresentation } from '../core/native-results.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 import { toldBy, unresolvedReceipt } from './tool-telling.js';
 
@@ -400,23 +401,34 @@ interface VisualAttempt {
 /** What each failed call of typed Chat asked for, kept so that a later call for the same thing can replace it. */
 const failedAttempts = new WeakMap<PiTurnGrant['receipts'][number], VisualAttempt & { readonly refused: boolean }>();
 
-/** A drawing is the same subject by its title, or by the saved app it revises. */
-function subjectsOf(args: Record<string, unknown>): string[] {
-  const view = isRecord(args.view) ? args.view : args;
-  const title = typeof view.title === 'string' ? view.title.trim().toLocaleLowerCase() : '';
-  return [...(title ? [`title:${title}`] : []), ...(typeof args.artifactId === 'string' ? [`artifact:${args.artifactId}`] : [])];
-}
-
-/** The named results decide when both drawings name them; otherwise the title or saved app does. */
-function sameDrawing(failed: VisualAttempt, done: VisualAttempt): boolean {
-  if (failed.shows?.length && done.shows?.length) return failed.shows.every(ref => done.shows!.includes(ref));
-  const drawn = subjectsOf(done.args);
-  return subjectsOf(failed.args).some(subject => drawn.includes(subject));
+/** What a drawing call presents: its form, its name (a saved app by its id) and the units a chart plots. */
+function presentationOf(args: Record<string, unknown>) {
+  const data = isRecord(args.data) ? args.data : {};
+  // A window or view block names its form in the view's renderer, another Chat block in `type`; the rest are saved HTML apps.
+  const view = isRecord(args.view) ? args.view : isRecord(data.view) ? data.view : undefined;
+  const title = args.title ?? view?.title;
+  const panels: unknown[] = Array.isArray(data.panels) ? data.panels : [];
+  return {
+    form: view?.renderer ?? args.type ?? 'html',
+    name: args.artifactId ?? (typeof title === 'string' ? title.trim().toLocaleLowerCase() : ''),
+    units: new Set(panels.flatMap(panel => isRecord(panel) && typeof panel.unit === 'string' ? [panel.unit] : [])),
+  };
 }
 
 /**
- * A failed call stops counting only when a later one provably did the same thing: a drawing shown from the same results, title or
- * saved app, or the same tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
+ * A redraw replaces a failed drawing only when it is the same presentation: same form, name, named results and, where the failed
+ * one gave any, chart units. Shared results or a shared title alone never do.
+ */
+function sameDrawing(failed: VisualAttempt, done: VisualAttempt): boolean {
+  const was = presentationOf(failed.args);
+  const is = presentationOf(done.args);
+  return !!was.name && was.name === is.name && was.form === is.form && isDeepStrictEqual(new Set(failed.shows), new Set(done.shows)) &&
+    (!was.units.size || isDeepStrictEqual(was.units, is.units));
+}
+
+/**
+ * A failed call stops counting only when a later one provably did the same thing: the same presentation shown, or the same data
+ * tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
  */
 function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly shown: boolean }): void {
   for (const list of [grant.receipts, grant.unreceipted]) {
@@ -425,7 +437,8 @@ function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly 
       if (!attempt || earlier.unresolved || (earlier.action && !earlier.presentationOnly)) return;
       const replaced = attempt.composes
         ? done.composes && done.shown && sameDrawing(attempt, done)
-        : attempt.tool === done.tool && (attempt.refused || Object.keys(done.args).length === Object.keys(attempt.args).length) &&
+        : attempt.tool === done.tool && (done.shown || !wantsVisualPresentation(attempt.args)) &&
+          (attempt.refused || Object.keys(done.args).length === Object.keys(attempt.args).length) &&
           Object.entries(attempt.args).every(([key, value]) => isDeepStrictEqual(done.args[key], value));
       if (replaced) list[at] = { ...earlier, superseded: true };
     });
@@ -1109,6 +1122,9 @@ export function createPiMcpRoutes(options: {
       const { grant } = door;
       if (!grant) return say({ tool: input.name, outcome: 'refused', result: { refused: unknownTurn } }, true);
       grant.requests.count += 1;
+      // A visual shows only what was read before it was asked for: a guessed, unknown or later name is dropped.
+      const read = new Set([...grant.receipts, ...grant.unreceipted].flatMap(call => call.ref ? [call.ref] : []));
+      const shows = input.shows?.filter(ref => read.has(ref));
       if (grant.brain) {
         let disabled: ReadonlySet<string> = new Set<string>(grant.activation?.disabledSources ?? []);
         if (options.situation) {
@@ -1192,7 +1208,7 @@ export function createPiMcpRoutes(options: {
           grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
         } else if (!unknown) {
           noteUnreceipted(grant, { failed: true }, {
-            tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused, shows: input.shows,
+            tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused, shows,
           });
         }
         return {
@@ -1385,12 +1401,12 @@ export function createPiMcpRoutes(options: {
                 ...(outcome === 'ok' && partialVisual !== undefined ? { partialVisual: true as const } : {}),
                 ...(gap ? { gap } : {}),
                 ...(resultRef ? { ref: resultRef } : {}),
-                ...(chat && attached && input.shows ? { shows: input.shows } : {}),
+                ...(chat && attached && shows ? { shows } : {}),
                 ...(presents ? { presentationOnly: true as const } : {}),
               };
               grant.receipts.push(receipt);
               if (chat) {
-                const attempt = { tool: tool.name, args: input.arguments, shows: input.shows,
+                const attempt = { tool: tool.name, args: input.arguments, shows,
                   composes: tool.composesVisual === true && (tool.presentationOnly === undefined || presents) };
                 if (told.failed) failedAttempts.set(receipt, { ...attempt, refused: outcome === 'refused' });
                 else if (outcome === 'ok') supersedeAttempts(grant, { ...attempt, shown: attached });
