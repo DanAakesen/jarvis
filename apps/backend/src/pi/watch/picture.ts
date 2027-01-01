@@ -13,9 +13,9 @@ import {
 import { MAX_PI_FILE_BYTES, type PiAreaStore } from '../area.js';
 import type { PiBrainRun } from '../turns.js';
 import { WatchError } from './note.js';
-import { picturePath } from './picture-path.js';
+import { archivedPicturePath, picturePath } from './picture-path.js';
 
-export { picturePath };
+export { archivedPicturePath, picturePath };
 
 const heading = '# Current questions\n\nUse watch_list to inspect each question and its evidence.\n\n## Trail\n';
 const line = (max: number) => z.string().trim().min(1).max(max).regex(/^[^\p{Cc}\p{Cf}]+$/u);
@@ -108,11 +108,11 @@ export function createPicture(options: {
   const { area, settings, now } = options;
   const fetcher = options.fetch ?? fetchWatchFeed;
   let warned = false;
-  async function read(signal: AbortSignal) {
+  async function read(signal: AbortSignal, documents: Pick<PiAreaStore, 'read'> = area) {
     try {
-      const current = await area.read(picturePath, signal);
+      const current = await documents.read(picturePath, signal);
       // A pre-picture revision can file this document as a closed standing watch. Never start over its owner stops.
-      if (!current && await area.read('PI/Watches/Closed/Current.focus.md', signal)) {
+      if (!current && await documents.read(archivedPicturePath, signal)) {
         throw new WatchError('unavailable', 'The current watches were archived. Restore the original document before making changes.');
       }
       const value = parse(current?.content);
@@ -138,14 +138,17 @@ export function createPicture(options: {
     });
     if (result.changed) options.changed?.();
   }
-  async function verified(signal: AbortSignal) {
-    const { sources, paused } = await settings();
+  /** `known` is the settings and documents the caller has just read, so neither is read again. */
+  async function verified(signal: AbortSignal, known?: {
+    readonly settings: ProactiveSettings; readonly documents: Pick<PiAreaStore, 'read'>;
+  }) {
+    const { sources, paused } = known?.settings ?? await settings();
     if (paused || !sources.notes) return [];
-    return (await read(signal)).open.filter(entry => enabled(entry, sources));
+    return (await read(signal, known?.documents)).open.filter(entry => enabled(entry, sources));
   }
   // A damaged document must never look like a verified stop or be overwritten as an empty picture.
-  async function active(signal: AbortSignal) {
-    return verified(signal).catch(() => { signal.throwIfAborted(); return []; });
+  async function active(signal: AbortSignal, known?: Parameters<typeof verified>[1]) {
+    return verified(signal, known).catch(() => { signal.throwIfAborted(); return []; });
   }
   async function reconcile(name: string, raw: unknown, result: string, next: Date | null, run: PiBrainRun, signal: AbortSignal) {
     if (!run.reviewWatches || run.rehearsal) return refused('Reconcile only during an authorised priorities review.');
