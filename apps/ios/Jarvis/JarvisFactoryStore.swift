@@ -126,6 +126,8 @@ final class JarvisFactoryStore: ObservableObject {
     /// The page has been on screen, so reports may settle answers. The launch warm-up only reads.
     private var isShown = false
     private var unreconciled = Set<String>()
+    /// The server refused this account's project list.
+    private var isRefused = false
 
     init(verdicts: FactoryVerdictStore = JarvisFactoryVerdicts.shared) {
         self.verdicts = verdicts
@@ -149,14 +151,16 @@ final class JarvisFactoryStore: ObservableObject {
         context = FactoryViewContext()
         isShown = false
         unreconciled = []
+        isRefused = false
     }
 
     /// The server refused or removed the project list without the account changing. What it said is hidden; the New
-    /// task draft, filters, where Dan was and answers he has not sent stay with this session. A refused sign-in also
-    /// stops sending until a page connects again; warm-up connects nothing.
+    /// task draft, filters, where Dan was and answers he has not sent stay with this session. A refused account also
+    /// stops sending until the server lists the projects again, a rejected sign-in until a page connects.
     private func withdraw(_ error: any Error) {
         dropServerData()
         let failure = error as? JarvisClientError
+        if failure == .notOwner { isRefused = true }
         if failure == .notOwner || failure == .signInRequired { verdicts.disconnect() }
         list.unavailable()
     }
@@ -275,7 +279,7 @@ final class JarvisFactoryStore: ObservableObject {
             return false
         }
         isShown = true
-        verdicts.connect(client)
+        if !isRefused { verdicts.connect(client) }
         for projectID in unreconciled { reconcile(projectID) }
         unreconciled = []
         let generation = generation
@@ -975,6 +979,11 @@ final class JarvisFactoryStore: ObservableObject {
     private func listed(_ value: [FactoryProject], since: Date, quiet: Bool, warming: Bool, behind: Bool) {
         projects = value
         guard warming else {
+            if isRefused, let client {
+                // Access is back, so the answers that waited go now.
+                isRefused = false
+                verdicts.connect(client)
+            }
             context.reconcile(listed: value.map(\.id))
             // A check reads the reports itself, so nothing it starts outlives it.
             if !behind { refresh(since: since, quiet: quiet) }

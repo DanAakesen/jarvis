@@ -422,7 +422,7 @@ struct FactoryNewTaskBar: View {
                 title: copy.text(.createTask),
                 identifier: "factory.newTask.create",
                 isBusy: draft.creating,
-                isDisabled: !draft.canCreate,
+                isDisabled: !draft.canCreate || !projects.contains(where: { $0.id == draft.projectID }),
                 isEmphasised: true,
                 action: onCreate
             )
