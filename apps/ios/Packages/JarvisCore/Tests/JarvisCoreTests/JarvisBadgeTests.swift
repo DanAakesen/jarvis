@@ -618,6 +618,28 @@ final class JarvisBadgeTests: XCTestCase {
         XCTAssertEqual(icon.totals.last, 0)
     }
 
+    /// The icon said 29 while only Mail's 1 could be seen: every part now sits on a page, on the bar or in More.
+    func testTheBarsFiguresAndMoresAddUpToTheIconWhereverPagesArePinned() {
+        let counts = JarvisBadgeCounts(messages: 1, mail: 1, tasks: 3, factory: 27, chat: 2)
+        let order: [JarvisDestination] = [
+            .status, .proactive, .calendar, .notes, .health, .mail, .softwareFactory, .usage, .banking, .settings,
+        ]
+        for raw in ["", "mail", "softwareFactory,mail", "notes,softwareFactory", "health,calendar"] {
+            let bar = JarvisNavigationBar(raw, pinnable: order)
+            let shown = bar.slots.compactMap { slot in
+                if case .page(let destination) = slot { destination } else { nil }
+            }
+            XCTAssertEqual(
+                counts.count(on: shown) + counts.count(on: bar.morePages(in: order)), counts.total, raw)
+        }
+        XCTAssertEqual(counts.count(on: JarvisNavigationBar("mail", pinnable: order).morePages(in: order)), 30)
+        XCTAssertEqual(counts.spoken(on: .softwareFactory), "27 need you")
+        XCTAssertEqual(counts.spoken(on: .today), "1 new message")
+        XCTAssertEqual(counts.spoken(on: .notes), "3 tasks due or overdue")
+        XCTAssertNil(counts.spoken(on: .calendar))
+        XCTAssertNil(JarvisBadgeCounts(mail: 0).spoken(on: .mail), "Zero is no mark")
+    }
+
     /// The same list at half past midnight: tomorrow's task is due and nothing was read again to know it.
     func testANewDayInCopenhagenMakesTheNextTasksDue() {
         let calendar = JarvisHealthSyncWindow.calendar

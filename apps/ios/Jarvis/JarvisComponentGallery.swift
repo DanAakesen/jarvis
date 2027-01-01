@@ -476,8 +476,8 @@ struct JarvisDesignGallery: View {
                     JarvisFloatingBarTabs(title: "Notes", items: ["Notes", "Tasks", "Graph"].map { JarvisTabItem(tag: $0, title: $0) },
                                           selection: $barTab, isHug: true)
                 }
-                JarvisBottomNavigation(current: .notes, isMoreOpen: false, language: .en, unreadMail: 123,
-                                       onNavigate: { _ in }, onMore: {})
+                JarvisBottomNavigation(current: .notes, isMoreOpen: false, language: .en,
+                                       counts: JarvisBadgeCounts(mail: 123), onNavigate: { _ in }, onMore: {})
             }
         case .messages:
             VStack(spacing: 8) {
@@ -485,8 +485,8 @@ struct JarvisDesignGallery: View {
                     Button("Attach file") {}
                 }
                 .padding(.horizontal, Self.pagePad)
-                JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, unreadMail: 12,
-                                       unreadChat: 3, onNavigate: { _ in }, onMore: {})
+                JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en,
+                                       counts: JarvisBadgeCounts(mail: 12, chat: 3), onNavigate: { _ in }, onMore: {})
             }
         case .controls, .selection, .data, .charts, .composer, .gate:
             EmptyView()

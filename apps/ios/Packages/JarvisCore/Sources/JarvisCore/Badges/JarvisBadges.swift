@@ -49,6 +49,40 @@ public struct JarvisBadgeCounts: Codable, Equatable, Sendable {
     }
 }
 
+public extension JarvisBadgeCounts {
+    /// The page each figure is acted on. Every part belongs to exactly one, so the pages' figures add up to the icon's.
+    func count(on destination: JarvisDestination) -> Int {
+        switch destination {
+        case .today: messages ?? 0
+        case .chat: chat ?? 0
+        case .mail: mail ?? 0
+        case .notes: tasks ?? 0
+        case .softwareFactory: factory ?? 0
+        default: 0
+        }
+    }
+
+    /// Several pages together, such as those More lists.
+    func count(on destinations: [JarvisDestination]) -> Int {
+        destinations.reduce(0) { $0 + count(on: $1) }
+    }
+
+    /// What VoiceOver says after a page's name, in full; nil when nothing waits there.
+    func spoken(on destination: JarvisDestination) -> String? {
+        let count = count(on: destination)
+        guard count > 0 else { return nil }
+        let isOne = count == 1
+        return switch destination {
+        case .today: "\(count) new \(isOne ? "message" : "messages")"
+        case .chat: "\(count) unread \(isOne ? "reply" : "replies")"
+        case .mail: "\(count) unread"
+        case .notes: "\(count) \(isOne ? "task" : "tasks") due or overdue"
+        case .softwareFactory: "\(count) \(isOne ? "needs" : "need") you"
+        default: nil
+        }
+    }
+}
+
 /// One read of a figure, taken before it starts.
 public struct JarvisBadgeRead {
     let part: WritableKeyPath<JarvisBadgeCounts, Int?>

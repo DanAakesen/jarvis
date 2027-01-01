@@ -18,8 +18,8 @@ enum JarvisShellMetrics {
     static let navSpacing: CGFloat = 26
     static let navIcon: CGFloat = 22
     static let touch: CGFloat = 44
-    /// Where Mail's unread count sits in its 44 pt slot: the accent capsule starts at x 25, y 0, over the envelope's
-    /// upper trailing corner, and the ring reaches just past it. A longer count grows into the gap to the right.
+    /// Where an icon's count sits in its 44 pt slot: the accent capsule starts at x 25, y 0, over the icon's upper
+    /// trailing corner, and the ring reaches just past it. A longer count grows into the gap to the right.
     static let navBadge = CGSize(width: 25 - JarvisControlMetrics.countBadgeRing,
                                  height: -JarvisControlMetrics.countBadgeRing)
     /// Where the bottom backdrop reaches the controls' strength, measured down from the top of the navigation row:
@@ -431,10 +431,9 @@ enum JarvisMorePages {
     }
 
     /// The short note beside a title. Only facts the app has without a request are shown; Banking is not built yet.
-    /// Mail's unread count shows here while Mail is not pinned on the bar.
-    static func note(_ destination: JarvisDestination, unreadMail: Int = 0) -> (text: String, isAccent: Bool)? {
-        if destination == .mail, unreadMail > 0 { return ("\(unreadMail) unread", true) }
-        return destination.isNavigable ? nil : ("Later", false)
+    /// What waits on a page is the count on its title.
+    static func note(_ destination: JarvisDestination) -> String? {
+        destination.isNavigable ? nil : "Later"
     }
 }
 
@@ -468,10 +467,8 @@ struct JarvisBottomNavigation: View {
     let language: JarvisAppLanguage
     /// The home indicator's inset: the row sits above it and the fade reaches the bottom of the screen.
     var bottomInset: CGFloat = 0
-    /// Mail's unread count when a preview gives it; otherwise the app's own.
-    var unreadMail: Int?
-    /// Chat's unread replies when a preview gives them; otherwise the app's own.
-    var unreadChat: Int?
+    /// The figures a preview gives; otherwise the app's own.
+    var counts: JarvisBadgeCounts?
     let onNavigate: (JarvisDestination) -> Void
     let onMore: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
@@ -566,13 +563,18 @@ struct JarvisBottomNavigation: View {
         let isSelected = slot == .more ? isMoreOpen : slot == .page(current)
         let isInk = isHeld || (slot == .more ? isMoreOpen : !isMoreOpen && slot == .page(current))
         let title = self.title(slot)
-        let unread = switch slot {
-        case .page(.chat): unreadChat ?? JarvisBadges.shared.figures.counts.chat ?? 0
-        case .page(.mail): unreadMail ?? JarvisBadges.shared.figures.counts.mail ?? 0
-        default: 0
+        let counts = self.counts ?? JarvisBadges.shared.figures.counts
+        // More carries only the pages it lists, so the row's figures add up to the icon's.
+        let waiting = switch slot {
+        case .page(let destination): counts.count(on: destination)
+        case .more: counts.count(on: bar.morePages(in: JarvisMorePages.order))
+        }
+        let spoken: String? = switch slot {
+        case .page(let destination): counts.spoken(on: destination)
+        case .more: waiting > 0 ? "\(waiting) waiting inside" : nil
         }
         // While the row is being arranged a pin's minus takes that corner, so the count steps aside.
-        return JarvisNavigationIcon(systemName: symbol(slot), isCurrent: isInk, unread: isEditing ? 0 : unread)
+        return JarvisNavigationIcon(systemName: symbol(slot), isCurrent: isInk, count: isEditing ? 0 : waiting)
             .background { if isHeld { heldTile } }
             .scaleEffect(isHeld ? 1.15 : 1)
             .opacity(isFaded ? 0.3 : 1)
@@ -580,7 +582,7 @@ struct JarvisBottomNavigation: View {
             .onTapGesture { activate(slot) }
             .gesture(hold(slot))
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(unread > 0 ? "\(title), \(unread) unread" : title)
+            .accessibilityLabel(spoken.map { "\(title), \($0)" } ?? title)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { activate(slot) }
             .accessibilityActions {
@@ -727,12 +729,12 @@ struct JarvisBottomNavigation: View {
     }
 }
 
-/// One icon of the navigation row. Mail's unread count lies over the envelope's upper trailing corner and takes no
-/// room and no touches, so the slot stays as it is.
+/// One icon of the navigation row. Its count lies over its upper trailing corner and takes no room and no touches, so
+/// the slot stays as it is.
 private struct JarvisNavigationIcon: View {
     let systemName: String
     let isCurrent: Bool
-    let unread: Int
+    let count: Int
     @Environment(\.jarvisDesign) private var design
 
     var body: some View {
@@ -742,7 +744,7 @@ private struct JarvisNavigationIcon: View {
             .frame(width: JarvisShellMetrics.touch, height: JarvisShellMetrics.touch)
             .contentShape(Rectangle())
             .overlay(alignment: .topLeading) {
-                if unread > 0 { JarvisCountBadge(count: unread).offset(JarvisShellMetrics.navBadge) }
+                if count > 0 { JarvisCountBadge(count: count).offset(JarvisShellMetrics.navBadge) }
             }
     }
 }
@@ -980,7 +982,9 @@ struct JarvisMoreSheet: View {
 
     private func row(_ destination: JarvisDestination, in pages: [JarvisDestination]) -> some View {
         let palette = design.palette
-        let note = JarvisMorePages.note(destination, unreadMail: JarvisBadges.shared.figures.counts.mail ?? 0)
+        let counts = JarvisBadges.shared.figures.counts
+        let count = counts.count(on: destination)
+        let note = JarvisMorePages.note(destination)
         let isEnabled = destination.isNavigable
         let isHeld = shell?.lifted == destination
         let isCurrent = current == destination
@@ -1025,10 +1029,18 @@ struct JarvisMoreSheet: View {
                                      selection: line, row: row)
                 }
             }
+            // On the title's upper trailing corner, outside the layout, so a long title is never cut short for it.
+            .overlay(alignment: .topTrailing) {
+                if count > 0 {
+                    JarvisCountBadge(count: count)
+                        .alignmentGuide(.trailing) { $0[.leading] - 2 }
+                        .alignmentGuide(.top) { $0[.top] - 4 }
+                }
+            }
             if let note {
-                Text(note.text)
+                Text(note)
                     .font(JarvisFont.font(size: 12.5))
-                    .foregroundStyle(note.isAccent ? palette.accentInk : palette.inkFaint)
+                    .foregroundStyle(palette.inkFaint)
             }
         }
         .opacity(isHeld ? 0.18 : 1)
@@ -1048,7 +1060,9 @@ struct JarvisMoreSheet: View {
         }
         .gesture(lift(destination, isEnabled: isEnabled))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(title + (note.map { ", " + $0.text } ?? "") + (isCurrent ? ", current page" : ""))
+        .accessibilityLabel(
+            [title, counts.spoken(on: destination), note].compactMap { $0 }.joined(separator: ", ")
+                + (isCurrent ? ", current page" : ""))
         .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction { if isEnabled { onNavigate(destination) } }
         .accessibilityActions { if isEnabled { pinActions(destination) } }
