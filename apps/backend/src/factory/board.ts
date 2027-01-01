@@ -138,6 +138,8 @@ export interface FactoryBoardIssue {
   readonly blockedByCount: number;
   readonly body: string | null;
   readonly milestone?: string;
+  /** When the issue was opened; read with the board and not part of its cards. */
+  readonly openedAt?: string;
 }
 
 export interface FactoryBoardPullRequestSource {
@@ -274,6 +276,8 @@ function issueFromGitHub(value: unknown): FactoryBoardIssue | null {
     body: body as string | null,
     ...(typeof milestoneTitle === 'string' && milestoneTitle.length > 0 && milestoneTitle.length <= 200
       ? { milestone: milestoneTitle } : {}),
+    ...(typeof issue.created_at === 'string' && Number.isFinite(Date.parse(issue.created_at))
+      ? { openedAt: new Date(issue.created_at).toISOString() } : {}),
   };
 }
 

@@ -233,7 +233,13 @@ export function eventAlertFinding(
 /** Wraps the Google client so a calendar write made through Jarvis (tools or the owner Calendar API) re-plans the alerts at once. */
 export function withCalendarWriteSignal(client: GoogleApiClient, onWrite: () => void): GoogleApiClient {
   return {
+    // The backend spreads this wrapper and Drive calls the transfer methods detached from it.
+    ...(client.calendarProviders ? { calendarProviders: client.calendarProviders } : {}),
+    ...(client.calendarCounts ? { calendarCounts: client.calendarCounts.bind(client) } : {}),
     ...(client.openReadSession ? { openReadSession: client.openReadSession.bind(client) } : {}),
+    ...(client.openGmailSession ? { openGmailSession: client.openGmailSession.bind(client) } : {}),
+    ...(client.download ? { download: client.download.bind(client) } : {}),
+    ...(client.uploadFile ? { uploadFile: client.uploadFile.bind(client) } : {}),
     async request(api, path, options) {
       const write = api === 'calendar' && (options.method ?? 'GET') !== 'GET';
       try {

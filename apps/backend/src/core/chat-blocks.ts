@@ -66,10 +66,15 @@ export class ChatBlockBuffer {
     return true;
   }
 
-  /** Whether this round's reply already holds the very same visual, so an identical read does not add it twice. */
-  holds(sessionId: string, block: ChatBlock, turnId: string): boolean {
-    return this.pending.get(sessionId)?.blocks.some(existing => this.answers.get(existing) === turnId &&
-      existing.title === block.title && isDeepStrictEqual(existing.data, block.data)) ?? false;
+  /** Both weather and show_in_chat can supply the same chart. Reuse only an exact match in this reply. */
+  matchingChart(sessionId: string, block: ChatBlock, turnId: string): ChatBlock | undefined {
+    if (block.type !== 'chart') return undefined;
+    return this.pending.get(sessionId)?.blocks.find(existing => existing.type === 'chart' &&
+      this.answers.get(existing) === turnId && existing.title === block.title &&
+      existing.source.label === block.source.label && existing.source.url === block.source.url &&
+      (existing.source.status ?? 'complete') === (block.source.status ?? 'complete') &&
+      existing.source.reason === block.source.reason && existing.summary === block.summary &&
+      isDeepStrictEqual(existing.data, block.data));
   }
 
   discardMaps(sessionId: string, ids: Set<string>): void {
@@ -144,11 +149,14 @@ function savedWindowData(viewId: string, view: GeneratedView): { imageArtifactId
 }
 
 export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
-  command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>, signal: AbortSignal, artifactVersion?: number, backgroundTurnId?: string) {
+  command: Extract<WorkspaceCommand, { operation: 'create' | 'update' }>, signal: AbortSignal,
+  artifactVersion?: number, backgroundTurnId?: string, chartSummary?: string) {
   const { viewId: windowId, view } = command;
   const title = view.title.trim().slice(0, 200) || 'Window';
-  const identity = { version: 1, type: 'view', windowId, id: randomUUID(), title, summary: title,
-    source: { label: 'Jarvis', issuedAt: new Date().toISOString() } } as const;
+  const identity = { version: 1, type: 'view', windowId, id: randomUUID(), title, summary: chartSummary ?? title,
+    source: { label: 'Jarvis', issuedAt: new Date().toISOString(),
+      ...(chartSummary && view.source.status === 'partial' && view.source.reason
+        ? { status: 'partial' as const, reason: view.source.reason } : {}) } } as const;
   const data = savedWindowData(windowId, view);
   const block: ChatBlock = 'imageArtifactId' in data ? { ...identity, data }
     : { ...identity, data, ...(artifactVersion !== undefined ? { artifactVersion } : {}) };
@@ -198,22 +206,23 @@ export async function archiveVoiceWindow(
   view: GeneratedView,
   explicitPayload?: NativeResultPayload | null,
   artifactVersion?: number,
+  chartSummary?: string,
 ): Promise<void> {
   const title = view.title.trim().slice(0, 200) || 'Voice window';
   const sourceItemId = voiceWindowSourceItemId(turnId, viewId, view, artifactVersion);
   const data = savedWindowData(viewId, view);
   const savedView = 'view' in data ? data.view : undefined;
-  const partialCalendar = explicitPayload?.kind === 'calendar' && view.source.status === 'partial' && view.source.reason
+  const partial = (explicitPayload?.kind === 'calendar' || chartSummary) && view.source.status === 'partial' && view.source.reason
     ? { status: 'partial' as const, reason: view.source.reason } : {};
   // The card title and source reason already report the batch outcome. The summary describes only the rows shown.
-  const summary = partialCalendar.status && view.renderer === 'list'
-    ? view.data.items.slice(0, 3).map(item => item.title).join(', ').slice(0, 1_000) : undefined;
+  const summary = partial.status && view.renderer === 'list'
+    ? view.data.items.slice(0, 3).map(item => item.title).join(', ').slice(0, 1_000) : chartSummary;
   const pinned = artifactVersion !== undefined && savedView !== undefined && isHtmlAppView(savedView);
   const block: ChatBlock = {
     version: 1, type: 'voice-window',
     id: pinned ? htmlDeliveryId(app.ownerObjectId, turnId, viewId, savedView.data.artifactId, artifactVersion) : randomUUID(),
     title, summary: summary || title,
-    source: { label: 'Voice', issuedAt: new Date().toISOString(), ...partialCalendar }, data,
+    source: { label: 'Voice', issuedAt: new Date().toISOString(), ...partial }, data,
     ...(pinned ? { artifactVersion } : {}),
   };
   if (explicitPayload === null) {
@@ -245,6 +254,8 @@ export const showInChatTool: JarvisTool = {
     'The block is saved with the reply and never changes later. Use real values from a tool result, never invented ones; say so in source.status partial with a reason when data is incomplete. ' +
     'source.label names where the data came from; source.issuedAt is when it was issued (it defaults to now). summary is the text alternative and must state the key values.',
   inputSchema: chatBlockInputSchema as JarvisTool['inputSchema'],
+  validateInput: input => !(input && typeof input === 'object' && 'type' in input && input.type === 'chart') ||
+    isChatBlock(input, { stored: false }),
   execution: { defaultEffect: 'read' },
   sensitive: true,
   explainInvalidInput: appleMapsGuidance,
@@ -266,14 +277,20 @@ export const showInChatTool: JarvisTool = {
       throw new ToolRefusal(contractRefusal);
     }
     const block = finalizeChatBlock(input);
-    if (!app.chatBlocks.add(sessionId, block, Date.now(), typeof messageId === 'string' ? messageId : undefined)) {
+    if (block.type === 'chart' && !block.data.panels.some(panel =>
+      panel.series.some(series => series.points.some(point => point.y !== null)))) {
+      throw new ToolRefusal('There are no readings to plot. No chart was attached.');
+    }
+    const turnId = typeof messageId === 'string' ? messageId : undefined;
+    const existing = turnId && app.chatBlocks.matchingChart(sessionId, block, turnId);
+    if (!existing && !app.chatBlocks.add(sessionId, block, Date.now(), turnId)) {
       throw new ToolRefusal(`A reply holds at most ${chatBlockLimits.blocksPerMessage} blocks. Nothing more was shown.`);
     }
     const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';
     // A partial block needs its caveat in words, so it never makes the turn visual-only.
     if (!partial) markTurnVisual();
     return {
-      blockId: block.id,
+      blockId: existing ? existing.id : block.id,
       confirmation: `The block will appear under your reply. ${visualAnswerRule}` +
         (partial ? ' It is marked partial.' : ''),
     };

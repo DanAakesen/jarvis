@@ -1,3 +1,4 @@
+import { setImmediate } from 'node:timers/promises';
 import { describe, expect, it, vi } from 'vitest';
 import { builtInModeInstructions, defaultSettings } from '../core/settings.js';
 import { buildMailReplyStyleContext, buildPiContext, buildPiEnvironment, readFusedRecallContext } from './context.js';
@@ -205,6 +206,95 @@ it('fuses semantic and lexical rankings over About me, recent turns and a weak c
   expect(result).toMatchObject({ status: 'matched', count: 2 });
   expect(result.context).toContain(lexicalMatch.content);
   expect(result.context).toContain(semanticMatch.content);
+});
+
+it.each(['search failed', 'stopped', 'stopped after embedding', 'usage failed', 'usage threw', 'home'] as const)(
+  'settles one embedding write independently of the memory result (%s)', async mode => {
+    const controller = new AbortController();
+    const write = Promise.withResolvers<void>();
+    const recordUsage = vi.fn(() => {
+      if (mode === 'usage threw') throw new Error('offline');
+      return write.promise;
+    });
+    const searchByVector = vi.fn(async () => {
+      if (mode === 'search failed') throw new Error('unavailable');
+      if (mode === 'stopped') controller.abort();
+      return [{ id: '1', category: 'preference' as const, key: 'rides', content: 'Pack the helmet.', sourceMessageId: '23',
+        settingsAction: null, sourceText: 'Pack the helmet.', sourceTextTruncated: false, revision: 1, updatedAt: new Date() }];
+    });
+    const settled = vi.fn();
+    const result = readFusedRecallContext({
+      supportsVectorSearch: () => true, searchByFullText: async () => ({ method: 'fulltext', memories: [] }), searchByVector,
+    }, '', 'Plan a ride', controller.signal, {
+      ...(mode === 'home' ? {} : { foregroundPool: { connected: true, available: 2, pending: 0 } }),
+      embedder: { model: 'fixture', embed: async () => [1], embedWithUsage: async () => {
+        if (mode === 'stopped after embedding') controller.abort();
+        return { embedding: [1], inputTokens: 7 };
+      } },
+      recordUsage,
+    }).finally(settled);
+    await setImmediate();
+    expect(recordUsage).toHaveBeenCalledExactlyOnceWith(7, 'fixture');
+    expect(searchByVector).toHaveBeenCalledTimes(mode === 'home' || mode === 'stopped after embedding' ? 0 : 1);
+    if (mode !== 'usage threw') expect(settled).not.toHaveBeenCalled();
+    if (mode === 'usage failed') write.reject(new Error('offline'));
+    else write.resolve();
+    if (controller.signal.aborted) await expect(result).rejects.toBe(controller.signal.reason);
+    else if (mode === 'search failed') await expect(result).resolves.toMatchObject({ status: 'empty' });
+    else await expect(result).resolves.toMatchObject({ status: 'matched', context: expect.stringContaining('Pack the helmet.') });
+    expect(searchByVector).toHaveBeenCalledTimes(mode === 'stopped after embedding' ? 0 : 1);
+    expect(recordUsage).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  { busy: 2, pending: 0, overlap: true }, { busy: 3, pending: 0, overlap: false }, { busy: 2, pending: 1, overlap: false },
+])('starts no extra SQL wait with a lexical read, $busy other connections in use and $pending waiting', async ({ busy, pending, overlap }) => {
+  const pool = { connected: true, available: 5, pending: 0 };
+  const held = Promise.withResolvers<void>();
+  let waits = 0;
+  const sql = async (duration?: Promise<void>) => {
+    if (pool.available === 0) waits += 1;
+    pool.available -= 1;
+    await duration;
+    pool.available += 1;
+  };
+  const searchByVector = vi.fn(async () => { await sql(); return []; });
+  const recordUsage = vi.fn(() => sql(held.promise));
+  const result = readFusedRecallContext({
+    supportsVectorSearch: () => true, searchByVector,
+    searchByFullText: async () => { await sql(held.promise); return { method: 'fulltext', memories: [] }; },
+  }, '', 'Check tomorrow', new AbortController().signal, {
+    foregroundPool: pool, recordUsage,
+    embedder: { model: 'fixture', embed: async () => [1], embedWithUsage: async () => {
+      // Other context reads acquire slots while the embedding request is in flight.
+      pool.available -= busy;
+      pool.pending = pending;
+      return { embedding: [1], inputTokens: 7 };
+    } },
+  });
+  await setImmediate();
+  expect(recordUsage).toHaveBeenCalledOnce();
+  expect(searchByVector).toHaveBeenCalledTimes(overlap ? 1 : 0);
+  held.resolve();
+  await expect(result).resolves.toMatchObject({ usageOverlap: overlap, status: 'empty' });
+  expect(searchByVector).toHaveBeenCalledOnce();
+  expect(waits).toBe(0);
+  expect(pool.available).toBe(5 - busy);
+});
+
+it('does not start a vector search or account for an embedding that failed', async () => {
+  const searchByVector = vi.fn(async () => []);
+  const recordUsage = vi.fn(async () => {});
+  const result = await readFusedRecallContext({
+    supportsVectorSearch: () => true, searchByFullText: async () => ({ method: 'fulltext', memories: [] }), searchByVector,
+  }, '', 'Check tomorrow', new AbortController().signal, {
+    foregroundPool: { connected: true, available: 5, pending: 0 }, recordUsage,
+    embedder: { model: 'fixture', embed: async () => [1], embedWithUsage: async () => { throw new Error('offline'); } },
+  });
+  expect(result.status).toBe('empty');
+  expect(searchByVector).not.toHaveBeenCalled();
+  expect(recordUsage).not.toHaveBeenCalled();
 });
 
 it('keeps the current request first and gives its terms priority over long profile and recent text', async () => {

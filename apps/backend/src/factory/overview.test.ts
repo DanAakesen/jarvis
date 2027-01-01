@@ -248,6 +248,23 @@ describe('Factory overview tones and Dan actions', () => {
     expect(long.items).toHaveLength(150);
     expect(isFactoryOverview(long)).toBe(true);
   });
+
+  it('gives the release history the same groups as the counts, over every item', () => {
+    const { overview, members } = overviewOf({
+      issues: [
+        ...Array.from({ length: 151 }, (_, index) => issue(index + 1)),
+        issue(200, { labels: ['needs-decision'] }),
+        issue(201, { labels: ['awaiting-test', 'area: iphone'] }),
+        issue(202, { labels: ['CopilotLocal'] }),
+      ],
+    });
+    const count = (group: string) => members.filter((member) => member.group === group).length;
+    expect([count('queued'), count('working'), count('toTest'), count('decision')]).toEqual(
+      [overview.counts.queued, overview.counts.working, overview.counts.awaitingTest,
+        overview.counts.needsDan - overview.counts.awaitingTest!]);
+    expect(members).toHaveLength(154);
+    expect(members.find((member) => member.number === 201)).toMatchObject({ group: 'toTest', devices: ['iphone'] });
+  });
 });
 
 describe('Factory overview tests that wait for Dan', () => {

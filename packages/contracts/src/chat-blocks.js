@@ -157,7 +157,8 @@ export function createChatBlockInputSchema(generatedViewSchema) {
   }, ['version', 'type', 'title', 'source', 'summary', 'data']);
   const point = obj({
     x: { anyOf: [number, str(40, 1)] },
-    y: { anyOf: [number, { type: 'null' }] },
+    // Test the union before Fastify considers coercion. In a number-first anyOf it changes null to 0.
+    y: { type: ['number', 'null'] },
   });
   const panel = obj({
     title: str(80, 1),

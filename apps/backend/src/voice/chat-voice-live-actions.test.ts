@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import { healthQuerySources } from '@jarvis/contracts';
+import { healthQuerySources, isNowSseEvent } from '@jarvis/contracts';
 import { loadConfig } from '../config.js';
+import { ownerSessionTokenPrefix } from '../auth/session/token.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { createBrowserAgent, createBrowserAgentModule } from '../core/browser-agent.js';
@@ -22,6 +23,7 @@ import {
   createFakeBrowserPlanner, createFakePcActPlanner, createFakeVisionModel, createFakeVisionUsage, ensureWorkspaceTab, fakeBrowserTextModel,
   fakePcActVisionModel,
 } from '../pi/conformance/groups/pc-stubs.testkit.js';
+import { withCalendarWriteSignal } from '../proactive/calendar-event-alerts.js';
 import { dayKey, nextCopenhagenDayStart } from '../proactive/time.js';
 import { createVisionWatchModule, VisionWatchService } from '../vision/watch.js';
 import {
@@ -1301,7 +1303,17 @@ function savedThings(): Domain {
       },
       {
         tool: 'weather', said: 'how is the weather in Aarhus?', ...read, args: { location: 'Aarhus', days: 2, report: false },
-        verify: result => { expect(result.forecast).toHaveLength(2); },
+        // Speech shows a chart with workspace_command, so only its reads carry the handle for it. Reading opens nothing.
+        external: 0, channelKeys: ['workspaceView'],
+        verify: (result, surface) => {
+          expect(result.forecast).toHaveLength(2);
+          if (surface === 'chat') expect(result).not.toHaveProperty('workspaceView');
+          else expect(result.workspaceView).toEqual({
+            version: 1, title: 'Weather in Aarhus', renderer: 'chart',
+            data: { forecastId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u) },
+            source: { id: 'now', status: 'complete', updatedAt: result.issuedAt },
+          });
+        },
       },
       {
         tool: 'search_web', said: 'search the web for the library opening hours', ...read, args: { query: 'opening hours of Aarhus public library' },
@@ -1703,10 +1715,11 @@ function pcControl(): Domain & { pc: FakePc } {
 
 function driveFiles(): Domain {
   const fake = createFakeDrive();
+  const google = { ...withCalendarWriteSignal(fake.client, () => {}) };
   const changes = () => fake.calls.filter(call => call.method !== 'GET').map(call => `${call.method} ${call.path}`);
   return {
     options: {
-      modules: () => [createGoogleDriveModule(fake.client, { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024 })],
+      modules: () => [createGoogleDriveModule(google, { maxFileBytes: 5 * 1024 * 1024, maxPdfPages: 20, dailyDownloadBytes: 50 * 1024 * 1024 })],
     },
     writes: changes,
     state: async () => [...fake.files.values()],
@@ -1911,6 +1924,113 @@ async function history(world: ParityWorld) {
   expect(response.statusCode).toBe(200);
   return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
 }
+
+it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that phone, one private receipt follows to Windows', {
+  timeout: 60_000,
+}, async surface => {
+  const world = await createParityWorld({ live: true });
+  const headers = (device: string) => ({ authorization: `Bearer ${ownerSessionTokenPrefix}${device}.session`, 'x-jarvis-messages': '1' });
+  const received: Result[] = [];
+  const other: Result[] = [];
+  const broker = world.app.workspaceCommands;
+  const connect = (login: string, deliveries: Result[]) => {
+    const phone = broker.connect(parityOwner, (event, data) => {
+      if (event === 'workspace-command') {
+        if (!isNowSseEvent({ event, data })) return false;
+        const { command } = data;
+        deliveries.push(command);
+        queueMicrotask(() => broker.acknowledge(parityOwner, phone.sessionId, command.commandId, true,
+          undefined, undefined, undefined, undefined, undefined, login));
+      }
+      return true;
+    }, false, undefined, undefined, login);
+    broker.updateSnapshot(parityOwner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true } });
+    return (messageDraftRevision: string) => broker.updateSnapshot(parityOwner, phone.sessionId, {
+      windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true, messageDraftRevision },
+    });
+  };
+  const preview = connect('session-ios-1', received);
+  connect('session-ios-2', other);
+  const said = 'Draft a message to Alex that I’ll be ten minutes late';
+  const args = { recipient: 'Alex', body: 'I’ll be ten minutes late.' };
+  let call: LiveCall | undefined;
+  let answer: unknown;
+  world.foundry.enqueue({ steps: [
+    { mcp: { tool: 'find_tools', args: { query: said } } },
+    { mcp: { tool: 'call_tool', args: { name: 'draft_message', arguments: args } } },
+    { say: tools => { answer = tools.at(-1)?.outcome.body; return 'Check the draft on your iPhone.'; } },
+  ] });
+  try {
+    if (surface === 'chat') {
+      const sessionId = await world.chat.session();
+      const response = await world.app.inject({ method: 'POST', url: `/conversation/sessions/${sessionId}/turns`,
+        headers: headers('iphone'), payload: { text: said } });
+      expect(response.statusCode).toBe(200);
+      const first = world.store.messages[0]!;
+      await world.chat.reattach(sessionId, first.id);
+    } else {
+      const live = await world.openLive();
+      const delegation = live.say(said);
+      await liveTurn(world, live, 1);
+      live.redeliver(delegation);
+      call = live;
+    }
+    expect(answer).toMatchObject({ outcome: 'ok', result: { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' } });
+    expect(received).toMatchObject([{ ...args, target: 'phone', operation: 'message-draft',
+      messageId: world.store.messages[0]!.id, sessionId: world.store.messages[0]!.sessionId }]);
+    expect(other).toEqual([]);
+    const { messageId, commandId, grantId } = received[0]!;
+    if (surface === 'live') expect(grantId).toBeTruthy();
+    else expect(grantId).toBeUndefined();
+    expect(world.store.toolCalls).toMatchObject([{ messageId, arguments: { redacted: true },
+      result: { redacted: true, messageDraft: 'prepared', draftBinding: expect.any(String) } }]);
+    for (const privateValue of [args.body, args.recipient, grantId, commandId].filter(Boolean)) {
+      expect(JSON.stringify([world.store.toolCalls, answer])).not.toContain(privateValue);
+    }
+    const saved = world.store.toolCalls[0]!.result as Result;
+    if (call) {
+      const body = 'I’ll be fifteen minutes late.';
+      const actions = [
+        { action: 'revise', body, words: 'Make that fifteen minutes.', revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2' },
+        { action: 'approve', words: 'Send it.', revision: '37c91121-13cc-40fe-ad08-b2caf87d7f0e' },
+      ];
+      for (const [index, { words, revision, ...change }] of actions.entries()) {
+        preview(revision);
+        world.foundry.enqueue({ steps: [
+          { mcp: { tool: 'find_tools', args: { query: 'draft message' } } },
+          { mcp: { tool: 'call_tool', args: { name: 'draft_message', arguments: { ...change, revision: 'current' } } } },
+          { say: tools => { answer = tools.at(-1)?.outcome.body; return 'Check the preview.'; } },
+        ] });
+        const delegated = call.say(words);
+        await liveTurn(world, call, index + 2);
+        call.redeliver(delegated);
+        expect(answer).toMatchObject({ outcome: 'ok', result: { status: index === 0 ? 'revised' : 'composer_requested' } });
+        expect(received[index + 1]).toMatchObject({ ...change, revision, grantId, sessionId: received[0]!.sessionId });
+      }
+      await call.end();
+      expect(received).toHaveLength(3);
+      expect(other).toEqual([]);
+      expect(world.store.toolCalls.filter(row => (row.result as Result).draftBinding)).toHaveLength(1);
+    }
+    world.app.toolCallStore!.settleMessageDraft = async (id, binding, outcome) => {
+      if (id !== messageId || binding !== saved.draftBinding || !['prepared', outcome].includes(saved.messageDraft)) return false;
+      saved.messageDraft = outcome;
+      return true;
+    };
+    const finish = async (device: string, outcome: string) => (await world.app.inject({
+      method: 'POST', url: '/now/workspace/messages/receipt', headers: headers(device), payload: { messageId, commandId, outcome },
+    })).statusCode;
+    expect(await finish('laterphone', 'cancelled')).toBe(409);
+    expect(await finish('iphone', 'delivered')).toBe(400);
+    expect(await finish('iphone', 'cancelled')).toBe(204);
+    expect(await finish('iphone', 'cancelled')).toBe(204);
+    expect(await finish('iphone', 'submitted')).toBe(409);
+    const windows = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: headers('windows') });
+    expect(windows.statusCode).toBe(200);
+    expect(windows.json().messages[0]).toMatchObject({ id: messageId, toolCalls: [{ itemNames: ['Messages draft cancelled.'] }] });
+    expect(windows.body).not.toContain(commandId);
+  } finally { await world.close(); }
+});
 
 /** The progress window only reports the task: without a screen for it the PC still does the work once and says what it saw. */
 describe('browser_do asked from the iPhone, by the state of that phone\'s screen stream', () => {

@@ -20,6 +20,7 @@ import { createSettingsStore } from './database/settings-store.js';
 import { createProfileReflectionCursorStore } from './database/profile-reflection-store.js';
 import { createProjectStore } from './database/project-store.js';
 import { createReleaseViewStore } from './database/release-view-store.js';
+import { createReleaseTimelineStore } from './database/release-timeline-store.js';
 import { createConversationStore } from './database/conversation-store.js';
 import { createRuntimeSessionStore } from './database/runtime-session-store.js';
 import { createManagedTargetReader } from './core/managed-target-reader.js';
@@ -766,13 +767,14 @@ try {
     : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
   const piRecall = memoryStore && settingsStore
-    ? async (text: string, signal: AbortSignal, includeRecentTurns = true) => {
+    ? async (text: string, signal: AbortSignal, source: 'foreground' | 'home') => {
         const [settings, recentTurns, embedder] = await Promise.all([
           readSettings(settingsStore),
-          includeRecentTurns ? conversationStore?.readRecentUserMessages(4) ?? [] : [],
+          conversationStore?.readRecentUserMessages(4) ?? [],
           getMemoryEmbedder(),
         ]);
         return readFusedRecallContext(memoryStore, settings.aboutMe.text, text, signal, {
+          ...(source === 'foreground' && database ? { foregroundPool: database.pool } : {}),
           recentTurns,
           ...(embedder ? { embedder } : {}),
           ...(usageStore?.recordFoundryUsage ? { recordUsage: (inputTokens: number, model: string) =>
@@ -840,7 +842,7 @@ try {
         await readSettings(settingsStore, await modelCatalogue.read()),
         piEnvironment,
       ),
-      ...(piRecall ? { memoryContext: piRecall } : {}),
+      ...(piRecall ? { memoryContext: (text, signal) => piRecall(text, signal, 'foreground') } : {}),
       ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
@@ -1184,6 +1186,7 @@ try {
     : undefined;
   const webhookDeliveryStore = database ? createWebhookDeliveryStore(database.pool, alertNotifier) : null;
   const releaseViewStore = database ? createReleaseViewStore(database.pool) : undefined;
+  const releaseTimelineStore = database ? createReleaseTimelineStore(database.pool) : undefined;
   const testVerdictStore = database ? createTestVerdictStore(database.pool) : undefined;
   const releaseGraphReader = githubAppTokenIssuer
     ? createGitHubReleaseGraphReader(githubAppTokenIssuer)
@@ -2211,6 +2214,7 @@ try {
     ...(browserAgent ? { browserAgent } : {}),
     ...(database ? { databaseStatus: () => database.isWaking() } : {}),
     ...(releaseViewStore ? { releaseViewStore } : {}),
+    ...(releaseTimelineStore ? { releaseTimelineStore } : {}),
     ...(testVerdictStore ? { testVerdictStore } : {}),
     ...(releaseGraphReader ? { releaseGraphReader } : {}),
     ...(database && taskStore && settingsStore && nowFeedStore ? {
@@ -2797,7 +2801,7 @@ try {
             limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
           })).messages,
         } : {}),
-        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal)).matchesOnly } : {}),
+        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal, 'home')).matchesOnly } : {}),
         timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(),
       }),
       now: () => new Date(),
