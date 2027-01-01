@@ -45,12 +45,12 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
     public private(set) var searchID = UUID()
     public private(set) var composing = false
     public private(set) var picking = false
-    /// Dan's own number as he last saved it on this device; nil until he chooses to remember one.
-    public private(set) var ownNumber: String?
+    /// Addressed to Dan himself. It stays so while his card is chosen, until the recipient is revised to someone else.
+    public private(set) var isToSelf = false
     public fileprivate(set) var origin: WorkspaceConnectionOrigin
     public let call: Call?
 
-    public init?(command: WorkspaceCommand, origin: WorkspaceConnectionOrigin, call: Call?, ownNumber: String? = nil) {
+    public init?(command: WorkspaceCommand, origin: WorkspaceConnectionOrigin, call: Call?) {
         let fields = command.fields
         guard command.operation == "message-draft", UUID(uuidString: command.commandId) != nil,
               origin.sessionId != nil, fields["target"] == .string("phone"),
@@ -73,11 +73,9 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         body = text
         self.origin = origin
         self.call = call
-        self.ownNumber = ownNumber.flatMap(Self.phoneNumber)
-        choice = Self.directChoice(recipient, ownNumber: self.ownNumber)
+        isToSelf = Self.isSelf(recipient)
+        choice = Choice(name: recipient, label: "", number: recipient)
     }
-
-    public var isToSelf: Bool { Self.isSelf(recipient) }
 
     /// Only the whole recipient counts, so a name that merely contains "mig" or "me" stays an ordinary contact.
     public static func isSelf(_ recipient: String) -> Bool {
@@ -93,18 +91,18 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         "my mobile number", "my own mobile number",
     ]
 
-    private static let ownNumberLabel = "My number"
-
-    private static func directChoice(_ recipient: String, ownNumber: String?) -> Choice? {
-        guard isSelf(recipient) else { return Choice(name: recipient, label: "", number: recipient) }
-        return ownNumber.flatMap { Choice(name: recipient, label: ownNumberLabel, number: $0) }
+    /// The signed-in directory name as "First Last". A lone given name never identifies the owner.
+    public static func fullName(_ displayName: String) -> String? {
+        let parts = displayName.split(separator: ",", maxSplits: 1)
+        let words = (parts.count == 2 ? "\(parts[1]) \(parts[0])" : displayName).split(whereSeparator: \.isWhitespace)
+        return words.count > 1 ? words.joined(separator: " ") : nil
     }
 
     public enum Change: Equatable, Sendable {
         case revise(recipient: String?, body: String?)
         case choose(Choice)
-        /// A number Dan typed or picked for a draft to himself. The draft stays addressed to himself.
-        case ownNumber(String)
+        /// The chosen number is no longer on its contact card.
+        case outdated
         case pick(Bool)
         case approve
         case cancel
@@ -153,14 +151,11 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         guard !composing else { return false }
         switch change {
         case .revise(let name, let text):
-            if let name, name != recipient {
-                // Another way of saying "me" keeps the number already chosen for it.
-                if isToSelf, Self.isSelf(name), let current = choice {
-                    choice = Choice(name: name, label: current.label, number: current.number)
-                } else {
-                    choice = Self.directChoice(name, ownNumber: ownNumber)
-                }
+            // "Myself" again keeps the card already chosen for it.
+            if let name, name != recipient, !(isToSelf && choice != nil && Self.isSelf(name)) {
                 recipient = name
+                isToSelf = Self.isSelf(name)
+                choice = Choice(name: name, label: "", number: name)
                 searchID = UUID()
             }
             if let text { body = text }
@@ -169,10 +164,10 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
             choice = selection
             recipient = selection.name
             searchID = UUID()
-        case .ownNumber(let number):
-            guard isToSelf else { return false }
-            picking = false
-            choice = Choice(name: recipient, label: Self.ownNumberLabel, number: number)
+        case .outdated:
+            guard choice?.contactID != nil else { return false }
+            choice = nil
+            searchID = UUID()
         case .pick(let isPicking):
             picking = isPicking
         case .approve:
@@ -182,16 +177,6 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         }
         revision = UUID().uuidString
         return true
-    }
-
-    fileprivate mutating func ownNumberChanged(to number: String?) {
-        guard !composing else { return }
-        // Forgetting the saved number also takes it off this preview.
-        if number == nil, isToSelf, choice?.number == ownNumber, choice != nil {
-            choice = nil
-            revision = UUID().uuidString
-        }
-        ownNumber = number
     }
 
     private static func validID(_ value: String) -> Bool {
@@ -212,12 +197,15 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         public let name: String
         public let label: String
         public let number: String
+        /// The local identifier of the card it was read from, when Jarvis can read that card again.
+        public let contactID: String?
 
-        public init?(name: String, label: String, number: String) {
+        public init?(name: String, label: String, number: String, contactID: String? = nil) {
             guard let phone = JarvisMessageDraft.phoneNumber(number) else { return nil }
             self.name = name
             self.label = label
             self.number = phone
+            self.contactID = contactID
         }
     }
 
@@ -228,8 +216,8 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         public let unique: Choice?
 
         public init(choices: [Choice] = [], contactCount: Int = 0, numberCount: Int = 0) {
-            var seen = Set<Choice>()
-            self.choices = choices.filter { seen.insert($0).inserted }
+            var seen = Set<[String]>()
+            self.choices = choices.filter { seen.insert([$0.name, $0.label, $0.number]).inserted }
             unique = contactCount == 1 && numberCount == 1 && choices.count == 1 ? choices.first : nil
         }
     }
@@ -266,12 +254,6 @@ public struct JarvisMessageHandoff: Equatable, Sendable {
     public mutating func rebind(_ origin: WorkspaceConnectionOrigin) {
         guard presented?.origin.sessionGeneration == origin.sessionGeneration else { return }
         presented?.origin = origin
-    }
-
-    /// After Dan remembered or removed his number on this device.
-    public mutating func ownNumberChanged(to number: String?, draft id: String) {
-        guard presented?.id == id else { return }
-        presented?.ownNumberChanged(to: number)
     }
 
     /// Also used for local edits. Even changing a number back to its previous value creates a new revision.

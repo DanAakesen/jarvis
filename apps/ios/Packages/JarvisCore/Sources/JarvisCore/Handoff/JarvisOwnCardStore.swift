@@ -1,13 +1,13 @@
 import Foundation
 
-/// Dan's own number for drafting a text to himself, kept on this device only after he chose to remember it.
+/// Which Contacts card is Dan: only its local identifier, kept on this device after he chose it.
 /// It is tied to the signed-in owner: another account never reads it, and meeting one removes it.
-public struct JarvisOwnNumberStore: Sendable {
-    public enum Failure: Error, Equatable { case noOwner, invalidNumber }
+public struct JarvisOwnCardStore: Sendable {
+    public enum Failure: Error, Equatable { case noOwner }
 
     private struct Saved: Codable {
         let owner: String
-        let number: String
+        let contactID: String
     }
 
     private let storage: any TokenStore
@@ -22,13 +22,12 @@ public struct JarvisOwnNumberStore: Sendable {
             try? await storage.delete()
             return nil
         }
-        return JarvisMessageDraft.phoneNumber(saved.number)
+        return saved.contactID
     }
 
-    public func save(_ number: String, owner: String?) async throws {
+    public func save(_ contactID: String, owner: String?) async throws {
         guard let owner, !owner.isEmpty else { throw Failure.noOwner }
-        guard let phone = JarvisMessageDraft.phoneNumber(number) else { throw Failure.invalidNumber }
-        let data = try JSONEncoder().encode(Saved(owner: owner, number: phone))
+        let data = try JSONEncoder().encode(Saved(owner: owner, contactID: contactID))
         try await storage.write(String(decoding: data, as: UTF8.self))
     }
 

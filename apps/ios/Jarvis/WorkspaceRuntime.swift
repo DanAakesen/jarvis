@@ -981,6 +981,7 @@ final class WorkspaceRuntime: ObservableObject {
                 applied: reason == nil, outcome: reason == nil ? nil : .refused, reason: reason
             )
         }
+        if command.fields["action"] == .string("approve") { await verifyMessageRecipient() }
         let call = LiveVoiceCall.shared.messagesCall
         guard matches(origin), canShowMessages, VoiceScreenShareBridge().runningOwner == nil else {
             _ = try await acknowledge("Messages needs an unlocked iPhone with messaging available and screen sharing off.")
@@ -996,6 +997,7 @@ final class WorkspaceRuntime: ObservableObject {
                 return
             }
             visibleMessageRevision = nil
+            rememberOwnCard()
             if case let .cancelled(receipt) = applied {
                 messagePreviewChanged(nil)
                 reportMessageDraft(receipt, draft: draft)
@@ -1003,8 +1005,7 @@ final class WorkspaceRuntime: ObservableObject {
             _ = try await acknowledge()
             return
         }
-        let ownNumber = await MessageOwnNumber.read()
-        guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call, ownNumber: ownNumber),
+        guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call),
               messageHandoff.reserve(draft) else {
             _ = try await acknowledge("The call changed, the draft is incomplete or there is already a Messages draft open.")
             return
@@ -1031,16 +1032,27 @@ final class WorkspaceRuntime: ObservableObject {
             return
         }
         if messageHandoff.apply(change, to: draft.revision) { visibleMessageRevision = nil }
+        rememberOwnCard()
     }
 
-    /// Only a tap in the preview saves or removes Dan's own number. Nothing learns it from words or other recipients.
-    func keepOwnNumber(_ number: String?, for draft: JarvisMessageDraft) async -> Bool {
-        guard messageHandoff.presented?.id == draft.id, !JarvisComposition.accountAccessSuspended,
-              await MessageOwnNumber.keep(number) else { return false }
-        let revision = messageHandoff.presented?.revision
-        messageHandoff.ownNumberChanged(to: number, draft: draft.id)
-        if messageHandoff.presented?.revision != revision { visibleMessageRevision = nil }
-        return true
+    /// The signed-in identity, used only to find Dan's own card on this iPhone.
+    func ownerName() async -> String? {
+        guard let client, !JarvisComposition.accountAccessSuspended else { return nil }
+        return try? await JarvisSettingsClient(client: client).loadOwnerProfile().name
+    }
+
+    /// A number no longer on its card is read again, never used.
+    func verifyMessageRecipient() async {
+        guard let draft = messageHandoff.presented, !draft.composing, !draft.picking, let choice = draft.choice else { return }
+        if await MessageRecipients.isCurrent(choice) { return }
+        if messageHandoff.apply(.outdated, to: draft.revision) { visibleMessageRevision = nil }
+    }
+
+    /// Approving a draft to himself makes that card his.
+    private func rememberOwnCard() {
+        guard let draft = messageHandoff.presented, draft.composing, draft.isToSelf,
+              let id = draft.choice?.contactID else { return }
+        Task { await MessageOwnCard.save(id) }
     }
 
     func messagePreviewChanged(_ draft: JarvisMessageDraft?) {
