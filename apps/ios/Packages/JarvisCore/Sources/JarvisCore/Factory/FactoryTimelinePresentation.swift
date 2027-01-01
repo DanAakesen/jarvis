@@ -34,15 +34,24 @@ public struct FactoryTimelineCell: Equatable, Identifiable, Sendable {
         }
     }
 
-    /// Now with today's movements, for the figures that stay at the top. Until the timeline has a reading, the
-    /// Overview's figures stand in without movements: today's were counted on the timeline's own reading.
+    /// An Overview made longer ago than the server's own recheck interval is not Now.
+    public static let overviewStandsInFor: TimeInterval = 15 * 60
+
+    /// Now with today's movements, for the figures that stay at the top. Once the timeline has answered, only its own
+    /// reading of Now is shown. Before that a just-made Overview stands in, without movements: today's were counted on
+    /// the timeline's own reading.
     public static func header(
         timeline: FactoryReleaseTimeline?, overview: FactoryOverview?, now: Date
     ) -> [FactoryTimelineCell] {
         let read = timeline?.now.counts
+        let standIn = overview.flatMap { report -> FactoryTimelineCounts? in
+            guard timeline == nil, !report.stale, let made = FactoryOverviewTime.date(report.generatedAt),
+                  now.timeIntervalSince(made) < overviewStandsInFor else { return nil }
+            return report.timelineCounts
+        }
         let clock = FactoryTimelineClock(timeZone: timeline?.timeZone, now: now, locale: .current)
         let today = timeline?.today.flatMap { $0.date == clock.day(now) ? $0 : nil }
-        return cells(counts: read ?? overview?.timelineCounts, changes: read == nil ? nil : today?.changes)
+        return cells(counts: read ?? standIn, changes: read == nil ? nil : today?.changes)
     }
 }
 
@@ -398,6 +407,15 @@ public struct FactoryTimelineClock: Sendable {
         formatter.locale = locale
         formatter.timeZone = calendar.timeZone
         formatter.dateFormat = "EEE d MMM"
+        return formatter.string(from: date)
+    }
+
+    /// "Wed".
+    public func weekday(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "EEE"
         return formatter.string(from: date)
     }
 

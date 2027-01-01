@@ -4,6 +4,8 @@ public enum JarvisWidgetTopic: String, Sendable {
     case gym, factory, notes, home, agenda, voice, chat
     /// The GitHub-backed delivery overview of the Factory (#2688); a tap opens the Software Factory page.
     case delivery
+    /// The release widgets (#3005); a tap opens a project's Releases.
+    case releases
     /// The Home briefing: the Lock Screen widget glances at its current message and opens that message in the app.
     case briefing
     /// Opens Home straight into Dictate (#2301): the Dictate widget and Control Centre control.
@@ -32,15 +34,13 @@ public extension JarvisWidgetTopic {
     }
 }
 
-/// The widgets, by identifier. The raw value is the WidgetKind `kind`: the first fourteen keep the names installed
-/// widgets already use.
+/// The widgets, by identifier. The raw value is the WidgetKind `kind`, kept so installed widgets stay: the Delivery
+/// small and medium kinds now draw the release widgets (#3005).
 public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case gymSteps = "jarvis.widget.gym.steps"
     case gymWorkouts = "jarvis.widget.gym.workouts"
     case gymMedium = "jarvis.widget.gym.medium"
     case gymLarge = "jarvis.widget.gym.large"
-    case factoryStatus = "jarvis.widget.factory.status"
-    case factoryDone = "jarvis.widget.factory.done"
     case factoryMedium = "jarvis.widget.factory.medium"
     case factoryLarge = "jarvis.widget.factory.large"
     case notesSmall = "jarvis.widget.notes.small"
@@ -56,14 +56,15 @@ public enum JarvisWidgetKind: String, CaseIterable, Sendable {
     case lockTalk = "jarvis.widget.lock.talk"
     case dictateSmall = "jarvis.widget.dictate.small"
     case lockDictate = "jarvis.widget.lock.dictate"
-    case deliverySmall = "jarvis.widget.delivery.small"
-    case deliveryMedium = "jarvis.widget.delivery.medium"
+    case releasesSmall = "jarvis.widget.delivery.small"
+    case releasesMedium = "jarvis.widget.delivery.medium"
+    case releasesLarge = "jarvis.widget.releases.large"
 
     public var topic: JarvisWidgetTopic {
         switch self {
         case .gymSteps, .gymWorkouts, .gymMedium, .gymLarge: .gym
-        case .factoryStatus, .factoryDone, .factoryMedium, .factoryLarge, .lockFactory: .factory
-        case .deliverySmall, .deliveryMedium: .delivery
+        case .factoryMedium, .factoryLarge, .lockFactory: .factory
+        case .releasesSmall, .releasesMedium, .releasesLarge: .releases
         case .notesSmall, .notesMedium, .notesLarge, .lockTasks: .notes
         case .homeSmall, .homeMedium, .homeLarge: .home
         case .agendaSmall: .agenda
@@ -89,7 +90,7 @@ public enum JarvisWidgetPolicy {
     public static func refreshInterval(_ topic: JarvisWidgetTopic) -> TimeInterval {
         switch topic {
         case .gym: 30 * 60
-        case .factory, .notes, .home, .agenda, .briefing, .voice, .chat, .dictate, .delivery: 15 * 60
+        case .factory, .notes, .home, .agenda, .briefing, .voice, .chat, .dictate, .delivery, .releases: 15 * 60
         }
     }
 
@@ -134,6 +135,7 @@ public struct JarvisWidgetEntry: Equatable, Sendable {
     public var agenda: JarvisWidgetViewState<JarvisAgendaWidgetData> = .loading
     public var briefing: JarvisWidgetViewState<JarvisHomeBriefingWidgetData> = .loading
     public var delivery: JarvisWidgetViewState<JarvisDeliveryWidgetData> = .loading
+    public var releases: JarvisWidgetViewState<JarvisReleaseWidgetData> = .loading
     public init(
         date: Date,
         language: JarvisAppLanguage,
@@ -188,6 +190,7 @@ public enum JarvisWidgetTimeline {
                 result.agenda = missing ? .loading : .error
                 result.briefing = missing ? .loading : .error
                 result.delivery = missing ? .loading : .error
+                result.releases = missing ? .loading : .error
                 return result
             }
             var notes = snapshot.notes
@@ -227,6 +230,10 @@ public enum JarvisWidgetTimeline {
                 $0.isEmpty && !$0.isStale && $0.scope == nil
                     && date.timeIntervalSince($0.generatedAt) < JarvisWidgetPolicy.staleAfter(.delivery)
             }, now: date)
+            result.releases = JarvisWidgetPolicy.resolve(
+                snapshot.releases, topic: .releases, generatedAt: \.observedAt, isEmpty: \.isEmpty,
+                isStale: \.isServerStale, now: date
+            )
             let daily = JarvisWidgetPolicy.resolve(snapshot.gym, topic: .gym, generatedAt: \.generatedAt,
                                                   isEmpty: { $0.dayActivity == nil }, now: date)
             if case let .content(gym, stale) = daily, calendar.isDate(gym.lastDay, inSameDayAs: date) {
@@ -253,12 +260,18 @@ public enum JarvisWidgetTimeline {
             if [.agenda, .home].contains(topic), let date = snapshot.agenda.value?.generatedAt { generated.append((date, .agenda)) }
             if topic == .briefing, let date = snapshot.homeBriefing.value?.generatedAt { generated.append((date, .briefing)) }
             if topic == .delivery, let date = snapshot.delivery.value?.generatedAt { generated.append((date, .delivery)) }
+            if topic == .releases, let date = snapshot.releases.value?.observedAt { generated.append((date, .releases)) }
         }
         let staleDates = generated
             .map { $0.date.addingTimeInterval(JarvisWidgetPolicy.staleAfter($0.topic)) }
             .filter { $0 > now }
         var transitions = Set(staleDates)
         if (([.notes, .home].contains(topic) && snapshot?.notes.value != nil) || (topic == .gym && snapshot?.gym.value != nil)),
+           let midnight = calendar.dateInterval(of: .day, for: now)?.end {
+            transitions.insert(midnight)
+        }
+        // At midnight the release widgets name weekdays and drop yesterday's movements.
+        if topic == .releases, snapshot?.releases.value != nil,
            let midnight = calendar.dateInterval(of: .day, for: now)?.end {
             transitions.insert(midnight)
         }
@@ -296,6 +309,7 @@ public enum JarvisWidgetLink {
         case .gym: return .health
         case .factory: return .softwareFactory
         case .delivery: return .softwareFactory
+        case .releases: return .softwareFactory
         case .notes: return .notes
         case .home: return .today
         case .agenda: return .calendar
@@ -336,16 +350,35 @@ public enum JarvisWidgetLink {
         return FactoryWorkFocus(projectID: project, tone: tone, issue: issue)
     }
 
+    /// A release widget's tap: that project's Releases.
+    public static func url(forReleases projectID: String) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = JarvisWidgetTopic.releases.rawValue
+        components.queryItems = [URLQueryItem(name: "project", value: projectID)]
+        return components.url ?? url(for: .releases)
+    }
+
+    /// Whether the link opens Releases, with or without naming a project.
+    public static func opensReleases(_ url: URL) -> Bool {
+        url.scheme == scheme && url.host == JarvisWidgetTopic.releases.rawValue
+    }
+
+    public static func releasesProject(for url: URL) -> String? {
+        guard opensReleases(url),
+              let project = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                  .queryItems?.first(where: { $0.name == "project" })?.value, isValidFactoryID(project)
+        else { return nil }
+        return project
+    }
+
     /// A widget tap opens the project holding the work it leads with (#2761), never whichever was open last. Without
     /// exactly one such project it carries the topic only, which opens every project.
     public static func url(for kind: JarvisWidgetKind, entry: JarvisWidgetEntry) -> URL {
         switch kind {
-        case .deliverySmall, .deliveryMedium:
-            if case .content(let data, _) = entry.delivery,
-               let url = workURL(decisions: data.needsDan, tests: data.count(.test), in: data) {
-                return url
-            }
-        case .factoryStatus, .factoryMedium, .factoryLarge, .lockFactory:
+        case .releasesSmall, .releasesMedium, .releasesLarge:
+            if case .content(let data, _) = entry.releases { return url(forReleases: data.projectID) }
+        case .factoryMedium, .factoryLarge, .lockFactory:
             if case .content(let factory, _) = entry.factory, let data = read(behind: factory, in: entry),
                let url = workURL(decisions: factory.count(.awaiting), tests: factory.count(.test), in: data) {
                 return url

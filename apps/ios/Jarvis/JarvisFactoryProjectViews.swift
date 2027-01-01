@@ -380,11 +380,13 @@ struct FactoryOverviewView: View {
     private static let earlierTitle = "Earlier \u{B7} 14 days"
 
     private func revealLine(_ note: FactoryRevealNote, repo: String) -> some View {
-        VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
-            FactoryQuietLine(
-                text: note.isUnread
-                    ? "Could not check where #\(note.issue) is now."
-                    : "#\(note.issue) is not in this Overview or its 14-day history.")
+        let text = switch note.kind {
+        case .outside: "#\(note.issue) is not in this Overview or its 14-day history."
+        case .unread: "Could not check where #\(note.issue) is now."
+        case .lastSeen: "Could not check #\(note.issue) now; this is where it was last seen."
+        }
+        return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
+            FactoryQuietLine(text: text)
             if let url = FactoryTimelineLedger.githubURL(
                 "https://github.com/\(repo)/issues/\(note.issue)", repo: repo) {
                 JarvisLabelledButton(

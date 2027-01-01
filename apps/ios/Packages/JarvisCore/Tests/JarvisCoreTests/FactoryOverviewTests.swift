@@ -349,7 +349,7 @@ final class FactoryOverviewTests: XCTestCase {
             factory.generatedAt, scope: factory.scope, isStale: false, now: checkedAt, language: .default)
         let lines = JarvisWidgetPhrase.factoryLockLines(factory, asOf: age, language: .default)
         XCTAssertEqual([lines.first, lines.second ?? ""], ["0 need you", "3 of 4 projects"])
-        for kind in [JarvisWidgetKind.lockFactory, .deliverySmall] {
+        for kind in [JarvisWidgetKind.lockFactory, .factoryMedium] {
             XCTAssertNil(JarvisWidgetLink.factoryFocus(for: JarvisWidgetLink.url(for: kind, entry: entry)))
         }
     }
@@ -411,8 +411,7 @@ final class FactoryOverviewTests: XCTestCase {
             XCTAssertNil(JarvisWidgetLink.factoryFocus(for: url), why)
             XCTAssertEqual(JarvisWidgetLink.destination(for: url), .softwareFactory, why)
         }
-        let factoryKinds: [JarvisWidgetKind] = [.factoryStatus, .factoryMedium, .factoryLarge, .lockFactory]
-        let kinds = factoryKinds + [.deliverySmall, .deliveryMedium]
+        let kinds: [JarvisWidgetKind] = [.factoryMedium, .factoryLarge, .lockFactory]
 
         let one = written([decision, test])
         for kind in kinds {
@@ -443,13 +442,10 @@ final class FactoryOverviewTests: XCTestCase {
         newer.delivery.value?.generatedAt = now
         for kind in kinds {
             assertOpensEveryProject(written([decision, other]), kind, "Decisions in two projects")
-        }
-        for kind in factoryKinds {
             assertOpensEveryProject(written([decision, test], approvals: [approval]), kind, "An approval")
             assertOpensEveryProject(newer, kind, "Figures from an older report")
             assertOpensEveryProject(JarvisWidgetSnapshot(), kind, "Nothing read")
         }
-        assertOpensEveryProject(one, .factoryDone, "The done chart advertises no decision")
     }
 
     private actor ReadCounter {
@@ -1096,8 +1092,8 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(data.items.first?.line, "Decide the label names")
         XCTAssertEqual(JarvisWidgetPhrase.deliveryDetail(data.items[0]), "PR open 2/7 \u{00b7} High \u{00b7} daily")
         XCTAssertEqual(JarvisWidgetPhrase.needsYou(data.needsDan, language: .default), "1 needs you")
-        XCTAssertEqual(JarvisWidgetKind.deliveryMedium.topic, .delivery)
-        for topic in [JarvisWidgetKind.deliveryMedium.topic, JarvisWidgetKind.lockFactory.topic] {
+        XCTAssertEqual(JarvisWidgetKind.releasesMedium.topic, .releases)
+        for topic in [JarvisWidgetKind.releasesMedium.topic, JarvisWidgetKind.lockFactory.topic] {
             XCTAssertEqual(JarvisWidgetLink.destination(for: JarvisWidgetLink.url(for: topic)), .softwareFactory)
         }
     }

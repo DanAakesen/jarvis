@@ -74,23 +74,15 @@ private enum PreviewStates {
         ]
     }
 
-    /// Delivery: counts and items, an overview the backend could not recheck (stale), nothing open, loading, empty,
-    /// error and offline.
-    static var delivery: [JarvisWidgetEntry] {
-        let quiet = JarvisDeliveryWidgetData(
-            generatedAt: JarvisWidgetSamples.now, needsDan: 0, working: 0, queued: 0, done: 5, items: []
-        )
-        var stale = JarvisWidgetSamples.delivery
-        stale.isStale = true
-        stale.generatedAt = JarvisWidgetSamples.now.addingTimeInterval(-50 * 60)
-        return [
+    /// Releases: figures, a copy that could not be rechecked, loading, empty, error and offline.
+    static var releases: [JarvisWidgetEntry] {
+        [
             JarvisWidgetSamples.entry(),
-            JarvisWidgetSamples.entry(delivery: .content(quiet, isStale: false)),
-            JarvisWidgetSamples.entry(delivery: .content(stale, isStale: true)),
-            JarvisWidgetSamples.entry(delivery: .loading),
-            JarvisWidgetSamples.entry(delivery: .empty),
-            JarvisWidgetSamples.entry(delivery: .error),
-            JarvisWidgetSamples.entry(delivery: .offline),
+            JarvisWidgetSamples.entry(releases: .content(JarvisWidgetSamples.releases, isStale: true)),
+            JarvisWidgetSamples.entry(releases: .loading),
+            JarvisWidgetSamples.entry(releases: .empty),
+            JarvisWidgetSamples.entry(releases: .error),
+            JarvisWidgetSamples.entry(releases: .offline),
         ]
     }
 
@@ -195,26 +187,6 @@ private enum PreviewStates {
     PreviewStates.gym[6]
 }
 
-#Preview("Factory status", as: .systemSmall) { JarvisFactoryStatusWidget() } timeline: {
-    PreviewStates.factory[0]
-    PreviewStates.factory[1]
-    PreviewStates.factory[2]
-    PreviewStates.factory[3]
-    PreviewStates.factory[4]
-    PreviewStates.factory[5]
-    PreviewStates.factory[6]
-}
-
-#Preview("Factory done", as: .systemSmall) { JarvisFactoryDoneWidget() } timeline: {
-    PreviewStates.factory[0]
-    PreviewStates.factory[1]
-    PreviewStates.factory[2]
-    PreviewStates.factory[3]
-    PreviewStates.factory[4]
-    PreviewStates.factory[5]
-    PreviewStates.factory[6]
-}
-
 #Preview("Factory medium", as: .systemMedium) { JarvisFactoryMediumWidget() } timeline: {
     PreviewStates.factory[0]
     PreviewStates.factory[1]
@@ -235,24 +207,31 @@ private enum PreviewStates {
     PreviewStates.factory[6]
 }
 
-#Preview("Delivery small", as: .systemSmall) { JarvisDeliverySmallWidget() } timeline: {
-    PreviewStates.delivery[0]
-    PreviewStates.delivery[1]
-    PreviewStates.delivery[2]
-    PreviewStates.delivery[3]
-    PreviewStates.delivery[4]
-    PreviewStates.delivery[5]
-    PreviewStates.delivery[6]
+#Preview("Factory today small", as: .systemSmall) { JarvisReleasesSmallWidget() } timeline: {
+    PreviewStates.releases[0]
+    PreviewStates.releases[1]
+    PreviewStates.releases[2]
+    PreviewStates.releases[3]
+    PreviewStates.releases[4]
+    PreviewStates.releases[5]
 }
 
-#Preview("Delivery medium", as: .systemMedium) { JarvisDeliveryMediumWidget() } timeline: {
-    PreviewStates.delivery[0]
-    PreviewStates.delivery[1]
-    PreviewStates.delivery[2]
-    PreviewStates.delivery[3]
-    PreviewStates.delivery[4]
-    PreviewStates.delivery[5]
-    PreviewStates.delivery[6]
+#Preview("Releases medium", as: .systemMedium) { JarvisReleasesMediumWidget() } timeline: {
+    PreviewStates.releases[0]
+    PreviewStates.releases[1]
+    PreviewStates.releases[2]
+    PreviewStates.releases[3]
+    PreviewStates.releases[4]
+    PreviewStates.releases[5]
+}
+
+#Preview("Releases large", as: .systemLarge) { JarvisReleasesLargeWidget() } timeline: {
+    PreviewStates.releases[0]
+    PreviewStates.releases[1]
+    PreviewStates.releases[2]
+    PreviewStates.releases[3]
+    PreviewStates.releases[4]
+    PreviewStates.releases[5]
 }
 
 #Preview("Notes small", as: .systemSmall) { JarvisNotesSmallWidget() } timeline: {

@@ -17,6 +17,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
     public var agenda: Section<JarvisAgendaWidgetData>
     public var homeBriefing: Section<JarvisHomeBriefingWidgetData>
     public var delivery: Section<JarvisDeliveryWidgetData>
+    public var releases: Section<JarvisReleaseWidgetData>
 
     public init(
         gym: Section<JarvisGymWidgetData> = .init(),
@@ -25,7 +26,8 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         home: Section<JarvisHomeWidgetData> = .init(),
         agenda: Section<JarvisAgendaWidgetData> = .init(),
         homeBriefing: Section<JarvisHomeBriefingWidgetData> = .init(),
-        delivery: Section<JarvisDeliveryWidgetData> = .init()
+        delivery: Section<JarvisDeliveryWidgetData> = .init(),
+        releases: Section<JarvisReleaseWidgetData> = .init()
     ) {
         composition = .init()
         version = Self.currentVersion
@@ -36,6 +38,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         self.agenda = agenda
         self.homeBriefing = homeBriefing
         self.delivery = delivery
+        self.releases = releases
     }
 
     /// Older snapshots still decode. Sections added since they were written start in the loading state.
@@ -50,6 +53,7 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
         agenda = try container.decodeIfPresent(Section<JarvisAgendaWidgetData>.self, forKey: .agenda) ?? .init()
         homeBriefing = try container.decodeIfPresent(Section<JarvisHomeBriefingWidgetData>.self, forKey: .homeBriefing) ?? .init()
         delivery = try container.decodeIfPresent(Section<JarvisDeliveryWidgetData>.self, forKey: .delivery) ?? .init()
+        releases = try container.decodeIfPresent(Section<JarvisReleaseWidgetData>.self, forKey: .releases) ?? .init()
     }
 
     /// What the app last knew about one widget topic. `value` is kept when a later refresh fails, so the widget
