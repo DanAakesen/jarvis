@@ -125,6 +125,16 @@ export function classifyResult(result: Record<string, unknown>): ResultStatusCat
   return confirmsScrollStop(result) ? 'done_with_proof' : classifyResultStatus(result.status);
 }
 
+/** True when a result's own typed fields say it is not the whole of what was asked, whatever the tool is about. */
+export function saysSomethingIsMissing(result: unknown): boolean {
+  if (!isRecord(result)) return false;
+  const flagged = ['partial', 'truncated', 'hasMore', 'mayHaveMore', 'incomplete', 'incompleteResults', 'unavailable', 'limited']
+    .some(key => result[key] === true) || result.complete === false;
+  const listed = ['nextCursor', 'nextPageToken', 'omitted', 'notInView', 'unavailableDates', 'incompleteHourlyDates', 'overdueNotListed']
+    .some(key => { const value = result[key]; return Array.isArray(value) ? value.length > 0 : Boolean(value); });
+  return flagged || listed || result.status === 'partial' || (isRecord(result.source) && result.source.status === 'partial');
+}
+
 /** True when a returned object carries an explicit flag saying no new write happened. */
 export function hasNoChangeFlag(result: Record<string, unknown>): boolean {
   return result.changed === false || result.updated === false || result.saved === false ||

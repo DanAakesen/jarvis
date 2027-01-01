@@ -60,6 +60,12 @@ interface Wording {
   readonly partial: string;
 }
 
+/** Said when a read, or what was shown of it, leaves something out. */
+export const partialNote: Readonly<Record<ReadoutLanguage, string>> = {
+  en: 'Some of it could not be read, so this may be incomplete.',
+  da: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
+};
+
 /** Fixed words per language. Nothing from the tool, the model or the owner is put into them except the item parts themselves. */
 const wording: Record<ReadoutLanguage, Wording> = {
   en: {
@@ -69,7 +75,7 @@ const wording: Record<ReadoutLanguage, Wording> = {
     noneUnknown: noun => `I couldn't see all of them, so I can't say there are no ${noun}.`,
     restNotListed: (shown, rest) => `That is only the first ${shown}; ${rest} more ${rest === 1 ? 'is' : 'are'} not listed.`,
     cutOff: (count, noun) => `The list was cut off at ${count} ${noun}, so there may be more.`,
-    partial: 'Some of it could not be read, so this may be incomplete.',
+    partial: partialNote.en,
   },
   da: {
     noName: 'uden titel',
@@ -78,7 +84,7 @@ const wording: Record<ReadoutLanguage, Wording> = {
     noneUnknown: noun => `Jeg kunne ikke se dem alle, så jeg kan ikke sige, at der ingen ${noun} er.`,
     restNotListed: (shown, rest) => `Det er kun de første ${shown}; der er ${rest === 1 ? 'én mere' : `${rest} flere`}, som ikke er nævnt.`,
     cutOff: (count, noun) => `Listen blev afkortet ved ${count} ${noun}, så der kan være flere.`,
-    partial: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
+    partial: partialNote.da,
   },
 };
 

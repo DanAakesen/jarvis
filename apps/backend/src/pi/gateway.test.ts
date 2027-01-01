@@ -2351,6 +2351,32 @@ describe('PI gateway', () => {
           expect(visual).not.toHaveBeenCalled();
         });
 
+        it('treats a refused attempt a later visual replaced as no failure', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [{ ...failedRead, superseded: true }, page])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toBeUndefined();
+          expect(visual).toHaveBeenCalledTimes(1);
+        });
+
+        it('never ends on a visual that leaves something out, and says what', async () => {
+          const partial = { confirmation: 'Shown in Chat.', action: false, partialVisual: true as const, gap: 'No data after 09:00.' };
+          const { gateway, registry } = setup([call => progressOnly(registry, [partial])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          const words = `No data after 09:00. ${recoveryCopy.replyNotWritten.en}`;
+          expect(failure).toMatchObject({ detail: 'no_final_reply', userMessage: words, receipt: words });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('does not let a visual pass over a failed call that left no receipt', async () => {
+          const { gateway, registry } = setup([call => {
+            registry.resolve(turnOf(call))!.unreceipted.push({ confirmation: '', action: false, failed: true });
+            return progressOnly(registry, [page])(call);
+          }]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ detail: 'no_final_reply', userMessage: recoveryCopy.generic.en, receipt: recoveryCopy.generic.en });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
         it.each(unconfirmedBeside)('keeps the unconfirmed warning when the presentation %s, and tells the read as well', async (_name, receipt, userMessage) => {
           const { gateway, registry } = setup([call => progressOnly(registry, [receipt, tasks])(call)]);
           const { failure, visual } = await endsAfter(gateway, channel);
@@ -2390,6 +2416,7 @@ describe('PI gateway', () => {
 
       it.each([
         ['an action beside the visual', [{ confirmation: 'Completed task: Pay rent.', action: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
+        ['a change recorded without an action effect before the visual', [{ confirmation: 'Reminder set.', action: false, changed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a failed call beside the visual', [{ confirmation: 'Not done.', action: false, failed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a presentation that was never shown', [staged]],
         ['a presentation that failed', [{ ...page, failed: true }]],

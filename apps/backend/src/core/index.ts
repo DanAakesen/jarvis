@@ -601,7 +601,13 @@ export const coreModule: BackendModule = {
           ? ` ${visualAttachedNote}`
           : '';
         const phoneNote = outcome === 'ok' && phoneVisual?.note ? ` ${phoneVisual.note}` : '';
-        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}${phoneNote}`, ...(visual ? { visual: true } : {}) };
+        // What typed Chat shows incompletely must not stand alone. The PI door takes this field off before the model reads it.
+        const partialVisual = outcome !== 'ok' || presentationSurface !== 'chat' ? undefined
+          : nativeTurnContext?.partialVisual ??
+            (committedCalendarResult?.payload.kind === 'calendar-schedule' && !committedCalendarResult.payload.complete
+              ? committedCalendarResult.incompleteReason ?? '' : undefined);
+        return { tool: tool.name, outcome, result, confirmation: `${confirmation}${derivedNote}${phoneNote}`, ...(visual ? { visual: true } : {}),
+          ...(partialVisual !== undefined ? { partialVisual } : {}) };
       });
     }
   },
