@@ -91,12 +91,6 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
         }
     }
 
-    /// The signed-in Microsoft accounts, so phone-only data stays with its owner. Empty while the Keychain cannot be
-    /// read (before the first unlock) or when none is cached.
-    var cachedAccountIDs: [String] {
-        (try? application.allAccounts())?.compactMap(\.identifier) ?? []
-    }
-
     private static func configuredValue(_ key: String, bundle: Bundle) -> String? {
         guard
             let value = bundle.object(forInfoDictionaryKey: key) as? String,
