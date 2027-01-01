@@ -1303,7 +1303,17 @@ function savedThings(): Domain {
       },
       {
         tool: 'weather', said: 'how is the weather in Aarhus?', ...read, args: { location: 'Aarhus', days: 2, report: false },
-        verify: result => { expect(result.forecast).toHaveLength(2); },
+        // Speech shows a chart with workspace_command, so only its reads carry the handle for it. Reading opens nothing.
+        external: 0, channelKeys: ['workspaceView'],
+        verify: (result, surface) => {
+          expect(result.forecast).toHaveLength(2);
+          if (surface === 'chat') expect(result).not.toHaveProperty('workspaceView');
+          else expect(result.workspaceView).toEqual({
+            version: 1, title: 'Weather in Aarhus', renderer: 'chart',
+            data: { forecastId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u) },
+            source: { id: 'now', status: 'complete', updatedAt: result.issuedAt },
+          });
+        },
       },
       {
         tool: 'search_web', said: 'search the web for the library opening hours', ...read, args: { query: 'opening hours of Aarhus public library' },
