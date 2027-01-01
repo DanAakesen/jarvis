@@ -124,7 +124,7 @@ final class JarvisBadges {
     func replyArrived(_ target: JarvisReplyNotificationTarget) async {
         guard !JarvisComposition.accountAccessSuspended else { return }
         figures.use(account: JarvisOpeningEvidence.account)
-        await figures.chatArrived(target.messageID, from: Self.chatSource)
+        await figures.chatArrived(target, from: Self.chatSource)
         await icon.settle()
     }
 
@@ -141,22 +141,29 @@ final class JarvisBadges {
 
     private func countChat() async {
         let account = figures.account
-        guard let page = await Self.history(before: nil) else { return }
+        guard let page = await Self.history(limit: 50, before: nil, sessionID: nil) else { return }
         if account == figures.account { awaitsChat = false }
         await figures.observeChat(page, for: account, from: Self.chatSource)
     }
 
     private static let chatSource = JarvisChatHistorySource(
-        page: { await JarvisBadges.history(before: $0) },
+        page: { await JarvisBadges.history(limit: $0, before: $1, sessionID: $2) },
         waitingAlerts: { await JarvisApprovalNotificationCoordinator.shared.waitingReplyAlerts() })
 
-    /// With the stored sign-in alone, as a background wake has nothing else. No sign-in or no answer gives nothing.
-    private static func history(before cursor: String?) async -> ChatHistoryPage? {
+    /// With the stored sign-in alone, as a background wake has nothing else. No sign-in or no answer gives nothing; a
+    /// conversation that is gone gives an empty page.
+    private static func history(limit: Int, before: String?, sessionID: String?) async -> ChatHistoryPage? {
         guard let client = try? JarvisComposition.makeClient(
             accessTokenProvider: JarvisBackgroundAccessTokenProvider(), requestTimeout: .seconds(5),
             retryPolicy: RetryPolicy(maximumRetries: 0)
         ) else { return nil }
-        return try? await JarvisChatClient(client: client).history(limit: cursor == nil ? 50 : 100, before: cursor)
+        do {
+            return try await JarvisChatClient(client: client).history(limit: limit, before: before, sessionId: sessionID)
+        } catch JarvisClientError.httpStatus(404) {
+            return ChatHistoryPage(messages: [])
+        } catch {
+            return nil
+        }
     }
 
     /// The Home briefing's store says when its messages or their seen marks change.
