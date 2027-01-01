@@ -230,6 +230,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     sessionSignal: context.signal,
     ownerId: context.ownerObjectId,
     ownerSessionId: request.ownerSession?.id,
+    liveGrantId: context.grant.grantId,
     uiNavSessionId: context.grant.jarvisSessionId,
     voiceScope: context.scope,
     piTurns,

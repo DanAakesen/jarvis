@@ -867,8 +867,12 @@ export function isWorkspaceView(value) {
 export const workspaceDeviceKinds = Object.freeze(['desktop', 'phone', 'tablet']);
 export const workspaceCommandTargets = Object.freeze(['active', 'desktop', 'phone', 'all']);
 
+const draftRevision = value => typeof value === 'string' && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/iu.test(value);
+
 function isWorkspaceDevice(value) {
-  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation'].includes(key)) &&
+  return isObject(value) && Object.keys(value).every((key) => ['kind', 'label', 'appleMaps', 'appleMapsNearby', 'appleMapsNearest', 'preciseLocation', 'messageDraft', 'messageDraftRevision'].includes(key)) &&
+    (value.messageDraftRevision === undefined || (value.messageDraft === true && draftRevision(value.messageDraftRevision))) &&
+    (value.messageDraft === undefined || (value.kind === 'phone' && value.messageDraft === true)) &&
     (value.preciseLocation === undefined || (value.kind === 'phone' && value.preciseLocation === true)) &&
     (value.appleMapsNearest === undefined || (value.appleMaps === true && value.appleMapsNearest === true)) &&
     (value.appleMapsNearby === undefined || (value.appleMaps === true && value.appleMapsNearby === true)) &&
@@ -1608,6 +1612,18 @@ export function isWorkspaceCommand(value, options = {}) {
   switch (value.operation) {
     case 'current-location':
       return hasOnly() && value.target === 'phone';
+    case 'message-draft': {
+      if (!hasOnly('messageId', 'sessionId', 'grantId', 'recipient', 'body', 'action', 'revision') || value.target !== 'phone' ||
+          ![value.messageId, value.sessionId].every(id => typeof id === 'string' && /^[1-9]\d{0,18}$/u.test(id)) ||
+          (value.grantId !== undefined && (typeof value.grantId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/u.test(value.grantId)))) return false;
+      const { action, revision, recipient, body } = value;
+      if (recipient !== undefined && (typeof recipient !== 'string' || !recipient.trim() || recipient.length > 256 || /\p{Cc}/u.test(recipient))) return false;
+      if (body !== undefined && (typeof body !== 'string' || !body.trim() || body.length > 20000)) return false;
+      if (action === undefined) return revision === undefined && !!recipient && !!body;
+      if (!draftRevision(revision)) return false;
+      if (action === 'revise') return !!recipient || !!body;
+      return (action === 'approve' || action === 'cancel') && recipient === undefined && body === undefined;
+    }
     case 'apple-maps': {
       const keys = Object.keys(appleMapsQuerySchema.properties);
       const query = Object.fromEntries(keys.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
@@ -1743,7 +1759,7 @@ const modelWorkspaceOperations = Object.freeze(new Set(workspaceCommandSchema.pr
 /**
  * Validates only commands permitted on the model-facing `workspace_command` tool surface
  * (`workspaceCommandSchema`): excludes server-only `show-data`, v2 extended `control` actions,
- * `current-location`, and `apple-maps`.
+ * `current-location`, `message-draft`, and `apple-maps`.
  */
 export function isWorkspaceModelCommand(value, options = {}) {
   if (!isObject(value) || typeof value.operation !== 'string' || !modelWorkspaceOperations.has(value.operation)) {
