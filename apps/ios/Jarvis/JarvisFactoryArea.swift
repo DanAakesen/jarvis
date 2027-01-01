@@ -372,6 +372,10 @@ struct JarvisFactoryArea: View {
             kept.releaseTab = releaseTab
             kept.newTaskOpen = newTaskOpen
         }
+        .onChange(of: store.releaseOpenings) { _, _ in
+            searchText = ""
+            searching = false
+        }
         .onChange(of: store.context.projectID) { _, _ in
             expandedReleaseID = nil
             settlingIssue = nil
@@ -745,9 +749,9 @@ struct JarvisFactoryArea: View {
         let feed = timelineFeed
         let report = shownReport(project.id)
         return FactoryTimelineView(
-            // Only an Overview read since the latest reason to read may stand in before the timeline answers.
+            // Only an Overview a read has proven may stand in before the timeline answers.
             header: FactoryTimelineCell.header(
-                timeline: feed?.timeline, overview: store.feeds[project.id]?.state == .current ? report : nil,
+                timeline: feed?.timeline, overview: store.feeds[project.id]?.provenReport == nil ? nil : report,
                 now: Date()),
             ledger: timelineLedger(project.id),
             doneHours: feed?.timeline?.doneWindowHours ?? report?.doneWindowHours ?? 48,

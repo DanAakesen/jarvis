@@ -270,9 +270,8 @@ public enum JarvisWidgetTimeline {
            let midnight = calendar.dateInterval(of: .day, for: now)?.end {
             transitions.insert(midnight)
         }
-        // At midnight the release widgets name weekdays and drop yesterday's movements.
-        if topic == .releases, snapshot?.releases.value != nil,
-           let midnight = calendar.dateInterval(of: .day, for: now)?.end {
+        // At the timeline's own midnight the release widgets name weekdays and drop yesterday's movements.
+        if topic == .releases, let midnight = snapshot?.releases.value?.nextMidnight(after: now) {
             transitions.insert(midnight)
         }
         // Up next moves on when an entry starts (its countdown ends) or ends, without waiting for a refresh.

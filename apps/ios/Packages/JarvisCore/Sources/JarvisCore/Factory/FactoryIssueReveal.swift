@@ -3,8 +3,8 @@ import Foundation
 /// An item opened from a release (#3005), kept until the Overview or the Board can show its row.
 public struct FactoryIssueReveal: Equatable, Sendable {
     public enum Row: Equatable, Sendable {
-        /// The Overview lists it in this group.
-        case listed(FactoryOverviewTone)
+        /// The Overview lists it in this group, and under Queued in this part of it.
+        case listed(FactoryOverviewTone, queue: FactoryQueueSection? = nil)
         /// Only the Board has it: closed before the report's window, or left out of a long list.
         case beyond(FactoryFloorRow)
         /// Neither has it.
@@ -46,7 +46,9 @@ public struct FactoryIssueReveal: Equatable, Sendable {
         let report = report.flatMap { $0.project.repo == repo ? $0 : nil }
         let isCurrent = confirmed && report?.stale == false
         if let item = report?.items.first(where: { $0.issue.number == issue }) {
-            return Status(row: .listed(item.tone), isConfirmed: isCurrent, needsBoard: false, isSettled: answered)
+            return Status(
+                row: .listed(item.tone, queue: item.queueGroup), isConfirmed: isCurrent, needsBoard: false,
+                isSettled: answered)
         }
         guard let report else {
             return Status(row: answered ? .unread : nil, isConfirmed: false, needsBoard: false, isSettled: answered)
@@ -67,7 +69,7 @@ public struct FactoryIssueReveal: Equatable, Sendable {
 
 public extension FactoryViewContext {
     /// From a release's item to Overview: the group Overview lists it in now, else the one the release's observation
-    /// had it in, until `show` places the row.
+    /// had it in, until `show` places the row. `report` is nil when none of the release's repository is shown.
     mutating func showInOverview(
         _ issue: Int, place: FactoryTimelinePlace?, report: FactoryOverview?, projectID: String
     ) {
@@ -75,6 +77,11 @@ public extension FactoryViewContext {
             show(.listed(listed.tone), issue: issue, report: report, projectID: projectID)
         } else {
             reveal(issue, in: projectID)
+            if report == nil {
+                // Another repository's row with this number is never opened.
+                expandedIssue = nil
+                revealedIssue = nil
+            }
             expandedGroups.insert(place?.tone ?? .done)
         }
     }
@@ -82,7 +89,7 @@ public extension FactoryViewContext {
     /// Opens whatever holds the revealed row, and the row itself.
     mutating func show(_ row: FactoryIssueReveal.Row, issue: Int, report: FactoryOverview?, projectID: String) {
         switch row {
-        case .listed(let tone):
+        case .listed(let tone, _):
             apply(FactoryWorkFocus(projectID: projectID, tone: tone, issue: issue), listed: [projectID])
         case .beyond(let found):
             reveal(issue, in: projectID)

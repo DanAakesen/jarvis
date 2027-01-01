@@ -56,14 +56,16 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
     /// Where the day's movements start, when that is not its midnight.
     public let todayFrom: Date?
     public let releases: [Release]
-    /// The repository read and when its request began; nil only in a copy saved before they were kept.
+    /// The repository read, when its request began and when the server made the answer; nil only in a copy saved
+    /// before they were kept.
     public let repo: String?
     public let askedAt: Date?
+    public let generatedAt: Date?
 
     public init(
         projectID: String, doneHours: Int, timeZone: String, observedAt: Date, isServerStale: Bool, now: [Figure],
         today: [Figure], day: String, todayFrom: Date?, releases: [Release], repo: String? = nil,
-        askedAt: Date? = nil
+        askedAt: Date? = nil, generatedAt: Date? = nil
     ) {
         self.projectID = projectID
         self.doneHours = doneHours
@@ -77,6 +79,7 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
         self.releases = releases
         self.repo = repo
         self.askedAt = askedAt
+        self.generatedAt = generatedAt
     }
 
     public init(timeline: FactoryReleaseTimeline, askedAt: Date? = nil) {
@@ -110,7 +113,8 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
             now: ledger.row(FactoryTimelineLedger.nowID)?.cells.map(Figure.init) ?? [],
             today: header, day: day,
             todayFrom: since.flatMap { clock.day($0) == day && clock.time($0) == "00:00" ? nil : $0 },
-            releases: Array(rows.prefix(Self.releaseLimit)), repo: timeline.project.repo, askedAt: askedAt)
+            releases: Array(rows.prefix(Self.releaseLimit)), repo: timeline.project.repo, askedAt: askedAt,
+            generatedAt: FactoryOverviewTime.date(timeline.generatedAt))
     }
 
     public var isEmpty: Bool { releases.isEmpty && now.allSatisfy { $0.total == nil } }
@@ -144,6 +148,9 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
             ? clock.time(observedAt) : "\(clock.weekday(observedAt)) \(clock.time(observedAt))"
     }
 
+    /// The timeline's next midnight, whatever zone the phone is in.
+    public func nextMidnight(after date: Date) -> Date? { clock(date, .current).endOfDay(date) }
+
     /// A release's time today, else its weekday.
     public func when(_ release: Release, at date: Date, locale: Locale) -> String {
         let clock = clock(date, locale)
@@ -174,32 +181,35 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
         }
     }
 
-    /// The section after a read: an older answer never replaces a newer one, a temporary failure keeps this
-    /// repository's last reading and another's figures are never kept.
+    /// The section after a read: an older answer never replaces a newer one, also after figures were removed, a
+    /// temporary failure keeps this repository's last reading and another's figures are never kept.
     public static func section(
         after read: Read, over stored: JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData>
     ) -> JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData> {
         let kept = stored.value
+        let latest = kept?.order.0 ?? stored.removedAt
         switch read {
         case .reading(let data):
-            if let kept, kept.projectID == data.projectID {
-                // The same repository keeps the later observation, another one the later request.
-                let isOlder = kept.repo == data.repo
-                    ? (data.observedAt, data.asked) < (kept.observedAt, kept.asked)
-                    : data.asked < kept.asked
-                if isOlder { return .init(status: .ok, value: kept) }
-            }
+            if let kept, data.order < kept.order { return stored }
+            if let removedAt = stored.removedAt, data.order.0 <= removedAt { return stored }
             return .init(status: .ok, value: data)
         case .failed(let projectID, let repo, let isOffline, let askedAt):
-            // A request begun before the kept reading's says nothing about it.
-            if let kept, kept.asked > askedAt { return stored }
+            // A request begun before what is shown says nothing about it.
+            if let latest, latest > askedAt { return stored }
             let isSame = kept?.projectID == projectID && (repo == nil || kept?.repo == repo)
-            return .init(status: isOffline ? .offline : .error, value: isSame ? kept : nil)
+            return .init(
+                status: isOffline ? .offline : .error, value: isSame ? kept : nil,
+                removedAt: isSame || kept == nil ? stored.removedAt : askedAt)
         case .unavailable(let askedAt):
-            if let kept, kept.asked > askedAt { return stored }
-            return .init(status: .error, value: nil)
+            if let latest, latest > askedAt { return stored }
+            return .init(status: .error, value: nil, removedAt: askedAt)
         }
     }
 
-    private var asked: Date { askedAt ?? observedAt }
+    /// The later request wins, as on the Releases page; the same request by when the server made its answer. An
+    /// observation time is compared with neither.
+    private var order: (Date, Date) {
+        let made = generatedAt ?? observedAt
+        return (askedAt ?? made, made)
+    }
 }

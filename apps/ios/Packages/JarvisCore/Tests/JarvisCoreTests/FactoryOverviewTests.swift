@@ -1422,6 +1422,34 @@ final class FactoryOverviewTests: XCTestCase {
         XCTAssertEqual(rows.filter(\.isAwaitingTest).map(\.id), [1])
     }
 
+    func testOnlyAProvenReportMayStandInForNow() throws {
+        let opened = checkedAt
+        let value = try report([], counts: (0, 0, 0, 0), awaitingTest: 0)
+        var feed = FactoryProjectFeed()
+        feed.accept(value)
+        XCTAssertNotNil(feed.report)
+        XCTAssertNil(feed.provenReport, "A kept copy proves nothing")
+        func read(at seconds: TimeInterval, succeeds: Bool) {
+            feed.require(since: opened.addingTimeInterval(seconds), quiet: true)
+            XCTAssertNotNil(feed.beginRead())
+            if succeeds { feed.accept(value) }
+            feed.finishRead(succeeded: succeeds)
+        }
+        read(at: 0, succeeds: true)
+        XCTAssertNotNil(feed.provenReport)
+        feed.noteChange(at: opened.addingTimeInterval(40))
+        XCTAssertNil(feed.provenReport, "A change not read yet overtakes it")
+        read(at: 40, succeeds: false)
+        XCTAssertEqual(feed.state, .current, "The page still says nothing")
+        XCTAssertNil(feed.provenReport)
+        read(at: 80, succeeds: true)
+        XCTAssertNotNil(feed.provenReport)
+        feed.finishCheck(succeeded: false)
+        XCTAssertNil(feed.provenReport, "A failed check takes the proof away")
+        feed.finishCheck(succeeded: true)
+        XCTAssertNotNil(feed.provenReport)
+    }
+
     func testEventReadsHappenQuietlyAndOnlyAskedForOrRepeatedFailuresShow() throws {
         let opened = checkedAt
         var feed = FactoryProjectFeed()

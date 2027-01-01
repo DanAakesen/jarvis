@@ -45,6 +45,10 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// The latest copy offered was built before the one shown.
     private var reportRejected = false
     private var boardRejected = false
+    /// A check beside the page's own reads failed since the last read that succeeded.
+    private var checkFailed = false
+    /// The server last said this project changed then.
+    private var changedAt: Date?
     /// The server's last report was an earlier reading; a fresh one follows.
     public private(set) var lastAnswerStale = false
 
@@ -119,6 +123,7 @@ public struct FactoryProjectFeed: Equatable, Sendable {
         guard succeeded else { return }
         confirmedFor = attemptedFor
         hasRead = true
+        checkFailed = false
         staleReads = isStale ? staleReads + (asked ? 2 : 1) : 0
     }
 
@@ -139,6 +144,17 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     /// A read has answered at least once, so what is shown is a confirmed report and not only a kept copy.
     public var hasConfirmed: Bool { hasRead }
+
+    /// The server said this project changed; the read for it may come later.
+    public mutating func noteChange(at date: Date) { changedAt = changedAt.map { max($0, date) } ?? date }
+
+    /// The report only while a read that succeeded covers every reason and change known. A kept copy, or one a change
+    /// or a failed read has overtaken, is no proof of how things stand now.
+    public var provenReport: FactoryOverview? {
+        guard !checkFailed, let latest = [requiredSince, quietSince, changedAt].compactMap({ $0 }).max(),
+              hasSucceeded(since: latest) else { return nil }
+        return report
+    }
 
     /// False when the value was built before the one already shown.
     @discardableResult
@@ -177,6 +193,7 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// Settles such a read once every part it needed has answered or failed; `succeeded` only when all answered. A
     /// part still missing keeps the failure, and so Retry, until it arrives.
     public mutating func finishCheck(succeeded: Bool) {
+        checkFailed = !succeeded
         if (report == nil && board == nil) || (wantsBoard && board == nil) {
             if !succeeded { failures = max(failures, 1) }
             return
