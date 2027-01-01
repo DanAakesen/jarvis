@@ -10,7 +10,9 @@ import { readSettings } from './settings.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { workspaceResultDelivery } from './jobs.js';
 import { toolCancel } from './windows-origin.js';
-import { chatReplySession, deliverChatWindow, finalizeChatBlock, isCarPlayVisualTurn } from './chat-blocks.js';
+import { chatReplySession, deliverChatWindow, finalizeChatBlock, isCarPlayVisualTurn, voiceWindowTurn } from './chat-blocks.js';
+import { forecastWorkspaceView } from './workspace-charts.js';
+import { readingSummary } from './chart-document.js';
 import { markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
 
@@ -217,6 +219,11 @@ function datesFrom(startDate: string, days: number): string[] {
   return Array.from({ length: days }, (_, index) => new Date(first + index * 86_400_000).toISOString().slice(0, 10));
 }
 
+function hourlySlots(dates: readonly string[]): string[] {
+  return dates.flatMap(date => Array.from({ length: 24 }, (_, hour) =>
+    `${date}T${String(hour).padStart(2, '0')}:00`));
+}
+
 function validInput(value: unknown): value is WeatherInput {
   if (!isObject(value) || Object.keys(value).some((key) => !Object.hasOwn(inputSchema.properties, key))) return false;
   if ((value.hourly !== undefined && typeof value.hourly !== 'boolean') ||
@@ -268,10 +275,11 @@ const chartWords = {
  * Native Chat charts of the fetched values: the hourly curves when hours were asked for, otherwise daily high and low. A dated
  * period keeps a slot for every asked date and hour, empty without a value. Undefined when there is no value to draw.
  */
-function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' | 'da'): ChatBlockInput | undefined {
+function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' | 'da'): Extract<ChatBlockInput, { type: 'chart' }> | undefined {
   const words = chartWords[language];
   const { forecast: daily, hourly } = report;
-  const dates = [...daily.map(item => item.date), ...(report.unavailableDates ?? [])].sort();
+  // An incomplete day can still have temperatures, rain or hours worth showing.
+  const dates = [...new Set([...daily.map(item => item.date), ...(report.unavailableDates ?? [])])].sort();
   const weekday = new Intl.DateTimeFormat(words.locale, { weekday: 'short', timeZone: 'UTC' });
   const dayMonth = new Intl.DateTimeFormat(words.locale, { day: 'numeric', month: 'short', timeZone: 'UTC' });
   // Past a week, weekday and day of month can repeat, so the month names the slot.
@@ -279,10 +287,7 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
     const at = new Date(`${date}T00:00:00Z`);
     return dates.length > maxForecastDays ? dayMonth.format(at) : `${weekday.format(at)} ${Number(date.slice(8))}`;
   };
-  const number = new Intl.NumberFormat(words.locale);
-  const times = hourly && (report.period
-    ? dates.flatMap(date => Array.from({ length: 24 }, (_, hour) => `${date}T${String(hour).padStart(2, '0')}:00`))
-    : hourly.times);
+  const times = hourly && hourlySlots(dates);
   const x = times
     ? times.map(time => (dates.length > 1 ? `${day(time.slice(0, 10))} ` : '') + time.slice(11))
     : dates.map(day);
@@ -300,11 +305,13 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
   const rain = [hourly
     ? hourLine(words.rain, hourly.precipitationProbabilityPercent)
     : dayLine(words.rain, 'precipitationProbabilityPercent')];
-  const hasValue = (series: typeof rain) => series.some(item => item.points.some(point => point.y !== null));
-  const panels = [
+  const requested = [
     { title: words.temperature, unit: '°C', kind: 'line' as const, series: temperature },
     { title: words.rain, unit: '%', kind: 'bar' as const, series: rain },
-  ].filter(panel => hasValue(panel.series));
+  ];
+  const panels = requested.map(panel => ({
+    ...panel, series: panel.series.filter(item => item.points.some(point => point.y !== null)),
+  })).filter(panel => panel.series.length);
   if (panels.length === 0) return undefined;
   const missingHours = hourly !== undefined && [...temperature, ...rain].some(series => series.points.some(point => point.y === null));
   const gaps = [
@@ -317,8 +324,7 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
     title: `${words.title} ${report.location.name}`,
     source: { label: 'Open-Meteo', url: 'https://open-meteo.com/', issuedAt,
       ...(gaps ? { status: 'partial', reason: gaps } : {}) },
-    summary: `${report.location.name}: ${daily.map(item => `${day(item.date)} ${number.format(item.temperatureMaxC)}/` +
-      `${number.format(item.temperatureMinC)} °C, ${item.precipitationProbabilityPercent} %`).join('; ')}`.slice(0, 1_000),
+    summary: `${report.location.name}, ${dateSpans(dates, day)}. ${readingSummary(requested, language)}`,
     data: { xLabel: hourly ? words.hour : words.day, panels },
   };
 }
@@ -328,13 +334,13 @@ function forecastChart(report: WeatherReport, issuedAt: string, language: 'en' |
  * so a wake or a smoke read changes nothing, and reading the same forecast again adds nothing.
  */
 async function attachForecastChart(request: FastifyRequest, chart: ChatBlockInput | undefined): Promise<string> {
-  if (!chart) return 'Forecast returned. Open-Meteo has no hourly values to draw, so no chart was added.';
+  if (!chart) return 'Forecast returned. Open-Meteo has no readings to draw, so no chart was added.';
   const turn = nativeResultTurn.getStore();
   const sessionId = turn ? await chatReplySession(request) : null;
   if (!turn || !sessionId) return 'Forecast returned. Nothing was shown; show these values with workspace_command.';
   const block = finalizeChatBlock(chart);
   const { chatBlocks } = request.server;
-  if (!chatBlocks.holds(sessionId, block, turn.turnId) && !chatBlocks.add(sessionId, block, Date.now(), turn.turnId)) {
+  if (!chatBlocks.matchingChart(sessionId, block, turn.turnId) && !chatBlocks.add(sessionId, block, Date.now(), turn.turnId)) {
     return 'Forecast returned. This reply is full, so no chart was added.';
   }
   if (block.source.status === 'partial') return 'A chart of this forecast is attached below your reply. It is marked partial.';
@@ -342,32 +348,38 @@ async function attachForecastChart(request: FastifyRequest, chart: ChatBlockInpu
   return `A chart of this forecast is attached below your reply. ${visualAnswerRule}`;
 }
 
-/** The first `days` days of hours, or with `dates` exactly the hours of those dates. */
-function hourlyFrom(value: unknown, days: number, dates?: ReadonlySet<string>) {
-  if (!isObject(value) || !Array.isArray(value.time) || !Array.isArray(value.temperature_2m) ||
-      !Array.isArray(value.precipitation_probability)) return null;
-  const count = days * 24;
-  const { time, temperature_2m: temperatures, precipitation_probability: chances } = value;
-  if (!dates && (time.length < count || temperatures.length < count || chances.length < count)) return null;
-  const indexes = dates
-    ? time.flatMap((at, index) => (typeof at === 'string' && dates.has(at.slice(0, 10)) ? [index] : []))
-    : Array.from({ length: count }, (_, index) => index);
-  const times: string[] = [];
-  const temperatureC: (number | null)[] = [];
-  const precipitationProbabilityPercent: (number | null)[] = [];
-  for (const index of indexes) {
+/** A missing measure has no readings. A misaligned column cannot be assigned to dates reliably. */
+function measurements(column: unknown, length: number): unknown[] | undefined {
+  if (column == null) return Array.from({ length }, () => null);
+  return Array.isArray(column) && column.length === length ? column : undefined;
+}
+
+/** Use timestamps, independent of which daily measures are present. */
+function hourlyFrom(value: unknown, dates: ReadonlySet<string>, covered: Set<string>) {
+  if (!isObject(value) || !Array.isArray(value.time)) return null;
+  const { time } = value;
+  const temperatures = measurements(value.temperature_2m, time.length);
+  const chances = measurements(value.precipitation_probability, time.length);
+  if (!temperatures || !chances) return null;
+  const byTime = new Map<string, { temperature: number | null; chance: number | null }>();
+  for (let index = 0; index < time.length; index += 1) {
     const at = time[index];
     const temperature = temperatures[index];
     const chance = chances[index];
-    if (typeof at !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(at) ||
+    if (typeof at !== 'string' || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):00$/u.test(at)) return null;
+    if (!dates.has(at.slice(0, 10))) continue;
+    if (byTime.has(at) ||
         (temperature !== null && !finiteNumber(temperature)) ||
         (chance !== null && !(finiteNumber(chance) && chance >= 0 && chance <= 100))) return null;
-    times.push(at);
-    temperatureC.push(temperature);
-    precipitationProbabilityPercent.push(chance);
+    covered.add(at.slice(0, 10));
+    byTime.set(at, { temperature, chance });
   }
-  // A null stays null: a missing hour is reported as missing, never filled in.
-  return { times, temperatureC, precipitationProbabilityPercent };
+  // Keep the gap even for a caller using the raw values when the provider omitted the timestamp itself.
+  const times = hourlySlots([...dates].filter(date => covered.has(date)));
+  return {
+    times, temperatureC: times.map(at => byTime.get(at)?.temperature ?? null),
+    precipitationProbabilityPercent: times.map(at => byTime.get(at)?.chance ?? null),
+  };
 }
 
 function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly = false, period?: readonly string[]) {
@@ -382,42 +394,45 @@ function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly 
   }
   const daily = value.daily;
   const times = daily.time;
-  const codes = daily.weather_code;
-  const highs = daily.temperature_2m_max;
-  const lows = daily.temperature_2m_min;
-  const precipitation = daily.precipitation_probability_max;
-  if (!Array.isArray(times) || !Array.isArray(codes) || !Array.isArray(highs) || !Array.isArray(lows) ||
-      !Array.isArray(precipitation) ||
-      [times, codes, highs, lows, precipitation].some((items) => items.length < (period ? times.length : days))) {
-    return null;
-  }
+  if (!Array.isArray(times)) return null;
+  const codes = measurements(daily.weather_code, times.length);
+  const highs = measurements(daily.temperature_2m_max, times.length);
+  const lows = measurements(daily.temperature_2m_min, times.length);
+  const precipitation = measurements(daily.precipitation_probability_max, times.length);
+  if (!codes || !highs || !lows || !precipitation) return null;
+  const today = current.time.slice(0, 10);
+  if (!period && !isCalendarDate(today)) return null;
+  const dates = new Set(period ?? datesFrom(today, days));
   const forecast = [];
-  for (let index = 0; index < (period ? times.length : days); index += 1) {
+  const complete = new Set<string>();
+  const covered = new Set<string>();
+  for (let index = 0; index < times.length; index += 1) {
     const date = times[index];
     const code = codes[index];
     const high = highs[index];
     const low = lows[index];
     const chance = precipitation[index];
-    // A day outside the asked period is not wanted; one the provider has no values for is reported as unavailable.
-    if (period && (typeof date !== 'string' || !period.includes(date) || [code, high, low, chance].includes(null))) continue;
-    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/u.test(date) ||
-        !Number.isSafeInteger(code) || (code as number) < 0 || (code as number) > 99 ||
-        !finiteNumber(high) || !finiteNumber(low) ||
-        !finiteNumber(chance) || chance < 0 || chance > 100) return null;
+    if (typeof date !== 'string' || !isCalendarDate(date)) return null;
+    if (!dates.has(date)) continue;
+    if (covered.has(date) || (code !== null && (typeof code !== 'number' || !Number.isSafeInteger(code) || code < 0 || code > 99)) ||
+        (high !== null && !finiteNumber(high)) || (low !== null && !finiteNumber(low)) ||
+        (chance !== null && !coordinate(chance, 0, 100))) return null;
+    covered.add(date);
+    if (![code, high, low, chance].includes(null)) complete.add(date);
+    if (code === null && high === null && low === null && chance === null) continue;
     forecast.push({
       date,
       weatherCode: code,
-      conditions: weatherDescription(code),
+      conditions: code === null ? null : weatherDescription(code),
       temperatureMaxC: high,
       temperatureMinC: low,
       precipitationProbabilityPercent: chance,
     });
   }
-  const covered = new Set(forecast.map(item => item.date));
-  const hours = hourly ? hourlyFrom(value.hourly, days, period && covered) : undefined;
+  const hours = hourly ? hourlyFrom(value.hourly, dates, covered) : undefined;
   if (hours === null) return null;
-  const unavailable = period?.filter((date) => !covered.has(date)) ?? [];
-  const incompleteHours = !period || !hours ? [] : [...covered].filter((date) => hours.times.filter((time, index) =>
+  const unavailable = [...dates].filter(date => !complete.has(date));
+  const incompleteHours = !hours ? [] : [...covered].filter((date) => hours.times.filter((time, index) =>
     time.startsWith(date) && hours.temperatureC[index] !== null && hours.precipitationProbabilityPercent[index] !== null).length < 24);
   return {
     provider: 'Open-Meteo',
@@ -449,8 +464,8 @@ function forecastFrom(value: unknown, place: WeatherPlace, days: number, hourly 
 function readForecast(value: unknown, place: WeatherPlace, days: number, hourly: boolean, period: readonly string[] | undefined) {
   const report = forecastFrom(value, place, days, hourly, period);
   if (!report) throw new ToolFailure('Open-Meteo returned an invalid weather forecast.');
-  if (report.forecast.length === 0) {
-    throw new ToolRefusal(`Open-Meteo has no complete forecast for ${period![0]} to ${period!.at(-1)}. ` +
+  if (period && report.forecast.length === 0 && !report.hourly?.times.length) {
+    throw new ToolRefusal(`Open-Meteo has no complete forecast for ${period[0]} to ${period.at(-1)}. ` +
       `Forecasts run from today to ${providerHorizonDays - 1} days ahead.`);
   }
   return report;
@@ -466,10 +481,11 @@ function escapeHtml(value: string): string {
 }
 
 function reportHtml(report: WeatherReport): string {
+  const reading = (value: number | null, unit: string) => value === null ? 'Missing' : `${value}${unit}`;
   const rows = report.forecast.map((day) =>
-    `<tr><td>${escapeHtml(day.date)}</td><td>${escapeHtml(day.conditions)}</td>` +
-    `<td>${day.temperatureMaxC}°C</td><td>${day.temperatureMinC}°C</td>` +
-    `<td>${day.precipitationProbabilityPercent}%</td></tr>`,
+    `<tr><td>${escapeHtml(day.date)}</td><td>${escapeHtml(day.conditions ?? 'Missing')}</td>` +
+    `<td>${reading(day.temperatureMaxC, '°C')}</td><td>${reading(day.temperatureMinC, '°C')}</td>` +
+    `<td>${reading(day.precipitationProbabilityPercent, '%')}</td></tr>`,
   ).join('');
   const location = `${report.location.name}${report.location.country ? `, ${report.location.country}` : ''}`;
   const title = `Weather in ${escapeHtml(report.location.name)}`;
@@ -492,8 +508,8 @@ function reportHtml(report: WeatherReport): string {
   th, small { color: var(--jarvis-muted, GrayText); }
 </style></head><body><main data-jarvis-document-root>
 <h1 data-jarvis-standalone-title>Weather forecast</h1>
-<p>${escapeHtml(location)}</p>${report.period
-  ? `\n<p>Forecast for ${report.period.startDate} to ${report.period.endDate}.${
+<p>${escapeHtml(location)}</p>${report.period || report.unavailableDates
+  ? `\n<p>${report.period ? `Forecast for ${report.period.startDate} to ${report.period.endDate}.` : ''}${
     report.unavailableDates ? ` No complete forecast for ${dateSpans(report.unavailableDates)}.` : ''}</p>` : ''}
 <p class="current">${report.period ? 'Now: ' : ''}${escapeHtml(report.current.conditions)} · ${report.current.temperatureC}°C, feels like ${report.current.feelsLikeC}°C</p>
 <p>Humidity ${report.current.humidityPercent}% · Wind ${report.current.windSpeedKmh} km/h · Precipitation ${report.current.precipitationMm} mm</p>
@@ -707,16 +723,20 @@ export function createWeatherModule(
       const period = input.startDate ? datesFrom(input.startDate, days) : undefined;
       const fetchDays = period ? providerHorizonDays : days;
       if (input.report === false) {
-        // Data only: nothing is saved or opened, so the caller can present the result itself.
+        // A Voice read can supply the chart to workspace_command without storing or showing anything itself.
         const budget = startBudget(signal);
         const place = await placeFor(location, request, budget);
         const value = await requestJson('forecast', forecastUrl(place, fetchDays, input.hourly === true), budget, forecastResponseLimit, request);
         const data = readForecast(value, place, days, input.hourly === true, period);
         const issuedAt = new Date().toISOString();
-        const shown = wantsVisualPresentation(input)
-          ? await attachForecastChart(request, forecastChart(data, issuedAt, input.language ?? 'en'))
+        const language = input.language ?? (request.headers?.['accept-language'] === 'da' ? 'da' : 'en');
+        const present = wantsVisualPresentation(input);
+        const chart = present || voiceWindowTurn.getStore() ? forecastChart(data, issuedAt, language) : undefined;
+        const workspaceView = chart && voiceWindowTurn.getStore() ? forecastWorkspaceView(request.server, chart, language) : undefined;
+        const shown = present
+          ? await attachForecastChart(request, chart)
           : 'Forecast returned. No workspace report was opened.';
-        return { ...data, issuedAt, confirmation: `${shown}${gapNote(data)}` };
+        return { ...(workspaceView ? { workspaceView } : {}), ...data, issuedAt, confirmation: `${shown}${gapNote(data)}` };
       }
       const sessionId = await chatReplySession(request);
       // That lookup yields: a closed request or a stopped turn during it starts no job and saves nothing.

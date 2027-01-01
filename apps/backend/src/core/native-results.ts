@@ -21,6 +21,7 @@ import {
   type NativeResultScheduleEvent,
 } from '@jarvis/contracts';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
+import type { WorkspaceChartState } from './workspace-charts.js';
 
 const pendingTtlMs = 15 * 60 * 1000;
 const maxTrackedTurns = 128;
@@ -131,6 +132,7 @@ interface TurnEntry {
   readonly readOnlyCalendarKeys: Set<string>;
   readonly candidates: StoredCandidate[];
   voiceCalendarView?: VoiceCalendarViewRecord;
+  charts?: WorkspaceChartState;
 }
 
 export interface NativeResultTurnContext {
@@ -777,6 +779,12 @@ export class NativeResultBuffer {
       entry.at = now;
     }
     return entry;
+  }
+
+  /** Forecast references and presentation retries live only as long as this owner's verified turn. */
+  chartsForTurn(ownerId: string, turnId: string): WorkspaceChartState {
+    const entry = this.getOrCreate(ownerId, turnId, Date.now());
+    return entry.charts ??= { forecasts: new Map(), commands: new Map() };
   }
 
   private enforceReadOnlyCalendarKeys(entry: TurnEntry, incoming: StoredCandidate): void {

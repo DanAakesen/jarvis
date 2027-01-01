@@ -210,7 +210,7 @@ export interface BuildAppOptions {
   readonly piDefaultMonthlyCapDkk?: number;
   /** Apple Maps Server API; production supplies it only when the APPLE_MAPS_* settings are present. */
   readonly appleMapsServer?: AppleMapsServer;
-  readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion'>>;
+  readonly workspaceHtmlArtifacts?: Pick<WorkspaceHtmlArtifactStore, 'read'> & Partial<Pick<WorkspaceHtmlArtifactStore, 'readVersion' | 'create'>>;
   readonly systemStatusReader?: SystemStatusReader;
   readonly vaultMirrorStatusReader?: import('./vault-mirror-status.js').VaultMirrorStatusReader;
   readonly systemSmokeProbes?: Partial<Record<SystemSmokeCheckId, SystemStatusProbe>>;

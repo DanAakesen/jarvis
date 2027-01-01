@@ -41,6 +41,23 @@ test('a Messages draft is a phone wire command, never a generic model or broadca
   }
 });
 
+test('nullable chart readings and forecast references stop at the model input boundary', () => {
+  const command = data => ({ commandId: 'live', operation: 'create', viewId: 'plot', view: {
+    version: 1, title: 'Temperatur', renderer: 'chart', source: { id: 'now', status: 'partial' }, data,
+  } });
+  const chart = y => ({ kind: 'line', series: [{ name: '°C', points: [{ x: '04:00', y }] }] });
+  for (const data of [chart(null), { forecastId: '12345678-1234-4567-8123-456789012345' }]) {
+    assert.ok(isWorkspaceModelCommand(command(data)));
+    assert.deepEqual(workspaceCommandProblems(command(data)), []);
+    assert.equal(isWorkspaceCommand(command(data)), false);
+    assert.ok(workspaceWireCommandProblems(command(data)).length);
+  }
+  for (const data of [chart(undefined), chart(false), chart('0'), chart(Infinity), { forecastId: 'old' }]) {
+    assert.equal(isWorkspaceModelCommand(command(data)), false);
+  }
+  assert.ok(isWorkspaceCommand(command(chart(0))));
+});
+
 test('only a phone can advertise and receive a direct current-location lookup', () => {
   const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
   assert.ok(isWorkspaceCommand(command));

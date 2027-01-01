@@ -25,10 +25,11 @@ import type { BackendModule } from '../modules.js';
 import { archiveVoiceWindow, chatReplySession, deliverChatWindow, VoiceWindowArchiveFailure, voiceWindowTurn } from './chat-blocks.js';
 import { htmlDeliveryId, isHtmlAppView, type HtmlDelivery } from './html-delivery.js';
 import { markTurnVisual } from './native-results.js';
+import { isDirectWorkspaceCommand, workspaceChartCommand } from './workspace-charts.js';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
-import { ToolFailure, ToolRefusal, type DispatchState } from './tool-registry.js';
+import { dispatchFieldsOf, ToolFailure, ToolRefusal, type DispatchState } from './tool-registry.js';
 import {
   bindWindowsControlV2FromConnections,
   buildValidatedWindowsControlV2Command,
@@ -91,6 +92,10 @@ export class WindowsV2Refusal extends ToolRefusal {
  * Never thrown for access, policy or cancellation, so a caller whose window only reports other work may skip it.
  */
 export class WorkspaceScreenUnavailable extends ToolRefusal {}
+
+class WorkspaceCommandIdConflict extends ToolRefusal {
+  readonly dispatchState = 'not_sent' as const;
+}
 
 /**
  * Structured refusal thrown when a command WAS delivered to a workspace client that explicitly acknowledged
@@ -738,6 +743,7 @@ export class WorkspaceCommandBroker {
     command: WorkspaceCommand,
     signal: AbortSignal,
     options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number;
+      readonly chartSummary?: string;
       /** An update that may only reach a screen already holding the window, never move it to another one. */
       readonly holdingScreenOnly?: boolean },
   ): Promise<keyof typeof chatDeliveryReceipts | void> {
@@ -755,7 +761,7 @@ export class WorkspaceCommandBroker {
     const pinnedVersion = options?.artifactVersion;
     if (turn?.carPlay && window && command.target !== 'desktop') {
       signal.throwIfAborted();
-      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion);
+      if (archiveInVoiceHistory) await archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion, options?.chartSummary);
       if (command.target !== 'all') return archiveInVoiceHistory ? 'chat' : undefined;
       try {
         await this.dispatch(ownerId, command, signal, 'desktops', options);
@@ -767,7 +773,7 @@ export class WorkspaceCommandBroker {
     await this.dispatch(ownerId, command, signal, undefined, options);
     const record = this.records.get(ownerId)?.get(command.commandId);
     if (turn && record && window && archiveInVoiceHistory) {
-      record.archive ??= archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion)
+      record.archive ??= archiveVoiceWindow(turn, window.id, window.view, undefined, pinnedVersion, options?.chartSummary)
         .catch(() => {
           delete record.archive;
           throw new VoiceWindowArchiveFailure();
@@ -840,7 +846,7 @@ export class WorkspaceCommandBroker {
     signal: AbortSignal,
     recipientsOnly?: 'browsers' | 'desktops',
     options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number;
-      readonly holdingScreenOnly?: boolean },
+      readonly chartSummary?: string; readonly holdingScreenOnly?: boolean },
   ): Promise<AppleMapsReceipt | undefined> {
     if (
       command.operation !== 'apple-maps' &&
@@ -879,10 +885,21 @@ export class WorkspaceCommandBroker {
       ((command.target ?? 'active') === 'active' && operation !== 'current-location' && operation !== 'apple-maps'))
       ? phoneOrigin : undefined;
     const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : phoneBound ? { command, phoneOrigin: phoneBound } : command);
+    const htmlView = (command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
+      ? { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } : undefined;
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.noReplay || existing.fingerprint !== digest) {
-        throw new ToolRefusal('This command ID was already used for a different workspace operation.');
+        const message = 'This command ID was already used for a different workspace operation.';
+        // A target alias can change the fingerprint of a failed chart. A changed origin can also reject
+        // a window that already reached a screen. Only a settled, definite failure permits a fresh send.
+        if (htmlView && existing.htmlView?.viewId === htmlView.viewId && existing.htmlView.artifactId === htmlView.artifactId) {
+          const previous = options?.chartSummary && (existing.state === 'refused' || existing.state === 'error')
+            ? await existing.promise.then(() => undefined, error => dispatchFieldsOf(error)?.dispatchState)
+            : undefined;
+          if (previous !== 'sent_refused' && previous !== 'not_sent') throw new ToolRefusal(message);
+        }
+        throw new WorkspaceCommandIdConflict(message);
       }
       return this.waitFor(existing.promise, signal);
     }
@@ -992,9 +1009,7 @@ export class WorkspaceCommandBroker {
       receiptKind: command.operation === 'apple-maps' ? 'map' : command.operation === 'current-location' ? 'location' : undefined,
       ...(command.operation === 'message-draft' && phoneBound?.ownerSessionId
         ? { messageDraftLogin: phoneBound.ownerSessionId, noReplay: true as const } : {}),
-      ...((command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
-        ? { htmlView: { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } }
-        : {}),
+      ...(htmlView ? { htmlView } : {}),
       sessionIds: new Set(recipients.map((connection) => connection.sessionId)),
       declined: new Map(),
       acknowledgements: new Map(),
@@ -1909,11 +1924,14 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
   inputSchema: workspaceCommandSchema,
   sensitive: true,
   explainInvalidInput: explainWorkspaceCommand,
-  async execute(input, request, signal) {
+  // Reject malformed chart points before Fastify can coerce a boolean or blank field into a measurement.
+  validateInput: input => !(input && typeof input === 'object' && 'view' in input && input.view &&
+    typeof input.view === 'object' && 'renderer' in input.view && input.view.renderer === 'chart') || isWorkspaceModelCommand(input),
+  async execute(raw, request, signal) {
     if (request.headers['x-jarvis-smoke'] === 'true') {
-      if (typeof input === 'object' && input !== null && !Array.isArray(input) &&
-          (input as Record<string, unknown>).operation === 'navigate' &&
-          (input as Record<string, unknown>).page === 'settings') {
+      if (typeof raw === 'object' && raw !== null && !Array.isArray(raw) &&
+          (raw as Record<string, unknown>).operation === 'navigate' &&
+          (raw as Record<string, unknown>).page === 'settings') {
         throw new ToolRefusal('No tab connected for the deployment smoke check.');
       }
       throw new ToolRefusal('Workspace commands are unavailable to the read-only smoke role.');
@@ -1924,17 +1942,17 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
         throw new ToolRefusal('Workspace commands are available only to Jarvis and the signed-in workspace owner. Nothing was changed or shown.');
       }
       const windowsFastPath = isFastPathToolCall(request) && windowsTurn.getStore() !== undefined;
-      if (typeof input !== 'object' || input === null ||
-          !(windowsFastPath ? isWorkspaceFastPathOperation : isWorkspaceReflexOperation)(input as Record<string, unknown>)) {
+      if (typeof raw !== 'object' || raw === null ||
+          !(windowsFastPath ? isWorkspaceFastPathOperation : isWorkspaceReflexOperation)(raw as Record<string, unknown>)) {
         throw new ToolRefusal('A browser session can only control existing windows, the conversation, the session and the layout. Creating, updating or navigating views is done by Jarvis. Nothing was changed or shown.');
       }
     }
-    const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
+    const guidance = appleMapsGuidance(raw) ?? proseViewGuidance(raw);
     if (guidance) throw new ToolRefusal(guidance);
-    if (!isWorkspaceModelCommand(input, generatedViewValidationOptions(request.server))) {
-      if (typeof input === 'object' && input !== null && !Array.isArray(input) &&
-          (input as Record<string, unknown>).operation === 'conversation') {
-        const missingAction = (input as Record<string, unknown>).action === undefined;
+    if (!isWorkspaceModelCommand(raw, generatedViewValidationOptions(request.server))) {
+      if (typeof raw === 'object' && raw !== null && !Array.isArray(raw) &&
+          (raw as Record<string, unknown>).operation === 'conversation') {
+        const missingAction = (raw as Record<string, unknown>).action === undefined;
         const validationError: FastifySchemaValidationError = {
           keyword: missingAction ? 'required' : 'enum',
           instancePath: missingAction ? '' : '/action',
@@ -1942,14 +1960,17 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
           params: missingAction ? { missingProperty: 'action' } : {},
         };
         throw new ToolRefusal(toolArgumentRefusal(
-          workspaceCommandTool, validationError, request.log, { input, app: request.server },
+          workspaceCommandTool, validationError, request.log, { input: raw, app: request.server },
         ).refused);
       }
       throw new ToolRefusal(explainedArgumentsMessage(
-        explainWorkspaceCommand(input, request.server) ??
+        explainWorkspaceCommand(raw, request.server) ??
         'the workspace command or generated view does not match the contract. Nothing was changed or shown by this call.',
       ));
     }
+    const { command: input, chartSummary, artifactVersion, onDispatchError } = isDirectWorkspaceCommand(raw)
+      ? { command: raw, chartSummary: undefined, artifactVersion: undefined, onDispatchError: undefined }
+      : await workspaceChartCommand(request.server, raw, request.headers['accept-language'] === 'da' ? 'da' : 'en', signal);
     // PI may use a Windows screen's visible select or open controls (listed in its turn note), never recent/resume items
     // that stay with the fast path (#2553).
     if (isJarvisToolCall(request) && input.operation === 'control' && !isPiControlAction(input.action)) {
@@ -1985,30 +2006,40 @@ export const workspaceCommandTool: BackendModule['tools'][number] = {
       const sessionId = await chatReplySession(request);
       if (sessionId) {
         const view = input.view;
-        const version = view.renderer === 'html-app'
+        const version = artifactVersion ?? (view.renderer === 'html-app'
           ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(view.data.artifactId, request.server.ownerObjectId, signal))?.version
-          : undefined;
-        return { type: 'generated-view', view, ...await deliverChatWindow(request.server, sessionId, input, signal, version) };
+          : undefined);
+        return { type: 'generated-view', view,
+          ...await deliverChatWindow(request.server, sessionId, input, signal, version, undefined, chartSummary) };
       }
     }
     // A Voice window of a saved app archives at the version that exists as it is shown, not whatever is latest when the save lands.
-    const htmlVersion = (input.operation === 'create' || input.operation === 'update') && input.view.renderer === 'html-app' && voiceWindowTurn.getStore()
+    const htmlVersion = artifactVersion ?? ((input.operation === 'create' || input.operation === 'update') && input.view.renderer === 'html-app' && voiceWindowTurn.getStore()
       ? (await request.server.workspaceHtmlArtifacts?.readVersion?.(input.view.data.artifactId, request.server.ownerObjectId, signal).catch(() => undefined))?.version
-      : undefined;
-    const delivery = await request.server.workspaceCommands.execute(
-      request.server.ownerObjectId,
-      input,
-      signal,
-      { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
-        ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
-    );
+      : undefined);
+    let delivery: keyof typeof chatDeliveryReceipts | void;
+    try {
+      delivery = await request.server.workspaceCommands.execute(
+        request.server.ownerObjectId,
+        input,
+        signal,
+        { ...(isJarvisToolCall(request) ? { visibleControlsOnly: true } : {}),
+          ...(chartSummary ? { chartSummary } : {}),
+          ...(htmlVersion !== undefined ? { artifactVersion: htmlVersion } : {}) },
+      );
+    } catch (error) {
+      onDispatchError?.(error);
+      throw error;
+    }
     if (input.operation === 'create' || input.operation === 'update' ||
         (input.operation === 'context-panel' && input.action === 'open' && input.view !== undefined)) {
       // A window that a client confirmed on the surface Dan is speaking on is the spoken turn's answer; CarPlay has no screen, so it never counts.
       if (input.operation !== 'context-panel') {
         request.server.workspaceCommands.markVoiceWindowShown(request.server.ownerObjectId, input.commandId, input.target);
       }
-      return { type: 'generated-view', view: input.view, ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
+      return { type: 'generated-view', view: input.view,
+        ...(input.operation === 'create' && raw.operation === 'create' && raw.viewId !== input.viewId ? { reusedViewId: input.viewId } : {}),
+        ...(delivery ? { confirmation: chatDeliveryReceipts[delivery] } : {}) };
     }
     // Names the page that was opened, so the answer reports that page and never another screen Dan asked for (#2553).
     if (input.operation === 'navigate') return { applied: true, ...input, opened: `the ${windowsCalendar ? 'Calendar' : navigationName(input.page)} page` };
