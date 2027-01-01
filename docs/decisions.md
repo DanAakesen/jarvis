@@ -23,6 +23,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Recognise approved changes delivered separately from open previews ([#3033](https://github.com/DanAakesen/jarvis/pull/3033))
+
+Use an owner-authored release receipt to identify the approved changes delivered through a separate selection while a combined preview remains open. Keep the existing checks on merged code, relevant devices and server deployment. An open reference cannot be set aside without evidence.
+
 ### 2027-01-01 · Count only executing Factory issues as Working ([#3029](https://github.com/DanAakesen/jarvis/pull/3029))
 
 Count an issue as Working only while a Factory agent is executing a turn. Keep waiting work in Queued with a reason, retain the four columns and preserve historical observations. A test approval stays open until delivery is verified and the issue is closed. A verified server deployment alone cannot establish that an app shipped. Judge the newest relevant change by merge time, including code referenced by issue number. For a closed issue, include pull requests opened by the time of closure even when they merged later. Work opened afterwards belongs to a later change.
