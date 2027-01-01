@@ -714,6 +714,19 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(status).toMatchObject({ verdict, tasks: [{ id: '9' }], pullRequests: [{ number: 77 }] });
     });
 
+    it.each([['ready', false, 'ok'], ['draft', true, 'degraded']] as const)(
+      'keeps an approval waiting on a %s pull request that only references its open issue', async (_, draft, health) => {
+        vi.stubGlobal('fetch', actionsFetch('none'));
+        const diagnostics = new SystemHealthDiagnostics(() => now);
+        const world: World = {
+          issue: { state: 'open', labels: ['area:backend'] }, saved: 'approved', names: 'refs',
+          pull: { state: 'open', checks: 'passed', draft }, tasks: [task({ state: 'Done', activity: 'Done' })],
+        };
+        const status = await getWorkStatus(statusApp(live, mergedAt, diagnostics, world), { issueNumber: 20 });
+        expect(status).toMatchObject({ verdict: 'waiting', pullRequests: [{ number: 77 }] });
+        expect(diagnostics.peekWork()?.status).toBe(health);
+      });
+
     it('does not call a closed approval done over a failed deployment, and keeps later follow-ups out of it', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const closed = (closedAt: string, openedAt?: number): World => ({

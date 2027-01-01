@@ -343,7 +343,9 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const rollingOut = counted.some((pull) => deploymentOf(pull) === 'pending') &&
     counted.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
-  const openPull = pulls.some((pull) => pull.state === 'open' && (!work || issueLinked(pull)));
+  // An approval counts its own open pull requests and the one the shared rule holds it on, also when that only references it.
+  const openPulls = pulls.filter((pull) => pull.state === 'open' && (!work || pull === work.outside || issueLinked(pull)));
+  const openPull = openPulls.length > 0;
   const running = matched.some(activelyWorked);
   // A deployment or a merge shows nothing about an app build, so an approved app change is never told as delivered.
   const appUnproven = approved && !serverProvesDelivery(issue!.labels, issue!.title,
@@ -376,7 +378,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
     notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
   // A draft link is not work by itself, so it neither keeps a stopped task going nor counts as progress.
-  const readyPull = pulls.some((pull) => pull.state === 'open' && !pull.draft);
+  const readyPull = openPulls.some((pull) => !pull.draft);
   // A `Running` task with an expired session stopped; one whose turn merely finished only waits.
   const stopped = matched.some((task) => task.state === 'NeedsAttention') ||
     (!readyPull && matched.some((task) => ['Cancelled', 'Paused', 'PauseRequested'].includes(task.state) ||
