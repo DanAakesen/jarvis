@@ -663,6 +663,8 @@ private final class JarvisGateModel: ObservableObject {
 
         do {
             _ = try await client.createOwnerSession()
+            // The server judges a new sign-in again.
+            JarvisFactoryVerdicts.shared.allow()
             openingMemory.startAccount()
             watchRevocationNotice = nil
             JarvisWatchBridge.shared.configure(client: client)
