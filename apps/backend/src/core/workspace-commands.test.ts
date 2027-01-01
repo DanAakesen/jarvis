@@ -11,6 +11,46 @@ import { runFastPathToolCall } from './tool-origin.js';
 describe('a workspace command that may already have been applied', () => {
   const owner = 'b331004a-777a-4e53-b7b0-40bf9ab3b9ef';
   const layout = () => ({ commandId: randomUUID(), operation: 'layout', arrangement: 'tiled' }) as const;
+  it('binds a Messages draft to one phone stream and ignores a replaced stream or another login', async () => {
+    const broker = new WorkspaceCommandBroker();
+    const origin = { ownerId: owner, ownerSessionId: 'original', messages: { sessionId: '19', grantId: 'live-1' } };
+    const command = { commandId: randomUUID(), operation: 'message-draft', target: 'phone', ...origin.messages,
+      messageId: '24', recipient: 'Alex', body: 'I’ll be ten minutes late.' } as const;
+    const received: string[] = [];
+    const connect = (login: string) => {
+      const phone = broker.connect(owner, event => { received.push(event); return true; }, false, undefined, undefined, login);
+      broker.updateSnapshot(owner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true } });
+      return phone;
+    };
+    const first = connect('original');
+    const run = (grantId: string) => phoneTurn.run(origin, () => broker.execute(owner, { ...command, grantId }, AbortSignal.timeout(5000)));
+    await expect(run('earlier')).rejects.toThrow(/requesting iPhone/u);
+    const pending = run('live-1');
+    const ack = (session: string, login: string) => broker.acknowledge(owner, session, command.commandId,
+      true, undefined, undefined, undefined, undefined, undefined, login);
+    expect(ack(first.sessionId, 'later').status).toBe('stale');
+    const replacement = connect('original');
+    expect(ack(first.sessionId, 'original').status).toBe('stale');
+    expect(ack(replacement.sessionId, 'original').status).toBe('stale');
+    first.close();
+    await expect(pending).rejects.toMatchObject({ outcomeUnknown: true });
+    await expect(run('live-1')).rejects.toThrow(/already used/u);
+    expect(received).toEqual(['workspace-command']);
+    const revision = randomUUID();
+    const preview = (messageDraftRevision: string) => broker.updateSnapshot(owner, replacement.sessionId, {
+      windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true, messageDraftRevision },
+    });
+    preview(revision);
+    const turn = { ...broker.phoneVoiceOrigin(owner, 'original', true)!, messages: origin.messages };
+    expect(turn.messageDraftRevision).toBe(revision);
+    preview(randomUUID());
+    await expect(phoneTurn.run(turn, () => broker.execute(owner, {
+      commandId: randomUUID(), operation: 'message-draft', target: 'phone', ...origin.messages,
+      messageId: '26', action: 'approve', revision,
+    }, AbortSignal.timeout(5000)))).rejects.toThrow(/preview changed/u);
+    expect(received).toEqual(['workspace-command']);
+    replacement.close();
+  });
   const failure = (work: Promise<void>) => work.then(() => undefined, (error: unknown) => error as Error);
   afterEach(() => { vi.useRealTimers(); });
 

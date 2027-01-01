@@ -9,6 +9,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export interface PhoneTurnOrigin {
   readonly ownerId: string;
   readonly ownerSessionId?: string;
+  /** Opaque phone preview at turn admission. A later model answer cannot target a newer edit. */
+  readonly messageDraftRevision?: string;
+  /** Bound only by the authenticated Chat request or the Live grant, never supplied by a tool. */
+  readonly messages?: { readonly sessionId: string; readonly grantId?: string };
 }
 
 // Separate PI tool requests inherit only the origin the authenticated Voice connection bound to that turn's message.
@@ -24,7 +28,9 @@ export function releasePhoneTurn(messageId: string) {
   turns.delete(messageId);
 }
 
-export function phoneOriginForMessage(ownerId: string, messageId: string): PhoneTurnOrigin | undefined {
+export function phoneOriginForMessage(ownerId: string, messageId: string, tool?: string): PhoneTurnOrigin | undefined {
   const origin = turns.get(messageId);
+  // A Chat Messages binding does not retarget any other workspace command.
+  if (origin?.messages && !origin.messages.grantId && tool !== 'draft_message') return undefined;
   return origin?.ownerId === ownerId ? origin : undefined;
 }

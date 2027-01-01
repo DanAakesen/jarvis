@@ -765,13 +765,14 @@ try {
     : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
   const piRecall = memoryStore && settingsStore
-    ? async (text: string, signal: AbortSignal, includeRecentTurns = true) => {
+    ? async (text: string, signal: AbortSignal, source: 'foreground' | 'home') => {
         const [settings, recentTurns, embedder] = await Promise.all([
           readSettings(settingsStore),
-          includeRecentTurns ? conversationStore?.readRecentUserMessages(4) ?? [] : [],
+          conversationStore?.readRecentUserMessages(4) ?? [],
           getMemoryEmbedder(),
         ]);
         return readFusedRecallContext(memoryStore, settings.aboutMe.text, text, signal, {
+          ...(source === 'foreground' && database ? { foregroundPool: database.pool } : {}),
           recentTurns,
           ...(embedder ? { embedder } : {}),
           ...(usageStore?.recordFoundryUsage ? { recordUsage: (inputTokens: number, model: string) =>
@@ -839,7 +840,7 @@ try {
         await readSettings(settingsStore, await modelCatalogue.read()),
         piEnvironment,
       ),
-      ...(piRecall ? { memoryContext: piRecall } : {}),
+      ...(piRecall ? { memoryContext: (text, signal) => piRecall(text, signal, 'foreground') } : {}),
       ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
@@ -2794,7 +2795,7 @@ try {
             limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
           })).messages,
         } : {}),
-        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal)).matchesOnly } : {}),
+        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal, 'home')).matchesOnly } : {}),
         timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(),
       }),
       now: () => new Date(),

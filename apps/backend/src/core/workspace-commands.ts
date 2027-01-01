@@ -185,6 +185,7 @@ interface CommandRecord {
   view?: { viewId: string; view: GeneratedView };
   readonly fingerprint: string;
   readonly noReplay?: true;
+  readonly messageDraftLogin?: string;
   readonly v2?: true;
   readonly receiptKind: 'map' | 'location' | undefined;
   readonly htmlView?: { viewId: string; artifactId: string };
@@ -525,7 +526,8 @@ export class WorkspaceCommandBroker {
     const elsewhere = own.some((connection) => connection.browser || connection.windowsClientId !== undefined ||
       (connection.snapshot?.device?.kind !== undefined && connection.snapshot.device.kind !== 'phone'));
     if (elsewhere) return iphoneScope ? { ownerId } : undefined;
-    return { ownerId, ownerSessionId };
+    const revision = this.originatingPhoneConnection({ ownerId, ownerSessionId })?.snapshot?.device?.messageDraftRevision;
+    return { ownerId, ownerSessionId, ...(revision ? { messageDraftRevision: revision } : {}) };
   }
 
   /** The live iPhone stream of the owner session a Voice turn came from; the newest one when a reconnect left two. */
@@ -900,6 +902,15 @@ export class WorkspaceCommandBroker {
     const originating = bound ? this.originatingConnection(bound) : undefined;
     if (bound && !originating) throw new ToolRefusal('The originating Windows app is disconnected.');
     const phoneConnection = phoneBound ? this.originatingPhoneConnection(phoneBound) : undefined;
+    if (command.operation === 'message-draft' && command.action && (command.revision !== phoneBound?.messageDraftRevision ||
+        command.revision !== phoneConnection?.snapshot?.device?.messageDraftRevision)) {
+      throw new ToolRefusal('That Messages preview changed or closed. No change was made.');
+    }
+    if (command.operation === 'message-draft' && (!phoneConnection?.snapshot?.device?.messageDraft || phoneConnection.windowsClientId ||
+        !phoneBound?.messages || command.sessionId !== phoneBound.messages.sessionId ||
+        command.grantId !== phoneBound.messages.grantId)) {
+      throw new ToolRefusal('Unlock the requesting iPhone and open Jarvis. Update the app if it lacks Messages support.');
+    }
     if (phoneBound && !phoneConnection) {
       throw new WorkspaceScreenUnavailable('The iPhone that asked is not connected or could not be identified, so nothing was shown on any device.');
     }
@@ -979,6 +990,8 @@ export class WorkspaceCommandBroker {
     const record: CommandRecord = {
       fingerprint: digest,
       receiptKind: command.operation === 'apple-maps' ? 'map' : command.operation === 'current-location' ? 'location' : undefined,
+      ...(command.operation === 'message-draft' && phoneBound?.ownerSessionId
+        ? { messageDraftLogin: phoneBound.ownerSessionId, noReplay: true as const } : {}),
       ...((command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
         ? { htmlView: { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } }
         : {}),
@@ -1458,6 +1471,7 @@ export class WorkspaceCommandBroker {
     mapReceipt?: AppleMapsReceipt,
     locationReceipt?: CurrentLocationReceipt,
     windowsClientId?: string,
+    ownerSessionId?: string,
   ): WorkspaceAcknowledgement {
     const connection = this.connections.get(ownerId)?.get(sessionId);
     if (!connection) return { status: 'stale' };
@@ -1465,6 +1479,8 @@ export class WorkspaceCommandBroker {
     const record = this.records.get(ownerId)?.get(commandId);
     if (!record) return { status: 'unknown' };
     if (!record.sessionIds.has(sessionId)) return { status: 'stale' };
+    if (record.messageDraftLogin && (record.messageDraftLogin !== ownerSessionId ||
+        connection !== this.originatingPhoneConnection({ ownerId, ownerSessionId: record.messageDraftLogin }))) return { status: 'stale' };
     if (record.v2) {
       // Installed apps/windows workspace-feed.mjs sendReceipt omits x-jarvis-windows-client on acks.
       // Accept legitimate headerless receipts for a verified owner on the live non-browser Windows
@@ -1682,6 +1698,8 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
               appleMapsNearby: { type: 'boolean' },
               appleMapsNearest: { type: 'boolean' },
               preciseLocation: { const: true, type: 'boolean' },
+              messageDraft: { const: true, type: 'boolean' },
+              messageDraftRevision: { type: 'string', format: 'uuid' },
             },
             required: ['kind'], additionalProperties: false,
           },
@@ -1767,6 +1785,7 @@ export function registerWorkspaceCommandRoutes(app: FastifyInstance): void {
       request.body.mapReceipt,
       request.body.locationReceipt,
       clientId,
+      request.ownerSession?.id,
     );
     if (result.status === 'accepted' || result.status === 'duplicate') return reply.code(204).send();
     return reply.code(result.status === 'stale' ? 409 : 404).send({

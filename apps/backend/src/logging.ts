@@ -267,7 +267,7 @@ const reconciliationDecisions = new Set([
   'Ready', 'Running', 'PauseRequested', 'Paused', 'NeedsAttention', 'Done', 'Cancelled',
 ]);
 const chatLatencyPhases = new Set([
-  'reflex_targets', 'jev', 'reflex_action', 'agent_first_byte', 'turn_first_token', 'turn_complete',
+  'reflex_targets', 'jev', 'reflex_action', 'agent_first_byte', 'turn_first_token', 'turn_answer_text', 'turn_complete',
   'chat_history_verification', 'chat_context', 'tool_catalogue', 'settings',
   'turn_context', 'prompt_build', 'model_coordination', 'model_request', 'model_first_delta',
   'model_to_first_delta', 'agent_pre_model', 'agent_first_delta', 'agent_auth', 'session_start',
@@ -506,6 +506,9 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
   // One Live trial entry step: our own fixed words, the scope, the epoch and an error class. Never a session, grant, device, offer or endpoint.
   if (typeof input.msg === 'string' && liveEntryEvents.has(input.msg)) {
     const fields: Record<string, unknown> = {};
+    if (input.msg === 'voice.live_entry.speech_stored' && input.outcome === 'voiced_answer' &&
+        typeof input.transcriptGapMs === 'number' && Number.isSafeInteger(input.transcriptGapMs) &&
+        input.transcriptGapMs >= 0 && input.transcriptGapMs <= 600_000) fields.transcriptGapMs = input.transcriptGapMs;
     if (input.scope === 'iphone' || input.scope === 'windows') fields.scope = input.scope;
     for (const key of ['reason', 'outcome', 'why', 'where', 'dispatch', 'stage', 'videoDirection'] as const) {
       const value = input[key];
@@ -1573,6 +1576,7 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
       fields.costDkk = input.costDkk;
     }
     if (typeof input.acknowledged === 'boolean') fields.acknowledged = input.acknowledged;
+    if (input.msg === 'voice.pi_turn' && input.transport === 'live') fields.transport = input.transport;
     if (input.msg === 'voice.pi_turn' && (input.windowsBinding === 'authenticated' || input.windowsBinding === 'origin_only')) {
       fields.windowsBinding = input.windowsBinding;
     }
@@ -1581,13 +1585,18 @@ function safeFields(input: Record<string, unknown>, historical = false): Record<
     if (input.budgetRead === 'unavailable') fields.budgetRead = input.budgetRead;
     if (Number.isSafeInteger(input.toolCount) && Number(input.toolCount) >= 0 && Number(input.toolCount) <= 10_000) fields.toolCount = input.toolCount;
     if (input.msg === 'pi.turn') {
-      if (input.channel === 'voice') {
-        for (const key of ['admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'contextReadyMs', 'activationReadyMs',
-          'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'responseDoneMs']) {
+      if (input.channel === 'voice' || input.channel === 'chat') {
+        if (input.memoryStatus === 'matched' || input.memoryStatus === 'empty' || input.memoryStatus === 'unavailable' ||
+            input.memoryStatus === 'skipped') fields.memoryStatus = input.memoryStatus;
+        if (typeof input.memoryMatches === 'number' && Number.isInteger(input.memoryMatches) && input.memoryMatches >= 0 &&
+            input.memoryMatches <= 4) fields.memoryMatches = input.memoryMatches;
+        if (typeof input.memoryUsageOverlap === 'boolean') fields.memoryUsageOverlap = input.memoryUsageOverlap;
+        for (const key of ['admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'memoryReadyMs', 'contextReadyMs', 'activationReadyMs',
+          'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'firstAnswerTextMs', 'responseDoneMs', 'settledMs']) {
           const value = input[key];
           if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 600_000) fields[key] = value;
         }
-        if (typeof input.turnHash === 'string' && /^[0-9a-f]{8}$/u.test(input.turnHash)) fields.turnHash = input.turnHash;
+        if (input.channel === 'voice' && typeof input.turnHash === 'string' && /^[0-9a-f]{8}$/u.test(input.turnHash)) fields.turnHash = input.turnHash;
       }
       if (Number.isInteger(input.rounds) && Number(input.rounds) >= 1 && Number(input.rounds) <= 8) fields.rounds = input.rounds;
       if (Number.isInteger(input.clientItems) && Number(input.clientItems) >= 0 && Number(input.clientItems) <= 1_000) fields.clientItems = input.clientItems;
