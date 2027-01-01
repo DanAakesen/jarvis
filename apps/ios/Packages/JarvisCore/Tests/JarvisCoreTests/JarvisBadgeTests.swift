@@ -385,6 +385,69 @@ final class JarvisBadgeTests: XCTestCase {
         XCTAssertEqual(badges.counts.chat, 0, "the sign-in before named and saw nothing here")
     }
 
+    private static let savedAccount = "6B1F0F7C-7D55-4C57-9C43-0E2C1B1A5A01"
+
+    /// Build 459's own saved bytes (68f006f6e): reply 101 unread, 102 shown, 80 named by an alert that History has
+    /// not answered, beside the other figures. The update keeps all of it, across a restart, for this sign-in only.
+    func testTheUpdateFromBuild459KeepsWhatItKnew() async throws {
+        let saved = Data("""
+        {"counts":{"factory":5,"mail":3,"chat":1,"tasks":4,"messages":2},\
+        "chat":{"countedThrough":102,"named":[80],"seen":[102],"unread":[101]},\
+        "account":"\(Self.savedAccount)","mailbox":"owner@example.com"}
+        """.utf8)
+        let defaults = emptyDefaults()
+        defaults.set(saved, forKey: JarvisBadgeStore.key)
+        let history = History()
+        history.older["81"] = try page([reply(80)])
+        // 459 dropped alerts older than a day; 70 still waits, and so does the shown 102.
+        history.waiting = [alert(70, daysAgo: 3), alert(102)]
+        history.stored["71"] = try page([reply(70)])
+        let latest = try page([reply(101), reply(102), reply(103)], older: 101)
+
+        let (other, _) = store(defaults, account: "other")
+        XCTAssertEqual(other.counts, JarvisBadgeCounts())
+        await observe(latest, other, account: "other")
+        XCTAssertEqual(other.counts.chat, 0, "another sign-in gets nothing of it")
+
+        defaults.set(saved, forKey: JarvisBadgeStore.key)
+        let (badges, icon) = store(defaults, account: Self.savedAccount)
+        XCTAssertEqual(badges.counts, JarvisBadgeCounts(messages: 2, mail: 3, tasks: 4, factory: 5, chat: 1))
+        XCTAssertEqual(badges.mailbox, "owner@example.com")
+        XCTAssertEqual(icon.totals, [15])
+        await observe(latest, badges, account: Self.savedAccount, history: history)
+        XCTAssertEqual(badges.counts.chat, 4, "101 without its alert, 103, the pending 80 and the waiting 70")
+        XCTAssertEqual(icon.totals.last, 18)
+
+        let (restarted, _) = store(defaults, account: Self.savedAccount)
+        XCTAssertEqual(restarted.counts.chat, 4)
+        restarted.readChat(["70", "80", "101", "103"], for: Self.savedAccount)
+        await restarted.chatArrived(target(102), from: history.source)
+        await observe(latest, restarted, account: Self.savedAccount, history: history)
+        XCTAssertEqual(restarted.counts.chat, 0, "a shown reply never returns, and old alerts are asked once")
+        XCTAssertEqual(history.asked, ["81", "id:71"])
+    }
+
+    /// Build 457's own saved bytes hold no Chat state at all: the other figures stay, and nothing is claimed as read
+    /// or unread beyond the alerts still waiting.
+    func testTheColdUpdateFromBuild457KeepsTheOtherFigures() async throws {
+        let defaults = emptyDefaults()
+        defaults.set(Data("""
+        {"account":"\(Self.savedAccount)","counts":{"factory":5,"tasks":4,"mail":3,"messages":2},\
+        "mailbox":"owner@example.com"}
+        """.utf8), forKey: JarvisBadgeStore.key)
+        let (badges, icon) = store(defaults, account: Self.savedAccount)
+        XCTAssertEqual(badges.counts, JarvisBadgeCounts(messages: 2, mail: 3, tasks: 4, factory: 5))
+        XCTAssertEqual(icon.totals, [14])
+        let history = History()
+        history.waiting = [alert(80, daysAgo: 9)]
+        history.stored["81"] = try page([reply(80)])
+        await observe(try page([reply(101), reply(102)]), badges, account: Self.savedAccount, history: history)
+        XCTAssertEqual(icon.totals.last, 15)
+        let (restarted, _) = store(defaults, account: Self.savedAccount)
+        XCTAssertEqual(restarted.counts, JarvisBadgeCounts(messages: 2, mail: 3, tasks: 4, factory: 5, chat: 1))
+        XCTAssertEqual(restarted.mailbox, "owner@example.com")
+    }
+
     /// Only a row far enough into the room between header and composer is one Dan can see.
     func testAReplyCountsAsShownOnlyWhenEnoughOfItIsInTheRoom() {
         let rows = ChatShownRows()
