@@ -417,7 +417,21 @@ it('lists repository branches in one paginated read and preserves PR headBranch'
         html_url: 'https://github.com/acme/app/pull/70',
         draft: false,
         head: { ref: 'jarvis/task-25' },
+        created_at: '2026-01-02T00:00:00Z',
       }]);
+    }
+    if (url.includes('/issues?state=closed')) {
+      return response([{
+        number: 11, title: 'Dropped', html_url: 'https://github.com/acme/app/issues/11', labels: [], body: null, state: 'closed',
+        state_reason: 'not_planned', closed_at: '2026-01-03T00:00:00Z', updated_at: '2026-01-03T00:00:00Z',
+      }]);
+    }
+    if (url.endsWith('/pulls/71')) {
+      return response({
+        number: 71, state: 'closed', merged: true, merge_commit_sha: head, html_url: 'https://github.com/acme/app/pull/71',
+        title: 'Done', body: 'Refs #11', draft: false, head: { sha: head, ref: 'jarvis/task-25' }, base: { ref: 'main' },
+        created_at: '2026-01-01T00:00:00Z', merged_at: '2026-01-02T00:00:00Z',
+      });
     }
     return response([]);
   });
@@ -425,4 +439,10 @@ it('lists repository branches in one paginated read and preserves PR headBranch'
   expect(branches).toEqual(['main', 'jarvis/task-25']);
   const source = await reader.read('acme/app', 'token', '2026-01-01T00:00:00.000Z');
   expect(source.pullRequests[0]?.headBranch).toBe('jarvis/task-25');
+  // What an approval is judged by: when a pull request was opened and why an issue was closed.
+  expect(source.pullRequests[0]?.openedAt).toBe('2026-01-02T00:00:00Z');
+  expect(source.issues[0]).toMatchObject({ number: 11, stateReason: 'not_planned' });
+  expect(await reader.readPullRequest!('acme/app', 'token', 71)).toMatchObject({
+    state: 'merged', openedAt: '2026-01-01T00:00:00Z', mergedAt: '2026-01-02T00:00:00.000Z', refsIssues: [11],
+  });
 });

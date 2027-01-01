@@ -441,15 +441,20 @@ describe('Factory overview delivery', () => {
 
   it('keeps a closed approved app delivery that only refers to the issue as it was proven', () => {
     const approved = { ...closed, labels: ['test-approved', 'area:iphone', 'area:backend'] };
-    const merged = {
-      number: 78, url: 'https://github.com/acme/app/pull/78', draft: false, checks: 'passing' as const, mergeSha: sha,
-      mergedAt: Date.parse(closedAt), baseBranch: 'main',
+    const delivery = {
+      number: 78, url: 'https://github.com/acme/app/pull/78', checks: 'passing' as const, mergeSha: sha, mergedAt: closedAt,
+      baseBranch: 'main',
     };
     const { detailed } = overviewOf({
       issues: [approved], records: live, evidence: new Map([[20, { pull: null, readAt: now, failed: false }]]),
-      display: { notes: new Map(), refs: new Map([[20, { merged }]]), unread: new Set() },
+      display: {
+        notes: new Map(), refs: new Map(), unread: new Set(),
+        approved: new Map([[20, { delivery, outside: null, unknown: false }]]),
+      },
     });
-    expect(itemFor(detailed, 20)).toMatchObject({ tone: 'done', testVerdict: 'approved', rollout: { status: 'verified' } });
+    expect(itemFor(detailed, 20)).toMatchObject({
+      tone: 'done', testVerdict: 'approved', pr: { number: 78 }, rollout: { status: 'verified' },
+    });
   });
 
   it('queues a failed deployment of the merge with the failure stated and no ask of Dan', () => {

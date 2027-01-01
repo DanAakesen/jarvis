@@ -142,6 +142,8 @@ interface World {
   saved?: 'approved' | 'failed';
   /** What the pull request does to the issue; it closes it when omitted. */
   names?: 'refs' | 'nothing';
+  /** When the pull request was opened; half an hour before its merge when omitted. */
+  openedAt?: string;
   tasks?: TaskRecord[];
   /** Omitted: a merged pull request. `null`: the work has no pull request. */
   pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks']; draft?: boolean } | null;
@@ -170,6 +172,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
     const state = world.pull?.state ?? 'merged';
     return {
       number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
+      openedAt: world.openedAt ?? new Date((mergedAt ?? now) - minutes(30)).toISOString(),
       mergeSha: state === 'merged' ? sha : null, linkedIssues: world.names ? [] : [20], refsIssues: world.names === 'refs' ? [20] : [],
       ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
       ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
@@ -698,11 +701,17 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
 
     it('does not call a closed approval done over a failed deployment, and keeps later follow-ups out of it', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
-      const closed = (closedAt: string): World => ({ issue: { ...server, closedAt }, saved: 'approved', names: 'refs' });
+      const closed = (closedAt: string, openedAt?: number): World => ({
+        issue: { ...server, closedAt }, saved: 'approved', names: 'refs',
+        ...(openedAt === undefined ? {} : { openedAt: new Date(openedAt).toISOString() }),
+      });
       const read = async (world: World) => (await getWorkStatus(statusApp(failed, mergedAt, undefined, world), { issueNumber: 20 }));
       expect((await read(closed(at(0)))).verdict).toBe('waiting');
-      // Merged after the issue was closed, so it is not what that closure delivered.
-      expect(await read(closed(new Date(mergedAt - minutes(1)).toISOString())))
+      const beforeMerge = new Date(mergedAt - minutes(1)).toISOString();
+      // Open at the closure and merged afterwards: still what the closure was about.
+      expect((await read(closed(beforeMerge))).verdict).toBe('waiting');
+      // Opened after the closure, so a follow-up.
+      expect(await read(closed(beforeMerge, mergedAt - minutes(0.5))))
         .toMatchObject({ verdict: 'completed', pullRequests: [], deployments: [] });
     });
   });
@@ -942,9 +951,9 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
 
   it.each([
     ['on a cold start, without Chat', [78, 77]],
-    ['that only Chat reaches, beyond the five the Factory reads', [90, 89, 88, 87, 86, 78, 77]],
+    ['beyond five linked pull requests', [90, 89, 88, 87, 86, 78, 77]],
   ] as const)('keeps the newer merge of a closed issue with an older task merge %s', async (_, linked) => {
-    const { world, reader, chat, factory } = sharedWorld('completed', 'success');
+    const { world, reader, factory } = sharedWorld('completed', 'success');
     world.issue = { state: 'closed' };
     world.tasks = [task({ state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state: 'merged' } })];
     const readPull = reader.readPullRequest!;
@@ -956,10 +965,6 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
         : { ...first, number, state: 'open', mergeSha: null };
     };
     const deploying = { headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: false };
-    if (linked.length > 5) {
-      expect(await factory()).toMatchObject({ headline: 'Merged and live — PR #77' });
-      await chat();
-    }
     expect(await factory()).toMatchObject(deploying);
 
     clock += minutes(2);

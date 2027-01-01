@@ -859,7 +859,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         refsIssues,
         headSha: head,
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
-        ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
+        ...(typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
           ? { openedAt: raw.created_at } : {}),
         ...(raw.merged && typeof raw.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at))
           ? { mergedAt: new Date(raw.merged_at).toISOString() } : {}),

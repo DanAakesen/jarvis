@@ -565,6 +565,88 @@ describe('Factory test verdict', () => {
     expect(await both(1)).toEqual(['Approved, waiting to merge', 'waiting']);
   });
 
+  it('judges an approval by its newest relevant work, also when that merges after the closure', async () => {
+    const repository = github();
+    for (let number = 1; number <= 7; number += 1) repository.add(number, ['awaiting-test', 'area:backend']);
+    const failedSha = 'f'.repeat(40);
+    const minutesAgo = (count: number) => new Date(Date.now() - count * 60_000).toISOString();
+    const merged = (
+      number: number, names: { closes?: number[]; refs?: number[] }, ago: number, mergeSha = sha, baseBranch = 'main',
+    ) => repository.mergedPulls.set(number, {
+      number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed', mergeSha,
+      openedAt: minutesAgo(ago + 60), mergedAt: minutesAgo(ago), baseBranch, linkedIssues: names.closes ?? [],
+      refsIssues: names.refs ?? [],
+    });
+    const open = (number: number, issue: number, openedAt: string) => repository.openPulls.push({
+      number, title: 'Round', body: `Refs #${issue}`, url: `https://github.com/dan/app/pull/${number}`, draft: false, openedAt,
+    });
+    merged(60, { refs: [7] }, 120);
+    // Newer documentation-only references do not push the delivery of issue 7 out of reach.
+    for (let number = 61; number <= 66; number += 1) {
+      merged(number, { refs: [7] }, 90);
+      repository.files.set(number, ['docs/notes.md']);
+    }
+    merged(70, { closes: [1, 4] }, 120);
+    merged(75, { refs: [5, 6] }, 120);
+    merged(77, { refs: [1] }, 60, failedSha);
+    const released = (id: string, commit: string) => {
+      repository.records.releases.push({ id, version: id, sha: commit, status: 'released', createdAt: minutesAgo(30), releasedAt: minutesAgo(30) });
+      repository.records.deployments.push({ id, releaseId: id, environment: 'production', status: 'success', at: minutesAgo(30) });
+    };
+    released('1', sha);
+    released('2', failedSha);
+    const { read, item, send, chat } = await factory(repository);
+    for (let number = 1; number <= 7; number += 1) {
+      const offered = await item(number);
+      const answer = await send(number, request(offered.test!.revision, { verdict: 'approved', reasons: [] }));
+      expect([number, answer.statusCode]).toEqual([number, 200]);
+    }
+    repository.records.releases[1] = { ...repository.records.releases[1]!, status: 'failed', releasedAt: null };
+    merged(90, { refs: [6] }, 60, 'a'.repeat(40), 'round/windows-1');
+    repository.issues.get(6)!.updatedAt = Date.now() + 1;
+    for (const [number, issue] of [[80, 2], [81, 3], [82, 4]] as const) open(number, issue, minutesAgo(30));
+    const close = (number: number) => {
+      const found = repository.issues.get(number)!;
+      Object.assign(found, { state: 'closed', closedAt: minutesAgo(10), stateReason: 'completed' });
+      found.labels = found.labels.filter((label) => label !== 'test-approved');
+      found.updatedAt = Date.now();
+    };
+    for (const number of [2, 3, 4, 5, 7]) close(number);
+    open(83, 5, minutesAgo(8));
+    const told = async (numbers: readonly number[]) => {
+      apps.at(-1)!.publishFactoryBoardChange('2', 'github_webhook');
+      const detailed = await read();
+      const compact = await read('&include=tests');
+      const found: Record<number, unknown[]> = {};
+      for (const number of numbers) {
+        const [full, short] = [detailed, compact].map((view) => view.items.find((entry) => entry.issue.number === number)!);
+        expect([short!.tone, short!.headline]).toEqual([full!.tone, full!.headline]);
+        found[number] = [full!.tone, full!.headline, (await chat(number)).verdict];
+      }
+      return found;
+    };
+    const held = (number: number) => ['queued', `Approved — PR #${number} is not merged into main`, 'unconfirmed'];
+    const failed = ['queued', 'The deployment of the merged work failed', 'waiting'];
+    const live = (number: number) => ['done', `Merged and live — PR #${number}`, 'delivered'];
+    expect(await told([1, 2, 3, 4, 5, 6, 7])).toEqual({
+      1: ['queued', 'Approved — the deployment failed', 'waiting'],
+      2: held(80), 3: held(81), 4: held(82), 5: live(75),
+      6: ['queued', 'Approved, waiting to merge', 'waiting'],
+      7: live(60),
+    });
+
+    // The open pull requests merge after the closure; the one opened after it stays a follow-up.
+    repository.openPulls.length = 0;
+    merged(80, { refs: [2] }, 5, failedSha);
+    merged(81, { refs: [3] }, 5);
+    merged(82, { refs: [4] }, 5);
+    merged(83, { refs: [5] }, 2, failedSha);
+    for (const number of [80, 81, 82]) repository.mergedPulls.set(number, { ...repository.mergedPulls.get(number)!, openedAt: minutesAgo(30) });
+    repository.mergedPulls.set(83, { ...repository.mergedPulls.get(83)!, openedAt: minutesAgo(8) });
+    close(1);
+    expect(await told([1, 2, 3, 4, 5])).toEqual({ 1: failed, 2: failed, 3: live(81), 4: live(82), 5: live(75) });
+  });
+
   it('tells an approved issue closed as completed the same in both Factory views and Chat', async () => {
     const repository = github();
     for (const [number, area] of [
@@ -576,6 +658,7 @@ describe('Factory test verdict', () => {
     const merged = (number: number, mergeSha: string, refsIssues: number[], baseBranch = 'main', ago = 3_600_000) =>
       repository.mergedPulls.set(number, {
         number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed', mergeSha,
+        openedAt: new Date(Date.now() - ago - 60_000).toISOString(),
         mergedAt: new Date(Date.now() - ago).toISOString(), baseBranch, linkedIssues: [], refsIssues,
       });
     merged(7, sha, [1, 2, 3, 5, 12]);
@@ -608,7 +691,7 @@ describe('Factory test verdict', () => {
     }
     // A follow-up opened or merged after the closure does not undo it.
     open(10, '#1', Date.now() + 60_000);
-    merged(14, failedSha, [1], 'main', -60_000);
+    merged(14, failedSha, [1], 'main', -120_000);
     apps.at(-1)!.publishFactoryBoardChange('2', 'github_webhook');
     const detailed = await read();
     const compact = await read('&include=tests');
@@ -625,11 +708,11 @@ describe('Factory test verdict', () => {
       4: ['queued', 'Approved — PR #9 is not merged into main', 9, 'unconfirmed'],
       5: ['queued', 'Closed as not planned', 7, 'unconfirmed'],
       6: ['queued', 'The deployment of the merged work failed', 8, 'waiting'],
-      11: ['queued', 'Approved — PR #13 is not merged into main', null, 'unconfirmed'],
-      // A server change that is live stays delivered beside an open follow-up.
-      12: ['done', 'Merged and live — PR #7', 7, 'delivered'],
+      11: ['queued', 'Approved — PR #13 is not merged into main', 13, 'unconfirmed'],
+      // A live server change is held too: the pull request was open when the issue was closed.
+      12: ['queued', 'Approved — PR #9 is not merged into main', 9, 'unconfirmed'],
     });
-    for (const view of [detailed, compact]) expect(view.counts).toMatchObject({ done: 3, queued: 5, total: 8 });
+    for (const view of [detailed, compact]) expect(view.counts).toMatchObject({ done: 2, queued: 6, total: 8 });
     const app = detailed.items.find((entry) => entry.issue.number === 1)!;
     expect(app.steps.at(-1)).toMatchObject({ state: 'unknown', detail: 'The app release is not independently confirmed' });
   });
