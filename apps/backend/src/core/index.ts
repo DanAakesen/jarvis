@@ -555,6 +555,15 @@ export const coreModule: BackendModule = {
             ...(unknown ? { outcomeUnknown: true as const } : {}),
           };
           const draft = messageDraftAudit(request, outcome);
+          const announce = () => activity('tool-call-finished', outcome, {
+            ...details,
+            ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
+            // The live step carries History's words; a bare success would read as a sent message.
+            ...(draft ? { itemNames: [messageDraftWords(draft.messageDraft)!] } : {}),
+            ...(outcome === 'ok' && work?.incomplete ? { incomplete: true } : {}),
+          });
+          // The phone's receipt can settle a stored draft row at once. Announced first, its pending step never follows an outcome.
+          if (draft) announce();
           try {
             // Keep the original result status in non-private audits. A tool can
             // report a partial read without having attempted any change.
@@ -574,13 +583,7 @@ export const coreModule: BackendModule = {
             // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
             request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
-          activity('tool-call-finished', outcome, {
-            ...details,
-            ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
-            // The live step carries History's words; a bare success would read as a sent message.
-            ...(draft ? { itemNames: [messageDraftWords(draft.messageDraft)!] } : {}),
-            ...(outcome === 'ok' && work?.incomplete ? { incomplete: true } : {}),
-          });
+          if (!draft) announce();
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {
           effect,

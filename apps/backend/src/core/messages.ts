@@ -9,7 +9,11 @@ export type MessageDraftOutcome = typeof outcomes[number];
 
 export function messageDraftWords(value: unknown): string | undefined {
   switch (value) {
-    case 'prepared': return 'Draft prepared on iPhone. Sending unconfirmed.';
+    // The phone took the handoff. Its preview may not be on screen yet, and may still lack a number.
+    case 'prepared': return 'Passed to iPhone. Sending unconfirmed.';
+    // A follow-up records what that call did, so a later outcome never leaves its row reading as the current state.
+    case 'revised': return 'Messages preview changed.';
+    case 'composer_requested': return 'Apple’s composer requested on iPhone.';
     case 'cancelled': return 'Messages draft cancelled.';
     case 'submitted': return 'Accepted by Messages. Delivery unconfirmed.';
     case 'failed': return 'Messages reported a send failure.';
@@ -23,7 +27,8 @@ export function messageDraftWords(value: unknown): string | undefined {
 // never go into the receipt. An identical tool replay is handled by PI's action ledger.
 const dispatched = new WeakMap<PhoneTurnOrigin, Set<string>>();
 // What each call left on the phone, for its live step and History. Only the first call's row takes the later receipt.
-const handoffs = new WeakMap<FastifyRequest, { draftBinding?: string; messageDraft: 'prepared' | 'cancelled' }>();
+const handoffs = new WeakMap<FastifyRequest,
+  { draftBinding?: string; messageDraft: 'prepared' | 'revised' | 'composer_requested' | 'cancelled' }>();
 function binding(owner: string, login: string, message: string, command: string): string {
   return createHash('sha256').update(JSON.stringify([owner.toLowerCase(), login, message, command])).digest('hex');
 }
@@ -86,9 +91,9 @@ export const draftMessageTool: JarvisTool = {
     try {
       if (input.action) {
         await request.server.workspaceCommands.execute(phone.ownerId, { ...command, ...input, revision: revision! }, signal);
-        handoffs.set(request, { messageDraft: input.action === 'cancel' ? 'cancelled' : 'prepared' });
-        return { status: input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested',
-          sending: 'unconfirmed', delivery: 'unconfirmed' };
+        const status = input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested';
+        handoffs.set(request, { messageDraft: status === 'cancellation_requested' ? 'cancelled' : status });
+        return { status, sending: 'unconfirmed', delivery: 'unconfirmed' };
       }
       await request.server.workspaceCommands.execute(phone.ownerId, { ...command, recipient: input.recipient.trim(), body: input.body }, signal);
     } catch (error) {
@@ -100,7 +105,7 @@ export const draftMessageTool: JarvisTool = {
       throw error;
     }
     handoffs.set(request, { draftBinding: binding(phone.ownerId, phone.ownerSessionId, messageId, commandId), messageDraft: 'prepared' });
-    return { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' };
+    return { status: 'pending_on_iphone', sending: 'unconfirmed', delivery: 'unconfirmed' };
   },
 };
 

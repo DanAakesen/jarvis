@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { confirmToolCall, unexpectedToolFailure } from './tool-calls.js';
 
 it.each([
-  ['ready', 'Draft prepared on iPhone. Sending and delivery are unconfirmed.'],
+  ['pending_on_iphone', 'Passed to iPhone. Sending unconfirmed.'],
   ['revised', 'Messages preview revised on iPhone. Nothing sent.'],
   ['composer_requested', 'Apple’s composer requested on iPhone. Sending and delivery are unconfirmed.'],
   ['cancellation_requested', 'Messages preview cancelled on iPhone. Nothing sent.'],

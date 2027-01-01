@@ -1955,7 +1955,13 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
   world.app.jarvisActivityHub.subscribe(event => {
     if (event.type === 'tool-call-finished' && event.toolName === 'draft_message') liveSteps.push(event.itemNames);
   });
-  const prepared = 'Draft prepared on iPhone. Sending unconfirmed.';
+  const record = world.app.toolCallStore!.record;
+  world.app.toolCallStore!.record = async (row, work) => {
+    await record(row, work);
+    // From here the phone's receipt can settle the row, so no pending step may follow.
+    if (row.tool === 'draft_message') liveSteps.push('saved');
+  };
+  const pending = 'Passed to iPhone. Sending unconfirmed.';
   const cancelled = 'Messages draft cancelled.';
   const said = 'Draft a message to Alex that I’ll be ten minutes late';
   const args = { recipient: 'Alex', body: 'I’ll be ten minutes late.' };
@@ -1981,7 +1987,8 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
       live.redeliver(delegation);
       call = live;
     }
-    expect(answer).toMatchObject({ outcome: 'ok', result: { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' } });
+    expect(answer).toMatchObject({ outcome: 'ok', result: { status: 'pending_on_iphone', sending: 'unconfirmed', delivery: 'unconfirmed' },
+      confirmation: pending });
     expect(received).toMatchObject([{ ...args, target: 'phone', operation: 'message-draft',
       messageId: world.store.messages[0]!.id, sessionId: world.store.messages[0]!.sessionId }]);
     expect(other).toEqual([]);
@@ -1994,11 +2001,12 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
       expect(JSON.stringify([world.store.toolCalls, answer])).not.toContain(privateValue);
     }
     const saved = world.store.toolCalls[0]!.result as Result;
+    expect((await history(world))[0]).toMatchObject({ toolCalls: [{ itemNames: [pending] }] });
     const followUps = call ? [
       { change: { action: 'revise', body: 'I’ll be fifteen minutes late.' }, words: 'Make that fifteen minutes.',
-        revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2', status: 'revised', step: prepared },
+        revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2', status: 'revised', step: 'Messages preview changed.' },
       { change: { action: 'approve' }, words: 'Send it.', revision: '37c91121-13cc-40fe-ad08-b2caf87d7f0e',
-        status: 'composer_requested', step: prepared },
+        status: 'composer_requested', step: 'Apple’s composer requested on iPhone.' },
     ] : [
       { change: { action: 'cancel' }, words: 'Cancel that draft.', revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2',
         status: 'cancellation_requested', step: cancelled },
@@ -2030,8 +2038,8 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
     expect(other).toEqual([]);
     // Only the first call's row takes the phone's later receipt.
     expect(world.store.toolCalls.filter(row => (row.result as Result).draftBinding)).toHaveLength(1);
-    // The live step says what History will say; none of these calls sent anything.
-    expect(liveSteps).toEqual([[prepared], ...followUps.map(followUp => [followUp.step])]);
+    // The live step says what History will say, and is out before its row can be settled.
+    expect(liveSteps).toEqual([[pending], 'saved', ...followUps.flatMap(followUp => [[followUp.step], 'saved'])]);
     world.app.toolCallStore!.settleMessageDraft = async (id, binding, outcome) => {
       if (id !== messageId || binding !== saved.draftBinding || !['prepared', outcome].includes(saved.messageDraft)) return false;
       saved.messageDraft = outcome;

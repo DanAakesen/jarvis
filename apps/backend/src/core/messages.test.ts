@@ -44,7 +44,7 @@ describe('Messages draft dispatch', () => {
       f.respond('reject-frame');
       await expect(f.run()).rejects.toMatchObject({ dispatchState: 'not_sent' });
       f.respond('ok');
-      await expect(f.run()).resolves.toMatchObject({ status: 'ready' });
+      await expect(f.run()).resolves.toMatchObject({ status: 'pending_on_iphone' });
       await expect(f.run()).rejects.toThrow(/already/u);
       expect(f.calls).toHaveLength(1);
     } finally { f.phone.close(); }
@@ -60,7 +60,7 @@ describe('Messages draft dispatch', () => {
       f.respond('refuse');
       await expect(f.run({ ...args, body: 'Fifteen minutes.' })).rejects.toMatchObject({ dispatchState: 'sent_refused' });
       f.respond('ok');
-      await expect(f.run({ ...args, recipient: 'Taylor' })).resolves.toMatchObject({ status: 'ready' });
+      await expect(f.run({ ...args, recipient: 'Taylor' })).resolves.toMatchObject({ status: 'pending_on_iphone' });
       await expect(f.run()).rejects.toThrow(/already/u);
       expect(new Set(f.calls).size).toBe(3);
     } finally { f.phone.close(); }
