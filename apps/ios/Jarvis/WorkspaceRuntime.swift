@@ -86,7 +86,6 @@ final class WorkspaceRuntime: ObservableObject {
     private var deviceLookups: [String: Task<Void, Never>] = [:]
     @Published private(set) var messageHandoff = JarvisMessageHandoff()
     private var visibleMessageRevision: String?
-    private var pendingDraftChange: String?
     private var messageReceipts: [String: Task<Void, Never>] = [:]
     var onMessageDraftReceipt: (() -> Void)?
     private var isVoiceToolWorkActive = false
@@ -581,7 +580,6 @@ final class WorkspaceRuntime: ObservableObject {
     func resetSession() {
         messageHandoff = JarvisMessageHandoff()
         visibleMessageRevision = nil
-        pendingDraftChange = nil
         for task in messageReceipts.values { task.cancel() }
         messageReceipts.removeAll()
         onMessageDraftReceipt = nil
@@ -990,16 +988,20 @@ final class WorkspaceRuntime: ObservableObject {
             return
         }
         if command.fields["action"] != nil {
-            guard let draft = messageHandoff.presented, draft.origin == origin, draft.call == call,
-                  visibleMessageRevision == draft.revision,
-                  let change = draft.change(for: command), pendingDraftChange == nil else {
+            guard !Task.isCancelled, Int64(Date().timeIntervalSince1970 * 1_000) < expiresAt,
+                  let draft = messageHandoff.presented,
+                  let applied = messageHandoff.applyFollowUp(
+                    command, current: origin, call: call, visibleRevision: visibleMessageRevision
+                  ) else {
                 _ = try await acknowledge("That preview changed, is missing a number or has already closed.")
                 return
             }
-            pendingDraftChange = command.commandId
-            defer { if pendingDraftChange == command.commandId { pendingDraftChange = nil } }
-            guard try await acknowledge(), !Task.isCancelled else { return }
-            changeMessageDraft(draft, change)
+            visibleMessageRevision = nil
+            if case let .cancelled(receipt) = applied {
+                messagePreviewChanged(nil)
+                reportMessageDraft(receipt, draft: draft)
+            }
+            _ = try await acknowledge()
             return
         }
         guard let draft = JarvisMessageDraft(command: command, origin: origin, call: call),
@@ -1024,7 +1026,7 @@ final class WorkspaceRuntime: ObservableObject {
             return
         }
         guard matches(draft.origin), draft.call == LiveVoiceCall.shared.messagesCall, canShowMessages,
-              change != .approve || VoiceScreenShareBridge().runningOwner == nil else {
+              VoiceScreenShareBridge().runningOwner == nil else {
             finishMessageDraft(draft, .unavailable)
             return
         }

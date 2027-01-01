@@ -72,7 +72,28 @@ public struct SynapseStep: Equatable, Sendable, Identifiable {
         self.tool = tool
         self.start = start
         self.end = end
-        names = (outcome == .ok || receipt == "partial") ? Array(items.filter { !$0.isEmpty && $0.count <= 100 }.prefix(3)) : []
+        // History attaches the redacted Apple result to the original, successful preparation.
+        // A Messages step has no source card. Its outcome belongs in the turn summary.
+        if tool == "draft_message", outcome == .ok, !unknown, items.count == 1,
+           let text = items.first {
+            names = []
+            if text == "Draft prepared on iPhone. Sending unconfirmed." {
+                status = .unconfirmed
+                note = text
+            } else {
+                let result = JarvisMessageDraft.Outcome.allCases.first { $0.notice == text } ?? .unknown
+                note = result.notice
+                switch result {
+                case .cancelled: status = .refused
+                case .submitted: status = .succeeded
+                case .failed, .unavailable: status = .failed
+                case .unknown: status = .unconfirmed
+                }
+            }
+            return
+        }
+        names = tool != "draft_message" && (outcome == .ok || receipt == "partial")
+            ? Array(items.filter { !$0.isEmpty && $0.count <= 100 }.prefix(3)) : []
         status = ChatToolStatus(outcome: outcome, outcomeUnknown: unknown, status: receipt)
         switch status {
         case .running: note = nil

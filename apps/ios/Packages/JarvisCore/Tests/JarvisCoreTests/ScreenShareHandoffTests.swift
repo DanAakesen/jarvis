@@ -26,6 +26,27 @@ final class ScreenShareHandoffTests: XCTestCase {
 
     // MARK: The marker
 
+    func testPrivateReviewWithholdsFramesAcrossBothOwnersUntilTheRightSheetDismisses() throws {
+        let app = ScreenShareHandoff.PrivateReview(container: directory)
+        let broadcast = ScreenShareHandoff.PrivateReview(container: directory)
+        for owner in [ScreenShareHandoff.Owner.general, .live(requestID: "R1")] {
+            XCTAssertFalse(broadcast.active)
+            try app.begin(id: "first")
+            XCTAssertTrue(broadcast.active)
+            let marker = ScreenShareHandoff.Marker(token: "running", owner: owner)
+            try marker.data.write(to: requestURL)
+            try app.begin(id: "second")
+            app.end(id: "first")
+            XCTAssertTrue(broadcast.active)
+            app.end(id: "second")
+            XCTAssertFalse(broadcast.active)
+            XCTAssertEqual(try Data(contentsOf: requestURL), marker.data)
+        }
+        try app.begin(id: "interrupted")
+        app.reset()
+        XCTAssertFalse(broadcast.active)
+    }
+
     func testMarkerCarriesItsOwnerAndOnlyItsOwnerSeesIt() throws {
         let general = try XCTUnwrap(ScreenShareHandoff.Marker(data: ScreenShareHandoff.Marker(token: "T1", owner: .general).data))
         let live = try XCTUnwrap(ScreenShareHandoff.Marker(data: ScreenShareHandoff.Marker(token: "T2", owner: .live(requestID: "R1")).data))
