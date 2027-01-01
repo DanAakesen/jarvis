@@ -5,7 +5,7 @@ import {
 } from '@jarvis/contracts';
 import { z } from 'zod';
 import { nilRevision, type HomeGenerator } from './generation.js';
-import { unavailableBriefing, type HomeBriefingService } from './briefing.js';
+import { unavailableBriefing, homeReadDeadlineMs, type HomeBriefingService } from './briefing.js';
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -39,7 +39,7 @@ export function registerBriefingRoutes<Logger extends FastifyBaseLogger>(
     });
     // Installed readers check exact keys, so only one that asks with this header gets `seen`.
     routes.get('/home/briefing', async request =>
-      service?.read(AbortSignal.timeout(5000), request.headers['x-jarvis-home-seen'] === '1') ?? unavailableBriefing);
+      service?.read(AbortSignal.timeout(homeReadDeadlineMs), request.headers['x-jarvis-home-seen'] === '1') ?? unavailableBriefing);
     // Read-only: derives state from stored rows and never calls a model.
     routes.get('/home/briefing/status', async () => generation?.status(AbortSignal.timeout(5000)) ?? unavailableStatus);
     routes.patch('/home/briefing/settings', async (request, reply) => {

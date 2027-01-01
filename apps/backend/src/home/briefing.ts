@@ -102,10 +102,18 @@ export type BriefingGrounding = {
   source: string; ref?: string; identity?: string; label?: string; text?: string; url?: string; date?: string;
   facts?: string[]; followUps?: { text: string; dueAt: string | null }[];
 };
+/** One judgement's settings, stored feed and situation. A binding may serve all three from one round trip. */
+export type BriefingReads = {
+  settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
+  row: BriefingStore['read'];
+  situation: PiSituationService['read'];
+};
 type Options = {
   store: BriefingStore;
   situation: Pick<PiSituationService, 'read'>;
   settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
+  /** A fresh binding for each attempt at a judgement. Without one, the three are read through the services above. */
+  reads?(): BriefingReads;
   budget(settings: ProactiveSettings, at: Date): Promise<'budget' | 'unavailable' | 'ok'>;
   /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
   instruction(): Promise<string>;
@@ -126,8 +134,18 @@ type Options = {
 };
 
 const slowReadMs = 2_000;
+/** How long `GET /home/briefing` has to answer. */
+export const homeReadDeadlineMs = 5_000;
+// Left of that deadline for judging and answering once the last dependency is in.
+const answerMarginMs = 500;
 type ReadStage = 'settings' | 'briefing' | 'situation' | 'health';
-type ReadTrace = { readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>> };
+type ReadTrace = {
+  readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>>;
+  /** The `performance.now()` Health must answer by for this read to answer in time. */
+  readonly healthBy: number;
+  /** Set when today's figures were not read by then, so the cards citing them are left out. */
+  unverified?: boolean;
+};
 
 const minute = 60_000;
 const maxAge = 24 * 60 * minute;
@@ -497,22 +515,29 @@ export function createHomeBriefing(options: Options) {
       return null;
     }
   }
+  const separateReads: BriefingReads = {
+    settings: signal => options.settings(signal),
+    row: signal => store.read(signal),
+    situation: (signal, settings) => options.situation.read(signal, settings),
+  };
   /**
-   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one. When
-   * the row's authority differs for a record a card cites, they were read across a change and both are read again.
+   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one, or all
+   * in one round trip with `reads`. When the row's authority differs for a record a card cites, they were read across a
+   * change and both are read again.
    */
   async function feedAndSituation(signal: AbortSignal, activation?: PiSituationView, feed?: ReadTrace) {
     for (let attempt = 1; ; attempt++) {
-      const settings = await step(feed, 'settings', signal, () => options.settings(signal));
+      const reads = options.reads?.() ?? separateReads;
+      const settings = await step(feed, 'settings', signal, () => reads.settings(signal));
       if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
       // Whatever is still running when this attempt settles is cancelled, whichever side failed.
       const settled = new AbortController();
       const reading = AbortSignal.any([signal, settled.signal]);
       const dropped = new AbortController();
       const judging = AbortSignal.any([reading, dropped.signal]);
-      const stored = step(feed, 'briefing', reading, () => store.read(reading));
+      const stored = step(feed, 'briefing', reading, () => reads.row(reading));
       const situation = activation ? Promise.resolve(activation)
-        : step(feed, 'situation', judging, () => options.situation.read(judging, settings));
+        : step(feed, 'situation', judging, () => reads.situation(judging, settings));
       // The feed may turn out not to need the situation, so an early failure waits until that is known.
       situation.catch(() => {});
       // With no stored card left to show, the feed neither waits for the situation nor fails with it.
@@ -554,7 +579,13 @@ export function createHomeBriefing(options: Options) {
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const at = readOrder();
-        const read = await step(feed, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
+        // The GET answer has a deadline, so Health gets at most what is left of it.
+        const limit = feed ? Math.max(0, Math.min(healthMs, Math.floor(feed.healthBy - performance.now()))) : healthMs;
+        const read = limit ? await step(feed, 'health', signal, () => readHealth(settings, signal, limit, changes)) : null;
+        if (feed && !read && limit < healthMs) {
+          feed.unverified = true;
+          feed.pending.add('health');
+        }
         if (read) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
@@ -582,6 +613,8 @@ export function createHomeBriefing(options: Options) {
     const citing = state.entries.filter(citesToday);
     if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
+      // Less than its usual time was left and Health did not answer, so these figures are not shown as current.
+      if (feed?.unverified && citesToday(entry)) return false;
       // Judged at the time of use: a Health read or a wait can outlast a card.
       const stamps = stampsFor(view, settings, entry, now().getTime(), health,
         unread.size ? { stamps: entry.stamps, unread } : undefined);
@@ -607,16 +640,18 @@ export function createHomeBriefing(options: Options) {
     } };
   }
   // One GET read for everyone asking at once: the feed and which of its cards were read, from the same moment.
-  const feedRead = sharedRead(async signal => {
-    const trace: ReadTrace = { pending: new Set(), ms: {} };
+  const feedRead = sharedRead(async (signal, askedAt) => {
+    const trace: ReadTrace = { pending: new Set(), ms: {}, healthBy: askedAt + homeReadDeadlineMs - answerMarginMs };
     const started = performance.now();
     const report = (outcome: 'slow' | 'failed' | 'timeout') => options.log?.({ outcome,
       durationMs: Math.round(performance.now() - started), ...trace.ms,
       ...(trace.pending.size ? { stage: [...trace.pending].join('+') } : {}) });
     try {
       const snap = await snapshot(signal, undefined, 3_000, trace);
-      if (performance.now() - started >= slowReadMs) report('slow');
-      return snap && { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
+      if (trace.unverified || performance.now() - started >= slowReadMs) report('slow');
+      // Nothing left that could be checked is not "empty", which would say there is nothing to show.
+      if (!snap || (trace.unverified && !snap.entries.length)) return;
+      return { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
     } catch (error) {
       report(signal.aborted ? 'timeout' : 'failed');
       throw error;

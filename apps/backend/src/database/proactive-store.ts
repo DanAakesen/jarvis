@@ -235,6 +235,49 @@ export function proactiveSettingsFromRow(
   };
 }
 
+export const proactiveSettingsSelect = `SELECT paused, monthly_budget_dkk, background_turns_per_day,
+    daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
+    news_feeds_json, brain_instructions, schedule_json
+  FROM dbo.proactive_settings WHERE owner_object_id = @owner;`;
+
+/** The saved settings, or a fresh copy of the defaults when the owner has none. */
+export function storedProactiveSettings(
+  row: ProactiveSettingsRow | undefined,
+  defaults: ProactiveSettings = defaultProactiveSettings(),
+): ProactiveSettings {
+  return row ? proactiveSettingsFromRow(row, defaults) : {
+    ...defaults,
+    sources: { ...defaults.sources },
+    categories: { ...defaults.categories },
+    newsFeeds: [...defaults.newsFeeds],
+  };
+}
+
+export const sourceStatusSelect = `SELECT source_id, state, reason, observed_at, verified_at, invalidated_at
+  FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`;
+
+export interface SourceStatusRow {
+  source_id: SourceId;
+  state: SourceStatus['state'];
+  reason: string | null;
+  observed_at: Date | string;
+  verified_at: Date | string;
+  invalidated_at: Date | string | null;
+}
+
+export function sourceStatusFromRow(row: SourceStatusRow): SourceStatus {
+  return {
+    id: row.source_id,
+    label: sourceLabels[row.source_id],
+    enabled: true,
+    state: row.state,
+    reason: row.reason,
+    observedAt: iso(row.observed_at),
+    verifiedAt: iso(row.verified_at),
+    invalidatedAt: row.invalidated_at ? iso(row.invalidated_at) : null,
+  };
+}
+
 const itemColumns = [
   'id', 'kind', 'title', 'body', 'category', 'owner_requested', 'suggestion_scope', 'urgency', 'due_at', 'evidence_json', 'state',
   'snoozed_until', 'feedback', 'fewer_at', 'asked_in_chat_at', 'run_id', 'todo_added', 'created_at',
@@ -322,16 +365,8 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
   const readSettings = async (signal?: AbortSignal): Promise<ProactiveSettings> => {
     const { recordset } = await cancellable(databaseReadRequest(pool)
       .input('owner', sql.UniqueIdentifier, owner), signal, request => request
-      .query<ProactiveSettingsRow>(`SELECT paused, monthly_budget_dkk, background_turns_per_day,
-          daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope,
-          news_feeds_json, brain_instructions, schedule_json
-        FROM dbo.proactive_settings WHERE owner_object_id = @owner;`));
-    return recordset[0] ? proactiveSettingsFromRow(recordset[0], defaults) : {
-      ...defaults,
-      sources: { ...defaults.sources },
-      categories: { ...defaults.categories },
-      newsFeeds: [...defaults.newsFeeds],
-    };
+      .query<ProactiveSettingsRow>(proactiveSettingsSelect));
+    return storedProactiveSettings(recordset[0], defaults);
   };
   const applyItemPolicy = itemPolicySql;
   return {
@@ -988,26 +1023,9 @@ export function createProactiveStore(pool: sql.ConnectionPool, ownerObjectId: st
     sources: {
       async list(signal) {
         const { recordset } = await cancellable(databaseReadRequest(pool)
-          .input('owner', sql.UniqueIdentifier, owner), signal, request => request.query<{
-            source_id: SourceId;
-            state: SourceStatus['state'];
-            reason: string | null;
-            observed_at: Date | string;
-            verified_at: Date | string;
-            invalidated_at: Date | string | null;
-          }>(
-            `SELECT source_id, state, reason, observed_at, verified_at, invalidated_at
-              FROM dbo.proactive_source_status WHERE owner_object_id = @owner;`));
-        return recordset.map((row) => ({
-          id: row.source_id,
-          label: sourceLabels[row.source_id],
-          enabled: true,
-          state: row.state,
-          reason: row.reason,
-          observedAt: iso(row.observed_at),
-          verifiedAt: iso(row.verified_at),
-          invalidatedAt: row.invalidated_at ? iso(row.invalidated_at) : null,
-        }));
+          .input('owner', sql.UniqueIdentifier, owner), signal,
+          request => request.query<SourceStatusRow>(sourceStatusSelect));
+        return recordset.map(sourceStatusFromRow);
       },
       async upsert(status, xStreamHolder) {
         const verifiedAt = status.verifiedAt ?? status.observedAt ?? new Date().toISOString();
