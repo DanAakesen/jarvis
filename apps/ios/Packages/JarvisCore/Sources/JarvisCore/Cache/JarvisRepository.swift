@@ -79,11 +79,14 @@ public struct JarvisResolved<Value: Sendable>: Sendable {
     /// The entry was invalidated while this refresh ran (a write elsewhere changed the data), so the result was dropped
     /// and `value` is at most the value cached before. Asking again reads the changed data.
     public let superseded: Bool
+    /// When the request behind `value` began; nil for a copy read without one.
+    public let askedAt: Date?
 
-    public init(value: Value?, error: (any Error)?, superseded: Bool = false) {
+    public init(value: Value?, error: (any Error)?, superseded: Bool = false, askedAt: Date? = nil) {
         self.value = value
         self.error = error
         self.superseded = superseded
+        self.askedAt = askedAt
     }
 }
 
@@ -390,18 +393,10 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
     public func updates(
         force: Bool = false, newerThan: Requirement? = nil, onlyIfRequired: Bool = false
     ) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
-        updates(force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: nil)
-    }
-
-    /// `updates` with the moment the request behind each value began, so a screen can say how old it is. A slow
-    /// answer or a saved copy is never dated by its arrival.
-    public func datedUpdates(
-        force: Bool = false, newerThan: Requirement? = nil, onlyIfRequired: Bool = false
-    ) -> AsyncStream<(update: JarvisRepositoryUpdate<Value>, askedAt: Date?)> {
         AsyncStream { continuation in
             let task = Task {
                 await run(force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: nil) {
-                    continuation.yield(($0, $1))
+                    update, _ in continuation.yield(update)
                 }
                 continuation.finish()
             }
@@ -409,16 +404,24 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         }
     }
 
-    private func updates(
-        force: Bool, newerThan: Requirement? = nil, onlyIfRequired: Bool = false, superseded: SupersededFlag?,
+    /// `updates` with the moment the request behind each value began, so a screen can say how old it is. A slow
+    /// answer or a saved copy is never dated by its arrival.
+    public func datedUpdates(
+        force: Bool = false, newerThan: Requirement? = nil, onlyIfRequired: Bool = false
+    ) -> AsyncStream<(update: JarvisRepositoryUpdate<Value>, askedAt: Date?)> {
+        dated(force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: nil)
+    }
+
+    private func dated(
+        force: Bool, newerThan: Requirement?, onlyIfRequired: Bool, superseded: SupersededFlag?,
         revalidate: Bool = false
-    ) -> AsyncStream<JarvisRepositoryUpdate<Value>> {
+    ) -> AsyncStream<(update: JarvisRepositoryUpdate<Value>, askedAt: Date?)> {
         AsyncStream { continuation in
             let task = Task {
                 await run(
                     force: force, newerThan: newerThan, onlyIfRequired: onlyIfRequired, superseded: superseded,
                     revalidate: revalidate
-                ) { update, _ in continuation.yield(update) }
+                ) { continuation.yield(($0, $1)) }
                 continuation.finish()
             }
             continuation.onTermination = { _ in task.cancel() }
@@ -457,24 +460,35 @@ public final class JarvisRepository<Value: Codable & Sendable & Equatable>: Send
         var error: (any Error)?
         let superseded = SupersededFlag()
         var required: Requirement?
+        var askedAt: Date?
         if let newerThan { required = { (_: Value) -> Date? in newerThan } }
-        for await update in updates(force: force, newerThan: required, superseded: superseded, revalidate: revalidate) {
+        let stream = dated(
+            force: force, newerThan: required, onlyIfRequired: false, superseded: superseded, revalidate: revalidate)
+        for await (update, date) in stream {
             switch update {
             case .cached(let cached, _):
                 value = cached
+                askedAt = date
             case .fresh(let fresh):
                 value = fresh
+                askedAt = date
                 error = nil
             case .refreshing:
                 break
             case .failed(let failure, let cached):
-                value = JarvisReadFailure.withdrawsValue(failure) ? nil : cached ?? value
+                if JarvisReadFailure.withdrawsValue(failure) {
+                    value = nil
+                    askedAt = nil
+                } else if let cached {
+                    value = cached
+                    askedAt = date
+                }
                 error = failure
             }
         }
         // A logout can end the stream after it emitted the old account's cached copy.
         guard await cache.isCurrent(session), !Task.isCancelled else { return JarvisResolved(value: nil, error: nil) }
-        return JarvisResolved(value: value, error: error, superseded: superseded.isSet)
+        return JarvisResolved(value: value, error: error, superseded: superseded.isSet, askedAt: askedAt)
     }
 
     /// Marks the entry out of date (foreground, push notification) while keeping it for display.
