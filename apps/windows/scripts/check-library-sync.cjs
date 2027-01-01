@@ -21,7 +21,10 @@ void app.whenReady().then(async()=>{
    const prefs={pinnedNotePaths:[],pinnedTaskIds:[],recentVisits:[],noteSort:"updated",taskSort:"due"};
    let l,releasePage,releaseNote,mode="wrong",version="a",body="# Test\\nBefore",visits=[];
    const task={id:"T",path:"A.md",line:4,text:"Plan",priority:"normal",version:"1",done:false};
-   let stale,reads=0;
+   let stale,scan,cached,broken=false,reads=0,refuse=false,account="sample";
+   const creates=[],phone=[],held={};
+   // Holds the next request of this kind until the returned function is called.
+   const hold=name=>{let release;held[name]=new Promise(resolve=>release=resolve);return release;};
    let recovery={format:1,notes:[],tasks:[]};
    window.jarvisWindow={
      loadLibraryDrafts:async()=>({lease:"fixture",data:structuredClone(recovery)}),
@@ -41,7 +44,16 @@ void app.whenReady().then(async()=>{
            version="b";body=input.content;
            return {path:input.path,commit:"verified"};
          case "noteTree":return {directories:[]};
-         case "tasks":reads++;return {items:[stale??task]};
+         case "tasks":{
+           reads++;
+           if(broken)throw Error("Jarvis returned HTTP 503.");
+           // Unreachable: Windows answers from its offline copy unless a fresh answer is asked for.
+           if(cached){if(input.fresh)throw Error("Jarvis could not reach the server.");return {items:structuredClone(cached)};}
+           if(scan)return {items:structuredClone(await scan)};
+           // The list is the one the server had when asked, however late the answer arrives.
+           const items=structuredClone([stale??task,...phone]),gate=held.tasks;held.tasks=null;
+           await gate;return {items};
+         }
          case "saveTask":{
            check(input.version===task.version,"stale task version");
            if(mode==="wrong")return {...task,id:"other"};
@@ -53,14 +65,23 @@ void app.whenReady().then(async()=>{
            stale={...task};
            Object.assign(task,{done:input.done,version:String(Number(task.version)+1)});
            return {...task};
+         case "createTask":{
+           creates.push(input);
+           if(refuse)throw Error("Jarvis returned HTTP 503.");
+           return {id:"added-"+creates.length,path:"A.md",line:10+creates.length,version:"added-"+creates.length,done:false,
+             text:input.text,scope:input.scope,priority:input.priority,dueDate:input.due??null};
+         }
          case "folderOrder":return {orders:[]};
          case "preferenceOperations":visits.push(input.operations[0].path);return prefs;
-         case "preferences":return prefs;
+         case "preferences":{
+           if(held.earlier){const then=structuredClone(prefs),gate=held.earlier;held.earlier=null;await gate;return then;}
+           const gate=held.preferences;held.preferences=null;await gate;return structuredClone(prefs);
+         }
          default:throw Error(op);
        }
      }
    };
-   function Test(){l=useLibrary("sample");return null;}
+   function Test(){l=useLibrary(account);return null;}
    const root=createRoot(document.createElement("div"));
    root.render(React.createElement(Test));
    await wait(()=>releasePage&&l.notes.items.length===1);
@@ -135,7 +156,121 @@ void app.whenReady().then(async()=>{
    Object.assign(task,{done:true,version:"7"});
    l.refresh();await wait(()=>l.tasks.rows[0].version==="7");
    check(l.tasks.rows[0].done,"newer task update was masked");
+   // A task is sent without a date unless one was chosen, through every way of adding one, and a retry stays the same.
+   const written=()=>creates.map(input=>input.text+":"+(input.due??"none"));
+   const add=async(title,date)=>{const count=creates.length;l.suggestTask(title,date,"Personal");await wait(()=>l.tasks.draft?.title===title);l.tasks.create();await wait(()=>creates.length>count&&!l.saving);};
+   await add("No day",null);await add("Unscheduled suggestion","");await add("Chosen day","2027-01-04");
+   refuse=true;await add("Kept for retry",null);
+   await wait(()=>l.error);
+   check(l.tasks.draft?.title==="Kept for retry"&&!l.tasks.draft.due,"failed add lost its draft");
+   refuse=false;l.saveTask();await wait(()=>!l.tasks.edits.size&&!l.saving);
+   l.homeTaskEntry.openFrom("header");l.homeTaskEntry.setValue("From Home");
+   l.homeTaskEntry.submit({widgetScope:"Work",libraryScope:"All"});await wait(()=>creates.length===6);
+   check(written().join()==="No day:none,Unscheduled suggestion:none,Chosen day:2027-01-04,Kept for retry:none,Kept for retry:none,From Home:none","create dates: "+written());
+   check(creates.every(input=>!("time" in input))&&creates[5].scope==="work","create payload: "+JSON.stringify(creates));
+   await wait(()=>l.addedTasks[0]==="A.md#added-6");
    resumed.unmount();
+
+   // A task made and pinned on the iPhone while this PC is loading, with either answer arriving first.
+   const phoneTask=(id,text,version)=>({id,path:"A.md",line:8+phone.length+1,text,priority:"normal",version,done:false});
+   const row=title=>l.tasks.rows.find(item=>item.title===title);
+   const pause=()=>new Promise(r=>setTimeout(r,250));
+   const sync=async()=>{window.dispatchEvent(new Event("focus"));await pause();};
+   let phoneRoot,asked;
+   for(const first of ["preferences","tasks"]){
+     phoneRoot?.unmount();
+     Object.assign(task,{done:false,version:"20"});stale=undefined;phone.length=0;prefs.pinnedTaskIds=[];
+     const releaseTasks=hold("tasks"),releasePrefs=hold("preferences");asked=reads;
+     phoneRoot=createRoot(document.createElement("div"));
+     phoneRoot.render(React.createElement(Test));
+     await wait(()=>reads>asked);
+     phone.push(phoneTask("P","From iPhone","p1"));
+     prefs.pinnedTaskIds=["A.md#p1"];
+     if(first==="tasks"){releaseTasks();await wait(()=>l.tasks.rows.length===1);releasePrefs();}
+     else{releasePrefs();await wait(()=>l.prefs.pinnedTaskIds.length===1);releaseTasks();}
+     await wait(()=>row("From iPhone"));
+     check(l.taskPinned(row("From iPhone"))&&reads===asked+2,first+" first: reads "+(reads-asked));
+   }
+   // The server shares one vault scan: one already running when the iPhone saved answers every read sent while it runs.
+   let finishScan;
+   const runScan=()=>{const older=structuredClone([task,...phone]);scan=new Promise(resolve=>finishScan=()=>{scan=undefined;resolve(older);});};
+   runScan();
+   phone.push(phoneTask("Q","Second from iPhone","q1"));prefs.pinnedTaskIds=["A.md#q1","A.md#p1"];
+   // The pin arrives, then focus and preference syncs overlap the read that is still held.
+   asked=reads;await sync();await sync();await sync();
+   finishScan();await pause();await sync();
+   await wait(()=>row("Second from iPhone"));
+   check(l.taskPinned(row("Second from iPhone"))&&reads===asked+2,"overlapping syncs: "+(reads-asked));
+   // A completion elsewhere while a read is held is checked after that read, not beside it.
+   phone.push(phoneTask("U","Third from iPhone","u1"));runScan();
+   prefs.pinnedTaskIds=["A.md#u1","A.md#q1","A.md#p1"];
+   asked=reads;await sync();
+   Object.assign(phone[1],{done:true,version:"q2"});prefs.pinnedTaskIds=["A.md#u1","A.md#p1"];await sync();
+   finishScan();await wait(()=>row("Second from iPhone")?.done);
+   await sync();await sync();
+   check(row("Third from iPhone")&&reads===asked+2,"completion beside a held read: "+(reads-asked));
+   // The follow-up fails (HTTP 503) after an older scan answered first: a later preference sync recovers it.
+   runScan();
+   phone.push(phoneTask("V","Made before an outage","v1"));prefs.pinnedTaskIds=["A.md#v1",...prefs.pinnedTaskIds];
+   asked=reads;await sync();broken=true;finishScan();await pause();
+   check(reads===asked+2&&!row("Made before an outage"),"failed follow-up: "+(reads-asked));
+   broken=false;await sync();await wait(()=>row("Made before an outage"));
+   await sync();
+   check(l.taskPinned(row("Made before an outage"))&&reads===asked+3,"recovery: "+(reads-asked));
+   // A completion elsewhere whose read fails is not forgotten.
+   Object.assign(phone[3],{done:true,version:"v2"});prefs.pinnedTaskIds=prefs.pinnedTaskIds.filter(id=>id!=="A.md#v1");
+   broken=true;asked=reads;await sync();
+   check(reads===asked+1&&!row("Made before an outage").done,"failed completion read: "+(reads-asked));
+   broken=false;await sync();await wait(()=>row("Made before an outage").done);
+   await sync();check(reads===asked+2,"completion recovery: "+(reads-asked));
+   // An unreachable server is answered from the offline copy, which must not pass for the re-read.
+   cached=structuredClone([task,...phone]);
+   phone.push(phoneTask("W","Made during an outage","w1"));prefs.pinnedTaskIds=["A.md#w1",...prefs.pinnedTaskIds];
+   asked=reads;for(let i=0;i<3;i++)await sync();
+   const during=reads-asked;
+   cached=undefined;await sync();await wait(()=>row("Made during an outage"));
+   await sync();
+   check(l.taskPinned(row("Made during an outage"))&&during===3&&reads===asked+4,"unreachable server: "+during+" then "+(reads-asked));
+   // A failed re-read is not repeated at once: the next preference sync tries once more, then stops.
+   broken=true;prefs.pinnedTaskIds=["A.md#never",...prefs.pinnedTaskIds];
+   asked=reads;await sync();await pause();
+   check(reads===asked+1&&l.tasksError,"failed re-read: "+(reads-asked));
+   broken=false;for(let i=0;i<3;i++)await sync();
+   check(reads===asked+3&&!l.tasksError,"two answered reads after a failure: "+(reads-asked));
+   // A pin without a listed task (deleted, completed or beyond the list) is read for twice, never again.
+   prefs.pinnedTaskIds=["A.md#gone",...prefs.pinnedTaskIds];
+   asked=reads;for(let i=0;i<4;i++)await sync();
+   check(reads===asked+2,"orphan pin kept reading: "+(reads-asked));
+   // Completed on the iPhone: its pin goes and one read shows it done.
+   Object.assign(phone[0],{done:true,version:"p2"});prefs.pinnedTaskIds=["A.md#gone","A.md#u1"];
+   asked=reads;await sync();await sync();
+   check(row("From iPhone").done&&reads===asked+1,"completion elsewhere: "+(reads-asked));
+   // A list asked for before a completion here must not reopen the task when it answers late.
+   const releaseLate=hold("tasks");
+   phone.push(phoneTask("R","Fourth from iPhone","r1"));prefs.pinnedTaskIds=["A.md#r1","A.md#u1"];
+   asked=reads;await sync();check(reads===asked+1,"late read not started");
+   const releaseFull=hold("tasks");
+   l.toggleTask("T");await wait(()=>!l.saving&&row(task.text)?.done);
+   releaseLate();await pause();
+   check(row(task.text).done,"a late list reopened a completed task");
+   releaseFull();await wait(()=>!l.loading);stale=undefined;
+   check(row(task.text).done&&row("Fourth from iPhone"),"the list after completion");
+   // An older preference answer must not undo a newer selection.
+   const releaseEarlier=hold("earlier");
+   await sync();
+   prefs.pinnedTaskIds=["A.md#u1"];await sync();
+   releaseEarlier();await pause();
+   check(l.prefs.pinnedTaskIds.join()==="A.md#u1","older pins returned: "+l.prefs.pinnedTaskIds);
+   // Another account never receives a list the one before asked for.
+   const releaseOld=hold("tasks");
+   phone.push(phoneTask("S","Old account only","s1"));prefs.pinnedTaskIds=["A.md#s1","A.md#u1"];
+   await sync();
+   const releaseNew=hold("tasks");phone.length=0;prefs.pinnedTaskIds=[];account="other";asked=reads;
+   phoneRoot.render(React.createElement(Test));await wait(()=>reads>asked);
+   releaseOld();await pause();
+   check(!row("Old account only"),"another account received the list");
+   releaseNew();await wait(()=>!l.loading);
+   phoneRoot.unmount();
  })()`);
  console.log('Progressive index, out-of-order opens, close, receipt validation and conflict retention passed.');
  clearTimeout(deadline);app.exit(0);

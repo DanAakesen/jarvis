@@ -1,6 +1,7 @@
 import { isProactiveBriefingTimes, isProactiveDigestTimes, isReminderCancelRequest, isSourcePriority, normalizePrioritizedXWatches, normalizeXWatches, proactiveDailyLimitBounds, xDailyPostCapBounds } from "@jarvis/contracts";
 import {vaultImageTarget} from "../shared/markdown-links.mjs";
 import { pathId, tokenOf, validCeilingSave, validFeedback } from "../shared/home-briefing-wire.mjs";
+import { groceryChangeBody } from "../shared/groceries.mjs";
 // Renderer callers name a domain action. Paths, HTTP verbs and auth headers belong to main.
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const simpleReads = new Map([
@@ -131,6 +132,17 @@ export function workspaceRequest(operation, input={}) {
     case "homeBriefingSettings":
       if (!validCeilingSave(input)) throw new Error("Invalid Home budget.");
       return { method: "PATCH", path: "/home/briefing/settings", body: { expectedRevision: input.expectedRevision, monthlyCeilingDkk: input.monthlyCeilingDkk } };
+    case "groceries":
+      if (Object.keys(input).length) throw new Error("Reading groceries takes no parameters.");
+      return { method: "GET", path: "/groceries" };
+    case "groceryRefresh":
+      if (Object.keys(input).join() !== "linkId" || typeof input.linkId !== "string" || !uuid.test(input.linkId)) throw new Error("Invalid grocery list.");
+      return { method: "POST", path: "/groceries/refresh", body: { linkId: input.linkId } };
+    case "groceryChange": {
+      const body = groceryChangeBody(input);
+      if (!body) throw new Error("Invalid grocery change.");
+      return { method: "POST", path: "/groceries/changes", body };
+    }
     case "dismissActivity": return {method:"POST",path:"/now/activity/"+factoryId(input.id)+"/dismiss"};
     case "resolveConfirmation": {
       if(!/^[A-Za-z0-9_-]{43}$/.test(input.id)||!["approve","reject"].includes(input.decision))throw Error("Invalid decision.");

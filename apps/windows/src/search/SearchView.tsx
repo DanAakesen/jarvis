@@ -1,7 +1,7 @@
 import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Loading } from "../design/Loading";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, CheckCircle, FileText, MagnifyingGlass, Minus, NotePencil, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
+import { Book, Check, CheckCircle, FileText, MagnifyingGlass, Minus, PencilSimple, Plus, WarningCircle, X } from "@phosphor-icons/react";
 import { GraphCloud, type GraphCloudHandle } from "./GraphCloud";
 import type { CloudData } from "./graph-cloud";
 import { previewGraph, validGraph, type Graph } from "../chat/DesktopGraph";
@@ -218,7 +218,7 @@ export function SearchView({ onDetail, pane, library, reduced, account, navigate
           onPick={id => { if (id) setSelected(id); }} />}
         {!cloud && <div className="jv-brain__state">{read.error ? <div className="jv-empty"><WarningCircle className="is-critical" aria-hidden="true" /><strong>The vault could not be loaded</strong><span>{read.error}</span>
           <button type="button" className="jv-btn jv-btn--sm" onClick={read.refresh}>Retry</button></div> : <Loading shape="graph" />}</div>}
-        {cloud && !cloud.data.nodes.length && <div className="jv-brain__state"><div className="jv-empty"><NotePencil aria-hidden="true" /><strong>The vault is empty</strong><span>Notes and their tasks appear here once there are some.</span></div></div>}
+        {cloud && !cloud.data.nodes.length && <div className="jv-brain__state"><div className="jv-empty"><Book aria-hidden="true" /><strong>The vault is empty</strong><span>Notes and their tasks appear here once there are some.</span></div></div>}
         {cloud && cloud.data.nodes.length > 0 && <span className="jv-row jv-graph__zoom">
           <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Zoom out" title="Zoom out" onClick={() => canvas.current?.zoomBy(1 / 1.4)}><Minus size={14} aria-hidden="true" /></button>
           <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Zoom in" title="Zoom in" onClick={() => canvas.current?.zoomBy(1.4)}><Plus size={14} aria-hidden="true" /></button>
@@ -230,7 +230,7 @@ export function SearchView({ onDetail, pane, library, reduced, account, navigate
             {text && <button type="button" className="jv-icon-btn jv-icon-btn--sm" aria-label="Clear search" onClick={() => setText("")}><X size={14} aria-hidden="true" /></button>}
           </label>
           <div className="jv-brain__chips">
-            <button type="button" className="jv-chip" aria-pressed={showNotes} onClick={() => setShowNotes(!showNotes)}><FileText aria-hidden="true" />Notes{query && showNotes && !pending ? <em>{noteHits}</em> : null}</button>
+            <button type="button" className="jv-chip" aria-pressed={showNotes} onClick={() => setShowNotes(!showNotes)}><Book aria-hidden="true" />Notes{query && showNotes && !pending ? <em>{noteHits}</em> : null}</button>
             <button type="button" className="jv-chip" aria-pressed={showTasks} onClick={() => setShowTasks(!showTasks)}><CheckCircle aria-hidden="true" />Tasks{query && showTasks ? <em>{taskHits}</em> : null}</button>
           </div>
         </div>

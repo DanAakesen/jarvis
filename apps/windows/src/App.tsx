@@ -19,7 +19,7 @@ import {
   useTransform,
 } from "motion/react";
 import {
-  NoteBlank,
+  Book,
   CheckCircle,
   ChatCircle,
   X,
@@ -55,6 +55,7 @@ import { useExitGuard } from "./ui/useExitGuard";
 import { rememberWindow, windowMemory } from "./ui/window-memory";
 import { suggestionDeadline } from "./ui/proactive-data";
 import { localDate, useLibrary } from "./library/useLibrary";
+import { useGroceries } from "./library/useGroceries";
 import "./design/tokens.css";
 import "./design/components.css";
 import "./design/polish.css";
@@ -89,7 +90,7 @@ const displayModes = [
 ];
 const sections = [
   { id: "chat" as const, label: "Chat", Icon: ChatCircle },
-  { id: "notes" as const, label: "Notes", Icon: NoteBlank },
+  { id: "notes" as const, label: "Notes", Icon: Book },
   { id: "tasks" as const, label: "Tasks", Icon: CheckCircle },
 ];
 // The top bar of the open widget and the mini bar are this high. The widget's box keeps the 64 px slot the window
@@ -135,12 +136,14 @@ export function App() {
   const appearance = useAppearance();
   useTheme(appearance.profile);
   const library = useLibrary(appearance.account?.name ?? null);
+  const groceries = useGroceries(appearance.account?.name ?? null);
   const chat = usePreviewChat(library.tasks.items,appearance.account?.name ?? null);
   useExitGuard(() => {
     const count = (n: number, one: string) => n + " " + one + (n === 1 ? "" : "s");
     // Unsaved note and task edits are kept on this PC and come back under Unsaved changes, so they only count while that copy is not written yet.
     const kept = library.editsKept(), notes = kept ? 0 : library.notes.edits.size, tasks = kept ? 0 : library.tasks.edits.size, files = chat.attachments.items.length;
     return [library.saving && "A change that is still being saved", notes > 0 && count(notes, "note") + " with changes not kept yet",
+      groceries.snapshot().unkept && groceries.unsent() > 0 && count(groceries.unsent(), "grocery change") + " not kept yet",
       tasks > 0 && count(tasks, "task") + " with changes not kept yet", files > 0 && count(files, "attachment") + " in Chat that " + (files === 1 ? "is" : "are") + " not sent"].filter(Boolean).join("\n");
   });
   const [fullApp, setFullApp] = useState(false);
@@ -708,6 +711,7 @@ export function App() {
         <TasksView
           full={full}
           library={library}
+          groceries={groceries}
           showSource={(id) => {
             library.openSource(id);
             select("notes");
@@ -911,7 +915,7 @@ export function App() {
                   )}
                   {!panelOpen && <>
                     <u aria-hidden="true" />
-                    <button type="button" className="jv-icon-btn" aria-label="Notes" title="Notes" onClick={() => select("notes")}><NoteBlank size={17} aria-hidden="true" /></button>
+                    <button type="button" className="jv-icon-btn" aria-label="Notes" title="Notes" onClick={() => select("notes")}><Book size={17} aria-hidden="true" /></button>
                     <button type="button" className={"jv-icon-btn" + (dueToday ? " is-n" : "")} aria-label="Tasks" title={dueToday ? "Tasks · " + dueToday + " due today" : "Tasks"} onClick={() => select("tasks")}><CheckCircle size={17} aria-hidden="true" /></button>
                   </>}
                   <button
@@ -1091,6 +1095,7 @@ export function App() {
             appearance={appearance}
             chat={chat}
             library={library}
+            groceries={groceries}
             section={section}
             desktopPage={desktopPage}
             openDestination={openDestination}

@@ -210,6 +210,17 @@ test("verified goals survive late reads and offline visits",async t=>{
         });
       }
     }
+    await t.test("a fresh task read is never answered from the offline copy and still refreshes it",async()=>{
+      const list=text=>({items:[{id:"T",text}]});
+      ipc.online=true;
+      globalThis.fetch=async()=>Response.json(list("before"));
+      await workspace("tasks",{state:"all"});
+      globalThis.fetch=async()=>Response.json(list("after"));
+      assert.deepEqual(await workspace("tasks",{state:"all",fresh:true}),list("after"));
+      ipc.online=false;
+      await assert.rejects(workspace("tasks",{state:"all",fresh:true}),/could not reach/);
+      assert.deepEqual(await workspace("tasks",{state:"all"}),list("after"));
+    });
   }finally{
     globalThis.fetch=realFetch;
     hook.deregister();

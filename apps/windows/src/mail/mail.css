@@ -112,6 +112,8 @@
 .jv-mail-letter { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; padding: var(--space-4) var(--space-4) var(--space-4) var(--mail-gutter); outline: 0; }
 .jv-mail-letter:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
 .jv-mail-letter > .jv-mail-msg { flex: none; width: 100%; max-width: 680px; }
+/* A sender's page is often 600 to 800 wide: it gets the room to keep its own desktop layout. */
+.jv-mail-letter > .jv-mail-msg:has(.jv-mail-frame) { max-width: 860px; }
 .jv-mail-letter > .jv-mail-note { margin-bottom: var(--space-3); }
 .jv-mail-acts, .jv-mail-inline .jv-mail-footer { box-sizing: border-box; flex: none; position: relative; display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); height: var(--mail-foot); border-top: 1px solid var(--line); }
 .jv-mail-acts { padding: 0 var(--space-3) 0 var(--mail-gutter); }
@@ -168,6 +170,10 @@
 .jv-mail-body img { max-width: 100%; height: auto; }
 .jv-mail-body blockquote { margin: var(--space-2) 0; padding-left: var(--space-3); color: var(--ink-muted); }
 .jv-mail-body table { max-width: 100%; border-collapse: collapse; }
+/* The sender's own page on white paper in every theme, so its colours read as written. It is measured before it replaces the plain view. */
+.jv-mail-view { position: relative; min-width: 0; }
+.jv-mail-frame { display: block; width: 100%; height: 0; border: 0; border-radius: var(--radius-control); background: #fff; color-scheme: light; }
+.jv-mail-frame.is-loading { position: absolute; top: 0; left: 0; visibility: hidden; }
 .jv-mail-note { margin: 0; color: var(--ink-muted); font-size: 12px; }
 .jv-mail-files { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .jv-mail-file { display: inline-flex; align-items: center; gap: var(--space-2); max-width: 100%; padding: 0 var(--space-2); height: 30px; border: 0; border-radius: var(--radius-control); background: var(--fill-control); color: var(--ink); font: inherit; font-size: 12px; cursor: pointer; }

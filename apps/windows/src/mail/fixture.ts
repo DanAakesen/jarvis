@@ -35,7 +35,9 @@ export function createFixture(options: FixtureOptions = {}) {
   let counter = 0;
   const next = (p: string) => p + String(++counter);
   const iso = (ms: number) => new Date(ms).toISOString();
-  const state = { threads: new Map<string, Thr>(), drafts: new Map<string, Dr>(), uploads: new Map<string, Att>(), sends: new Map<string, Send>(), idem: new Map<string, { hash: string; reply: Reply }>(), log: [] as { n: number; id: string; gone?: boolean }[], labels: new Map<string, { id: string; name: string; revision: number }>() };
+  const state = { threads: new Map<string, Thr>(), drafts: new Map<string, Dr>(), uploads: new Map<string, Att>(), sends: new Map<string, Send>(), idem: new Map<string, { hash: string; reply: Reply }>(), log: [] as { n: number; id: string; gone?: boolean }[], labels: new Map<string, { id: string; name: string; revision: number }>(),
+    /** Drafts saved in the provider's own app: draft message id → draft id. */
+    provider: new Map<string, string>() };
   const listeners = new Set<(event: SendEvent) => void>();
   const controls = {
     latency: options.latency ?? 0,
@@ -86,6 +88,8 @@ export function createFixture(options: FixtureOptions = {}) {
     dropEvents: false,
     duplicateEvents: false,
     calls: [] as { operation: string; account?: string; path?: string }[],
+    /** Formatted views by message id, or null for one without HTML. A message not listed answers like a service without the route. */
+    presentations: new Map<string, string | null>(),
     /** Reply suggestions: false answers like a server that does not offer them; `text` is what comes back (default: made from the message); `asked` records each request. */
     suggestions: true,
     suggestText: null as string | null,
@@ -97,15 +101,21 @@ export function createFixture(options: FixtureOptions = {}) {
     forgetSource: (draftId: string) => { const d = state.drafts.get(draftId); if (d) { d.mode = "compose"; delete d.threadId; delete d.messageId; } },
   };
 
-  // `unreadAt` names the messages that are unread; without it an unread conversation has every message unread.
-  const seed = (id: string, spec: { subject: string; hours: number; labels?: string[]; unread?: boolean; unreadAt?: number[]; starred?: boolean; important?: boolean; suggest?: "needs_reply" | "waiting"; msgs: { from: Addr; to?: Addr[]; cc?: Addr[]; text: string; html?: string; att?: Att[]; hours?: number }[] }) => {
+  // `unreadAt` names the messages that are unread; without it an unread conversation has every message unread. A message may name its own folder labels.
+  const seed = (id: string, spec: { subject: string; hours: number; labels?: string[]; unread?: boolean; unreadAt?: number[]; starred?: boolean; important?: boolean; suggest?: "needs_reply" | "waiting"; msgs: { from: Addr; to?: Addr[]; cc?: Addr[]; text: string; html?: string; att?: Att[]; hours?: number; labels?: string[] }[] }) => {
     const base = now() - spec.hours * HOUR;
-    const labelIds = new Set(spec.labels ?? ["INBOX"]);
     const messages = spec.msgs.map((m, i): Msg => ({
       messageId: id + "m" + (i + 1), revision: "r" + ++counter, from: m.from, to: m.to ?? [people.owner], cc: m.cc ?? [], replyTo: [], at: iso(base + (m.hours ?? i) * HOUR / 4), subject: spec.subject,
-      text: m.text, html: m.html, attachments: m.att ?? [], labelIds: [...labelIds, ...((spec.unreadAt ? spec.unreadAt.includes(i) : spec.unread) ? ["UNREAD"] : [])],
+      text: m.text, html: m.html, attachments: m.att ?? [], labelIds: [...(m.labels ?? spec.labels ?? ["INBOX"]), ...(spec.starred ? ["STARRED"] : []), ...((spec.unreadAt ? spec.unreadAt.includes(i) : spec.unread) ? ["UNREAD"] : [])],
     }));
+    const labelIds = new Set(messages.flatMap(m => m.labelIds.filter(l => l !== "UNREAD")));
     state.threads.set(id, { threadId: id, revision: ++counter, labelIds, unread: messages.some(m => m.labelIds.includes("UNREAD")), starred: spec.starred ?? false, important: spec.important ?? false, suggest: spec.suggest, messages });
+  };
+  // Gmail labels live on messages; a conversation change applies to every one of them.
+  const relabel = (t: Thr, add: string[] = [], drop: string[] = []) => {
+    for (const l of drop) t.labelIds.delete(l);
+    for (const l of add) t.labelIds.add(l);
+    for (const m of t.messages) m.labelIds = [...m.labelIds.filter(l => !drop.includes(l)), ...add.filter(l => !m.labelIds.includes(l))];
   };
   const lines = (...l: string[]) => l.join("\n");
   const pdf: Att = { id: "att-plan", name: "Visit plan.pdf", mimeType: "application/pdf", size: 182_000 };
@@ -134,8 +144,8 @@ export function createFixture(options: FixtureOptions = {}) {
     seed("t25", { subject: "Notes sent to Anna", hours: 14, labels: ["SENT"], msgs: [{ from: people.owner, to: [people.anna], text: "Here are my notes." }] });
     state.labels.set("L-home", { id: "L-home", name: "Home", revision: ++counter });
     state.labels.set("L-work", { id: "L-work", name: "Work", revision: ++counter });
-    state.threads.get("t07")!.labelIds.add("L-home");
-    state.threads.get("t02")!.labelIds.add("L-work");
+    relabel(state.threads.get("t07")!, ["L-home"]);
+    relabel(state.threads.get("t02")!, ["L-work"]);
   } else {
     // Another account holds a different, smaller set, so that a leak between accounts is visible.
     for (let i = 1; i <= 3; i++) seed("x" + i, { subject: "[" + accountId + "] Other account message " + i, hours: i, unread: true, msgs: [{ from: a("friend@other.example.test", "Other Friend"), text: "This belongs to " + accountId + "." }] });
@@ -154,7 +164,26 @@ export function createFixture(options: FixtureOptions = {}) {
   const has = (t: Thr, l: string) => t.labelIds.has(l);
   const newest = (t: Thr) => t.messages[t.messages.length - 1];
   const out = (t: Thr) => has(t, "TRASH") || has(t, "SPAM");
+  // A list row is scoped to its folder: the conversation is there when a message is, and unread is about those messages.
+  const messageIn = (labels: string[], folder: string, labelId?: string) => {
+    const h = (l: string) => labels.includes(l), gone = h("TRASH") || h("SPAM");
+    switch (folder) {
+      case "inbox": return h("INBOX") && !gone;
+      case "sent": return h("SENT") && !h("TRASH");
+      case "archive": return !h("INBOX") && !h("SENT") && !h("DRAFT") && !gone;
+      case "spam": return h("SPAM");
+      case "trash": return h("TRASH");
+      case "label": return !!labelId && h(labelId) && !gone;
+      default: return !gone;
+    }
+  };
+  // The service's rule: a row is unread only for an unread message of its folder.
+  const unreadHere = (t: Thr, folder: string, labelId?: string) => {
+    const own = folder === "label" ? labelId : ({ inbox: "INBOX", needs_reply: "INBOX", starred: "STARRED", sent: "SENT", drafts: "DRAFT", spam: "SPAM", trash: "TRASH" } as Record<string, string>)[folder];
+    return t.messages.some(({ labelIds: l }) => l.includes("UNREAD") && (!own || l.includes(own)) && (folder !== "archive" || !["INBOX", "SENT", "DRAFT"].some(x => l.includes(x))) && (own === "TRASH" || (!l.includes("TRASH") && (own === "SPAM" || !l.includes("SPAM")))));
+  };
   const inFolder = (t: Thr, folder: string, labelId?: string) => {
+    if (t.messages.length && ["inbox", "sent", "archive", "spam", "trash", "label"].includes(folder)) return t.messages.some(m => messageIn(m.labelIds, folder, labelId));
     switch (folder) {
       case "inbox": return has(t, "INBOX") && !out(t);
       case "starred": return t.starred && !out(t);
@@ -170,13 +199,16 @@ export function createFixture(options: FixtureOptions = {}) {
     }
   };
   const rev = (t: Thr) => "t" + t.revision;
-  const row = (t: Thr) => {
-    const m = newest(t);
-    return { threadId: t.threadId, messageId: m.messageId, revision: rev(t), subject: m.subject, snippet: m.text.replace(/\s+/g, " ").slice(0, 120), from: m.from, at: m.at, labelIds: [...t.labelIds, ...(t.unread ? ["UNREAD"] : [])], unread: t.unread, starred: t.starred, important: t.important, hasAttachments: t.messages.some(x => x.attachments.length > 0), count: t.messages.length, ...(t.draftId ? { draftId: t.draftId } : {}) };
+  const row = (t: Thr, folder?: string, labelId?: string) => {
+    // As the service lists a provider draft: under its conversation's id, describing only the draft message.
+    const draft = folder === "drafts" ? t.messages.find(m => state.provider.has(m.messageId)) : undefined;
+    if (draft) return { threadId: t.threadId, messageId: draft.messageId, revision: rev(t) + "-" + draft.messageId, subject: draft.subject, snippet: draft.text.replace(/\s+/g, " ").slice(0, 120), from: draft.from, at: draft.at, labelIds: [...draft.labelIds], unread: false, starred: false, important: false, hasAttachments: draft.attachments.length > 0, count: 1, draftId: state.provider.get(draft.messageId)! };
+    const m = newest(t), unread = folder ? unreadHere(t, folder, labelId) : t.unread;
+    return { threadId: t.threadId, messageId: m.messageId, revision: rev(t), subject: m.subject, snippet: m.text.replace(/\s+/g, " ").slice(0, 120), from: m.from, at: m.at, labelIds: [...t.labelIds, ...(unread ? ["UNREAD"] : [])], unread, starred: t.starred, important: t.important, hasAttachments: t.messages.some(x => x.attachments.length > 0), count: t.messages.length, ...(t.draftId ? { draftId: t.draftId } : {}) };
   };
 
   // A small Gmail-style search: words, "quoted phrases", -negation, from:, to:, subject:, is:, has:attachment, label:, in:anywhere.
-  const matches = (t: Thr, q: string) => {
+  const matches = (t: Thr, q: string, unread = t.unread) => {
     const terms = q.match(/-?(?:\w+:)?(?:"[^"]*"|\S+)/g) ?? [];
     const hay = t.messages.map(m => [m.subject, m.text, fromText(m), ...m.to.map(x => x.email)].join(" ")).join(" ").toLowerCase();
     return terms.every(raw => {
@@ -188,7 +220,7 @@ export function createFixture(options: FixtureOptions = {}) {
       else if (op === "from") hit = t.messages.some(m => fromText(m).toLowerCase().includes(val));
       else if (op === "to") hit = t.messages.some(m => m.to.some(x => (x.email + (x.name ?? "")).toLowerCase().includes(val)));
       else if (op === "subject") hit = newest(t).subject.toLowerCase().includes(val);
-      else if (op === "is") hit = val === "unread" ? t.unread : val === "starred" ? t.starred : val === "important" ? t.important : false;
+      else if (op === "is") hit = val === "unread" ? unread : val === "starred" ? t.starred : val === "important" ? t.important : false;
       else if (op === "has") hit = val === "attachment" && t.messages.some(m => m.attachments.length > 0);
       else if (op === "label") hit = [...t.labelIds].some(l => (state.labels.get(l)?.name ?? l).toLowerCase() === val);
       else if (op === "in") hit = true;
@@ -196,22 +228,33 @@ export function createFixture(options: FixtureOptions = {}) {
       return neg ? !hit : hit;
     });
   };
-  const paged = (items: Thr[], q: { cursor?: string; limit?: number }): Reply => {
+  const paged = (items: Thr[], q: { cursor?: string; limit?: number }, folder?: string, labelId?: string): Reply => {
     const sorted = [...items].sort((x, y) => +new Date(newest(y).at) - +new Date(newest(x).at));
     const start = q.cursor ? Number(q.cursor.slice(1)) || 0 : 0, size = q.limit ?? 30;
-    return { status: 200, body: { items: sorted.slice(start, start + size).map(row), nextCursor: start + size < sorted.length ? "c" + (start + size) : null, syncCursor: cursorNow(), stale: controls.stale, fetchedAt: iso(now()) } };
+    return { status: 200, body: { items: sorted.slice(start, start + size).map(t => row(t, folder, labelId)), nextCursor: start + size < sorted.length ? "c" + (start + size) : null, syncCursor: cursorNow(), stale: controls.stale, fetchedAt: iso(now()) } };
   };
   const problem = (status: number, error: string, message: string, extra: Body = {}): Reply => ({ status, body: { error, message, ...extra } });
-  const unreadIn = (labelId: string) => [...state.threads.values()].filter(t => t.unread && !out(t) && has(t, labelId)).length;
+  const unreadIn = (labelId: string) => [...state.threads.values()].flatMap(t => t.messages).filter(m => m.labelIds.includes("UNREAD") && m.labelIds.includes(labelId) && (labelId === "TRASH" || labelId === "SPAM" || !m.labelIds.includes("TRASH") && !m.labelIds.includes("SPAM"))).length;
 
   const attachmentOf = (messageId: string, attId: string) => [...state.threads.values()].flatMap(t => t.messages).find(m => m.messageId === messageId)?.attachments.find(x => x.id === attId);
   const labelList = () => {
-    const system = [["INBOX", "Inbox"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
+    const system = [["INBOX", "Inbox"], ["STARRED", "Starred"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
     return [...system, ...[...state.labels.values()].map(l => ({ id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision }))];
+  };
+  // The mirror's folder query works on the conversation's labels, every message's together; Archive is per message, and a binned sibling hides neither an Inbox nor a Waiting conversation.
+  const mirrorHolds = (t: Thr, folder: string, labelId?: string) => {
+    const h = (l: string) => has(t, l) || t.messages.some(m => m.labelIds.includes(l)), gone = h("TRASH") || h("SPAM");
+    switch (folder) {
+      case "inbox": return h("INBOX");
+      case "sent": return h("SENT") && !gone;
+      case "label": return !!labelId && h(labelId) && !gone;
+      case "waiting": return t.suggest === "waiting";
+      default: return inFolder(t, folder, labelId);
+    }
   };
   const select = (q: Record<string, string>) => {
     const anywhere = !!q.q && /\bin:anywhere\b/.test(q.q);
-    return [...state.threads.values()].filter(t => inFolder(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q))));
+    return [...state.threads.values()].filter(t => mirrorHolds(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q, unreadHere(t, q.folder ?? "inbox", q.labelId)))));
   };
 
   // The Mail mirror (`/mail/sync/*`): the same mailbox read from the service's own copy, with its own cursors, completeness and body states.
@@ -267,17 +310,26 @@ export function createFixture(options: FixtureOptions = {}) {
       return { status: 200, body: { accountId, phase: controls.phase, recentReady: true, historyComplete: controls.historyComplete, counts: { threads: all.length, messages: msgs.length, bodiesPending: msgs.filter(m => controls.pendingBodies.has(m.messageId)).length, bodiesUnavailable: msgs.filter(m => m.contentGap && m.contentGap.status !== "alternative").length, files: msgs.reduce((n, m) => n + m.attachments.length, 0) }, syncCursor: mirrorCursor(), lastSyncedAt: iso(now()), nextAttemptAt: null, notifications: { state: "watching", expiresAt: iso(now() + 24 * HOUR) }, error: null } };
     }
     if (what === "threads" && !tid) {
-      const at = q.cursor ? /^(c\d+)_(m(\d+)x\d+)$/.exec(q.cursor) : null;
-      if (q.cursor && (!at || Number(at[3]) !== generation)) return problem(409, "stale_cursor", "stale cursor");
+      // As the service: a mirrored Drafts page cursor belongs to the exact drafts listed, so a draft saved again or discarded refuses it.
+      let listed = "";
+      if (q.folder === "drafts" && !q.q?.trim()) {
+        let h = 0;
+        for (const ch of [...state.drafts.values()].map(d => d.draftId + " " + d.gmailId).join("\n")) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+        listed = "_d" + h.toString(36);
+      }
+      const at = q.cursor ? /^(c\d+)_(m(\d+)x\d+)(_d\w+)?$/.exec(q.cursor) : null;
+      if (q.cursor && (!at || Number(at[3]) !== generation || (at[4] ?? "") !== listed)) return problem(409, "stale_cursor", "stale cursor");
       const limit = q.limit ? Number(q.limit) : 30;
       if (!(limit >= 1 && limit <= 100)) return problem(400, "limit", "Too many rows asked for.");
-      const out2 = page(paged(select(q), { cursor: at?.[1], limit }), !!q.q, at?.[2], (q.q ?? "").replace(/\bin:anywhere\b/g, ""));
+      const out2 = page(paged(select(q), { cursor: at?.[1], limit }, q.folder ?? "inbox", q.labelId), !!q.q, at?.[2], (q.q ?? "").replace(/\bin:anywhere\b/g, ""));
+      const next = (out2.body as Body).nextCursor;
+      if (next) (out2.body as Body).nextCursor = next + listed;
       if (bad("mailSyncThreads")) (out2.body as Body).extra = true;
       return out2;
     }
     if (what === "home") {
       const f = q.filter ?? q.folder ?? "needs_reply";
-      return page(paged([...state.threads.values()].filter(t => inFolder(t, f)), { limit: q.limit ? Number(q.limit) : 30 }), false);
+      return page(paged([...state.threads.values()].filter(t => inFolder(t, f)), { limit: q.limit ? Number(q.limit) : 30 }, f === "all" || f === "unread" ? "inbox" : f), false);
     }
     if (what === "labels") return { status: 200, body: { labels: labelList(), fetchedAt: iso(now()) } };
     if (what === "changes") {
@@ -335,6 +387,17 @@ export function createFixture(options: FixtureOptions = {}) {
     mailSelection: { accountId, threadId: d.threadId ?? d.row ?? "", messageId: d.gmailId, revision: "g" + d.messageRev },
   });
   const rowFor = (d: Dr) => {
+    // A draft made in the provider's app is replaced where it is, as Gmail does.
+    const home = [...state.threads.values()].find(x => x.messages.some(m => m.messageId === d.gmailId));
+    if (home && state.provider.delete(d.gmailId)) {
+      const old = d.gmailId;
+      d.gmailId = next("gm");
+      d.messageRev = ++counter;
+      home.messages = home.messages.map(m => m.messageId === old ? { ...m, messageId: d.gmailId, revision: "g" + d.messageRev, to: d.to, cc: d.cc, subject: d.subject, text: d.text, html: d.html, attachments: d.attachments } : m);
+      state.provider.set(d.gmailId, d.draftId);
+      bump(home);
+      return;
+    }
     let t = d.row ? state.threads.get(d.row) : undefined;
     if (!t) {
       d.row = "dr-" + d.draftId;
@@ -397,7 +460,7 @@ export function createFixture(options: FixtureOptions = {}) {
     const body = (route.body ?? {}) as Body;
     const [pure, search = ""] = path.split("?");
     const q = Object.fromEntries(new URLSearchParams(search));
-    const [res, id, sub, extra] = pure.split("/").filter(Boolean).slice(1);
+    const [res, rawId, sub, extra] = pure.split("/").filter(Boolean).slice(1), id = rawId && decodeURIComponent(rawId);
     const key = headers["Idempotency-Key"];
     const match = headers["If-Match"]?.replace(/^"|"$/g, "");
     if (pure === "/mail/status") return { status: 200, body: { accountId: controls.state === "not_connected" ? null : accountId, state: controls.state, capabilities: { read: true, modify: true, labels: true, drafts: true, send: true, attachments: true, assist: controls.assist }, undoSeconds: controls.undoSeconds, syncCursor: cursorNow() } };
@@ -413,6 +476,11 @@ export function createFixture(options: FixtureOptions = {}) {
       if (reply.status < 500) state.idem.set(key, { hash, reply });
       return reply;
     };
+    const shownMessage = /^\/mail\/messages\/([\w-]+)\/presentation$/.exec(pure);
+    if (shownMessage && method === "GET") {
+      const messageId = shownMessage[1]!, html = controls.presentations.get(messageId);
+      return html === undefined ? problem(404, "missing", "Not found.") : { status: 200, body: { messageId, threadId: q.threadId, html } };
+    }
     if (pure === "/mail/reply-suggestion" && method === "POST") {
       if (!controls.suggestions) return problem(404, "not_found", "Not found.");
       return run(() => {
@@ -427,10 +495,7 @@ export function createFixture(options: FixtureOptions = {}) {
       });
     }
     if (res === "labels") {
-      if (!id && method === "GET") {
-        const system = [["INBOX", "Inbox"], ["SENT", "Sent"], ["DRAFT", "Drafts"], ["SPAM", "Spam"], ["TRASH", "Trash"]].map(([i, name]) => ({ id: i, name, type: "system", unread: i === "DRAFT" || i === "SENT" ? null : unreadIn(i), revision: "l0" }));
-        return { status: 200, body: { labels: [...system, ...[...state.labels.values()].map(l => ({ id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision }))] } };
-      }
+      if (!id && method === "GET") return { status: 200, body: { labels: labelList() } };
       return run(() => {
         if (method === "POST") {
           const name = String(body.name).trim();
@@ -444,20 +509,21 @@ export function createFixture(options: FixtureOptions = {}) {
         if (match !== "l" + l.revision) return problem(409, "stale", "That label changed.");
         if (method === "PATCH") { l.name = String(body.name).trim(); l.revision = ++counter; return { status: 200, body: { id: l.id, name: l.name, type: "user", unread: unreadIn(l.id), revision: "l" + l.revision } }; }
         state.labels.delete(id);
-        for (const t of state.threads.values()) if (t.labelIds.delete(id)) bump(t);
+        for (const t of state.threads.values()) if (t.labelIds.has(id)) { relabel(t, [], [id]); bump(t); }
         return { status: 200, body: { id, deleted: true } };
       });
     }
     if (res === "threads" && !id) {
       if (q.cursor && !/^c\d+$/.test(q.cursor)) return problem(400, "cursor", "That page is no longer valid.");
       const anywhere = !!q.q && /\bin:anywhere\b/.test(q.q);
-      const items = [...state.threads.values()].filter(t => inFolder(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q))));
-      return paged(items, { cursor: q.cursor, limit: q.limit ? Number(q.limit) : 30 });
+      const items = [...state.threads.values()].filter(t => inFolder(t, q.folder ?? "inbox", q.labelId) && (!q.q || ((q.folder === "trash" || q.folder === "spam" || anywhere || !out(t)) && matches(t, q.q, unreadHere(t, q.folder ?? "inbox", q.labelId)))));
+      return paged(items, { cursor: q.cursor, limit: q.limit ? Number(q.limit) : 30 }, q.folder ?? "inbox", q.labelId);
     }
     if (res === "home") {
       const f = q.filter ?? "needs_reply";
-      const inbox = (t: Thr) => has(t, "INBOX") && !out(t);
-      return paged([...state.threads.values()].filter(t => f === "all" ? inbox(t) : f === "unread" ? t.unread && inbox(t) : inFolder(t, f)), { limit: q.limit ? Number(q.limit) : 30 });
+      const inbox = (t: Thr) => inFolder(t, "inbox");
+      const folder = f === "all" || f === "unread" ? "inbox" : f;
+      return paged([...state.threads.values()].filter(t => f === "all" ? inbox(t) : f === "unread" ? inbox(t) && unreadHere(t, "inbox") : inFolder(t, f)), { limit: q.limit ? Number(q.limit) : 30 }, folder);
     }
     if (res === "threads") {
       const t = state.threads.get(id);
@@ -497,18 +563,18 @@ export function createFixture(options: FixtureOptions = {}) {
       switch (body.action) {
         case "read": unread(false); break;
         case "unread": unread(true); break;
-        case "star": t.starred = true; break;
-        case "unstar": t.starred = false; break;
+        case "star": t.starred = true; relabel(t, ["STARRED"]); break;
+        case "unstar": t.starred = false; relabel(t, [], ["STARRED"]); break;
         case "important": t.important = true; break;
         case "unimportant": t.important = false; break;
-        case "archive": t.labelIds.delete("INBOX"); break;
-        case "inbox": t.labelIds.add("INBOX"); break;
-        case "spam": t.labelIds.add("SPAM"); t.labelIds.delete("INBOX"); break;
-        case "unspam": t.labelIds.delete("SPAM"); t.labelIds.add("INBOX"); break;
-        case "trash": t.labelIds.add("TRASH"); break;
-        case "restore": t.labelIds.delete("TRASH"); t.labelIds.delete("SPAM"); if (!has(t, "SENT") && !has(t, "DRAFT")) t.labelIds.add("INBOX"); break;
-        case "add_label": if (labelId && state.labels.has(labelId)) t.labelIds.add(labelId); break;
-        case "remove_label": if (labelId) t.labelIds.delete(labelId); break;
+        case "archive": relabel(t, [], ["INBOX"]); break;
+        case "inbox": relabel(t, ["INBOX"]); break;
+        case "spam": relabel(t, ["SPAM"], ["INBOX"]); break;
+        case "unspam": relabel(t, ["INBOX"], ["SPAM"]); break;
+        case "trash": relabel(t, ["TRASH"], ["INBOX"]); break;
+        case "restore": relabel(t, has(t, "SENT") || has(t, "DRAFT") ? [] : ["INBOX"], ["TRASH", "SPAM"]); break;
+        case "add_label": if (labelId && state.labels.has(labelId)) relabel(t, [labelId]); break;
+        case "remove_label": if (labelId) relabel(t, [], [labelId]); break;
       }
       if (before === snapshot()) return { ...base, status: "unchanged", revision: item.expectedRevision };
       bump(t);
@@ -637,6 +703,30 @@ export function createFixture(options: FixtureOptions = {}) {
       state.threads.set(id, made);
       bump(made);
       return made;
+    },
+    /** A draft saved in the provider's own app, inside conversation `threadId` or, for a new one, in a conversation of its own. */
+    providerDraft(draftId: string, threadId: string, spec: { subject: string; text: string }) {
+      let t = state.threads.get(threadId);
+      const d: Dr = { draftId, revision: ++counter, messageRev: ++counter, gmailId: next("gm"), mode: t ? "reply" : "compose", ...(t ? { threadId, messageId: newest(t).messageId } : {}), to: [people.anna], cc: [], bcc: [], subject: spec.subject, text: spec.text, attachments: [] };
+      // A new message sits in a conversation of its own, which the draft names as Gmail's would.
+      if (!t) { d.row = threadId; t = { threadId, revision: 0, labelIds: new Set(), unread: false, starred: false, important: false, messages: [] }; state.threads.set(threadId, t); }
+      t.messages.push({ messageId: d.gmailId, revision: "g" + d.messageRev, from: people.owner, to: d.to, cc: [], replyTo: [], at: iso(now()), subject: spec.subject, text: spec.text, attachments: [], labelIds: ["DRAFT"] });
+      t.labelIds.add("DRAFT");
+      state.drafts.set(draftId, d);
+      state.provider.set(d.gmailId, draftId);
+      bump(t);
+    },
+    /** The provider's app discards it: the draft message goes, and the conversation with it when nothing else is left. */
+    providerDiscard(draftId: string) {
+      const d = state.drafts.get(draftId);
+      const t = d && [...state.threads.values()].find(x => x.messages.some(m => m.messageId === d.gmailId));
+      if (!d || !t) throw new Error("no draft");
+      t.messages = t.messages.filter(m => m.messageId !== d.gmailId);
+      state.drafts.delete(draftId);
+      state.provider.delete(d.gmailId);
+      if (!t.messages.length) { state.threads.delete(t.threadId); state.log.push({ n: logNext(), id: t.threadId, gone: true }); return; }
+      if (!t.messages.some(m => m.labelIds.includes("DRAFT"))) t.labelIds.delete("DRAFT");
+      bump(t);
     },
     /** Something changes a draft behind the editor's back. */
     touchDraft(draftId: string, patch: { subject?: string; text?: string }) {

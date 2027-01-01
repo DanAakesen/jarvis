@@ -13,6 +13,9 @@ export const mailDownloadLimit = 30 * 1024 * 1024;
 
 const bad = what => { throw new Error("Invalid Mail " + what + "."); };
 const need = (value, what) => (typeof value === "string" && id.test(value) ? value : bad(what));
+/** As the contract's `mailDraftIdSchema`: Gmail draft ids are opaque and some hold a colon (`s:-123`). Only draft ids may; paths encode them. */
+export const isDraftId = value => typeof value === "string" && /^[\w:-]{1,1024}$/u.test(value);
+const draftPath = (value, what = "draft") => "/mail/drafts/" + (isDraftId(value) ? encodeURIComponent(value) : bad(what));
 const maybe = (value, what) => (value == null || value === "" ? undefined : need(value, what));
 const key = value => (typeof value === "string" && uuid.test(value) ? value : bad("request key"));
 const record = value => (value && typeof value === "object" && !Array.isArray(value) ? value : bad("body"));
@@ -65,6 +68,8 @@ export function mailRoute(operation, input = {}) {
     }
     case "mailHome": return get(query("/mail/home", { filter: filters.has(input.filter) ? input.filter : bad("filter"), limit: limit(input.limit) }));
     case "mailDetail": return get(query("/mail/threads/" + need(input.threadId, "thread"), { messageId: maybe(input.messageId, "message") }));
+    // The formatted HTML of one message the reader shows expanded, for display only.
+    case "mailPresentation": return get(query("/mail/messages/" + need(input.messageId, "message") + "/presentation", { threadId: need(input.threadId, "thread") }));
     case "mailChanges": return get(query("/mail/changes", { cursor: need(input.cursor, "cursor") }));
     // The shared Mail mirror (additive `/mail/sync/*` reads, same account header). Cursors are the mirror's own and opaque. Writes stay on `/mail/*`.
     case "mailSyncState": return get("/mail/sync/state");
@@ -77,7 +82,6 @@ export function mailRoute(operation, input = {}) {
     case "mailSyncHome": return get(query("/mail/sync/home", { filter: filters.has(input.filter) ? input.filter : bad("filter"), limit: limit(input.limit) }));
     case "mailSyncDetail": return get("/mail/sync/threads/" + need(input.threadId, "thread"));
     case "mailSyncChanges": return get(query("/mail/sync/changes", { cursor: need(input.cursor, "cursor"), limit: input.limit == null ? undefined : Number.isInteger(input.limit) && input.limit >= 1 && input.limit <= 500 ? input.limit : bad("limit") }));
-    case "mailSyncLabels": return get("/mail/sync/labels");
     // The one write on the mirror's routes: Dan's explicit request to read truncated bodies again, for one conversation of any age when `threadId` is given. Only that scope is offered; the service bounds and rate-limits it.
     case "mailSyncRefresh": return send("POST", "/mail/sync/refresh", { scope: input.scope === "bodies" ? "bodies" : bad("scope"), ...(input.threadId == null ? {} : { threadId: need(input.threadId, "thread") }) });
     case "mailSyncAttachment": return get("/mail/sync/messages/" + need(input.messageId, "message") + "/attachments/" + need(input.attachmentId, "attachment"), true);
@@ -98,12 +102,12 @@ export function mailRoute(operation, input = {}) {
       if (mode === "compose" ? threadId || messageId : !messageId) bad("draft source");
       return send("POST", "/mail/drafts", { mode, ...(threadId ? { threadId } : {}), ...(messageId ? { messageId } : {}), ...draftFields(input, false) }, write());
     }
-    case "mailDraftGet": return get("/mail/drafts/" + need(input.id, "draft"));
+    case "mailDraftGet": return get(draftPath(input.id));
     case "mailDraftPatch": {
       const body = draftFields(input, true);
-      return Object.keys(body).length ? send("PATCH", "/mail/drafts/" + need(input.id, "draft"), body, write({ "If-Match": strong(input.revision) })) : bad("draft change");
+      return Object.keys(body).length ? send("PATCH", draftPath(input.id), body, write({ "If-Match": strong(input.revision) })) : bad("draft change");
     }
-    case "mailDraftDelete": return send("DELETE", "/mail/drafts/" + need(input.id, "draft"), undefined, write({ "If-Match": strong(input.revision) }));
+    case "mailDraftDelete": return send("DELETE", draftPath(input.id), undefined, write({ "If-Match": strong(input.revision) }));
     case "mailUpload": {
       const mimeType = typeof input.mimeType === "string" && input.mimeType.length <= 127 && /^[\w.+-]+\/[\w.+-]+$/u.test(input.mimeType) ? input.mimeType : bad("attachment type");
       const base64 = typeof input.base64 === "string" && input.base64.length <= Math.ceil(mailUploadLimit * 4 / 3) + 8 && /^[A-Za-z0-9+/]*={0,2}$/u.test(input.base64) ? input.base64 : bad("attachment");
@@ -112,13 +116,13 @@ export function mailRoute(operation, input = {}) {
       return send("POST", "/mail/attachments", { name, mimeType, base64 }, write());
     }
     case "mailAttachment": return get("/mail/messages/" + need(input.messageId, "message") + "/attachments/" + need(input.attachmentId, "attachment"), true);
-    case "mailSend": return send("POST", "/mail/drafts/" + need(input.draftId, "draft") + "/send", undefined, write({ "If-Match": strong(input.revision) }));
+    case "mailSend": return send("POST", draftPath(input.draftId) + "/send", undefined, write({ "If-Match": strong(input.revision) }));
     case "mailReceipt": return get("/mail/sends/" + need(input.sendId, "send"));
     case "mailCancel": return send("POST", "/mail/sends/" + need(input.sendId, "send") + "/cancel", undefined, write());
     case "mailReceiptByKey": return get("/mail/sends/by-key/" + key(input.key));
     // The cancellable sends on startup or reconnect, and the one send of a draft revision a Chat or Voice turn captured.
     case "mailQueued": return get("/mail/sends?status=queued");
-    case "mailSendLookup": return get(query("/mail/sends", { draftId: need(input.draftId, "draft"), revision: need(input.revision, "revision") }));
+    case "mailSendLookup": return get(query("/mail/sends", { draftId: isDraftId(input.draftId) ? input.draftId : bad("draft"), revision: need(input.revision, "revision") }));
     // The suggested body for one exact message. The service has no Chat turn or history here, and nothing is sent or saved by it.
     case "mailReplySuggestion": return send("POST", "/mail/reply-suggestion", { threadId: need(input.threadId, "thread"), messageId: need(input.messageId, "message"), expectedRevision: need(input.expectedRevision, "revision") }, write());
     default: return bad("operation");

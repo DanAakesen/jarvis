@@ -1,4 +1,4 @@
-import { htmlToText } from "./format.ts";
+import { htmlToText, quoteAt, quoteAtHtml } from "./format.ts";
 
 /**
  * Shorten, done on this PC with no service call. It never cuts a sentence short and never rewrites: it proposes removing whole lines of
@@ -7,9 +7,6 @@ import { htmlToText } from "./format.ts";
  * whatever else it says. Links, formatting and the quoted history are left byte for byte as they were. The caller keeps the exact previous
  * body, so Undo rewrite is lossless.
  */
-const quoteStart = /^(>|On .+ wrote:\s*$|Den .+ skrev .*:\s*$|-{2,}\s*Original)/m;
-const htmlQuote = /<(blockquote|div class="gmail_quote)/i;
-
 const FILLER: RegExp[] = [
   /^(i )?hope (this|that)( email| message| note)? finds you (well|in good health|in good spirits)$/,
   /^(i )?hope you('| a)re (doing )?(well|good|great)( (today|this week))?$/,
@@ -63,14 +60,14 @@ function trimBlocks(html: string): { html: string; gone: string[] } {
 /** The lines Shorten would remove and the body that would result, or null when there is nothing it can remove safely. */
 export function proposeShorter(body: Body): ShortenProposal | null {
   if (body.html) {
-    const at = body.html.search(htmlQuote);
+    const at = quoteAtHtml(body.html);
     const head = at < 0 ? body.html : body.html.slice(0, at), tail = at < 0 ? "" : body.html.slice(at);
     const cut = trimBlocks(head);
     if (!cut.gone.length) return null;
     const html = cut.html + tail;
     return { lines: cut.gone, before: body, after: { html, text: htmlToText(html) } };
   }
-  const at = body.text.search(quoteStart);
+  const at = quoteAt(body.text);
   const head = at < 0 ? body.text : body.text.slice(0, at), tail = at < 0 ? "" : body.text.slice(at);
   const cut = trimLines(head);
   if (!cut.gone.length) return null;

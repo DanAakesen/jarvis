@@ -1,6 +1,6 @@
 // The parts of the Synapse chat that sit around the conversation: the sources on the left, the two dividers and the orb.
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
-import { Brain, CalendarBlank, Camera, CheckSquare, EnvelopeSimple, GithubLogo, Globe, Heartbeat, Microphone, Monitor, NoteBlank } from "@phosphor-icons/react";
+import { Book, Brain, CalendarBlank, Camera, CheckSquare, EnvelopeSimple, GithubLogo, Globe, Heartbeat, Microphone, Monitor } from "@phosphor-icons/react";
 import { JarvisOrb } from "../orb/JarvisOrb";
 import { useVisualFeed } from "./useVisualFeed";
 import type { PreviewChat } from "./usePreviewChat";
@@ -42,7 +42,7 @@ export function useSynapseLayout(root: RefObject<HTMLElement | null>, active: bo
 }
 
 const ICONS: Record<SourceKey, ComponentType<{ size?: number; "aria-hidden"?: boolean }>> = {
-  calendar: CalendarBlank, mail: EnvelopeSimple, notes: NoteBlank, memory: Brain, tasks: CheckSquare, health: Heartbeat,
+  calendar: CalendarBlank, mail: EnvelopeSimple, notes: Book, memory: Brain, tasks: CheckSquare, health: Heartbeat,
   github: GithubLogo, web: Globe, camera: Camera, screen: Monitor, voice: Microphone,
 };
 
