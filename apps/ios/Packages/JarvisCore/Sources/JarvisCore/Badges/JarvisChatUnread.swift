@@ -19,11 +19,31 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
     public private(set) var unread: Set<Int64> = []
     /// Shown rows that a later read could still count.
     private var seen: Set<Int64> = []
-    /// Replies alerts named that History has not answered for yet, with their conversation.
+    /// Replies alerts named that History has not answered for yet, with their conversation, empty when unknown.
     public private(set) var named: [Int64: String] = [:]
+    /// Whether the alerts still waiting have been asked for.
+    private(set) var askedAlerts = false
 
     public init(since: Date? = nil) {
         self.since = since
+    }
+
+    /// What build 459 (68f006f6e) saved: how far it had counted, its unread and shown replies, and alerts' IDs without
+    /// their conversation.
+    struct Build459: Codable {
+        let countedThrough: Int64?
+        let unread: Set<Int64>
+        let seen: Set<Int64>
+        let named: Set<Int64>
+    }
+
+    /// Carries over what build 459 knew. It dropped alerts older than a day, so the waiting ones are asked for again.
+    init(_ old: Build459) {
+        baseline = old.countedThrough
+        top = old.countedThrough ?? 0
+        unread = old.unread
+        seen = old.seen
+        named = Dictionary(uniqueKeysWithValues: old.named.map { ($0, "") })
     }
 
     /// Nil until History has been read.
@@ -55,6 +75,7 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
         count(page.messages)
         if baseline == nil { baseline = newest }
         top = max(top, newest)
+        askedAlerts = true
         forget()
     }
 
@@ -133,7 +154,8 @@ public struct JarvisChatHistorySource: Sendable {
     /// Up to `limit` messages before `before` of the unified History, or of one conversation when `sessionID` is given.
     /// Nil when it could not be read.
     let page: @MainActor @Sendable (_ limit: Int, _ before: String?, _ sessionID: String?) async -> ChatHistoryPage?
-    /// The replies whose alerts still wait in Notification Center, asked before the first read only.
+    /// The replies whose alerts still wait in Notification Center, asked once: at the first read, and after the update
+    /// from build 459.
     let waitingAlerts: @MainActor @Sendable () async -> [JarvisWaitingReply]
 
     public init(

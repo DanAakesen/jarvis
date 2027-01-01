@@ -85,6 +85,8 @@ public final class JarvisBadgeStore {
         var mailbox: String?
         var counts: JarvisBadgeCounts
         var unreadChat: JarvisChatUnread?
+        /// Build 459's Chat state, read once and never written. Remove when no phone runs that build.
+        var chat: JarvisChatUnread.Build459?
     }
 
     public init(account: String, defaults: UserDefaults = .standard, show: @escaping @MainActor (Int) -> Void) {
@@ -96,7 +98,7 @@ public final class JarvisBadgeStore {
         if saved.account == account {
             counts = saved.counts
             mailbox = saved.mailbox
-            chat = saved.unreadChat ?? JarvisChatUnread()
+            chat = saved.unreadChat ?? saved.chat.map(JarvisChatUnread.init) ?? JarvisChatUnread()
         }
         reapply()
     }
@@ -124,7 +126,7 @@ public final class JarvisBadgeStore {
         _ latest: ChatHistoryPage, for account: String, from source: JarvisChatHistorySource
     ) async {
         guard account == self.account else { return }
-        if chat.baseline == nil {
+        if !chat.askedAlerts {
             let waiting = await source.waitingAlerts()
             guard account == self.account else { return }
             updateChat(for: account) { chat in
@@ -155,7 +157,7 @@ public final class JarvisBadgeStore {
         for (id, sessionID) in chat.named.sorted(by: { $0.key > $1.key }).prefix(Self.chatLookups) {
             guard failures < 3 else { break }
             guard chat.named[id] != nil, let before = StoredMessageID.cursorIncluding(String(id)) else { continue }
-            let page = await source.page(1, before, sessionID)
+            let page = await source.page(1, before, sessionID.isEmpty ? nil : sessionID)
             guard account == self.account else { return }
             guard let page else {
                 failures += 1
