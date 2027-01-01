@@ -93,6 +93,10 @@ export class WindowsV2Refusal extends ToolRefusal {
  */
 export class WorkspaceScreenUnavailable extends ToolRefusal {}
 
+class WorkspaceCommandIdConflict extends ToolRefusal {
+  readonly dispatchState = 'not_sent' as const;
+}
+
 /**
  * Structured refusal thrown when a command WAS delivered to a workspace client that explicitly acknowledged
  * `applied: false` with `outcome: 'refused'`. Extends `ToolRefusal` for backward compatibility while exposing
@@ -879,10 +883,17 @@ export class WorkspaceCommandBroker {
       ((command.target ?? 'active') === 'active' && operation !== 'current-location' && operation !== 'apple-maps'))
       ? phoneOrigin : undefined;
     const digest = fingerprint(origin?.ownerId === ownerId ? { command, origin } : phoneBound ? { command, phoneOrigin: phoneBound } : command);
+    const htmlView = (command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
+      ? { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } : undefined;
     const existing = ownerRecords.get(command.commandId);
     if (existing) {
       if (existing.noReplay || existing.fingerprint !== digest) {
-        throw new ToolRefusal('This command ID was already used for a different workspace operation.');
+        const message = 'This command ID was already used for a different workspace operation.';
+        // A changed origin can reject a replay of a window that already reached a screen.
+        if (htmlView && existing.htmlView?.viewId === htmlView.viewId && existing.htmlView.artifactId === htmlView.artifactId) {
+          throw new ToolRefusal(message);
+        }
+        throw new WorkspaceCommandIdConflict(message);
       }
       return this.waitFor(existing.promise, signal);
     }
@@ -981,9 +992,7 @@ export class WorkspaceCommandBroker {
     const record: CommandRecord = {
       fingerprint: digest,
       receiptKind: command.operation === 'apple-maps' ? 'map' : command.operation === 'current-location' ? 'location' : undefined,
-      ...((command.operation === 'create' || command.operation === 'update') && command.view.renderer === 'html-app'
-        ? { htmlView: { viewId: command.viewId, artifactId: command.view.data.artifactId.toLowerCase() } }
-        : {}),
+      ...(htmlView ? { htmlView } : {}),
       sessionIds: new Set(recipients.map((connection) => connection.sessionId)),
       declined: new Map(),
       acknowledgements: new Map(),

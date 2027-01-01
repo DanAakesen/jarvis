@@ -683,6 +683,36 @@ describe('Apple Maps through the shared PI door', () => {
     } finally { screen.close(); }
   });
 
+  it('lets a fresh forecast command recover from a command ID used for Notes', async () => {
+    const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
+    const { registry, tool, saveVoiceWindow, documents } = suite;
+    const create = vi.spyOn(documents, 'create');
+    const { turn } = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7',
+      signal: new AbortController().signal, activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+    const screen = voiceScreen(suite, 'phone');
+    try {
+      await tool('find_tools', { turn, query: 'workspace_command' });
+      const command = (args: Json) => tool('call_tool', { turn, name: 'workspace_command', arguments: args });
+      expect(await command({ operation: 'navigate', page: 'notes', commandId: 'show-weather' })).toMatchObject({ outcome: 'ok' });
+      await tool('find_tools', { turn, query: 'weather' });
+      const read = await tool('call_tool', { turn, name: 'weather',
+        arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
+      const show = (id: string) => command({ operation: 'create', view: read.result.workspaceView, commandId: id, viewId: `window-${id}` });
+      const collision = await show('show-weather');
+      expect(collision).toMatchObject({ outcome: 'refused', result: {
+        refused: expect.stringContaining('already used'), dispatched: false, dispatchState: 'not_sent',
+      } });
+      expect(screen.frames).toHaveLength(1);
+      expect(saveVoiceWindow).not.toHaveBeenCalled();
+      expect(await show('fresh-id-1')).toMatchObject({ outcome: 'ok' });
+      expect(await show('fresh-id-2')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'window-fresh-id-1' } });
+      expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['show-weather', 'fresh-id-1']);
+      expect(screen.frames[1]!.command).toMatchObject({ operation: 'create', viewId: 'window-fresh-id-1' });
+      expect(create).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow).toHaveBeenCalledOnce();
+    } finally { screen.close(); }
+  });
+
   it.each(['sent_refused', 'not_sent', 'uncertain'] as const)(
     'only releases the forecast command for a definite failed delivery (%s)', async failure => {
       const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
@@ -702,9 +732,13 @@ describe('Apple Maps through the shared PI door', () => {
         expect(saveVoiceWindow).not.toHaveBeenCalled();
         const firstView = screen.frames[0]!.command.view;
         if (failure === 'uncertain') {
+          expect(await show('offline')).toMatchObject({ outcome: 'refused' });
           screen.close();
           screen = voiceScreen(suite, 'phone');
           expect(await show('corrected')).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+          releasePhoneTurn('42');
+          expect(await show('unbound')).toMatchObject({ outcome: 'refused' });
+          expect(await show('repeat')).toMatchObject({ outcome: 'refused' });
           expect(screen.frames).toHaveLength(0);
           expect(saveVoiceWindow).not.toHaveBeenCalled();
         } else {
