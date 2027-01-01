@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyBaseLogger, FastifyInstance } from 'fastify';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { readVaultTasks } from '../proactive/todo-discovery.js';
-import { TaskWriteError, type TaskDeleteInput } from '../vault/task-writes.js';
+import { TaskDeleteReadError, TaskWriteError, type TaskDeleteInput } from '../vault/task-writes.js';
 
 function revision(task: Pick<TaskDeleteInput, 'path' | 'text' | 'version'>) {
   // The writer rechecks the current line. Moving an unchanged task within the same file does not change its identity.
@@ -55,6 +55,10 @@ async function undoNotificationTask({ receipts, vault, remove }: UndoDependencie
       status = 'undone';
     }
   } catch (error) {
+    if (error instanceof TaskDeleteReadError) {
+      await receipts.finish(id, null);
+      return { status: 'retry' };
+    }
     if (error instanceof TaskWriteError && error.statusCode === 409) status = 'changed';
   }
   if (claim) await receipts.finish(id, status);

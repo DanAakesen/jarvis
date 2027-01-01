@@ -129,7 +129,8 @@ function replyPayload(input: Presentation & {
       category: questionId ? 'jarvis.question' : undoId ? 'jarvis.done' : replyCategory,
       ...notificationFields(input.factory ? 'factory' : input.morningCheckIn ? 'morning'
         : input.proactive ? 'proactive' : 'reply', input.reminderActions),
-      ...(questionId ? { 'thread-id': 'jarvis.approval', 'interruption-level': 'time-sensitive' } : {}),
+      // Answering a proactive message changes its group and buttons, never its original Focus or sound policy.
+      ...(questionId ? { 'thread-id': 'jarvis.approval' } : {}),
     },
     kind: 'reply',
     ...(questionId ? { questionID: questionId } : {}),

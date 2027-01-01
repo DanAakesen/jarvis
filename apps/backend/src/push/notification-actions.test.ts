@@ -5,6 +5,7 @@ import { registerNowRoutes } from '../core/now.js';
 import { createOwnerInteractionService, withConfirmationTurn } from '../core/owner-interactions.js';
 import { createMemoryVault, createVaultIndexFake } from '../pi/conformance/groups/notes-vault.testkit.js';
 import { readVaultTasks } from '../proactive/todo-discovery.js';
+import { VaultWriteConflictError } from '../vault/github-client.js';
 import { createVaultModule } from '../vault/index.js';
 import { approvalNotificationPayload } from './approval-notifications.js';
 import { accepts, notificationMask } from './notification-kind.js';
@@ -41,6 +42,17 @@ describe('notification actions', () => {
       expect(result.aps.category).toBe('jarvis.reply');
       expect(result).not.toHaveProperty('questionID');
       expect(result).not.toHaveProperty('undoID');
+    }
+  });
+
+  it('groups a proactive question with approvals without raising its Focus level or changing sound', () => {
+    for (const flags of [{}, { reminderActions: true }, { reminderActions: true, morningCheckIn: true }]) {
+      const input = { sessionId: '44', messageId: '31', interactive: true, proactiveText: 'When?', ...flags };
+      const previous = JSON.parse(replyNotificationPayload(input).toString()).aps;
+      const question = JSON.parse(replyNotificationPayload({ ...input, questionId: randomUUID() }).toString()).aps;
+      expect(question).toMatchObject({ category: 'jarvis.question', 'thread-id': 'jarvis.approval' });
+      expect(question['interruption-level']).toBe(previous['interruption-level']);
+      expect(question.sound).toBe(previous.sound);
     }
   });
 
@@ -148,6 +160,47 @@ describe('notification actions', () => {
     }
     expect((await post('delete')).json()).toEqual({ status: 'undone' });
     expect(remove).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it.each([false, true])('releases the claim if the writer cannot reread the task (after conflict: %s)', async conflict => {
+    const { app, post, vault, remove } = await fixture();
+    expect((await post('preview')).json()).toEqual({ status: 'ready', task: 'Review draft' });
+    // The scan has a current parse by blob SHA. Fail only the writer's mandatory read of the note.
+    const read = vi.spyOn(vault, 'read');
+    const write = vi.spyOn(vault, 'write');
+    if (conflict) {
+      write.mockImplementationOnce(async () => {
+        read.mockRejectedValueOnce(new Error('offline'));
+        throw new VaultWriteConflictError();
+      });
+    } else read.mockRejectedValueOnce(new Error('offline'));
+    const failed = await post('delete');
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(failed.statusCode).toBe(503);
+    expect(failed.json()).toEqual({ status: 'retry' });
+    expect(write).toHaveBeenCalledTimes(conflict ? 1 : 0);
+    expect((await post('preview')).json()).toEqual({ status: 'ready', task: 'Review draft' });
+    await Promise.all([post('delete'), post('delete')]);
+    expect((await post('delete')).json()).toEqual({ status: 'undone' });
+    expect(write).toHaveBeenCalledTimes(conflict ? 2 : 1);
+    await app.close();
+  });
+
+  it('will not delete a replacement after losing the reply to a committed write', async () => {
+    const { app, post, vault, path, line } = await fixture();
+    const commit = vault.write.bind(vault);
+    const write = vi.spyOn(vault, 'write').mockImplementationOnce(async (...args) => {
+      await commit(...args);
+      throw new Error('reply lost');
+    });
+    expect((await post('delete')).json()).toEqual({ status: 'unverified' });
+    expect(vault.files.get(path)).not.toContain('Review draft');
+    vault.seed(path, line);
+    expect((await post('preview')).json()).toEqual({ status: 'unverified' });
+    expect((await post('delete')).json()).toEqual({ status: 'unverified' });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(vault.files.get(path)).toBe(line);
     await app.close();
   });
 
