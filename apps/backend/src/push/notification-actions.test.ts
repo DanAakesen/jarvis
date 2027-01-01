@@ -77,17 +77,18 @@ describe('notification actions', () => {
     expect((await change('Archive instead')).statusCode).toBe(204);
     expect(await waiting).toContain('Archive instead');
     expect((await change('Again')).statusCode).toBe(404);
-    expect(resolve).toHaveBeenCalledExactlyOnceWith(id, owner, 'browser', 'reject');
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(id, owner, 'browser', 'reject',
+      { turnMessageId: '42', text: 'Archive instead' });
     expect(consume).not.toHaveBeenCalled();
     await app.close();
   });
 
-  async function fixture() {
+  async function fixture(prefix = '') {
     const app = server();
     const vault = createMemoryVault();
     const path = 'Personal/Tasks.md';
     const line = '- [ ] Review draft ⏫ 🆔 abc123';
-    vault.seed(path, line);
+    vault.seed(path, prefix + line);
     const [task] = await readVaultTasks(vault, AbortSignal.timeout(1000), true);
     const target = createdTaskTarget('vault_task_create', { ...task, commit: 'created' })!;
     expect(target).toMatch(/^[a-f0-9]{64}$/u);
@@ -104,7 +105,7 @@ describe('notification actions', () => {
         if (claim) state = 'running';
         return { target };
       },
-      async finish(_id, result) { state = result; },
+      async finish(_id, result) { state = result ?? undefined; },
     } });
     const post = (operation: string, messageId = '31', caller = owner) => app.inject({ method: 'POST',
       url: '/now/actions/' + id + '/undo', payload: { sessionId: '44', messageId, operation }, headers: { 'x-owner': caller } });
@@ -129,6 +130,40 @@ describe('notification actions', () => {
     const { app, post, vault, remove, path, line } = await fixture();
     expect((await post('preview')).statusCode).toBe(200);
     vault.seed(path, line.replace('abc123', 'xyz987'));
+    expect((await post('delete')).json()).toEqual({ status: 'changed' });
+    expect(remove).not.toHaveBeenCalled();
+    await app.close();
+  });
+
+  it('releases the claim after a read failure and retries through a fresh preview', async () => {
+    const { app, post, vault, remove } = await fixture();
+    const tree = vi.spyOn(vault, 'tree');
+    for (const op of ['preview', 'delete']) {
+      tree.mockRejectedValueOnce(new Error('temporarily offline'));
+      const failed = await post(op);
+      expect(failed.statusCode).toBe(503);
+      expect(failed.json()).toEqual({ status: 'retry' });
+      expect(remove).not.toHaveBeenCalled();
+      expect((await post('preview')).json()).toEqual({ status: 'ready', task: 'Review draft' });
+    }
+    expect((await post('delete')).json()).toEqual({ status: 'undone' });
+    expect(remove).toHaveBeenCalledTimes(1);
+    await app.close();
+  });
+
+  it('locates an unchanged creation after another line is removed and deletes only the current match', async () => {
+    const { app, post, vault, remove, path, line } = await fixture('Older line\n');
+    expect((await post('preview')).statusCode).toBe(200);
+    vault.seed(path, line + '\n- [ ] Keep this 🆔 xyz987');
+    expect((await post('delete')).json()).toEqual({ status: 'undone' });
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect((await readVaultTasks(vault, AbortSignal.timeout(1000), true)).map(task => task.text)).toEqual(['Keep this']);
+    await app.close();
+  });
+
+  it('refuses duplicate task revisions instead of using a line number to choose', async () => {
+    const { app, post, vault, remove, path, line } = await fixture();
+    vault.seed(path, line + '\n' + line);
     expect((await post('delete')).json()).toEqual({ status: 'changed' });
     expect(remove).not.toHaveBeenCalled();
     await app.close();

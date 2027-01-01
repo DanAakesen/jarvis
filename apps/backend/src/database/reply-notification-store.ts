@@ -1,5 +1,6 @@
 import sql from 'mssql';
 import { notificationBits } from '../push/notification-kind.js';
+import { replyKindBit } from './reply-notification-outbox.js';
 import { createHash } from 'node:crypto';
 
 const validId = (value: string): boolean =>
@@ -444,12 +445,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           LEFT JOIN dbo.pi_message p ON p.owner_object_id=@owner AND p.session_id=d.jarvis_session_id AND p.message_id=d.message_id
           WHERE d.owner_object_id=@owner AND r.notification_kinds IS NOT NULL
             AND (d.state=N'pending' OR (d.state=N'sending' AND d.lease_until<=@now))
-            AND r.notification_kinds & CASE
-              WHEN JSON_VALUE(CASE WHEN ISJSON(d.evidence_json)=1 THEN d.evidence_json END,'$.notificationKind')=N'factory'
-                THEN ${notificationBits.factory}
-              WHEN p.question_id IS NOT NULL THEN ${notificationBits.needsYou}
-              WHEN p.message_id IS NOT NULL THEN ${notificationBits.updates}
-              ELSE ${notificationBits.reply} END = 0;
+            AND r.notification_kinds & ${replyKindBit('d.evidence_json')} = 0;
           DECLARE @claimed TABLE (
             id uniqueidentifier NOT NULL PRIMARY KEY
           );

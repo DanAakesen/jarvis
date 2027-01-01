@@ -8,7 +8,7 @@ import type {
   OwnerReminderDeliverySummary,
 } from './owner-reminder-store.js';
 import { ownerReminderRetryAt } from './owner-reminder-store.js';
-import { buildPushPayload, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
+import { buildPushPayload, suppressedNativePush, type SystemPushOutcome, type SystemPushRequest } from './push-delivery.js';
 
 const nativeLeaseMs = 20_000;
 
@@ -68,7 +68,13 @@ async function deliveredOwnerReminder(
     now: at,
     expiresAt: metadata.expiresAt,
   });
-  if (!queued.evidenceAvailable && queued.recipientCount === 0) return undefined;
+  if (!queued.evidenceAvailable && queued.recipientCount === 0) {
+    if (!request.eventAlert) {
+      const devices = await services.store.list(owner);
+      if (devices.length && !devices.some(device => accepts(device, 'reminder'))) return suppressedNativePush();
+    }
+    return undefined;
+  }
   const { title, body } = JSON.parse(buildPushPayload(request, at).toString('utf8')) as {
     title: string;
     body: string;
@@ -246,8 +252,9 @@ export function createNativeProactiveDelivery(
         if (!automaticReceipts) throw new Error('Automatic reminder receipts unavailable');
         return sendAutomaticReminders(owner, services, automaticReceipts, request, request.automaticOccurrences, now(), signal, actions);
       }
-      const registrations = (await services.store.list(owner)).filter(device => accepts(device, 'updates'));
-      if (!registrations.length) return undefined; // Web Push remains the fallback when no native device is registered.
+      const devices = await services.store.list(owner);
+      const registrations = devices.filter(device => accepts(device, 'updates'));
+      if (!registrations.length) return devices.length ? suppressedNativePush() : undefined;
       const { title, body } = JSON.parse(buildPushPayload(request, now()).toString('utf8')) as { title: string; body: string };
       const results = await Promise.all(registrations.map(async registration => {
         const payload = Buffer.from(JSON.stringify({ aps: { alert: { title, body },

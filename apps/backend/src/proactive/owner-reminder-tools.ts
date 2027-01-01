@@ -218,7 +218,7 @@ function scheduleResult(schedule: OwnerReminderSchedule, now: Date) {
     }
     switch (schedule.reason) {
       case 'no_subscription':
-        return 'No valid reminder recipient was selected. Open Jarvis on the intended iPhone or Watch and register notifications, then reschedule the reminder.';
+        return 'No device was subscribed to task reminders. Check Reminders in Jarvis notification settings on the intended iPhone, then reschedule the reminder.';
       case 'apns_invalid_token':
         return 'APNs rejected the device token. Open Jarvis on that device so it registers a new notification token, then reschedule the reminder.';
       case 'registration_removed':

@@ -296,7 +296,10 @@ export function createOwnerInteractionService({
           typeof change !== 'string' || !change.trim() || change.length > 440)) return false;
       if (!confirmationIdPattern.test(id) || (decision !== 'approve' && decision !== 'reject') ||
         !pending?.action.pending || !waiters.has(id)) return false;
-      const status = await store.resolveConfirmation(id, ownerObjectId, browserConversationId, decision);
+      const status = change && pending.view.turnMessageId
+        ? await store.resolveConfirmation(id, ownerObjectId, browserConversationId, 'reject',
+          { turnMessageId: pending.view.turnMessageId, text: change.trim() })
+        : await store.resolveConfirmation(id, ownerObjectId, browserConversationId, decision);
       if (!pending.action.pending) return false;
       if (status === 'approved' || status === 'rejected') {
         waiters.get(id)?.(status === 'approved' ? 'approve' : change ? { change: change.trim() } : 'reject');
