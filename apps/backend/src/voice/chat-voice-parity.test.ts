@@ -1333,7 +1333,9 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       } finally { await world.close(); }
     }, 90_000);
 
-    it.each(['spoken', 'typed'] as const)('S18f Live %s Stop after a task write keeps the effect but suppresses any late answer', async mode => {
+    // These handoffs hold a write or its acknowledgement across a real socket exchange.
+    // Keep sibling Fastify startups off that event loop while the device waits for the receipt.
+    it.each(['spoken', 'typed'] as const)('S18f Live %s Stop after a task write keeps the effect but suppresses any late answer', { concurrent: false, timeout: 60_000 }, async mode => {
       const world = await createParityWorld({ live: true });
       try {
         savePressReplies(world);
@@ -1344,17 +1346,20 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         if (mode === 'typed') device.sendTyped('Complete the Pay rent task.');
         else live.say('Complete the Pay rent task.');
         await world.foundry.reached('after-write');
+        await device.waitFor(() => device.of('jarvis.live.work.started').length === 1, 'device sees the running lookup');
         const { callId, epoch, delegationId } = device.of('jarvis.live.work.started')[0]!;
-        device.control('jarvis.live.stop', { target: mode === 'typed' ? { kind: 'retained_work', callId, epoch } : { kind: 'work', delegationId } });
-        await device.waitFor(() => device.of('jarvis.live.work.finished').length === 1, 'stopped lookup');
+        const stop = device.control('jarvis.live.stop', { target: mode === 'typed' ? { kind: 'retained_work', callId, epoch } : { kind: 'work', delegationId } });
+        await device.waitFor(() => device.results.has(stop) && device.of('jarvis.live.work.finished').length === 1, 'stopped lookup');
+        expect(device.results.get(stop)).toMatchObject({ for: 'jarvis.live.stop', result: { status: 'applied', stoppedCallIds: [callId] } });
         expect(device.of('jarvis.live.work.finished')[0]).toMatchObject({ callId, outcome: 'stopped' });
         world.foundry.release('after-write');
         await live.end();
+        expect(device.of('jarvis.live.work.finished')).toHaveLength(1);
         expect(world.daily.vault.writes).toHaveLength(1);
         expect(world.store.messages.map(m => m.role)).toEqual(['dan']);
         expect(live.sideband().some(f => String(f.content).includes('Completed task: Pay rent.'))).toBe(false);
       } finally { world.foundry.release('after-write'); await world.close(); }
-    }, 60_000);
+    });
 
     for (const scope of ['windows', 'iphone'] as const) {
       it.each(['spoken', 'typed'] as const)(`S18f Live ${scope} %s keeps one confirmed fact and the uncertainty on a failed lookup`, async mode => {
@@ -1391,7 +1396,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         } finally { await world.close(); }
       }, 90_000);
 
-      it.each(['stored', 'rejected', 'lost_ack'] as const)(`S18f Live ${scope} orders the typed receipt, result and delayed answer save (%s)`, async save => {
+      it.each(['stored', 'rejected', 'lost_ack'] as const)(`S18f Live ${scope} orders the typed receipt, result and delayed answer save (%s)`, { concurrent: false, timeout: 90_000 }, async save => {
         const world = await createParityWorld({ live: true });
         const press = Promise.withResolvers<void>();
         const reply = Promise.withResolvers<void>();
@@ -1440,9 +1445,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           reply.resolve();
           if (save === 'stored') await until(() => voiceRequests().length === 1, 'speech requested after storage');
           else await device.waitFor(() => frames().length === 4, 'one ambiguous store notice');
+          const accepted = device.of('jarvis.voice.input_text.receipt')[0]!;
           device.sendRaw(send);
           await device.waitFor(() => device.of('jarvis.voice.input_text.receipt').length === 2, 'same press acknowledged');
           await live.end();
+          expect(device.of('jarvis.voice.input_text.receipt')).toEqual([accepted, accepted]);
           expect(device.of('jarvis.live.work.finished').map(event => event.outcome)).toEqual(['answered']);
           expect(device.of('jarvis.voice.reply.unavailable')).toMatchObject(save === 'stored' ? [] : [{ messageId, reason: 'ambiguous' }]);
           expect(voiceRequests()).toHaveLength(save === 'stored' ? 1 : 0);
@@ -1450,7 +1457,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
           expect(world.daily.vault.writes).toHaveLength(1);
           expect(executed(world)).toEqual(['vault_search:ok', 'vault_task_complete:ok']);
         } finally { press.resolve(); reply.resolve(); await world.close(); }
-      }, 90_000);
+      });
 
       it.each(['spoken', 'typed'] as const)(`S18f Realtime ${scope} %s keeps the receipt when the provider fails`, async mode => {
         const world = await createParityWorld({ iphoneVoice: scope === 'iphone' });
