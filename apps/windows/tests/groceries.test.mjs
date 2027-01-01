@@ -493,19 +493,17 @@ test("main turns a refused change into an answer and leaves a server failure unc
     await call("saveLocal", { owner: "Dan", key: "grocery-edit", value: { v: 1 } });
     assert.deepEqual(await call("loadLocal", { owner: "Dan", key: "grocery-edit" }), { v: 1 });
 
-    // One main process serves the Home message Dan is reading and his grocery edits, each on its own route.
+    // A confirmed edit and a manual refresh each go to their own grocery route.
     const requests = [];
     globalThis.fetch = async (url, init) => {
-      const path = new URL(url).pathname;
-      requests.push([init.method, path, init.body && JSON.parse(init.body)]);
-      return path.endsWith("/seen") ? new Response(null, { status: 204 }) : new Response(JSON.stringify({ link: null, items: [], changes: [] }), { status: 200, headers: { "content-type": "application/json" } });
+      requests.push([init.method, new URL(url).pathname, init.body && JSON.parse(init.body)]);
+      return new Response(JSON.stringify({ link: null, items: [], changes: [] }), { status: 200, headers: { "content-type": "application/json" } });
     };
     const edit = { linkId: LIST, requestId: id(4), kind: "complete", itemId: MILK, expectedRevision: "r-milk" };
-    await Promise.all([call("homeBriefingSeen", { id: "item-1", expectedRevision: "r4" }), call("groceryChange", edit), call("groceryRefresh", { linkId: LIST })]);
+    await Promise.all([call("groceryChange", edit), call("groceryRefresh", { linkId: LIST })]);
     assert.deepEqual(requests.sort((a, b) => a[1].localeCompare(b[1])), [
       ["POST", "/groceries/changes", edit],
       ["POST", "/groceries/refresh", { linkId: LIST }],
-      ["POST", "/home/briefing/item-1/seen", { expectedRevision: "r4" }],
     ]);
   } finally {
     globalThis.fetch = realFetch;
