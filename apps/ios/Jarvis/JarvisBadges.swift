@@ -30,8 +30,9 @@ final class JarvisBadges {
     private var dropped = Set<JarvisRepositoryKind>()
     private var recount: Task<Void, Never>?
     private var lifecycle: [NSObjectProtocol] = []
-    /// Back from the background, so replies that came without an alert are still unread and uncounted.
-    private var returned = false
+    /// No History page has been counted since the launch or the last return.
+    private var awaitsChat = true
+    private var chatFallback: Task<Void, Never>?
 
     private init() {
         let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "Badges")
@@ -59,7 +60,7 @@ final class JarvisBadges {
         // Whatever was asked before the app came back is older than what it reads now.
         observe(UIApplication.willEnterForegroundNotification) {
             JarvisBadges.shared.figures.outdate()
-            JarvisBadges.shared.returned = true
+            JarvisBadges.shared.awaitsChat = true
         }
         // iOS ignores a badge set before notifications were allowed, so it is written again on each return.
         observe(UIApplication.didBecomeActiveNotification) {
@@ -101,7 +102,7 @@ final class JarvisBadges {
 
     /// On launch and each return: copies still fresh are used as they are, so nothing already read is read again.
     func reconcile() async {
-        await countChatOnReturn()
+        readChatIfNoScreenDoes()
         await countTasks(.server)
         await countFactory(.server)
         if let mail, !JarvisComposition.accountAccessSuspended { await mail.prepareCounts() }
@@ -109,12 +110,13 @@ final class JarvisBadges {
 
     /// A latest History page Chat read with this sign-in.
     func chatHistory(_ page: ChatHistoryPage, account: String) {
-        figures.observeChat(page, for: account)
+        if account == figures.account { awaitsChat = false }
+        Task { await figures.observeChat(page, for: account, from: Self.chatSource) }
     }
 
-    /// Chat has these on screen.
-    func chatSeen(through messageID: String, account: String) {
-        figures.readChat(through: messageID, for: account)
+    /// Chat has had these rows on screen.
+    func chatShown(_ messageIDs: Set<String>, account: String) {
+        figures.readChat(messageIDs, for: account)
     }
 
     /// An alert named a reply: the background wake, the foreground banner or a tap. It counts only once History read
@@ -122,30 +124,39 @@ final class JarvisBadges {
     func replyArrived(_ target: JarvisReplyNotificationTarget) async {
         guard !JarvisComposition.accountAccessSuspended else { return }
         figures.use(account: JarvisOpeningEvidence.account)
-        await figures.chatArrived(target.messageID) { await Self.latestHistory() }
+        await figures.chatArrived(target.messageID, from: Self.chatSource)
         await icon.settle()
     }
 
-    /// Replies whose alert never came, or with alerts off, count on the return. A launch reads nothing here, since
-    /// Chat's own warm-up reads History, and an open Chat reads for itself.
-    private func countChatOnReturn() async {
-        guard returned, !JarvisComposition.accountAccessSuspended else { return }
-        returned = false
-        if !JarvisApprovalNotificationCoordinator.shared.isChatOpen { await countChat() }
+    /// Chat's warm-up and its screen read History themselves. Should neither have done so shortly after a launch or a
+    /// return, as on Home when that read failed, it is read here, so replies without an alert are still counted.
+    private func readChatIfNoScreenDoes() {
+        guard awaitsChat, chatFallback == nil else { return }
+        chatFallback = Task {
+            defer { chatFallback = nil }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            if awaitsChat, !JarvisComposition.accountAccessSuspended { await countChat() }
+        }
     }
 
     private func countChat() async {
         let account = figures.account
-        if let page = await Self.latestHistory() { chatHistory(page, account: account) }
+        guard let page = await Self.history(before: nil) else { return }
+        if account == figures.account { awaitsChat = false }
+        await figures.observeChat(page, for: account, from: Self.chatSource)
     }
 
+    private static let chatSource = JarvisChatHistorySource(
+        page: { await JarvisBadges.history(before: $0) },
+        waitingAlerts: { await JarvisApprovalNotificationCoordinator.shared.waitingReplyAlerts() })
+
     /// With the stored sign-in alone, as a background wake has nothing else. No sign-in or no answer gives nothing.
-    private static func latestHistory() async -> ChatHistoryPage? {
+    private static func history(before cursor: String?) async -> ChatHistoryPage? {
         guard let client = try? JarvisComposition.makeClient(
             accessTokenProvider: JarvisBackgroundAccessTokenProvider(), requestTimeout: .seconds(5),
             retryPolicy: RetryPolicy(maximumRetries: 0)
         ) else { return nil }
-        return try? await JarvisChatClient(client: client).history()
+        return try? await JarvisChatClient(client: client).history(limit: cursor == nil ? 50 : 100, before: cursor)
     }
 
     /// The Home briefing's store says when its messages or their seen marks change.

@@ -88,6 +88,7 @@ struct JarvisChatScreen: View {
     /// What survives leaving Chat: the model above and the reader's place.
     private let page: JarvisChatPageState
     @State private var rowPositions = ChatRowPositions()
+    @State private var shownRows = ChatShownRows()
     @State private var presentedSheet: ChatSheet?
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
@@ -525,11 +526,7 @@ struct JarvisChatScreen: View {
 
     var body: some View {
         attachmentPickers
-        .modifier(JarvisChatSeenTracking(
-            isInFront: isInFront, atLatest: !awayFromLatest,
-            latestID: model.messages.last(where: { Int64($0.id) != nil })?.id,
-            openedID: model.replyFocusRequest?.messageID, account: model.badgeAccount
-        ))
+        .modifier(JarvisChatSeenTracking(isInFront: isInFront, rows: shownRows, account: model.badgeAccount))
         .fullScreenCover(item: $expandedChatBlock, onDismiss: presentPendingNativeResult) { item in
             JarvisChatBlockView(
                 block: item.block,
@@ -828,7 +825,8 @@ struct JarvisChatScreen: View {
                                     },
                                     loadAttachment: { try await model.attachmentImageData($0) },
                                     timeString: timeString,
-                                    positions: rowPositions
+                                    positions: rowPositions,
+                                    shownRows: shownRows
                                 )
                                 .id(row.message.id)
                             }
@@ -858,9 +856,18 @@ struct JarvisChatScreen: View {
                             .id(JarvisChatFollowLatest.bottomAnchorID)
                             .accessibilityHidden(true)
                     }
+                    .coordinateSpace(.named(ChatShownRows.contentSpace))
                 }
                 .accessibilityIdentifier("chat.transcript")
                 .scrollDismissesKeyboard(.interactively)
+                // The room between the header and the composer, in the content's own coordinates.
+                .onScrollGeometryChange(for: CGRect.self) { geometry in
+                    CGRect(
+                        x: 0, y: geometry.visibleRect.minY + geometry.contentInsets.top, width: 0,
+                        height: max(0, geometry.visibleRect.height - geometry.contentInsets.top - geometry.contentInsets.bottom))
+                } action: { _, room in
+                    shownRows.scrolled(top: room.minY, bottom: room.maxY)
+                }
                 .modifier(JarvisChatFollowLatest(
                     proxy: proxy,
                     contentState: JarvisChatFollowContent(
@@ -1736,26 +1743,19 @@ struct JarvisChatScreen: View {
     }
 }
 
-/// Marks Chat's replies read once they have been in front of Dan for a moment: the latest message while he is at it,
-/// or else the reply an alert opened. Scrolled away, covered or in the background marks nothing. The pause lets a tab
-/// switch or a return to an earlier place settle first.
+/// Marks the replies that have rested on screen for a moment while Chat is in front. A reply above or below what Dan
+/// looks at stays unread, as does everything while Chat is covered or in the background.
 private struct JarvisChatSeenTracking: ViewModifier {
     let isInFront: Bool
-    let atLatest: Bool
-    let latestID: String?
-    let openedID: String?
+    let rows: ChatShownRows
     let account: String
 
-    private var seenID: String? {
-        guard isInFront else { return nil }
-        return atLatest ? latestID : openedID
-    }
-
     func body(content: Content) -> some View {
-        content.task(id: seenID) {
-            guard let seenID else { return }
+        let shown = isInFront ? rows.ids : []
+        return content.task(id: shown) {
+            guard !shown.isEmpty else { return }
             do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
-            JarvisBadges.shared.chatSeen(through: seenID, account: account)
+            JarvisBadges.shared.chatShown(shown, account: account)
         }
     }
 }
@@ -1795,6 +1795,7 @@ struct JarvisChatTranscriptRow: View {
     let loadAttachment: (ChatHistoryAttachment) async throws -> Data
     let timeString: (String) -> String
     var positions: ChatRowPositions?
+    var shownRows: ChatShownRows?
 
     private func copy(_ key: JarvisChatLocalizationKey) -> String {
         JarvisChatLocalization.string(key, language: appLanguage)
@@ -1813,8 +1814,20 @@ struct JarvisChatTranscriptRow: View {
         .onGeometryChange(for: CGFloat.self, of: { $0.frame(in: .scrollView).minY }) {
             positions?.moved(row.id, top: Double($0))
         }
-        .onAppear { positions?.appeared(row.id) }
-        .onDisappear { positions?.disappeared(row.id) }
+        .onGeometryChange(for: ClosedRange<Double>.self, of: {
+            let frame = $0.frame(in: .named(ChatShownRows.contentSpace))
+            return Double(frame.minY)...Double(frame.maxY)
+        }) {
+            shownRows?.placed(row.id, $0)
+        }
+        .onAppear {
+            positions?.appeared(row.id)
+            if row.message.role == .jarvis { shownRows?.appeared(row.id) }
+        }
+        .onDisappear {
+            positions?.disappeared(row.id)
+            shownRows?.disappeared(row.id)
+        }
     }
 
     @ViewBuilder
