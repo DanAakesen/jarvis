@@ -99,6 +99,23 @@ public final class JarvisApprovalsClient: Sendable {
         return try JarvisReminderOutcome(response: response, decision: action.decision)
     }
 
+    /// A failed first Now read leaves support unknown. Register the actual choices anyway. Only an old server's
+    /// explicit refusal with every kind enabled can safely use the original registration without a mask.
+    public func registerNotificationChoices(_ token: String, showActions: Bool, timeZone: String,
+                                            enabled: Set<JarvisPushKind>, supported: Bool?) async throws -> Bool {
+        if supported != false {
+            do {
+                try await registerDeviceToken(token, showActions: showActions, timeZone: timeZone,
+                                              reminderActions: true, notificationKinds: enabled)
+                return true
+            } catch JarvisClientError.httpStatus(400) where supported == nil && enabled == Set(JarvisPushKind.allCases) {
+                try Task.checkCancellation()
+            }
+        }
+        try await registerDeviceToken(token, showActions: showActions, timeZone: timeZone, reminderActions: true)
+        return false
+    }
+
     public func registerDeviceToken(
         _ token: String,
         showActions: Bool,
