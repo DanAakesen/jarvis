@@ -12,6 +12,7 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
         JarvisTaskActivityBackgroundRefresh.shared.register()
         JarvisWatchBridge.shared.activate()
         JarvisApprovalNotificationCoordinator.shared.activate()
+        JarvisGroceryCoordinator.shared.activate()
         let locationWake = launchOptions?[.location] != nil
         let locationHTTPClient = try? JarvisComposition.makeClient(
             accessTokenProvider: JarvisBackgroundAccessTokenProvider(),
@@ -35,6 +36,20 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
             await JarvisApprovalNotificationCoordinator.shared
                 .didRegisterForRemoteNotifications(deviceToken: deviceToken)
         }
+        Task { await JarvisGroceryCoordinator.shared.didRegisterForRemoteNotifications(deviceToken: deviceToken) }
+    }
+
+    /// The silent hint that the linked grocery list has queued changes; it carries no list data.
+    func application(
+        _ application: UIApplication,
+        didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+        fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
+    ) {
+        guard userInfo["groceries"] as? Bool == true else {
+            completionHandler(.noData)
+            return
+        }
+        Task { completionHandler(await JarvisGroceryCoordinator.shared.wake()) }
     }
 }
 

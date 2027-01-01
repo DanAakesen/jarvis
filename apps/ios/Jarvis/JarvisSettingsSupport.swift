@@ -100,7 +100,7 @@ enum JarvisSettingsCopy {
     static let groupHealth = "Health"
     static let groupHealthNote = "Training, nutrition and body targets"
     static let groupPhone = "This iPhone"
-    static let groupPhoneNote = "Appearance, notifications, voice, Apple Health"
+    static let groupPhoneNote = "Appearance, notifications, voice, Apple Health and Reminders"
     static let groupAccount = "Account"
 
     static let instructionsNote = "Soul, About me, standing instruction, daily brief, Home briefing"

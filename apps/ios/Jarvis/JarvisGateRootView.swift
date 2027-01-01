@@ -415,6 +415,7 @@ private final class JarvisGateModel: ObservableObject {
                 isPrivacyCoverVisible = false
                 await registerForNotificationsUnlessFirstRun()
                 await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
+                Task { await JarvisGroceryCoordinator.shared.resume() }
             }
         } catch {
             presentation = .signIn(.failed)
@@ -451,6 +452,7 @@ private final class JarvisGateModel: ObservableObject {
                         await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                     }
                     Task { await JarvisWidgetSnapshotPublisher.shared.refresh() }
+                    Task { await JarvisGroceryCoordinator.shared.resume() }
                 }
             }
         @unknown default:
@@ -557,6 +559,8 @@ private final class JarvisGateModel: ObservableObject {
         presentation = .loading
         refreshOverlay()
         let watchRevoked = await JarvisWatchBridge.shared.disconnect()
+        // While the session still exists, so Jarvis can be told the grocery list is unlinked.
+        let groceriesUnlinked = await JarvisGroceryCoordinator.shared.signOut()
         if let sessionID = VoiceLiveActivityActions.session?.liveActivitySessionID {
             try? await VoiceLiveActivityActions.perform(sessionID: sessionID, command: .end)
         }
@@ -573,8 +577,11 @@ private final class JarvisGateModel: ObservableObject {
             chatTurnRecovery.reset(toEpoch: contentEpoch)
             VoiceScreenModel.shared.activateTypedHandoff(epoch: contentEpoch)
             signOutGeneration += 1
-            watchRevocationNotice = watchRevoked ? nil :
-                "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry."
+            let notices = ([
+                watchRevoked ? nil : "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry.",
+                groceriesUnlinked ? nil : "The grocery list is unlinked on this iPhone. Jarvis is told after you sign in again.",
+            ] as [String?]).compactMap { $0 }
+            watchRevocationNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
             presentation = .signIn(.idle)
         } catch {
             presentation = .signIn(.denied)
@@ -677,6 +684,7 @@ private final class JarvisGateModel: ObservableObject {
             }
             await registerForNotificationsUnlessFirstRun()
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
+            Task { await JarvisGroceryCoordinator.shared.resume() }
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {
             if usingPasscode {
                 authenticationDidNotSucceed()
