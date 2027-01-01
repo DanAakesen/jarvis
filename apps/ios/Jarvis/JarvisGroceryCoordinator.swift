@@ -87,7 +87,7 @@ final class JarvisGroceryCoordinator: ObservableObject {
 
     private lazy var reminders = JarvisRemindersStore()
     private lazy var bridge: JarvisGroceryBridge? = makeBridge()
-    private lazy var identity = try? MicrosoftAccessTokenProvider()
+    private var identity: MicrosoftAccessTokenProvider?
     private var chains: [String: Task<String?, Never>] = [:]
     private var chainLength: [String: Int] = [:]
     private var debounce: Task<Void, Never>?
@@ -343,8 +343,14 @@ final class JarvisGroceryCoordinator: ObservableObject {
               let store = JarvisGroceryFileStore() else { return nil }
         return JarvisGroceryBridge(
             reminders: reminders, api: JarvisGroceryClient(client: client), store: store,
-            secrets: JarvisGroceryKeychain(), account: { [weak self] in await self?.identity?.ownerAccountID }
+            secrets: JarvisGroceryKeychain(), account: { [weak self] in await self?.signedInAccounts() ?? [] }
         )
+    }
+
+    private func signedInAccounts() -> [String] {
+        // A failed setup is tried again, so one bad moment never holds the list until the app restarts.
+        identity = identity ?? (try? MicrosoftAccessTokenProvider())
+        return identity?.cachedAccountIDs ?? []
     }
 }
 
