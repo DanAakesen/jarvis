@@ -466,17 +466,19 @@ struct WorkspacesView: View {
             return
         }
         loadingOlder = true
+        let requestID = loadRequestID
         let requestedFilter = "\(query)|\(selectedKind?.rawValue ?? "")"
         defer { loadingOlder = false }
         do {
             let page = try await client.search(query: normalizedQuery(query), kind: selectedKind, before: oldest.createdAt)
-            guard !Task.isCancelled, requestedFilter == "\(query)|\(selectedKind?.rawValue ?? "")" else { return }
+            guard !Task.isCancelled, requestID == loadRequestID,
+                  requestedFilter == "\(query)|\(selectedKind?.rawValue ?? "")" else { return }
             let knownIDs = Set(items.map(\.id))
             items.append(contentsOf: page.filter { !knownIDs.contains($0.id) })
             hasMore = page.count >= JarvisWorkspacesClient.pageSize
             notice = nil
         } catch {
-            guard !Task.isCancelled, requestedFilter == filterKey else { return }
+            guard !Task.isCancelled, requestID == loadRequestID, requestedFilter == filterKey else { return }
             notice = text(.olderLoadFailed)
         }
     }
@@ -492,9 +494,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                await JarvisAppCache.invalidateAll(.workspaces)
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.openFailed)
             }
@@ -518,8 +518,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.pinFailed)
             }
@@ -546,8 +545,7 @@ struct WorkspacesView: View {
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.titleSaveFailed)
             }
@@ -556,33 +554,38 @@ struct WorkspacesView: View {
 
     private func remove(_ item: SavedWorkspaceItem) async {
         guard let client = runtime.workspacesClient, !busyItems.contains(item.id) else { return }
-        let requestedFilter = filterKey
         setBusy(item.id, true)
         defer {
             setBusy(item.id, false)
         }
         do {
             try await client.remove(item)
-            if filterKey == requestedFilter {
-                loadRequestID = UUID()
-                loadState = .ready
-            }
-            items.removeAll { $0.id == item.id }
-            await JarvisAppCache.invalidateAll(.workspaces)
-            if openedItemID == item.id {
-                openedFeedbackTask?.cancel()
-                openedItemID = nil
-            }
-            notice = text(.removed)
+            await forget(item, unavailable: false)
         } catch {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
-                items.removeAll { $0.id == item.id }
-                notice = text(.itemUnavailable)
+                await forget(item, unavailable: true)
             } else {
                 notice = text(.removeFailed)
             }
         }
+    }
+
+    /// A confirmed deletion also retires searches that began before it, including a saved page
+    /// if the owner left while the request was in flight. A transient failure keeps both copies.
+    private func forget(_ item: SavedWorkspaceItem, unavailable: Bool) async {
+        if items.contains(where: { $0.id == item.id }) {
+            loadRequestID = UUID()
+            items.removeAll { $0.id == item.id }
+            loadState = .ready
+        }
+        memory.items?.removeAll { $0.id == item.id }
+        if openedItemID == item.id {
+            openedFeedbackTask?.cancel()
+            openedItemID = nil
+        }
+        notice = text(unavailable ? .itemUnavailable : .removed)
+        await JarvisAppCache.invalidateAll(.workspaces)
     }
 
     private func replace(_ updated: SavedWorkspaceItem) {

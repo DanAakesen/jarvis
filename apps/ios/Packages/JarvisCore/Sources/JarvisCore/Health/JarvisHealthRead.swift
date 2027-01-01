@@ -58,6 +58,29 @@ public struct JarvisHealthLoadMode: Equatable, Sendable {
         if !cacheOnly && !force { mode.revalidate = true }
         return mode
     }
+
+    /// A pull replaces the earlier read once. An overtaken reader must join its replacement even
+    /// when the pre-pull copy is still fresh. Never publish that copy as the replacement's answer.
+    func resolve<Value: Codable & Equatable & Sendable>(
+        _ repository: JarvisRepository<Value>
+    ) async -> JarvisResolved<Value> {
+        if cacheOnly { return await repository.resolve(cacheOnly: true) }
+        for attempt in 0..<3 {
+            let result = await repository.resolve(
+                force: attempt == 0 && force, revalidate: attempt > 0 || revalidate
+            )
+            if Task.isCancelled { break }
+            if !result.superseded { return result }
+        }
+        return JarvisResolved(value: nil, error: nil)
+    }
+
+    public func answer<Value: Codable & Equatable & Sendable>(
+        from repository: JarvisRepository<Value>
+    ) async -> JarvisHealthAnswer<Value> {
+        let result = await resolve(repository)
+        return JarvisHealthAnswer(value: result.value, error: result.error)
+    }
 }
 
 /// What one repository answer means for a Health read.
