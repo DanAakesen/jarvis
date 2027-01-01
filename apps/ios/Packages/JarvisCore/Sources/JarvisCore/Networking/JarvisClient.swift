@@ -569,7 +569,7 @@ public final class JarvisClient: Sendable {
         return Int64(value) != nil
     }
 
-    static func parseRetryAfter(_ value: String?) -> Duration? {
+    static func parseRetryAfter(_ value: String?, now: Date = Date()) -> Duration? {
         guard let value else { return nil }
         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let seconds = Int64(trimmedValue), seconds >= 0 {
@@ -580,7 +580,8 @@ public final class JarvisClient: Sendable {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
         guard let date = formatter.date(from: trimmedValue) else { return nil }
-        return .milliseconds(max(Int64((date.timeIntervalSinceNow * 1_000).rounded(.down)), 0))
+        // Rounded up, so a wait never ends before the named instant.
+        return .milliseconds(max(Int64((date.timeIntervalSince(now) * 1_000).rounded(.up)), 0))
     }
 }
 

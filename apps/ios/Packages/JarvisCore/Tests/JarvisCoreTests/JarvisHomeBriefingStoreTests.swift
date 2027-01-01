@@ -1099,6 +1099,55 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         store.disconnect()
     }
 
+    func testAFractionalWaitIsWaitedAndHeldInFull() async {
+        for wait in [0.5, 1.5] {
+            let named = Duration.milliseconds(Int(wait * 1_000))
+            // A 503: waited before the launch read's second attempt, then held for manual reads.
+            let busy = JarvisHomeBriefingBusy(retryAfter: named)
+            let reader = FakeBriefingReader(reads: [.failure(busy), .failure(busy), pair()])
+            let sleeper = ManualSleeper()
+            let store = makeStore(reader, sleeper: sleeper)
+            store.prefetch()
+            await settle { !sleeper.waits.isEmpty }
+            XCTAssertEqual(sleeper.waits, [wait])
+            sleeper.fire(0)
+            await store.ensure()
+            clock.advance(wait - 0.25)
+            await store.reload()
+            var reads = await reader.readCount
+            XCTAssertEqual(reads, 2, "503 held for \(wait) s")
+            clock.advance(0.25)
+            await store.reload()
+            reads = await reader.readCount
+            XCTAssertEqual(reads, 3)
+            store.disconnect()
+
+            let limited = FakeBriefingReader(
+                reads: [.failure(JarvisClientError.rateLimited(retryAfter: named)), pair()])
+            let other = makeStore(limited, sleeper: ManualSleeper())
+            await other.reload()
+            clock.advance(wait - 0.25)
+            await other.reload()
+            reads = await limited.readCount
+            XCTAssertEqual(reads, 1, "429 held for \(wait) s")
+            clock.advance(0.25)
+            await other.reload()
+            reads = await limited.readCount
+            XCTAssertEqual(reads, 2)
+            other.disconnect()
+        }
+    }
+
+    func testARetryAfterDateIsNeverRoundedDown() {
+        let named = "Fri, 15 Jan 2027 08:00:05 GMT" // `start` + 5 s
+        func wait(at offset: TimeInterval) -> Duration? {
+            JarvisClient.parseRetryAfter(named, now: start.addingTimeInterval(offset))
+        }
+        XCTAssertEqual(wait(at: 3.7655), .milliseconds(1_235))
+        XCTAssertEqual(wait(at: 4.9996), .milliseconds(1))
+        XCTAssertEqual(wait(at: 6), .zero)
+    }
+
     /// A cold start over the same preferences and saved copy, once the copy has been read.
     private func coldStart(
         _ defaults: UserDefaults, _ copies: any JarvisCacheStorage, _ reader: FakeBriefingReader = FakeBriefingReader()
