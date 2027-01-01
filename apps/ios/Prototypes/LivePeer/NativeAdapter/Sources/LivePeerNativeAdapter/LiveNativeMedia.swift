@@ -1,7 +1,9 @@
 #if canImport(WebRTC)
 import AVFoundation
 import Foundation
+import JarvisCore
 import LivePeerPrototype
+import OSLog
 import UIKit
 import WebRTC
 
@@ -22,9 +24,12 @@ import WebRTC
 // What this adapter decides, and what it leaves to the host:
 // - Audio. It puts the library in manual audio mode (`useManualAudio`) with the audio unit off until the broker's
 //   answer is applied, so connecting, a refused call and an early End never start the microphone. The one thing it
-//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker; `LiveAudioHandoff` is
-//   where the host stops Voice's capture engine before the audio unit starts and takes the session back after it
-//   stopped.
+//   does to AVAudioSession itself is move a bare iPhone from the earpiece to the loudspeaker, by the same
+//   `VoiceLoudspeakerRule` as Realtime Voice; `LiveAudioHandoff` is where the host stops Voice's capture engine before
+//   the audio unit starts and takes the session back after it stopped. Activation happens before the library starts its
+//   voice unit, which can move the route again and has no callback, so the call's statistics are read until they show
+//   audio running and the output is checked once more. That start is logged as one content-free line
+//   (`LiveAudioStart.summary`).
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -164,6 +169,10 @@ public final class LiveNativeMedia: LiveMedia {
     private var audioTake = 0
     // Audio belongs to the newest call that took it. An older call closing late must not stop or hand back its audio.
     private static var latestAudioTake = 0
+    private var audioStart = LiveAudioStart()
+    private var audioWatch: Task<Void, Never>?
+    private var audioStartLogged = false
+    private static let audioLog = Logger(subsystem: "com.danaakesen.jarvis", category: "LiveAudio")
 
     public init(
         configuration: LiveNativeConfiguration,
@@ -249,6 +258,7 @@ public final class LiveNativeMedia: LiveMedia {
         }
         guard let sdp = peer.localDescription?.sdp else { throw LiveNativeError.noLocalDescription }
         guard sdp.contains("a=candidate") else { throw LiveNativeError.noIceCandidates }
+        audioStart.mark(.offerReady)
         return sdp
     }
 
@@ -256,6 +266,7 @@ public final class LiveNativeMedia: LiveMedia {
         guard !closed, let peer else { throw LiveNativeError.closed }
         try await setRemoteDescription(peer, RTCSessionDescription(type: .answer, sdp: answer))
         guard !closed else { throw LiveNativeError.closed }
+        audioStart.mark(.answerApplied)
         applyPlayback()
 
         // Only an accepted call reaches here, so a refusal or an early End never touched Voice or the microphone.
@@ -265,6 +276,8 @@ public final class LiveNativeMedia: LiveMedia {
         try await handoff?.liveWillTakeAudio()
         guard !closed else { throw LiveNativeError.closed }
         RTCAudioSession.sharedInstance().isAudioEnabled = true
+        audioStart.mark(.audioEnabled)
+        watchAudioStart()
     }
 
     public func setMicrophoneEnabled(_ enabled: Bool) {
@@ -318,6 +331,7 @@ public final class LiveNativeMedia: LiveMedia {
         // The call is over for the session already. A peer held for the host to hear the hangup says nothing more: it fails or
         // closes when the host closes the provider call, and a newer call that reuses the session must not end for it.
         released = true
+        stopWatchingAudio()
         guard tookAudio else { return }
         tookAudio = false
         let newest = audioTake == Self.latestAudioTake
@@ -330,6 +344,7 @@ public final class LiveNativeMedia: LiveMedia {
     public func close() {
         guard !closed else { return }
         closed = true
+        stopWatchingAudio()
         // Audio first: the microphone is the part Dan can see (the indicator) and must not outlive the call.
         let tookAudio = self.tookAudio
         self.tookAudio = false
@@ -384,6 +399,41 @@ public final class LiveNativeMedia: LiveMedia {
     private func applyPlayback() {
         // A disabled remote audio track plays nothing; the header-level claim, unverified on a device.
         peer?.transceivers.filter { $0.mediaType == .audio }.forEach { $0.receiver.track?.isEnabled = playbackEnabled }
+    }
+
+    /// Reads the call's own statistics until audio is shown running and Jarvis has sounded, at most a minute.
+    private func watchAudioStart() {
+        audioWatch?.cancel()
+        audioWatch = Task { [weak self] in
+            let deadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while !Task.isCancelled, ContinuousClock.now < deadline {
+                guard await self?.readAudioStart() == true else { break }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            if !Task.isCancelled { self?.logAudioStart() }
+        }
+    }
+
+    /// False once there is nothing left to read, or a newer call owns the audio.
+    private func readAudioStart() async -> Bool {
+        guard !closed, !released, let peer else { return false }
+        let records = await readStatistics(peer)
+        guard !closed, !released, !Task.isCancelled, audioTake == Self.latestAudioTake else { return false }
+        if let records, audioStart.read(records, output: liveAudioOutput()) { bridge.audioUnitProvenRunning() }
+        return !audioStart.isSettled
+    }
+
+    private func stopWatchingAudio() {
+        audioWatch?.cancel()
+        audioWatch = nil
+        logAudioStart()
+    }
+
+    private func logAudioStart() {
+        guard !audioStartLogged, audioStart.times[.audioEnabled] != nil else { return }
+        audioStartLogged = true
+        if let activatedAt = bridge.activatedAt { audioStart.mark(.sessionActive, at: activatedAt) }
+        Self.audioLog.notice("Live audio start ms \(self.audioStart.summary, privacy: .public)")
     }
 
     // MARK: Video
@@ -496,6 +546,16 @@ public final class LiveNativeMedia: LiveMedia {
 
     private func deliver(_ event: LiveNativeEvent) {
         guard !closed, !released else { return }
+        switch event {
+        case .connection(.connected): audioStart.mark(.connected)
+        case .audioRouteChanged where tookAudio: audioStart.route(liveAudioOutput())
+        case let .dataMessage(data, isBinary: false): audioStart.providerEvent(data)
+        case .audioInterruptionEnded where tookAudio:
+            // The library restarts its voice unit after this, so the output is checked again once audio runs.
+            audioStart.interruptionEnded()
+            watchAudioStart()
+        default: break
+        }
         onEvent(event)
     }
 }
@@ -579,6 +639,19 @@ private func statsRecord(_ statistics: RTCStatistics) -> LiveStatsRecord {
     return LiveStatsRecord(type: statistics.type, kind: kind, numbers: numbers)
 }
 
+/// The current output as a class. An earpiece anywhere in the route counts, as it does for the loudspeaker rule.
+private func liveAudioOutput() -> LiveAudioOutput {
+    let ports = AVAudioSession.sharedInstance().currentRoute.outputs.map(\.portType)
+    if ports.contains(.builtInReceiver) { return .earpiece }
+    guard let port = ports.first else { return .other }
+    switch port {
+    case .builtInSpeaker: return .loudspeaker
+    case .headphones, .lineOut, .usbAudio: return .wired
+    case .bluetoothHFP, .bluetoothA2DP, .bluetoothLE: return .bluetooth
+    default: return .other
+    }
+}
+
 /// Passes on the picture size a preview draws.
 private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
     private let report: @MainActor (CGSize) -> Void
@@ -595,13 +668,15 @@ private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
 }
 
 /// Receives the library's delegate callbacks on its own threads and forwards them. It holds no call state of its own
-/// beyond whether the audio unit is running.
+/// beyond whether the audio unit is running and what the loudspeaker rule has seen of this call's route.
 final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDelegate, RTCAudioSessionDelegate,
     @unchecked Sendable
 {
     private let lock = NSLock()
     private var emitter: (@Sendable (LiveNativeEvent) -> Void)?
     private var audioRunning = false
+    private var sessionActivatedAt: ContinuousClock.Instant?
+    private var loudspeaker = VoiceLoudspeakerRule()
 
     var emit: (@Sendable (LiveNativeEvent) -> Void)? {
         get { lock.withLock { emitter } }
@@ -609,6 +684,8 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     }
 
     var isAudioRunning: Bool { lock.withLock { audioRunning } }
+
+    var activatedAt: ContinuousClock.Instant? { lock.withLock { sessionActivatedAt } }
 
     private func send(_ event: LiveNativeEvent) { emit?(event) }
 
@@ -646,6 +723,7 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
     // RTCAudioSessionDelegate, called on a system notification thread or a WebRTC thread (per the header).
     func audioSessionDidBeginInterruption(_ session: RTCAudioSession) {
+        lock.withLock { loudspeaker.audioInterrupted() }
         send(.audioInterruptionBegan)
     }
 
@@ -658,6 +736,7 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
         _ session: RTCAudioSession, reason: AVAudioSession.RouteChangeReason, previousRoute: AVAudioSessionRouteDescription
     ) {
         // The loudspeaker override ends with any route change, so unplugging headphones lands on the earpiece again.
+        lock.withLock { loudspeaker.routeChanged(reason, on: .sharedInstance()) }
         if session.isAudioEnabled { preferLoudspeaker() }
         send(.audioRouteChanged(reason))
     }
@@ -668,15 +747,22 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     /// WebRTC has just activated its voice-chat session and has not started the audio unit yet.
     @objc(audioSession:didSetActive:)
     func audioSession(_ session: RTCAudioSession, didSetActive active: Bool) {
-        if active { preferLoudspeaker() }
+        guard active else { return }
+        lock.withLock { if sessionActivatedAt == nil { sessionActivatedAt = .now } }
+        preferLoudspeaker()
     }
 
     /// Voice chat puts a bare iPhone on the earpiece. Live has no speaker button, so it plays on the loudspeaker there,
-    /// as Realtime does. Only the earpiece is moved: headphones, AirPods and every other output keep the route.
+    /// as Realtime does.
     private func preferLoudspeaker() {
-        let audio = AVAudioSession.sharedInstance()
-        guard audio.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) else { return }
-        try? audio.overrideOutputAudioPort(.speaker)
+        try? lock.withLock { loudspeaker }.apply(to: .sharedInstance())
+    }
+
+    /// The statistics showed the call's audio running: the output is checked once more, and from here an earpiece Dan
+    /// picks is his choice.
+    func audioUnitProvenRunning() {
+        preferLoudspeaker()
+        lock.withLock { loudspeaker.audioStarted() }
     }
 
     func audioSessionDidStartPlayOrRecord(_ session: RTCAudioSession) { lock.withLock { audioRunning = true } }

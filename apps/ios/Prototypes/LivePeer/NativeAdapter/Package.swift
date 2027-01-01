@@ -43,12 +43,14 @@ let package = Package(
     products: [.library(name: "LivePeerNativeAdapter", targets: ["LivePeerNativeAdapter"])],
     dependencies: [
         .package(path: ".."),
+        .package(path: "../../../Packages/JarvisCore"),
         .package(url: "https://github.com/stasel/WebRTC.git", exact: "159.0.0"),
     ],
     targets: [
         .target(
             name: "LivePeerNativeAdapter",
             dependencies: [
+                .product(name: "JarvisCore", package: "JarvisCore"),
                 .product(name: "LivePeerPrototype", package: "LivePeer"),
                 .product(name: "WebRTC", package: "WebRTC"),
             ],

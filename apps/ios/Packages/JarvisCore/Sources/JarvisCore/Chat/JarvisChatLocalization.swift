@@ -90,6 +90,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case cameraFrameUnavailable = "chat.plus.cameraFrameUnavailable"
     case screenFrameUnavailable = "chat.plus.screenFrameUnavailable"
     case plusMenuHint = "chat.plus.menuHint"
+    case plusActivity = "chat.plus.activity"
     case flipCamera = "chat.camera.flip"
     case cameraLens = "chat.camera.lens"
     case lensUltraWide = "chat.camera.lens.ultraWide"

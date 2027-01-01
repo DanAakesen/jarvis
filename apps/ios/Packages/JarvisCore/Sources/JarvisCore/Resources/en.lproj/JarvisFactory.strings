@@ -133,6 +133,13 @@
 "factory.building" = "Building";
 "factory.deploying" = "Deploying";
 "factory.released" = "Released";
+"factory.releaseCurrent" = "Current";
+"factory.releaseSuperseded" = "Superseded";
+"factory.releaseUnconfirmed" = "Unconfirmed";
+"factory.releaseMerged" = "Merged";
+"factory.releaseUntitled" = "Change from %@";
+"factory.releaseNoResult" = "No delivery result is recorded.";
+"factory.builtFrom" = "Built from";
 "factory.failed" = "Failed";
 "factory.queued" = "Queued";
 "factory.success" = "Success";

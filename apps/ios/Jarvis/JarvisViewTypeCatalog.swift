@@ -124,6 +124,8 @@ enum JarvisViewTypeCatalog {
         ("JarvisGitHubUsageSection", { JarvisGitHubUsageSection.Body.self }),
         ("JarvisGlassRowBackground", { JarvisGlassRowBackground.Body.self }),
         ("JarvisGlassSurface", { JarvisGlassSurface.Body.self }),
+        ("JarvisGrocerySection", { JarvisGrocerySection.Body.self }),
+        ("JarvisGrocerySettingsPage", { JarvisGrocerySettingsPage.Body.self }),
         ("JarvisGroupHeading", { JarvisGroupHeading.Body.self }),
         ("JarvisHairline", { JarvisHairline.Body.self }),
         ("JarvisHeaderSearchButton", { JarvisHeaderSearchButton.Body.self }),

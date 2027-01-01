@@ -576,6 +576,32 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testChatNowBarShowsOnlyForWorkThatNeedsDanOrUnreadableActivity() throws {
+        let now = ISO8601DateFormatter().string(from: Date())
+        let quiet = BackgroundTaskPresentation(tasks: [
+            BackgroundTaskRecord(jobId: "1", kind: "research", title: "Running", status: .running,
+                                 startedAt: now, updatedAt: now),
+            BackgroundTaskRecord(jobId: "2", kind: "image", title: "Quiet failure", status: .failed,
+                                 startedAt: now, updatedAt: now),
+        ])
+        func feed(_ category: String, confirmations: String = "") throws -> JarvisNowFeed {
+            let body = #"{"running":[],"items":[{"id":"1","category":"\#(category)","title":"Item","at":"\#(now)"}],"#
+                + #""updatedAt":"\#(now)","confirmations":[\#(confirmations)]}"#
+            return try JSONDecoder().decode(JarvisNowFeed.self, from: Data(body.utf8))
+        }
+        func title(_ feed: JarvisNowFeed?, isUnavailable: Bool = false) -> String? {
+            JarvisNowBar.title(needsYou: JarvisNowBar.needsYouCount(feed: feed, tasks: quiet),
+                               isUnavailable: isUnavailable)
+        }
+
+        XCTAssertNil(title(nil))
+        XCTAssertNil(title(try feed("release")))
+        XCTAssertEqual(title(try feed("release"), isUnavailable: true), "Now unavailable · Retry")
+        let approval = #"{"id":"c","actionKind":"delete","summary":"Delete","expiresAt":"\#(now)"}"#
+        XCTAssertEqual(title(try feed("release", confirmations: approval)), "Needs you · 1")
+        XCTAssertEqual(title(try feed("alert"), isUnavailable: true), "Needs you · 1")
+    }
+
     func testOwnerCanReadEditAndReopenBothTargetPages() async throws {
         for training in [true, false] {
             let kind = training ? "training" : "nutrition"

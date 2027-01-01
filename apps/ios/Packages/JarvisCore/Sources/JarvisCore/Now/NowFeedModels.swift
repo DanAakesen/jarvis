@@ -141,6 +141,23 @@ public struct JarvisNowFeed: Codable, Equatable, Sendable {
     public let confirmations: [PendingConfirmation]
 }
 
+/// Chat's bar above the composer. It appears only while something waits for Dan or Activity cannot be read;
+/// releases, running work and quiet failures stay in Activity without raising it.
+public enum JarvisNowBar {
+    public static func needsYouCount(feed: JarvisNowFeed?, tasks: BackgroundTaskPresentation) -> Int {
+        guard let feed else { return tasks.needsYouCount }
+        return feed.confirmations.count + tasks.needsYouCount + feed.items.filter {
+            $0.category == .attention || $0.category == .credential || $0.category == .alert
+        }.count
+    }
+
+    /// Nil means no bar.
+    public static func title(needsYou: Int, isUnavailable: Bool) -> String? {
+        if needsYou > 0 { return "Needs you · \(needsYou)" }
+        return isUnavailable ? "Now unavailable · Retry" : nil
+    }
+}
+
 public enum JarvisNowFeedClientError: Error, Equatable, Sendable {
     case invalidActivityID
     case activityUnavailable

@@ -563,16 +563,18 @@ final class JarvisUsageProvidersTests: XCTestCase {
 
     @MainActor
     func testACancelledReadLeavesTheHeldFigureAndClearsLoading() async throws {
-        let store = JarvisProviderUsageStore()
+        // The fixture bill belongs to this local day. A different day correctly discards it before the read.
+        let day = try XCTUnwrap(JarvisUsageDates.instant("2026-12-13T11:00:00Z"))
+        let store = JarvisProviderUsageStore(clock: { day })
         let (account, gate) = try makeGatedClient()
         let key = JarvisProviderUsageStore.AzureKey(period: .currentMonth, groupBy: "service")
 
-        let first = startAzureRead(store, key, account)
+        let first = startAzureRead(store, key, account, now: day)
         try await waitForRead(on: gate)
         await gate.release(.success(HTTPResponse(statusCode: 200, body: Data(azureBody(total: 70).utf8))))
         await first.value
 
-        let second = startAzureRead(store, key, account)
+        let second = startAzureRead(store, key, account, now: day)
         try await waitForRead(on: gate)
         await gate.release(.failure(CancellationError()))
         await second.value

@@ -816,4 +816,84 @@ final class ChatFollowStateTests: XCTestCase {
         XCTAssertTrue(restedAtBottom.scrollPhaseChanged(.idle))
         XCTAssertTrue(restedAtBottom.isFollowing)
     }
+
+    @MainActor
+    func testScrollFramesKeepTheExactViewportAndPublishOnlyWhatTheScreenDraws() {
+        let store = ChatFollowStore()
+        var previous = ChatFollowState.Viewport(offset: 2_400, top: 0, bottom: 2_400)
+        _ = store.viewportChanged(from: previous, to: previous, followsCarPlayVoice: false)
+        var published: [ChatFollowState.Presentation] = []
+        var stateChanges = 0
+        var alignments = 0
+        func phase(_ phase: ChatFollowState.Phase) {
+            if let changed = store.apply({ $0.scrollPhaseChanged(phase) }).changed { published.append(changed) }
+        }
+
+        // Drag up 1,200 points and back down, each half ending in a coast.
+        for step in 1...240 {
+            if step == 1 || step == 121 {
+                phase(.tracking)
+                phase(.dragging)
+            }
+            if step == 61 || step == 181 { phase(.coasting) }
+            let offset = 2_400 - Double(step <= 120 ? step : 240 - step) * 10
+            let next = ChatFollowState.Viewport(offset: offset, top: 0, bottom: 2_400)
+            let before = store.state
+            let frame = store.viewportChanged(from: previous, to: next, followsCarPlayVoice: false)
+            if store.state != before { stateChanges += 1 }
+            if let changed = frame.changed { published.append(changed) }
+            if frame.align { alignments += 1 }
+            XCTAssertEqual(store.latestViewport, next)
+            XCTAssertEqual(store.state.lastViewport, next)
+            previous = next
+            if step == 120 || step == 240 { phase(.idle) }
+        }
+
+        XCTAssertEqual(stateChanges, 240)
+        XCTAssertEqual(published.map(\.isFollowing), [false, true])
+        XCTAssertEqual(published.map(\.showsJumpToLatest), [true, false])
+        XCTAssertEqual(alignments, 0)
+    }
+
+    @MainActor
+    func testPinnedGrowingReplyAlignsWithoutRedrawingAndBoundsRetries() {
+        let store = ChatFollowStore()
+        var settled = ChatFollowState.Viewport(offset: 1_000, top: 0, bottom: 1_000)
+        var published = 0
+        var alignments = 0
+        func frame(_ next: ChatFollowState.Viewport) {
+            let result = store.viewportChanged(from: settled, to: next, followsCarPlayVoice: false)
+            if result.changed != nil { published += 1 }
+            if result.align { alignments += 1 }
+            settled = next
+        }
+
+        for step in 1...30 {
+            let bottom = 1_000 + Double(step) * 20
+            frame(.init(offset: bottom - 20, top: 0, bottom: bottom))
+            frame(.init(offset: bottom, top: 0, bottom: bottom))
+        }
+        XCTAssertEqual(alignments, 30)
+        XCTAssertEqual(published, 0)
+
+        alignments = 0
+        for offset in [1_590.0, 1_591, 1_590, 1_591, 1_590] { frame(.init(offset: offset, top: 0, bottom: 1_600)) }
+        XCTAssertEqual(alignments, 3)
+    }
+
+    @MainActor
+    func testRenderCacheMakesEachValueOnceUntilItIsEvicted() {
+        let cache = ChatRenderCache<String, Int>(limit: 2)
+        var made = 0
+        func value(_ key: String) -> Int {
+            cache.value(for: key) {
+                made += 1
+                return made
+            }
+        }
+
+        XCTAssertEqual([value("a"), value("a"), value("b"), value("a")], [1, 1, 2, 1])
+        XCTAssertEqual(made, 2)
+        XCTAssertEqual([value("c"), value("b"), value("a")], [3, 2, 4])
+    }
 }

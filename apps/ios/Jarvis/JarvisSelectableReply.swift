@@ -10,7 +10,21 @@ struct JarvisSelectableReply: UIViewRepresentable {
     var onTap: (() -> Void)? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
-    @Environment(\.chatSelectionChanged) private var selectionChanged
+    @Environment(\.chatSelectionReporter) private var selectionReporter
+
+    // Shared by every reply, so one that scrolls back into view is not parsed or laid out again (#2858).
+    private static let texts = ChatRenderCache<Coordinator.Rendered, NSAttributedString>()
+    private static let sizes = ChatRenderCache<SizeKey, CGSize>(limit: 400)
+
+    private struct SizeKey: Hashable {
+        let rendered: Coordinator.Rendered
+        /// The size the text view draws at now, which UIKit can change before the next update.
+        let textSize: UIContentSizeCategory
+        let width: CGFloat
+    }
+
+    /// The streaming reply changes with every update, so keeping its versions would only cost memory.
+    private var isKept: Bool { identifier != "chat.reply.streaming" }
 
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
@@ -36,7 +50,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate, UITextViewDelegate {
         /// Everything the attributed text is built from; an unchanged value keeps the text already shown.
-        struct Rendered: Equatable {
+        struct Rendered: Hashable {
             let text: String
             let rendersMarkdown: Bool
             let textSize: UIContentSizeCategory
@@ -45,6 +59,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
         }
 
         var rendered: Rendered?
+        var linkPalette: JarvisPaletteSelection?
         var onTap: (() -> Void)?
         var selectionChanged: ((Bool) -> Void)?
         var isUpdatingView = false
@@ -92,10 +107,16 @@ struct JarvisSelectableReply: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.onTap = onTap
-        context.coordinator.selectionChanged = { selectionChanged(identifier, $0) }
+        context.coordinator.selectionChanged = { [selectionReporter] in selectionReporter?.report(identifier, $0) }
         _ = dynamicTypeSize
         view.accessibilityIdentifier = identifier
-        view.linkTextAttributes = [.foregroundColor: UIColor(JarvisPalette.shared.primaryColor)]
+        // Assigning link attributes redraws the text, so only a new palette does it. Comparing the colours would not:
+        // each dynamic colour is its own object.
+        let palette = JarvisPalette.shared.selection
+        if context.coordinator.linkPalette != palette {
+            context.coordinator.linkPalette = palette
+            view.linkTextAttributes = [.foregroundColor: UIColor(palette.primaryColor)]
+        }
         // Every Chat update reaches every visible reply: parsing its Markdown again each time held the main thread
         // while another reply streamed in (#2858).
         let rendered = Coordinator.Rendered(
@@ -104,7 +125,9 @@ struct JarvisSelectableReply: UIViewRepresentable {
         )
         guard context.coordinator.rendered != rendered else { return }
         context.coordinator.rendered = rendered
-        let value = attributedText(traits: view.traitCollection)
+        let value = isKept
+            ? Self.texts.value(for: rendered) { attributedText(traits: view.traitCollection) }
+            : attributedText(traits: view.traitCollection)
         // Activity updates must not reset the owner's selection.
         if !view.attributedText.isEqual(to: value) {
             let selection = view.selectedRange
@@ -133,6 +156,13 @@ struct JarvisSelectableReply: UIViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         let proposedWidth = proposal.width ?? JarvisChatScreenMetrics.chatMessageMaximumWidth
+        guard isKept, let rendered = context.coordinator.rendered else { return measure(uiView, width: proposedWidth) }
+        let key = SizeKey(
+            rendered: rendered, textSize: uiView.traitCollection.preferredContentSizeCategory, width: proposedWidth)
+        return Self.sizes.value(for: key) { measure(uiView, width: proposedWidth) }
+    }
+
+    private func measure(_ uiView: UITextView, width proposedWidth: CGFloat) -> CGSize {
         let width: CGFloat
         if rendersMarkdown {
             width = proposedWidth

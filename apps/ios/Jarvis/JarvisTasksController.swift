@@ -266,11 +266,11 @@ final class JarvisTasksController: ObservableObject {
 
 /// Keeps the app running for a short while after it leaves the screen, so a delete that was waiting is still sent.
 @MainActor
-private final class JarvisBackgroundGrant {
+final class JarvisBackgroundGrant {
     private var identifier = UIBackgroundTaskIdentifier.invalid
 
-    func begin() {
-        identifier = UIApplication.shared.beginBackgroundTask(withName: "tasks.delete") { [weak self] in Task { @MainActor in self?.end() } }
+    func begin(name: String = "tasks.delete") {
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in Task { @MainActor in self?.end() } }
     }
 
     func end() {

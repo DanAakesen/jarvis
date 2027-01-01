@@ -306,13 +306,45 @@ public enum FactoryReleaseStatus: String, Codable, Sendable {
     case failed
 }
 
+/// What deployment evidence says about a release. The stored status only records what the producer saw.
+public enum FactoryReleaseState: String, Codable, Sendable {
+    case current
+    case released
+    case superseded
+    case deploying
+    case failed
+    case cancelled
+    case unconfirmed
+    case merged
+}
+
 public struct FactoryRelease: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let version: String
     public let sha: String
-    public let status: FactoryReleaseStatus
+    public let status: FactoryReleaseStatus?
     public let createdAt: String
     public let releasedAt: String?
+    /// The four evidence fields are missing from services built before them and from copies an older app cached, and
+    /// `state` stays text so a value this app does not know cannot fail the whole list.
+    public let title: String?
+    public let state: String?
+    public let detail: String?
+    public let deliveredAt: String?
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        version = try values.decode(String.self, forKey: .version)
+        sha = try values.decode(String.self, forKey: .sha)
+        status = try? values.decode(FactoryReleaseStatus.self, forKey: .status)
+        createdAt = try values.decode(String.self, forKey: .createdAt)
+        releasedAt = try values.decodeIfPresent(String.self, forKey: .releasedAt)
+        title = try values.decodeIfPresent(String.self, forKey: .title)
+        state = try values.decodeIfPresent(String.self, forKey: .state)
+        detail = try values.decodeIfPresent(String.self, forKey: .detail)
+        deliveredAt = try values.decodeIfPresent(String.self, forKey: .deliveredAt)
+    }
 }
 
 public struct FactoryReleasePullRequest: Codable, Equatable, Identifiable, Sendable {
