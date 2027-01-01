@@ -829,7 +829,8 @@ describe('repeating a write', () => {
   });
 
   it('checks a second page before adding a same-titled event in a wake', async () => {
-    const { call, calls } = tools({ calendarPage: calendarPages([[], [event('second', 'Sample', '10:00', '11:00')]]) });
+    const same = { id: 'second', summary: 'Sample', start: { date: '2026-11-23' }, end: { date: '2026-11-24' } };
+    const { call, calls } = tools({ calendarPage: calendarPages([[], [same]]) });
     const result = await call('calendar_create_event', { subject: 'Sample', startDate: '2026-11-23', endDate: '2026-11-24' },
       null, '00000000-0000-4000-8000-000000000701');
     expect(result).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('already on the calendar') } });
@@ -848,10 +849,32 @@ describe('repeating a write', () => {
     expect(await call('calendar_create_event', stay, null, wake))
       .toMatchObject({ outcome: 'ok', result: { status: 'completed', eventId: 'created-stay' } });
     expect(writes(calls)).toEqual([expect.objectContaining({ method: 'POST', sendUpdates: 'none', body: { summary: 'Invented stay', start: { date: '2026-11-26' }, end: { date: '2026-11-28' }, location: 'Invented place' } })]);
-    // A later wake finds the entry, whatever form it was saved in, and adds nothing.
-    expect(await call('calendar_create_event', { ...stay, subject: ' invented STAY ', location: 'Elsewhere' }, null, '00000000-0000-4000-8000-000000000705'))
-      .toEqual({ outcome: 'refused', result: { refused: 'An event with this title is already on the calendar at that time. Nothing was created.' } });
+    // A later wake finds the entry, whatever its case, and adds nothing.
+    expect(await call('calendar_create_event', { ...stay, subject: ' invented STAY ' }, null, '00000000-0000-4000-8000-000000000705'))
+      .toEqual({ outcome: 'refused', result: { refused: 'This event is already on the calendar, with the same title, time and place. Nothing was created.' } });
     expect(writes(calls)).toHaveLength(1);
+  });
+
+  it('adds a wake booking that shares a title but not the time or place, and refuses only the same entry', async () => {
+    const booked = event('booked', 'Invented class', '10:00', '11:00', {
+      location: 'Invented Hall, 1 Sample Street', extendedProperties: { private: { jarvisMailThread: 'thread-a' } },
+    });
+    const events = [booked];
+    // The scripted client would otherwise answer Google's mail-thread lookup with every event.
+    const { call, calls } = tools({ events, calendarPage: query => ({ items: query.has('privateExtendedProperty') ? [] : events }) });
+    const add = (from: string, to: string, extra: Json = {}) => call('calendar_create_event', {
+      subject: 'Invented class', startDateTime: `2026-11-23T${from}:00+01:00`, endDateTime: `2026-11-23T${to}:00+01:00`, ...extra,
+    }, null, '00000000-0000-4000-8000-000000003021');
+    for (const extra of [{}, { location: 'Invented Hall' }, { location: 'Invented Hall', mailThreadId: 'threadb' }]) {
+      expect(await add('10:00', '11:00', extra)).toMatchObject({ outcome: 'refused', result: { refused: expect.stringContaining('same title, time and place') } });
+    }
+    expect(writes(calls)).toEqual([]);
+    for (const [from, to, extra] of [
+      ['10:00', '12:00', {}], ['10:30', '11:00', {}], ['10:00', '11:00', { location: 'Other Hall', mailThreadId: 'threadc' }],
+    ] as const) {
+      expect(await add(from, to, extra)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    }
+    expect(writes(calls)).toHaveLength(3);
   });
 
   it.each([false, true])('links both legs to one confirmation and retries only a missing leg (interrupted=%s)', async interrupted => {
@@ -1750,6 +1773,21 @@ describe('repeating a write', () => {
       expect(writes(retry.calls)).toHaveLength(0);
     });
 
+  it('creates different events asked for together at one start, once each, also when retried after a restart', async () => {
+    const store = sqlStore();
+    const before = tools({}, store);
+    const restarted = tools({}, store);
+    const events = [create, { ...create, subject: 'School pickup' }, { ...create, subject: 'Call the plumber' }];
+    for (const [instance, replayed] of [[before, false], [before, true], [restarted, true]] as const) {
+      const outcomes = await Promise.all(events.map(input => instance.call('calendar_create_event', input)));
+      for (const outcome of outcomes) {
+        expect(outcome).toMatchObject({ outcome: 'ok', result: { status: 'completed', ...(replayed ? { replayed } : {}) } });
+      }
+    }
+    expect(writes(before.calls)).toHaveLength(3);
+    expect(writes(restarted.calls)).toHaveLength(0);
+  });
+
   it.each(effects)('$name writes once when the same and a reworded call arrive together, also at a second instance',
     async ({ name, input, reworded }) => {
       const store = sqlStore();
@@ -2039,6 +2077,36 @@ ${selected.description}`,
       start: { dateTime: args.startDateTime }, end: { dateTime: args.endDateTime } });
     expect(calls.filter(item => item.method === 'GET' && item.path.endsWith(`/${String(saved.id)}`)).length)
       .toBeGreaterThanOrEqual(1);
+  });
+
+  it('adds the leg beside an entry that only mentions the route, and still counts real travel there', async () => {
+    const padel = event('padel', 'Padel', '18:00', '19:00');
+    const leg = { toEventId: 'padel', from: 'Home', to: 'Nørre Hall', summary: 'Drive to padel',
+      startDateTime: '2026-11-23T17:40:00+01:00', endDateTime: '2026-11-23T18:00:00+01:00' };
+    const destinationOnly = { ...leg, from: undefined };
+    const other = (summary: string, extra: Json = {}, id = 'other') => event(id, summary, '17:30', '18:00', extra);
+    const add = async (entry: Json, input: Json) => (await tools({ events: [padel, entry] }).call('calendar_add_travel_buffer', input)).result;
+
+    for (const [entry, input] of [
+      [other('Plan the move from Home to Nørre Hall'), leg],
+      [other('Planning call', { description: 'Agenda: Home → Nørre Hall' }), leg],
+      [other('Welcome to Nørre Hall'), destinationOnly],
+      [other('Introduction', { location: 'Bus to Nørre Hall' }), destinationOnly],
+      // A confirmation Jarvis added is an appointment, not a travel block.
+      [other('Booking', { description: 'Home to Nørre Hall', extendedProperties: { private: { jarvisMailThread: 't' } } }, 'b'.repeat(64)), leg],
+    ] as const) {
+      expect(await add(entry, input), String(entry.summary)).toMatchObject({ status: 'completed', detail: expect.stringContaining('saved') });
+    }
+    for (const [entry, input] of [
+      [other('Home → Nørre Hall'), leg],
+      [other('Home to Nørre Hall'), destinationOnly],
+      [other('Tur fra Home til Nørre Hall'), leg],
+      [other('Train', { description: 'Home to Nørre Hall' }), leg],
+      [other('Kør til Nørre Hall'), destinationOnly],
+      [other('Outbound estimate', { description: 'From Home to Nørre Hall.' }, 'a'.repeat(64)), leg],
+    ] as const) {
+      expect(await add(entry, input), String(entry.summary)).toMatchObject({ changed: false, eventId: entry.id, detail: 'Travel already exists.' });
+    }
   });
 
   const allDayEntries = (): Json[] => [

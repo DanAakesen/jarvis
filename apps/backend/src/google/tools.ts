@@ -32,7 +32,7 @@ import {
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
-import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
+import { googleWriteLedger, googleWriteTurn, words, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
@@ -332,16 +332,26 @@ function refuseInWake(request: FastifyRequest, refusal: string): void {
 /** The private event property that ties an event a wake created to the mail thread it came from. */
 const mailThreadProperty = 'jarvisMailThread';
 
-// The owner's own travel can be marked free. Require the same direction and overlapping times.
+const travelTitle = /^ (?:drive|driving|travel|trip|train|flight|fly|bus|taxi|ride|commute|kørsel|kør|kører|køretur|tur|tog|rejse|transport) /u;
+
+// The owner's own travel can be marked free. Require the same direction, overlapping times and an entry that is travel:
+// Jarvis's block, a travel title or a title that starts with the route. Other text mentioning the route is not travel.
 // Chat's phone route knows only the destination, so require an explicit arrival there.
 function coversDrive(event: Record<string, unknown>, from?: string, to?: string) {
-  const words = (value: string) => ' ' + value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
   if (!to || !words(to).trim()) return false;
   const destination = words(to);
   const origin = from && words(from);
+  const routeWords = (value: string) => words(value.replace(/(?:[-=]>|→|–|—| - )/gu, ' to '));
+  const title = typeof event.summary === 'string' ? routeWords(event.summary) : '';
+  const jarvisBlock = madeByJarvis(String(event.id), event) &&
+    object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined;
+  if (!jarvisBlock && !travelTitle.test(title) &&
+      !(origin ? [origin] : [' home ', ' hjem ']).some(start => ['to', 'til'].some(at => title.startsWith(start + at + destination)))) {
+    return false;
+  }
   return [event.summary, event.description, event.location].some(field => {
     if (typeof field !== 'string') return false;
-    const route = words(field.replace(/(?:[-=]>|→|–|—| - )/gu, ' to '));
+    const route = routeWords(field);
     const at = route.indexOf(destination);
     if (at < 0) return false;
     const before = route.slice(0, at + 1);
@@ -1562,13 +1572,19 @@ export function createGoogleModule(
                   google.calendarCounts?.({ duplicatesRefused: 1 });
                   throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.');
                 }
+                // A shared title is not identity: only the same title, time and place is the same entry. A place left out matches.
+                const place = (value: unknown) => typeof value === 'string' && value.trim() ? words(value) : '';
+                const wanted = place(event.body.location);
                 if (copies.some(e => {
                   const times = eventTimes(e, timeZone);
-                  return times && times.start < event.window.end && times.end > event.window.start &&
+                  const held = place(e.location);
+                  return times && times.start.getTime() === event.window.start.getTime() &&
+                    times.end.getTime() === event.window.end.getTime() &&
+                    (!held || !wanted || held.includes(wanted) || wanted.includes(held)) &&
                     typeof e.summary === 'string' && e.summary.trim().toLowerCase() === event.subject.trim().toLowerCase();
                 })) {
                   google.calendarCounts?.({ duplicatesRefused: 1 });
-                  throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+                  throw new ToolRefusal('This event is already on the calendar, with the same title, time and place. Nothing was created.');
                 }
               }
               let created: Record<string, unknown> = {};
