@@ -1028,6 +1028,15 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
             XCTAssertEqual(sent, leaves ? 1 : 2)
             XCTAssertEqual(store.items.map(\.id), leaves ? [] : ["a"])
             store.disconnect()
+            if leaves {
+                let next = RecordingTransport(body: launchAnswer)
+                store.connect(JarvisHomeBriefingClient(client: try apiClient(next)))
+                XCTAssertFalse(store.isHeld, "the left sign-in's wait is not the next one's")
+                await store.reload()
+                sent = await next.sent.count
+                XCTAssertEqual(sent, 1)
+                store.disconnect()
+            }
         }
 
         let limited = RecordingTransport(first: [HTTPResponse(statusCode: 429, headers: ["Retry-After": "1"])])
@@ -1047,6 +1056,47 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
             XCTAssertEqual(sent, 1, "\(status)")
             store.disconnect()
         }
+    }
+
+    func testA503ThatEndsTheLaunchReadHoldsEveryLaterReadUntilItsWaitIsOver() async throws {
+        func busy(_ seconds: Int) -> HTTPResponse {
+            HTTPResponse(statusCode: 503, headers: ["Retry-After": "\(seconds)"])
+        }
+        // A wait too long for the launch read, and a fresh one named on its second attempt.
+        for (replies, attempts) in [([busy(60)], 1), ([busy(5), busy(60)], 2)] {
+            let transport = RecordingTransport(body: launchAnswer, first: replies)
+            let sleeper = ManualSleeper()
+            let store = try launched(transport, sleeper: sleeper)
+            if attempts == 2 {
+                for _ in 0..<10_000 where sleeper.waits.isEmpty { await Task.yield() }
+                sleeper.fire(0)
+            }
+            await store.ensure()
+            XCTAssertTrue(store.isHeld)
+            XCTAssertEqual(store.failure, .error)
+            XCTAssertFalse(store.isReadAfterLastExpiryScheduled, "the launch read was the only automatic retry")
+            await store.reload()
+            clock.advance(59)
+            await store.reload()
+            await store.ensure()
+            var sent = await transport.sent.count
+            XCTAssertEqual(sent, attempts, "neither Try again nor a refresh overrules the wait")
+            clock.advance(1)
+            await store.reload()
+            sent = await transport.sent.count
+            XCTAssertEqual(sent, attempts + 1)
+            XCTAssertEqual(store.items.map(\.id), ["a"])
+            store.disconnect()
+        }
+
+        // Chat refused a message meanwhile, so the answer is dropped; the server's wait is not.
+        let dropped = RecordingTransport(body: launchAnswer, first: [busy(60)])
+        let store = try launched(dropped)
+        await store.reloadAfterRefusal()
+        let sent = await dropped.sent.count
+        XCTAssertEqual(sent, 1)
+        XCTAssertTrue(store.isHeld)
+        store.disconnect()
     }
 
     /// A cold start over the same preferences and saved copy, once the copy has been read.

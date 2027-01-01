@@ -616,7 +616,9 @@ public final class JarvisHomeBriefingStore {
         isLoading = false
         if case .failure(let error) = result, error is CancellationError { return }
         guard started == epoch else {
-            // Chat refused a message meanwhile: this answer may predate it, so read again next time.
+            // Chat refused a message meanwhile: this answer may predate it, so read again next time. A wait a 503
+            // named still stands.
+            if case .failure(let busy as JarvisHomeBriefingBusy) = result { hold(after: busy) }
             checkedAt = nil
             return
         }
@@ -648,15 +650,19 @@ public final class JarvisHomeBriefingStore {
     }
 
     private func hold(after error: Error) {
-        guard case JarvisClientError.rateLimited(let retryAfter) = error, let retryAfter else { return }
-        let seconds = min(Double(retryAfter.components.seconds), 3_600)
+        // A 503's wait left by the launch read holds like a 429's, but that read has had its retry, so it arms no other.
+        let busy = error as? JarvisHomeBriefingBusy
+        var named = busy?.retryAfter
+        if case JarvisClientError.rateLimited(let wait) = error { named = wait }
+        guard let named else { return }
+        let seconds = min(Double(named.components.seconds), 3_600)
         guard seconds > 0 else { return }
         let until = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
         holdUntil = until
         scheduleHoldRelease(until: until)
         // With nothing to show, the wait ends in one read rather than in a card that waits for a tap. The read that
         // ends a wait does not arm another, so a server that keeps answering 429 is asked once per initiating read.
-        if items.isEmpty, !recoveringRead { scheduleReadAfterLastExpiry() }
+        if items.isEmpty, busy == nil, !recoveringRead { scheduleReadAfterLastExpiry() }
     }
 
     var isHoldReleaseScheduled: Bool { holdRelease != nil }
