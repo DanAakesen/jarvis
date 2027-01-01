@@ -58,12 +58,12 @@ export class DeliveryEvidence {
     return undelivered(run) ? run : undefined;
   }
 
-  /** Answers still fresh at `now`; `lastKnown` adds older running and failed runs, `since` adds every answer recorded from then on. */
+  /** Answers still fresh at `now`; `lastKnown` adds every older one, `since` adds every answer recorded from then on. */
   actions(repository: string, now: number, lastKnown = false, since = Infinity): Map<string, Run> {
     const actions = new Map<string, Run>();
     // Expired answers are kept: a newer one must still replace what an older snapshot holds.
     for (const [sha, cached] of this.runs.get(repository) ?? []) {
-      if (cached.expiresAt > now || cached.recordedAt >= since || (lastKnown && undelivered(cached.run))) actions.set(sha, cached.run);
+      if (cached.expiresAt > now || cached.recordedAt >= since || lastKnown) actions.set(sha, cached.run);
     }
     return actions;
   }

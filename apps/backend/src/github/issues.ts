@@ -23,12 +23,13 @@ export interface GitHubIssueComment {
 }
 
 /**
- * A comment or a label change, in the order GitHub records them, or a pull request that mentions the issue. `id` is GitHub's own
- * name for the event; its `at` has whole seconds only.
+ * A comment, a label change or a reopening, in the order GitHub records them, or a pull request that mentions the issue. `id` is
+ * GitHub's own name for the event; its `at` has whole seconds only.
  */
 export type IssueTimelineEntry =
   | { readonly type: 'commented'; readonly author: string; readonly body: string; readonly id?: string; readonly at?: string }
   | { readonly type: 'labeled' | 'unlabeled'; readonly label: string; readonly id?: string; readonly at?: string }
+  | { readonly type: 'reopened'; readonly id?: string; readonly at?: string }
   /**
    * `text` is its title and body, null when GitHub did not send them. `mergedAt` is null when it is not merged and absent when
    * GitHub did not say.
@@ -236,6 +237,7 @@ function timelineEntry(value: unknown): IssueTimelineEntry[] {
       ...(merged === null || typeof merged === 'string' ? { mergedAt: merged } : {}),
     }];
   }
+  if (value.event === 'reopened') return [{ type: 'reopened', ...id, ...at }];
   return (value.event === 'labeled' || value.event === 'unlabeled') && object(value.label) && typeof value.label.name === 'string'
     ? [{ type: value.event, label: value.label.name, ...id, ...at }] : [];
 }
