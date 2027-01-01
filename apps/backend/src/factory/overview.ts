@@ -199,7 +199,7 @@ function mergedTaskOf(card: BoardCard, tasks: ReadonlyMap<string, TaskRecord>): 
   return task?.pullRequest?.state === 'merged' ? task : undefined;
 }
 
-function isRecentlyClosed(card: BoardCard, now: number): boolean {
+export function isRecentlyClosed(card: BoardCard, now: number): boolean {
   const closedAt = Date.parse(card.issue.closedAt ?? '');
   return Number.isFinite(closedAt) && now - closedAt <= overviewDoneWindowMs;
 }

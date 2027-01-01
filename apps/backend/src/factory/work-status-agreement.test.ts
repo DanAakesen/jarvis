@@ -699,6 +699,21 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       expect(status.verdict).toBe(verdict);
     });
 
+    it.each([
+      ['title only', null, 'merged', 'completed'],
+      ['title only, still open', null, 'open', 'completed'],
+      ['linked to the issue', 20, 'merged', 'delivered'],
+    ] as const)('judges an approval by a task pull request only when the task is %s', async (_, issueNumber, state, verdict) => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const world: World = {
+        issue: { labels: ['area:backend'] }, saved: 'approved', names: 'nothing', pull: { state, checks: 'passed' },
+        tasks: [task({ id: '9', issueNumber, state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state } })],
+      };
+      const status = await getWorkStatus(statusApp(live, mergedAt, undefined, world), { issueNumber: 20 });
+      // The task and its pull request are still listed.
+      expect(status).toMatchObject({ verdict, tasks: [{ id: '9' }], pullRequests: [{ number: 77 }] });
+    });
+
     it('does not call a closed approval done over a failed deployment, and keeps later follow-ups out of it', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const closed = (closedAt: string, openedAt?: number): World => ({

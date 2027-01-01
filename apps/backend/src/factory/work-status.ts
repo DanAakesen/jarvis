@@ -247,12 +247,16 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     ? await read(async () => app.factoryBoardReader.readIssue!(project.repo, await repositoryToken(), issueNumber!),
       'Issue close reason unavailable.')
     : null;
+  // A task matched only by its title or code is listed, but its pull request is not this issue's work.
+  const issueLinked = (pull: WorkPullRequest) => pull.linkedIssues.includes(issueNumber ?? 0) ||
+    matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
+      records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id)));
   // The same rule as the overview: an approval is judged by one delivery and by code still outside the default branch.
   const work = approved && app.factoryBoardReader.readPullFiles ? await approvedWork({
-    pulls: answered.filter((pull) => pulls.includes(pull) || pull.refsIssues?.includes(issueNumber!)),
+    pulls: answered.filter((pull) => issueLinked(pull) || pull.refsIssues?.includes(issueNumber!)),
     closedAt: issue!.state === 'closed' ? Date.parse(closure?.closedAt ?? '') : null,
     defaultBranch: project.default_branch,
-    closes: (pull) => pulls.includes(pull),
+    closes: issueLinked,
     changesCode: async (pull) => {
       const files = await read(async () => ({
         paths: await app.factoryBoardReader.readPullFiles!(project.repo, await repositoryToken(), pull.number),
@@ -275,9 +279,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const merged = pulls.filter((pull) => pull.state === 'merged');
   // For an approval only the selected delivery is judged; other merges are history.
   const judged = work ? merged.filter((pull) => pull === work.delivery) : merged;
-  const deliveryMerged = work ? judged : merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||
-    matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
-      records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id))));
+  const deliveryMerged = work ? judged : merged.filter(issueLinked);
   // A merge into another branch is not delivery, and stops counting once a later default-branch merge covers the issue.
   const elsewhere = (pull: WorkPullRequest) => pull.baseBranch !== undefined && pull.baseBranch !== project.default_branch;
   const superseded = (pull: WorkPullRequest) => elsewhere(pull) && deliveryMerged.some((other) =>
@@ -341,11 +343,11 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const rollingOut = counted.some((pull) => deploymentOf(pull) === 'pending') &&
     counted.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
-  const openPull = pulls.some((pull) => pull.state === 'open');
+  const openPull = pulls.some((pull) => pull.state === 'open' && (!work || issueLinked(pull)));
   const running = matched.some(activelyWorked);
   // A deployment or a merge shows nothing about an app build, so an approved app change is never told as delivered.
   const appUnproven = approved && !serverProvesDelivery(issue!.labels, issue!.title,
-    matched.find((task) => task.branch)?.branch);
+    matched.find((task) => task.issueNumber === issueNumber && task.branch)?.branch);
   // An approved issue dropped instead of completed, or whose code is still outside the default branch.
   const dropped = closure !== null && closure.stateReason !== 'completed';
   const outside = work?.outside ?? null;

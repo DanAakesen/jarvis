@@ -14,7 +14,7 @@ import { approvedWork, linkedPullLimit, type NamingPull } from './approved-work.
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  approvedCards, buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs,
+  approvedCards, buildFactoryOverview, deliveredMerge, isRecentlyClosed, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs,
   withoutTestMarkers, type ApprovedWork, type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence,
   type OverviewBuild, type OverviewInput, type RefsDisplay, type RefsPull,
 } from './overview.js';
@@ -868,7 +868,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const approvals = deps.reader.readPullFiles ? approvedCards(cards, setAside ? verdicts : null) : [];
       const { refs, unread: unclassified } = await readRefs(state, project, token,
         cards.filter((card) => !approvals.includes(card)), source.pullRequests, referring, records);
-      const approved = await readApprovedWork(state, project, token, approvals, source.pullRequests, records, evidence);
+      // A closed issue that has left the Done window is not shown, so its evidence is not read and cannot be missing.
+      const approved = await readApprovedWork(state, project, token,
+        approvals.filter((card) => card.issue.state !== 'closed' || isRecentlyClosed(card, now)),
+        source.pullRequests, records, evidence);
       const display: DisplayEvidence = {
         notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs, approved,
         unread: new Set(timelineOf ? testing.flatMap(({ issue }) => state.notes.has(issue.number) ? [] : [issue.number]) : []),

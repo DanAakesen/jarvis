@@ -156,6 +156,21 @@ function harness(
 const settle = () => new Promise<void>((resolve) => { setImmediate(resolve); });
 
 describe('Factory overview service', () => {
+  it.each([['inside', 47, 1], ['outside', 48.5, 0]])(
+    'keeps a reading complete with a closed approval %s the Done window', async (_, hoursAgo, listed) => {
+      const observed = vi.fn();
+      const h = harness(undefined, undefined, async () => ['apps/ios/Chat.swift'], observed);
+      // The board read reaches an hour further back than the Done window.
+      const closedAt = new Date(start - minutes(hoursAgo * 60)).toISOString();
+      h.world.issues = [issue(20, { state: 'closed', closedAt, updatedAt: closedAt, labels: ['test-approved'] })];
+      h.world.pulls.set(20, { ...merged(77, 20), mergedAt: closedAt });
+      h.world.records = live;
+      expect((await h.service.get(project)).items).toHaveLength(listed);
+      expect(observed).toHaveBeenCalledWith(project, expect.objectContaining({ complete: true }));
+      expect(h.issuePullRequests).toHaveBeenCalledTimes(listed);
+      expect(h.readPullRequest).toHaveBeenCalledTimes(listed);
+    });
+
   it('records each completed reading for release history and classifies the same items', async () => {
     const observed = vi.fn();
     const h = harness(undefined, undefined, undefined, observed);
