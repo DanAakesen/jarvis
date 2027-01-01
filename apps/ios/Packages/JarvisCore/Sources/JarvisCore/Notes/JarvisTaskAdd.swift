@@ -1,3 +1,5 @@
+import Foundation
+
 /// How one Add of a new task ended.
 public enum JarvisTaskAddOutcome: Sendable {
     case added
@@ -31,12 +33,15 @@ public struct JarvisTaskAddCard: Sendable {
 
     public private(set) var attempt: Attempt?
     public private(set) var isUnconfirmed: Bool
-    /// The list has been read again since an unclear Add, so Dan may choose to send it again.
-    public private(set) var isChecked = false
+    /// The Check list now on its way; only its answer counts.
+    private var check: UUID?
+    /// When the server read the list that the last Check list put on screen.
+    private var checkedAt: String?
 
     public init(unconfirmed: Bool = false) { isUnconfirmed = unconfirmed }
 
     public var isAdding: Bool { attempt != nil }
+    public var isChecking: Bool { check != nil }
 
     /// Nil, and nothing is sent, while an Add is on its way or unconfirmed: a second one could make two tasks.
     public mutating func start(_ send: @escaping @Sendable () async throws -> Void) -> Attempt? {
@@ -64,13 +69,48 @@ public struct JarvisTaskAddCard: Sendable {
         return true
     }
 
-    public mutating func listChecked() {
-        if isUnconfirmed { isChecked = true }
+    /// Check list: one read of the open tasks, which is both the list put on screen and what Add again rests on.
+    /// `show` is not called, and no error returned, for a card that has moved on.
+    @MainActor
+    public static func check<Owner: AnyObject>(
+        _ card: ReferenceWritableKeyPath<Owner, JarvisTaskAddCard>, of owner: Owner,
+        notes: JarvisNotesClient, show: @MainActor (VaultTaskList) -> Void
+    ) async -> (any Error)? {
+        guard owner[keyPath: card].isUnconfirmed, !owner[keyPath: card].isChecking else { return nil }
+        let id = UUID()
+        owner[keyPath: card].check = id
+        owner[keyPath: card].checkedAt = nil
+        let result: Result<VaultTaskList, any Error>
+        do {
+            guard case .modified(let list, _) = try await notes.fetchOpenTasks(validator: nil) else {
+                throw JarvisNotesClientError.invalidResponse
+            }
+            result = .success(list)
+        } catch {
+            result = .failure(error)
+        }
+        guard owner[keyPath: card].check == id else { return nil }
+        owner[keyPath: card].check = nil
+        switch result {
+        case .success(let list):
+            owner[keyPath: card].checkedAt = list.readAt
+            show(list)
+            return nil
+        case .failure(let error):
+            return error
+        }
     }
 
-    public mutating func allowAnotherAdd() {
-        guard isChecked else { return }
+    /// Only while Dan can look for the task: the list on screen is whole, shows Work and Personal, and is no older
+    /// than the one the check read.
+    public func canAddAgain(showing list: VaultTaskList?, filter: JarvisTaskScopeFilter) -> Bool {
+        guard isUnconfirmed, let checkedAt, let list, filter == .all, !list.truncated else { return false }
+        return list.readAt >= checkedAt
+    }
+
+    public mutating func allowAnotherAdd(showing list: VaultTaskList?, filter: JarvisTaskScopeFilter) {
+        guard canAddAgain(showing: list, filter: filter) else { return }
         isUnconfirmed = false
-        isChecked = false
+        checkedAt = nil
     }
 }

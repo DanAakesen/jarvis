@@ -75,6 +75,8 @@
 "notes.unknownWrite" = "The result is unknown. Refresh before trying again.";
 "notes.addUnconfirmedTitle" = "Not confirmed.";
 "notes.addUnconfirmedHint" = "The task may have been added.";
+"notes.addChecking" = "Checking the list.";
+"notes.addListPartial" = "Only part of the list can be shown.";
 "notes.addCheckedTitle" = "List updated.";
 "notes.addCheckedHint" = "Add again only if the task is not there.";
 "notes.checkList" = "Check list";

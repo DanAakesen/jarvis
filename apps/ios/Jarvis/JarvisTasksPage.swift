@@ -17,6 +17,8 @@ struct JarvisTasksPage: View {
     let onSort: (JarvisTaskSort) -> Void
     let onPin: (VaultTask, Bool) -> Void
     let onChanged: () -> Void
+    /// Puts a list the page read itself on screen.
+    let onListRead: (VaultTaskList) -> Void
     let onRefresh: () async -> Void
     /// Reads the tasks again if the copy at hand predates that moment or disagrees with a pin change; nil reads only
     /// what pin changes require, however old the copy is.
@@ -438,9 +440,11 @@ struct JarvisTasksPage: View {
     }
 
     private func submit() {
-        guard let value = draft else { return }
+        guard var value = draft else { return }
         // Return on an empty or too short title leaves the card and its keyboard bar as they are.
         guard !isCreating, value.isValid(today: today), !controller.createUnconfirmed else { return }
+        value.sentOn = value.sentOn ?? today
+        draft = value
         let result = value.resolved(today: today)
         Task {
             let created = await controller.create(
@@ -464,24 +468,35 @@ struct JarvisTasksPage: View {
         }
     }
 
-    /// The way out of an unclear Add: read the list again first, then choose to send it once more.
+    /// The way out of an unclear Add: look at a freshly read list first, then choose to send it once more.
     private var unconfirmedNotice: some View {
-        let isChecked = controller.add.isChecked
+        let canAdd = controller.add.canAddAgain(showing: list, filter: scope)
+        let isChecking = controller.add.isChecking
+        let hint: JarvisNotesLocalizationKey = list?.truncated == true ? .addListPartial : .addUnconfirmedHint
         return JarvisStatusBanner(
             systemImage: JarvisTaskMetrics.problem,
-            title: copy[isChecked ? .addCheckedTitle : .addUnconfirmedTitle],
-            message: isChecked ? copy[.addCheckedHint] : controller.checkFailure ?? copy[.addUnconfirmedHint],
-            actionTitle: copy[isChecked ? .addAgain : .checkList],
+            title: copy[canAdd ? .addCheckedTitle : isChecking ? .addChecking : .addUnconfirmedTitle],
+            message: canAdd ? copy[.addCheckedHint] : controller.checkFailure ?? copy[hint],
+            actionTitle: isChecking ? nil : copy[canAdd ? .addAgain : .checkList],
             action: {
-                guard isChecked else {
-                    Task { await controller.checkAdd(context) }
-                    return
-                }
-                controller.allowAnotherAdd()
+                guard canAdd else { return checkList() }
+                guard draft?.isValid(today: today) == true else { return }
+                controller.allowAnotherAdd(showing: list, filter: scope)
                 submit()
             }
         )
         .accessibilityIdentifier("notes.task.new.unconfirmed")
+    }
+
+    /// The task may be a Work or a Personal one, so the fresh list is shown with both and without the keyboard.
+    private func checkList() {
+        Task {
+            await controller.checkAdd(context) { fresh in
+                scope = .all
+                composing = false
+                onListRead(fresh)
+            }
+        }
     }
 
     // MARK: Floating layer
