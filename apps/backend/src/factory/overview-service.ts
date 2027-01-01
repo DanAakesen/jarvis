@@ -218,9 +218,10 @@ export interface FactoryOverviewService {
    */
   edited(project: Project, issue: number, basis: TestBasis): Promise<boolean>;
   invalidate(projectId: string): void;
-  /** The same groups as `get`, over every item; null while the first reading is still running. */
+  /** The same groups as `get`, over every item of the repository read; null while the first reading is still running. */
   classification(project: Project): Promise<{
-    readonly members: OverviewBuild['members']; readonly observedAt: number; readonly complete: boolean; readonly stale: boolean;
+    readonly repository: string; readonly members: OverviewBuild['members']; readonly observedAt: number;
+    readonly complete: boolean; readonly stale: boolean;
   } | null>;
   /** Reads now, from reads that begin after this call. */
   refresh(project: Project): Promise<void>;
@@ -1104,7 +1105,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         reading.catch(() => undefined);
         return null;
       }
-      return { members: built.members, observedAt: built.observedAt, complete: built.complete, stale: built.overview.stale };
+      return {
+        repository: built.overview.project.repo, members: built.members, observedAt: built.observedAt, complete: built.complete,
+        stale: built.overview.stale,
+      };
     },
     async refresh(project) {
       expire(project.id);

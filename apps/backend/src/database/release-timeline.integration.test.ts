@@ -55,22 +55,35 @@ afterAll(async () => {
   await administrator.close();
 });
 
-async function deliver(event: string, payload: Record<string, unknown>): Promise<void> {
-  const mapping = mapGithubWebhook(event, { repository: { full_name: repository, default_branch: 'main' }, ...payload });
+async function deliver(event: string, payload: Record<string, unknown>, from = repository): Promise<void> {
+  const mapping = mapGithubWebhook(event, { repository: { full_name: from, default_branch: 'main' }, ...payload });
   expect(mapping).toBeDefined();
   expect(await deliveries.record({ deliveryId: randomUUID(), event, outcome: 'ok', mapping: mapping! })).toBe(true);
 }
 
-function run(id: number, finished: number, extra: Record<string, unknown> = {}) {
+function run(id: number, finished: number, extra: Record<string, unknown> = {}, from = repository) {
   return deliver('workflow_run', { workflow_run: {
     id, name: 'Deploy', event: 'push', head_branch: 'main', head_sha: sha('a'), run_number: id % 1000, run_attempt: 1,
     status: 'completed', conclusion: 'success', path: '.github/workflows/deploy.yml', run_started_at: iso(finished - 60_000),
-    updated_at: iso(finished), pull_requests: [], html_url: `https://github.com/${repository}/actions/runs/${id}`, ...extra,
-  }, workflow: { name: 'Deploy' } });
+    updated_at: iso(finished), pull_requests: [], html_url: `https://github.com/${from}/actions/runs/${id}`, ...extra,
+  }, workflow: { name: 'Deploy' } }, from);
 }
 
-const releases = async () => (await store.points(project.id, { limit: 50 }))!
+const scope = () => ({ projectId: project.id, repository });
+const releases = async () => (await store.points(scope(), { limit: 50 }))!
   .map((point) => [point.runId, point.attempt, point.outcome, point.observation]);
+
+/** The routes over the real store, with the Overview answering for `read`. */
+function routes(project: () => Project, members: TimelineMember[], read: () => string) {
+  const app = Fastify();
+  app.decorate('releaseTimelineStore', store as never);
+  app.decorate('projectStore', { list: async () => [project()] } as never);
+  const readAt = Date.now();
+  registerReleaseTimelineRoutes(app, () => ({
+    classification: async () => ({ repository: read(), members, observedAt: readAt, complete: true, stale: false }),
+  }) as never);
+  return app;
+}
 
 const member = (number: number, group: TimelineMember['group']): TimelineMember =>
   ({ number, group, title: `Item ${number}`, headline: 'Sample', ...(group === 'done' ? { closedAt: iso(started) } : {}) });
@@ -122,7 +135,7 @@ describe('release history from webhooks to the routes', () => {
     const uploadedAt = await tick();
     await run(1002, uploadedAt, { name: 'iOS TestFlight', event: 'workflow_dispatch', display_title: 'Upload TestFlight build 2',
       run_number: 2, path: '.github/workflows/ios-testflight.yml', head_sha: sha('d') });
-    expect(await store.hasPending(project.id)).toBe(true);
+    expect(await store.hasPending(scope())).toBe(true);
     await observe(await tick(), second);
     // The upload came after the retried deployment, so the deployment's own moment was never seen.
     expect(await releases()).toEqual([
@@ -131,7 +144,7 @@ describe('release history from webhooks to the routes', () => {
 
     // A release that arrives late, having happened before the upload's picture, takes that picture away again, so a Now id
     // that named it expires.
-    const before = (await store.points(project.id, { limit: 1 }))![0]!;
+    const before = (await store.points(scope(), { limit: 1 }))![0]!;
     staleNow = nowId(before.observationId!, { id: before.id, observationId: before.observationId! }, before.observedAt!, false);
     await run(1003, uploadedAt + 1, { head_sha: sha('e') });
     expect((await releases())[1]).toEqual([1002, 1, 'success', 'missed']);
@@ -139,27 +152,21 @@ describe('release history from webhooks to the routes', () => {
     expect((await releases())[0]).toEqual([1003, 1, 'success', 'observed']);
     // The complete reading of the same release replaces the partial one.
     await observe(await tick(), third);
-    const newest = (await store.points(project.id, { limit: 1 }))![0]!;
-    expect((await store.observations(project.id, [newest.observationId!])).get(newest.observationId!)!.complete).toBe(true);
+    const newest = (await store.points(scope(), { limit: 1 }))![0]!;
+    expect((await store.observations(scope(), [newest.observationId!])).get(newest.observationId!)!.complete).toBe(true);
   });
 
   it('reads deliveries and contents in the background and serves the same rows, Now and detail', async () => {
-    const points = (await store.points(project.id, { limit: 50 }))!;
+    const points = (await store.points(scope(), { limit: 50 }))!;
     expect(points.map((point) => [point.runId, point.delivery, point.build])).toEqual(
       [[1003, 'none', null], [1002, 'uploaded', 2], [1001, 'live', null], [1001, 'none', null]]);
     expect(points[0]!.issueCount).toBe(1);
     expect(compared).toContain('b...e');
-    expect(await store.points(project.id, { olderThan: '999999', limit: 5 })).toBeNull();
-    expect((await store.points(project.id, { olderThan: points[1]!.id, limit: 5 }))!.map((point) => point.id))
+    expect(await store.points(scope(), { olderThan: '999999', limit: 5 })).toBeNull();
+    expect((await store.points(scope(), { olderThan: points[1]!.id, limit: 5 }))!.map((point) => point.id))
       .toEqual([points[2]!.id, points[3]!.id]);
 
-    const app = Fastify();
-    app.decorate('releaseTimelineStore', store as never);
-    app.decorate('projectStore', { list: async () => [project] } as never);
-    const readAt = Date.now();
-    registerReleaseTimelineRoutes(app, () => ({
-      classification: async () => ({ members: third, observedAt: readAt, complete: true, stale: false }),
-    }) as never);
+    const app = routes(() => project, third, () => repository);
     const list = await app.inject(`/factory/projects/${project.id}/release-timeline`);
     expect(list.statusCode).toBe(200);
     const body = list.json();
@@ -180,11 +187,152 @@ describe('release history from webhooks to the routes', () => {
     expect(detail.json().items.find((item: { number: number }) => item.number === 5))
       .toMatchObject({ current: { group: 'done' }, builds: [], servers: [{ pointId: points[0]!.id }] });
     expect((await app.inject(`/factory/projects/${project.id}/release-timeline/999999`)).statusCode).toBe(404);
-    for (const expired of [staleNow, 'now-999999-0-0-1-0']) {
+    // Forged times and pairs name no picture that was ever seen.
+    const [, observationId, baselineId, baselineObservationId] = body.now.id.split('-');
+    const forged = `now-${observationId}-${baselineId}-${baselineObservationId}-1000-0`;
+    for (const expired of [staleNow, forged, 'now-999999-0-0-1-0']) {
       expect((await app.inject(`/factory/projects/${project.id}/release-timeline/${expired}`)).statusCode).toBe(410);
     }
-    expect((await app.inject(`/factory/projects/${project.id}/release-timeline/now-x`)).statusCode).toBe(400);
+    for (const invalid of ['now-x', body.now.id.replace(`-${baselineObservationId}-`, '-0-')]) {
+      expect((await app.inject(`/factory/projects/${project.id}/release-timeline/${invalid}`)).statusCode).toBe(400);
+    }
     await app.close();
+
+    // Moving the project hides its history from the new repository, and moving it back finds it untouched.
+    const moved = { ...project, repo: 'example/moved' };
+    await pool.request().batch(`UPDATE dbo.projects SET repo = N'example/moved' WHERE id = ${project.id};`);
+    let readFrom = repository;
+    const after = routes(() => moved, third, () => readFrom);
+    const empty = (await after.inject(`/factory/projects/${project.id}/release-timeline`)).json();
+    expect(empty).toMatchObject({ historySince: null, days: [], now: { status: 'pending', counts: null } });
+    readFrom = 'example/moved';
+    for (const [path, status] of [[points[0]!.id, 404], [body.now.id, 410], [`?before=${points[0]!.id}`, 404]] as const) {
+      const url = `/factory/projects/${project.id}/release-timeline${path.startsWith('?') ? path : `/${path}`}`;
+      expect((await after.inject(url)).statusCode).toBe(status);
+    }
+    await run(1009, await tick(), {}, repository);
+    await run(2001, await tick(), { head_sha: sha('f') }, 'example/moved');
+    expect((await store.points({ projectId: project.id, repository: 'example/moved' }, { limit: 50 }))!.map((point) => point.runId))
+      .toEqual([2001]);
+    await pool.request().batch(`UPDATE dbo.projects SET repo = N'${repository}' WHERE id = ${project.id};`);
+    expect((await store.points(scope(), { limit: 50 }))!.map((point) => point.id)).toEqual(points.map((point) => point.id));
+    await after.close();
+  });
+
+  it('keeps a partial picture partial when the complete reading comes too late', async () => {
+    const released = await tick();
+    await run(1010, released, { head_sha: sha('1') });
+    const seen = await tick();
+    await store.observe(scope(), { startedAt: seen, observedAt: seen, complete: false, members: first }, true);
+    const late = released + 21 * 60_000;
+    await store.observe(scope(), { startedAt: late, observedAt: late, complete: true, members: first }, true);
+    const point = (await store.points(scope(), { limit: 1 }))![0]!;
+    expect(point).toMatchObject({ runId: 1010, observedAt: seen });
+    expect((await store.observations(scope(), [point.observationId!])).get(point.observationId!)!.complete).toBe(false);
+  });
+
+  it('compares only with proven deliveries, waits for one that may be, and recompares on late evidence', async () => {
+    const { recordset } = await pool.request().query<{ id: string }>(
+      `INSERT dbo.projects (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
+        VALUES (N'Baselines', N'example/baselines', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');
+      SELECT CONVERT(varchar(19), SCOPE_IDENTITY()) AS id;`);
+    const other = { ...project, id: recordset[0]!.id, repo: 'example/baselines' };
+    const otherScope = { projectId: other.id, repository: other.repo };
+    // Which jobs each run had: an application job, only the plan, something unknown, or not readable yet.
+    const jobsOf = new Map<number, 'app' | 'plan' | 'lint' | 'down'>();
+    let skew = 0;
+    const reader = createReleaseCapture({
+      store: () => store,
+      projects: async () => [other],
+      evidence: () => ({
+        jobs: async (_repository, runId) => {
+          const kind = jobsOf.get(runId)!;
+          if (kind === 'down') throw new Error('GitHub is late');
+          return [job('Plan', 'success'), ...kind === 'app' ? [job('Backend (ACR and Container Apps)', 'success')]
+            : kind === 'lint' ? [job('Lint', 'success')] : []];
+        },
+        compare: async (_repository, _base, head) =>
+          ({ status: 'ahead', total: 1, commits: [{ sha: head, message: 'Change\n\nRefs #9' }] }),
+      }),
+      naming: async () => async () => { throw new Error('unused'); },
+      now: () => Date.now() + skew,
+      log: { warn: () => undefined },
+    });
+    const release = async (id: number, letter: string, jobs: 'app' | 'plan' | 'lint' | 'down', finished?: number) => {
+      jobsOf.set(id, jobs);
+      await run(id, finished ?? await tick(), { head_sha: sha(letter) }, other.repo);
+    };
+    const read = async () => {
+      const now = await tick();
+      reader.observed(other, { startedAt: now, observedAt: now, complete: true, members: first });
+      await reader.idle();
+    };
+    const of = async (runId: number) => {
+      const listed = (await store.points(otherScope, { limit: 50 }))!.find((point) => point.runId === runId)!;
+      return (await store.point(otherScope, listed.id))!;
+    };
+    const comparedWith = async (runId: number) => (await of(runId)).contents?.base?.[0] ?? null;
+
+    await release(3001, '1', 'app');
+    await read();
+    await release(3002, '2', 'plan');
+    await release(3003, '3', 'app');
+    await read();
+    await read();
+    expect(await comparedWith(3003)).toBe('1');
+
+    await release(3004, '4', 'down');
+    const between = await tick();
+    await release(3005, '5', 'app');
+    await read();
+    await read();
+    expect((await of(3005)).contents).toBeNull();
+    jobsOf.set(3004, 'app');
+    skew = 16 * 60_000;
+    await read();
+    await read();
+    expect(await comparedWith(3005)).toBe('4');
+
+    // A release that happened between 3004 and 3005 is reported only now.
+    await release(3006, '6', 'app', between);
+    expect((await of(3005)).contents).toBeNull();
+    await read();
+    await read();
+    expect(await comparedWith(3005)).toBe('6');
+    expect((await of(3005)).issueCount).toBe(1);
+
+    await release(3007, '7', 'lint');
+    await release(3008, '8', 'app');
+    await read();
+    await read();
+    expect(await of(3008)).toMatchObject({ issueCount: null, contents: { status: 'partial', base: sha('5') } });
+
+    // A successful run the history never recorded, as while an older backend was serving.
+    await release(3009, '9', 'app');
+    await pool.request().batch('DELETE FROM dbo.factory_release_points WHERE run_id = 3009;');
+    await release(3010, 'a', 'app');
+    await read();
+    await read();
+    expect(await of(3010)).toMatchObject({ issueCount: null, contents: { status: 'partial', base: sha('8') } });
+
+    // A production deployment used as the baseline later reports that it failed.
+    const deployed = async (id: number, letter: string, state: 'success' | 'failure') => deliver('deployment_status', {
+      deployment: { id, sha: sha(letter), environment: 'production' },
+      deployment_status: { state, created_at: iso(await tick()) },
+    }, other.repo);
+    const ofDeployment = async (letter: string) => {
+      const listed = (await store.points(otherScope, { limit: 50 }))!
+        .find((point) => point.target === 'production' && point.sha === sha(letter))!;
+      return (await store.point(otherScope, listed.id))!;
+    };
+    await deployed(81, 'b', 'success');
+    await deployed(82, 'c', 'success');
+    await read();
+    expect((await ofDeployment('c')).contents?.base).toBe(sha('b'));
+    await deployed(81, 'b', 'failure');
+    expect((await ofDeployment('c')).contents).toBeNull();
+    await read();
+    expect((await ofDeployment('c')).contents).toMatchObject({ status: 'unknown', base: null });
   });
 
   it('reverses and re-applies the migration', async () => {
@@ -192,6 +340,6 @@ describe('release history from webhooks to the routes', () => {
     const name = '0178_factory_release_timeline.sql';
     await pool.request().batch((await readDownMigration(name)).sql);
     await pool.request().batch((await readMigrations()).find((migration) => migration.name === name)!.sql);
-    expect(await store.points(project.id, { limit: 1 })).toEqual([]);
+    expect(await store.points(scope(), { limit: 1 })).toEqual([]);
   });
 });

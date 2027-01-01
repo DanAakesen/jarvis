@@ -77,31 +77,62 @@ export interface TimelinePointRecord {
   readonly issueCount: number | null;
   /** Read only where asked for; `issueCount` says enough for a row. */
   readonly contents?: FactoryTimelineContents | null;
+  /** Read with the contents: they need no further reading. */
+  readonly contentsFinal?: boolean;
+  /** Changes whenever what the contents were compared against may have. */
+  readonly comparisonVersion?: number;
 }
 
+/** A project's history belongs to the repository it was recorded from; moving the project hides it, never mixes it. */
+export interface TimelineScope {
+  readonly projectId: string;
+  readonly repository: string;
+}
+
+export interface ReleaseBase {
+  readonly id: string;
+  readonly sha: string;
+  readonly eventAt: number;
+}
+
+/** The release an earlier delivery is told from. `waiting` while one in between may still turn out to be it. */
+export type ReleaseBaseline =
+  | { readonly waiting: true }
+  | {
+    readonly waiting: false;
+    /** Only a release proven to have delivered. */
+    readonly base: ReleaseBase | null;
+    /** A successful release in between is not proven either way, or was never recorded. */
+    readonly unconfirmed: boolean;
+  };
+
 export interface ReleaseTimelineStore {
-  historySince(projectId: string): Promise<number | null>;
+  historySince(scope: TimelineScope): Promise<number | null>;
   /** Newest first, older than the given point; null when that point is unknown. */
   points(
-    projectId: string, options: { readonly olderThan?: string; readonly limit: number; readonly contents?: boolean },
+    scope: TimelineScope, options: { readonly olderThan?: string; readonly limit: number; readonly contents?: boolean },
   ): Promise<TimelinePointRecord[] | null>;
   /** With its contents. */
-  point(projectId: string, id: string): Promise<TimelinePointRecord | null>;
+  point(scope: TimelineScope, id: string): Promise<TimelinePointRecord | null>;
   /** Observations last seen at or after `from`, and the newest one before that. */
-  headers(projectId: string, from: number): Promise<TimelineObservationHeader[]>;
-  observations(projectId: string, ids: readonly string[]): Promise<Map<string, TimelineObservation>>;
+  headers(scope: TimelineScope, from: number): Promise<TimelineObservationHeader[]>;
+  observations(scope: TimelineScope, ids: readonly string[]): Promise<Map<string, TimelineObservation>>;
   /**
    * Records what was observed (extending an unchanged one) and, with `attach`, gives it to the releases it belongs to.
    * Returns the observation's id, or null when it is older than what is already recorded.
    */
-  observe(projectId: string, incoming: IncomingObservation, attach: boolean): Promise<string | null>;
-  hasPending(projectId: string): Promise<boolean>;
-  /** Releases whose delivery or contents are still to be read, newest first. */
-  unchecked(projectId: string, limit: number): Promise<TimelinePointRecord[]>;
+  observe(scope: TimelineScope, incoming: IncomingObservation, attach: boolean): Promise<string | null>;
+  hasPending(scope: TimelineScope): Promise<boolean>;
+  /** Releases whose delivery or contents are still to be read and were not tried after `triedBefore`, oldest first. */
+  unchecked(scope: TimelineScope, limit: number, triedBefore: number): Promise<TimelinePointRecord[]>;
   saveDelivery(pointId: string, delivery: TimelinePointRecord['delivery'], detail: string): Promise<void>;
-  saveContents(pointId: string, contents: FactoryTimelineContents): Promise<void>;
-  /** The source of the previous delivered release of the same target. */
-  previousDelivered(projectId: string, point: TimelinePointRecord): Promise<string | null>;
+  baseline(scope: TimelineScope, point: TimelinePointRecord): Promise<ReleaseBaseline>;
+  /** Saves nothing when later evidence has changed what these were compared against. `point` is as it was read. */
+  saveContents(
+    point: TimelinePointRecord, contents: FactoryTimelineContents,
+    basis: { readonly base: ReleaseBase | null; readonly final: boolean },
+  ): Promise<void>;
+  deferEvidence(pointId: string, at: number): Promise<void>;
 }
 
 /** Newest first; releases at the same instant are ordered by id so every reader agrees. */
@@ -133,16 +164,16 @@ export function observationSignature(members: readonly TimelineMember[]): string
 }
 
 /**
- * What an incoming observation does to the newest recorded one. A reading inside the newest one's span that saw the same is
- * that observation; an older reading that saw something else is out of order and dropped.
+ * What an incoming observation does to the newest recorded one. A reading inside the newest one's span that saw the same,
+ * as completely, is that observation; an older reading that saw something else is out of order and dropped.
  */
 export function observationStep(
-  latest: (Pick<TimelineObservationHeader, 'firstSeenAt' | 'lastSeenAt'> & { readonly signature: string }) | null,
+  latest: (Pick<TimelineObservationHeader, 'firstSeenAt' | 'lastSeenAt' | 'complete'> & { readonly signature: string }) | null,
   incoming: IncomingObservation,
 ): 'insert' | 'extend' | 'ignore' {
   if (!latest) return 'insert';
-  if (latest.signature === observationSignature(incoming.members) && incoming.observedAt >= latest.firstSeenAt &&
-      incoming.observedAt - latest.lastSeenAt <= observationContinuityMs) return 'extend';
+  if (latest.signature === observationSignature(incoming.members) && latest.complete === incoming.complete &&
+      incoming.observedAt >= latest.firstSeenAt && incoming.observedAt - latest.lastSeenAt <= observationContinuityMs) return 'extend';
   return incoming.observedAt < latest.lastSeenAt ? 'ignore' : 'insert';
 }
 
