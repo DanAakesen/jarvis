@@ -2,8 +2,7 @@
 // The formatted message view through the real Mail page and synthetic Mail service, with the app's scheme, request filter, frame guard,
 // content policy, picture handler and image broker. A TLS server on this PC with a throwaway certificate (openssl, for example Git's)
 // stands in for the senders' servers, so nothing reaches a remote host and every name, address and picture is made up.
-// Set MAIL_SHOTS to a folder to write screenshots, MAIL_RECEIPT to an HTML file the service produced to check it too, and
-// MAIL_SIZING to the folder with the service's sizing-sanitized.html and ios-receipt-sanitized.html.
+// Set MAIL_SHOTS to a folder to write screenshots, and MAIL_RECEIPT to an HTML file the service produced to check it too.
 const { app, BrowserWindow, ipcMain, nativeImage, nativeTheme, protocol } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -73,28 +72,6 @@ const telco = '<!doctype html><html><head><style>' + serviceBase + '</style><sty
   '<tr><td style="padding:0 24px"><table width="100%"><tr><td class="col" width="296" valign="top"><img data-jarvis-src="' + news + 'card.png" width="296" alt="Card A"></td><td class="col" width="296" valign="top"><img data-jarvis-src="' + news + 'card.png?b" width="296" alt="Card B"></td></tr></table></td></tr>' +
   story2(2) + story2(3) + '</table></td></tr></table></body></html>';
 
-// Sender colour cases as the service serves them (#2944).
-const sent = (body, root = '', head = '') => '<!doctype html><html' + root + '><head><style>' + serviceBase + '</style>' + head + '</head>' + body + '</html>';
-const colourMail = {
-  white: sent('<body bgcolor="#102a43"><p id="a" style="color:#ffffff">White sender text</p><p id="b" style="color:#9fd3c7">Teal sender text</p></body>'),
-  uncoloured: sent('<body bgcolor="#102a43"><p id="a">Uncoloured text</p><p><a id="link" href="https://example.test/x">Uncoloured link</a></p><p id="own" style="color:#f2a541">Orange sender text</p>' +
-    '<table bgcolor="#ffffff" cellpadding="8"><tr><td id="card">Card text <a id="cardlink" href="https://example.test/y">card link</a></td></tr></table></body>'),
-  margins: sent('<body style="background-color:#102a43;margin:24px auto;max-width:300px"><p id="a">Uncoloured text</p></body>'),
-  tinted: sent('<body bgcolor="#fff4e5" style="margin:24px"><p id="a">Uncoloured on a tint</p></body>'),
-  root: sent('<body><p id="a" style="color:#ffffff">White on a page the html element paints</p><p id="b">The html colour</p></body>', ' style="background-color:#102a43;color:#ffe8b0"'),
-  ordinary: sent('<body><p id="a">Thanks for your order.</p><p><a id="link" href="https://example.test/o">View order</a></p></body>'),
-  narrow: sent('<body><p id="a">Dark only on a narrow reader</p></body>', '', '<style>@media (max-width:600px){body{background-color:#102a43}}</style>'),
-};
-
-// A sender who forces every element visible (#2944): neither its styles nor Jarvis's may show as text, and they still apply.
-const forced = (rule, body = '') => sent('<body' + body + '><style>.note{color:#336699}</style><h1>Your receipt</h1><p class="note">Total 188.00</p></body>', '', '<style>.x{margin:0}' + rule + '</style>');
-const forcing = {
-  '*{display:block}': forced('*{display:block}'),
-  'body *{display:block}': forced('body *{display:block}'),
-  'style,head{display:block!important}': forced('style,head{display:block!important}', ' bgcolor="#102a43"'),
-  ':root head,:root style{display:block!important}': forced(':root head,:root style{display:block!important}'),
-};
-
 const setup = `(async (pages) => {
   const { React: R, createRoot } = window.testRenderer;
   for (const sheet of ['tokens', 'components', 'polish', 'library']) await import('/src/design/' + sheet + '.css');
@@ -145,13 +122,6 @@ const setup = `(async (pages) => {
       reactRoot.render(R.createElement(Page, { key: ++state.generation }));
       await runtime.hub.refresh().catch(() => {});
     },
-    look(id) {
-      const f = frame(id), d = f.contentDocument;
-      const paint = e => { for (; e; e = e.parentElement) { const c = getComputedStyle(e).backgroundColor.match(/[0-9.]+/g); if (c && !(c[3] < 0.5)) return 'rgb(' + c.slice(0, 3).join(', ') + ')'; } return 'canvas'; };
-      const r = f.getBoundingClientRect();
-      return { box: [r.left, r.top, r.right, Math.min(r.bottom, innerHeight)], height: f.clientHeight, under: getComputedStyle(f).backgroundColor, zoom: d.body.style.zoom,
-        text: Object.fromEntries([...d.querySelectorAll('[id]')].map(e => [e.id, getComputedStyle(e).color + ' on ' + paint(e)])) };
-    },
     switchAccount() { state.account = 'other'; rerender(); },
     resize(width) { state.width = width; rerender(); },
     deaf(value) { state.deaf = value; },
@@ -166,32 +136,6 @@ const setup = `(async (pages) => {
     text: id => card(id)?.innerText ?? '',
     frames: () => all('iframe').length,
     slot: () => Math.round(q('.jv-mail-slot:not([data-ghost])')?.getBoundingClientRect().height ?? 0),
-    sample(id) {
-      const f = frame(id), d = f.contentDocument, r = f.getBoundingClientRect();
-      return { frame: f.clientWidth, box: [r.left, r.top, r.right], under: getComputedStyle(f).backgroundColor, zoom: d.body.style.zoom,
-        over: d.documentElement.scrollWidth - f.clientWidth, fits: d.documentElement.scrollHeight <= f.clientHeight + 1, height: f.clientHeight,
-        images: [...d.images].map(i => { const b = i.getBoundingClientRect(); return [Math.round(b.width), Math.round(b.height), i.complete && i.naturalWidth > 0]; }),
-        colours: ['.card td', 'a.button', '.amount', '.footer-text'].flatMap(s => { const e = d.querySelector(s); return e ? [[s, getComputedStyle(e).color, getComputedStyle(e).backgroundColor]] : []; }),
-        columns: [...d.querySelectorAll('td.col')].slice(0, 3).map(e => Math.round(e.getBoundingClientRect().top)) };
-    },
-    code(d) {
-      return { text: d.documentElement.innerText.split('\\n').map(l => l.trim()).filter(Boolean), styles: [...d.querySelectorAll('head, style')].filter(e => e.getClientRects().length).length,
-        note: getComputedStyle(d.querySelector('.note')).color };
-    },
-    // The page as the frame gets it, before the reader has fitted or coloured it.
-    async raw(html) {
-      const { frameDocument } = await import('/src/mail/frame-document.ts');
-      const f = document.createElement('iframe');
-      f.setAttribute('sandbox', 'allow-same-origin');
-      f.style.width = '600px';
-      const loaded = new Promise(done => { f.onload = done; });
-      f.srcdoc = frameDocument(html);
-      document.body.append(f);
-      await loaded;
-      const seen = this.code(f.contentDocument);
-      f.remove();
-      return seen;
-    },
     main(id) { const f = frame(id), d = f.contentDocument; return { width: Math.round(d.getElementById('main').getBoundingClientRect().width), frame: f.clientWidth, zoom: d.body.style.zoom, over: d.documentElement.scrollWidth - f.clientWidth }; },
     leave() { state.away = true; rerender(); },
     reads: () => mailRuntime().fixture.controls.calls.filter(c => c.operation === 'mailPresentation').map(c => c.path.match(/messages\\/([\\w-]+)\\//)[1]),
@@ -222,13 +166,13 @@ void app.whenReady().then(async () => {
   const openssl = [process.env.OPENSSL, 'openssl', 'C:\\Program Files\\Git\\usr\\bin\\openssl.exe'].filter(Boolean).find(p => spawnSync(p, ['version'], { timeout: 20000 }).status === 0);
   if (!openssl) throw new Error('openssl is needed to make the throwaway certificate');
   execFileSync(openssl, ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', path.join(data, 'k.pem'), '-out', path.join(data, 'c.pem'), '-days', '1', '-subj', '/CN=images.example.test',
-    '-addext', 'subjectAltName=DNS:images.example.test,DNS:images.receipts.example.test,DNS:news.example.test,DNS:images.example.org'], { stdio: 'ignore' });
+    '-addext', 'subjectAltName=DNS:images.example.test,DNS:images.receipts.example.test,DNS:news.example.test'], { stdio: 'ignore' });
   const cert = fs.readFileSync(path.join(data, 'c.pem'));
   const drawn = (width, height, colour) => nativeImage.createFromBitmap(Buffer.alloc(width * height * 4, Buffer.from([...colour, 255])), { width, height }).toPNG();
   const large = nativeImage.createFromBitmap(randomBytes(1600 * 1100 * 4), { width: 1600, height: 1100 }).toPNG();
   assert.ok(large.length > 4 * 1024 * 1024, 'the big photo is several megabytes: ' + large.length);
   const served = { 'logo.png': drawn(240, 80, [79, 50, 22]), 'banner.png': drawn(1400, 320, [83, 122, 11]), 'beans.png': drawn(400, 400, [33, 74, 122]), 'older.png': drawn(160, 160, [85, 85, 85]), 'badge.png': drawn(240, 60, [120, 90, 60]), 'large.png': large,
-    'hero.png': drawn(1280, 480, [30, 90, 160]), 'card.png': drawn(592, 300, [160, 90, 30]), 'seal.png': drawn(1, 1, [200, 200, 200]) };
+    'hero.png': drawn(1280, 480, [30, 90, 160]), 'card.png': drawn(592, 300, [160, 90, 30]) };
   const story = drawn(640, 360, [150, 100, 40]);
   const network = [], waiting = new Set();
   let offline = false, running = 0, peak = 0;
@@ -483,24 +427,6 @@ void app.whenReady().then(async () => {
   assert.ok(Number(layout.zoom) > 0.3 && Number(layout.zoom) < 1 && layout.overflow <= 0 && layout.content <= layout.height + 1, JSON.stringify(layout));
   pass('a fixed 700px page is scaled to ' + Number(layout.zoom).toFixed(2) + ' on a narrow reader');
 
-  // Every state of a sender that forces all elements visible; no style text, and its styles still apply.
-  const styled = {}, wanted = { text: ['Your receipt', 'Total 188.00'], styles: 0, note: 'rgb(51, 102, 153)' };
-  for (const [name, page] of Object.entries(forcing)) {
-    styled[name] = { raw: await run('fx.raw(' + JSON.stringify(page) + ')') };
-    await mount({ width: 1440, override: { t02m3: page } });
-    const seen = async () => { await until('fx.shown("t02m3")', name); await sleep(400); return run('fx.code(fx.frame("t02m3").contentDocument)'); };
-    await run('fx.open("Quarterly planning notes")');
-    styled[name].fitted = await seen();
-    await run('fx.resize(420)'); await sleep(700);
-    styled[name].narrow = await seen();
-    await run('fx.open("Weekend letter")');
-    await until('fx.shown("t04m1")', 'another message');
-    await run('fx.open("Quarterly planning notes")');
-    styled[name].reopened = await seen();
-  }
-  assert.deepEqual(styled, Object.fromEntries(Object.keys(forcing).map(name => [name, { raw: wanted, fitted: wanted, narrow: wanted, reopened: wanted }])), JSON.stringify(styled));
-  pass('a sender forcing every element visible shows no style text before fitting, fitted, narrow or reopened; its styles still apply');
-
   // A hidden window reads nothing until it is visible.
   await mount();
   await run('Object.defineProperty(document, "visibilityState", { configurable: true, get: () => window.__visibility ?? "visible" }), window.__visibility = "hidden"');
@@ -624,58 +550,6 @@ void app.whenReady().then(async () => {
   pass('a long multicolumn letter fills its reader at full size, main/frame ' + widths.join(', '));
   await shot('telco-narrow', 't02m3');
 
-  const pixel = async (x, y) => { const [b, g, r] = (await window.webContents.capturePage({ x: Math.round(x), y: Math.round(y), width: 1, height: 1 })).toBitmap(); return 'rgb(' + [r, g, b].join(', ') + ')'; };
-  const look = async () => {
-    await run('fx.frame("t02m3").scrollIntoView({ block: "start" })');
-    await sleep(300);
-    const seen = await run('fx.look("t02m3")'), [left, top, right, bottom] = seen.box;
-    seen.paper = [await pixel(left + 6, top + 6), await pixel(right - 6, top + 6), await pixel(left + 6, bottom - 6)];
-    delete seen.box;
-    return seen;
-  };
-  // Painted pixels in the frame's corners and computed text colours, wide, narrow and wide again.
-  const ink = 'rgb(31, 31, 31)', white = 'rgb(255, 255, 255)', blue = 'rgb(0, 0, 238)', navy = 'rgb(16, 42, 67)', tint = 'rgb(255, 244, 229)';
-  const on = (colour, behind) => colour + ' on ' + behind;
-  const expected = {
-    white: [navy, { a: on(white, navy), b: on('rgb(159, 211, 199)', navy) }],
-    uncoloured: [navy, { a: on(white, navy), link: on(white, navy), own: on('rgb(242, 165, 65)', navy), card: on(ink, white), cardlink: on(blue, white) }],
-    margins: [navy, { a: on(white, navy) }],
-    tinted: [tint, { a: on(ink, tint) }],
-    root: [navy, { a: on(white, navy), b: on('rgb(255, 232, 176)', navy) }],
-    ordinary: [white, { a: on(ink, 'canvas'), link: on(blue, 'canvas') }],
-    narrow: [white, { a: on(ink, 'canvas') }, [navy, { a: on(white, navy) }]],
-  };
-  const heights = [];
-  for (const [name, [paper, text, narrowed = [paper, text]]] of Object.entries(expected)) {
-    await mount({ width: 1440, override: { t02m3: colourMail[name] } });
-    await run('fx.open("Quarterly planning notes")');
-    await until('fx.shown("t02m3")', name);
-    for (const [width, want] of [[1440, [paper, text]], [420, narrowed], [1440, [paper, text]]]) {
-      await run('fx.resize(' + width + ')'); await sleep(700);
-      const seen = await look();
-      assert.deepEqual([seen.under, seen.paper, seen.text], [want[0], [want[0], want[0], want[0]], want[1]], name + ' at ' + width + ' ' + JSON.stringify(seen));
-      assert.equal(seen.zoom, '', name);
-      if (width === 1440) heights.push(seen.height);
-    }
-  }
-  assert.ok(heights.every((height, i) => i % 2 === 0 || height === heights[i - 1]), 'a resize and back changes no height: ' + heights);
-  pass('sender colours paint the whole frame wide and narrow, uncoloured text and links turn white only on a dark page, cards and ordinary mail keep dark ink; heights ' + heights.filter((_, i) => !(i % 2)).join(', '));
-
-  // The same message again after another one: the same colours and size, read once, with no text in between.
-  await mount({ width: 1440, override: { t02m3: colourMail.uncoloured } });
-  await run('fx.open("Quarterly planning notes")');
-  await until('fx.shown("t02m3")', 'the dark message');
-  await sleep(700);
-  const first = await look();
-  await run('fx.open("Weekend letter")');
-  await until('fx.shown("t04m1")', 'another message');
-  await run('fx.watch()');
-  await run('fx.open("Quarterly planning notes")');
-  await until('fx.shown("t02m3")', 'the dark message again');
-  await sleep(700);
-  assert.deepEqual([await look(), await run('fx.flashed()'), (await run('fx.reads()')).filter(id => id === 't02m3').length], [first, false, 1]);
-  pass('the same message opened again is the same size and colours, read once, with no text flash');
-
   // The service's own output, when given: the same journeys on what the backend really serves.
   const artifact = process.env.MAIL_RECEIPT;
   if (artifact) {
@@ -708,54 +582,6 @@ void app.whenReady().then(async () => {
       assert.deepEqual(await run('fx.opened'), [link]);
       pass('service output at ' + layout.width + 'px: three pictures on opening, none before, nothing cut off, no inner scroll, the receipt link opens on a tap only');
       await shot('service-' + (width === 1440 ? 'wide' : 'narrow'), 't02m3');
-    }
-  }
-
-  // The service's sizing and receipt samples for #2944, when given: sizes, spacer, button and colours, wide and narrow, on each opening.
-  const sizing = process.env.MAIL_SIZING;
-  if (sizing) {
-    const samples = [
-      // Narrow, the receipt's white card fills the width, so the corners show it rather than the page.
-      ['sizing-sanitized.html', 'rgb(244, 244, 244)', {}, ['logo.png', 'banner.png?v=2', 'seal.png'].map(n => 'https://images.example.org/' + n),
-        { 1440: [[400, 80], [400, 30], [600, 1], [500, 143], [400, 133]], 420: [[302, 60], [302, 23], [302, 1], [302, 86], [302, 101]] },
-        [['.card td', 'rgb(34, 34, 34)', 'rgba(0, 0, 0, 0)']]],
-      ['ios-receipt-sanitized.html', 'rgb(246, 249, 252)', { 420: 'rgb(255, 255, 255)' }, ['badge.png', 'banner.png', 'logo.png'].map(n => 'https://images.example.test/' + n),
-        { 1440: [[186, 62], [700, 160], [120, 30]], 420: [[91, 30], [326, 75], [120, 30]] },
-        [['a.button', 'rgb(255, 255, 255)', 'rgb(99, 91, 255)'], ['.amount', 'rgb(26, 31, 54)', 'rgba(0, 0, 0, 0)'], ['.footer-text', 'rgb(135, 146, 162)', 'rgba(0, 0, 0, 0)']]],
-    ];
-    for (const [file, paper, corners, pictures, sizes, colours] of samples) {
-      const page = fs.readFileSync(path.join(sizing, file), 'utf8');
-      for (const width of [1440, 420]) {
-        await mount({ width, override: { t02m3: page } });
-        await sleep(400);
-        assert.deepEqual([await run('fx.reads()'), network], [[], []], 'the list loads nothing');
-        const seen = async () => {
-          await run('fx.open("Quarterly planning notes")');
-          await until('fx.shown("t02m3") && fx.sample("t02m3").images.every(i => i[2])', file + ' at ' + width, 600);
-          await sleep(500);
-          await run('fx.frame("t02m3").scrollIntoView({ block: "start" })');
-          await sleep(300);
-          const result = await run('fx.sample("t02m3")'), [left, top, right] = result.box;
-          result.paper = [result.under, await pixel(left + 6, top + 6), await pixel(right - 6, top + 6)];
-          delete result.box;
-          return result;
-        };
-        const first = await seen();
-        assert.deepEqual(network.map(r => r.url).sort(), [...pictures].sort(), 'its pictures once, on opening');
-        assert.ok(bare());
-        assert.deepEqual(first.paper, [paper, corners[width] ?? paper, corners[width] ?? paper], file);
-        assert.deepEqual(first.images.map(i => i.slice(0, 2)), sizes[width], file + ' at ' + width);
-        assert.deepEqual(first.colours, colours, file);
-        assert.ok(first.over <= 0 && first.zoom === '' && first.fits, file + ' at ' + width + ' ' + JSON.stringify(first));
-        if (first.columns.length) assert.equal(new Set(first.columns).size, width === 1440 ? 1 : 3, 'columns ' + first.columns);
-        await run('fx.open("Weekend letter")');
-        await until('fx.shown("t04m1")', 'another message');
-        await run('fx.watch()');
-        assert.deepEqual(await seen(), first, file + ' opened again');
-        assert.deepEqual([await run('fx.flashed()'), (await run('fx.reads()')).filter(id => id === 't02m3').length, network.length], [false, 1, 3]);
-        pass(file + ' at ' + first.frame + 'px: pictures ' + first.images.map(i => i[0] + '×' + i[1]).join(', ') + ', sender colours, nothing zoomed or cut; identical when opened again');
-        await shot(file.replace('.html', '-' + width), 't02m3');
-      }
     }
   }
 

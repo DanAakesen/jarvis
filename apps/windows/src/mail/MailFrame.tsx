@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { safeLink } from "./sanitize.ts";
-import { frameColours } from "./frame-colours.ts";
 import type { Reading } from "./reading.ts";
 
 /** Keys the reader takes as shortcuts on a message; the rest stay in the page. */
@@ -17,7 +16,7 @@ function compact(image: HTMLImageElement) {
 /**
  * One formatted message in a frame with no scripts, forms, popups or navigation. The app's own page reads it to size it to its content,
  * so the letter stays the only scroller, to open a tapped link in the browser and to point its remote pictures at the app, which fetches
- * them until the frame goes. A page wider than the frame is scaled to fit. Its colours are the sender's, black on white where it gives none.
+ * them until the frame goes. A page wider than the frame is scaled to fit. Its colours are the sender's, on white paper.
  */
 export function MailFrame({ html, reading, open, pick, shown, hidden }: {
   html: string; reading: Reading; open: (url: string) => void; pick: () => void;
@@ -32,9 +31,7 @@ export function MailFrame({ html, reading, open, pick, shown, hidden }: {
 
   const fit = () => {
     const element = frame.current, body = element?.contentDocument?.body;
-    if (!element || !body || !element.clientWidth || !element.contentDocument!.querySelector("style[data-jarvis]")) return;
-    // The frame behind the page takes its colour, so a reload never shows white behind a dark mail.
-    element.style.backgroundColor = frameColours(element.contentDocument!);
+    if (!element || !body || !element.clientWidth) return;
     body.style.zoom = "";
     const scale = Math.min(1, element.clientWidth / body.ownerDocument.documentElement.scrollWidth);
     if (scale < 1) body.style.zoom = String(scale);
