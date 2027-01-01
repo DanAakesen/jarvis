@@ -23,6 +23,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Keep notification actions with their original question, approval or task ([#3017](https://github.com/DanAakesen/jarvis/pull/3017))
+
+Each notification action belongs to the owner and the original question, approval or task. Save a correction and reject the original proposal together. A correction never approves a replacement. Put new proactive questions in a writable Chat conversation and use the question ID to recognise a repeated answer. A reply leaves the current conversation on other devices in place.
+
+Offer Undo only for a confirmed task creation with a matching receipt. Show the exact unchanged task before asking for deletion. A failed read can be tried again. If a write may already have run, prevent a second deletion. Respect each registered device's selection of notification kinds at enqueue and delivery. Keep older clients working and leave Focus and sound behaviour unchanged.
+
+[Deploy 1345](https://github.com/DanAakesen/jarvis/actions/runs/53085259707) passed runtime readiness after migration 0179. Keep the migration if reverting the application. A reply without the question ID leaves the question open for up to 24 hours. If a correction loses its acknowledgement, the client can show that the proposal is no longer waiting without being able to confirm the correction. Real delivery and device checks remain open.
+
 ### 2027-01-01 · Record Factory Overview at each release ([#3014](https://github.com/DanAakesen/jarvis/pull/3014))
 
 Releases uses the groups shown in Overview. Record completed attempts with their webhook. Store only an Overview observation started after that point, within 20 minutes and before another release. Otherwise mark the observation as missing. Keep movements separate from release contents. Compare against the last proven delivery to the same target. Recompute on late evidence. Unreadable or unconfirmed evidence makes the comparison partial and the count unknown. A known application job is required for Live. An upload alone cannot prove Apple availability.
@@ -49,13 +57,13 @@ Keep serial ordering when the pool is busy and for Home. Await both operations a
 
 Bind one private Messages handoff to the original owner request, signed-in phone and active Live grant. Keep preparation and the later outcome on the original redacted tool call. Spoken edits, approval and cancellation use the preview revision visible when the request starts. A changed revision invalidates the earlier approval. Approval opens the editable Apple composer. The owner chooses Send or Cancel in Apple’s composer. Submission does not confirm delivery. No automatic sending, new migration or device registration change.
 
-[Deploy 1341](https://github.com/DanAakesen/jarvis/actions/runs/53067717243) passed readiness. Offline tests covered stale approvals, retries and cancellation. The combined Apple build and a Windows fix for incorrect status in compact Chat still need verification.
+[Deploy 1341](https://github.com/DanAakesen/jarvis/actions/runs/53067717243) passed readiness. Offline tests covered stale approvals, retries and cancellation. The Windows preview includes the compact Chat status fix. Check cancellation on both devices after the combined Apple build is available.
 
 ### 2027-01-01 · Reuse unchanged note sections during indexing ([#3015](https://github.com/DanAakesen/jarvis/pull/3015))
 
 Editing one section used to repeat embedding work for the whole note. Reuse an embedding when the indexed note revision, deployment and full section input match. Preserve completed work when the save deadline expires. Make the latest text searchable and let sync fill gaps. When reusing earlier vectors, check the indexed revision before replacing it.
 
-An offline edit of one section in a ten-section note needed one request instead of ten. The review also reproduced duplicate work when a webhook arrives during embedding and a temporary stale index on a slow save without reused vectors. [Track both cases](https://github.com/DanAakesen/jarvis/issues/2845) alongside the native vector check and actual spending.
+[Deploy 1340](https://github.com/DanAakesen/jarvis/actions/runs/53057683497) passed readiness. An offline edit of one section in a ten-section note needed one request instead of ten. The review also reproduced duplicate work when a webhook arrives during embedding and a temporary stale index on a slow save without reused vectors. [Track both cases](https://github.com/DanAakesen/jarvis/issues/2845) alongside the native vector check and actual spending.
 
 ### 2027-01-01 · Keep Google Drive available through calendar planning ([#3010](https://github.com/DanAakesen/jarvis/pull/3010))
 
