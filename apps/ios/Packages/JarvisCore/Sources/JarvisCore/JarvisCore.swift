@@ -65,7 +65,7 @@ public enum JarvisDestination: String, CaseIterable, Hashable, Identifiable, Sen
         case .calendar: "calendar"
         case .chat: "bubble.left.and.bubble.right"
         case .voice: "waveform"
-        case .notes: "note.text"
+        case .notes: "book.closed"
         case .health: "dumbbell"
         case .workspaces: "square.stack.3d.up"
         case .softwareFactory: "hammer"

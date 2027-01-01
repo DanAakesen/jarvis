@@ -28,7 +28,7 @@ struct WatchHomeView: View {
     private static let pages = [
         Page(title: "Agenda", icon: .calendar, route: .agenda),
         Page(title: "Tasks", icon: .checklist, route: .tasks),
-        Page(title: "Notes", icon: .noteText, route: .notes),
+        Page(title: "Notes", icon: .bookClosed, route: .notes),
         Page(title: "Health", icon: .dumbbell, route: .health),
         Page(title: "Factory", icon: .chevronLeftForwardslashChevronRight, route: .factory),
         Page(title: "Chat", icon: .ellipsisBubble, route: .startChat),
@@ -243,7 +243,7 @@ struct WatchHomeView: View {
                 } label: {
                     WatchRow {
                         HStack(spacing: CGFloat(WatchDesignMetrics.gap)) {
-                            JarvisIcon(.noteText).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
+                            JarvisIcon(.bookClosed).font(WatchFonts.icon(small: true)).foregroundStyle(WatchColor.accentInk)
                             Text(note.title).watchType(.rowTitle).foregroundStyle(WatchColor.ink).lineLimit(1)
                         }
                     }

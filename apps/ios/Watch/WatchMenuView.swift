@@ -14,7 +14,7 @@ struct WatchMenuView: View {
     private static let daily = [
         Item(title: "Agenda", icon: .calendar, route: .agenda),
         Item(title: "Tasks", icon: .checklist, route: .tasks),
-        Item(title: "Notes", icon: .noteText, route: .notes),
+        Item(title: "Notes", icon: .bookClosed, route: .notes),
         Item(title: "Home brief", icon: .sunrise, route: .home),
     ]
     private static let health = [
