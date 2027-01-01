@@ -203,6 +203,21 @@ final class FactoryReleaseTimelineTests: XCTestCase {
             FactoryTimelineCell.header(timeline: kept, overview: nil, now: next).map(\.total), [16, 2, 2, 2])
         XCTAssertNil(FactoryTimelineCell.header(timeline: kept, overview: nil, now: next)[0].added)
         XCTAssertNil(FactoryTimelineLedger(timeline: kept, now: next, locale: locale).todayFrom)
+        // An Overview stands in only before the timeline answers, and only while it is just made.
+        let overview = try JSONDecoder().decode(FactoryOverview.self, from: Data("""
+        {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T20:55:00Z","reconciledAt":null,\
+        "reason":"request","stale":false,"doneWindowHours":48,"counts":{"needsDan":0,"working":38,"queued":70,\
+        "done":7,"total":137,"awaitingTest":22},"items":[],"truncated":true,"drift":[]}
+        """.utf8)).separatingTests()
+        func totals(_ timeline: FactoryReleaseTimeline?, _ report: FactoryOverview?, at: Date) -> [Int?] {
+            FactoryTimelineCell.header(timeline: timeline, overview: report, now: at).map(\.total)
+        }
+        XCTAssertEqual(totals(nil, overview, at: now), [70, 38, 22, 7])
+        XCTAssertEqual(totals(pending, overview, at: now), [nil, nil, nil, nil])
+        XCTAssertEqual(totals(nil, overview, at: next), [nil, nil, nil, nil])
+        var unchecked = overview
+        unchecked.stale = true
+        XCTAssertEqual(totals(nil, unchecked, at: now), [nil, nil, nil, nil])
     }
 
     func testTheLedgerIsLaidOutOnceUntilSomethingItShowsChanges() throws {
@@ -218,7 +233,9 @@ final class FactoryReleaseTimelineTests: XCTestCase {
 
     // MARK: - An item on its way from a release to Overview
 
-    private func report(_ items: [(number: Int, tone: String)], truncated: Bool = false) throws -> FactoryOverview {
+    private func report(
+        _ items: [(number: Int, tone: String)], truncated: Bool = false, repo: String = "example/example"
+    ) throws -> FactoryOverview {
         let listed = items.map { item in
             """
             {"issue":{"number":\(item.number),"url":"https://github.com/example/example/issues/\(item.number)",\
@@ -228,19 +245,21 @@ final class FactoryReleaseTimelineTests: XCTestCase {
             """
         }.joined(separator: ",")
         return try JSONDecoder().decode(FactoryOverview.self, from: Data("""
-        {"project":{"id":"1","repo":"example/example"},"generatedAt":"2026-03-10T21:00:00Z","reconciledAt":null,\
+        {"project":{"id":"1","repo":"\(repo)"},"generatedAt":"2026-03-10T21:00:00Z","reconciledAt":null,\
         "reason":"request","stale":false,"doneWindowHours":48,"counts":{"needsDan":0,"working":0,"queued":0,\
         "done":0,"total":0,"awaitingTest":0},"items":[\(listed)],"truncated":\(truncated),"drift":[]}
         """.utf8))
     }
 
-    private func board(_ column: String, issue: Int, task: String? = nil) throws -> FactoryBoard {
+    private func board(
+        _ column: String, issue: Int, task: String? = nil, repo: String = "example/example"
+    ) throws -> FactoryBoard {
         let linked = task.map { id in
             #"{"id":"\#(id)","state":"Done","agent":"copilot","activity":null,"attemptCount":1,"branch":null,"# +
                 #""startedAt":null,"latestSessionEndReason":null}"#
         } ?? "null"
         return try JSONDecoder().decode(FactoryBoard.self, from: Data("""
-        {"project":{"id":"1","repo":"example/example"},"fetchedAt":"2026-03-10T21:00:00Z","stale":false,\
+        {"project":{"id":"1","repo":"\(repo)"},"fetchedAt":"2026-03-10T21:00:00Z","stale":false,\
         "columns":[{"id":"\(column)","cards":[{"issue":{"number":\(issue),\
         "url":"https://github.com/example/example/issues/\(issue)","title":"Old","taskCode":null,"labels":[],\
         "worker":null,"state":"closed","updatedAt":"2026-03-01T00:00:00Z","closedAt":"2026-03-01T00:00:00Z",\
@@ -249,17 +268,20 @@ final class FactoryReleaseTimelineTests: XCTestCase {
     }
 
     func testAnItemOlderThanTheReportIsOpenedFromTheBoardOnceItIsRead() throws {
-        var reveal = FactoryIssueReveal(projectID: "1", issue: 402, since: now)
+        var reveal = FactoryIssueReveal(projectID: "1", repo: "example/example", issue: 402, since: now)
         let listed = try report([(1, "working")])
-        // Nothing is decided from the kept copy alone, and the Board is read only once the report is current.
-        XCTAssertEqual(reveal.status(report: listed, board: nil, answered: false), .init(
-            row: nil, needsBoard: false, isSettled: false))
-        XCTAssertEqual(reveal.status(report: listed, board: nil, answered: true), .init(
-            row: nil, needsBoard: true, isSettled: false))
+        func status(_ board: FactoryBoard?, confirmed: Bool = true) -> FactoryIssueReveal.Status {
+            reveal.status(report: listed, board: board, answered: true, confirmed: confirmed)
+        }
+        // Nothing is decided from the kept copy alone, and the Board is read only once the report read ended.
+        XCTAssertEqual(
+            reveal.status(report: listed, board: nil, answered: false, confirmed: false),
+            .init(row: nil, isConfirmed: false, needsBoard: false, isSettled: false))
+        XCTAssertEqual(status(nil), .init(row: nil, isConfirmed: false, needsBoard: true, isSettled: false))
         let done = try board("done", issue: 402, task: "77")
         reveal.boardRead = true
-        let found = reveal.status(report: listed, board: done, answered: true)
-        XCTAssertTrue(found.isSettled)
+        let found = status(done)
+        XCTAssertTrue(found.isSettled && found.isConfirmed)
         guard case .beyond(let row) = found.row else { return XCTFail("Not found on the Board") }
         var context = FactoryViewContext()
         context.open("1")
@@ -275,17 +297,43 @@ final class FactoryReleaseTimelineTests: XCTestCase {
             .beyond(try XCTUnwrap(try board("in_progress", issue: 402).beyond(listed).open.first)), issue: 402,
             report: try report([], truncated: true), projectID: "1")
         XCTAssertTrue(context.showsUnlisted)
-        XCTAssertEqual(reveal.status(report: listed, board: try board("done", issue: 9), answered: true).row, .outside)
+        XCTAssertEqual(status(try board("done", issue: 9)).row, .outside)
+        XCTAssertEqual(status(try board("done", issue: 9), confirmed: false).row, .unread, "Not said to be gone")
+        // A failed Board read confirms nothing, so a kept card is only where it was.
         reveal.boardRead = false
-        XCTAssertEqual(reveal.status(report: listed, board: nil, answered: true).row, .unread)
+        XCTAssertFalse(status(done).isConfirmed)
+        XCTAssertEqual(status(nil).row, .unread)
+    }
+
+    func testAMovedRepositoryNeverOpensTheOldRepositorysIssue() throws {
+        var reveal = FactoryIssueReveal(projectID: "1", repo: "example/moved", issue: 402, since: now)
+        reveal.boardRead = false
+        let old = try report([(402, "working")])
+        let status = reveal.status(
+            report: old, board: try board("done", issue: 402, task: "77"), answered: true, confirmed: false)
+        XCTAssertEqual(status, .init(row: .unread, isConfirmed: false, needsBoard: false, isSettled: true))
+        reveal.boardRead = true
+        let moved = try report([], repo: "example/moved")
+        XCTAssertEqual(
+            reveal.status(
+                report: moved, board: try board("done", issue: 9, repo: "example/moved"), answered: true,
+                confirmed: true).row,
+            .outside)
     }
 
     func testADelayedReportMovesTheItemToTheGroupThatListsItNow() throws {
-        let reveal = FactoryIssueReveal(projectID: "1", issue: 1, since: now)
-        let kept = reveal.status(report: try report([(1, "working")]), board: nil, answered: false)
-        XCTAssertEqual(kept, .init(row: .listed(.working), needsBoard: false, isSettled: false))
-        let fresh = reveal.status(report: try report([(1, "test")]), board: nil, answered: true)
-        XCTAssertEqual(fresh, .init(row: .listed(.test), needsBoard: false, isSettled: true))
+        let reveal = FactoryIssueReveal(projectID: "1", repo: "example/example", issue: 1, since: now)
+        func status(_ tone: String, answered: Bool, confirmed: Bool) throws -> FactoryIssueReveal.Status {
+            reveal.status(report: try report([(1, tone)]), board: nil, answered: answered, confirmed: confirmed)
+        }
+        XCTAssertEqual(
+            try status("working", answered: false, confirmed: false),
+            .init(row: .listed(.working), isConfirmed: false, needsBoard: false, isSettled: false))
+        XCTAssertEqual(
+            try status("test", answered: true, confirmed: true),
+            .init(row: .listed(.test), isConfirmed: true, needsBoard: false, isSettled: true))
+        XCTAssertFalse(
+            try status("working", answered: true, confirmed: false).isConfirmed, "A failed read is not current")
         var context = FactoryViewContext()
         context.showInOverview(1, place: .working, report: try report([(1, "working")]), projectID: "1")
         context.show(.listed(.test), issue: 1, report: try report([(1, "test")]), projectID: "1")

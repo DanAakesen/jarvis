@@ -125,6 +125,9 @@ public struct FactoryProjectFeed: Equatable, Sendable {
     /// The read covering a reason given at `date` has finished, whatever later changes still have to be read.
     public func hasAnswered(since date: Date) -> Bool { finishedFor.map { $0 >= date } ?? false }
 
+    /// As `hasAnswered`, but only for a read that succeeded.
+    public func hasSucceeded(since date: Date) -> Bool { confirmedFor.map { $0 >= date } ?? false }
+
     /// A read already running when he asked at `since` says nothing about the row; only one made for that moment does.
     public func taskRow(_ taskID: String, since: Date) -> FactoryTaskRowState {
         if board?.holds(taskID: taskID) == true { return .ready }

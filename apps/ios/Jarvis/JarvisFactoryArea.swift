@@ -92,6 +92,12 @@ private struct FactoryVisitID: Equatable {
     let client: ObjectIdentifier?
 }
 
+/// The row an item from a release was scrolled to, for that tap.
+private struct FactoryRevealedPlace: Equatable {
+    let since: Date
+    let row: FactoryIssueReveal.Row
+}
+
 /// The item from a release on its way to its row.
 private struct FactoryRevealStep: Equatable {
     let reveal: FactoryIssueReveal
@@ -137,7 +143,7 @@ struct JarvisFactoryArea: View {
     @State private var selectedState = ""
     @State private var scrollTarget: String?
     /// Where the item opened from a release was last scrolled to.
-    @State private var revealedPlace: String?
+    @State private var revealedPlace: FactoryRevealedPlace?
     @State private var expandedReleaseID: String?
     @State private var releaseTab = FactoryReleaseTab.releases
     @State private var newTaskOpen = false
@@ -549,7 +555,8 @@ struct JarvisFactoryArea: View {
                     ? JarvisShellMetrics.floatingBarHeight + theme.spacing.xxxLarge : theme.spacing.large)
             }
             .jarvisRememberScroll(store.page.scroll, key: projectID.map { "\($0):\(segment.rawValue)" } ?? "projects",
-                                  directed: scrollTarget != nil || store.revealStatus != nil)
+                                  directed: scrollTarget != nil || store.revealStatus != nil
+                                      || store.issueReveal != nil)
             .refreshable { await refresh() }
             .jarvisRefreshing(refreshing)
             .accessibilityIdentifier("factory.page")
@@ -726,7 +733,10 @@ struct JarvisFactoryArea: View {
         let feed = timelineFeed
         let report = shownReport(project.id)
         return FactoryTimelineView(
-            header: FactoryTimelineCell.header(timeline: feed?.timeline, overview: report, now: Date()),
+            // Only an Overview read since the latest reason to read may stand in before the timeline answers.
+            header: FactoryTimelineCell.header(
+                timeline: feed?.timeline, overview: store.feeds[project.id]?.state == .current ? report : nil,
+                now: Date()),
             ledger: timelineLedger(project.id),
             doneHours: feed?.timeline?.doneWindowHours ?? report?.doneWindowHours ?? 48,
             isSearching: !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -793,7 +803,9 @@ struct JarvisFactoryArea: View {
         timelineSheet = nil
         clearFilters()
         scrollTarget = nil
-        store.revealIssue(issue, place: place, report: shownReport(projectID), projectID: projectID)
+        let repo = store.timelines[projectID]?.timeline?.project.repo
+            ?? store.projects.first { $0.id == projectID }?.repo ?? ""
+        store.revealIssue(issue, place: place, repo: repo, report: shownReport(projectID), projectID: projectID)
     }
 
     private var revealStep: FactoryRevealStep? {
@@ -803,27 +815,29 @@ struct JarvisFactoryArea: View {
             reveal: reveal,
             status: reveal.status(
                 report: shownReport(reveal.projectID), board: feed?.board,
-                answered: feed?.hasAnswered(since: reveal.since) == true))
+                answered: feed?.hasAnswered(since: reveal.since) == true,
+                confirmed: feed?.hasSucceeded(since: reveal.since) == true))
     }
 
-    /// Opens and scrolls to the item as soon as it is known, and again only if it turns out to be elsewhere.
+    /// Opens and scrolls to the item as soon as it is known, and again only if it turns out to be elsewhere, also
+    /// when that is another group with the same row.
     private func follow(_ step: FactoryRevealStep, proxy: ScrollViewProxy) async {
         if step.status.needsBoard { store.readBoard(for: step.reveal) }
         guard let row = step.status.row else {
             if step.status.isSettled { store.endIssueReveal(step.reveal) }
             return
         }
-        store.placeReveal(row, for: step.reveal, report: shownReport(step.reveal.projectID))
-        let anchor = switch row {
-        case .listed: FactoryOverviewView.anchor(issue: step.reveal.issue)
-        case .beyond(let found): FactoryTaskRows.anchor(found)
-        case .outside, .unread: FactoryOverviewView.noteAnchor
-        }
-        let place = "\(step.reveal.since.timeIntervalSince1970) \(anchor)"
+        store.placeReveal(step.status, for: step.reveal, report: shownReport(step.reveal.projectID))
+        let place = FactoryRevealedPlace(since: step.reveal.since, row: row)
         if revealedPlace != place {
             // One beat so a group that just opened is laid out.
             try? await Task.sleep(for: .milliseconds(50))
             guard !Task.isCancelled else { return }
+            let anchor = switch row {
+            case .listed: FactoryOverviewView.anchor(issue: step.reveal.issue)
+            case .beyond(let found): FactoryTaskRows.anchor(found)
+            case .outside, .unread: FactoryOverviewView.noteAnchor
+            }
             proxy.scrollTo(anchor, anchor: .top)
             revealedPlace = place
         }

@@ -16,6 +16,8 @@ public struct FactoryIssueReveal: Equatable, Sendable {
     public struct Status: Equatable, Sendable {
         /// Nil while there is nothing to show yet.
         public let row: Row?
+        /// A read made since the item was opened placed the row; otherwise it is only where it was last seen.
+        public let isConfirmed: Bool
         /// The Board has to be read before the row is certain.
         public let needsBoard: Bool
         /// Nothing more is coming.
@@ -23,32 +25,43 @@ public struct FactoryIssueReveal: Equatable, Sendable {
     }
 
     public let projectID: String
+    /// The release's repository; the same number in another one is another issue.
+    public let repo: String
     public let issue: Int
     /// Reads asked for from then on answer it.
     public let since: Date
     /// Nil until a Board read for it ended; false when it failed.
     public var boardRead: Bool?
 
-    public init(projectID: String, issue: Int, since: Date) {
+    public init(projectID: String, repo: String, issue: Int, since: Date) {
         self.projectID = projectID
+        self.repo = repo
         self.issue = issue
         self.since = since
     }
 
-    /// `answered`: a report read made since the item was opened has finished. A kept copy is shown meanwhile.
-    public func status(report: FactoryOverview?, board: FactoryBoard?, answered: Bool) -> Status {
+    /// `answered`: a report read made since the item was opened has finished; `confirmed`: it succeeded. A kept copy
+    /// is shown meanwhile, and a failed read places nothing as current.
+    public func status(report: FactoryOverview?, board: FactoryBoard?, answered: Bool, confirmed: Bool) -> Status {
+        let report = report.flatMap { $0.project.repo == repo ? $0 : nil }
+        let isCurrent = confirmed && report?.stale == false
         if let item = report?.items.first(where: { $0.issue.number == issue }) {
-            return Status(row: .listed(item.tone), needsBoard: false, isSettled: answered)
+            return Status(row: .listed(item.tone), isConfirmed: isCurrent, needsBoard: false, isSettled: answered)
         }
-        guard let report else { return Status(row: nil, needsBoard: false, isSettled: answered) }
+        guard let report else {
+            return Status(row: answered ? .unread : nil, isConfirmed: false, needsBoard: false, isSettled: answered)
+        }
+        let board = board.flatMap { $0.project.repo == repo ? $0 : nil }
         let found = board.flatMap { board -> FactoryFloorRow? in
             let parts = board.beyond(report)
             return (parts.open + parts.done).first { $0.id == issue }
         }
         let isSettled = answered && boardRead != nil
-        let missing: Row? = isSettled ? (boardRead == true ? .outside : .unread) : nil
+        let isBoardCurrent = boardRead == true && board?.stale == false
+        let missing: Row? = isSettled ? (isCurrent && isBoardCurrent ? .outside : .unread) : nil
         return Status(
-            row: found.map(Row.beyond) ?? missing, needsBoard: answered && boardRead == nil, isSettled: isSettled)
+            row: found.map(Row.beyond) ?? missing, isConfirmed: found != nil && isBoardCurrent,
+            needsBoard: answered && boardRead == nil, isSettled: isSettled)
     }
 }
 
