@@ -73,6 +73,10 @@ public final class JarvisBadgeStore {
     @ObservationIgnored private var stamps: [PartialKeyPath<JarvisBadgeCounts>: Int] = [:]
     @ObservationIgnored private var chat = JarvisChatUnread()
     @ObservationIgnored private var arrivals: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var catchingUp = false
+
+    /// How many older History pages one read may ask for to close a gap.
+    public static let chatCatchUpPages = 4
 
     private struct Saved: Codable {
         var account: String
@@ -112,27 +116,54 @@ public final class JarvisBadgeStore {
         apply(JarvisBadgeCounts())
     }
 
-    /// A latest History page read with this sign-in; `arrived` is a reply an alert named.
-    public func observeChat(_ page: ChatHistoryPage, arrived: String? = nil, for account: String) {
-        updateChat(for: account) { $0.observe(page, arrived: arrived) }
-    }
-
-    /// Chat showed these on screen.
-    public func readChat(through messageID: String, for account: String) {
-        guard let id = Int64(messageID) else { return }
-        updateChat(for: account) { $0.read(through: id) }
-    }
-
-    /// An alert named a reply. It counts once History, read with this sign-in, holds it; the background wake, the
-    /// foreground alert and the tap of one alert share that read, and a reply already counted or read asks for nothing.
-    public func chatArrived(
-        _ messageID: String, read: @escaping @MainActor @Sendable () async -> ChatHistoryPage?
+    /// A latest History page read with this sign-in. A page that does not reach what was counted before makes the
+    /// older ones be read, up to `chatCatchUpPages`; a failed one is tried again with the next read.
+    public func observeChat(
+        _ latest: ChatHistoryPage, for account: String, from source: JarvisChatHistorySource
     ) async {
+        guard account == self.account else { return }
+        if chat.countedThrough == nil {
+            let waiting = await source.waitingAlerts().compactMap { Int64($0) }
+            updateChat(for: account) { chat in waiting.forEach { chat.name($0) } }
+            guard account == self.account else { return }
+        }
+        let counted = chat.countedThrough
+        updateChat(for: account) { $0.observe(latest) }
+        var oldest = latest
+        var reads = 0
+        while let counted, let cursor = oldest.nextCursor,
+              !oldest.messages.contains(where: { Int64($0.id).map { $0 <= counted } == true }),
+              reads < Self.chatCatchUpPages {
+            guard !catchingUp else { return }
+            catchingUp = true
+            let older = await source.page(cursor)
+            catchingUp = false
+            guard let older, account == self.account else { return }
+            updateChat(for: account) { $0.observe(older) }
+            oldest = older
+            reads += 1
+        }
+        let newest = latest.messages.compactMap { Int64($0.id) }.max() ?? 0
+        updateChat(for: account) { $0.count(through: newest) }
+    }
+
+    /// Chat had these rows on screen.
+    public func readChat(_ messageIDs: Set<String>, for account: String) {
+        updateChat(for: account) { $0.show(Set(messageIDs.compactMap { Int64($0) })) }
+    }
+
+    /// An alert named a reply. The name is kept before History is asked, so a read already under way counts it too.
+    /// The background wake, the foreground alert and the tap of one alert share one read, and a reply already counted
+    /// or shown asks for nothing.
+    public func chatArrived(_ messageID: String, from source: JarvisChatHistorySource) async {
         if let running = arrivals[messageID] { return await running.value }
         guard let id = Int64(messageID), !chat.knows(id) else { return }
         let account = account
+        updateChat(for: account) { $0.name(id) }
         let task = Task { [weak self] in
-            if let page = await read() { self?.observeChat(page, arrived: messageID, for: account) }
+            if let page = await source.page(nil) {
+                await self?.observeChat(page, for: account, from: source)
+            }
         }
         arrivals[messageID] = task
         await task.value
