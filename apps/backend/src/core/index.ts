@@ -10,7 +10,7 @@ import type { BackendModule } from '../modules.js';
 import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
-import { draftMessageTool, messageDraftAudit, registerMessageDraftReceipt } from './messages.js';
+import { draftMessageTool, messageDraftAudit, messageDraftWords, registerMessageDraftReceipt } from './messages.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
 import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
@@ -554,11 +554,12 @@ export const coreModule: BackendModule = {
             ...(status ? { status } : {}),
             ...(unknown ? { outcomeUnknown: true as const } : {}),
           };
+          const draft = messageDraftAudit(request, outcome);
           try {
             // Keep the original result status in non-private audits. A tool can
             // report a partial read without having attempted any change.
             const redact = selectedMail || (tool.sensitive && tool.name !== 'image_generation');
-            const audit = redact ? { redacted: true, ...details, ...messageDraftAudit(request, outcome) } : auditToolResult(tool.name, outcome, result);
+            const audit = redact ? { redacted: true, ...details, ...draft } : auditToolResult(tool.name, outcome, result);
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,
@@ -576,6 +577,8 @@ export const coreModule: BackendModule = {
           activity('tool-call-finished', outcome, {
             ...details,
             ...(work?.itemNames ? { itemNames: work.itemNames } : {}),
+            // The live step carries History's words; a bare success would read as a sent message.
+            ...(draft ? { itemNames: [messageDraftWords(draft.messageDraft)!] } : {}),
             ...(outcome === 'ok' && work?.incomplete ? { incomplete: true } : {}),
           });
         }

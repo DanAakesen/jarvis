@@ -22,14 +22,14 @@ export function messageDraftWords(value: unknown): string | undefined {
 // The PI turn owns the action. Its request and grant, the user-entered text and the selected number
 // never go into the receipt. An identical tool replay is handled by PI's action ledger.
 const dispatched = new WeakMap<PhoneTurnOrigin, Set<string>>();
-const bindings = new WeakMap<FastifyRequest, string>();
+// What each call left on the phone, for its live step and History. Only the first call's row takes the later receipt.
+const handoffs = new WeakMap<FastifyRequest, { draftBinding?: string; messageDraft: 'prepared' | 'cancelled' }>();
 function binding(owner: string, login: string, message: string, command: string): string {
   return createHash('sha256').update(JSON.stringify([owner.toLowerCase(), login, message, command])).digest('hex');
 }
 
 export function messageDraftAudit(request: FastifyRequest, outcome: string) {
-  const draftBinding = bindings.get(request);
-  return draftBinding && outcome === 'ok' ? { draftBinding, messageDraft: 'prepared' } : undefined;
+  return outcome === 'ok' ? handoffs.get(request) : undefined;
 }
 
 type DraftInput = { action?: undefined; recipient: string; body: string } |
@@ -86,6 +86,7 @@ export const draftMessageTool: JarvisTool = {
     try {
       if (input.action) {
         await request.server.workspaceCommands.execute(phone.ownerId, { ...command, ...input, revision: revision! }, signal);
+        handoffs.set(request, { messageDraft: input.action === 'cancel' ? 'cancelled' : 'prepared' });
         return { status: input.action === 'revise' ? 'revised' : input.action === 'cancel' ? 'cancellation_requested' : 'composer_requested',
           sending: 'unconfirmed', delivery: 'unconfirmed' };
       }
@@ -98,7 +99,7 @@ export const draftMessageTool: JarvisTool = {
       }
       throw error;
     }
-    bindings.set(request, binding(phone.ownerId, phone.ownerSessionId, messageId, commandId));
+    handoffs.set(request, { draftBinding: binding(phone.ownerId, phone.ownerSessionId, messageId, commandId), messageDraft: 'prepared' });
     return { status: 'ready', sending: 'unconfirmed', delivery: 'unconfirmed' };
   },
 };
@@ -126,7 +127,10 @@ export function registerMessageDraftReceipt(app: FastifyInstance) {
       const stored = await app.toolCallStore.settleMessageDraft(
         messageId, binding(app.ownerObjectId, request.ownerSession.id, messageId, commandId), outcome,
       );
-      return stored ? reply.code(204).send() : reply.code(409).send({ error: 'No matching draft' });
+      if (!stored) return reply.code(409).send({ error: 'No matching draft' });
+      // The outcome changed an older History row, which other screens only read again when told.
+      app.nowEventHub.publish({ type: 'refresh' });
+      return reply.code(204).send();
     },
   );
 }

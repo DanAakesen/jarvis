@@ -1951,6 +1951,12 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
   };
   const preview = connect('session-ios-1', received);
   connect('session-ios-2', other);
+  const liveSteps: unknown[] = [];
+  world.app.jarvisActivityHub.subscribe(event => {
+    if (event.type === 'tool-call-finished' && event.toolName === 'draft_message') liveSteps.push(event.itemNames);
+  });
+  const prepared = 'Draft prepared on iPhone. Sending unconfirmed.';
+  const cancelled = 'Messages draft cancelled.';
   const said = 'Draft a message to Alex that I’ll be ten minutes late';
   const args = { recipient: 'Alex', body: 'I’ll be ten minutes late.' };
   let call: LiveCall | undefined;
@@ -1988,30 +1994,44 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
       expect(JSON.stringify([world.store.toolCalls, answer])).not.toContain(privateValue);
     }
     const saved = world.store.toolCalls[0]!.result as Result;
-    if (call) {
-      const body = 'I’ll be fifteen minutes late.';
-      const actions = [
-        { action: 'revise', body, words: 'Make that fifteen minutes.', revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2' },
-        { action: 'approve', words: 'Send it.', revision: '37c91121-13cc-40fe-ad08-b2caf87d7f0e' },
-      ];
-      for (const [index, { words, revision, ...change }] of actions.entries()) {
-        preview(revision);
-        world.foundry.enqueue({ steps: [
-          { mcp: { tool: 'find_tools', args: { query: 'draft message' } } },
-          { mcp: { tool: 'call_tool', args: { name: 'draft_message', arguments: { ...change, revision: 'current' } } } },
-          { say: tools => { answer = tools.at(-1)?.outcome.body; return 'Check the preview.'; } },
-        ] });
+    const followUps = call ? [
+      { change: { action: 'revise', body: 'I’ll be fifteen minutes late.' }, words: 'Make that fifteen minutes.',
+        revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2', status: 'revised', step: prepared },
+      { change: { action: 'approve' }, words: 'Send it.', revision: '37c91121-13cc-40fe-ad08-b2caf87d7f0e',
+        status: 'composer_requested', step: prepared },
+    ] : [
+      { change: { action: 'cancel' }, words: 'Cancel that draft.', revision: 'c1f643a1-77a7-42c5-8066-73c5e93a96b2',
+        status: 'cancellation_requested', step: cancelled },
+    ];
+    for (const [index, { change, words, revision, status }] of followUps.entries()) {
+      preview(revision);
+      world.foundry.enqueue({ steps: [
+        { mcp: { tool: 'find_tools', args: { query: 'draft message' } } },
+        { mcp: { tool: 'call_tool', args: { name: 'draft_message', arguments: { ...change, revision: 'current' } } } },
+        { say: tools => { answer = tools.at(-1)?.outcome.body; return 'Check the preview.'; } },
+      ] });
+      if (call) {
         const delegated = call.say(words);
         await liveTurn(world, call, index + 2);
         call.redeliver(delegated);
-        expect(answer).toMatchObject({ outcome: 'ok', result: { status: index === 0 ? 'revised' : 'composer_requested' } });
-        expect(received[index + 1]).toMatchObject({ ...change, revision, grantId, sessionId: received[0]!.sessionId });
+      } else {
+        const sessionId = received[0]!.sessionId as string;
+        const response = await world.app.inject({ method: 'POST', url: `/conversation/sessions/${sessionId}/turns`,
+          headers: headers('iphone'), payload: { text: words } });
+        expect(response.statusCode).toBe(200);
+        await world.chat.reattach(sessionId, world.store.messages.find(message => message.text === words)!.id);
       }
-      await call.end();
-      expect(received).toHaveLength(3);
-      expect(other).toEqual([]);
-      expect(world.store.toolCalls.filter(row => (row.result as Result).draftBinding)).toHaveLength(1);
+      expect(answer).toMatchObject({ outcome: 'ok', result: { status } });
+      expect(received[index + 1]).toMatchObject({ ...change, revision, sessionId: received[0]!.sessionId });
+      expect(received[index + 1]!.grantId).toBe(grantId);
     }
+    await call?.end();
+    expect(received).toHaveLength(followUps.length + 1);
+    expect(other).toEqual([]);
+    // Only the first call's row takes the phone's later receipt.
+    expect(world.store.toolCalls.filter(row => (row.result as Result).draftBinding)).toHaveLength(1);
+    // The live step says what History will say; none of these calls sent anything.
+    expect(liveSteps).toEqual([[prepared], ...followUps.map(followUp => [followUp.step])]);
     world.app.toolCallStore!.settleMessageDraft = async (id, binding, outcome) => {
       if (id !== messageId || binding !== saved.draftBinding || !['prepared', outcome].includes(saved.messageDraft)) return false;
       saved.messageDraft = outcome;
@@ -2020,14 +2040,23 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
     const finish = async (device: string, outcome: string) => (await world.app.inject({
       method: 'POST', url: '/now/workspace/messages/receipt', headers: headers(device), payload: { messageId, commandId, outcome },
     })).statusCode;
+    let refreshes = 0;
+    world.app.nowEventHub.subscribe(event => { if (event.type === 'refresh') refreshes += 1; });
     expect(await finish('laterphone', 'cancelled')).toBe(409);
     expect(await finish('iphone', 'delivered')).toBe(400);
+    expect(refreshes).toBe(0);
     expect(await finish('iphone', 'cancelled')).toBe(204);
+    // Other screens read History again, so they show the phone's outcome.
+    expect(refreshes).toBe(1);
     expect(await finish('iphone', 'cancelled')).toBe(204);
     expect(await finish('iphone', 'submitted')).toBe(409);
     const windows = await world.app.inject({ method: 'GET', url: '/conversation/history', headers: headers('windows') });
     expect(windows.statusCode).toBe(200);
-    expect(windows.json().messages[0]).toMatchObject({ id: messageId, toolCalls: [{ itemNames: ['Messages draft cancelled.'] }] });
+    expect(windows.json().messages[0]).toMatchObject({ id: messageId, toolCalls: [{ itemNames: [cancelled] }] });
+    for (const [index, { step }] of followUps.entries()) {
+      expect(windows.json<{ messages: Array<{ id: string }> }>().messages
+        .find(message => message.id === received[index + 1]!.messageId)).toMatchObject({ toolCalls: [{ itemNames: [step] }] });
+    }
     expect(windows.body).not.toContain(commandId);
   } finally { await world.close(); }
 });
