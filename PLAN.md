@@ -4,6 +4,8 @@
 
 ### Current focus
 
+**iPhone Messages.** [Deploy 1341](https://github.com/DanAakesen/jarvis/actions/runs/53067717243) released the [Chat and Live handoff](https://github.com/DanAakesen/jarvis/pull/3012). Verify on the combined preview with a fictional recipient and Cancel only. Check a spoken edit, one Apple composer, return to the same call and one cancelled item on both clients. [Device acceptance](https://github.com/DanAakesen/jarvis/issues/3008) remains open.
+
 **Notes indexing.** [Deploy 1340](https://github.com/DanAakesen/jarvis/actions/runs/53057683497) released [section reuse](https://github.com/DanAakesen/jarvis/pull/3015). A simulated edit to one of ten sections needed one embedding request. Check real request counts, native vector storage and [overlapping saves and sync](https://github.com/DanAakesen/jarvis/issues/2845) before estimating savings.
 
 **Google Drive.** [Deploy 1339](https://github.com/DanAakesen/jarvis/actions/runs/53054392244) restored the [shared Google client's file and session methods](https://github.com/DanAakesen/jarvis/pull/3010). Complete Google consent on the PC, then ask Chat or Live to find a known spreadsheet and read a value from the first tab. Check that the value comes from the same file. [Account verification](https://github.com/DanAakesen/jarvis/issues/3007) remains open.
