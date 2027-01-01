@@ -49,6 +49,36 @@ final class JarvisNotificationGateTests: XCTestCase {
         XCTAssertNil(gate.nextExpiry)
     }
 
+    func testOnlyAnActionThatNeverLeftIsCalledUnsentForReplyDeleteAndReminder() throws {
+        typealias Receipt = JarvisNotificationResults.Receipt
+        let undo = JarvisNotificationAction.undo(try XCTUnwrap(ChatSubmissionID(UUID().uuidString)),
+            try XCTUnwrap(JarvisReplyNotificationTarget(sessionID: "7", messageID: "31")))
+        let reminder = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        var results = JarvisNotificationResults()
+        for (item, place) in [(JarvisGateItem.response(.change("a", "One")), "Needs you in Chat."),
+                              (.response(undo), "Tasks."), (.reminder(reminder), "Tasks.")] {
+            let first = JarvisNotificationTap(item, account: "A")
+            let unsent = Receipt(interrupted: first)
+            XCTAssertEqual(unsent.text, "Not sent. Check " + place)
+            XCTAssertNil(unsent.retry)
+            let lost = first.after(wrote: true, settled: false)
+            let retry = Receipt(interrupted: lost)
+            XCTAssertEqual(retry.text, "Couldn’t confirm the result. Check " + place)
+            XCTAssertEqual(retry.retry, lost)
+            XCTAssertFalse(retry.openTasks)
+            // A later read or a second interruption cannot turn it back into an unsent action.
+            XCTAssertTrue(lost.after(wrote: false, settled: false).unconfirmed)
+            XCTAssertFalse(lost.after(wrote: false, settled: true).unconfirmed)
+            results.append(unsent)
+            results.append(retry)
+        }
+        XCTAssertEqual(results.unconfirmed.count, 3)
+        XCTAssertFalse(JarvisReminderOutcome.unavailable.isSettled)
+        XCTAssertTrue(JarvisReminderOutcome.alreadyDone.isSettled)
+        XCTAssertFalse(JarvisNotificationResult.retryLookup.isSettled)
+        XCTAssertTrue(JarvisNotificationResult.unavailable.isSettled)
+    }
+
     func testIndependentFailureAnswerAndUndoRemainUntilTheirOwnDismissal() throws {
         typealias Receipt = JarvisNotificationResults.Receipt
         let question = JarvisNotificationTap(.response(.change("a", "Private words")), account: "A", label: "Draft")

@@ -62,6 +62,12 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
             default: false
             }
         }
+
+        /// An Undo review only reads. Every other send can change something.
+        var writes: Bool {
+            if case .respond(.undo, nil) = self { return false }
+            return true
+        }
     }
 
     typealias NotificationReceipt = WatchNotificationQueue<NotificationTap>.Receipt
@@ -378,9 +384,10 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
     private var confirmedAccount: UUID? { !isSignedOut && sessionConfirmed ? reminderSession : nil }
 
     func receiveNotification(_ tap: NotificationTap, receivedAt: Date = Date(), label: String? = nil,
-                             session: UUID? = nil) {
+                             session: UUID? = nil, unconfirmed: Bool = false) {
         guard notifications.enqueue(tap, key: tap.id, retry: tap.retry, receivedAt: receivedAt,
-                                    session: session ?? reminderSession, label: label) else { return }
+                                    session: session ?? reminderSession, label: label,
+                                    unconfirmed: unconfirmed) else { return }
         if confirmedAccount != nil { deliverNotification() }
         else { Task { await refreshDashboard() } }
     }
@@ -425,7 +432,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                 case .reminder:
                     let result = try JSONDecoder().decode(JarvisReminderOutcome.self, from: data)
                     dispatched = notifications.finish(item, message: result.message, retry: result.canRetry,
-                                                     showTasks: result.shouldOpenTasks)
+                                                     showTasks: result.shouldOpenTasks, unconfirmed: !result.isSettled)
                 case .respond(let action, let approved):
                     let result = try JSONDecoder().decode(JarvisNotificationResult.self, from: data)
                     if case .undoPreview(let title) = result, case .undo = action, approved == nil {
@@ -439,12 +446,17 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                         deliverNotification()
                         return
                     }
-                    dispatched = notifications.finish(item, message: result.message, retry: result.canRetry)
+                    // A Retry whose read-back failed keeps its button. Checking again never repeats a saved change.
+                    dispatched = notifications.finish(
+                        item, message: result.message,
+                        retry: result.canRetry || (item.unconfirmed && result == .unverified),
+                        unconfirmed: !result.isSettled && (item.unconfirmed || tap.writes))
                 }
             } catch {
                 guard epoch == cacheGeneration else { return }
                 dispatched = notifications.finish(item, message: "Couldn’t confirm the result. Check Jarvis on your iPhone.",
-                                                 retry: session == reminderSession)
+                                                 retry: session == reminderSession,
+                                                 unconfirmed: item.unconfirmed || tap.writes)
             }
             showNotification()
             if dispatched, tap.affectsTasks {

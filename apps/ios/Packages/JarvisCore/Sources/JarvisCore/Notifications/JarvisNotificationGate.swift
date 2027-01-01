@@ -6,12 +6,23 @@ public struct JarvisNotificationTap: Equatable, Sendable {
     public let account: String
     public let date: Date
     public let label: String
+    /// An earlier request for this action may have landed, and nothing since has settled whether it did.
+    public var unconfirmed: Bool
 
-    public init(_ item: JarvisGateItem, account: String, date: Date = Date(), label: String = "") {
+    public init(_ item: JarvisGateItem, account: String, date: Date = Date(), label: String = "",
+                unconfirmed: Bool = false) {
         self.item = item
         self.account = account
         self.date = date
         self.label = String(label.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+        self.unconfirmed = unconfirmed
+    }
+
+    /// The same action after an attempt. `wrote` is true once a request that can change something has left.
+    public func after(wrote: Bool, settled: Bool) -> Self {
+        var next = self
+        next.unconfirmed = !settled && (unconfirmed || wrote)
+        return next
     }
 }
 
