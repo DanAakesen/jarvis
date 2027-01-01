@@ -509,6 +509,11 @@ async function curatedHitFor(name: string): Promise<{ phrase: string; language: 
 }
 
 describe('discoverable: Dan’s words find the right tool in the top 3 of the first search', () => {
+  it('keeps Danish Messages drafts separate from package alerts', async () => {
+    expect((await topThree('giv mig besked når pakken kommer'))[0]).toBe('watch_create');
+    expect((await topThree('send en besked til Alex'))[0]).toBe('draft_message');
+    expect((await topThree('skriv en besked til Alex'))[0]).toBe('draft_message');
+  });
   it.each(curated.map((entry) => [`${entry.intent} (${entry.language}): ${entry.phrase}`, entry] as const))('%s', async (_title, entry) => {
     const kind = entry.tools.every((tool) => tool === 'navigate_jarvis_ui') ? 'ui_navigation' : 'chat';
     const top = await topThree(entry.phrase, kind);

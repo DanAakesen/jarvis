@@ -46,6 +46,7 @@ export const writingTools: Readonly<Record<string, ToolExecutionMetadata>> = Obj
   create_html_view: action,
   create_issue: action,
   create_project: action,
+  draft_message: action,
   folio_manage: action,
   github_write: action,
   health_coach_status: operations('operation', {

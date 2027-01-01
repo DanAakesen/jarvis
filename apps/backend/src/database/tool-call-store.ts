@@ -11,6 +11,24 @@ function serialize(value: unknown): string {
 
 export function createToolCallStore(pool: sql.ConnectionPool): ToolCallStore {
   return {
+    async settleMessageDraft(messageId, binding, outcome) {
+      // One transition on the original redacted tool call. A lost HTTP reply can be retried
+      // with the same result, but a second callback cannot change the first terminal outcome.
+      const request = pool.request()
+        .input('messageId', sql.BigInt, BigInt(messageId))
+        .input('binding', sql.VarChar(64), binding)
+        .input('outcome', sql.NVarChar(16), outcome);
+      const timer = setTimeout(() => request.cancel(), 5000);
+      try {
+        const result = await request.query(`
+          UPDATE dbo.tool_calls
+          SET result = JSON_MODIFY(result, '$.messageDraft', @outcome)
+          WHERE message_id = @messageId AND tool = N'draft_message' AND outcome = N'ok'
+            AND JSON_VALUE(CASE WHEN ISJSON(result) = 1 THEN result END, '$.draftBinding') = @binding
+            AND JSON_VALUE(CASE WHEN ISJSON(result) = 1 THEN result END, '$.messageDraft') IN (N'prepared', @outcome);`);
+        return result.rowsAffected[0] === 1;
+      } finally { clearTimeout(timer); }
+    },
     async recordHealthMcp(call) {
       if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu.test(call.requestId) ||
           !['read_nutrition', 'lookup_food', 'log_food', 'correct_food', 'delete_food', 'read_food_preferences', 'manage_saved_food'].includes(call.tool) ||

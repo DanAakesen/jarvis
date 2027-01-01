@@ -126,6 +126,9 @@ export const coreGroup: GroupFactory = (context) => {
       { label: 'accent colour and glow', arguments: { tokens: { accent: '#3366ff', glow: 0.4 } } },
       { label: 'reset the colour overrides', arguments: { tokens: { reset: true } } },
     ],
+    draft_message: [
+      { label: 'a turn without a bound iPhone', arguments: { recipient: 'Alex', body: 'I’ll be ten minutes late.' }, expect: 'refused' },
+    ],
     get_current_location: [
       { label: 'current precise iPhone location', arguments: {}, check: (result) => {
         expectFields(result, { latitude: 12.3456, longitude: 23.4567, accuracyMeters: 8, streetAddress: 'Example Street 4' });
