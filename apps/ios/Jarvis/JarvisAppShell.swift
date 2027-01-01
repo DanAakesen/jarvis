@@ -60,6 +60,10 @@ enum JarvisShellMetrics {
     static let wheelCurrentDot: CGFloat = 6
     static let wheelCurrentDotGap: CGFloat = 14
     static let wheelTitle: CGFloat = 34
+    /// The gap between a title and its count.
+    static let wheelCountGap: CGFloat = 8
+    /// How far a long title may shrink so its count keeps room beside it, also at accessibility text sizes.
+    static let wheelTitleFit: CGFloat = 0.4
     static let wheelBacking = 0.88
     static let wheelBackingFloor = 0.84
     /// How long a hold takes to lift a wheel title or a navigation icon.
@@ -998,44 +1002,41 @@ struct JarvisMoreSheet: View {
         let light = JarvisMaterialSettings.glowLevel(design.glowStrength, floor: JarvisWheelEmphasis.lightFloor)
             * (colorScheme == .dark ? JarvisWheelEmphasis.lightOpacityDark : JarvisWheelEmphasis.lightOpacityLight)
         return HStack(alignment: .firstTextBaseline, spacing: 12) {
-            ZStack(alignment: .leading) {
-                wheelTitle(title)
-                    .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
-                    .overlay(alignment: .leading) {
-                        // The current page: a quiet dot in the margin before its title.
-                        if isCurrent {
-                            Circle()
-                                .fill(palette.inkMuted)
-                                .frame(width: JarvisShellMetrics.wheelCurrentDot, height: JarvisShellMetrics.wheelCurrentDot)
-                                .offset(x: -JarvisShellMetrics.wheelCurrentDotGap)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                if isEnabled {
-                    // A slight accent tint on the selected title.
+            // The count has its own room after the title, so it never covers a letter; a long title shrinks instead.
+            HStack(spacing: JarvisShellMetrics.wheelCountGap) {
+                ZStack(alignment: .leading) {
                     wheelTitle(title)
-                        .foregroundStyle(palette.accentInk)
-                        .visualEffect { content, proxy in
-                            content.opacity(JarvisWheelEmphasis.tint * (isStatic ? (isSettled ? 1 : 0)
-                                : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row)))))
+                        .foregroundStyle(isEnabled ? palette.ink : palette.inkFaint)
+                        .overlay(alignment: .leading) {
+                            // The current page: a quiet dot in the margin before its title.
+                            if isCurrent {
+                                Circle()
+                                    .fill(palette.inkMuted)
+                                    .frame(width: JarvisShellMetrics.wheelCurrentDot,
+                                           height: JarvisShellMetrics.wheelCurrentDot)
+                                    .offset(x: -JarvisShellMetrics.wheelCurrentDotGap)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        .accessibilityHidden(true)
+                    if isEnabled {
+                        // A slight accent tint on the selected title.
+                        wheelTitle(title)
+                            .foregroundStyle(palette.accentInk)
+                            .visualEffect { content, proxy in
+                                content.opacity(JarvisWheelEmphasis.tint * (isStatic ? (isSettled ? 1 : 0)
+                                    : Double(JarvisWheelEmphasis.closeness(rows: JarvisWheelEmphasis.rows(proxy, selection: line, row: row)))))
+                            }
+                            .accessibilityHidden(true)
+                    }
                 }
-            }
-            .background {
-                if isEnabled && (isStatic ? isSettled
-                    : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: pages)) {
-                    JarvisWheelLight(color: palette.accent, strength: light, isStatic: isStatic, isSettled: isSettled,
-                                     selection: line, row: row)
+                .background {
+                    if isEnabled && (isStatic ? isSettled
+                        : JarvisWheelEmphasis.isWithinLightReach(destination, of: selected, in: pages)) {
+                        JarvisWheelLight(color: palette.accent, strength: light, isStatic: isStatic,
+                                         isSettled: isSettled, selection: line, row: row)
+                    }
                 }
-            }
-            // On the title's upper trailing corner, outside the layout, so a long title is never cut short for it.
-            .overlay(alignment: .topTrailing) {
-                if count > 0 {
-                    JarvisCountBadge(count: count)
-                        .alignmentGuide(.trailing) { $0[.leading] - 2 }
-                        .alignmentGuide(.top) { $0[.top] - 4 }
-                }
+                if count > 0 { JarvisCountBadge(count: count) }
             }
             if let note {
                 Text(note)
@@ -1088,6 +1089,7 @@ struct JarvisMoreSheet: View {
             .font(JarvisFont.font(size: JarvisShellMetrics.wheelTitle, weight: .semibold, relativeTo: .largeTitle))
             .tracking(JarvisShellMetrics.wheelTitle * -0.02)
             .lineLimit(1)
+            .minimumScaleFactor(JarvisShellMetrics.wheelTitleFit)
     }
 
     /// Hold a title (380 ms), then drag: it lifts as a tile and shrinks to the page's icon on the way down. On the
