@@ -61,6 +61,11 @@ export interface SystemPushOutcome {
   provider?: OwnerReminderProvider;
 }
 
+/** No registration subscribes to this kind. Returning undefined would instead opt into Web Push. */
+export function suppressedNativePush(): SystemPushOutcome {
+  return { status: 'skipped', reason: 'no_subscription', attempted: 0, accepted: 0, statusCode: null, provider: 'apns' };
+}
+
 export interface SystemPushLogger {
   info?: (data: Record<string, string | number>, message: string) => void;
   warn?: (data: Record<string, string | number>, message: string) => void;

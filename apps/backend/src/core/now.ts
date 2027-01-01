@@ -101,6 +101,7 @@ export function registerNowRoutes(app: FastifyInstance) {
     if (!app.nowFeedStore) return reply.code(503).send({ error: 'Now feed unavailable' });
     reply.header('Cache-Control', 'no-store');
     const feed = await app.nowFeedStore.read();
+    const questions = isOwner(_request) ? await app.conversationStore?.notificationQuestions?.(app.ownerObjectId) : undefined;
     const confirmations = [
       ...app.ownerInteractions?.pendingBrowserConfirmations() ?? [],
       ...app.pendingGoogleActions?.pendingBrowserConfirmations() ?? [],
@@ -108,11 +109,19 @@ export function registerNowRoutes(app: FastifyInstance) {
     return sendBounded(reply, {
       ...feed,
       awayMode: false,
+      ...(questions ? { notificationActions: true } : {}),
       confirmations,
+      ...(questions?.length ? { questions } : {}),
     });
   });
 
-  app.post<{ Params: { id: string }; Body: { decision: 'approve' | 'reject' } }>('/now/confirmations/:id', {
+  app.post<{ Params: { id: string }; Body: { decision: 'approve' | 'reject' | 'change'; text?: string } }>('/now/confirmations/:id', {
+    preValidation: async (request, reply) => {
+      const body = request.body;
+      if (body && (typeof body.decision !== 'string' || (body.decision === 'change'
+        ? typeof body.text !== 'string' || !body.text.trim() || body.text.length > 440
+        : body.text !== undefined))) return reply.code(400).send({ error: 'Invalid change request.' });
+    },
     schema: {
       params: {
         type: 'object',
@@ -122,7 +131,10 @@ export function registerNowRoutes(app: FastifyInstance) {
       },
       body: {
         type: 'object',
-        properties: { decision: { type: 'string', enum: ['approve', 'reject'] } },
+        properties: {
+          decision: { type: 'string', enum: ['approve', 'reject', 'change'] },
+          text: { type: 'string', minLength: 1, maxLength: 440 },
+        },
         required: ['decision'],
         additionalProperties: false,
       },
@@ -132,6 +144,11 @@ export function registerNowRoutes(app: FastifyInstance) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
     const service = app.ownerInteractions;
+    if (request.body.decision === 'change') {
+      const delivered = await service?.resolveBrowserConfirmation(request.params.id, 'reject', request.body.text!);
+      if (!delivered) return reply.code(404).send({ error: 'This proposal can no longer be changed.' });
+      return reply.code(204).send();
+    }
     if (!service && !app.pendingGoogleActions) {
       return reply.code(503).send({ error: 'Confirmation service unavailable' });
     }

@@ -494,6 +494,7 @@ export function noteEdit(previous: string, current: string): VaultIndexChange['e
 }
 
 export interface VaultModule extends BackendModule {
+  removeNotificationTask: ReturnType<typeof createTaskWriter>['remove'];
   completeReminderTask: ReturnType<typeof createTaskWriter>['complete'];
   synchronize(signal: AbortSignal): Promise<VaultSyncSummary>;
   queueSynchronization(origin?: VaultSyncOrigin): Promise<VaultSyncSummary>;
@@ -3012,6 +3013,7 @@ export function createVaultModule(options: {
   return {
     id: 'vault',
     completeReminderTask: taskWriter.complete,
+    removeNotificationTask: taskWriter.remove,
     tools,
     synchronize,
     queueSynchronization,

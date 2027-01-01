@@ -8,6 +8,9 @@ import { createAzureUsageStore } from './azure-usage-store.js';
 import { createConversationStore } from './conversation-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
+import { createConfirmationStore } from './confirmation-store.js';
+import { createNotificationUndoStore } from './notification-undo.js';
+import { notificationBits } from '../push/notification-kind.js';
 import { createPiActionReceiptStore } from './pi-action-receipts.js';
 import { sqlBriefingStore } from './home-briefing-store.js';
 import { sqlMailStore } from '../google/mail-store.js';
@@ -212,6 +215,44 @@ describe('durable mail dispatch', () => {
 });
 
 describe('durable reply notification store', () => {
+  it('stores the correction once in the proposing Chat even when two devices answer', async () => {
+    const owner = randomUUID();
+    const confirmations = createConfirmationStore(pool);
+    const conversations = createConversationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const original = await conversations.addMessage({ sessionId: session.id, role: 'dan', text: 'Original request', model: null });
+    const id = randomBytes(32).toString('base64url');
+    await confirmations.createConfirmation(id, owner, 'browser', 'delete', 300);
+    const change = (who: string) => confirmations.resolveConfirmation(id, who, 'browser', 'reject',
+      { turnMessageId: original!.id, text: 'Archive instead' });
+    expect(await change(randomUUID())).toBeNull();
+    const results = await Promise.all([change(owner), change(owner)]);
+    expect(results.filter(Boolean)).toEqual(['rejected']);
+    const { recordset } = await pool.request().input('session', sql.BigInt, BigInt(session.id))
+      .query('SELECT role,text FROM dbo.messages WHERE jarvis_session_id=@session ORDER BY id');
+    expect(recordset).toEqual([{ role: 'dan', text: 'Original request' }, { role: 'dan', text: 'Archive instead' }]);
+  });
+
+  it('counts only enabled registrations when storing a PI question or update', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    const registrations = createApprovalNotificationStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const device = { deviceToken: randomBytes(32).toString('hex'), showActions: true, timeZone: 'UTC' };
+    expect(await registrations.upsert(owner, { ...device, notificationKinds: notificationBits.needsYou })).toBe('saved');
+    const at = new Date();
+    const save = (question: boolean) => conversations.addProactiveMessage!({
+      sessionId: session.id, text: question ? 'Which day?' : 'Schedule updated', model: 'pi', language: 'en',
+      ownerObjectId: owner, runId: randomUUID(), textHash: (question ? 'e' : 'f').repeat(64), evidence: [],
+      followUpIds: [], at, dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+      replyNotification: { ownerObjectId: owner }, ...(question ? { questionOptions: ['Monday', 'Tuesday'] } : {}),
+    });
+    expect(await save(false)).toMatchObject({ status: 'stored', pushDeliveries: 0 });
+    expect(await save(true)).toMatchObject({ status: 'stored', pushDeliveries: 1 });
+    expect(await conversations.notificationQuestions!(owner)).toMatchObject([{ options: ['Monday', 'Tuesday'] }]);
+    expect(await conversations.notificationQuestions!(randomUUID())).toEqual([]);
+  });
+
   it('keeps the whole outreach text with its message id and carries a message rating to that row', async () => {
     const owner = randomUUID();
     const conversations = createConversationStore(pool);
@@ -374,11 +415,13 @@ describe('durable reply notification store', () => {
   it('recovers a confirmed action receipt after service reconstruction and claims one stable run group', async () => {
     const owner = randomUUID();
     const runId = randomUUID();
-    const action = { id: randomUUID(), runId, tool: 'calendar_add_travel_buffer', certainty: 'confirmed' as const,
-      confirmation: 'Added a synthetic travel block.' };
+    const action = { id: randomUUID(), runId, tool: 'vault_task_create', certainty: 'confirmed' as const,
+      confirmation: 'Created a synthetic task.' };
     const originalService = createPiActionReceiptStore(pool, owner);
     await expect(originalService.claimReady(owner, new Date(), randomUUID(), new Date(Date.now() + 60_000))).resolves.toBeNull();
     await originalService.record(action);
+    const target = 'f'.repeat(64);
+    await originalService.settle(owner, action.id, { ...action, undoTarget: target });
 
     // Simulate process recreation between the successful tool result and final wake finalization.
     const recoveredService = createPiActionReceiptStore(pool, owner);
@@ -397,6 +440,16 @@ describe('durable reply notification store', () => {
     });
     expect(stored.status).toBe('stored');
     await expect(recoveredService.claimReady(owner, new Date(), randomUUID(), new Date(Date.now() + 60_000))).resolves.toBeNull();
+    if (stored.status !== 'stored') throw new Error('Missing task receipt');
+    const undo = createNotificationUndoStore(pool, owner);
+    const claim = () => undo.lookup(action.id, session.id, stored.message.id, true);
+    expect(await createNotificationUndoStore(pool, randomUUID()).lookup(action.id, session.id, stored.message.id, true))
+      .toEqual({ status: 'gone' });
+    expect(await Promise.all([claim(), claim()])).toEqual(expect.arrayContaining([{ target }, { status: 'running' }]));
+    await undo.finish(action.id, null);
+    expect(await claim()).toEqual({ target });
+    await undo.finish(action.id, 'unverified');
+    expect(await claim()).toEqual({ status: 'unverified' });
   });
 
   it('writes exact-turn suppression and one per-device outbox atomically with the assistant message', async () => {

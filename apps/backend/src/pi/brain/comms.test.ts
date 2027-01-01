@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { memoryConversations } from './brain.testkit.js';
 import {
   BrainCommsRefusal,
@@ -132,8 +132,10 @@ describe('the brain\'s chat message', () => {
 
   it('persists exact outgoing evidence and pending follow-ups with the chat IDs', async () => {
     const { comms, conversations } = setup();
+    const saved = vi.spyOn(conversations.store, 'addProactiveMessage');
     await comms.send({
       text: 'Would you like me to move the departure reminder?',
+      needs: 'decision', answerOptions: ['Leave it', 'An hour earlier'],
       evidence: [{
         source: 'calendar',
         ref: 'calendar-event:42',
@@ -144,8 +146,9 @@ describe('the brain\'s chat message', () => {
       }],
       followUpIds: ['follow:flight'],
     }, run(), signal);
+    expect(saved.mock.calls[0]?.[0]).toMatchObject({ questionOptions: ['Leave it', 'An hour earlier'], sessionId: '101' });
     expect([...conversations.proactiveReceipts.values()][0]).toMatchObject({
-      sessionId: '7',
+      sessionId: '101',
       messageId: '2',
       text: 'Would you like me to move the departure reminder?',
       evidence: [expect.objectContaining({ ref: 'calendar-event:42' })],

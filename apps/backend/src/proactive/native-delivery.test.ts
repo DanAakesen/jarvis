@@ -7,7 +7,7 @@ import type {
 import type { WebPushResult } from '../push/webpush.js';
 import type { ApprovalNotificationSender } from '../push/approval-notifications.js';
 import { ownerReminderApnsFixtures } from './owner-reminder-apns.testkit.js';
-import { createMemoryOwnerReminderStore } from './owner-reminder-store.js';
+import { createMemoryOwnerReminderStore, summarizeOwnerReminderDeliveries } from './owner-reminder-store.js';
 import type { ReminderActions } from './reminder-actions.js';
 import { createNativeProactiveDelivery } from './native-delivery.js';
 import {
@@ -141,6 +141,36 @@ describe('native-first reminder delivery', () => {
     expect(await system.send(request, AbortSignal.timeout(1000))).toMatchObject({ status: 'sent', provider: 'web_push' });
     expect(web.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(web.send.mock.calls[0]![1].toString()).itemId).toBe(request.itemId);
+  });
+
+  it('suppresses disabled kinds instead of redirecting a registered owner to Web Push', async () => {
+    const send = vi.fn<ApprovalNotificationSender['send']>();
+    const { request, store } = await setup({ send });
+    store.queueNativeDeliveries = async () => summarizeOwnerReminderDeliveries([]);
+    const registrations: ApprovalNotificationStore = {
+      async upsert() { return 'saved'; },
+      async list() { return [{ ...registration, notificationKinds: 0 }]; },
+      async remove() {},
+      invalidate: vi.fn(),
+    };
+    const receipts = { claim: vi.fn(), finish: vi.fn(), regroup: vi.fn() };
+    const native = createNativeProactiveDelivery(owner, { store: registrations, sender: { send } }, () => now, store, receipts);
+    const web = browserFallback();
+    const system = createSystemPushDelivery({ native, web, now: () => now });
+    const occurrence = { id: randomUUID(), itemId: randomUUID(), title: 'Review', dueAt: now, leaseUntil: now };
+    const requests: SystemPushRequest[] = [
+      request,
+      { kind: 'overdue', origin: 'proactive_reminder', itemId: occurrence.itemId, count: 1, automaticOccurrences: [occurrence] },
+      { kind: 'alert', origin: 'proactive_alert', itemId: randomUUID(), count: 1 },
+    ];
+    for (const disabled of requests) {
+      expect(await system.send(disabled, AbortSignal.timeout(1000))).toMatchObject({
+        status: 'skipped', reason: 'no_subscription', attempted: 0, accepted: 0,
+      });
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(web.store.listSubscriptions).not.toHaveBeenCalled();
+    expect(web.send).not.toHaveBeenCalled();
   });
 
   it('sends only an unregistered occurrence from a mixed batch to the browser', async () => {
