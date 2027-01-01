@@ -22,12 +22,12 @@ const forecast = {
   },
 };
 
-function tool(requested: URL[]) {
+function tool(requested: URL[], provider: unknown = forecast) {
   const fetcher = (async (url: URL) => {
     requested.push(new URL(url));
     const body = url.hostname.startsWith('geocoding')
       ? { results: [{ name: 'Copenhagen', latitude: 55.68, longitude: 12.57, country: 'Denmark' }] }
-      : forecast;
+      : provider;
     return new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
   }) as unknown as typeof fetch;
   return createWeatherModule({ create: async () => { throw new Error('no artifact expected'); } }, fetcher).tools[0]!;
@@ -73,14 +73,42 @@ describe('weather values for a chat block', () => {
     }
   });
 
-  it('leaves hourly values out unless asked and rejects an incomplete hourly answer', async () => {
+  it('defaults a start date to three days and keeps valid highs, genuine zeroes and hours when other readings are absent', async () => {
+    const data = { ...forecast, daily: { ...forecast.daily,
+      temperature_2m_min: [null, 0], precipitation_probability_max: [0, null] } };
+    const weather = tool([], data);
+    const dated = await run(weather, { location: 'Copenhagen', report: false, startDate: '2026-11-16', hourly: true });
+    expect(dated).toMatchObject({
+      period: { startDate: '2026-11-16', endDate: '2026-11-18' },
+      forecast: [
+        { date: '2026-11-16', temperatureMaxC: 9, temperatureMinC: null, precipitationProbabilityPercent: 0 },
+        { date: '2026-11-17', temperatureMaxC: 8, temperatureMinC: 0, precipitationProbabilityPercent: null },
+      ],
+      unavailableDates: ['2026-11-16', '2026-11-17', '2026-11-18'],
+    });
+    expect(dated.hourly.times).toEqual(hours);
+    expect(dated.hourly.temperatureC[3]).toBeNull();
+    const undated = await run(weather, { location: 'Copenhagen', days: 2, report: false });
+    expect(undated.forecast).toEqual(dated.forecast);
+  });
+
+  it('keeps temperatures when Open-Meteo omits the entire rain measure', async () => {
+    const data = { ...forecast, daily: { ...forecast.daily, precipitation_probability_max: undefined },
+      hourly: { ...forecast.hourly, precipitation_probability: undefined } };
+    const result = await run(tool([], data), { location: 'Copenhagen', report: false, days: 2, hourly: true });
+    expect(result.hourly.temperatureC).toEqual(forecast.hourly.temperature_2m);
+    expect(result.hourly.precipitationProbabilityPercent).toEqual(hours.map(() => null));
+    expect(result.forecast[0]).toMatchObject({ temperatureMaxC: 9, precipitationProbabilityPercent: null });
+  });
+
+  it('leaves hourly values out unless asked and rejects a misaligned hourly answer', async () => {
     const requested: URL[] = [];
     const weather = tool(requested);
     const plain = await run(weather, { location: 'Copenhagen', days: 2, report: false });
     expect(plain).not.toHaveProperty('hourly');
     expect(requested.at(-1)!.searchParams.has('hourly')).toBe(false);
-    forecast.hourly.time.length = 10;
-    await expect(run(weather, { location: 'Copenhagen', days: 2, hourly: true, report: false })).rejects.toThrow(/invalid weather forecast/u);
+    const malformed = tool([], { ...forecast, hourly: { ...forecast.hourly, time: hours.slice(0, 10) } });
+    await expect(run(malformed, { location: 'Copenhagen', days: 2, hourly: true, report: false })).rejects.toThrow(/invalid weather forecast/u);
   });
 });
 

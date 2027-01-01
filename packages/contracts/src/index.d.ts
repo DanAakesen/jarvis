@@ -1380,15 +1380,25 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
 
+/** The backend resolves these chart inputs before emitting a numeric chart or a versioned HTML view. */
+export type WorkspaceChartInput = Omit<Extract<GeneratedView, { renderer: 'chart' }>, 'data'> & {
+  data: Pick<ChatBlockChartPanel, 'kind' | 'series'> | { forecastId: string };
+};
+type ModelView = Exclude<GeneratedView, { renderer: 'chart' | 'calendar-schedule' }> | WorkspaceChartInput;
 /** Commands permitted on the model-facing `workspace_command` tool surface (matches `workspaceCommandSchema`). */
 export type WorkspaceModelCommand = Exclude<
   WorkspaceCommand,
+  | { operation: 'create' | 'update' }
+  | { operation: 'context-panel'; action: 'open' }
   | { operation: 'current-location' }
   | { operation: 'message-draft' }
   | { operation: 'apple-maps' }
   | { operation: 'show-data' }
   | { operation: 'control'; action: WorkspaceControlExtendedAction }
->;
+> | ({ commandId: string; target?: WorkspaceCommandTarget } & (
+  | { operation: 'create' | 'update'; viewId: string; view: ModelView }
+  | { operation: 'context-panel'; action: 'open'; view?: ModelView }
+));
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
