@@ -32,6 +32,7 @@
 "chat.plus.cameraFrameUnavailable" = "The camera frame is not available yet.";
 "chat.plus.screenFrameUnavailable" = "The screen frame is not available yet.";
 "chat.plus.menuHint" = "Open camera, file, video, screen sharing, and chat language options.";
+"chat.plus.activity" = "Activity";
 "chat.done" = "Done";
 "chat.screenShareStarting" = "Starting screen sharing…";
 "chat.screenShareLive" = "Sharing your screen with Jarvis.";

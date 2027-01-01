@@ -251,6 +251,19 @@ final class JarvisChatRegressionUITests: XCTestCase {
             "False jump-to-bottom arrow appeared after tool/visual reply settled at bottom"
         )
 
+        // The keyboard takes the Now bar's room. With nothing to act on there is no bar, and + still opens Activity.
+        let hideKeyboard = app.buttons["chat.keyboard.hide"]
+        if hideKeyboard.exists { hideKeyboard.tap() }
+        XCTAssertFalse(app.buttons["chat.now"].exists, "Now bar showed with nothing to act on")
+        app.buttons["chat.plus"].tap()
+        let activityEntry = app.buttons["chat.plus.activity"]
+        XCTAssertTrue(activityEntry.waitForExistence(timeout: 5), "Activity was missing from the + menu")
+        activityEntry.tap()
+        let activityDone = app.buttons["chat.notifications.done"]
+        XCTAssertTrue(activityDone.waitForExistence(timeout: 5), "Activity did not open from the + menu")
+        activityDone.tap()
+        XCTAssertTrue(waitUntil(timeout: 5) { !activityDone.exists }, "Activity did not close")
+
         // Dynamic Now bar appearing while pinned must keep the final reply completely above the taller dock.
         postDarwinNotification("com.jarvis.uitests.toggle-chat-now-bar")
         let nowBar = app.buttons["chat.now"]
