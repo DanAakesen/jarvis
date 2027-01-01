@@ -173,6 +173,69 @@ final class FactoryFloorTests: XCTestCase {
         XCTAssertEqual(cached, view)
     }
 
+    func testAReportedStateWinsAndAnOlderAnswerIsReleasedOnlyOnProductionProof() throws {
+        func run(_ workflow: String, _ conclusion: String?, at: String = "00:40") -> String {
+            let done = conclusion.map {
+                #""status":"completed","conclusion":"\#($0)","completedAt":"2026-12-27T\#(at):00Z""#
+            } ?? #""status":"in_progress","conclusion":null,"completedAt":null"#
+            return #"{"id":"\#(workflow)\#(at)","workflow":"\#(workflow)","trigger":"push","headSha":"x",\#(done),"# +
+                #""startedAt":"2026-12-27T\#(at):00Z","releaseId":"1"}"#
+        }
+        func deployment(_ environment: String, _ status: String, at: String = "00:40") -> String {
+            #"{"id":"\#(environment)","releaseId":"1","environment":"\#(environment)","status":"\#(status)","# +
+                #""at":"2026-12-27T\#(at):00Z"}"#
+        }
+        /// The label the release row shows.
+        func label(
+            _ runs: [String] = [], _ deployments: [String] = [], status: String = "released", state: String? = nil,
+            now: String = "02:00"
+        ) throws -> String {
+            let evidence = state.map { #","title":"Change","state":"\#($0)","detail":"Why","deliveredAt":null"# } ?? ""
+            let release = #"{"id":"1","version":"1","sha":"abc","status":"\#(status)","# +
+                #""createdAt":"2026-12-27T00:29:00Z","releasedAt":null\#(evidence)}"#
+            let json = #"{"project":{"id":"1","name":"Example","repo":"example/example","defaultBranch":"main"},"# +
+                #""releases":[\#(release)],"pullRequests":[],"workflowRuns":[\#(runs.joined(separator: ","))],"# +
+                #""deployments":[\#(deployments.joined(separator: ","))],"graph":null}"#
+            let view = try JSONDecoder().decode(FactoryReleaseView.self, from: Data(json.utf8))
+            let state = JarvisFactoryPresentation.releaseState(
+                view.releases[0], in: view,
+                now: try XCTUnwrap(JarvisFactoryLocalization.date("2026-12-27T\(now):00Z")))
+            return JarvisFactoryLocalization.string(JarvisFactoryPresentation.releaseStateKey(state), language: .en)
+        }
+        let upload = run("Upload TestFlight build 41", "success")
+
+        // Without a state, a production deploy that succeeded is the only proof.
+        XCTAssertEqual(try label([run("Deploy", "success")], status: "building"), "Released")
+        XCTAssertEqual(try label([], [deployment("production", "success")]), "Released")
+        XCTAssertEqual(try label([run("Deploy", "success"), upload]), "Released")
+        XCTAssertEqual(try label([run("Deploy", "failure"), run("Deploy", "success", at: "00:50")]), "Released")
+        // Uploads, receipt checks, generic TestFlight records, staging and a bare status never prove it.
+        XCTAssertEqual(try label([upload]), "Unconfirmed")
+        XCTAssertEqual(try label([upload], status: "building"), "Unconfirmed")
+        XCTAssertEqual(
+            try label([run("Check TestFlight build 41", "success")], [deployment("ios-testflight", "success")]),
+            "Unconfirmed")
+        XCTAssertEqual(
+            try label([run("iOS TestFlight", "success")], [deployment("iOS TestFlight", "success")]), "Unconfirmed")
+        XCTAssertEqual(
+            try label([run("Deploy staging", "success")], [deployment("staging", "success")]), "Unconfirmed")
+        XCTAssertEqual(try label(), "Unconfirmed")
+        // Failed, cancelled or unfinished work beside a success is no release.
+        XCTAssertEqual(try label([run("Upload TestFlight build 41", "failure")]), "Failed")
+        XCTAssertEqual(
+            try label([run("Deploy", "success"), run("Upload TestFlight build 41", "failure")]), "Failed")
+        XCTAssertEqual(try label([run("Deploy", "success"), run("Runner deploy", "cancelled")]), "Unconfirmed")
+        XCTAssertEqual(
+            try label([run("Deploy", "success")], [deployment("production", "in_progress", at: "01:50")]), "Deploying")
+        XCTAssertEqual(
+            try label([run("Deploy", "success"), run("Runner deploy", nil, at: "00:50")], now: "06:00"), "Unconfirmed")
+        XCTAssertEqual(try label(status: "failed"), "Failed")
+        // A reported state wins over the records and the stored status.
+        XCTAssertEqual(try label([run("Deploy", "success")], status: "building", state: "unconfirmed"), "Unconfirmed")
+        XCTAssertEqual(try label([upload], status: "building", state: "released"), "Released")
+        XCTAssertEqual(try label([run("Deploy", "success")], state: "failed"), "Failed")
+    }
+
     func testNavigationTargetKeepsOldLinksAndAddsTheNewTabs() {
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "releases").segment, .releases)
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "tasks").segment, .tasks)
