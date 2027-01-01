@@ -82,6 +82,8 @@ struct JarvisChatScreen: View {
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.jarvisBackgroundPaused) private var backgroundPaused
+    @Environment(\.jarvisComposerCovered) private var isCovered
+    @Environment(\.jarvisOpening) private var opening
     @StateObject private var model: JarvisChatModel
     /// What survives leaving Chat: the model above and the reader's place.
     private let page: JarvisChatPageState
@@ -216,6 +218,13 @@ struct JarvisChatScreen: View {
     }
 
     private var inCall: Bool { navigation.currentDestination == .voice && voiceModel != nil }
+
+    /// Chat is what Dan is looking at: the page itself, unlocked, with no opening, call, sheet or search over it.
+    private var isInFront: Bool {
+        isActiveSession && opening == nil && navigation.currentDestination == .chat && !isCovered
+            && presentedSheet == nil && expandedChatBlock == nil && !showsCameraScreen
+            && !fileImporterPresented && !photosPickerPresented
+    }
 
     private var inspection: SynapseTurn? {
         guard let inspectedTurn, let row = model.renderedRows.first(where: { $0.id == inspectedTurn }) else { return nil }
@@ -516,6 +525,11 @@ struct JarvisChatScreen: View {
 
     var body: some View {
         attachmentPickers
+        .modifier(JarvisChatSeenTracking(
+            isInFront: isInFront, atLatest: !awayFromLatest,
+            latestID: model.messages.last(where: { Int64($0.id) != nil })?.id,
+            openedID: model.replyFocusRequest?.messageID, account: model.badgeAccount
+        ))
         .fullScreenCover(item: $expandedChatBlock, onDismiss: presentPendingNativeResult) { item in
             JarvisChatBlockView(
                 block: item.block,
@@ -1719,6 +1733,30 @@ struct JarvisChatScreen: View {
 
     private static func pastedImageType(of provider: NSItemProvider) -> String? {
         provider.registeredTypeIdentifiers.first { UTType($0)?.conforms(to: .image) == true }
+    }
+}
+
+/// Marks Chat's replies read once they have been in front of Dan for a moment: the latest message while he is at it,
+/// or else the reply an alert opened. Scrolled away, covered or in the background marks nothing. The pause lets a tab
+/// switch or a return to an earlier place settle first.
+private struct JarvisChatSeenTracking: ViewModifier {
+    let isInFront: Bool
+    let atLatest: Bool
+    let latestID: String?
+    let openedID: String?
+    let account: String
+
+    private var seenID: String? {
+        guard isInFront else { return nil }
+        return atLatest ? latestID : openedID
+    }
+
+    func body(content: Content) -> some View {
+        content.task(id: seenID) {
+            guard let seenID else { return }
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            JarvisBadges.shared.chatSeen(through: seenID, account: account)
+        }
     }
 }
 

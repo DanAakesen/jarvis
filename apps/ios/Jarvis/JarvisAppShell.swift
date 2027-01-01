@@ -470,6 +470,8 @@ struct JarvisBottomNavigation: View {
     var bottomInset: CGFloat = 0
     /// Mail's unread count when a preview gives it; otherwise the app's own.
     var unreadMail: Int?
+    /// Chat's unread replies when a preview gives them; otherwise the app's own.
+    var unreadChat: Int?
     let onNavigate: (JarvisDestination) -> Void
     let onMore: () -> Void
     @AppStorage(JarvisNavigationPins.storageKey) private var pinsRaw = ""
@@ -564,7 +566,11 @@ struct JarvisBottomNavigation: View {
         let isSelected = slot == .more ? isMoreOpen : slot == .page(current)
         let isInk = isHeld || (slot == .more ? isMoreOpen : !isMoreOpen && slot == .page(current))
         let title = self.title(slot)
-        let unread = slot == .page(.mail) ? unreadMail ?? JarvisBadges.shared.figures.counts.mail ?? 0 : 0
+        let unread = switch slot {
+        case .page(.chat): unreadChat ?? JarvisBadges.shared.figures.counts.chat ?? 0
+        case .page(.mail): unreadMail ?? JarvisBadges.shared.figures.counts.mail ?? 0
+        default: 0
+        }
         // While the row is being arranged a pin's minus takes that corner, so the count steps aside.
         return JarvisNavigationIcon(systemName: symbol(slot), isCurrent: isInk, unread: isEditing ? 0 : unread)
             .background { if isHeld { heldTile } }

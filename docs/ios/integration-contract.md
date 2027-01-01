@@ -322,7 +322,11 @@ By owner decision on 13 December ([#2296](https://github.com/DanAakesen/jarvis/i
 
 ## 8. Reply notifications and Live Activities
 
-Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. `POST /ios/task-activities` (owner only) takes `{taskID, activityID, pushToken}` in a body of at most 2 KB; a UUID `taskID` names a durable job and any other ID a Factory task. A registration lasts eight hours unless the app registers the same `activityID` again, and at most 20 can be active. It returns 204, 400 for an invalid registration, 404 for an unknown task, 429 above 60 registrations a minute or at the 20-activity limit, and 503 when ActivityKit push is not configured. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
+Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct.
+
+A `kind: "reply"` alert (Chat replies, proactive messages, Factory, cost, question and Done) carries `sessionID` and `messageID`, and with `aps.content-available: 1` also wakes the app in the background; the payload names no account and no badge. The iPhone counts the ID towards its unread Chat badge only after `GET /conversation/history`, read with the stored owner session, holds that Jarvis Chat message. The wake, the foreground alert, a tap and History count it once, and only a tap opens anything. There is no server read mark. The grocery hint is handled as before.
+
+Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. `POST /ios/task-activities` (owner only) takes `{taskID, activityID, pushToken}` in a body of at most 2 KB; a UUID `taskID` names a durable job and any other ID a Factory task. A registration lasts eight hours unless the app registers the same `activityID` again, and at most 20 can be active. It returns 204, 400 for an invalid registration, 404 for an unknown task, 429 above 60 registrations a minute or at the 20-activity limit, and 503 when ActivityKit push is not configured. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
 
 ## 9. Notes area
 

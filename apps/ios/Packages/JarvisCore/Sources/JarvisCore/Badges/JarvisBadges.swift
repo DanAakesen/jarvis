@@ -1,9 +1,11 @@
 import Foundation
 import Observation
 
-/// What waits for Dan, as the Home Screen icon and the Mail mark show it (#2992). A part is nil until it has been read
-/// for this sign-in. A read that fails changes nothing, so the last figure stands.
+/// What waits for Dan, as the Home Screen icon and the Chat and Mail marks show it (#2992). A part is nil until it has
+/// been read for this sign-in. A read that fails changes nothing, so the last figure stands.
 public struct JarvisBadgeCounts: Codable, Equatable, Sendable {
+    /// Jarvis's Chat replies not read on this iPhone, the figure the Chat tab shows.
+    public var chat: Int?
     /// Home messages from Jarvis not yet marked seen.
     public var messages: Int?
     /// The Gmail Inbox's unread messages, the figure Mail's own heading shows.
@@ -13,14 +15,15 @@ public struct JarvisBadgeCounts: Codable, Equatable, Sendable {
     /// What needs Dan in the Factory, decisions and tests, across projects.
     public var factory: Int?
 
-    public init(messages: Int? = nil, mail: Int? = nil, tasks: Int? = nil, factory: Int? = nil) {
+    public init(messages: Int? = nil, mail: Int? = nil, tasks: Int? = nil, factory: Int? = nil, chat: Int? = nil) {
         self.messages = messages
         self.mail = mail
         self.tasks = tasks
         self.factory = factory
+        self.chat = chat
     }
 
-    public var total: Int { [messages, mail, tasks, factory].compactMap { $0 }.reduce(0, +) }
+    public var total: Int { [chat, messages, mail, tasks, factory].compactMap { $0 }.reduce(0, +) }
 
     /// What fits a small mark. The spoken label and the Home Screen icon give the figure in full.
     public static func compact(_ count: Int) -> String { count > 99 ? "99+" : String(count) }
@@ -68,11 +71,14 @@ public final class JarvisBadgeStore {
     @ObservationIgnored private let show: @MainActor (Int) -> Void
     @ObservationIgnored private var shown: Int?
     @ObservationIgnored private var stamps: [PartialKeyPath<JarvisBadgeCounts>: Int] = [:]
+    @ObservationIgnored private var chat = JarvisChatUnread()
+    @ObservationIgnored private var arrivals: [String: Task<Void, Never>] = [:]
 
     private struct Saved: Codable {
         var account: String
         var mailbox: String?
         var counts: JarvisBadgeCounts
+        var chat: JarvisChatUnread?
     }
 
     public init(account: String, defaults: UserDefaults = .standard, show: @escaping @MainActor (Int) -> Void) {
@@ -84,6 +90,7 @@ public final class JarvisBadgeStore {
         if saved.account == account {
             counts = saved.counts
             mailbox = saved.mailbox
+            chat = saved.chat ?? JarvisChatUnread()
         }
         reapply()
     }
@@ -100,7 +107,47 @@ public final class JarvisBadgeStore {
         self.account = account
         mailbox = nil
         shown = nil
+        chat = JarvisChatUnread()
+        arrivals = [:]
         apply(JarvisBadgeCounts())
+    }
+
+    /// A latest History page read with this sign-in; `arrived` is a reply an alert named.
+    public func observeChat(_ page: ChatHistoryPage, arrived: String? = nil, for account: String) {
+        updateChat(for: account) { $0.observe(page, arrived: arrived) }
+    }
+
+    /// Chat showed these on screen.
+    public func readChat(through messageID: String, for account: String) {
+        guard let id = Int64(messageID) else { return }
+        updateChat(for: account) { $0.read(through: id) }
+    }
+
+    /// An alert named a reply. It counts once History, read with this sign-in, holds it; the background wake, the
+    /// foreground alert and the tap of one alert share that read, and a reply already counted or read asks for nothing.
+    public func chatArrived(
+        _ messageID: String, read: @escaping @MainActor @Sendable () async -> ChatHistoryPage?
+    ) async {
+        if let running = arrivals[messageID] { return await running.value }
+        guard let id = Int64(messageID), !chat.knows(id) else { return }
+        let account = account
+        let task = Task { [weak self] in
+            if let page = await read() { self?.observeChat(page, arrived: messageID, for: account) }
+        }
+        arrivals[messageID] = task
+        await task.value
+        if arrivals[messageID] == task { arrivals[messageID] = nil }
+    }
+
+    private func updateChat(for account: String, _ change: (inout JarvisChatUnread) -> Void) {
+        guard account == self.account else { return }
+        var next = chat
+        change(&next)
+        guard next != chat else { return }
+        chat = next
+        var figures = counts
+        figures.chat = next.count
+        apply(figures)
     }
 
     /// Another Gmail account, or none connected, drops the unread of the one before at once.
@@ -168,7 +215,8 @@ public final class JarvisBadgeStore {
     private func apply(_ next: JarvisBadgeCounts) {
         counts = next
         defaults.set(
-            try? JSONEncoder().encode(Saved(account: account, mailbox: mailbox, counts: next)), forKey: Self.key)
+            try? JSONEncoder().encode(Saved(account: account, mailbox: mailbox, counts: next, chat: chat)),
+            forKey: Self.key)
         if next.total != shown { reapply() }
     }
 
@@ -207,6 +255,37 @@ public final class JarvisBadgeStore {
             reports.append(value)
         }
         finish(ticket, with: JarvisBadgeCounts.needsDan(reports.map { answering($0.separatingTests()) }))
+    }
+}
+
+/// Writes the Home Screen icon's figure one write at a time, so an older figure never lands after a newer one. A write
+/// iPhone refuses is noted; the next change or return writes again.
+@MainActor
+public final class JarvisBadgeIcon {
+    public private(set) var failed = false
+    private let write: @MainActor (Int) async -> Bool
+    private var next: Int?
+    private var writing: Task<Void, Never>?
+
+    public init(write: @escaping @MainActor (Int) async -> Bool) {
+        self.write = write
+    }
+
+    public func show(_ total: Int) {
+        next = total
+        guard writing == nil else { return }
+        writing = Task {
+            while let total = next {
+                next = nil
+                failed = !(await write(total))
+            }
+            writing = nil
+        }
+    }
+
+    /// Returns once nothing is left to write, so a background wake does not end before its figure is written.
+    public func settle() async {
+        await writing?.value
     }
 }
 

@@ -232,6 +232,21 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         return Self.notificationsAllowed(status) ? .allowed : .denied
     }
 
+    /// A permission given before Jarvis asked for the icon count has no badge switch. Asking again for it adds it and
+    /// never shows the question, as iPhone has already been answered.
+    func restoreBadgePermission() async {
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .authorized, settings.badgeSetting == .notSupported else { return }
+        _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
+        JarvisBadges.shared.figures.reapply()
+    }
+
+    /// Allowed to notify, but iPhone does not put the number on the Jarvis icon.
+    func isIconCountOff() async -> Bool {
+        let settings = await center.notificationSettings()
+        return Self.notificationsAllowed(settings.authorizationStatus) && settings.badgeSetting != .enabled
+    }
+
     func requestAuthorizationIfNeeded() async -> Bool {
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .notDetermined else {
@@ -294,10 +309,12 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let category = content.categoryIdentifier
         let startedByJarvis = content.userInfo["proactive"] as? Bool == true
         let text = content.body.isEmpty ? content.title : content.body
+        let reply = JarvisReplyNotificationTarget.alert(content.userInfo)
         Task { @MainActor in
             completionHandler(
                 self.foregroundOptions(category: category, startedByJarvis: startedByJarvis, text: text)
             )
+            if let reply { await JarvisBadges.shared.replyArrived(reply) }
         }
     }
 
@@ -340,6 +357,7 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let label = content.body.isEmpty ? content.title : content.body
         let category = content.categoryIdentifier
         let replyTarget = JarvisReplyNotificationTarget(userInfo: content.userInfo)
+        let arrived = JarvisReplyNotificationTarget.alert(content.userInfo)
         let reminder = JarvisReminderAction(category: category, identifier: actionID, userInfo: content.userInfo)
         let interactive = JarvisNotificationAction(category: category, identifier: actionID, userInfo: content.userInfo,
                                                    text: (response as? UNTextInputNotificationResponse)?.userText)
@@ -348,6 +366,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let confirmationID = content.userInfo["confirmationID"] as? String
         Task { @MainActor in
             defer { completionHandler() }
+            // A tap may be the only sign of a reply; it stays unread until Chat shows it.
+            if let arrived { Task { await JarvisBadges.shared.replyArrived(arrived) } }
             if let reminder {
                 tapped(.reminder(reminder), at: tappedAt, label: label)
                 return

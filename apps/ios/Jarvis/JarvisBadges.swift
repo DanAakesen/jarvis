@@ -1,18 +1,18 @@
 import Foundation
 import JarvisCore
 import Observation
+import OSLog
 import UIKit
 import UserNotifications
 
-/// Keeps the Home Screen icon and the Mail mark at what waits for Dan (#2992). It counts from the reads the app already
-/// makes, asks only for what a write has dropped, and keeps the last figure when a read fails.
+/// Keeps the Home Screen icon and the Chat and Mail marks at what waits for Dan (#2992). It counts from the reads the
+/// app already makes, asks only for what a write has dropped, and keeps the last figure when a read fails.
 @MainActor
 final class JarvisBadges {
     static let shared = JarvisBadges()
 
-    let figures = JarvisBadgeStore(account: JarvisOpeningEvidence.account) { total in
-        UNUserNotificationCenter.current().setBadgeCount(total) { _ in }
-    }
+    let icon: JarvisBadgeIcon
+    let figures: JarvisBadgeStore
 
     private enum Source {
         /// Asks the server for what is no longer fresh.
@@ -30,8 +30,22 @@ final class JarvisBadges {
     private var dropped = Set<JarvisRepositoryKind>()
     private var recount: Task<Void, Never>?
     private var lifecycle: [NSObjectProtocol] = []
+    /// Back from the background, so replies that came without an alert are still unread and uncounted.
+    private var returned = false
 
     private init() {
+        let logger = Logger(subsystem: "com.danaakesen.jarvis", category: "Badges")
+        let icon = JarvisBadgeIcon { total in
+            let written: Bool = await withCheckedContinuation { continuation in
+                UNUserNotificationCenter.current().setBadgeCount(total) { @Sendable error in
+                    continuation.resume(returning: error == nil)
+                }
+            }
+            if !written { logger.error("The icon count was not set") }
+            return written
+        }
+        self.icon = icon
+        figures = JarvisBadgeStore(account: JarvisOpeningEvidence.account) { icon.show($0) }
         Task {
             await JarvisAppCache.shared.observe([.tasks, .factory]) { change in
                 Task { @MainActor in JarvisBadges.shared.cacheChanged(change) }
@@ -43,9 +57,15 @@ final class JarvisBadges {
             JarvisBadges.shared.cacheChanged(.stored(.tasks))
         }
         // Whatever was asked before the app came back is older than what it reads now.
-        observe(UIApplication.willEnterForegroundNotification) { JarvisBadges.shared.figures.outdate() }
+        observe(UIApplication.willEnterForegroundNotification) {
+            JarvisBadges.shared.figures.outdate()
+            JarvisBadges.shared.returned = true
+        }
         // iOS ignores a badge set before notifications were allowed, so it is written again on each return.
-        observe(UIApplication.didBecomeActiveNotification) { JarvisBadges.shared.figures.reapply() }
+        observe(UIApplication.didBecomeActiveNotification) {
+            JarvisBadges.shared.figures.reapply()
+            Task { await JarvisApprovalNotificationCoordinator.shared.restoreBadgePermission() }
+        }
         followVerdicts()
     }
 
@@ -60,6 +80,7 @@ final class JarvisBadges {
         figures.use(account: JarvisOpeningEvidence.account)
         notes = JarvisNotesClient(client: client)
         factory = JarvisFactoryClient(client: client)
+        Task { await JarvisApprovalNotificationCoordinator.shared.restoreBadgePermission() }
     }
 
     /// Access is suspended: the figures stay, and nothing is read until it is back.
@@ -80,9 +101,51 @@ final class JarvisBadges {
 
     /// On launch and each return: copies still fresh are used as they are, so nothing already read is read again.
     func reconcile() async {
+        await countChatOnReturn()
         await countTasks(.server)
         await countFactory(.server)
         if let mail, !JarvisComposition.accountAccessSuspended { await mail.prepareCounts() }
+    }
+
+    /// A latest History page Chat read with this sign-in.
+    func chatHistory(_ page: ChatHistoryPage, account: String) {
+        figures.observeChat(page, for: account)
+    }
+
+    /// Chat has these on screen.
+    func chatSeen(through messageID: String, account: String) {
+        figures.readChat(through: messageID, for: account)
+    }
+
+    /// An alert named a reply: the background wake, the foreground banner or a tap. It counts only once History read
+    /// with this sign-in holds it, so another or no sign-in counts nothing.
+    func replyArrived(_ target: JarvisReplyNotificationTarget) async {
+        guard !JarvisComposition.accountAccessSuspended else { return }
+        figures.use(account: JarvisOpeningEvidence.account)
+        await figures.chatArrived(target.messageID) { await Self.latestHistory() }
+        await icon.settle()
+    }
+
+    /// Replies whose alert never came, or with alerts off, count on the return. A launch reads nothing here, since
+    /// Chat's own warm-up reads History, and an open Chat reads for itself.
+    private func countChatOnReturn() async {
+        guard returned, !JarvisComposition.accountAccessSuspended else { return }
+        returned = false
+        if !JarvisApprovalNotificationCoordinator.shared.isChatOpen { await countChat() }
+    }
+
+    private func countChat() async {
+        let account = figures.account
+        if let page = await Self.latestHistory() { chatHistory(page, account: account) }
+    }
+
+    /// With the stored sign-in alone, as a background wake has nothing else. No sign-in or no answer gives nothing.
+    private static func latestHistory() async -> ChatHistoryPage? {
+        guard let client = try? JarvisComposition.makeClient(
+            accessTokenProvider: JarvisBackgroundAccessTokenProvider(), requestTimeout: .seconds(5),
+            retryPolicy: RetryPolicy(maximumRetries: 0)
+        ) else { return nil }
+        return try? await JarvisChatClient(client: client).history()
     }
 
     /// The Home briefing's store says when its messages or their seen marks change.
@@ -196,8 +259,8 @@ final class JarvisBadges {
         }
     }
 
-    /// The system's background refresh. Mail and Home are asked directly, since no page holds them then. Coming back to
-    /// the front outdates every answer still on its way.
+    /// The system's background refresh. Chat, Mail and Home are asked directly, since no page holds them then. Coming
+    /// back to the front outdates every answer still on its way.
     func refreshInBackground(client: JarvisClient) async {
         guard UIApplication.shared.applicationState == .background,
               !JarvisComposition.accountAccessSuspended else { return }
@@ -208,7 +271,11 @@ final class JarvisBadges {
         async let delivery: Void = countFactory(.server)
         async let inbox: Void = countInbox(client: client)
         async let home: Void = countMessages(client: client)
-        _ = await (tasks, delivery, inbox, home)
+        async let replies: Void = countChat()
+        _ = await (tasks, delivery, inbox, home, replies)
+        // Written again in case an earlier write was refused.
+        figures.reapply()
+        await icon.settle()
     }
 
     private func countInbox(client: JarvisClient) async {
