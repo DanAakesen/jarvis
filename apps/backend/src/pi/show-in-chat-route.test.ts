@@ -1,6 +1,8 @@
 import { isChatBlock, isNowSseEvent, recoveryCopy } from '@jarvis/contracts';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { closeParityWorlds, createParityWorld, type ParityWorld } from '../voice/parity-world.testkit.js';
+import type { McpRecord } from '../voice/parity-foundry.testkit.js';
+import { partialNote } from '../core/list-readout.js';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
@@ -968,6 +970,8 @@ describe('Apple Maps through the shared PI door', () => {
       const blocks = app.chatBlocks.take('7');
       if (channel === 'voice') {
         expect(first.result.confirmation).toContain('Nothing was shown');
+        // Naming results is typed Chat only: a Voice answer reads as before.
+        expect(first).not.toHaveProperty('resultRef');
         expect(blocks).toEqual([]);
         expect(grant.receipts.some(receipt => receipt.visual)).toBe(false);
         continue;
@@ -1009,8 +1013,11 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
   afterAll(closeParityWorlds);
 
   const find = (query: string) => ({ mcp: { tool: 'find_tools' as const, args: { query } } });
-  const call = (name: string, args: Record<string, unknown>) => [find(name), { mcp: { tool: 'call_tool' as const, args: { name, arguments: args } } }];
-  const draw = (block: Record<string, unknown>) => call('show_in_chat', { version: 1, source: { label: 'Jarvis' }, ...block });
+  /** The name the last read's answer gave, as a model copies it into `shows`. */
+  const lastRef = (tools: readonly McpRecord[]) => [...tools].reverse().find(tool => tool.outcome.body?.resultRef)!.outcome.body!.resultRef as string;
+  const call = (name: string, args: Record<string, unknown>, shows = false) => [find(name), { mcp: { tool: 'call_tool' as const,
+    args: shows ? (tools: readonly McpRecord[]) => ({ name, arguments: args, shows: [lastRef(tools)] }) : { name, arguments: args } } }];
+  const draw = (block: Record<string, unknown>, shows = false) => call('show_in_chat', { version: 1, source: { label: 'Jarvis' }, ...block }, shows);
   const viewOf = (title: string, renderer: string, data: unknown) => ({
     type: 'view', title, summary: title, data: { view: { version: 1, title, renderer, source: { id: 'now', status: 'complete' }, data } },
   });
@@ -1021,8 +1028,8 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
   const tasks = call('vault_search', { kind: 'tasks', state: 'open' });
   const lifts = call('gym_lifts', { operation: 'list', limit: 100 });
 
-  async function ask(world: ParityWorld, text: string, steps: ReadonlyArray<Record<string, unknown>>) {
-    world.foundry.enqueue({ steps: steps as never });
+  async function ask(world: ParityWorld, text: string, steps: ReadonlyArray<Record<string, unknown>>, failWith?: string) {
+    world.foundry.enqueue({ steps: steps as never, ...(failWith ? { failWith } : {}) });
     const turn = await world.chat.turn(text);
     expect(turn.events.filter(event => event.name === 'error')).toEqual([]);
     const done = turn.events.find(event => event.name === 'done')!.data as { id: string; text: string; blocks?: Array<{ title: string; type: string }> };
@@ -1038,42 +1045,53 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
       .toEqual(answers.map(answer => [answer.id, answer.text, answer.blocks]));
   }
 
-  const taskList = (title: string) => draw(viewOf(title, 'list', { items: [{ title: 'Pay rent' }] }));
-  const liftChart = draw(chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]));
-  const brokenChart = draw({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When', panels: [] } });
+  const taskList = (title: string, shows = false) => draw(viewOf(title, 'list', { items: [{ title: 'Pay rent' }] }), shows);
+  const liftChart = (shows = false) => draw(chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]), shows);
+  const brokenChart = (shows = false) => draw({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When', panels: [] } }, shows);
 
   it('shows English and Danish requests, follow-ups and a composed window without words, and reopens them unchanged', async () => {
     const world = await createParityWorld();
+    world.daily.vault.files.set('Personal/Budget.md', { content: '# Budget\n\nOctober 12000 DKK. November 9800 DKK.\n', sha: 'budget' });
     const answers = [
-      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg tegner dem.' }, { mcp: { tool: 'find_tools', args: { query: 'show in chat' } } }, ...taskList('Åbne opgaver')]),
-      await ask(world, 'Show me October 12000 and November 9800 DKK spending', draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]))),
+      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg finder dine opgaver.' }, ...tasks, ...taskList('Åbne opgaver', true)]),
+      await ask(world, 'Show me how October and November spending compare', [
+        ...call('vault_read', { path: 'Personal/Budget.md' }),
+        ...draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]), true)]),
       await ask(world, 'Vis det som en tabel i stedet', draw(viewOf('Forbrug', 'table', { columns: ['Måned', 'DKK'], rows: [['Oktober', 12_000], ['November', 9_800]] }))),
-      await ask(world, 'Show me that as a timeline', call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1',
-        view: { version: 1, title: 'Spending timeline', renderer: 'timeline', source: { id: 'now', status: 'complete' },
-          data: { events: [{ title: '12000 DKK', label: 'October' }, { title: '9800 DKK', label: 'November' }] } } })),
+      await ask(world, 'Vis mig udviklingen i mine løft', [...lifts, ...liftChart(true)]),
+      await ask(world, 'Show me where the Jarvis work stands', [...call('get_work_status', { query: 'Jarvis work' }),
+        ...call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1', view: { version: 1, title: 'Jarvis work', renderer: 'timeline',
+          source: { id: 'now', status: 'complete' }, data: { events: [{ title: 'Change merged', label: 'done' }, { title: 'Deploy', label: 'pending' }] } } }, true)]),
     ];
     expect(answers.map(answer => [answer.text, answer.blocks])).toEqual([
-      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['view:Spending timeline']],
+      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['chart:Løft']], ['', ['view:Jarvis work']],
     ]);
     await expectReopened(world, answers);
   }, 60_000);
 
-  it('says what a visual does not cover: another request, a failed one or a cut-off read', async () => {
+  it('says what a visual does not cover: another request, a failed one, missing data or a cut-off turn', async () => {
     const world = await createParityWorld({
       google: async (_api, path) => path.includes('calendarList') ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] }
         : path.includes('/events') ? { items: ['Dentist', 'Lunch with Maja'].map((summary, at) => ({ id: `e${at}`, summary,
           start: { dateTime: `2026-11-22T0${at + 8}:00:00+01:00` }, end: { dateTime: `2026-11-22T0${at + 8}:30:00+01:00` } })) } : {},
     });
+    world.daily.vault.files.set('Personal/Personal tasks.md', { content: '# Personal tasks\n\n- [ ] Pay rent\n- [ ] Call Anna\n', sha: 'two' });
 
-    const distinct = await ask(world, 'What are my open tasks, and show me my lifting trend', [...tasks, ...lifts, ...liftChart]);
+    const distinct = await ask(world, 'What are my open tasks, and show me my lifting trend', [...tasks, ...lifts, ...liftChart(true)]);
     expect(distinct.blocks).toEqual(['chart:Løft']);
-    // Each read's own verified words answer him; a read with none gets the reply-not-written line (gateway tests).
-    expect(distinct.text).toContain('I found 1 task. Pay rent');
-    expect(distinct.text).toContain('Deadlift, 120 kg');
+    expect(distinct.text).toContain('Pay rent');
+    // The named read is on screen, so only the other one is told.
+    expect(distinct.text).not.toContain('Deadlift');
 
-    const unrelated = await ask(world, 'Vis mig mine løft og mine opgaver', [...brokenChart, ...taskList('Åbne opgaver')]);
+    const unrelated = await ask(world, 'Vis mig mine løft og mine opgaver', [...lifts, ...brokenChart(true), ...tasks, ...taskList('Åbne opgaver', true)]);
     expect(unrelated.blocks).toEqual(['view:Åbne opgaver']);
+    expect(unrelated.text).toContain('Deadlift');
     expect(unrelated.text).toContain(recoveryCopy.generic.da);
+
+    const firstOnly = await ask(world, 'Show me my first open task', [...call('vault_search', { kind: 'tasks', state: 'open', k: 1 }),
+      ...taskList('First task', true)]);
+    expect(firstOnly.blocks).toEqual(['view:First task']);
+    expect(firstOnly.text).toContain(partialNote.en);
 
     const cutOff = await ask(world, 'Vis mig min kalender den 22. november', call('calendar_list_events',
       { start: '2026-11-22', end: '2026-11-23', maxResults: 1, present: 'visual' }));
@@ -1085,16 +1103,21 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     expect(partial.blocks).toEqual(['chart:Temperature']);
     expect(partial.text).toContain('No readings after 08:00.');
 
-    await expectReopened(world, [distinct, unrelated, cutOff, partial]);
+    const interrupted = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks', true)], 'server_error');
+    expect(interrupted.blocks).toEqual(['view:Open tasks']);
+    expect(interrupted.text).toContain(recoveryCopy.replyNotWritten.en);
+
+    await expectReopened(world, [distinct, unrelated, firstOnly, cutOff, partial, interrupted]);
   }, 60_000);
 
-  it('stays silent after a redraw of the same subject, and keeps the words of mixed and ordinary questions', async () => {
+  it('stays silent after a redraw of the same results, and keeps the words of mixed and ordinary questions', async () => {
     const world = await createParityWorld();
 
-    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...brokenChart, ...liftChart]);
-    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løft']]);
+    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...lifts, ...brokenChart(true),
+      ...draw(chartOf('Løfteudvikling', 'kg', 'line', [['16/11', 100]]), true)]);
+    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løfteudvikling']]);
 
-    const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks'), { say: 'Pay rent is first.' }]);
+    const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks', true), { say: 'Pay rent is first.' }]);
     expect([mixed.text, mixed.blocks]).toEqual(['Pay rent is first.', ['view:Open tasks']]);
 
     const ordinary = await ask(world, 'What do I need to do today?', [...tasks, { say: 'Pay rent.' }]);

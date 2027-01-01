@@ -241,6 +241,9 @@ export interface PiTurnGrant {
     readonly gap?: string;
     /** Typed Chat: a visual of this call is in the reply and leaves something out. */
     readonly partialVisual?: true;
+    /** Typed Chat: the name of this read's result, and the results a visual call says it is drawn from (`call_tool` `shows`). */
+    readonly ref?: string;
+    readonly shows?: readonly string[];
     /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
     readonly bookingTargets?: string;
     readonly bookingReplay?: true;

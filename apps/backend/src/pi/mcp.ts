@@ -61,6 +61,9 @@ const callSchema = z.object({
   turn,
   name: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/u),
   arguments: z.record(z.string(), z.unknown()),
+  shows: z.array(z.string().regex(/^r[1-9]\d{0,2}$/u)).max(32).optional().describe(
+    'Only on a call that shows Dan a visual: the resultRef of each earlier result of this turn that the visual is drawn from. ' +
+    'Leave out anything he asked about that the visual does not show.'),
 }).strict();
 
 type Outcome = PiToolAnswer['outcome'];
@@ -390,6 +393,8 @@ interface VisualAttempt {
   readonly args: Record<string, unknown>;
   /** The call draws the model's own content (`composesVisual`), so it is told apart by what it draws, not by its tool. */
   readonly composes: boolean;
+  /** The results this call says its visual is drawn from. */
+  readonly shows?: readonly string[] | undefined;
 }
 
 /** What each failed call of typed Chat asked for, kept so that a later call for the same thing can replace it. */
@@ -402,18 +407,24 @@ function subjectsOf(args: Record<string, unknown>): string[] {
   return [...(title ? [`title:${title}`] : []), ...(typeof args.artifactId === 'string' ? [`artifact:${args.artifactId}`] : [])];
 }
 
+/** The named results decide when both drawings name them; otherwise the title or saved app does. */
+function sameDrawing(failed: VisualAttempt, done: VisualAttempt): boolean {
+  if (failed.shows?.length && done.shows?.length) return failed.shows.every(ref => done.shows!.includes(ref));
+  const drawn = subjectsOf(done.args);
+  return subjectsOf(failed.args).some(subject => drawn.includes(subject));
+}
+
 /**
- * A failed call stops counting only when a later one provably did the same thing: a drawing shown under the same title or saved app,
- * or the same tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
+ * A failed call stops counting only when a later one provably did the same thing: a drawing shown from the same results, title or
+ * saved app, or the same tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
  */
 function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly shown: boolean }): void {
-  const drawn = new Set(subjectsOf(done.args));
   for (const list of [grant.receipts, grant.unreceipted]) {
     list.forEach((earlier, at) => {
       const attempt = failedAttempts.get(earlier);
       if (!attempt || earlier.unresolved || (earlier.action && !earlier.presentationOnly)) return;
       const replaced = attempt.composes
-        ? done.composes && done.shown && subjectsOf(attempt.args).some(subject => drawn.has(subject))
+        ? done.composes && done.shown && sameDrawing(attempt, done)
         : attempt.tool === done.tool && (attempt.refused || Object.keys(done.args).length === Object.keys(attempt.args).length) &&
           Object.entries(attempt.args).every(([key, value]) => isDeepStrictEqual(done.args[key], value));
       if (replaced) list[at] = { ...earlier, superseded: true };
@@ -421,8 +432,11 @@ function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly 
   }
 }
 
-/** A typed Chat call that left no receipt: recorded so that no visual passes it over. */
-function noteUnreceipted(grant: PiTurnGrant, entry: { readonly failed?: true; readonly gap?: string },
+/** The name a visual uses for a read of this turn in `call_tool` `shows`. */
+const nextRef = (grant: PiTurnGrant) => `r${grant.receipts.length + grant.unreceipted.length + 1}`;
+
+/** A typed Chat call that left no receipt: recorded so that no visual passes it over unnamed. */
+function noteUnreceipted(grant: PiTurnGrant, entry: { readonly failed?: true; readonly gap?: string; readonly ref?: string },
   attempt?: VisualAttempt & { readonly refused: boolean }): void {
   if (channelOf(grant) !== 'chat') return;
   const receipt = { confirmation: '', action: false, ...entry };
@@ -913,13 +927,15 @@ export function createPiMcpRoutes(options: {
       }
       const result = attachReceiptId(done.result, actionReceiptId);
       const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
-      if (!isRemoteAction) {
+      let resultRef: string | undefined;
+      if (!isRemoteAction && channelOf(grant) === 'chat') {
+        resultRef = done.outcome === 'ok' ? nextRef(grant) : undefined;
         noteUnreceipted(grant, done.outcome !== 'ok' ? { failed: true }
-          : shortened || saysSomethingIsMissing(done.result) ? { gap: partialNote[grant.language ?? 'en'] } : {});
+          : { ref: resultRef!, ...(shortened || saysSomethingIsMissing(done.result) ? { gap: partialNote[grant.language ?? 'en'] } : {}) });
       }
       return {
         outcome: done.outcome, isError: done.outcome === 'error', truncated: shortened !== undefined,
-        text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result }),
+        text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result, resultRef }),
         ...(done.outcomeUnknown ? { outcomeUnknown: true } : {}),
       };
     };
@@ -1176,7 +1192,7 @@ export function createPiMcpRoutes(options: {
           grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
         } else if (!unknown) {
           noteUnreceipted(grant, { failed: true }, {
-            tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused,
+            tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused, shows: input.shows,
           });
         }
         return {
@@ -1335,6 +1351,7 @@ export function createPiMcpRoutes(options: {
           if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
           const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
             ? shortenResult(result) : undefined;
+          let resultRef: string | undefined;
           if (!grant.brain && !grant.smoke) {
             const notDone = toolReportsNotDone(parsed.result);
             const confirmation = typeof parsed.confirmation === 'string' ? parsed.confirmation : '';
@@ -1356,6 +1373,7 @@ export function createPiMcpRoutes(options: {
               const incomplete = partialVisual !== undefined || shortened !== undefined ||
                 (readOnly && saysSomethingIsMissing(parsed.result));
               const gap = chat && outcome === 'ok' && incomplete ? partialVisual || partialNote[grant.language ?? 'en'] : undefined;
+              if (chat && outcome === 'ok' && readOnly && !told.failed && !attached) resultRef = nextRef(grant);
               const receipt = {
                 confirmation,
                 action: effect === 'action',
@@ -1366,11 +1384,13 @@ export function createPiMcpRoutes(options: {
                 ...(outcome === 'ok' && parsed.visual === true && partialVisual === undefined ? { visual: true } : {}),
                 ...(outcome === 'ok' && partialVisual !== undefined ? { partialVisual: true as const } : {}),
                 ...(gap ? { gap } : {}),
+                ...(resultRef ? { ref: resultRef } : {}),
+                ...(chat && attached && input.shows ? { shows: input.shows } : {}),
                 ...(presents ? { presentationOnly: true as const } : {}),
               };
               grant.receipts.push(receipt);
               if (chat) {
-                const attempt = { tool: tool.name, args: input.arguments,
+                const attempt = { tool: tool.name, args: input.arguments, shows: input.shows,
                   composes: tool.composesVisual === true && (tool.presentationOnly === undefined || presents) };
                 if (told.failed) failedAttempts.set(receipt, { ...attempt, refused: outcome === 'refused' });
                 else if (outcome === 'ok') supersedeAttempts(grant, { ...attempt, shown: attached });
@@ -1379,9 +1399,10 @@ export function createPiMcpRoutes(options: {
           }
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
             : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
+          const added = { ...(actionReceiptId ? { actionReceiptId } : {}), ...(resultRef ? { resultRef } : {}) };
           return {
             outcome, isError: parsed.outcome === 'error', truncated: shortened !== undefined,
-            text: actionReceiptId ? JSON.stringify({ ...JSON.parse(answerText), actionReceiptId }) : answerText,
+            text: Object.keys(added).length ? JSON.stringify({ ...JSON.parse(answerText), ...added }) : answerText,
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {
