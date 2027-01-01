@@ -363,6 +363,12 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         XCTAssertEqual(shown, [asked, askedAgain])
         count = await calls.count
         XCTAssertEqual(count, 4)
+        // A one-shot read dates the value it returns the same way, so nothing has to ask the cache a second time.
+        clock.advance()
+        let oneShot = await JarvisRepository<FactoryReleaseView>(cache: cache, kind: .factory, scope: "releases:1") {
+            _ in throw Offline()
+        }.resolve()
+        XCTAssertEqual(oneShot.askedAt, askedAgain)
     }
 
     private static func releases(_ project: String) throws -> FactoryReleaseView {

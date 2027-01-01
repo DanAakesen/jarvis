@@ -197,7 +197,10 @@ final class JarvisWidgetSnapshotPublisher {
         guard snapshot.releases != before else { return }
         snapshot.version = JarvisWidgetSnapshot.currentVersion
         try? store.save(snapshot)
-        WidgetCenter.shared.reloadAllTimelines()
+        // A newer removal time alone changes nothing drawn.
+        if snapshot.releases.status != before.status || snapshot.releases.value != before.value {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     /// The release widgets show the first listed project, read through the same cached copy as the Releases page.
@@ -234,8 +237,8 @@ final class JarvisWidgetSnapshotPublisher {
         guard !read.superseded else { return [] }
         var reads: [JarvisReleaseWidgetData.Read] = []
         if let timeline = read.value, repo == nil || timeline.project.repo == repo {
-            let askedAt = await repository.cachedAskedAt() ?? began
-            reads.append(.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: askedAt)))
+            // The value's own request time: a concurrent read may already have replaced the kept copy.
+            reads.append(.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: read.askedAt ?? began)))
         }
         if let error = read.error { reads += await failure(error, projectID, repo) }
         return reads

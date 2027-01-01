@@ -714,6 +714,31 @@ final class FactoryReleaseTimelineTests: XCTestCase {
         XCTAssertEqual(read(JarvisClientError.signInRequired, revoked: true), .unavailable(askedAt: now))
     }
 
+    func testADelayedReadCannotBringBackRemovedFiguresAfterTheSnapshotIsReloaded() throws {
+        let shown = JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now)
+        func answer(asked: TimeInterval, observed: TimeInterval = 0, total: Int) -> JarvisReleaseWidgetData {
+            JarvisReleaseWidgetData(
+                projectID: shown.projectID, doneHours: 48, timeZone: shown.timeZone,
+                observedAt: shown.observedAt.addingTimeInterval(observed), isServerStale: false,
+                now: [.init(total: total)], today: [], day: shown.day, todayFrom: nil, releases: [],
+                repo: shown.repo, askedAt: now.addingTimeInterval(asked))
+        }
+        // Every publication starts from the copy saved on the phone.
+        func publish(
+            _ read: JarvisReleaseWidgetData.Read,
+            over stored: JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData>
+        ) throws -> JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData> {
+            let snapshot = JarvisWidgetSnapshot(releases: JarvisReleaseWidgetData.section(after: read, over: stored))
+            return try JSONDecoder().decode(JarvisWidgetSnapshot.self, from: JSONEncoder().encode(snapshot)).releases
+        }
+        var section = try publish(.reading(shown), over: .init())
+        section = try publish(.unavailable(askedAt: now.addingTimeInterval(30)), over: section)
+        section = try publish(.reading(answer(asked: 20, total: 7)), over: section)
+        XCTAssertNil(section.value)
+        section = try publish(.reading(answer(asked: 40, observed: -3_600, total: 9)), over: section)
+        XCTAssertEqual(section.value?.now.first?.total, 9, "A later check is taken, however old its observation")
+    }
+
     func testReleaseWidgetsOpenReleasesAndOlderSnapshotsStillRead() throws {
         let url = JarvisWidgetLink.url(forReleases: "7")
         XCTAssertEqual(JarvisWidgetLink.releasesProject(for: url), "7")
@@ -728,6 +753,21 @@ final class FactoryReleaseTimelineTests: XCTestCase {
         let read = try JSONDecoder().decode(
             JarvisWidgetSnapshot.self, from: try JSONSerialization.data(withJSONObject: snapshot))
         XCTAssertNil(read.releases.value)
+        // A copy saved before the request and removal times were kept still reads.
+        let older = JarvisWidgetSnapshot(releases: .init(
+            status: .ok, value: JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now)))
+        var saved = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: try JSONEncoder().encode(older)) as? [String: Any])
+        var section = try XCTUnwrap(saved["releases"] as? [String: Any])
+        var value = try XCTUnwrap(section["value"] as? [String: Any])
+        for key in ["repo", "askedAt", "generatedAt"] { value.removeValue(forKey: key) }
+        section["value"] = value
+        section.removeValue(forKey: "removedAt")
+        saved["releases"] = section
+        let kept = try JSONDecoder().decode(
+            JarvisWidgetSnapshot.self, from: try JSONSerialization.data(withJSONObject: saved))
+        XCTAssertEqual(kept.releases.value?.observedAt, older.releases.value?.observedAt)
+        XCTAssertNil(kept.releases.value?.askedAt)
     }
 
     // MARK: - Requests
