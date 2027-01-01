@@ -983,7 +983,8 @@ struct JarvisFactoryArea: View {
             return
         }
         Task {
-            guard store.page.draft === submitted else {
+            // Nothing is created in a project the server does not list now.
+            guard store.page.draft === submitted, store.projects.contains(where: { $0.id == submitted.projectID }) else {
                 submitted.reportCreateFailure()
                 return
             }
