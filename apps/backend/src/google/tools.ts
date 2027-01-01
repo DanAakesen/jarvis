@@ -1481,7 +1481,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId.',
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. Create it even when other entries overlap. For an entry from a mail confirmation, pass its mailThreadId.',
       inputSchema: {
         ...createEventSchema,
         properties: { ...createEventSchema.properties, journey: journeySchema,
@@ -1656,7 +1656,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, writes a guest-free event without sending updates even when other entries overlap it, leaves those entries unchanged, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1797,7 +1797,7 @@ export function createGoogleModule(
                 detail: 'This travel block changed after I wrote it, or I cannot verify that I wrote it. I left it as it is. Change it with calendar_update_event only if Dan asks.',
                 start: object(existing!.start)?.dateTime, end: object(existing!.end)?.dateTime };
             }
-            const conflicts: Record<string, unknown>[] = [];
+            // Overlap never blocks travel (#3020). Only Dan's own travel entry over the same time counts as this leg.
             const { copies } = await personalRange(google, calendars, { from: start, to: end });
             const endpoints = [fromEvent, toEvent].filter(isRecord);
             for (const event of copies) {
@@ -1810,14 +1810,7 @@ export function createGoogleModule(
                 google.calendarCounts?.({ legsSkipped: 1 });
                 return { status: 'completed', changed: false, eventId: event.id, detail: 'Travel already exists.' };
               }
-              if (event.transparency === 'transparent') continue;
-              conflicts.push({
-                eventId: event.id, summary: typeof event.summary === 'string' ? event.summary : '(No title)',
-                start: times.start.toISOString(), end: times.end.toISOString(),
-                ...(typeof event.location === 'string' ? { location: event.location } : {}),
-              });
             }
-            if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const mirrorEmail = pendingMirrorSwap(existing, mirror.retiringEmails) ? undefined : mirror.email;
             const shouldMirror = Boolean(
               mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone),
@@ -1885,7 +1878,7 @@ export function createGoogleModule(
       },
     },    {
       name: 'calendar_create_events',
-      description: 'Create 2–10 requested Google Calendar events together without another approval. Use for both/all requested bookings. Writes are sequential, not atomic; after full success, confirm briefly with only the count. Report per item only on failure or unverified/not-attempted results, and never replay completed or unverified items.',
+      description: 'Create 2–10 requested Google Calendar events together without another approval. Use for both/all requested bookings, even when other entries overlap. Writes are sequential, not atomic; after full success, confirm briefly with only the count. Report per item only on failure or unverified/not-attempted results, and never replay completed or unverified items.',
       inputSchema: {
         type: 'object',
         properties: { events: { type: 'array', minItems: 2, maxItems: 10, items: createEventSchema } },

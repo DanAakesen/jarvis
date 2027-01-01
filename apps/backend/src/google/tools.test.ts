@@ -2041,17 +2041,68 @@ ${selected.description}`,
       .toBeGreaterThanOrEqual(1);
   });
 
-  it('returns exact overlapping event evidence without writing', async () => {
-    const selected = event('appointment', 'Site visit', '10:00', '11:00', { location: 'Customer office' });
-    const conflict = event('busy', 'Board review', '10:30', '11:30', { etag: '"busy-v1"' });
-    const { call, calls } = tools({ events: [selected, conflict] });
-    expect(await call('calendar_add_travel_buffer', {
-      fromEventId: 'appointment', summary: 'Travel after visit',
-      startDateTime: '2026-11-23T10:15:00Z', endDateTime: '2026-11-23T10:45:00Z',
-    })).toMatchObject({ outcome: 'ok', result: { status: 'conflict', conflicts: [
-      { eventId: 'busy', summary: 'Board review', start: '2026-11-23T09:30:00.000Z', end: '2026-11-23T10:30:00.000Z' },
-    ] } });
-    expect(writes(calls)).toEqual([]);
+  const allDayEntries = (): Json[] => [
+    { id: 'holiday', summary: 'Invented holiday', start: { date: '2026-11-23' }, end: { date: '2026-11-24' }, etag: '"holiday-v1"' },
+    { id: 'course', summary: 'Invented course week', start: { date: '2026-11-23' }, end: { date: '2026-11-28' }, etag: '"course-v1"' },
+  ];
+
+  it('creates events and both travel legs once across all-day and timed entries, which stay as they were', async () => {
+    const existing = () => [...allDayEntries(),
+      event('standup', 'Invented standup', '12:00', '13:30', { etag: '"standup-v1"', attendees: [{ email: 'guest@example.com' }] })];
+    let stale = false;
+    const { call, calls, events } = tools({ events: existing(),
+      fail: c => stale && c.method === 'PATCH' ? new GoogleApiError('rejected', 412) : undefined });
+    const message = (id: string) => ({ ...danMessage, id });
+    const visit = { subject: 'Invented visit', startDateTime: '2026-11-23T13:00:00+01:00', endDateTime: '2026-11-23T15:00:00+01:00' };
+    const saved = await call('calendar_create_event', visit);
+    expect(saved).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    const eventId = String((saved.result as Json).eventId);
+    const there = { toEventId: eventId, from: 'Invented Home Town', to: 'Invented Visit Town', summary: 'Drive there (estimate)',
+      startDateTime: '2026-11-23T12:00:00+01:00', endDateTime: '2026-11-23T13:00:00+01:00' };
+    const back = { fromEventId: eventId, from: there.to, to: there.from, summary: 'Drive back (estimate)',
+      startDateTime: '2026-11-23T15:00:00+01:00', endDateTime: '2026-11-23T16:00:00+01:00' };
+    const batch = { events: [
+      { subject: 'Invented pickup', startDateTime: '2026-11-23T12:15:00+01:00', endDateTime: '2026-11-23T12:45:00+01:00' },
+      { subject: 'Invented birthday', startDate: '2026-11-23', endDate: '2026-11-24' },
+    ] };
+    for (const leg of [there, back]) {
+      expect(await call('calendar_add_travel_buffer', leg)).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+    }
+    expect(await call('calendar_create_events', batch, message('102'))).toMatchObject({ outcome: 'ok', result: { status: 'completed' } });
+
+    await call('calendar_create_event', visit);
+    await call('calendar_create_events', batch, message('102'));
+    for (const leg of [there, back]) {
+      expect(await call('calendar_add_travel_buffer', leg, message('103'))).toMatchObject({ result: { changed: false } });
+    }
+    expect(writes(calls).map(c => c.method)).toEqual(['POST', 'POST', 'POST', 'POST', 'POST']);
+
+    // A later request moves only Jarvis's own block; a concurrent change still fails instead of overwriting.
+    expect(await call('calendar_add_travel_buffer', { ...there, startDateTime: '2026-11-23T11:45:00+01:00' }, message('104')))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', changes: [expect.stringContaining('time')] } });
+    stale = true;
+    expect(await call('calendar_add_travel_buffer', { ...back, endDateTime: '2026-11-23T16:15:00+01:00' }, message('105')))
+      .not.toMatchObject({ outcome: 'ok' });
+    expect(writes(calls).filter(c => c.method !== 'POST')).toMatchObject([
+      { method: 'PATCH', path: `/calendars/primary/events/${travelLegIds(eventId).there}`, ifMatch: '"written-v1"' },
+      { method: 'PATCH', path: `/calendars/primary/events/${travelLegIds(eventId).back}`, ifMatch: '"written-v1"' },
+    ]);
+    expect(events.slice(0, 3)).toEqual(existing());
+  });
+
+  it('writes a wake confirmation and both travel legs across two all-day entries', async () => {
+    const events = allDayEntries();
+    const { call } = tools({ events, calendarPage: query => ({ items: query.has('privateExtendedProperty') ? [] : events }) });
+    const leg = { from: 'Invented Home Town', to: 'Invented Visit Town', summary: 'Drive there (estimate)',
+      startDateTime: '2026-11-23T12:00:00+01:00', endDateTime: '2026-11-23T13:00:00+01:00' };
+    expect(await call('calendar_create_event', {
+      subject: 'Invented visit', mailThreadId: 'thread3020',
+      startDateTime: '2026-11-23T13:00:00+01:00', endDateTime: '2026-11-23T15:00:00+01:00',
+      journey: { there: leg, back: { ...leg, from: leg.to, to: leg.from, summary: 'Drive back (estimate)',
+        startDateTime: '2026-11-23T15:00:00+01:00', endDateTime: '2026-11-23T16:00:00+01:00' } },
+    }, null, '00000000-0000-4000-8000-000000003020'))
+      .toMatchObject({ outcome: 'ok', result: { status: 'completed', journey: { there: 'added', back: 'added' } } });
+    expect(events).toHaveLength(5);
   });
 
   it('writes the leg to an all-day stay, ignoring the stay as in its way, under the id the wake calendar marks; a block Dan removed stays removed', async () => {
