@@ -486,7 +486,7 @@ struct JarvisDesignGallery: View {
                 }
                 .padding(.horizontal, Self.pagePad)
                 JarvisBottomNavigation(current: .chat, isMoreOpen: false, language: .en, unreadMail: 12,
-                                       onNavigate: { _ in }, onMore: {})
+                                       unreadChat: 3, onNavigate: { _ in }, onMore: {})
             }
         case .controls, .selection, .data, .charts, .composer, .gate:
             EmptyView()

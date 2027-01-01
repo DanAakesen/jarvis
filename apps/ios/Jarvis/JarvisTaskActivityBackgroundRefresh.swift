@@ -39,17 +39,26 @@ final class JarvisAppDelegate: NSObject, UIApplicationDelegate {
         Task { await JarvisGroceryCoordinator.shared.didRegisterForRemoteNotifications(deviceToken: deviceToken) }
     }
 
-    /// The silent hint that the linked grocery list has queued changes; it carries no list data.
+    /// The silent hint that the linked grocery list has queued changes, and a Chat reply's alert, which also wakes the
+    /// app so its unread count is confirmed from History. Neither opens anything.
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any],
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
-        guard userInfo["groceries"] as? Bool == true else {
+        if userInfo["groceries"] as? Bool == true {
+            Task { completionHandler(await JarvisGroceryCoordinator.shared.wake()) }
+            return
+        }
+        guard let reply = JarvisReplyNotificationTarget.alert(userInfo) else {
             completionHandler(.noData)
             return
         }
-        Task { completionHandler(await JarvisGroceryCoordinator.shared.wake()) }
+        Task {
+            let before = JarvisBadges.shared.figures.counts.chat
+            await JarvisBadges.shared.replyArrived(reply)
+            completionHandler(JarvisBadges.shared.figures.counts.chat == before ? .noData : .newData)
+        }
     }
 }
 

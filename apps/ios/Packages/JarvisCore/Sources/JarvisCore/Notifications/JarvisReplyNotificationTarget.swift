@@ -48,6 +48,11 @@ public struct JarvisReplyNotificationTarget: Codable, Equatable, Sendable {
         isProactive = userInfo["proactive"] as? Bool == true
     }
 
+    /// A push announcing a new Chat message (`kind: reply`), question and Done alerts included.
+    public static func alert(_ userInfo: [AnyHashable: Any]) -> Self? {
+        userInfo["kind"] as? String == "reply" ? Self(userInfo: userInfo) : nil
+    }
+
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let sessionID = try values.decode(String.self, forKey: .sessionID)

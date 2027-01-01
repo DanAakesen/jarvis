@@ -464,6 +464,8 @@ final class JarvisChatModel: ObservableObject {
     private var locallyResolvedConfirmationIDs = Set<String>()
     private let turnRecovery: JarvisChatTurnRecoveryStore?
     private let sessionEpoch: Int
+    /// The sign-in this conversation belongs to, so its reads never count under another. A fixture has none.
+    let badgeAccount: String
     /// Home reads again when Chat is refused one of its messages.
     private let onHomeFollowUpRefused: @MainActor (JarvisHomeBriefingRef?) -> Void
     private let initialDraftRevision: UUID
@@ -576,6 +578,7 @@ final class JarvisChatModel: ObservableObject {
         self.replyTarget = replyTarget
         self.turnRecovery = turnRecovery
         self.sessionEpoch = sessionEpoch
+        badgeAccount = fixtureMode ? "" : JarvisOpeningEvidence.account
         initialDraftRevision = composerDraft.value.revision
         // Scope shared recovery synchronously to this epoch before adopting anything, even if ContentView's
         // async `.task(id: sessionEpoch)` has not executed yet.
@@ -4988,6 +4991,8 @@ final class JarvisChatModel: ObservableObject {
     private func apply(_ page: ChatHistoryPage, replacing: Bool, older: Bool = false, voiceOnly: Bool = false) {
         defer { hasReadHistory = true }
         receipts?.observe(page.messages)
+        // Only the latest page; an older one cannot hold anything new.
+        if !older { JarvisBadges.shared.chatHistory(page, account: badgeAccount) }
         let incoming = page.messages
             .filter { $0.channel == .voice || (!voiceOnly && $0.channel == .chat) }
             .map(JarvisChatRow.init)

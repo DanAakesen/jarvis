@@ -61,6 +61,171 @@ final class JarvisBadgeTests: XCTestCase {
 
     private func read<Value>(_ value: Value?) -> JarvisResolved<Value> { JarvisResolved(value: value, error: nil) }
 
+    private func page(
+        _ messages: [(id: Int, role: String, channel: String, text: String, interrupted: Bool)]
+    ) throws -> ChatHistoryPage {
+        let rows = messages.map {
+            """
+            {"id":"\($0.id)","sessionId":"1","channel":"\($0.channel)","language":"en","role":"\($0.role)",\
+            "text":"\($0.text)","model":null,"interrupted":\($0.interrupted),"at":"2027-01-01T07:00:00Z",\
+            "toolCalls":[],"attachments":[]}
+            """
+        }.joined(separator: ",")
+        return try JSONDecoder().decode(ChatHistoryPage.self, from: Data("{\"messages\":[\(rows)]}".utf8))
+    }
+
+    private func reply(_ id: Int, _ text: String = "Done", channel: String = "chat", interrupted: Bool = false)
+        -> (id: Int, role: String, channel: String, text: String, interrupted: Bool) {
+        (id, "jarvis", channel, text, interrupted)
+    }
+
+    private func dan(_ id: Int, channel: String = "chat")
+        -> (id: Int, role: String, channel: String, text: String, interrupted: Bool) {
+        (id, "dan", channel, "Hi", false)
+    }
+
+    /// The first read draws the line, so old History never counts; each later reply counts once until it was on screen.
+    func testChatRepliesCountOnceFromTheFirstReadUntilTheyAreSeen() throws {
+        let defaults = emptyDefaults()
+        let (badges, icon) = store(defaults)
+        badges.set(\.mail, to: 1, for: "one")
+        badges.set(\.messages, to: 2, for: "one")
+        badges.observeChat(try page([dan(1), reply(2), reply(3)]), for: "one")
+        XCTAssertEqual(badges.counts.chat, 0, "years of History are read")
+
+        // A reply, a heard Voice reply, a stopped one, an empty one, and the same page read again.
+        let later = try page([reply(3), reply(4), reply(5, channel: "voice"), reply(6, interrupted: true), reply(7, " ")])
+        badges.observeChat(later, for: "one")
+        badges.observeChat(later, for: "one")
+        XCTAssertEqual(badges.counts.chat, 1)
+        XCTAssertEqual(icon.totals.last, 4, "Chat beside Home messages and Mail")
+
+        let (relaunched, _) = store(defaults)
+        XCTAssertEqual(relaunched.counts.chat, 1)
+        relaunched.observeChat(try page([reply(4), reply(8)]), for: "one")
+        XCTAssertEqual(relaunched.counts.chat, 2)
+
+        // Reading never goes backwards, and an older read cannot bring back what was on screen.
+        relaunched.readChat(through: "4", for: "one")
+        XCTAssertEqual(relaunched.counts.chat, 1)
+        relaunched.readChat(through: "8", for: "one")
+        relaunched.readChat(through: "2", for: "one")
+        relaunched.observeChat(later, for: "one")
+        XCTAssertEqual(relaunched.counts.chat, 0)
+
+        // Dan wrote after 9 and 10, so he saw them, on this iPhone or another device. Speaking in a call does not.
+        relaunched.observeChat(try page([reply(9), reply(10), dan(11, channel: "voice")]), for: "one")
+        XCTAssertEqual(relaunched.counts.chat, 2)
+        relaunched.observeChat(try page([reply(9), reply(10), dan(12), reply(13)]), for: "one")
+        XCTAssertEqual(relaunched.counts.chat, 1)
+    }
+
+    /// The background wake, the foreground alert, the tap and History name one reply: it counts once and is read once.
+    func testOnePushedReplyCountsOnceHoweverItArrives() async throws {
+        let (badges, _) = store(emptyDefaults())
+        let history = try page([reply(40), reply(41), reply(42)])
+        let reads = Gate()
+        let asked = Phone()
+        let read: @MainActor @Sendable () async -> ChatHistoryPage? = {
+            asked.written.append(42)
+            await reads.wait()
+            return history
+        }
+        let wake = Task { await badges.chatArrived("42", read: read) }
+        await reads.entered()
+        let banner = Task { await badges.chatArrived("42", read: read) }
+        await Task.yield()
+        reads.open()
+        await wake.value
+        await banner.value
+        await badges.chatArrived("42", read: read)
+        badges.observeChat(history, for: "one")
+        XCTAssertEqual(asked.written.count, 1)
+        XCTAssertEqual(badges.counts.chat, 1, "the named reply counts even before a first read drew a line")
+
+        badges.readChat(through: "42", for: "one")
+        await badges.chatArrived("42", read: read)
+        XCTAssertEqual(asked.written.count, 1, "a reply already read asks for nothing")
+        XCTAssertEqual(badges.counts.chat, 0)
+    }
+
+    /// Only History read with this sign-in counts a pushed reply, and nothing crosses a sign-out.
+    func testAnUnconfirmedOrStaleReplyIsNotCountedAndSignOutClearsChat() async throws {
+        let (badges, icon) = store(emptyDefaults())
+        badges.observeChat(try page([reply(1)]), for: "one")
+
+        // Signed out or offline: no History. Another account's ID: not in this History.
+        await badges.chatArrived("5") { nil }
+        let mine = try page([reply(1)])
+        await badges.chatArrived("6") { mine }
+        XCTAssertEqual(badges.counts.chat, 0)
+
+        // The History answers after Dan signed out.
+        let later = try page([reply(1), reply(7)])
+        await badges.chatArrived("7") {
+            badges.use(account: "two")
+            return later
+        }
+        XCTAssertNil(badges.counts.chat)
+        XCTAssertEqual(icon.totals.last, 0)
+        badges.readChat(through: "7", for: "one")
+        badges.observeChat(later, for: "one")
+        XCTAssertNil(badges.counts.chat)
+
+        badges.observeChat(later, for: "two")
+        badges.observeChat(try page([reply(7), reply(8)]), for: "two")
+        XCTAssertEqual(badges.counts.chat, 1)
+        badges.use(account: "three")
+        XCTAssertNil(badges.counts.chat)
+        XCTAssertEqual(icon.totals.last, 0)
+    }
+
+    /// Writes never overtake each other, and one iPhone refused is written again once it allows the badge.
+    func testTheIconWriterKeepsTheNewestFigureAndWritesARefusedOneAgain() async {
+        let phone = Phone()
+        let gate = Gate()
+        let icon = JarvisBadgeIcon { total in
+            if phone.holds == total {
+                phone.holds = nil
+                await gate.wait()
+            }
+            guard phone.allowsBadges else { return false }
+            phone.written.append(total)
+            return true
+        }
+        let badges = JarvisBadgeStore(account: "one", defaults: emptyDefaults()) { icon.show($0) }
+        badges.set(\.mail, to: 1, for: "one")
+        await icon.settle()
+        XCTAssertTrue(icon.failed)
+
+        phone.allowsBadges = true
+        phone.holds = 3
+        badges.set(\.mail, to: 3, for: "one")
+        await gate.entered()
+        badges.set(\.mail, to: 5, for: "one")
+        badges.set(\.tasks, to: 1, for: "one")
+        gate.open()
+        await icon.settle()
+        XCTAssertEqual(phone.written, [3, 6], "the middle figure is skipped, never written after a newer one")
+
+        phone.allowsBadges = false
+        badges.set(\.mail, to: 2, for: "one")
+        await icon.settle()
+        XCTAssertTrue(icon.failed)
+        phone.allowsBadges = true
+        badges.reapply()
+        await icon.settle()
+        XCTAssertEqual(phone.written.last, 3)
+        XCTAssertFalse(icon.failed)
+    }
+
+    @MainActor
+    private final class Phone {
+        var allowsBadges = false
+        var holds: Int?
+        var written: [Int] = []
+    }
+
     func testTheIconAddsMessagesMailTasksAndTheFactoryAndEachDecrementReachesIt() async throws {
         let (badges, icon) = store(emptyDefaults())
         badges.set(\.messages, to: 2, for: "one")
