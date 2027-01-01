@@ -11,53 +11,64 @@ final class LiveAudioStartTests: XCTestCase {
         .init(type: "media-source", kind: "audio", numbers: ["totalSamplesDuration": seconds])
     }
 
-    private func jarvisAudio(packets: Double, played: Double) -> LiveStatsRecord {
-        .init(type: "inbound-rtp", kind: "audio", numbers: ["packetsReceived": packets, "jitterBufferEmittedCount": played])
+    /// Jarvis's audio as received: packets, samples pulled for playback, and the level of what was pulled.
+    private func jarvisAudio(packets: Double, played: Double, energy: Double = 0, seconds: Double = 0) -> LiveStatsRecord {
+        .init(type: "inbound-rtp", kind: "audio", numbers: [
+            "packetsReceived": packets, "jitterBufferEmittedCount": played,
+            "totalAudioEnergy": energy, "totalSamplesDuration": seconds,
+        ])
     }
 
-    func testTheOutputIsCheckedOnceAudioProvesTheUnitRunsAndOnlyAnEarpieceIsMoved() {
-        var start = LiveAudioStart(at: origin)
-        start.mark(.sessionActive, at: at(100))
-        // Activation, video and an idle microphone say nothing about the unit.
-        XCTAssertFalse(start.read([], output: .earpiece, at: at(200)))
-        XCTAssertFalse(start.read(
-            [.init(type: "media-source", kind: "video", numbers: ["frames": 30]), microphone(0)],
-            output: .earpiece, at: at(300)))
-        XCTAssertNil(start.times[.voiceRunning])
-        XCTAssertTrue(start.read([microphone(0.02)], output: .earpiece, at: at(400)))
-        XCTAssertFalse(start.read([microphone(0.4)], output: .earpiece, at: at(600)))
-        XCTAssertEqual(start.outputAtVoiceRunning, .earpiece)
-
+    func testAHeadsetPassingThroughTheEarpieceIsNeverForcedOntoTheLoudspeaker() {
+        // AirPods, a headset or a car are connected, whether or not the call has reached them yet.
+        XCTAssertFalse(LiveAudioOutput.earpiece.movesToLoudspeaker(deviceConnected: true))
+        // Only a bare iPhone's earpiece moves.
+        XCTAssertTrue(LiveAudioOutput.earpiece.movesToLoudspeaker(deviceConnected: false))
         for output in [LiveAudioOutput.bluetooth, .wired, .loudspeaker, .other] {
-            var other = LiveAudioStart(at: origin)
-            XCTAssertFalse(other.read([microphone(0.02)], output: output, at: at(400)))
-            XCTAssertEqual(other.times[.voiceRunning], .milliseconds(400))
+            XCTAssertFalse(output.movesToLoudspeaker(deviceConnected: false))
         }
     }
 
-    func testAnEarlyReplyIsTimedApartFromItsCaptionsAndItsPlayback() {
+    func testTheOutputIsCheckedOnceAudioProvesTheUnitRuns() {
         var start = LiveAudioStart(at: origin)
-        // Packets that arrive before the unit pulls them were not played.
-        XCTAssertFalse(start.read([jarvisAudio(packets: 40, played: 0)], output: .loudspeaker, at: at(1_000)))
-        start.providerEvent(Data(#"{"type":"session.input_transcript.delta","delta":"private question"}"#.utf8), at: at(1_100))
+        start.mark(.sessionActive, at: at(100))
+        // Activation, video and an idle microphone say nothing about the unit.
+        XCTAssertFalse(start.read([], output: .bluetooth, at: at(200)))
+        XCTAssertFalse(start.read(
+            [.init(type: "media-source", kind: "video", numbers: ["frames": 30]), microphone(0)],
+            output: .bluetooth, at: at(300)))
+        XCTAssertNil(start.times[.voiceRunning])
+        XCTAssertTrue(start.read([microphone(0.02)], output: .earpiece, at: at(400)))
+        XCTAssertFalse(start.read([microphone(0.4)], output: .earpiece, at: at(600)))
+        XCTAssertEqual(start.times[.voiceRunning], .milliseconds(400))
+    }
+
+    func testSilentPacketsAndCaptionsAreNotTheFirstSoundAndTheRouteChangesAreKept() {
+        var start = LiveAudioStart(at: origin)
+        start.route(.bluetooth, at: at(100))
+        start.route(.bluetooth, at: at(150))
+        start.route(.earpiece, at: at(300))
+        start.providerEvent(Data(#"{"type":"session.input_transcript.delta","delta":"private question"}"#.utf8), at: at(900))
+        // Silence arrives and is played: packets and pulled samples, but no sound.
+        _ = start.read([jarvisAudio(packets: 40, played: 9_600, energy: 0.000001, seconds: 1)], output: .loudspeaker, at: at(1_000))
         start.providerEvent(Data(#"{"type":"session.output_transcript.delta","delta":"private answer"}"#.utf8), at: at(1_200))
-        XCTAssertNil(start.times[.firstPlayback])
+        XCTAssertNil(start.times[.firstSound])
         XCTAssertFalse(start.isSettled)
 
-        _ = start.read([jarvisAudio(packets: 400, played: 960)], output: .loudspeaker, at: at(8_200))
-        XCTAssertEqual(start.times[.firstPacket], .milliseconds(1_000))
-        XCTAssertEqual(start.times[.firstCaption], .milliseconds(1_200))
-        XCTAssertEqual(start.times[.firstPlayback], .milliseconds(8_200))
+        _ = start.read([jarvisAudio(packets: 400, played: 96_000, energy: 0.05, seconds: 8)], output: .bluetooth, at: at(8_200))
+        XCTAssertEqual(start.times[.firstSound], .milliseconds(8_200))
         XCTAssertTrue(start.isSettled)
         XCTAssertEqual(
             start.summary,
-            "firstPacket=1000 voiceRunning=8200 firstCaption=1200 firstPlayback=8200 "
-                + "outputAtVoiceRunning=loudspeaker outputAtFirstPlayback=loudspeaker")
+            "firstPacket=1000 voiceRunning=1000 firstCaption=1200 firstSound=8200 "
+                + "routes=bluetooth@100,earpiece@300,loudspeaker@1000,bluetooth@8200")
     }
 
     func testAfterAnInterruptionOnlyNewAudioChecksTheOutputAgain() {
         var start = LiveAudioStart(at: origin)
-        _ = start.read([microphone(1), jarvisAudio(packets: 1, played: 960)], output: .loudspeaker, at: at(1_000))
+        _ = start.read(
+            [microphone(1), jarvisAudio(packets: 1, played: 960, energy: 0.1, seconds: 1)],
+            output: .loudspeaker, at: at(1_000))
         XCTAssertTrue(start.isSettled)
 
         start.interruptionEnded()
@@ -68,6 +79,6 @@ final class LiveAudioStartTests: XCTestCase {
         XCTAssertFalse(start.read(old, output: .earpiece, at: at(40_200)))
         XCTAssertTrue(start.read([microphone(30.2), old[1]], output: .earpiece, at: at(40_400)))
         XCTAssertTrue(start.isSettled)
-        XCTAssertEqual(start.outputAtVoiceRunning, .loudspeaker)
+        XCTAssertEqual(start.times[.voiceRunning], .milliseconds(1_000))
     }
 }
