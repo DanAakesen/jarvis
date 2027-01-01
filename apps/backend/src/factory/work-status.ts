@@ -5,8 +5,9 @@ import type { GitHubIssue } from '../github/issues.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { resolveRollout } from './rollout.js';
 import { approvedWork, linkedPullLimit } from './approved-work.js';
-import { serverProvesDelivery } from './overview.js';
-import { documentationOnly } from './test-handoff.js';
+import { serverProvesDelivery, deliveryDevices } from './overview.js';
+import { parseDeliveryReceipt, type DeliveryReceipt } from './delivery-receipt.js';
+import { documentationOnly, pullNumberOf } from './test-handoff.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
 import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, testVerdictOf, type WorkPullRequest } from './board.js';
@@ -206,11 +207,28 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   }
   // Shared with the Factory overview: what GitHub already confirmed stands when it cannot be read now.
   const confirmed = app.factoryDeliveryEvidence;
+  // Dan's answer to a test, until it is replaced. The saved verdict outlasts the label, which goes once the issue is closed.
+  const testing = issue !== null && awaitsDanTest(issue);
+  const answer = issue && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
+    .then((saved) => saved.get(issueNumber!)?.verdict ?? null).catch(() => null) ?? null : null;
+  // A failed one only concerns an issue that is still open.
+  const testAnswer = answer === 'approved' || issue?.state === 'open' ? answer : null;
+  const approved = testAnswer === 'approved';
   // Whether this reading could have missed a linked pull request, and so a newer merge.
   let complete = true;
+  // An approval's release receipt is on the issue's timeline, which then also names the linked pull requests.
+  let receipt = null as DeliveryReceipt | null;
   if (issue) {
-    const linked = await read(async () => app.factoryBoardReader.issuePullRequests!(project.repo,
-      await repositoryToken(), issueNumber!), 'Historical pull request links unavailable.');
+    const linked = await read(async () => {
+      if (!approved || !app.githubIssueClient!.readTimeline) {
+        return app.factoryBoardReader.issuePullRequests!(project.repo, await repositoryToken(), issueNumber!);
+      }
+      const timeline = await app.githubIssueClient!.readTimeline(project.repo, issueNumber!, await repositoryToken());
+      receipt = parseDeliveryReceipt(timeline, project.repo.split('/')[0]!, deliveryDevices(issue.labels, issue.title,
+        matched.find((task) => task.issueNumber === issueNumber && task.branch)?.branch));
+      return [...new Set(timeline.flatMap((entry) =>
+        entry.type === 'pull' ? pullNumberOf(entry.url, project.repo) ?? [] : []))];
+    }, 'Historical pull request links unavailable.');
     complete = linked !== null;
     for (const number of [...linked ?? confirmed?.mergedPulls(project.repo)
       .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []]
@@ -220,7 +238,8 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const answered: WorkPullRequest[] = [];
   complete &&= prNumbers.size <= linkedPullLimit;
   if (prNumbers.size > linkedPullLimit) warn('Pull request result limit reached.');
-  for (const number of [...prNumbers].slice(0, linkedPullLimit)) {
+  const released = receipt?.delivered;
+  for (const number of new Set([...[...prNumbers].slice(0, linkedPullLimit), ...released ?? []])) {
     const live = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
       await repositoryToken(), number), 'Pull request or checks unavailable.');
     complete &&= live !== null;
@@ -235,13 +254,6 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
   for (const pull of answered) confirmed?.recordPull(project.repo, pull);
   if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
-  // Dan's answer to a test, until it is replaced. The saved verdict outlasts the label, which goes once the issue is closed.
-  const testing = issue !== null && awaitsDanTest(issue);
-  const answer = issue && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
-    .then((saved) => saved.get(issueNumber!)?.verdict ?? null).catch(() => null) ?? null : null;
-  // A failed one only concerns an issue that is still open.
-  const testAnswer = answer === 'approved' || issue?.state === 'open' ? answer : null;
-  const approved = testAnswer === 'approved';
   // Why GitHub closed an approved issue tells completed work from dropped work.
   const closure = approved && issue?.state === 'closed' && app.factoryBoardReader.readIssue
     ? await read(async () => app.factoryBoardReader.readIssue!(project.repo, await repositoryToken(), issueNumber!),
@@ -263,8 +275,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       }), 'Pull request files unavailable.');
       return files && (files.paths === null || !documentationOnly(files.paths));
     },
+    receipt,
+    named: answered,
   }) : null;
-  for (const pull of [work?.delivery, work?.outside]) if (pull && !pulls.includes(pull)) pulls.push(pull);
+  for (const pull of [work?.delivery, work?.outside, ...work?.server ?? []]) if (pull && !pulls.includes(pull)) pulls.push(pull);
   result.pullRequests = pulls.map((pull) => ({
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',
@@ -277,8 +291,8 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       ...(pull.rulesVerified !== undefined ? { rulesVerified: pull.rulesVerified } : {}) } : {}),
   }));
   const merged = pulls.filter((pull) => pull.state === 'merged');
-  // For an approval only the selected delivery is judged; other merges are history.
-  const judged = work ? merged.filter((pull) => pull === work.delivery) : merged;
+  // For an approval only the selected delivery and the server changes its receipt names are judged; other merges are history.
+  const judged = work ? merged.filter((pull) => pull === work.delivery || work.server.includes(pull)) : merged;
   const deliveryMerged = work ? judged : merged.filter(issueLinked);
   // A merge into another branch is not delivery, and stops counting once a later default-branch merge covers the issue.
   const elsewhere = (pull: WorkPullRequest) => pull.baseBranch !== undefined && pull.baseBranch !== project.default_branch;

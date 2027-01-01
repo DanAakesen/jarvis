@@ -717,6 +717,105 @@ describe('Factory test verdict', () => {
     expect(app.steps.at(-1)).toMatchObject({ state: 'unknown', detail: 'The app release is not independently confirmed' });
   });
 
+  /** Approved app work of which a separate selection shipped a part, while the preview it was tried on stays open. */
+  const released = () => {
+    const repository = github();
+    repository.deploys.answered = true;
+    const ago = (count: number) => new Date(Date.now() - count * 60_000).toISOString();
+    const merged = (number: number, mergeSha: string, refsIssues: number[], age = 60) => repository.mergedPulls.set(number, {
+      number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed', mergeSha,
+      openedAt: ago(age + 60), mergedAt: ago(age), baseBranch: 'main', linkedIssues: [], refsIssues,
+    });
+    const preview = (issues: string) => repository.openPulls.push({
+      number: 90, title: 'Preview', body: `Refs ${issues}`, url: 'https://github.com/dan/app/pull/90', draft: true,
+      openedAt: ago(600),
+    });
+    const close = (number: number) => {
+      Object.assign(repository.issues.get(number)!, { state: 'closed', closedAt: ago(5), stateReason: 'completed' });
+    };
+    const receipt = (number: number, lines: readonly string[], author?: string) =>
+      repository.say(number, ['<!-- jarvis-delivery-receipt -->', ...lines].join('\n'), author);
+    return { repository, merged, preview, close, receipt };
+  };
+  const agreed = async (world: Awaited<ReturnType<typeof factory>>, numbers: readonly number[]) => {
+    apps.at(-1)!.publishFactoryBoardChange('2', 'github_webhook');
+    const detailed = await world.read();
+    const compact = await world.read('&include=tests');
+    const found: Record<number, unknown[]> = {};
+    for (const number of numbers) {
+      const [full, short] = [detailed, compact].map((view) => view.items.find((entry) => entry.issue.number === number)!);
+      expect([short!.tone, short!.headline]).toEqual([full!.tone, full!.headline]);
+      found[number] = [full!.tone, full!.headline, (await world.chat(number)).verdict];
+    }
+    return found;
+  };
+
+  it('counts a release receipt over the preview that stays open, and only for what it covers', async () => {
+    const { repository, merged, preview, close, receipt } = released();
+    const phone = ['area:iphone'];
+    for (const number of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      repository.add(number, ['test-approved', ...phone, ...(number === 1 || number === 3 ? ['area:windows'] : [])]);
+    }
+    merged(30, 'a'.repeat(40), [1, 3]);
+    merged(31, sha, [1]);
+    // It delivers issue 4 without naming it.
+    merged(32, 'b'.repeat(40), []);
+    preview('#1, #2, #3, #5, #6, #7, #8');
+    for (const number of [1, 2, 3, 4, 5, 6, 8]) close(number);
+    const world = await factory(repository);
+    const held = ['queued', 'Approved — PR #90 is not merged into main', 'unconfirmed'];
+    const done = (pull: number) => ['done', `Approved and closed — PR #${pull} merged`, 'completed'];
+    expect(await agreed(world, [1, 4])).toEqual({ 1: held, 4: ['done', 'Closed without a merged pull request', 'completed'] });
+
+    const both = ['Delivered iphone: #31', 'Delivered windows: #30', 'Not part of this approval: #90'];
+    const onPhone = ['Delivered iphone: #31', 'Not part of this approval: #90'];
+    receipt(1, both);
+    receipt(3, ['Delivered windows: #30', 'Not part of this approval: #90']);
+    receipt(4, ['Delivered iphone: #32']);
+    receipt(5, onPhone, 'someone');
+    receipt(6, onPhone);
+    // A test asked for again starts a new approval round.
+    repository.label(6, 'awaiting-test');
+    repository.unlabel(6, 'awaiting-test');
+    receipt(7, onPhone);
+    // The preview itself has delivered nothing.
+    receipt(8, ['Delivered iphone: #90']);
+    expect(await agreed(world, [1, 2, 3, 4, 5, 6, 7, 8])).toEqual({
+      1: done(31), 2: held, 3: held, 4: done(32), 5: held, 6: held,
+      // Still open, so not done: the change is on main and the app release is not confirmed.
+      7: ['queued', 'Approved — merged, issue still open', 'unconfirmed'],
+      8: held,
+    });
+  });
+
+  it('keeps a released approval when its preview merges later, and shows a server release it names that failed', async () => {
+    const { repository, merged, preview, close, receipt } = released();
+    repository.add(1, ['test-approved', 'area:iphone']);
+    repository.add(2, ['test-approved', 'area:iphone', 'area:backend']);
+    const failedSha = 'f'.repeat(40);
+    merged(30, failedSha, [], 90);
+    repository.files.set(30, ['apps/backend/src/app.ts']);
+    merged(31, sha, [1, 2]);
+    preview('#1, #2');
+    const at = new Date(Date.now() - 80 * 60_000).toISOString();
+    repository.records.workflowRuns = [{
+      id: '1', workflow: 'Deploy', trigger: 'push', headSha: failedSha, status: 'completed', conclusion: 'failure',
+      startedAt: at, completedAt: at, releaseId: null, pullRequestNumber: null, taskId: null,
+    }];
+    receipt(1, ['Delivered iphone: #31', 'Not part of this approval: #90']);
+    receipt(2, ['Delivered iphone: #31', 'Delivered backend: #30', 'Not part of this approval: #90']);
+    for (const number of [1, 2]) close(number);
+    const world = await factory(repository);
+    const done = ['done', 'Approved and closed — PR #31 merged', 'completed'];
+    const failed = ['queued', 'The deployment of the merged work failed', 'waiting'];
+    expect(await agreed(world, [1, 2])).toEqual({ 1: done, 2: failed });
+
+    repository.openPulls.length = 0;
+    merged(90, failedSha, [1, 2], 1);
+    for (const number of [1, 2]) repository.issues.get(number)!.updatedAt = Date.now() + 1;
+    expect(await agreed(world, [1, 2])).toEqual({ 1: done, 2: failed });
+  });
+
   it.each([
     ['a reason', { reasons: ['crashes'] }],
     ['a note', { reasons: [], note }],

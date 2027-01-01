@@ -276,6 +276,23 @@ Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a
 2. A pickup comment does not finish an approval. Keep `test-approved` and follow it until delivery is verified and the issue is closed. Reopen an issue closed before delivery.
 3. Verify delivery of the change that was tested, on every surface the issue names: it is in `main` and released there. A server deployment or a `Refs` pull request alone never shows that an app shipped.
 4. Verify again, close the issue as completed and remove the label. Factory, Chat and Voice show it done only once it is closed; for an app they also say its release is not independently confirmed, and they keep it out of done while a pull request with its change is still open.
+5. If the change shipped apart from a pull request that stays open, or through one that does not name the issue, post a release receipt.
+
+#### Release receipt
+
+Post it as the repository owner, only after step 3. Factory, Chat and Voice read it; without one an open pull request that names the issue keeps holding it.
+
+```md
+<!-- jarvis-delivery-receipt -->
+Delivered iphone: #3031
+Delivered windows: #3030
+Not part of this approval: #2888
+```
+
+- One `Delivered <device>:` line for **every** device in the issue's `area:` labels (`iphone`, `windows`, `watch`, `backend`, `other`), naming pull requests merged into `main` with code. A missing device voids the receipt.
+- `Not part of this approval:` lists each pull request that names the issue and holds nothing of the approved change. Check all of them, not only the one Factory shows. Anything approved that is still only in one of them means: post no receipt. One that closes the issue (`Closes #N`) cannot be set aside.
+- Other lines are free text. No `Build:` lines. Lists are `#N, #M`, 20 pull requests at most.
+- Adding the `awaiting-test`, `test-approved` or `test-failed` label, a new verdict comment or reopening the issue after the receipt voids it; post it again. To withdraw it, delete the comment; to correct it, post a new one. Factory reads either within 15 minutes.
 
 Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
 
