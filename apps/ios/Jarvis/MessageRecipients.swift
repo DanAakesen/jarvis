@@ -1,0 +1,72 @@
+import Contacts
+import ContactsUI
+import JarvisCore
+import SwiftUI
+
+/// A targeted search of contacts already shared with Jarvis. Only value types cross the background boundary.
+enum MessageRecipients {
+    typealias Choice = JarvisMessageDraft.Choice
+    typealias Matches = JarvisMessageDraft.Matches
+
+    static func find(_ name: String, granted: [String]? = nil) async -> Matches {
+        let access = CNContactStore.authorizationStatus(for: .contacts)
+        guard access == .authorized || access == .limited, !name.isEmpty else { return Matches() }
+        return await Task.detached(priority: .userInitiated) {
+            let keys = [CNContactGivenNameKey, CNContactMiddleNameKey, CNContactFamilyNameKey,
+                        CNContactNicknameKey, CNContactPhoneNumbersKey] as [CNKeyDescriptor]
+            let predicate = granted.map { CNContact.predicateForContacts(withIdentifiers: $0) }
+                ?? CNContact.predicateForContacts(matchingName: name)
+            guard let people = try? CNContactStore().unifiedContacts(matching: predicate, keysToFetch: keys) else {
+                return Matches()
+            }
+            var choices: [Choice] = []
+            for person in people {
+                let full = [person.givenName, person.middleName, person.familyName].filter { !$0.isEmpty }.joined(separator: " ")
+                let display = full.isEmpty ? person.nickname : full
+                let aliases = [full, person.givenName, person.nickname, [person.givenName, person.familyName].joined(separator: " ")]
+                guard granted != nil || JarvisMessageDraft.matches(name, aliases: aliases) else { continue }
+                for phone in person.phoneNumbers {
+                    let label = phone.label.map { CNLabeledValue<CNPhoneNumber>.localizedString(forLabel: $0) } ?? ""
+                    guard let choice = Choice(name: display.isEmpty ? name : display, label: label, number: phone.value.stringValue)
+                    else { continue }
+                    choices.append(choice)
+                }
+            }
+            return Matches(choices: choices, contactCount: people.count, numberCount: people.first?.phoneNumbers.count ?? 0)
+        }.value
+    }
+}
+
+/// A one-time choice, including when persistent Contacts access is denied.
+struct MessagePhonePicker: UIViewControllerRepresentable {
+    let chose: (JarvisMessageDraft.Choice?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(chose: chose) }
+
+    func makeUIViewController(context: Context) -> CNContactPickerViewController {
+        let picker = CNContactPickerViewController()
+        picker.displayedPropertyKeys = [CNContactPhoneNumbersKey]
+        picker.predicateForEnablingContact = NSPredicate(format: "phoneNumbers.@count > 0")
+        picker.predicateForSelectionOfContact = NSPredicate(value: false)
+        picker.predicateForSelectionOfProperty = NSPredicate(format: "key == %@", CNContactPhoneNumbersKey)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: CNContactPickerViewController, context: Context) {}
+
+    @MainActor
+    final class Coordinator: NSObject, CNContactPickerDelegate {
+        let chose: (JarvisMessageDraft.Choice?) -> Void
+        init(chose: @escaping (JarvisMessageDraft.Choice?) -> Void) { self.chose = chose }
+        func contactPickerDidCancel(_ picker: CNContactPickerViewController) { chose(nil) }
+        func contactPicker(_ picker: CNContactPickerViewController, didSelect property: CNContactProperty) {
+            guard let phone = property.value as? CNPhoneNumber else { chose(nil); return }
+            let keys = CNContactFormatter.descriptorForRequiredKeys(for: .fullName)
+            let name = property.contact.areKeysAvailable([keys])
+                ? CNContactFormatter.string(from: property.contact, style: .fullName) : nil
+            let label = property.label.map { CNLabeledValue<CNPhoneNumber>.localizedString(forLabel: $0) } ?? ""
+            chose(.init(name: name ?? phone.stringValue, label: label, number: phone.stringValue))
+        }
+    }
+}

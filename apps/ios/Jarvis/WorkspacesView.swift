@@ -10,6 +10,30 @@ private enum WorkspacesMetrics {
 }
 
 struct WorkspacesView: View {
+    @MainActor final class Memory {
+        var query = ""
+        var kind: SavedWorkspaceKind?
+        var items: [SavedWorkspaceItem]?
+        var hasMore = false
+    }
+
+    private let memory: Memory
+
+    init(runtime: WorkspaceRuntime, memory: Memory = Memory()) {
+        self.runtime = runtime
+        self.memory = memory
+        _query = State(initialValue: memory.query)
+        _selectedKind = State(initialValue: memory.kind)
+        _previousQuery = State(initialValue: normalizedQuery(memory.query))
+        if let page = memory.items, runtime.workspacesClient != nil {
+            _items = State(initialValue: page)
+            _hasLoadedPage = State(initialValue: true)
+            _hasMore = State(initialValue: memory.hasMore)
+            _loadedFilterKey = State(initialValue: "\(normalizedQuery(memory.query))|\(memory.kind?.rawValue ?? "")")
+            _loadState = State(initialValue: .ready)
+        }
+    }
+
     @ObservedObject var runtime: WorkspaceRuntime
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.jarvisTheme) private var theme
@@ -44,6 +68,12 @@ struct WorkspacesView: View {
             searchField
                 .padding(.top, theme.spacing.large / 2)
                 .padding(.bottom, theme.spacing.large / 2)
+        }
+        .onDisappear {
+            memory.query = query
+            memory.kind = selectedKind
+            memory.items = isCurrentFilter && hasLoadedPage ? items : nil
+            memory.hasMore = hasMore
         }
         .task(id: "\(filterKey)|\(reloadID)") {
             do {
@@ -166,7 +196,7 @@ struct WorkspacesView: View {
                             id: kind.rawValue,
                             value: isCurrentFilter && hasLoadedPage ? items.filter { $0.kind == kind }.count : nil,
                             label: kindLabel(kind), systemImage: symbol(for: kind),
-                            isLoading: loadState == .loading || !isCurrentFilter
+                            isLoading: isInitialLoading
                         )
                     },
                     language: language
@@ -178,9 +208,6 @@ struct WorkspacesView: View {
             if isInitialLoading {
                 JarvisLoadingView(title: text(.loading), size: .inline)
                     .accessibilityIdentifier("workspaces.loading")
-            } else if loadState == .loading {
-                JarvisLoadingView(title: text(.loading), size: .inline)
-                    .accessibilityIdentifier("workspaces.refreshing")
             }
             if let notice {
                 Text(notice).font(JarvisFont.font(.bodySmall)).foregroundStyle(JarvisTextTone.secondary.style)
@@ -400,14 +427,18 @@ struct WorkspacesView: View {
             guard !Task.isCancelled, loadRequestID == requestID, filterKey == requestedFilter else { return }
             switch update {
             case .cached(let page, let isStale):
-                if !hasLoadedPage { applyFirstPage(page) }
-                else if !isStale { loadState = .ready }
+                if !hasLoadedPage || !isStale { applyFirstPage(page) }
             case .fresh(let page):
                 applyFirstPage(page)
             case .refreshing:
                 break
             case .failed(let error, _):
                 signInRequired = (error as? JarvisClientError) == .signInRequired
+                if JarvisReadFailure.withdrawsValue(error) {
+                    items = []
+                    hasLoadedPage = false
+                    hasMore = false
+                }
                 loadState = hasLoadedPage ? .stale : .error
                 notice = hasLoadedPage ? text(.offlineNotice) : nil
             }
@@ -462,6 +493,7 @@ struct WorkspacesView: View {
             if let workspaceError = error as? WorkspacesClientError,
                workspaceError == .itemNotFound {
                 items.removeAll { $0.id == item.id }
+                await JarvisAppCache.invalidateAll(.workspaces)
                 notice = text(.itemUnavailable)
             } else {
                 notice = text(.openFailed)

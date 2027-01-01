@@ -4,6 +4,106 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotificationActionMirroredOnWatchRequiresTheSamePhoneSessionAndReturnsTheWinningReceipt() async throws {
+        let session = UUID()
+        let info = ["reminderActionID": UUID().uuidString, "proactiveItemID": UUID().uuidString]
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["status": "done"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T08:00:00Z"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved", "fireAt": "2027-01-02T06:00:00Z"]))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        for decision in JarvisReminderAction.Decision.allCases {
+            let tap = try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+            let request = try WatchRequest.answerReminder(tap, session: session)
+            let wire = try JSONDecoder().decode(WatchRequest.self, from: WatchCodec.encode(request))
+            XCTAssertTrue(wire.isValid)
+            XCTAssertNil(wire.reminder(for: UUID()))
+            let forwarded = try XCTUnwrap(wire.reminder(for: session))
+            XCTAssertEqual(tap, forwarded)
+            let result = try await api.answerReminder(forwarded)
+            let data = try WatchCodec.encode(result)
+            XCTAssertEqual(try JSONDecoder().decode(JarvisReminderOutcome.self, from: data), result)
+            if decision == .done { XCTAssertEqual(result, .done) }
+            else {
+                let expected = decision == .tomorrow ? "2027-01-02T06:00:00Z" : "2027-01-02T08:00:00Z"
+                XCTAssertEqual(result, .moved(try XCTUnwrap(ISO8601DateFormatter().date(from: expected))))
+            }
+            var bad = wire
+            bad.action = .completeWatchTask
+            XCTAssertNil(bad.reminder(for: session))
+            bad = wire
+            bad.itemID = "row"
+            XCTAssertFalse(bad.isValid)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertTrue(requests.allSatisfy { $0.url.path == "/api/now/reminders/" + info["reminderActionID"]! })
+    }
+
+    func testNotificationActionLosesAuthenticationOrGatewayResponseWithoutAutomaticReplay() async throws {
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let transport = FakeHTTPTransport([502, 503, 504, 401].map { .response(HTTPResponse(statusCode: $0)) })
+        let tokens = FakeTokenStore(token: "js.fixture")
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: tokens))
+        for _ in 0..<3 {
+            let result = try await api.answerReminder(tap)
+            XCTAssertTrue(result.canRetry)
+            XCTAssertFalse(result.shouldOpenTasks)
+        }
+        do { _ = try await api.answerReminder(tap); XCTFail("Session expired") }
+        catch JarvisClientError.signInRequired {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 4)
+    }
+
+    func testNotificationActionUsesOnlyTheOccurrenceAndReportsTheWinningAnswer() async throws {
+        let id = UUID().uuidString
+        let info = ["reminderActionID": id, "proactiveItemID": UUID().uuidString, "ownerReminderID": UUID().uuidString]
+        func tap(_ decision: JarvisReminderAction.Decision) throws -> JarvisReminderAction {
+            try XCTUnwrap(JarvisReminderAction(category: "jarvis.reminder", identifier: decision.identifier, userInfo: info))
+        }
+        let at = "2026-12-30T06:00:00.000Z"
+        let moved = ["status": "moved", "fireAt": at]
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(jsonResponse(status: 200, body: moved)),
+            .response(jsonResponse(status: 409, body: moved)),
+            .response(jsonResponse(status: 200, body: ["status": "already_done"])),
+            .response(jsonResponse(status: 409, body: ["status": "too_late"])),
+            .response(jsonResponse(status: 200, body: ["status": "moved"])),
+            .failure(.network), .response(HTTPResponse(statusCode: 403)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.registerDeviceToken(String(repeating: "fa", count: 32), showActions: true,
+                                          timeZone: "Europe/Copenhagen", reminderActions: true)
+        let expected = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-30T06:00:00Z"))
+        let snooze = try await api.answerReminder(tap(.tomorrow))
+        let conflict = try await api.answerReminder(tap(.done))
+        let completed = try await api.answerReminder(tap(.inOneHour))
+        let late = try await api.answerReminder(tap(.tomorrow))
+        XCTAssertEqual(snooze, .moved(expected))
+        XCTAssertEqual(conflict, .alreadyMoved(expected))
+        XCTAssertTrue(conflict.shouldOpenTasks)
+        XCTAssertTrue(conflict.message.contains("not marked done"))
+        XCTAssertTrue(conflict.message.contains(expected.formatted(date: .abbreviated, time: .shortened)))
+        XCTAssertEqual(completed, .alreadyDone)
+        XCTAssertEqual(late, .tooLate)
+        do { _ = try await api.answerReminder(tap(.tomorrow)); XCTFail("Missing server time") }
+        catch JarvisApprovalsClientError.invalidResponse {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Offline") }
+        catch JarvisClientError.networkFailure {}
+        do { _ = try await api.answerReminder(tap(.done)); XCTFail("Wrong account") }
+        catch JarvisClientError.notOwner {}
+        let requests = await transport.recordedRequests()
+        let registration = try JSONSerialization.jsonObject(with: XCTUnwrap(requests.first?.body)) as? [String: Any]
+        XCTAssertEqual(registration?["reminderActions"] as? Bool, true)
+        XCTAssertEqual(requests.count, 8, "No automatic retry of a write")
+        for (request, answer) in zip(requests.dropFirst(), ["tomorrow", "done", "in_one_hour"]) {
+            XCTAssertEqual(request.url.path, "/api/now/reminders/" + id)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)), ["decision": answer])
+        }
+    }
+
     func testXWatchReadsCanonicalSettingsAndSendsAnExpectedSnapshot() async throws {
         let serverWatch: [String: Any] = ["id": "fixture", "handle": "demo_account", "interest": "Release dates",
                                            "delivery": "push", "enabled": true]
@@ -2247,6 +2347,38 @@ final class JarvisClientTransportTests: XCTestCase {
             "includeVersion=1", "version=2&includeVersion=1", "version=2&includeVersion=1",
             "version=2&includeVersion=1", "version=2",
         ])
+    }
+
+    func testMessagesEventAndPrivateReceiptRetryKeepTheOriginalRequest() async throws {
+        let session = UUID().uuidString
+        let id = UUID().uuidString
+        let transport = HTMLDeliveryStreamTransport(frames: [
+            "event: workspace-ready\ndata: {\"sessionId\":\"\(session)\"}\n\n",
+            "event: workspace-command\ndata: " +
+            #"{"command":{"commandId":"\#(id)","operation":"message-draft","target":"phone","recipient":"Alex","body":"Ten minutes.","sessionId":"7","messageId":"23"},"expiresAt":1060000}"# +
+            "\n\n",
+        ])
+        var iterator = try workspaceClient(transport).events().makeAsyncIterator()
+        guard case .workspaceReady? = try await iterator.next(),
+              case .workspaceCommand(let command, _, _, let stream, _)? = try await iterator.next()
+        else { return XCTFail("Missing phone command") }
+        XCTAssertEqual(stream, session)
+        let origin = WorkspaceConnectionOrigin(sessionGeneration: 1, streamGeneration: 1, sessionId: stream)
+        let draft = try XCTUnwrap(JarvisMessageDraft(command: command, origin: origin, call: nil))
+        var handoff = JarvisMessageHandoff()
+        XCTAssertTrue(handoff.reserve(draft))
+        XCTAssertNil(handoff.accepted(id, current: origin, call: nil, available: true))
+        let receipt = try XCTUnwrap(handoff.finish(id, outcome: .cancelled, session: 1, call: nil))
+        let responses = FakeHTTPTransport([.response(HTTPResponse(statusCode: 409)), .response(HTTPResponse(statusCode: 204))])
+        let api = JarvisWorkspaceClient(client: try makeClient(transport: responses, tokenStore: FakeTokenStore(token: "js.fixture")))
+        try await api.reportMessageDraft(receipt)
+        let requests = await responses.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        for request in requests {
+            XCTAssertEqual(request.url.path, "/api/now/workspace/messages/receipt")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
+                           ["commandId": id, "messageId": "23", "outcome": "cancelled"])
+        }
     }
 
     func testWorkspaceEventsAskForHTMLDeliveryAndSurfaceItOnlyForAnAnnouncedVoiceVisual() async throws {

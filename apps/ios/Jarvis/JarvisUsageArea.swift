@@ -7,6 +7,22 @@ import SwiftUI
 /// (spend and token charts, models, breakdown); GitHub holds the billable usage so far first, then every limit in one place
 /// (GitHub, Proactive) and what was counted in the period.
 struct JarvisUsageArea: View {
+    @MainActor final class Memory {
+        let scroll = JarvisPageScroll()
+        fileprivate var tab = Tab.azure
+        var azurePeriod = JarvisUsagePeriod.currentMonth
+        var azureGroupBy = "service"
+        var period = JarvisUsagePeriod.default
+        var currency = JarvisUsageCurrency.dkk
+        var breakdown = JarvisUsageBreakdownTab.feature
+        var report: JarvisUsageSummary?
+        var scope: String?
+        var bucket: String?
+        var showAll = false
+        var liveCheckPending = false
+    }
+
+    private let memory: Memory
     let client: JarvisUsageClient?
     var proactiveClient: JarvisProactiveClient? = nil
     let language: JarvisAppLanguage
@@ -24,8 +40,10 @@ struct JarvisUsageArea: View {
         onRetryConfiguration: @escaping () -> Void,
         onOpenProactiveSettings: @escaping () -> Void = {},
         fixedNow: Date? = nil,
-        opensLiveCheck: Bool = false
+        opensLiveCheck: Bool = false,
+        memory: Memory = Memory()
     ) {
+        self.memory = memory
         self.client = client
         self.providers = providers
         self.proactiveClient = proactiveClient
@@ -33,11 +51,25 @@ struct JarvisUsageArea: View {
         self.onRetryConfiguration = onRetryConfiguration
         self.onOpenProactiveSettings = onOpenProactiveSettings
         self.fixedNow = fixedNow
-        _tab = State(initialValue: opensLiveCheck ? .tasks : .azure)
-        _liveCheckPending = State(initialValue: opensLiveCheck)
+        let requiresLiveReport = opensLiveCheck || memory.liveCheckPending
+        _tab = State(initialValue: opensLiveCheck ? .tasks : memory.tab)
+        _azurePeriod = State(initialValue: memory.azurePeriod)
+        _azureGroupBy = State(initialValue: memory.azureGroupBy)
+        _currency = State(initialValue: memory.currency)
+        _breakdownTab = State(initialValue: memory.breakdown)
+        if !requiresLiveReport {
+            _period = State(initialValue: memory.period)
+            if let report = memory.report, memory.scope == memory.period.reportScope(now: fixedNow ?? Date()) {
+                _load = State(initialValue: .loaded(report))
+                _loadedScope = State(initialValue: memory.scope)
+                _selectedBucketID = State(initialValue: memory.bucket)
+                _showAllTasks = State(initialValue: memory.showAll)
+            }
+        }
+        _liveCheckPending = State(initialValue: requiresLiveReport)
     }
 
-    private enum Tab: String, CaseIterable, Identifiable {
+    fileprivate enum Tab: String, CaseIterable, Identifiable {
         case azure
         case tasks
         case github
@@ -159,6 +191,7 @@ struct JarvisUsageArea: View {
                     .jarvisPadding(.bottom, .large)
                 }
                 .accessibilityIdentifier("usage.scroll")
+                .jarvisRememberScroll(memory.scroll, key: tab.rawValue, ready: tab != .tasks || summary != nil)
                 .refreshable {
                     refreshCurrentTab()
                 }
@@ -167,6 +200,19 @@ struct JarvisUsageArea: View {
                 floatingBar
             }
         )
+        .onDisappear {
+            memory.tab = tab
+            memory.azurePeriod = azurePeriod
+            memory.azureGroupBy = azureGroupBy
+            memory.period = period
+            memory.currency = currency
+            memory.breakdown = breakdownTab
+            memory.report = liveCheckPending ? nil : summary
+            memory.liveCheckPending = liveCheckPending
+            memory.scope = loadedScope
+            memory.bucket = selectedBucketID
+            memory.showAll = showAllTasks
+        }
         .task(id: tab == .azure || scenePhase == .background ? nil : LoadKey(period: period, token: reloadToken)) {
             guard tab != .azure, scenePhase != .background else { return }
             await reload()
@@ -1106,7 +1152,11 @@ struct JarvisUsageArea: View {
                 break
             case .failed(let error, _):
                 let failure = JarvisInsightsFailure(error)
-                if summary != nil {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    loadedScope = nil
+                    load = .failed(failure)
+                    refreshFailure = nil
+                } else if summary != nil {
                     refreshFailure = failure
                 } else {
                     load = .failed(failure)
@@ -1132,7 +1182,10 @@ struct JarvisUsageArea: View {
                 break
             case .failed(let error, let cached):
                 let failure = JarvisInsightsFailure(error)
-                if let cached {
+                if JarvisReadFailure.withdrawsValue(error) {
+                    proactiveStatus = .failed(failure)
+                    proactiveRefreshFailure = nil
+                } else if let cached {
                     proactiveStatus = .loaded(cached)
                     proactiveRefreshFailure = failure
                 } else if case .loaded = proactiveStatus {

@@ -52,6 +52,18 @@ enum JarvisNotesReadSection: CaseIterable, Hashable, Sendable {
     case graph, tasks, tree, directory, folderOrder, pins
 }
 
+@MainActor @Observable
+final class JarvisNotesPageMemory {
+    let tasks = JarvisTasksController()
+    let scroll = JarvisPageScroll()
+    var folder = ""
+    var taskScope = JarvisTaskScopeFilter.all
+    var leftTasks: Date?
+    var tree: VaultNoteTree?
+    var taskList: VaultTaskList?
+    var graph: KnowledgeGraph?
+}
+
 /// Identity of a "open this note" request: it restarts when the path or the notes client (a new account) changes.
 struct JarvisOpenNoteKey: Equatable {
     let path: String?
@@ -76,17 +88,23 @@ struct JarvisNotesArea: View {
     var quickAction: Binding<JarvisQuickAction?> = .constant(nil)
     /// A note another page asked to open (Proactive Inbox, "Open in Notes"): read and shown in the reader, then cleared.
     var openNotePath: Binding<String?> = .constant(nil)
-    @State var selectedFolder = ""
+    @Bindable var memory: JarvisNotesPageMemory = JarvisNotesPageMemory()
+    var selectedFolder: String {
+        get { memory.folder }
+        nonmutating set { memory.folder = newValue }
+    }
     @State var searchText = ""
     @State var searchScope: JarvisNotesSearchScope = .all
     var preferences: JarvisSharedNotes { .shared }
     var noteSort: JarvisNoteSort { preferences.current.noteSort }
     var taskSort: JarvisTaskSort { preferences.current.taskSort }
-    @State var taskScope: JarvisTaskScopeFilter = .all
     @State var refreshVersion = 0
     @State var loadedVersion = 0
     @State var requestedPins: Set<String>?
-    @State var tree: VaultNoteTree?
+    var tree: VaultNoteTree? {
+        get { memory.tree }
+        nonmutating set { memory.tree = newValue }
+    }
     @State var folderOrder = JarvisFolderOrder()
     @State var folderOrderSave: Task<Void, Never>?
     @State var folderOrderRevision = 0
@@ -100,8 +118,14 @@ struct JarvisNotesArea: View {
     @State var directoryHasMore: [String: Bool] = [:]
     @State var directoryLoading = Set<String>()
     @State var directoryRequests: [String: UUID] = [:]
-    @State var taskList: VaultTaskList?
-    @State var graph: KnowledgeGraph?
+    var taskList: VaultTaskList? {
+        get { memory.taskList }
+        nonmutating set { memory.taskList = newValue }
+    }
+    var graph: KnowledgeGraph? {
+        get { memory.graph }
+        nonmutating set { memory.graph = newValue }
+    }
     @State var graphSearch: KnowledgeGraphSearch?
     @State var taskSearch: VaultTaskList?
     @State var searchLoading = false
@@ -192,7 +216,15 @@ struct JarvisNotesArea: View {
         .scrollEdgeEffectHidden(true, for: .bottom)
         .task(id: "\(selectedTab.rawValue)-\(refreshVersion)") {
             let version = refreshVersion
-            await loadSelectedTab(force: version != loadedVersion)
+            // A minute away may have included a change on the other client. A quick switch
+            // can still use the current answer. Pins and explicit edits have their own checks.
+            let since = memory.leftTasks.flatMap { left -> Date? in
+                guard selectedTab == .tasks else { return nil }
+                let now = Date()
+                let calendar = JarvisHealthSyncWindow.calendar
+                return now.timeIntervalSince(left) >= 60 || !calendar.isDate(left, inSameDayAs: now) ? left : nil
+            }
+            await loadSelectedTab(force: version != loadedVersion, newerThan: since)
             if !Task.isCancelled, version == refreshVersion { loadedVersion = version }
         }
         .task(id: Set(pinnedPaths)) {
@@ -207,6 +239,9 @@ struct JarvisNotesArea: View {
             if let client { await preferences.resendDrafts(client) }
         }
         .onChange(of: preferences.draftSendRevision) { refreshVersion += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReminderAnswered)) { _ in
+            if selectedTab == .tasks { refreshVersion += 1 }
+        }
         .onAppear { reloadDrafts() }
         .onReceive(NotificationCenter.default.publisher(for: JarvisDraftStore.didChange).receive(on: DispatchQueue.main)) { _ in
             reloadDrafts()
@@ -509,6 +544,16 @@ struct JarvisNotesArea: View {
             }
         } catch {
             guard !Task.isCancelled, loadRequest == request, selectedTab == tab else { return }
+            if JarvisReadFailure.withdrawsValue(error) {
+                switch section {
+                case .tasks: taskList = nil
+                case .graph: graph = nil
+                case .tree: tree = nil
+                case .directory: directoryNotes[selectedFolder] = nil
+                case .pins: pinnedSummaries = [:]
+                case .folderOrder: folderOrder = JarvisFolderOrder()
+                }
+            }
             failedReads.insert(section)
             loadError = message(for: error)
             loadRetryUnavailable = loadRetryUnavailable || authorizationUnavailable(error)
@@ -633,6 +678,10 @@ struct JarvisNotesArea: View {
             }
         } catch {
             guard !Task.isCancelled, directoryRequests[directory] == request, directory == selectedFolder else { return }
+            if JarvisReadFailure.withdrawsValue(error) {
+                directoryNotes[directory] = nil
+                directoryHasMore[directory] = nil
+            }
             signInUnavailable = authorizationUnavailable(error)
             loadError = message(for: error)
             loadRetryUnavailable = signInUnavailable

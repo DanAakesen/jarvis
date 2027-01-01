@@ -194,6 +194,23 @@ public final class JarvisWorkspaceClient: Sendable {
         guard response.statusCode == 204 else { throw JarvisWorkspaceClientError.invalidResponse }
     }
 
+    /// Only this idempotent terminal receipt can be retried. A quick Cancel can arrive before
+    /// the tool audit row commits. Neither a retry nor a reconnect ever reissues the draft.
+    public func reportMessageDraft(_ receipt: JarvisMessageDraft.Receipt) async throws {
+        let body = try JSONEncoder().encode(receipt)
+        for delay in [0, 250, 1_000, 3_000] {
+            if delay > 0 { try await clock.sleep(for: .milliseconds(delay)) }
+            try Task.checkCancellation()
+            let response = try await client.performAuthenticatedRequest(
+                method: .post, path: ["now", "workspace", "messages", "receipt"],
+                body: body, idempotent: true, additionalSuccessStatuses: [409], timeout: .seconds(5)
+            )
+            if response.statusCode == 204 { return }
+            guard response.statusCode == 409 else { throw JarvisWorkspaceClientError.invalidResponse }
+        }
+        throw JarvisWorkspaceClientError.commandNoLongerPending
+    }
+
     public func acknowledge(
         commandId: String,
         expiresAtMilliseconds: Int64,

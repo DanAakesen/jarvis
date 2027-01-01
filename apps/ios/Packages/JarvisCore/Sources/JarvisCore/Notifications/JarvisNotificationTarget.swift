@@ -61,4 +61,5 @@ public struct JarvisCalendarEventTarget: Equatable, Sendable {
 public enum JarvisGateItem: Equatable, Sendable {
     case link(URL)
     case notification(JarvisNotificationTarget)
+    case reminder(JarvisReminderAction)
 }

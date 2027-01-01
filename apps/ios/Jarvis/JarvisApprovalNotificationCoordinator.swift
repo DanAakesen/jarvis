@@ -32,15 +32,15 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     /// attaches when it is created, before any unlock. A tap that arrives earlier (a cold start from the notification)
     /// waits here in memory, never in storage, with the time it was tapped, and is handed over as soon as the gate
     /// attaches unless it is older than a held item may be. A newer tap replaces an older one that was not yet handed over.
-    var tapHandler: ((JarvisNotificationTarget, Date) -> Void)? {
+    var tapHandler: ((JarvisGateItem, Date) -> Void)? {
         didSet { deliverTap() }
     }
-    private var undeliveredTap: (target: JarvisNotificationTarget, receivedAt: Date)?
+    private var undeliveredTap: (target: JarvisGateItem, receivedAt: Date)?
     private override init() {
         super.init()
     }
 
-    private func tapped(_ target: JarvisNotificationTarget) {
+    private func tapped(_ target: JarvisGateItem) {
         undeliveredTap = (target, Date())
         deliverTap()
     }
@@ -66,6 +66,16 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.proactiveCategoryID, actions: [], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.replyCategoryID, actions: [], intentIdentifiers: [], options: []),
+            UNNotificationCategory(
+                identifier: JarvisReminderAction.category,
+                actions: JarvisReminderAction.Decision.allCases.map {
+                    UNNotificationAction(identifier: $0.identifier, title: $0.title,
+                                         options: [.authenticationRequired, .foreground])
+                },
+                intentIdentifiers: [],
+                hiddenPreviewsBodyPlaceholder: "Jarvis reminder",
+                options: []
+            ),
             UNNotificationCategory(
                 identifier: Self.categoryID,
                 actions: [
@@ -121,7 +131,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         try? await approvalsClient.registerDeviceToken(
             deviceToken,
             showActions: settings.showPreviewsSetting != .never,
-            timeZone: TimeZone.current.identifier
+            timeZone: TimeZone.current.identifier,
+            reminderActions: true
         )
     }
 
@@ -260,31 +271,37 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         let content = response.notification.request.content
         let category = content.categoryIdentifier
         let replyTarget = JarvisReplyNotificationTarget(userInfo: content.userInfo)
+        let reminder = JarvisReminderAction(category: category, identifier: actionID, userInfo: content.userInfo)
         let proactiveItemID = content.userInfo["proactiveItemID"] as? String
         let calendarEventTarget = JarvisCalendarEventTarget(userInfo: content.userInfo)
         let confirmationID = content.userInfo["confirmationID"] as? String
         Task { @MainActor in
             defer { completionHandler() }
+            if let reminder {
+                tapped(.reminder(reminder))
+                return
+            }
             if actionID == UNNotificationDefaultActionIdentifier,
                category == Self.replyCategoryID,
                let target = replyTarget {
-                tapped(.reply(target))
+                tapped(.notification(.reply(target)))
                 return
             }
             if actionID == UNNotificationDefaultActionIdentifier,
                category == Self.proactiveCategoryID,
                let calendarEventTarget {
-                tapped(.calendarEvent(calendarEventTarget))
+                tapped(.notification(.calendarEvent(calendarEventTarget)))
                 return
             }
             if actionID == UNNotificationDefaultActionIdentifier,
-               category == Self.proactiveCategoryID,
+               category == Self.proactiveCategoryID || category == JarvisReminderAction.category,
                let id = proactiveItemID,
                let target = JarvisNotificationTarget(proactiveItemID: id) {
-                tapped(target)
+                tapped(.notification(target))
                 return
             }
-            guard let decision = Self.decision(for: actionID),
+            guard category == Self.categoryID,
+                  let decision = Self.decision(for: actionID),
                   let id = confirmationID else {
                 return
             }

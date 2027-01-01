@@ -564,7 +564,7 @@ final class JarvisChatModel: ObservableObject {
         onHomeFollowUpRefused: @escaping @MainActor (JarvisHomeBriefingRef?) -> Void = { _ in }
     ) {
         self.onHomeFollowUpRefused = onHomeFollowUpRefused
-        self.client = client.map { JarvisChatClient(client: $0) }
+        self.client = client.map { JarvisChatClient(client: $0, supportsMessageDrafts: true) }
         nowClient = client.map { JarvisNowFeedClient(client: $0) }
         updatesClient = client.map { JarvisWorkspaceClient(client: $0) }
         factoryClient = client.map { JarvisFactoryClient(client: $0) }

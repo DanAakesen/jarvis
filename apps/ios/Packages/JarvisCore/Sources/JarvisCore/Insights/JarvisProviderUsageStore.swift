@@ -89,6 +89,7 @@ public final class JarvisProviderUsageStore {
         _ key: AzureKey, for client: JarvisUsageClient?, now: Date
     ) -> Slot<JarvisAzureUsage> {
         var own = azureSlot(key, for: client)
+        if own.failure == .signInRequired || own.failure == .unavailable { return own }
         if let held = own.value, !held.isCurrent(now: now) {
             own.value = nil
             own.receivedAt = nil
@@ -150,6 +151,10 @@ public final class JarvisProviderUsageStore {
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):
+            if JarvisReadFailure.withdrawsValue(error) {
+                current.value = nil
+                current.receivedAt = nil
+            }
             current.failure = JarvisInsightsFailure(error)
             current.failedAt = clock()
             current.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: clock())
@@ -212,6 +217,10 @@ public final class JarvisProviderUsageStore {
         case .failure(let error) where error is CancellationError:
             break
         case .failure(let error):
+            if JarvisReadFailure.withdrawsValue(error) {
+                github.value = nil
+                github.receivedAt = nil
+            }
             github.failure = JarvisInsightsFailure(error)
             github.failedAt = completed
             github.throttledUntil = JarvisUsageReadPolicy.throttledUntil(after: error, now: completed)

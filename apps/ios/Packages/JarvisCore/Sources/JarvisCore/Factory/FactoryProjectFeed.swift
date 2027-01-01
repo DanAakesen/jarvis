@@ -50,6 +50,15 @@ public struct FactoryProjectFeed: Equatable, Sendable {
 
     public init() {}
 
+    /// Keep a temporary failure beside the usable parts of the page, but never retain data
+    /// the server has withdrawn. The read ticket still has to finish as usual.
+    public mutating func failedRead(_ error: any Error, boardOnly: Bool) {
+        guard JarvisReadFailure.withdrawsValue(error) else { return }
+        if !boardOnly { overview = nil }
+        board = nil
+        hasRead = false
+    }
+
     /// A new reason to read: the Factory opened or came to the front, Dan acted, or (`quiet`) GitHub changed. `board`
     /// asks for the board too, only while it is on screen.
     public mutating func require(since date: Date, board: Bool = false, quiet: Bool = false) {

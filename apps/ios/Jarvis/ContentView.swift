@@ -226,6 +226,7 @@ struct ContentView: View {
         })
         // Applied outside the `mailto:` handler, so the proof's links go straight to the system.
         .jarvisMessagesProof(openedURL: openedURL, session: sessionEpoch)
+        .jarvisMessageDraft(runtime: workspaceRuntime)
         .preferredColorScheme(themeColorScheme)
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !fixtureMode, let settingsClient else { return }
@@ -300,6 +301,10 @@ struct ContentView: View {
             }
         }
         .modifier(JarvisWriteReceiptRefresh(receipts: sessionDependencies.receipts, refresh: refreshShownPage))
+        .onReceive(NotificationCenter.default.publisher(for: .jarvisReminderAnswered)) { _ in
+            guard warmsUp else { return }
+            Task { await todayModel.refreshTasks(newerThan: Date()) }
+        }
         .onReceive(navigation.navigationRequested) { request in
             prepareNavigation(to: request.to, from: request.from)
         }
@@ -432,6 +437,9 @@ struct ContentView: View {
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
                         usageProviders = JarvisProviderUsageStore()
+                        notesSelectedTab = .notes
+                        proactiveSelectedTab = .log
+                        requestedHealthTab = nil
                         pendingNotePath = nil
                         mailLink = nil
                         sessionDependencies.mailStore?.reset()
@@ -444,6 +452,11 @@ struct ContentView: View {
                     }
                     guard !Task.isCancelled else { return }
                     workspaceRuntime.mapVoice = voiceModel
+                    let page = sessionDependencies.chatPage
+                    let epoch = sessionEpoch
+                    workspaceRuntime.onMessageDraftReceipt = { [weak page] in
+                        Task { await page?.existingModel(epoch: epoch)?.returnedFromCall() }
+                    }
 #if DEBUG && targetEnvironment(simulator)
                     if ContentView.launchArguments.contains("--screenshot-voice-panel") {
                         loadVoicePanelFixture()
@@ -612,7 +625,7 @@ struct ContentView: View {
     @ViewBuilder
     private func destinationContent(_ destination: JarvisDestination) -> some View {
         if destination == .workspaces {
-            WorkspacesView(runtime: workspaceRuntime)
+            WorkspacesView(runtime: workspaceRuntime, memory: sessionDependencies.pages(for: sessionEpoch).workspaces)
         } else if destination == .today {
             JarvisTodayScreen(
                 model: todayModel,
@@ -653,7 +666,8 @@ struct ContentView: View {
                 onOpenHealth: {
                     requestedHealthTab = $0
                     navigate(to: .health)
-                }
+                },
+                memory: sessionDependencies.pages(for: sessionEpoch).today
             )
         } else if destination == .calendar {
             JarvisCalendarPage(
@@ -695,7 +709,8 @@ struct ContentView: View {
                 onRetryConfiguration: { notesClient = Self.makeNotesClient(fixtureMode: fixtureMode) },
                 selectedTab: $notesSelectedTab,
                 quickAction: $quickAction,
-                openNotePath: $pendingNotePath
+                openNotePath: $pendingNotePath,
+                memory: sessionDependencies.pages(for: sessionEpoch).notes
             )
         } else if destination == .health {
             JarvisHealthArea(
@@ -714,7 +729,8 @@ struct ContentView: View {
                     navigate(to: .chat)
                 },
                 quickAction: $quickAction,
-                requestedTab: $requestedHealthTab
+                requestedTab: $requestedHealthTab,
+                memory: sessionDependencies.pages(for: sessionEpoch).health
             )
         } else if destination == .usage {
             JarvisUsageArea(
@@ -725,14 +741,16 @@ struct ContentView: View {
                 onRetryConfiguration: { remakeInsightsClients() },
                 onOpenProactiveSettings: { openProactiveSettings() },
                 fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
-                opensLiveCheck: usageOpensLiveCheck
+                opensLiveCheck: usageOpensLiveCheck,
+                memory: sessionDependencies.pages(for: sessionEpoch).usage
             )
         } else if destination == .status {
             JarvisStatusArea(
                 client: statusClient,
                 language: language,
                 onRetryConfiguration: { remakeInsightsClients() },
-                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
+                memory: sessionDependencies.pages(for: sessionEpoch).status
             )
         } else if destination == .proactive {
             JarvisProactiveArea(
@@ -758,7 +776,8 @@ struct ContentView: View {
                 },
                 selectedTab: $proactiveSelectedTab,
                 liveUpdates: !navigationFixtureMode,
-                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil
+                fixedNow: navigationFixtureMode ? JarvisInsightsFixtureTransport.now : nil,
+                memory: sessionDependencies.pages(for: sessionEpoch).proactive
             )
         } else if destination == .softwareFactory {
             JarvisFactoryArea(
@@ -841,9 +860,12 @@ struct ContentView: View {
         async let chatRead: Void = warmUpChat(chat, account: account)
         async let calendarRead: Void = warmUpCalendar(calendar, account: account)
         async let mailRead: Void = warmUpMail(mail, account: account)
-        _ = await (chatRead, calendarRead, mailRead)
+        // Once Chat is ready a slow mailbox or calendar need not hold up the remaining serial reads.
+        // Their opening evidence, cancellation and ownership stay with those models.
+        await chatRead
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
         await warmUpRest()
-        _ = await factoryRead
+        _ = await (calendarRead, mailRead, factoryRead)
         guard !Task.isCancelled else { return }
         sessionDependencies.warmedEpoch = epoch
     }
@@ -1148,10 +1170,8 @@ struct ContentView: View {
             openingProactiveItemID = nil
         }
         if previous == .notes && destination != .notes {
-            notesSelectedTab = .notes
             pendingNotePath = nil
         }
-        if previous == .proactive && destination != .proactive { proactiveSelectedTab = .log }
         if previous == .usage && destination != .usage { usageOpensLiveCheck = false }
         if previous == .health && destination != .health { requestedHealthTab = nil }
         if destination == .voice {
@@ -1369,6 +1389,26 @@ struct ContentView: View {
 
     @MainActor
     private final class SessionDependencies: ObservableObject {
+        @MainActor final class Pages {
+            let today = JarvisTodayScreen.Memory()
+            let proactive = JarvisProactiveArea.Memory()
+            let notes = JarvisNotesPageMemory()
+            let health = JarvisHealthPageMemory()
+            let workspaces = WorkspacesView.Memory()
+            let usage = JarvisUsageArea.Memory()
+            let status = JarvisStatusArea.Memory()
+        }
+
+        private var keptPages: (epoch: Int, pages: Pages)?
+        private var accessChanges: AnyCancellable?
+
+        func pages(for epoch: Int) -> Pages {
+            if let keptPages, keptPages.epoch == epoch { return keptPages.pages }
+            let pages = Pages()
+            keptPages = (epoch, pages)
+            return pages
+        }
+
         let chatClient: JarvisClient?
         let startupError: String?
         let settingsClient: JarvisSettingsClient?
@@ -1410,6 +1450,12 @@ struct ContentView: View {
             receipts = JarvisWriteReceipts(mailStore: mailStore)
             chatPage.receipts = receipts
             let publisher = objectWillChange
+            accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
+                .sink { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        if JarvisComposition.accountAccessSuspended { self?.keptPages = nil }
+                    }
+                }
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
             workspaceRuntime.onToolActivity = { [weak receipts = self.receipts] tool in receipts?.observe(tool) }
         }
@@ -1429,6 +1475,7 @@ struct ContentView: View {
 
         /// Drops what an earlier session kept.
         func releaseContent(otherThan epoch: Int) {
+            if keptPages?.epoch != epoch { keptPages = nil }
             receipts.reset()
             if chatPage.existingModel(epoch: epoch) == nil { chatPage.reset() }
             if calendar?.epoch != epoch { calendar = nil }

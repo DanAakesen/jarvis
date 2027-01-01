@@ -5,7 +5,7 @@ Portal capability, checked-in entitlement, successful signing and device accepta
 | Capability | Current evidence |
 | --- | --- |
 | Push and App Groups | iPhone and Watch targets use the relevant app groups and entitlements. The backend references protected APNs signing configuration; successful readiness or an upload does not prove an alert reached a phone or Watch. |
-| Time Sensitive Notifications | The iPhone target lacks `com.apple.developer.usernotifications.time-sensitive`. Add it with the reminder buttons and verify signing, notification permissions and Focus on device. The [server payload](integration-contract.md#reminder-buttons-and-focus) alone cannot establish delivery. |
+| Time Sensitive Notifications | The iPhone target requests `com.apple.developer.usernotifications.time-sensitive`. Verify the matching provisioning profile, notification permissions and Focus on device. The [server payload](integration-contract.md#reminder-buttons-and-focus) alone cannot establish delivery. |
 | HealthKit | iPhone syncs HealthKit. The Watch reads daily steps from local HealthKit when authorised and uses them to refresh its signed-in paired-phone snapshot. The step reader does not write to HealthKit. |
 | CarPlay Voice Based Conversation | iOS 26.4+. TestFlight signing verifies the entitlement in both the iPhone app and its provisioning profile. Car audio and template interactions are **not accepted on device**. |
 | Maps and Location | Native MapKit keeps its foreground precise-location flow, using When In Use permission or a supplied starting address. Proactive coarse movement updates are off by default and require an explicit in-app switch; the app never requests Always authorization. People can choose Always themselves in iPhone Location Settings to let iOS relaunch Jarvis for significant changes. Portal routing-app capability is separate. Directions from a nearby result is confirmed; nearest-business and departure estimates are **not accepted on device**. |
@@ -15,6 +15,16 @@ Portal capability, checked-in entitlement, successful signing and device accepta
 
 See the [checked-in target definitions](../../apps/ios/project.yml), [integration contract](integration-contract.md), and [current TestFlight checks](../../PLAN.md#next-steps-and-blockers). Never put team, signing-key or real device identifiers here.
 
+## Messages from Chat and Live
+
+The draft observes [scene capture](https://developer.apple.com/documentation/swiftui/protecting-sensitive-content-when-screen-sharing) and the existing Jarvis broadcast state. Sharing the screen with Jarvis closes the private review. Returning to a different account or call cannot continue an earlier edit.
+
+Use the signed-in, unlocked iPhone, with screen sharing off. A name searches contacts already shared with Jarvis. [ContactAccessButton](https://developer.apple.com/documentation/contactsui/contactaccessbutton) lets the owner share a matching contact. [CNContactPickerViewController](https://developer.apple.com/documentation/contactsui/cncontactpickerviewcontroller) offers a one-time number choice without address book permission. A supplied phone number needs no lookup.
+
+Review the recipient, number and text in Jarvis. Correct the preview, cancel, or approve it to open [MFMessageComposeViewController](https://developer.apple.com/documentation/messageui/mfmessagecomposeviewcontroller). The user can change both fields and decides Send or Cancel. The delegate can report cancellation, failure or submission to Messages. Delivery, the final edited content and conversation history are unavailable. A missing result remains unconfirmed.
+
+**Real iPhone check, pending.** Use only fictional contacts and Cancel. Ask in Live to draft a message to Alex about running ten minutes late. Check a unique match, duplicate names, multiple numbers and a denied lookup. Correct the name or number and dictate a new time. Say “send it”, verify the final version in Apple’s editor, edit there and cancel. Check one cancellation in the original conversation, then speak again on the same call. Repeat from typed Chat with a fictional number. Check spoken cancellation before approval, screen sharing, a lock, a changed call and a reconnect. A stale request must never reopen the editor.
+
 ## Shortcuts and Messages handoff
 
 What Apple publicly supports:
@@ -23,7 +33,9 @@ What Apple publicly supports:
 - [`sms:` links](https://developer.apple.com/library/archive/featuredarticles/iPhoneURLScheme_Reference/SMSLinks/SMSLinks.html) open Messages. They carry no message text and Messages reports nothing back.
 - Shortcuts 26 added Messages [Find Conversation and Find Message](https://support.apple.com/en-gu/125148). The proof does not use them, because they read real messages.
 
-The no-send proof ([design](../architecture.md#iphone-messages-handoff-proof)) is **not accepted on device**. It runs in the TestFlight build but no screen links to it. The call test needs a build that keeps a Live call running when you leave the app; without that the call ends and the result is "Unconfirmed".
+Dan verified that the [diagnostic link](../architecture.md#iphone-messages-handoff-proof) opens a blank SMS on his iPhone. This establishes only the blank handoff. The call round trip and chooser below are separate checks. No shortcut is required for the Chat or Live flow above.
+
+Apple documents [Send Message with Show When Run off](https://support.apple.com/en-us/101583). A shortcut completion callback alone cannot establish that Messages accepted the intended recipient and text. Jarvis does not automate Send. [Voice Control](https://support.apple.com/en-au/111778) can operate onscreen controls. Concurrent use with a Live microphone remains unverified.
 
 **Call round trip, no setup.** Close any open sheet and keep screen sharing off (the button is disabled while it is on), then:
 

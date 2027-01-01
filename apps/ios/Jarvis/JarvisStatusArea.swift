@@ -5,13 +5,37 @@ import SwiftUI
 /// Refresh in the bottom floating bar, passive freshness in the header, health strip, in-place
 /// open service and smoke cards with structured facts, and jump from Smoke checks to Services.
 struct JarvisStatusArea: View {
+    @MainActor final class Memory {
+        let scroll = JarvisPageScroll()
+        fileprivate var tab = Tab.services
+        var state = JarvisStatusViewState()
+        var serviceID: String?
+        var smokeID: String?
+    }
+
+    private let memory: Memory
+
+    init(
+        client: JarvisStatusClient?, language: JarvisAppLanguage,
+        onRetryConfiguration: @escaping () -> Void, fixedNow: Date? = nil, memory: Memory = Memory()
+    ) {
+        self.client = client
+        self.language = language
+        self.onRetryConfiguration = onRetryConfiguration
+        self.fixedNow = fixedNow
+        self.memory = memory
+        _tab = State(initialValue: memory.tab)
+        _state = State(initialValue: client == nil ? JarvisStatusViewState() : memory.state)
+        _expandedServiceID = State(initialValue: memory.serviceID)
+        _expandedSmokeID = State(initialValue: memory.smokeID)
+    }
     let client: JarvisStatusClient?
     let language: JarvisAppLanguage
     let onRetryConfiguration: () -> Void
     /// A fixed clock for fixtures; `nil` follows the real time and re-checks staleness every 30 seconds.
     var fixedNow: Date?
 
-    private enum Tab: String, CaseIterable, Identifiable {
+    fileprivate enum Tab: String, CaseIterable, Identifiable {
         case services
         case vaultMirror
         case smoke
@@ -28,6 +52,7 @@ struct JarvisStatusArea: View {
     @State private var expandedServiceID: String?
     @State private var expandedSmokeID: String?
     @State private var reloadToken = 0
+    @State private var handledRetry = 0
     @State private var activeRead: UUID?
     @State private var tick = Date()
 
@@ -101,6 +126,7 @@ struct JarvisStatusArea: View {
                     .jarvisPadding(.bottom, .large)
                 }
                 .accessibilityIdentifier("status.scroll")
+                .jarvisRememberScroll(memory.scroll, key: tab.rawValue, ready: state.snapshot != nil)
                 .refreshable {
                     await refresh(force: true)
                 }
@@ -111,7 +137,9 @@ struct JarvisStatusArea: View {
         )
         .task(id: scenePhase == .background ? nil : reloadToken) {
             guard scenePhase != .background else { return }
-            await refresh(force: reloadToken > 0)
+            let retry = reloadToken != handledRetry
+            handledRetry = reloadToken
+            await refresh(force: retry)
         }
         .task(id: scenePhase == .background) {
             guard scenePhase != .background else { return }
@@ -120,7 +148,13 @@ struct JarvisStatusArea: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { activeRead = nil }
         }
-        .onDisappear { activeRead = nil }
+        .onDisappear {
+            activeRead = nil
+            memory.tab = tab
+            memory.state = state
+            memory.serviceID = expandedServiceID
+            memory.smokeID = expandedSmokeID
+        }
     }
 
     // MARK: Header & floating bar

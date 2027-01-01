@@ -421,6 +421,7 @@ final class JarvisTodayModel: ObservableObject {
             case .refreshing:
                 break
             case .failed(let error, _):
+                if JarvisReadFailure.withdrawsValue(error) { taskData.value = nil }
                 taskData = Self.merged(taskData, Self.result(for: error))
             }
         }

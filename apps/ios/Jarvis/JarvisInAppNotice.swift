@@ -2,6 +2,99 @@ import JarvisCore
 import SwiftUI
 import UIKit
 
+extension Notification.Name {
+    static let jarvisReminderAnswered = Notification.Name("JarvisReminderAnswered")
+}
+
+/// Owned by the unlock gate. The tap is consumed once, even if the shell is recreated.
+@MainActor @Observable
+final class JarvisNotificationResponses {
+    struct Receipt: Identifiable {
+        let id = UUID()
+        let text: String
+        let retry: (() -> Void)?
+        var transient = false
+        var openTasks = false
+    }
+
+    private(set) var receipt: Receipt?
+    private var running: [String: Task<Void, Never>] = [:]
+    private var latestID: String?
+    private var awaitingReminder = Set<String>()
+    // Nothing identifying the item, owner or requested action crosses a lost session.
+    private var lostResult = false
+
+    func sessionExpired() {
+        if !awaitingReminder.isEmpty { lostResult = true }
+    }
+
+    func restoreAfterSignIn() {
+        guard lostResult else { return }
+        lostResult = false
+        receipt = Receipt(text: "Couldn’t confirm the reminder change. Check Tasks.", retry: nil, openTasks: true)
+    }
+
+    func reset(signingOut: Bool = false) {
+        if signingOut { lostResult = false }
+        awaitingReminder.removeAll()
+        for task in running.values { task.cancel() }
+        running.removeAll()
+        latestID = nil
+        receipt = nil
+    }
+
+    func dismiss(_ id: UUID) {
+        guard receipt?.id == id else { return }
+        latestID = nil
+        receipt = nil
+    }
+
+    func answer(_ action: JarvisReminderAction, client: JarvisClient?) {
+        guard let client, !JarvisComposition.accountAccessSuspended else { return }
+        let key = action.id.lowercased()
+        guard running[key] == nil else { return }
+        latestID = key
+        awaitingReminder.insert(key)
+        receipt = Receipt(text: "Updating reminder…", retry: nil)
+        running[key] = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            let result: JarvisReminderOutcome
+            var retryable = false
+            do {
+                result = try await JarvisApprovalsClient(client: client).answerReminder(action)
+                retryable = result.canRetry
+            } catch {
+                result = .unverified
+                switch error as? JarvisClientError {
+                case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(502...504): retryable = true
+                case .signInRequired where !Task.isCancelled: lostResult = true
+                default: break
+                }
+            }
+            guard !Task.isCancelled else { return }
+            awaitingReminder.remove(key)
+            running[key] = nil
+            if latestID == key {
+                let retry: (() -> Void)? = retryable ? { [weak self] in
+                    self?.answer(action, client: client)
+                } : nil
+                let transient: Bool = switch result {
+                case .moved, .done, .alreadyDone: true
+                default: false
+                }
+                receipt = Receipt(text: result.message, retry: retry, transient: transient,
+                                  openTasks: !retryable && result.shouldOpenTasks)
+            }
+            // A timeout may still have committed, and a second device may have answered first.
+            await JarvisAppCache.invalidateAll(.proactive)
+            guard !Task.isCancelled else { return }
+            await JarvisAppCache.invalidateAll(.tasks)
+            guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+            NotificationCenter.default.post(name: .jarvisReminderAnswered, object: nil)
+        }
+    }
+}
+
 /// How far page panels and the call dock reach above the navigation, so a notice is drawn above them, not over them.
 @MainActor @Observable
 final class JarvisBottomStack {

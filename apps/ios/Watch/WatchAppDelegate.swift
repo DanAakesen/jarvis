@@ -23,8 +23,16 @@ final class WatchAppDelegate: NSObject, WKApplicationDelegate, UNUserNotificatio
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let content = response.notification.request.content
+        let tap = JarvisReminderAction(category: content.categoryIdentifier,
+                                       identifier: response.actionIdentifier, userInfo: content.userInfo)
+        let receivedAt = Date()
         Task { @MainActor in
             defer { completionHandler() }
+            if let tap {
+                WatchConnection.shared.receiveReminder(tap, receivedAt: receivedAt)
+                return
+            }
             guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
                   response.notification.request.content.categoryIdentifier == "jarvis.reply",
                   let target = JarvisReplyNotificationTarget(
