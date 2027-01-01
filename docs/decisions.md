@@ -23,6 +23,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Record Factory Overview at each release ([#3014](https://github.com/DanAakesen/jarvis/pull/3014))
+
+Releases uses the groups shown in Overview. Record completed attempts with their webhook. Store only an Overview observation started after that point, within 20 minutes and before another release. Otherwise mark the observation as missing. Keep movements separate from release contents. Compare against the last proven delivery to the same target. Recompute on late evidence. Unreadable or unconfirmed evidence makes the comparison partial and the count unknown. A known application job is required for Live. An upload alone cannot prove Apple availability.
+
+History belongs to the repository it was recorded against. Changing the repository starts a fresh visible history and preserves the previous records. Release history writers across projects share one SQL application lock. The transaction retries with the same delivery ID on contention. Record Overview observations separately from enrichment, require complete GitHub evidence and preserve proven delivery.
+
+[Deploy 1344](https://github.com/DanAakesen/jarvis/actions/runs/53076887485) passed readiness. Local SQL stress tests recorded all 450 simulated release events with snapshot reads enabled and all 450 with them disabled. Other webhook types could still fail during contention. Real delivery and device acceptance remain open.
+
 ### 2027-01-01 · Show the complete forecast and reopen the saved version ([#3013](https://github.com/DanAakesen/jarvis/pull/3013))
 
 PI chooses when to show a forecast. Chat renders native chart data. Voice can use workspace_command with the current owner turn’s weather result. Resolve the reference into a versioned interactive document with one time axis, localized summary and accessible data. Keep real zeroes separate from gaps. Preserve the existing wire format for installed clients and reopen the saved version during follow-ups. No change to model settings, global schema validation or the PI read budget.
