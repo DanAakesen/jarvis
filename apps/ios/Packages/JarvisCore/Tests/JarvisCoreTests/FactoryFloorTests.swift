@@ -132,6 +132,47 @@ final class FactoryFloorTests: XCTestCase {
         XCTAssertFalse(gone.wasReset)
     }
 
+    func testReleaseListOpensForOldNewAndUnfamiliarServiceAnswers() throws {
+        func sha(_ letter: String) -> String { String(repeating: letter, count: 40) }
+        // What the service sent before the evidence fields: the version is the commit and most stay "building".
+        func old(_ id: String, _ letter: String, _ status: String) -> String {
+            #"{"id":"\#(id)","version":"\#(sha(letter))","sha":"\#(sha(letter))","status":"\#(status)","createdAt":"2026-12-27T00:29:00Z","releasedAt":null}"#
+        }
+        func fresh(_ id: String, _ letter: String, _ evidence: String) -> String {
+            old(id, letter, "building").dropLast() + "," + evidence + "}"
+        }
+        let releases = [
+            old("1", "a", "building"), old("2", "b", "building"), old("3", "c", "released"),
+            old("4", "d", "failed"), old("5", "e", "deploying"),
+            fresh("6", "f", #""title":"Keep the composer visible","state":"current","detail":"Deploy succeeded","deliveredAt":"2026-12-27T01:00:00Z""#),
+            fresh("7", "1", #""title":null,"state":"rolled_back","detail":"Rolled back","deliveredAt":null"#),
+        ]
+        func run(_ release: String, _ workflow: String) -> String {
+            #"{"id":"9\#(release)","workflow":"\#(workflow)","trigger":"push","headSha":"x","status":"completed","conclusion":"success","completedAt":"2026-12-27T00:40:00Z","releaseId":"\#(release)"}"#
+        }
+        let json = #"""
+        {"project":{"id":"1","name":"Example","repo":"example/example","defaultBranch":"main"},
+        "releases":[\#(releases.joined(separator: ","))],"pullRequests":[],
+        "workflowRuns":[\#(run("1", "CI")),\#(run("2", "Deploy"))],
+        "deployments":[{"id":"61","releaseId":"3","environment":"ios-testflight","status":"success","at":"2026-12-27T00:40:00Z"}],
+        "graph":{"fetchedAt":"2026-12-27T02:00:00Z","truncated":false,"commits":[{"sha":"\#(sha("a"))",
+        "message":"Return to Chat after editing (#2864)\n\nBody","author":"a","committedAt":"2026-12-27T00:29:00Z","parents":[]}]}}
+        """#
+        let view = try JSONDecoder().decode(FactoryReleaseView.self, from: Data(json.utf8))
+        let states = view.releases.map { JarvisFactoryPresentation.releaseState($0, in: view) }
+        let names = view.releases.map { JarvisFactoryPresentation.releaseName($0, in: view, language: .en) }
+
+        XCTAssertEqual(states, [.unconfirmed, .released, .unconfirmed, .failed, .unconfirmed, .current, .unconfirmed])
+        XCTAssertEqual(names[0], "Return to Chat after editing (#2864)")
+        XCTAssertTrue(names[1].hasPrefix("Change from "), names[1])
+        XCTAssertEqual(names[5], "Keep the composer visible")
+        for (release, name) in zip(view.releases, names) { XCTAssertFalse(name.contains(release.sha.prefix(7)), name) }
+        XCTAssertTrue(JarvisFactoryPresentation.releaseMatches(view.releases[0], in: view, query: "editing"))
+        XCTAssertTrue(JarvisFactoryPresentation.releaseMatches(view.releases[1], in: view, query: "bbbbbbb"))
+        let cached = try JSONDecoder().decode(FactoryReleaseView.self, from: JSONEncoder().encode(view))
+        XCTAssertEqual(cached, view)
+    }
+
     func testNavigationTargetKeepsOldLinksAndAddsTheNewTabs() {
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "releases").segment, .releases)
         XCTAssertEqual(FactoryNavigationTarget(legacySegment: "tasks").segment, .tasks)

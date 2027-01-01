@@ -20,15 +20,14 @@ struct FactoryReleasesView: View {
     @Environment(\.openURL) private var openURL
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var copy: JarvisFactoryCopy { JarvisFactoryCopy(language: language) }
     private var query: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var releases: [FactoryRelease] {
         guard !query.isEmpty else { return releaseView.releases }
-        return releaseView.releases.filter {
-            $0.version.localizedCaseInsensitiveContains(query) || $0.sha.localizedCaseInsensitiveContains(query)
-        }
+        return releaseView.releases.filter { JarvisFactoryPresentation.releaseMatches($0, in: releaseView, query: query) }
     }
 
     private var commits: [FactoryCommit] {
@@ -136,29 +135,42 @@ struct FactoryReleasesView: View {
         .accessibilityIdentifier("factory.release.\(release.id)")
     }
 
-    private func statusKind(_ status: FactoryReleaseStatus) -> JarvisStatusKind {
-        switch status {
-        case .building, .deploying: .running
-        case .released: .positive
+    private func statusKind(_ state: FactoryReleaseState) -> JarvisStatusKind {
+        switch state {
+        case .current, .released: .positive
+        case .deploying: .running
         case .failed: .critical
+        case .unconfirmed: .caution
+        case .superseded, .cancelled, .merged: .neutral
         }
     }
 
     private func releaseRow(_ release: FactoryRelease) -> some View {
         let palette = design.palette
-        return HStack(alignment: .firstTextBaseline, spacing: theme.spacing.small) {
+        let state = JarvisFactoryPresentation.releaseState(release, in: releaseView)
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: theme.spacing.xxSmall))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: theme.spacing.small))
+        return layout {
             VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
-                Text(release.version)
+                Text(JarvisFactoryPresentation.releaseName(release, in: releaseView, language: language))
                     .font(JarvisFont.font(size: 14, weight: .semibold))
                     .foregroundStyle(palette.ink)
-                    .lineLimit(1)
-                Text("\(String(release.sha.prefix(7))) · \(JarvisFactoryLocalization.formattedDate(release.releasedAt ?? release.createdAt, language: language))")
+                    .fixedSize(horizontal: false, vertical: true)
+                if JarvisFactoryPresentation.releaseTitle(release, in: releaseView) != nil {
+                    Text(JarvisFactoryLocalization.formattedDateTime(
+                        release.deliveredAt ?? release.createdAt, language: language
+                    ))
                     .font(JarvisFont.font(size: 12, mono: true))
                     .foregroundStyle(palette.inkFaint)
-                    .lineLimit(1)
+                }
             }
-            Spacer(minLength: theme.spacing.small)
-            JarvisStatusMark(kind: statusKind(release.status), title: copy.releaseStatus(release.status))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            JarvisStatusMark(
+                kind: statusKind(state),
+                title: copy.text(JarvisFactoryPresentation.releaseStateKey(state))
+            )
+            .fixedSize()
         }
     }
 
@@ -167,13 +179,17 @@ struct FactoryReleasesView: View {
         let deployments = releaseView.deployments.filter { $0.releaseId == release.id }
         let linked = JarvisFactoryPresentation.linkedTaskIDs(for: release, in: releaseView)
         let url = commitURL(release.sha)
+        let message = releaseView.graph?.commits
+            .first { $0.sha.caseInsensitiveCompare(release.sha) == .orderedSame }?.message
+        let state = JarvisFactoryPresentation.releaseState(release, in: releaseView)
+        let reason = release.detail ?? (state == .unconfirmed ? copy.text(.releaseNoResult) : nil)
         var facts: [(label: String, value: String)] = [
             (label: copy.text(.created), value: JarvisFactoryLocalization.formattedDate(release.createdAt, language: language)),
         ]
-        if let releasedAt = release.releasedAt {
+        if let deliveredAt = release.deliveredAt ?? (state == .released ? release.releasedAt : nil) {
             facts.append((
                 label: copy.text(.released),
-                value: JarvisFactoryLocalization.formattedDate(releasedAt, language: language)
+                value: JarvisFactoryLocalization.formattedDate(deliveredAt, language: language)
             ))
         }
         return FactoryExpandedCard(
@@ -183,6 +199,12 @@ struct FactoryReleasesView: View {
             onClose: { expandedReleaseID = nil }
         ) {
             VStack(alignment: .leading, spacing: theme.spacing.medium) {
+                if let reason {
+                    Text(reason)
+                        .font(JarvisFont.font(size: 13))
+                        .foregroundStyle(design.palette.inkMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 FactoryFacts(items: facts)
                 section(copy.text(.deployments), count: deployments.count, empty: copy.text(.noDeployments)) {
                     ForEach(deployments) { deployment in
@@ -197,15 +219,19 @@ struct FactoryReleasesView: View {
                 section(copy.text(.workflowRuns), count: runs.count, empty: copy.text(.noWorkflowRuns)) {
                     ForEach(runs) { run in runLine(run) }
                 }
-                if !commits.isEmpty || releaseView.graph?.truncated == true {
-                    section("Recent commits in the project", count: commits.count, empty: copy.text(.noCommits)) {
-                        ForEach(commits.prefix(5)) { commit in commitLine(commit) }
-                        if releaseView.graph?.truncated == true {
-                            Text(copy.text(.historyTruncated))
-                                .font(JarvisFont.font(size: 12))
-                                .foregroundStyle(design.palette.inkFaint)
-                        }
+                VStack(alignment: .leading, spacing: theme.spacing.xxSmall) {
+                    FactorySectionTitle(title: copy.text(.builtFrom))
+                    if let message {
+                        Text(message.prefix { $0 != "\n" })
+                            .font(JarvisFont.font(size: 14))
+                            .foregroundStyle(design.palette.ink)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    Text(release.sha)
+                        .font(JarvisFont.font(size: 12, mono: true))
+                        .foregroundStyle(design.palette.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
                 HStack(spacing: theme.spacing.small) {
                     ForEach(linked, id: \.self) { taskID in
@@ -366,6 +392,7 @@ struct FactoryReleasesView: View {
 
     private func runState(_ run: FactoryWorkflowRun) -> (kind: JarvisStatusKind, title: String) {
         if run.status == "completed", run.conclusion == "success" { return (.positive, copy.text(.success)) }
+        if run.status == "completed", run.conclusion == "cancelled" { return (.neutral, copy.text(.cancelled)) }
         if run.status == "completed" { return (.critical, copy.text(.failure)) }
         if run.status == "queued" || run.status == "waiting" { return (.neutral, copy.text(.queued)) }
         if run.status == "in_progress" { return (.running, copy.text(.running)) }
