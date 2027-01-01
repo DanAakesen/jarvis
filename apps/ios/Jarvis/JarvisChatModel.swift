@@ -296,6 +296,7 @@ final class JarvisChatModel: ObservableObject {
     private var thinkingPhrase = ""
     @Published var isCancelling = false
     @Published var resolvingConfirmationDecisions = [String: ConfirmationDecision]()
+    @Published private(set) var answeringNotifications = Set<String>()
     /// Blocks whose data table is open. Held here, not in the block view, so it survives the list recycling the
     /// view when it scrolls away and the reply being replaced by its stored copy.
     @Published var expandedBlockDataIDs = Set<String>()
@@ -2914,7 +2915,7 @@ final class JarvisChatModel: ObservableObject {
         )
         guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended, activityRefreshID == requestID else { return }
         await JarvisApprovalNotificationCoordinator.shared.synchronize(
-            nowFeed?.confirmations ?? [], language: appLanguage
+            nowFeed?.confirmations ?? [], language: appLanguage, questions: nowFeed.map { $0.questions ?? [] }
         )
         guard !Task.isCancelled, isSessionValid, !lifecycle.isObservationSuspended, activityRefreshID == requestID else { return }
         consumeLockScreenApprovalResult()
@@ -3504,9 +3505,43 @@ final class JarvisChatModel: ObservableObject {
         }
     }
 
+    func respond(_ action: JarvisNotificationAction) async {
+        guard !fixtureMode, let nowClient, isSessionValid, !JarvisComposition.accountAccessSuspended else { return }
+        let id: String
+        switch action {
+        case .change(let proposal, _):
+            guard resolvingConfirmationDecisions[proposal] == nil,
+                  nowFeed?.confirmations.contains(where: { $0.id == proposal && $0.canChange == true }) == true else { return }
+            id = proposal
+        case .answer(let question, _, _): id = question.rawValue
+        case .undo: return
+        }
+        guard answeringNotifications.insert(id).inserted else { return }
+        defer { answeringNotifications.remove(id) }
+        activityMessage = nil
+        do {
+            let result = try await nowClient.respond(to: action) { [weak self] in
+                guard await self?.hasValidSession == true else { throw CancellationError() }
+            }
+            guard isSessionValid, !Task.isCancelled else { return }
+            activityMessage = result.message
+            if result == .correctionSent {
+                locallyResolvedConfirmationIDs.insert(id)
+                await JarvisApprovalNotificationCoordinator.shared.dismissNotification(confirmationID: id)
+            }
+        } catch {
+            guard isSessionValid, !Task.isCancelled else { return }
+            activityMessage = JarvisNotificationResult.unverified.message
+        }
+        await JarvisAppCache.invalidate(.notifications)
+        await refreshActivity()
+        // Both answers and corrections are saved on the original turn. Reconcile without replacing the draft.
+        _ = await refreshHistory(.liveUpdate)
+    }
+
     func resolve(_ confirmation: PendingConfirmation, decision: ConfirmationDecision) async {
         guard !fixtureMode, let nowClient,
-              resolvingConfirmationDecisions[confirmation.id] == nil else { return }
+              !isResolving(confirmation) else { return }
         resolvingConfirmationDecisions[confirmation.id] = decision
         activityMessage = nil
         defer { resolvingConfirmationDecisions.removeValue(forKey: confirmation.id) }
@@ -3547,7 +3582,7 @@ final class JarvisChatModel: ObservableObject {
     }
 
     func isResolving(_ confirmation: PendingConfirmation) -> Bool {
-        resolvingConfirmationDecisions[confirmation.id] != nil
+        resolvingConfirmationDecisions[confirmation.id] != nil || answeringNotifications.contains(confirmation.id)
     }
 
     private func consumeLockScreenApprovalResult() {

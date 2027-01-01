@@ -41,6 +41,8 @@ public enum JarvisReminderOutcome: Equatable, Codable, Sendable {
     case done, alreadyDone, stopped, moved(Date), alreadyMoved(Date), gone, changed, tooLate, busy, unavailable, unverified
 
     public var canRetry: Bool { self == .busy || self == .unavailable }
+    /// False when this answer does not say whether an earlier request landed.
+    public var isSettled: Bool { !canRetry && self != .unverified }
     public var shouldOpenTasks: Bool {
         switch self {
         case .alreadyMoved, .stopped, .gone, .changed, .tooLate, .unverified: true
@@ -92,7 +94,7 @@ public enum JarvisReminderOutcome: Equatable, Codable, Sendable {
         case .changed: "This task or reminder changed. Check Tasks."
         case .tooLate: "That time is too late for this reminder. Check Tasks."
         case .busy: "Jarvis is still checking this reminder. Try again shortly."
-        case .unavailable: "Couldn’t confirm the change. Retry checks the same reminder."
+        case .unavailable: "Couldn’t confirm the reminder change. Check Tasks."
         case .unverified: "Couldn’t confirm the change. Check Tasks."
         }
     }

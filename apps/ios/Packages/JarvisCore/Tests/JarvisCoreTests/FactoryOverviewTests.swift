@@ -760,24 +760,81 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
-    func testARefusedReadTakesTheHomeCountsAndNoRunningReadBringsThemBack() async throws {
-        let load = try await readDelivery(mixedOverview())
+    func testARefusalMetByThePageDropsTheShownCopyAndItsRunningReadUntilACompleteRecheck() async throws {
+        let current = try await readDelivery(mixedOverview())
+        let partial = JarvisDeliveryLoad(data: current.data, failure: JarvisClientError.networkFailure)
         var state = FactoryDeliveryHomeState()
-        state.finish(state.begin(), .success(load))
-        state.finish(state.begin(), .failure(JarvisClientError.signInRequired))
-        XCTAssertNotNil(state.data, "A lapsed sign-in keeps them")
-        state.finish(state.begin(), .failure(JarvisClientError.notOwner))
+        // The copy on the phone is up while its read runs, and the Factory page is refused meanwhile.
+        let running = state.begin(opening: true)
+        state.showCached(current, for: running)
+        XCTAssertEqual(state.data?.needsDan, 1)
+        state.refuse()
         XCTAssertNil(state.data)
         XCTAssertTrue(state.isAvailable, "Said as not loaded, never as nothing to do")
-
-        // The Factory page meets the refusal while a Home read is still running.
-        state.finish(state.begin(), .success(load))
-        let running = state.begin()
-        state.withdraw()
-        state.finish(running, .success(load))
+        XCTAssertFalse(state.isUpdating)
+        state.finish(running, .success(current))
+        XCTAssertNil(state.data, "The late read brings nothing back")
+        state.finish(state.begin(), .success(partial))
         XCTAssertNil(state.data)
-        state.finish(state.begin(), .success(load))
+        state.finish(state.begin(), .success(current))
         XCTAssertEqual(state.data?.needsDan, 1)
+        XCTAssertFalse(state.requiresRevalidation)
+
+        // The card's own refusal, answering behind the copy it just showed.
+        let returning = state.begin(opening: true)
+        state.showCached(current, for: returning)
+        state.finish(returning, .failure(JarvisClientError.notOwner))
+        XCTAssertNil(state.data)
+        XCTAssertTrue(state.requiresRevalidation)
+    }
+
+    func testHomeDeliveryWithdrawsRefusedCountsUntilACompleteRecheck() async throws {
+        let current = try await readDelivery(mixedOverview())
+        let partial = JarvisDeliveryLoad(data: current.data, failure: JarvisClientError.networkFailure)
+        for error in [JarvisClientError.signInRequired, .notOwner, .httpStatus(403), .httpStatus(404), .httpStatus(410)] {
+            var state = FactoryDeliveryHomeState()
+            let first = state.begin()
+            state.finish(first, .success(current))
+            state.finish(state.begin(), .failure(JarvisClientError.networkFailure))
+            XCTAssertEqual(state.data?.needsDan, 1)
+            XCTAssertTrue(state.isLastAvailable)
+            state.finish(state.begin(), .failure(error))
+            XCTAssertTrue(state.couldNotLoad)
+            XCTAssertFalse(state.isLastAvailable)
+            XCTAssertNil(state.data)
+            state.finish(first, .success(current))
+            let returning = state.begin(opening: true)
+            state.showCached(current, for: returning)
+            XCTAssertNil(state.data)
+            state.finish(returning, .success(partial))
+            XCTAssertTrue(state.requiresRevalidation)
+            XCTAssertNil(state.data)
+            state.finish(state.begin(), .success(current))
+            XCTAssertFalse(state.requiresRevalidation)
+            XCTAssertEqual(state.data?.needsDan, 1)
+            state.finish(state.begin(), .success(JarvisDeliveryLoad(data: current.data, failure: error)))
+            XCTAssertNil(state.data)
+        }
+    }
+
+    func testDeliveryDoesNotMaskOneWithdrawnProjectWithAnotherOfflineProject() async throws {
+        let list = [project("1"), project("2")]
+        let old = try mixedOverview()
+        do {
+            _ = try await FactoryDeliveryReader.load(
+                now: checkedAt,
+                projects: { JarvisResolved(value: list, error: nil) },
+                overview: { id in
+                    if id == "1" { return JarvisResolved(value: nil, error: JarvisClientError.networkFailure) }
+                    try? await Task.sleep(for: .milliseconds(20))
+                    return JarvisResolved(value: old, error: JarvisClientError.httpStatus(410))
+                },
+                board: { _ in XCTFail("No board for a withdrawn project"); return JarvisResolved(value: nil, error: nil) }
+            )
+            XCTFail("A withdrawn contribution must withdraw the total")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .httpStatus(410))
+        }
     }
 
     func testHomeDeliveryDropsOlderReadsAndEverythingOnAnAccountChange() async throws {

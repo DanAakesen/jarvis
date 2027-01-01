@@ -17,12 +17,38 @@ private struct MessageDraftPresenter: ViewModifier {
     func body(content: Content) -> some View {
         let draft = runtime.messageHandoff.presented
         content
-            .sheet(item: Binding(get: { draft }, set: { newValue in
+            .sheet(item: Binding(get: {
+                // A new draft waits for the previous sheet's dismissal and frame barrier release.
+                mountedID == nil || mountedID == draft?.id ? draft : nil
+            }, set: { newValue in
+                guard mountedID == nil || mountedID == draft?.id else { return }
                 guard newValue == nil, let current = runtime.messageHandoff.presented, current.id == draft?.id else { return }
                 runtime.finishMessageDraft(current, current.composing ? .unknown : .cancelled)
-            })) { original in
-                MessageDraftSheet(runtime: runtime, id: original.id)
-                    .onAppear { mountedID = original.id }
+            }), onDismiss: {
+                if let mountedID { VoiceScreenShareBridge.privateReview?.end(id: mountedID) }
+                mountedID = nil
+            }) { original in
+                Group {
+                    if mountedID == original.id {
+                        MessageDraftSheet(runtime: runtime, id: original.id)
+                    } else {
+                        JarvisScreenBackground()
+                            .onAppear {
+                                guard runtime.messageHandoff.presented?.id == original.id else { return }
+                                guard VoiceScreenShareBridge().runningOwner == nil else {
+                                    runtime.finishMessageDraft(original, .unavailable)
+                                    return
+                                }
+                                // Withhold frames before rendering anything, including the picker and Apple editor.
+                                do {
+                                    try VoiceScreenShareBridge.privateReview?.begin(id: original.id)
+                                    mountedID = original.id
+                                } catch {
+                                    runtime.finishMessageDraft(original, .unavailable)
+                                }
+                            }
+                    }
+                }
             }
             .task(id: draft?.id) {
                 guard let draft else { return }
@@ -38,7 +64,6 @@ private struct MessageDraftSheet: View {
     @ObservedObject var runtime: WorkspaceRuntime
     let id: String
     @Environment(\.jarvisBackgroundPaused) private var covered
-    @Environment(\.isSceneCaptured) private var captured
     @Environment(\.scenePhase) private var phase
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
@@ -46,6 +71,7 @@ private struct MessageDraftSheet: View {
     @State private var searching = false
     @State private var grant: Grant?
     @State private var result: Draft.Outcome?
+    @State private var editorVisible = false
 
     private struct Grant: Equatable {
         let searchID: UUID
@@ -59,7 +85,9 @@ private struct MessageDraftSheet: View {
 
     private var invalid: Bool {
         guard let draft else { return true }
-        return draft.call != LiveVoiceCall.shared.messagesCall || LiveVoiceCall.shared.isSharingScreen ||
+        let live = LiveVoiceCall.shared
+        return !draft.matchesCall(live.messagesCall, editorVisible: editorVisible && live.liveStartNumber == nil) ||
+            live.isSharingScreen ||
             VoiceScreenModel.shared.isScreenSharing || JarvisComposition.accountAccessSuspended ||
             (!draft.composing && runtime.connectionStatus != .connected)
     }
@@ -102,18 +130,7 @@ private struct MessageDraftSheet: View {
         .onChange(of: phase) { _, value in
             if value == .background { close() }
         }
-        // A Chat or Control Center broadcast can start after presentation. Ordinary system mirroring has no Jarvis marker.
-        .task(id: captured) {
-            guard captured else { return }
-            let bridge = VoiceScreenShareBridge()
-            while !Task.isCancelled {
-                if await bridge.readHeartbeat().isSharing {
-                    if !Task.isCancelled { close() }
-                    return
-                }
-                do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            }
-        }
+        .task { await observeBroadcast() }
         .onChange(of: draft?.searchID) { _, _ in
             choices = []
         }
@@ -142,6 +159,7 @@ private struct MessageDraftSheet: View {
                 runtime.changeMessageDraft(current, choice.map(Draft.Change.choose) ?? .pick(false))
             }
             .messagePrivacy(obscured)
+            .task { await observeBroadcast() }
         }
         .fullScreenCover(isPresented: Binding(
             get: { draft?.composing == true && result == nil },
@@ -155,6 +173,8 @@ private struct MessageDraftSheet: View {
                 }
                 .interactiveDismissDisabled()
                 .messagePrivacy(obscured)
+                .onAppear { editorVisible = true }
+                .task { await observeBroadcast() }
             }
         }
     }
@@ -163,6 +183,19 @@ private struct MessageDraftSheet: View {
         let id: UUID?
         let grant: Grant?
         let obscured: Bool
+    }
+
+    // A full-screen cover can suspend the presenting view's task. Watch from the visible surface too.
+    // An unrelated recording or mirror has no Jarvis broadcast marker.
+    private func observeBroadcast() async {
+        let bridge = VoiceScreenShareBridge()
+        while !Task.isCancelled {
+            if await bridge.hasRunningBroadcast() {
+                if !Task.isCancelled { close() }
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+        }
     }
 
     private func close() {

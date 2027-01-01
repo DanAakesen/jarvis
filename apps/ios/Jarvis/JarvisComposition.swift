@@ -42,6 +42,7 @@ enum JarvisComposition {
 
     static func makeClient(
         accessTokenProvider: any AccessTokenProvider,
+        sessionOwnerID: (@MainActor @Sendable () -> String?)? = nil,
         bundle: Bundle = .main,
         session: URLSession = .shared,
         requestTimeout: Duration = .seconds(30),
@@ -54,7 +55,7 @@ enum JarvisComposition {
                 retryPolicy: retryPolicy
             ),
             transport: URLSessionTransport(session: session),
-            tokenStore: try KeychainTokenStore(),
+            tokenStore: try KeychainTokenStore(sessionOwnerID: sessionOwnerID),
             accessTokenProvider: accessTokenProvider
         )
     }

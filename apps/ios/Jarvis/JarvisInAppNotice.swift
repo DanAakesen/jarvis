@@ -6,92 +6,186 @@ extension Notification.Name {
     static let jarvisReminderAnswered = Notification.Name("JarvisReminderAnswered")
 }
 
-/// Owned by the unlock gate. The tap is consumed once, even if the shell is recreated.
+/// Owned by the unlock gate. Results outlive the shell and keep their own retry or preview until dismissed.
 @MainActor @Observable
 final class JarvisNotificationResponses {
-    struct Receipt: Identifiable {
-        let id = UUID()
-        let text: String
-        let retry: (() -> Void)?
-        var transient = false
-        var openTasks = false
+    typealias Receipt = JarvisNotificationResults.Receipt
+    private struct Pending {
+        let tap: JarvisNotificationTap
+        var progress: Receipt?
+        let task: Task<Void, Never>
+        var sent = false
     }
 
-    private(set) var receipt: Receipt?
-    private var running: [String: Task<Void, Never>] = [:]
-    private var latestID: String?
-    private var awaitingReminder = Set<String>()
-    // Nothing identifying the item, owner or requested action crosses a lost session.
-    private var lostResult = false
+    private var running: [String: Pending] = [:]
+    private var results = JarvisNotificationResults()
+    var receipt: Receipt? { results.first ?? running.values.lazy.compactMap(\.progress).first }
+    private var unlocked = false
 
-    func sessionExpired() {
-        if !awaitingReminder.isEmpty { lostResult = true }
+    // Only counts of uncertain results survive a lost session. No target, owner, text or replay crosses sign-in.
+    private static let reminderKey = "jarvis.notification.unconfirmedReminder"
+    private static let responseKey = "jarvis.notification.unconfirmedAction"
+
+    private func uncertain(_ tap: JarvisNotificationTap) {
+        let key = if case .reminder = tap.item { Self.reminderKey } else { Self.responseKey }
+        let defaults = UserDefaults.standard
+        defaults.set(defaults.integer(forKey: key) + 1, forKey: key)
     }
 
-    func restoreAfterSignIn() {
-        guard lostResult else { return }
-        lostResult = false
-        receipt = Receipt(text: "Couldn’t confirm the reminder change. Check Tasks.", retry: nil, openTasks: true)
+    func accessChanged(_ access: JarvisLinkAccess, signingOut: Bool) {
+        unlocked = access == .open
+        if access == .signedOut {
+            reset(signingOut: signingOut)
+        } else if unlocked {
+            let defaults = UserDefaults.standard
+            for key in [Self.reminderKey, Self.responseKey] {
+                for _ in 0..<max(0, defaults.integer(forKey: key)) {
+                    let task = key == Self.reminderKey
+                    results.append(Receipt(task ? "Couldn’t confirm the reminder change. Check Tasks." :
+                                            JarvisNotificationResult.unverified.message, openTasks: task))
+                }
+                defaults.removeObject(forKey: key)
+            }
+        }
     }
 
     func reset(signingOut: Bool = false) {
-        if signingOut { lostResult = false }
-        awaitingReminder.removeAll()
-        for task in running.values { task.cancel() }
+        unlocked = false
+        if signingOut {
+            UserDefaults.standard.removeObject(forKey: Self.reminderKey)
+            UserDefaults.standard.removeObject(forKey: Self.responseKey)
+        } else {
+            // Running actions and unread results that may have landed. Each is in only one of the two.
+            for tap in running.values.map(\.tap) + results.unconfirmed { uncertain(tap) }
+        }
+        for pending in running.values { pending.task.cancel() }
         running.removeAll()
-        latestID = nil
-        receipt = nil
+        results = JarvisNotificationResults()
+    }
+
+    func abandon() {
+        // A later unlock cannot resume a write still waiting for the token, or accept an old Delete button.
+        for (key, pending) in running where !pending.sent {
+            pending.task.cancel()
+            running[key] = nil
+            dropped(pending.tap)
+        }
+        results.cancelPreviews()
+    }
+
+    func dropped(_ tap: JarvisNotificationTap) {
+        guard tap.item.actionKey != nil, tap.account == JarvisOpeningMemory().account else { return }
+        results.append(Receipt(interrupted: tap))
     }
 
     func dismiss(_ id: UUID) {
-        guard receipt?.id == id else { return }
-        latestID = nil
-        receipt = nil
+        if results.take(id) == nil, let key = running.first(where: { $0.value.progress?.id == id })?.key {
+            running[key]?.progress = nil
+        }
     }
 
-    func answer(_ action: JarvisReminderAction, client: JarvisClient?) {
-        guard let client, !JarvisComposition.accountAccessSuspended else { return }
-        let key = action.id.lowercased()
-        guard running[key] == nil else { return }
-        latestID = key
-        awaitingReminder.insert(key)
-        receipt = Receipt(text: "Updating reminder…", retry: nil)
-        running[key] = Task { [weak self] in
+    func retry(_ id: UUID, client: JarvisClient?, confirmDelete: Bool = false) {
+        guard unlocked, results.first?.id == id, (results.first?.preview != nil) == confirmDelete,
+              let tap = results.first?.retry, tap.account == JarvisOpeningMemory().account,
+              !JarvisComposition.accountAccessSuspended, let key = tap.item.actionKey, running[key] == nil else { return }
+        results.take(id)
+        // Approval applies only to this one visible preview. Every retry goes back through the read.
+        send(JarvisNotificationTap(tap.item, account: tap.account, label: tap.label, unconfirmed: tap.unconfirmed),
+             client: client, confirmDelete: confirmDelete)
+    }
+
+    private func leaving(_ tap: JarvisNotificationTap) throws {
+        guard unlocked, !Task.isCancelled, !JarvisComposition.accountAccessSuspended,
+              tap.account == JarvisOpeningMemory().account, let key = tap.item.actionKey,
+              running[key]?.tap == tap, running[key]?.sent == false,
+              Date().timeIntervalSince(tap.date) <= JarvisHeldLink<JarvisGateItem>.lifetime else { throw CancellationError() }
+        running[key]?.sent = true
+    }
+
+    func send(_ tap: JarvisNotificationTap, client: JarvisClient?, confirmDelete: Bool = false) {
+        guard let key = tap.item.actionKey, running[key] == nil, !results.awaitingDecision(key) else { return }
+        guard let client, unlocked, tap.account == JarvisOpeningMemory().account,
+              !JarvisComposition.accountAccessSuspended else { dropped(tap); return }
+        let progress = Receipt("Checking with Jarvis…", for: tap)
+        // An Undo review only reads. Every other send can change something.
+        let writes = if case .response(.undo) = tap.item { confirmDelete } else { true }
+        let task = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
-            let result: JarvisReminderOutcome
-            var retryable = false
+            let check: @Sendable () async throws -> Void = { [weak self] in
+                guard let self else { throw CancellationError() }
+                try await self.leaving(tap)
+            }
+            let api = JarvisApprovalsClient(client: client)
+            let result: Receipt
             do {
-                result = try await JarvisApprovalsClient(client: client).answerReminder(action)
-                retryable = result.canRetry
+                switch tap.item {
+                case .reminder(let action):
+                    let response = try await api.answerReminder(action, beforeSend: check)
+                    let transient = switch response {
+                    case .moved, .done, .alreadyDone: true
+                    default: false
+                    }
+                    let after = tap.after(wrote: writes && running[key]?.sent == true, settled: response.isSettled)
+                    result = Receipt(response.message, for: after, retry: response.canRetry, transient: transient,
+                                     openTasks: !response.canRetry && response.shouldOpenTasks)
+                case .response(let action):
+                    let response = try await api.respond(to: action, confirmDelete: confirmDelete, beforeAnswer: check)
+                    if case .undoPreview(let title) = response {
+                        // The review found the task, so no earlier request deleted it.
+                        let reviewed = tap.after(wrote: false, settled: true)
+                        result = unlocked ? Receipt(response.message, for: reviewed, preview: title)
+                                          : Receipt("Task not deleted. Review it again.", for: reviewed, retry: true)
+                    } else {
+                        let transient = response == .answerSaved || response == .correctionSent || response == .undone
+                        let after = tap.after(wrote: writes && running[key]?.sent == true, settled: response.isSettled)
+                        // A Retry whose read-back failed keeps its button. Checking again never repeats a saved change.
+                        result = Receipt(response.message, for: after,
+                                         retry: response.canRetry || (tap.unconfirmed && response == .unverified),
+                                         transient: transient)
+                    }
+                case .link, .notification: return
+                }
             } catch {
-                result = .unverified
-                switch error as? JarvisClientError {
-                case .networkFailure, .timedOut, .serviceUnavailable, .rateLimited, .httpStatus(502...504): retryable = true
-                case .signInRequired where !Task.isCancelled: lostResult = true
-                default: break
+                guard !Task.isCancelled else { return }
+                if error is CancellationError, running[key]?.sent == false {
+                    running[key] = nil
+                    dropped(tap)
+                    return
+                }
+                var after = tap.after(wrote: writes && running[key]?.sent == true, settled: false)
+                // A lost session clears the results. This one is counted with the other unread ones.
+                if error as? JarvisClientError == .signInRequired { after.unconfirmed = true }
+                let retry = tap.unconfirmed || JarvisReplyNotificationTarget.isPassingSelectionFailure(error)
+                if case .reminder = tap.item {
+                    result = Receipt(JarvisReminderOutcome.unverified.message, for: after, retry: retry, openTasks: !retry)
+                } else {
+                    result = Receipt(JarvisNotificationResult.unverified.message, for: after, retry: retry)
                 }
             }
             guard !Task.isCancelled else { return }
-            awaitingReminder.remove(key)
             running[key] = nil
-            if latestID == key {
-                let retry: (() -> Void)? = retryable ? { [weak self] in
-                    self?.answer(action, client: client)
-                } : nil
-                let transient: Bool = switch result {
-                case .moved, .done, .alreadyDone: true
-                default: false
-                }
-                receipt = Receipt(text: result.message, retry: retry, transient: transient,
-                                  openTasks: !retryable && result.shouldOpenTasks)
+            guard !JarvisComposition.accountAccessSuspended, tap.account == JarvisOpeningMemory().account else { return }
+            results.append(result)
+            switch tap.item {
+            case .reminder, .response(.undo):
+                if result.preview == nil { await refreshTasks() }
+            case .response:
+                await JarvisAppCache.invalidateAll(.notifications)
+                guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+                NotificationCenter.default.post(name: .jarvisApprovalActionCompleted, object: nil)
+            case .link, .notification: break
             }
-            // A timeout may still have committed, and a second device may have answered first.
-            await JarvisAppCache.invalidateAll(.proactive)
-            guard !Task.isCancelled else { return }
-            await JarvisAppCache.invalidateAll(.tasks)
-            guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
-            NotificationCenter.default.post(name: .jarvisReminderAnswered, object: nil)
         }
+        running[key] = Pending(tap: tap, progress: progress, task: task)
+    }
+
+    // A timeout may still have committed, and a second device may have answered first.
+    private func refreshTasks() async {
+        await JarvisAppCache.invalidateAll(.proactive)
+        guard !Task.isCancelled else { return }
+        await JarvisAppCache.invalidateAll(.tasks)
+        guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
+        NotificationCenter.default.post(name: .jarvisReminderAnswered, object: nil)
     }
 }
 

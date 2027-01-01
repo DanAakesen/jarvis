@@ -25,13 +25,19 @@ private enum JarvisNotificationsCopy {
     static let repliesNote = "Answers Jarvis starts, not ones to your own message"
 }
 
-/// Settings > Notifications. Only what exists today: iPhone's own permission, and which kinds show a notice while
-/// Jarvis is open. The second is local to this iPhone and never reaches the server.
+extension JarvisPushPreferences {
+    func binding(for kind: JarvisPushKind) -> Binding<Bool> {
+        Binding(get: { self.enabled.contains(kind) }, set: { self.set(kind, enabled: $0) })
+    }
+}
+
+/// System authorization, the server's per-device choices and local foreground notices are independent.
 struct JarvisSettingsNotificationsPage: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var access: JarvisNotificationAccess?
     @State private var remindersOn: Bool
     @State private var repliesOn: Bool
+    private let preferences = JarvisPushPreferences.shared
 
     init() {
         let preferences = JarvisInAppNoticePreferences()
@@ -47,6 +53,20 @@ struct JarvisSettingsNotificationsPage: View {
                     isDisabled: access == nil, showsDivider: false,
                     identifier: "settings.notifications.access", action: accessAction
                 )
+            }
+            if preferences.supported != false {
+                JarvisSettingsGroupPanel(title: "Send to this iPhone", note: deliveryNote) {
+                    ForEach(JarvisPushKind.allCases, id: \.self) { kind in
+                        JarvisSettingsSwitchRow(title: kind.title, note: kind.detail, isOn: preferences.binding(for: kind),
+                                                showsDivider: kind != .needsYou, identifier: "settings.push." + kind.rawValue)
+                    }
+                    if access == .allowed, preferences.failed {
+                        Button("Try again") {
+                            Task { await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current) }
+                        }
+                        .buttonStyle(JarvisDesignButtonStyle(.standard))
+                    }
+                }
             }
             JarvisSettingsGroupPanel(title: JarvisNotificationsCopy.openHeading, note: JarvisNotificationsCopy.openNote) {
                 JarvisSettingsRow(
@@ -76,6 +96,13 @@ struct JarvisSettingsNotificationsPage: View {
         .onChange(of: repliesOn) { _, on in
             JarvisInAppNoticePreferences().setEnabled(on, for: .reply)
         }
+    }
+
+    private var deliveryNote: String {
+        if access != .allowed { return "Your choices apply when you allow notifications." }
+        if preferences.failed { return "Couldn’t sync these choices. Jarvis will try again when you return." }
+        if preferences.waiting { return "Waiting to sync with Jarvis…" }
+        return "Other devices keep their own settings. Calendar alerts are set separately."
     }
 
     private var accessValue: String {

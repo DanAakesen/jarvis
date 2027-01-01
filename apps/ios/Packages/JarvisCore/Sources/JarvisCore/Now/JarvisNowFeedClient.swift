@@ -24,6 +24,11 @@ public final class JarvisNowFeedClient: Sendable {
         return feed
     }
 
+    public func respond(to action: JarvisNotificationAction,
+                        beforeAnswer: @escaping @Sendable () async throws -> Void) async throws -> JarvisNotificationResult {
+        try await approvals.respond(to: action, beforeAnswer: beforeAnswer)
+    }
+
     public func dismissActivity(id: String) async throws {
         guard Self.validActivityID(id) else {
             throw JarvisNowFeedClientError.invalidActivityID

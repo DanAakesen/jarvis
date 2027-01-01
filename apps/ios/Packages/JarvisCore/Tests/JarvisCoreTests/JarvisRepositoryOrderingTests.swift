@@ -65,6 +65,45 @@ final class JarvisRepositoryOrderingTests: XCTestCase {
         func next() -> Int { count += 1; return count }
     }
 
+    func testHealthAndSleepGoalCheckFollowForcedPullInsteadOfReturningFreshOldCopy() async throws {
+        for sleepGoal in [false, true] {
+            let cache = JarvisCache(storage: JarvisInMemoryCacheStorage())
+            await cache.bind(account: "owner")
+            let check = Gate(), pull = Gate(), calls = Calls()
+            defer { check.open(); pull.open() }
+            let repository = JarvisRepository<JarvisSleepTarget>(cache: cache, kind: .health, scope: "goal") { _ in
+                let count = await calls.next()
+                if count == 2 { await check.pause() }
+                if count == 3 { await pull.pause() }
+                return .modified(.init(targets: .init(sleepHours: Double(count + 5))), validator: nil)
+            }
+            @Sendable func read(force: Bool = false, cacheOnly: Bool = false) async -> Double? {
+                if sleepGoal {
+                    return await JarvisSharedSleepGoal.read(repository, cacheOnly: cacheOnly, force: force)?.hours
+                }
+                let mode = JarvisHealthLoadMode(cacheOnly: cacheOnly, force: force).forSharedGoals
+                guard case .value(let value, nil) = await mode.answer(from: repository) else { return nil }
+                return value.targets.sleepHours
+            }
+            let seed = await read()
+            XCTAssertEqual(seed, 6)
+            let checking = Task { await read() }
+            try await check.wait()
+            let pulling = Task { await read(force: true) }
+            try await pull.wait()
+            check.open()
+            let displayed = await read(force: true, cacheOnly: true)
+            XCTAssertEqual(displayed, 6, "only an explicit cache-only paint can show the previous value")
+            try await Task.sleep(for: .milliseconds(50))
+            pull.open()
+            let checked = await checking.value, pulled = await pulling.value
+            XCTAssertEqual(checked, 8)
+            XCTAssertEqual(pulled, 8)
+            let total = await calls.count
+            XCTAssertEqual(total, 3, "one seed, one check, one pull")
+        }
+    }
+
     private final class Clock: @unchecked Sendable {
         private let lock = NSLock()
         private var time = Date(timeIntervalSince1970: 1_000)

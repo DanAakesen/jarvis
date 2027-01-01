@@ -7,35 +7,36 @@ import SwiftUI
 /// GitHub itself, so these are reads of one source and never a second one.
 enum FactoryDeliveryLoader {
     static func projects(
-        client: JarvisFactoryClient, force: Bool = false, newerThan: Date? = nil, cacheOnly: Bool = false
+        client: JarvisFactoryClient, force: Bool = false, newerThan: Date? = nil, cacheOnly: Bool = false,
+        revalidate: Bool = false
     ) async -> JarvisResolved<[FactoryProject]> {
         let repository: JarvisRepository<[FactoryProject]> = await JarvisAppCache.repository(
             .factory, scope: "projects"
         ) { try await client.fetchProjects(validator: $0) }
-        return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
+        return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan, revalidate: revalidate)
     }
 
     static func load(
         client: JarvisFactoryClient, now: Date = Date(), force: Bool = false, newerThan: Date? = nil,
-        cacheOnly: Bool = false
+        cacheOnly: Bool = false, revalidate: Bool = false
     ) async throws -> JarvisDeliveryLoad {
         try await FactoryDeliveryReader.load(
             now: now,
             projects: {
-                await projects(client: client, force: force, newerThan: newerThan, cacheOnly: cacheOnly)
+                await projects(client: client, force: force, newerThan: newerThan, cacheOnly: cacheOnly, revalidate: revalidate)
             },
             overview: { (projectID: String) async -> JarvisResolved<FactoryOverview> in
                 let repository: JarvisRepository<FactoryOverview> = await JarvisAppCache.repository(
                     .factory, scope: JarvisFactoryClient.overviewCacheScope(projectID),
                     refreshTimeout: JarvisFactoryClient.readTimeout
                 ) { try await client.fetchOverview(projectId: projectID, validator: $0) }
-                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
+                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan, revalidate: revalidate)
             },
             board: { (projectID: String) async -> JarvisResolved<FactoryBoard> in
                 let repository: JarvisRepository<FactoryBoard> = await JarvisAppCache.repository(
                     .factory, scope: projectID, refreshTimeout: JarvisFactoryClient.readTimeout
                 ) { try await client.fetchBoard(projectId: projectID, validator: $0) }
-                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan)
+                return await repository.resolve(cacheOnly: cacheOnly, force: force, newerThan: newerThan, revalidate: revalidate)
             },
             answered: { report in await MainActor.run { JarvisFactoryVerdicts.shared.answering(report) } }
         )
@@ -54,7 +55,7 @@ final class FactoryDeliveryHomeModel: ObservableObject {
         accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.clear() } }
         refusals = NotificationCenter.default.publisher(for: .jarvisFactoryAccessWithdrawn)
-            .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.withdraw() } }
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.refuse() } }
 #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-delivery") {
             let summary = JarvisDeliveryWidgetData(
@@ -82,12 +83,15 @@ final class FactoryDeliveryHomeModel: ObservableObject {
         let since = opening ? Date().addingTimeInterval(-FactoryReadPolicy.homeOpeningAge) : nil
         let request = state.begin(opening: opening)
         // The kept copy, with tests just answered taken out, shows at once while the read runs.
-        if opening, let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {
+        if opening, !state.requiresRevalidation,
+           let cached = try? await FactoryDeliveryLoader.load(client: client, cacheOnly: true) {
             state.showCached(cached, for: request)
         }
         let result: Result<JarvisDeliveryLoad, any Error>
         do {
-            result = .success(try await FactoryDeliveryLoader.load(client: client, force: force, newerThan: since))
+            result = .success(try await FactoryDeliveryLoader.load(
+                client: client, force: force, newerThan: since, revalidate: state.requiresRevalidation
+            ))
         } catch {
             result = .failure(error)
         }

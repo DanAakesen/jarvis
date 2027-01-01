@@ -45,7 +45,17 @@ public enum FactoryDeliveryReader {
                 }
             }
             var results = [ProjectResult]()
-            for try await result in group { results.append(result) }
+            // A transient error on one project must not mask withdrawn access to another.
+            var failure: (any Error)?
+            while let next = await group.nextResult() {
+                switch next {
+                case .success(let result): results.append(result)
+                case .failure(let error):
+                    if JarvisReadFailure.withdrawsValue(error) { throw error }
+                    failure = failure ?? error
+                }
+            }
+            if let failure { throw failure }
             return results.sorted { $0.index < $1.index }
         }
         try Task.checkCancellation()
@@ -63,6 +73,7 @@ public enum FactoryDeliveryReader {
         try Task.checkCancellation()
         // The entry changed while it was read; asking again reads the change.
         if resolved.superseded { resolved = await resolve() }
+        if let error = resolved.error, JarvisReadFailure.withdrawsValue(error) { throw error }
         guard let value = resolved.value else { throw resolved.error ?? JarvisClientError.networkFailure }
         return (value, resolved.error ?? (resolved.superseded ? JarvisTodayDataError.unavailable : nil))
     }
@@ -79,6 +90,8 @@ public struct FactoryDeliveryHomeState: Sendable {
     public private(set) var couldNotLoad = false
     /// Home was opened and the read it asked for has not answered yet, so what shows is from before.
     public private(set) var isUpdating = false
+    /// Once the server withdraws a contribution, only a new successful check can restore the total.
+    public private(set) var requiresRevalidation = false
     private var request = 0
 
     public init() {}
@@ -101,8 +114,9 @@ public struct FactoryDeliveryHomeState: Sendable {
     /// The copy on the phone, shown while the newer read runs. It replaces figures on screen only while Home opens and
     /// only when built no earlier, so a return after answering a test counts it at once and never goes back.
     public mutating func showCached(_ load: JarvisDeliveryLoad, for request: Int) {
-        guard request == self.request,
+        guard request == self.request, !requiresRevalidation,
               data.map({ isUpdating && load.data.generatedAt >= $0.generatedAt }) ?? true else { return }
+        if let error = load.failure, JarvisReadFailure.withdrawsValue(error) { return withdraw() }
         data = load.data
         couldNotLoad = false
     }
@@ -112,6 +126,11 @@ public struct FactoryDeliveryHomeState: Sendable {
         isUpdating = false
         switch result {
         case .success(let load):
+            if let error = load.failure {
+                if JarvisReadFailure.withdrawsValue(error) { return withdraw() }
+                if requiresRevalidation { return }
+            }
+            requiresRevalidation = false
             // A server catching up with a burst of changes can answer with an older report; it never adds a test back.
             let addsBack = data.map {
                 load.data.generatedAt < $0.generatedAt && (load.data.tests ?? 0) > ($0.tests ?? 0)
@@ -121,22 +140,29 @@ public struct FactoryDeliveryHomeState: Sendable {
             isLastAvailable = load.isLastAvailable
             couldNotLoad = false
         case .failure(let error):
-            if JarvisReadFailure.confirmsLoss(error) {
-                data = nil
-                isLastAvailable = false
-            }
+            if JarvisReadFailure.withdrawsValue(error) { return withdraw() }
             if data == nil { couldNotLoad = true } else { isLastAvailable = true }
         }
     }
 
-    /// The project list is refused or gone: the counts go at once and a read still running cannot bring them back.
-    public mutating func withdraw() {
-        clear()
+    /// The Factory page met the refusal: the counts go at once, a read still running cannot bring them back and only a
+    /// new complete check restores them.
+    public mutating func refuse() {
+        withdraw()
+        request += 1
+        isUpdating = false
+    }
+
+    private mutating func withdraw() {
+        data = nil
+        isLastAvailable = false
         couldNotLoad = true
+        requiresRevalidation = true
     }
 
     public mutating func clear() {
         request += 1
+        requiresRevalidation = false
         data = nil
         isLastAvailable = false
         couldNotLoad = false
