@@ -645,7 +645,7 @@ Within one turn, the broker can retry a definite preflight refusal or an undeliv
 
 The shared PI tool `draft_message` sends a private `message-draft` workspace command to the iPhone that asked. Chat binds each saved request or correction to its authenticated owner session. Live also binds the conversation and the call’s grant. This command has no generic workspace tool, broadcast or other-device destination. Neither composing nor editing waits on a running model turn.
 
-The workspace acknowledgement says only that the phone prepared the handoff. A separate [terminal receipt](ios/integration-contract.md#messages-draft) updates the original redacted tool call once, without a new conversation turn. History and PI continuity read its status. The command carries the requested recipient and text, while the tool audit, activity feed and result contain neither. The original conversation still contains Dan’s own words.
+The workspace acknowledgement says only that the phone prepared the handoff. A separate [terminal receipt](ios/integration-contract.md#messages-draft) updates the original redacted tool call once, without a new conversation turn. A receipt that beats that row's insert waits for it in memory, which relies on the backend's single replica. History and PI continuity read its status. The command carries the requested recipient and text, while the tool audit, activity feed and result contain neither. The original conversation still contains Dan’s own words.
 
 ## iPhone drafts
 

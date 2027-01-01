@@ -33,6 +33,26 @@ function binding(owner: string, login: string, message: string, command: string)
   return createHash('sha256').update(JSON.stringify([owner.toLowerCase(), login, message, command])).digest('hex');
 }
 
+// A phone can report before a slow insert has stored its row. That receipt waits for the row, but not without limit:
+// the workspace command has 10 s, then SQL has 30 s to connect and 120 s to answer. The backend runs one replica.
+const rowWaitMs = 180_000;
+const unstored = new Map<string, { readonly row: Promise<void>; outcome?: MessageDraftOutcome }>();
+const releases = new WeakMap<FastifyRequest, () => void>();
+
+function holdReceipts(request: FastifyRequest, draftBinding: string) {
+  let done!: () => void;
+  unstored.set(draftBinding, { row: new Promise<void>(resolve => { done = resolve; }) });
+  const release = () => { clearTimeout(timer); unstored.delete(draftBinding); done(); };
+  const timer = setTimeout(release, rowWaitMs);
+  timer.unref();
+  releases.set(request, release);
+}
+
+/** This call's row is stored, or never will be, so an early receipt can now be answered from the store. */
+export function releaseMessageDraftReceipts(request: FastifyRequest) {
+  releases.get(request)?.();
+}
+
 export function messageDraftAudit(request: FastifyRequest, outcome: string) {
   return outcome === 'ok' ? handoffs.get(request) : undefined;
 }
@@ -87,6 +107,7 @@ export const draftMessageTool: JarvisTool = {
     dispatched.set(phone, attempts);
     attempts.add(key);
     const commandId = randomUUID();
+    const draftBinding = binding(phone.ownerId, phone.ownerSessionId, messageId, commandId);
     const command = { commandId, operation: 'message-draft', target: 'phone', ...phone.messages, messageId } as const;
     try {
       if (input.action) {
@@ -95,8 +116,11 @@ export const draftMessageTool: JarvisTool = {
         handoffs.set(request, { messageDraft: status === 'cancellation_requested' ? 'cancelled' : status });
         return { status, sending: 'unconfirmed', delivery: 'unconfirmed' };
       }
+      // Held before dispatch: from here the phone has an id it can report.
+      holdReceipts(request, draftBinding);
       await request.server.workspaceCommands.execute(phone.ownerId, { ...command, recipient: input.recipient.trim(), body: input.body }, signal);
     } catch (error) {
+      releaseMessageDraftReceipts(request);
       // Only a definite refusal or an undelivered frame permits the same request to run again.
       // A timeout, disconnect or unexpected error can follow delivery. Keep its reservation.
       if (error instanceof ToolRefusal || (error instanceof Error && 'dispatchState' in error && error.dispatchState === 'not_sent')) {
@@ -104,7 +128,7 @@ export const draftMessageTool: JarvisTool = {
       }
       throw error;
     }
-    handoffs.set(request, { draftBinding: binding(phone.ownerId, phone.ownerSessionId, messageId, commandId), messageDraft: 'prepared' });
+    handoffs.set(request, { draftBinding, messageDraft: 'prepared' });
     return { status: 'pending_on_iphone', sending: 'unconfirmed', delivery: 'unconfirmed' };
   },
 };
@@ -129,9 +153,14 @@ export function registerMessageDraftReceipt(app: FastifyInstance) {
       const { messageId, commandId, outcome } = request.body;
       if (BigInt(messageId) > 9_223_372_036_854_775_807n) return reply.code(400).send({ error: 'Invalid message' });
       if (!app.toolCallStore?.settleMessageDraft) return reply.code(503).send({ error: 'Receipt storage unavailable' });
-      const stored = await app.toolCallStore.settleMessageDraft(
-        messageId, binding(app.ownerObjectId, request.ownerSession.id, messageId, commandId), outcome,
-      );
+      const draftBinding = binding(app.ownerObjectId, request.ownerSession.id, messageId, commandId);
+      const early = unstored.get(draftBinding);
+      if (early) {
+        // The first outcome is the one to store, so a different one for the same draft already conflicts.
+        if ((early.outcome ??= outcome) !== outcome) return reply.code(409).send({ error: 'No matching draft' });
+        await early.row;
+      }
+      const stored = await app.toolCallStore.settleMessageDraft(messageId, draftBinding, outcome);
       if (!stored) return reply.code(409).send({ error: 'No matching draft' });
       // The outcome changed an older History row, which other screens only read again when told.
       app.nowEventHub.publish({ type: 'refresh' });

@@ -1925,6 +1925,62 @@ async function history(world: ParityWorld) {
   return response.json<{ messages: Array<{ id: string; text: string; role: string; replyToTurnId?: string; toolCalls: unknown[] }> }>().messages;
 }
 
+it('a cancellation that beats a slow row is applied to that row through the real tool route', { timeout: 60_000 }, async () => {
+  const world = await createParityWorld({ live: true });
+  const headers = { authorization: `Bearer ${ownerSessionTokenPrefix}iphone.session`, 'x-jarvis-messages': '1' };
+  const broker = world.app.workspaceCommands;
+  const received: Result[] = [];
+  const phone = broker.connect(parityOwner, (event, data) => {
+    if (event === 'workspace-command') {
+      if (!isNowSseEvent({ event, data })) return false;
+      const { command } = data;
+      received.push(command);
+      queueMicrotask(() => broker.acknowledge(parityOwner, phone.sessionId, command.commandId, true,
+        undefined, undefined, undefined, undefined, undefined, 'session-ios-1'));
+    }
+    return true;
+  }, false, undefined, undefined, 'session-ios-1');
+  broker.updateSnapshot(parityOwner, phone.sessionId, { windows: [], contextPanelOpen: false, device: { kind: 'phone', messageDraft: true } });
+  const writing = Promise.withResolvers<void>();
+  const slow = Promise.withResolvers<void>();
+  const record = world.app.toolCallStore!.record;
+  world.app.toolCallStore!.record = async (row, work) => {
+    if (row.tool === 'draft_message') { writing.resolve(); await slow.promise; }
+    await record(row, work);
+  };
+  const settle = vi.fn(async (messageId: string, draftBinding: string, outcome: string) => {
+    const row = world.store.toolCalls.find(call => call.messageId === messageId && (call.result as Result).draftBinding === draftBinding);
+    if (!row || !['prepared', outcome].includes((row.result as Result).messageDraft as string)) return false;
+    (row.result as Result).messageDraft = outcome;
+    return true;
+  });
+  // The route reads this just before it looks for a held row, and runs on to its wait without yielding.
+  const arrived = Promise.withResolvers<void>();
+  Object.defineProperty(world.app.toolCallStore!, 'settleMessageDraft', { get: () => { arrived.resolve(); return settle; } });
+  world.foundry.enqueue({ steps: [
+    { mcp: { tool: 'find_tools', args: { query: 'draft a message' } } },
+    { mcp: { tool: 'call_tool', args: { name: 'draft_message', arguments: { recipient: 'myself', body: 'Ten minutes.' } } } },
+    { say: () => 'Check the draft on your iPhone.' },
+  ] });
+  try {
+    const sessionId = await world.chat.session();
+    const turn = world.app.inject({ method: 'POST', url: `/conversation/sessions/${sessionId}/turns`,
+      headers, payload: { text: 'Draft a message to myself' } }).then(response => response.statusCode);
+    await writing.promise;
+    const { commandId, messageId } = received[0]!;
+    const cancelled = world.app.inject({ method: 'POST', url: '/now/workspace/messages/receipt',
+      headers, payload: { messageId, commandId, outcome: 'cancelled' } }).then(response => response.statusCode);
+    await arrived.promise;
+    expect(settle).not.toHaveBeenCalled();
+    slow.resolve();
+    expect(await cancelled).toBe(204);
+    expect(await turn).toBe(200);
+    await world.chat.reattach(sessionId, messageId as string);
+    expect((await history(world))[0]).toMatchObject({ toolCalls: [{ itemNames: ['Messages draft cancelled.'] }] });
+    expect(received).toHaveLength(1);
+  } finally { await world.close(); }
+});
+
 it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that phone, one private receipt follows to Windows', {
   timeout: 60_000,
 }, async surface => {

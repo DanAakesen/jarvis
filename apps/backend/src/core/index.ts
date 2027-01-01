@@ -10,7 +10,9 @@ import type { BackendModule } from '../modules.js';
 import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
-import { draftMessageTool, messageDraftAudit, messageDraftWords, registerMessageDraftReceipt } from './messages.js';
+import {
+  draftMessageTool, messageDraftAudit, messageDraftWords, registerMessageDraftReceipt, releaseMessageDraftReceipts,
+} from './messages.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
 import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
@@ -583,6 +585,7 @@ export const coreModule: BackendModule = {
             // write that went through, so the reply stays what the tool made it and the lost audit row is reported here.
             request.log.error({ tool: tool.name, outcome, ...safeErrorFields(error) }, 'tool.audit_failed');
           }
+          releaseMessageDraftReceipts(request);
           if (!draft) announce();
         }
         const confirmation = confirmToolCall(tool.name, outcome, result, {
