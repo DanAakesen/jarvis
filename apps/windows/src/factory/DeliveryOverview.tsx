@@ -27,7 +27,7 @@ export function useFactoryOverview(account: string | null, project: string, enab
   }, [report.data, board.data, board.error]);
   const labels = useMemo(() => new Map(board.data?.columns.flatMap(column => column.cards.map(({ issue }) => [issue.number, issue.labels] as const))), [board.data]);
   return {
-    key: report.key, data, labels, error: report.error, loading: report.loading || board.loading,
+    key: report.key, data, labels, board, error: report.error, loading: report.loading || board.loading,
     revalidating: (report.loading || board.loading) && (!report.loading || report.revalidating) && (!board.loading || board.revalidating),
     // A report that has sorted its tests is complete without the labels, so their loss leaves nothing unsorted.
     labelsError: !board.data && board.error && !(report.data && testsSorted(report.data)) ? labelsLost : undefined,

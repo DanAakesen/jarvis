@@ -1,4 +1,4 @@
-import type { Detail, MailAdapter, Message, Selection } from "./mail-types.ts";
+import type { Detail, FolderId, MailAdapter, Message, Selection } from "./mail-types.ts";
 
 /**
  * What the app window shares with Chat and Voice about Mail: the one message Dan has open (or the saved draft he is writing),
@@ -80,7 +80,7 @@ export function askJarvis(text: string, selected: Selection | null) {
 }
 
 /** Where Mail should open: a conversation, a new message, or a place. Home sets it and opens Mail; Mail consumes it once. */
-export type MailIntent = { thread?: { threadId: string; messageId?: string }; compose?: boolean };
+export type MailIntent = { thread?: { threadId: string; messageId?: string; /** The list the row was in, for what opening it marks read. */ folder?: FolderId }; compose?: boolean };
 let intent: MailIntent | null = null;
 export function openMailWith(next: MailIntent) { intent = next; for (const l of [...intents]) l(); }
 export function takeMailIntent() { const taken = intent; intent = null; return taken; }

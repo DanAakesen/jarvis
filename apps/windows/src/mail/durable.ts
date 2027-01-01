@@ -12,10 +12,10 @@
  * `step(account)` is one unit of background work for `sync.ts`: the change feed, then the older mail (mirror) or a warm copy of the newest (no mirror).
  */
 import { decodeEntities } from "./format.ts";
-import { MailError } from "./mail-types.ts";
+import { MailError, draftGone, isContentError, rowKey } from "./mail-types.ts";
 import type { ActionItem, ActionKind, BodiesResult, Changes, Detail, Draft, FolderId, Label, MailAdapter, Message, Page, Status, Thread, ThreadsQuery } from "./mail-types.ts";
-import { applyAction, byRecent, createVault, derivable, inView, isDetail, isThread, localSearch, openBox, readStatus, splitUnread, viewKey, writeStatus } from "./mailbox.ts";
-import type { Blobs, Box, Meta, View } from "./mailbox.ts";
+import { byRecent, createVault, derivable, folderKey, isDetail, isThread, localSearch, openBox, readStatus, scoped, shows, splitUnread, viewKey, writeStatus } from "./mailbox.ts";
+import type { Blobs, Box, DraftRef, Meta, View } from "./mailbox.ts";
 import { isUnexpected } from "./sync-wire.ts";
 import { settleBodies } from "./recover.ts";
 
@@ -58,6 +58,8 @@ type Acct = {
   hot: Set<string>;
   sizes: Map<string, number>;
   labelsSeen: boolean; offline: boolean; pages: number;
+  /** Grows with every change that moves counts; a count read is shared and kept only while it stands still. `coming` is the read behind a saved answer. */
+  labelsGen: number; labelsFlight: { gen: number; promise: Promise<Label[]> } | null; coming: Promise<Label[]> | null;
   /** Whether the service has the mirror: asked with `state`; "off" holds for `probeTtl`, and an unanswered question is asked again after a short wait. */
   verdict: "on" | "off" | null; verdictAt: number; probing: Promise<void> | null; switching: Promise<void> | null;
   /** The copy started over and its position is not known again yet. */
@@ -71,7 +73,10 @@ const searching = (q: Pick<ThreadsQuery, "q">) => !!splitUnread(q.q).rest;
 const prepared = (d: Detail): Detail => (typeof d.thread?.snippet === "string" ? { ...d, thread: { ...d.thread, snippet: decodeEntities(d.thread.snippet) } } : d);
 const LOG = 200;
 
-export function createDurable(options: { blobs: Blobs; base: (accountId: string | null) => MailAdapter; defer?: (run: () => void) => void; now?: () => number; tuning?: Partial<Tuning> }) {
+export type DraftPointers = { held(accountId: string): { draftId: string; threadId: string }[]; drop(accountId: string, draftId: string): void };
+
+/** `pointers` are the page's Resume shortcuts, retired with the draft they name. */
+export function createDurable(options: { blobs: Blobs; base: (accountId: string | null) => MailAdapter; defer?: (run: () => void) => void; now?: () => number; tuning?: Partial<Tuning>; pointers?: DraftPointers }) {
   const { blobs, base } = options;
   const tune: Tuning = { ...DEFAULTS, ...options.tuning };
   const now = options.now ?? (() => Date.now());
@@ -80,7 +85,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   let stored: Status | null | undefined;
   let tail: Promise<unknown> = Promise.resolve();
 
-  const make = (id: string): Acct => ({ id, inner: base(id), adapter: null, box: null, failedAt: 0, polling: null, lastPoll: 0, log: [], extending: new Map(), hot: new Set(), sizes: new Map(), labelsSeen: false, offline: false, pages: 0, verdict: null, verdictAt: 0, probing: null, switching: null, lost: false, passAt: 0, pendAt: 0 });
+  const make = (id: string): Acct => ({ id, inner: base(id), adapter: null, box: null, failedAt: 0, polling: null, lastPoll: 0, log: [], extending: new Map(), hot: new Set(), sizes: new Map(), labelsSeen: false, offline: false, pages: 0, labelsGen: 0, labelsFlight: null, coming: null, verdict: null, verdictAt: 0, probing: null, switching: null, lost: false, passAt: 0, pendAt: 0 });
   const acct = (id: string): Acct => {
     let a = accts.get(id);
     if (!a) { a = make(id); accts.set(id, a); }
@@ -153,7 +158,6 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   const mirrorDetail = (a: Acct, mirror: NonNullable<MailAdapter["mirror"]>, id: string) => mirror.detail(id).catch(error => { if (notSynced(error)) return a.inner.detail(id).then(prepared); throw error; });
   const rThreads = (a: Acct, box: Box, q: ThreadsQuery) => mirrorOf(a, box)?.threads(q) ?? a.inner.threads(q);
   const rDetail = (a: Acct, box: Box, id: string) => { const mirror = mirrorOf(a, box); return mirror ? mirrorDetail(a, mirror, id) : a.inner.detail(id); };
-  const rLabels = (a: Acct, box: Box) => mirrorOf(a, box)?.labels() ?? a.inner.labels();
   const rDownload = (a: Acct, box: Box, messageId: string, attachmentId: string) => mirrorOf(a, box)?.download(messageId, attachmentId) ?? a.inner.download(messageId, attachmentId);
   /** The mirror states its snippets already decoded; the direct service's still carry Gmail's HTML entities. */
   const ready = (box: Box, d: Detail): Detail => (box.meta.source === "mirror" ? d : prepared(d));
@@ -165,10 +169,18 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const row = box.row(id);
     box.eachView(v => {
       const at = v.ids.indexOf(id);
+      // The Drafts list is asked again; only a conversation with no draft left is taken out here.
+      if (v.query.folder === "drafts") {
+        const drafted = !!row && row.t.labelIds.includes("DRAFT");
+        if (!drafted && at < 0) return;
+        if (!drafted) dropOwn(v, t => t.threadId === id);
+        v.dirty = true;
+        return;
+      }
       if (!row) { if (at >= 0) v.ids.splice(at, 1); return; }
       if (!derivable(v.query)) { if (at >= 0) v.dirty = true; return; }
       if (at >= 0) v.ids.splice(at, 1);
-      if (!inView(row.t, v.query)) return;
+      if (!shows(row, v.query)) return;
       let i = 0;
       while (i < v.ids.length) { const other = box.row(v.ids[i])?.t; if (other && byRecent(row.t, other) < 0) break; i++; }
       if (i < v.ids.length || v.next === null) v.ids.splice(i, 0, id);
@@ -176,10 +188,61 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     box.viewsChanged();
   }
   const markViews = (box: Box, id: string) => { box.eachView(v => { if (v.ids.includes(id)) v.dirty = true; }); box.viewsChanged(); };
+  const dropOwn = (v: View, gone: (t: Thread) => boolean) => { if (!v.own) return; v.own = v.own.filter(t => !gone(t)); v.ids = v.own.map(t => t.threadId); };
+  /** A draft was written, sent or removed: the Drafts list is asked again, and a draft known to be gone leaves it at once. */
+  function draftsOutdated(box: Box, gone?: string) {
+    box.eachView(v => { if (v.query.folder !== "drafts") return; if (gone) dropOwn(v, t => t.draftId === gone); v.dirty = true; });
+    box.viewsChanged();
+  }
+
+  // ---- Drafts this PC still holds: saved copies and Resume pointers
+
+  async function retire(a: Acct, box: Box, id: string) {
+    await attempt(() => box.retireDraft(id));
+    draftsOutdated(box, id);
+    options.pointers?.drop(a.id, id);
+  }
+  /**
+   * A draft discarded elsewhere must not reopen offline. Those `suspects` picks are asked about by their own id, and only Gmail's "missing"
+   * retires them, so an outage, a lagging mirror or a draft made while a list was read takes nothing away.
+   */
+  async function recheck(a: Acct, box: Box, suspects: (held: [string, DraftRef][]) => string[]) {
+    const held = new Map<string, DraftRef>(options.pointers?.held(a.id).map(p => [p.draftId, { threadId: p.threadId }]));
+    for (const [id, ref] of await attempt(() => box.heldDrafts()) ?? []) held.set(id, { threadId: ref.threadId ?? held.get(id)?.threadId, messageId: ref.messageId });
+    const ids = suspects([...held]);
+    // Noted before asking and saved with the change position, so a failure here is asked again after that position has moved on.
+    for (const id of ids) box.doubt(id);
+    for (const id of ids) {
+      const since = box.asking();
+      try { const draft = await a.inner.getDraft(id); await attempt(() => box.putDraft(draft, since)); box.settle(id, since); }
+      catch (error) {
+        // A newer answer arrived meanwhile, so this "missing" is out of date and the question stays for the next sync.
+        if (draftGone(error)) { if (!box.superseded(id, since)) await retire(a, box, id); }
+        // Unreadable is still there. An outage or any other answer leaves the question open for the next sync.
+        else if (isContentError(error)) box.settle(id, since);
+        else if (error instanceof MailError && (error.code === "network" || error.code === "throttled")) return;
+      }
+    }
+  }
+  /** Confirmations a failure left open, asked once after each sync that reached the service. */
+  const recheckDoubts = async (a: Acct, box: Box) => { if (box.doubts().length) await recheck(a, box, () => [...box.doubts()]); };
+  /**
+   * Conversations as the service just described them (no drafts for one that is gone): a held draft whose own message is not in its conversation
+   * was saved again or discarded, so it is asked about. One whose message is still there needs no request.
+   */
+  const recheckThreads = (a: Acct, box: Box, drafts: Map<string, Set<string>>) => recheck(a, box, held => held
+    .filter(([, d]) => !!d.threadId && drafts.has(d.threadId) && !(d.messageId && drafts.get(d.threadId)!.has(d.messageId))).map(([id]) => id));
+  const draftMessages = (d: Detail) => new Set(d.messages.filter(m => m.labelIds.includes("DRAFT")).map(m => m.messageId));
+  const recheckThread = (a: Acct, box: Box, detail: Detail) => recheckThreads(a, box, new Map([[detail.thread.threadId, draftMessages(detail)]]));
+  /** Every page of the Drafts list: a draft it lacks may be gone. */
+  const recheckListed = (a: Acct, box: Box, listed: Thread[]) => {
+    const ids = new Set(listed.map(t => t.draftId));
+    return recheck(a, box, held => held.map(([id]) => id).filter(id => !ids.has(id)));
+  };
 
   /** A rule list built from every conversation kept: complete once the full sync is done. */
   function build(box: Box, q: ThreadsQuery): View {
-    const ids = box.threads().filter(t => inView(t, q)).sort(byRecent).map(t => t.threadId);
+    const ids = box.rows().filter(r => shows(r, q)).map(r => r.t).sort(byRecent).map(t => t.threadId);
     const view: View = { query: key(q), ids, next: null, at: now(), ...(box.meta.source === "mirror" ? { complete: box.meta.backfill.complete } : {}) };
     box.setView(viewKey(q), view);
     return box.view(viewKey(q))!;
@@ -192,15 +255,23 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       if (!step) {
         step = (async () => {
           const since = box.mark(), epoch = box.meta.epoch, cursor = v.next!;
-          const p = await ask(a, () => rThreads(a, box, { ...v.query, cursor, limit }));
+          // A page position the list outgrew (a draft saved again, a rebuilt mirror): the next read of this list starts from page one.
+          const p = await ask(a, () => rThreads(a, box, { ...v.query, cursor, limit })).catch(error => { if (staleCursor(error)) { v.dirty = true; box.viewsChanged(); } throw error; });
           if (!live(box, epoch)) throw unavailable();
-          if (p.items.every(isThread)) for (const t of p.items) box.put(t, since);
-          const seen = new Set(v.ids);
-          for (const t of p.items) if (box.row(t.threadId) && !seen.has(t.threadId)) v.ids.push(t.threadId);
+          if (v.own) {
+            const held = new Set(v.own.map(rowKey));
+            if (p.items.every(isThread)) v.own.push(...p.items.filter(t => !held.has(rowKey(t)) && !(t.draftId && box.retired(t.draftId, since))));
+            v.ids = v.own.map(t => t.threadId);
+          } else {
+            if (p.items.every(isThread)) for (const t of p.items) box.put(t, since, searching(v.query) ? undefined : folderKey(v.query));
+            const seen = new Set(v.ids);
+            for (const t of p.items) if (box.row(t.threadId) && !seen.has(t.threadId)) v.ids.push(t.threadId);
+          }
           v.next = p.nextCursor === cursor ? null : p.nextCursor;
           if (p.complete === false) v.complete = false;
           if (p.stale) v.behind = true;
           box.viewsChanged();
+          if (v.own && !v.next && !v.query.q) await recheckListed(a, box, v.own);
         })().finally(() => { a.extending.delete(k); });
         a.extending.set(k, step);
       }
@@ -211,10 +282,11 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   async function serve(a: Acct, box: Box, q: ThreadsQuery, v: View, offset: number, limit: number, stale: boolean): Promise<Page> {
     if (!stale && v.next && offset + limit > v.ids.length) {
       try { await extend(a, box, q, v, offset + limit, Math.max(limit, 30)); }
-      catch (error) { if (offset >= v.ids.length || !soft(error)) throw error; }
+      // Page one still stands when the list moved on behind it; only a later page has to start over.
+      catch (error) { if (offset >= v.ids.length || (!soft(error) && !(offset === 0 && staleCursor(error)))) throw error; }
     }
     const ids = v.ids.slice(offset, offset + limit);
-    const items = ids.map(id => box.row(id)?.t).filter((t): t is Thread => !!t);
+    const items = v.own ? v.own.slice(offset, offset + limit) : ids.map(id => { const row = box.row(id); return row && scoped(row, v.query); }).filter((t): t is Thread => !!t);
     const end = offset + ids.length;
     // Only a list the mirror (or a local search) vouched for says how complete it is; the direct service says nothing and neither do we.
     const says = box.meta.source === "mirror" || v.complete !== undefined;
@@ -231,12 +303,15 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const p = await ask(a, () => rThreads(a, box, { ...key(q), limit: Math.max(limit, 30) }));
     if (!p.items.every(isThread)) return p;
     if (!live(box, epoch)) throw unavailable();
-    for (const t of p.items) box.put(t, since);
-    const ids = p.items.map(t => t.threadId).filter(id => box.row(id));
+    // The provider's drafts name their conversation's id, so they are the list's own rows and leave the conversation's as it is.
+    const own = q.folder === "drafts" ? p.items.filter(t => !(t.draftId && box.retired(t.draftId, since))) : null;
+    if (!own) for (const t of p.items) box.put(t, since, searching(q) ? undefined : folderKey(q));
+    const ids = own ? own.map(t => t.threadId) : p.items.map(t => t.threadId).filter(id => box.row(id));
     // The position comes from a list snapshot only, so it never runs ahead of the rows kept.
     if (!box.meta.syncCursor && p.syncCursor && !searching(q)) { box.meta.syncCursor = p.syncCursor; a.lost = false; box.save(); }
-    const view: View = { query: key(q), ids, next: p.nextCursor, at: now() };
+    const view: View = { query: key(q), ids, next: p.nextCursor, at: now(), ...(own ? { own } : {}) };
     if (box.meta.source === "mirror") { view.complete = p.complete === true; view.unsupported = p.unsupported ?? []; if (p.stale) view.behind = true; }
+    if (own && !p.nextCursor && !q.q) { await recheckListed(a, box, own); if (!live(box, epoch)) throw unavailable(); }
     box.setView(viewKey(q), view);
     a.hot.delete(q.folder);
     return box.view(viewKey(q))!;
@@ -278,10 +353,11 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
   /** The service cannot be asked: the words are looked for in what is kept (subject, sender, snippet). It never claims to be exhaustive. */
   function search(box: Box, q: ThreadsQuery): View {
     const { unread, rest } = splitUnread(q.q);
-    const within = box.threads().filter(t => (q.folder === "trash" || q.folder === "spam" || /\bin:anywhere\b/.test(rest) ? true : inView(t, { ...q, q: undefined })) && (!unread || t.unread));
+    const drafts = q.folder === "drafts" ? box.view(viewKey({ folder: "drafts" }))?.own ?? [] : null;
+    const within = drafts ?? box.rows().filter(r => (q.folder === "trash" || q.folder === "spam" || /\bin:anywhere\b/.test(rest) || shows(r, { ...q, q: undefined })) && (!unread || scoped(r, q).unread)).map(r => scoped(r, q));
     const found = localSearch(within, rest.replace(/\bin:anywhere\b/g, "").trim());
     const ids = found.threads.sort(byRecent).map(t => t.threadId);
-    return { query: key(q), ids, next: null, at: now(), complete: false, unsupported: found.unsupported };
+    return { query: key(q), ids, ...(drafts ? { own: found.threads } : {}), next: null, at: now(), complete: false, unsupported: found.unsupported };
   }
 
   // ---- Changes
@@ -307,6 +383,9 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     }
     if (!live(box, epoch)) return null;
     for (const id of removed) { box.remove(id); follow(box, id); }
+    if (changed.length || removed.size) invalidateLabels(a, box);
+    await recheckThreads(a, box, new Map([...got.flatMap(g => g.detail ? [[g.id, draftMessages(g.detail)] as const] : []), ...[...removed].map(id => [id, new Set<string>()] as const)]));
+    if (!live(box, epoch)) return null;
     return { changed, removed: [...removed] };
   }
   const logged = (a: Acct, from: string, to: string, done: { changed: string[]; removed: string[] }) => {
@@ -329,6 +408,7 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       if (!from) return;
       const c = await ask(a, () => mirror.changes(from, 500)).catch(error => { if (staleCursor(error)) return null; throw error; });
       if (!live(box, epoch)) return;
+      if (!pages) { await recheckDoubts(a, box); if (!live(box, epoch)) return; }
       if (!c || c.resetRequired) { await restart(a, box); return; }
       const done = await apply(a, box, epoch, c.changedThreadIds, c.removedThreadIds, id => mirrorDetail(a, mirror, id));
       if (!done) return;
@@ -345,6 +425,8 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     const mirror = mirrorOf(a, box);
     if (mirror) return pollMirror(a, box, mirror, epoch);
     const c = await ask(a, () => a.inner.changes(from));
+    if (!live(box, epoch)) return;
+    await recheckDoubts(a, box);
     if (!live(box, epoch)) return;
     if (c.syncCursor === from && !c.resetRequired) return;
     if (c.resetRequired || c.changedThreadIds.length > tune.maxChanged) {
@@ -401,13 +483,15 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         if (!box) return inner.labels();
         const kept = box.meta.labels;
         if (kept && now() - kept.at < tune.labelTtl) return kept.items;
+        // Counts from before a change are wrong, so a copy of them shows the names only.
+        const saved = kept && (kept.outdated ? kept.items.map(l => ({ ...l, unread: null })) : kept.items);
         const first = !a.labelsSeen;
         a.labelsSeen = true;
-        const fetchLabels = async (): Promise<Label[]> => { await align(a, box); const epoch = box.meta.epoch; const items = await ask(a, () => rLabels(a, box)); if (live(box, epoch)) box.setLabels(items); return items; };
-        if (kept && first) { void fetchLabels().catch(() => {}); return kept.items; }
-        try { return await fetchLabels(); }
-        catch (error) { if (kept && soft(error)) return kept.items; throw error; }
+        if (saved && first) { a.coming = countLabels(a, box); a.coming.catch(() => {}); return saved; }
+        try { return await countLabels(a, box); }
+        catch (error) { if (saved && soft(error)) return saved; throw error; }
       },
+      pendingLabels() { const coming = a.coming; a.coming = null; return coming; },
       async createLabel(name) { const l = await inner.createLabel(name); await stale(a); return l; },
       async renameLabel(id, revision, name) { const l = await inner.renameLabel(id, revision, name); await stale(a); return l; },
       async deleteLabel(id, revision) { await inner.deleteLabel(id, revision); await stale(a); },
@@ -429,11 +513,18 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
           since = box.mark(); epoch = box.meta.epoch;
           detail = await ask(a, () => rDetail(a, box, threadId));
         }
-        catch (error) { if (kept && soft(error)) { learn(a, kept.detail); return kept.detail; } throw error; }
+        catch (error) { if (kept && soft(error)) { learn(a, kept.detail); return { ...kept.detail, saved: true }; } throw error; }
         learn(a, detail);
         const copy = ready(box, detail);
-        if (live(box, epoch) && isDetail(copy)) { await attempt(() => box.putDetail(copy, since, true)); if (live(box, epoch)) follow(box, threadId); }
+        if (live(box, epoch) && isDetail(copy)) { await attempt(() => box.putDetail(copy, since, true)); if (live(box, epoch)) { follow(box, threadId); await recheckThread(a, box, copy); } }
         return detail;
+      },
+
+      async current(threadId) {
+        const box = await mine();
+        if (!box) return inner.detail(threadId);
+        await align(a, box);
+        return reread(a, box, threadId);
       },
 
       changes: async cursor => {
@@ -488,12 +579,14 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
         try { results = await inner.act(items, action, labelId); }
         catch (error) {
           for (const it of items) { box.dirtyRow(it.threadId); markViews(box, it.threadId); }
+          invalidateLabels(a, box);
           throw error;
         }
+        invalidateLabels(a, box);
         const refresh: string[] = [], later: string[] = [];
         for (const r of results) {
           if ((r.status === "applied" || r.status === "unchanged") && !r.messageId) {
-            if (box.patch(r.threadId, t => ({ ...applyAction(t, action, labelId), ...(r.revision ? { revision: r.revision } : {}) }), true)) follow(box, r.threadId);
+            if (box.acted(r.threadId, action, labelId, r.revision)) follow(box, r.threadId); else markViews(box, r.threadId);
             // Today's service says nothing of the new revision; the next action on this conversation needs it.
             if (!r.revision) later.push(r.threadId);
           } else {
@@ -501,7 +594,6 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
             if (r.status !== "applied" && r.status !== "unchanged") refresh.push(r.threadId); else later.push(r.threadId);
           }
         }
-        if (action === "add_label" || action === "remove_label" || action === "read" || action === "unread") invalidateLabels(box);
         // A refused or uncertain change means this copy is behind: read the conversation once, so the next list is right.
         for (const id of new Set(refresh)) await attempt(() => reread(a, box, id));
         for (const id of new Set(later)) void attempt(() => reread(a, box, id));
@@ -511,17 +603,38 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       async getDraft(id, options) {
         const box = await mine();
         if (!box) return inner.getDraft(id);
-        try { const d = await ask(a, () => inner.getDraft(id)); await attempt(() => box.putDraft(d)); return d; }
-        catch (error) { const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error; }
+        const since = box.asking();
+        const removed = () => new MailError("not-found", "That draft was sent or removed.", { status: 404, reason: "missing" });
+        // A save or a later read that landed meanwhile is newer than this answer, so the editor gets the kept one.
+        const newer = async () => box.superseded(id, since) ? await attempt(() => box.draft(id)) : null;
+        try {
+          const d = await ask(a, () => inner.getDraft(id));
+          // An answer that was already on its way when the draft was confirmed gone says nothing now.
+          if (box.retired(id, since)) throw removed();
+          await attempt(() => box.putDraft(d, since));
+          box.settle(id, since);
+          return (await newer()) ?? d;
+        }
+        catch (error) {
+          if (draftGone(error)) { const saved = await newer(); if (saved) return saved; await retire(a, box, id); }
+          else if (isContentError(error)) box.settle(id, since);
+          else if (soft(error) && box.retired(id)) throw removed();
+          const kept = !options?.fresh && soft(error) ? await attempt(() => box.draft(id)) : null; if (kept) return kept; throw error;
+        }
       },
       async createDraft(input, k, options) {
+        const since = (await mine())?.mark();
         const d = await inner.createDraft(input, k);
         // A replay proves which draft was created. Only the subsequent GET can update the cached contents.
-        if (!options?.replay) await keep(a, d);
+        if (!options?.replay) await keep(a, d, since);
         return d;
       },
-      async patchDraft(id, revision, patch, k) { const d = await inner.patchDraft(id, revision, patch, k); await keep(a, d); return d; },
-      async deleteDraft(id, revision, k) { await inner.deleteDraft(id, revision, k); await gone(a, id); },
+      async patchDraft(id, revision, patch, k) { const since = (await mine())?.mark(); const d = await inner.patchDraft(id, revision, patch, k); await keep(a, d, since); return d; },
+      async deleteDraft(id, revision, k) {
+        try { await inner.deleteDraft(id, revision, k); }
+        catch (error) { const box = await mine(); if (box && draftGone(error)) await retire(a, box, id); throw error; }
+        await gone(a, id);
+      },
       async send(draftId, revision, k) { const r = await inner.send(draftId, revision, k); await gone(a, draftId, true); return r; },
 
       async download(messageId, attachmentId) {
@@ -539,17 +652,44 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     a.adapter = adapter;
     return adapter;
   }
-  const invalidateLabels = (box: Box) => { if (box.meta.labels) { box.meta.labels.at = 0; box.save(); } };
-  async function reread(a: Acct, box: Box, id: string) {
-    const since = box.mark(), epoch = box.meta.epoch;
-    let detail: Detail;
-    // A write used an exact Gmail revision, so the answer is read from Gmail's own side (the mirror may not have followed yet).
-    try { detail = prepared(await ask(a, () => a.inner.detail(id))); }
-    catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); } throw error; }
-    if (live(box, epoch) && isDetail(detail)) {
-      if (box.meta.source === "mirror") detail = await carry(box, detail);
-      learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) follow(box, id);
-    }
+  /** Counts change with any change made here or heard of. A read that began before one is never kept, and callers share one read. */
+  function invalidateLabels(a: Acct, box: Box | null) {
+    a.labelsGen++;
+    if (box?.meta.labels) { box.meta.labels.at = 0; box.meta.labels.outdated = true; box.save(); }
+  }
+  /** Gmail's own counts (the saved mirror's lag behind), kept unless a change overtook the read. */
+  function countLabels(a: Acct, box: Box): Promise<Label[]> {
+    if (a.labelsFlight?.gen === a.labelsGen) return a.labelsFlight.promise;
+    const gen = a.labelsGen;
+    const promise: Promise<Label[]> = (async () => {
+      await align(a, box);
+      const epoch = box.meta.epoch;
+      const items = await ask(a, () => a.inner.labels());
+      if (live(box, epoch) && gen === a.labelsGen) box.setLabels(items);
+      return items;
+    })().finally(() => { if (a.labelsFlight?.promise === promise) a.labelsFlight = null; });
+    a.labelsFlight = { gen, promise };
+    return promise;
+  }
+  // A read under way is shared while nothing here has changed since it began, so the read after a write and the next change's check ask Gmail once.
+  const rereading = new Map<string, { since: number; promise: Promise<Detail> }>();
+  function reread(a: Acct, box: Box, id: string): Promise<Detail> {
+    const key = a.id + "\n" + id, since = box.mark(), under = rereading.get(key);
+    if (under && under.since === since) return under.promise;
+    const promise = (async () => {
+      const epoch = box.meta.epoch;
+      let detail: Detail;
+      // A write used an exact Gmail revision, so the answer is read from Gmail's own side (the mirror may not have followed yet).
+      try { detail = prepared(await ask(a, () => a.inner.detail(id))); }
+      catch (error) { if (error instanceof MailError && error.code === "not-found" && live(box, epoch)) { box.remove(id); follow(box, id); await recheckThreads(a, box, new Map([[id, new Set<string>()]])); } throw error; }
+      if (live(box, epoch) && isDetail(detail)) {
+        if (box.meta.source === "mirror") detail = await carry(box, detail);
+        learn(a, detail); await box.putDetail(detail, since, true); if (live(box, epoch)) { follow(box, id); await recheckThread(a, box, detail); }
+      }
+      return detail;
+    })().finally(() => { if (rereading.get(key)?.promise === promise) rereading.delete(key); });
+    rereading.set(key, { since, promise });
+    return promise;
   }
   /** A body the mirror stated (a damaged or unread one) is kept as stated: a later read never upgrades it to a complete one. */
   async function carry(box: Box, detail: Detail): Promise<Detail> {
@@ -564,13 +704,23 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
       return { ...rest, text: k.text, ...(k.html !== undefined ? { html: k.html } : {}), ...(k.contentGap ? { contentGap: k.contentGap } : {}), ...(k.bodyState ? { bodyState: k.bodyState } : {}) };
     }) };
   }
-  async function stale(a: Acct) { const box = await boxOf(a); if (box) invalidateLabels(box); }
-  async function keep(a: Acct, d: Draft) { const box = await boxOf(a); if (box) { await attempt(() => box.putDraft(d)); a.hot.add("drafts"); } }
+  async function stale(a: Acct) { invalidateLabels(a, await boxOf(a)); }
+  async function keep(a: Acct, d: Draft, since?: number) {
+    const box = await boxOf(a);
+    if (!box) return;
+    if (since === undefined || !box.retired(d.draftId, since)) {
+      box.wroteDraft(d.draftId);
+      await attempt(() => box.putDraft(d, box.mark()));
+      box.settle(d.draftId, since);
+    }
+    draftsOutdated(box);
+  }
   async function gone(a: Acct, id: string, sent = false) {
     const box = await boxOf(a);
     if (!box) return;
-    await attempt(() => box.dropDraft(id));
-    a.hot.add("drafts"); if (sent) a.hot.add("sent");
+    // A queued send can still be undone, so its copy goes but the draft is not called gone.
+    await attempt(() => sent ? box.dropDraft(id) : box.retireDraft(id));
+    draftsOutdated(box, id); if (sent) a.hot.add("sent");
   }
 
   // ---- Status: the account the copy belongs to
@@ -676,8 +826,10 @@ export function createDurable(options: { blobs: Blobs; base: (accountId: string 
     // A page position the service cannot resume from: this folder is read again from its newest page.
     if (!p) { box.meta.backfill = { ...b, cursor: null, rows: 0 }; box.save(); return { more: true, wait: 1_500 }; }
     if (!p.items.every(isThread)) return { more: false, wait: 60_000 };
-    for (const t of p.items) box.put(t, since);
-    const need = p.items.map(t => t.threadId).filter(id => { const r = box.row(id); return !!r && (!r.d || r.d !== r.t.revision || !!r.x); });
+    // A draft row is not its conversation: from this list only conversations nothing else has listed are read.
+    const drafts = FOLDERS[b.folder] === "drafts";
+    if (!drafts) for (const t of p.items) box.put(t, since, folderKey({ folder: FOLDERS[b.folder] }));
+    const need = p.items.map(t => t.threadId).filter(id => { const r = box.row(id); return drafts ? !r : !!r && (!r.d || r.d !== r.t.revision || !!r.x); });
     for (let i = 0; i < need.length; i += tune.concurrency) {
       await Promise.all(need.slice(i, i + tune.concurrency).map(async id => {
         try {

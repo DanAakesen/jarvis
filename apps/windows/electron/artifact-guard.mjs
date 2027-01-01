@@ -24,10 +24,10 @@ export function guardArtifactFrames(contents,artifacts){
   contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
   artifacts.arm();
 }
-/** Only the app itself, a stored artifact and (in development) the dev server may load. Everything else is cancelled before it leaves the PC. */
-export function allowsRequest(rawUrl,{artifacts,development=false}){
+/** Only the app itself, a stored artifact, a picture of an open email and (in development) the dev server may load. Everything else is cancelled before it leaves the PC. */
+export function allowsRequest(rawUrl,{artifacts,pictures,development=false}){
   const url=new URL(rawUrl);
-  return artifacts.has(rawUrl)||["file:","devtools:"].includes(url.protocol)||
+  return artifacts.has(rawUrl)||!!pictures?.has(rawUrl)||["file:","devtools:"].includes(url.protocol)||
     development&&["http:","ws:"].includes(url.protocol)&&url.hostname==="127.0.0.1"&&url.port==="5178";
 }
 

@@ -44,8 +44,8 @@ export function publicAddress(address){
 }
 
 /** The url a request may fetch, or null: https, a public-looking name (never an address, never a single label), the default port, no credentials. */
-export function safeImageUrl(raw){
-  if(typeof raw!=="string"||raw.length>imageLimits.url)return null;
+export function safeImageUrl(raw,longest=imageLimits.url){
+  if(typeof raw!=="string"||raw.length>longest)return null;
   let url;
   try{url=new URL(raw);}catch{return null;}
   const host=url.hostname;
@@ -106,7 +106,7 @@ export function createImageBroker({resolve=host=>dns.promises.lookup(host,{all:t
 
   /** The picture at `raw`, or ImageRefused. */
   async function fetchImage(raw,outer){
-    let url=safeImageUrl(raw);
+    let url=safeImageUrl(raw,cap.url);
     if(!url)throw new ImageRefused("url");
     const control=new AbortController();
     const timer=setTimeout(()=>control.abort(),cap.milliseconds);
@@ -122,7 +122,7 @@ export function createImageBroker({resolve=host=>dns.promises.lookup(host,{all:t
           const location=response.headers.location;
           if(hops>=cap.redirects||typeof location!=="string")throw new ImageRefused("redirect");
           let next;
-          try{next=safeImageUrl(new URL(location,url).href);}catch{next=null;}
+          try{next=safeImageUrl(new URL(location,url).href,cap.url);}catch{next=null;}
           if(!next)throw new ImageRefused("redirect-target");
           url=next;continue;
         }
@@ -194,7 +194,7 @@ export function createImageBroker({resolve=host=>dns.promises.lookup(host,{all:t
     /** The picture at `raw`; `signal` is the document's own cancellation of this one ask. */
     function get(raw,signal){
       if(closed)return Promise.reject(refuse("closed"));
-      const url=safeImageUrl(raw);
+      const url=safeImageUrl(raw,cap.url);
       if(!url)return Promise.reject(refuse("url"));
       if(signal?.aborted){stats.cancelled++;return Promise.reject(refuse("cancelled"));}
       const key=url.href;

@@ -1,6 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {ballOf,floorStatusError,floorRows,onTheLine,pullAction,canConfirm} from "../src/factory/delivery.ts";
+import {releaseState,releaseTitle} from "../src/factory/release-state.ts";
+
+test("A release from the previous service claims only what its runs prove, and no title is a hash",()=>{
+  const sha="a".repeat(40), old=(id,status)=>({id,version:sha,sha,status,createdAt:"2026-12-27T00:29:00Z"});
+  const releases={project:{id:"1"},releases:[old("1","building"),old("2","building"),old("3","released")],pullRequests:[],
+    workflowRuns:[{id:"w",workflow:"Deploy",headSha:sha,status:"completed",conclusion:"success",completedAt:"2026-12-27T00:40:00Z",releaseId:"2"}],
+    deployments:[{id:"d",releaseId:"3",environment:"ios-testflight",status:"success",at:"2026-12-27T00:40:00Z"}],
+    graph:{truncated:false,commits:[{sha,message:"Keep the composer visible\n\nBody",author:"a",committedAt:"2026-12-27T00:29:00Z"}]}};
+  assert.deepEqual(releases.releases.map(r=>releaseState(r,releases)),["unconfirmed","released","unconfirmed"]);
+  assert.equal(releaseState({...releases.releases[0],state:"current"},releases),"current");
+  assert.equal(releaseTitle(releases.releases[0],releases),"Keep the composer visible");
+  assert.equal(releaseTitle(releases.releases[0],{...releases,graph:undefined}),undefined);
+
+  const run=(workflow,conclusion,releaseId="1")=>({id:workflow+conclusion,workflow,headSha:sha,status:"completed",conclusion,completedAt:"2026-12-27T00:40:00Z",releaseId});
+  const claimed=(...workflowRuns)=>releaseState(releases.releases[0],{...releases,workflowRuns});
+  assert.equal(claimed(run("Upload TestFlight build 387","success")),"unconfirmed","an upload is not a release");
+  assert.equal(claimed(run("Upload TestFlight build 387","failure")),"failed");
+  assert.equal(claimed(run("Deploy preview","success")),"unconfirmed");
+  assert.equal(claimed(run("Deploy","success"),run("Runner deploy","cancelled")),"unconfirmed","a partial deployment");
+  assert.equal(releaseState({...releases.releases[2]},{...releases,deployments:[]}),"unconfirmed","a stored release without evidence");
+});
 
 const task=(id,state,extra={})=>({id,projectId:"1",title:"Task "+id,request:"",state,agent:"codex",attemptCount:1,createdAt:"2026-01-0"+id+"T08:00:00Z",startedAt:"2026-01-01T09:00:00Z",...extra});
 const report=(taskId,flowStep,extra={})=>({taskId,flowStep,headline:"",explanation:null,checkedAt:"2026-01-01T10:00:00Z",pullRequest:null,canMerge:false,canRerun:false,...extra});

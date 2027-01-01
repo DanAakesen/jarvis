@@ -86,6 +86,8 @@ interface Window {
     mailbox?: (operation:string,input?:Record<string,unknown>)=>Promise<unknown>;
     mailSave?: (name:string,bytes:Uint8Array)=>Promise<boolean>;
     mailSelect?: (value:{accountId:string;threadId:string;messageId:string;revision:string}|null)=>Promise<void>;
+    /** Remote pictures of an opened email: local addresses for them, served without the Jarvis session until `close`. */
+    mailPictures?: {open:(urls:string[])=>Promise<{id:string;urls:string[]}>;close:(id:string)=>Promise<void>};
     uploadAttachment:(name:string,bytes:Uint8Array)=>Promise<{id:string;name:string;size:number}>;
     listDisplays:()=>Promise<{kind:"jarvis"|"screen";id:string;name:string}[]>;
     chooseDisplay:(id:string)=>Promise<void>;
