@@ -106,7 +106,10 @@ final class JarvisClientTransportTests: XCTestCase {
         let confirmed = try await api.respond(to: undo, confirmDelete: true)
         XCTAssertEqual(preview, .undoPreview("Check the invoice"))
         XCTAssertEqual(changed, .unavailable)
-        XCTAssertEqual(retry, .busy)
+        XCTAssertEqual(retry, .retryLookup)
+        XCTAssertTrue(retry.canRetry)
+        XCTAssertFalse(JarvisNotificationResult.unverified.canRetry)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisNotificationResult.self, from: WatchCodec.encode(retry)), retry)
         XCTAssertEqual(confirmed, .undone)
         let requests = await transport.recordedRequests()
         for (request, operation) in zip(requests, ["preview", "delete", "delete", "delete"]) {

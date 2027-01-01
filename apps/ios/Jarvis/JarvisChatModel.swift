@@ -3535,7 +3535,8 @@ final class JarvisChatModel: ObservableObject {
         }
         await JarvisAppCache.invalidate(.notifications)
         await refreshActivity()
-        if case .answer = action { _ = await refreshHistory(.liveUpdate) }
+        // Both answers and corrections are saved on the original turn. Reconcile without replacing the draft.
+        _ = await refreshHistory(.liveUpdate)
     }
 
     func resolve(_ confirmation: PendingConfirmation, decision: ConfirmationDecision) async {

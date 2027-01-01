@@ -80,7 +80,8 @@ public enum JarvisNotificationAction: Sendable, Equatable, Codable {
 }
 
 public enum JarvisNotificationResult: Sendable, Equatable, Codable {
-    case correctionSent, answerSaved, undoPreview(String), undone, unavailable, busy, unverified, invalidText
+    case correctionSent, answerSaved, undoPreview(String), undone, unavailable, busy, retryLookup, unverified, invalidText
+    public var canRetry: Bool { self == .busy || self == .retryLookup }
     public var message: String {
         switch self {
         case .correctionSent: "Change requested. The original was declined."
@@ -89,6 +90,7 @@ public enum JarvisNotificationResult: Sendable, Equatable, Codable {
         case .undone: "Task creation undone."
         case .unavailable: "This item changed or is no longer waiting. Check Jarvis for the latest."
         case .busy: "Jarvis is still working. Try again shortly."
+        case .retryLookup: "Couldn’t check the task. Try again to review it."
         case .unverified: "Couldn’t verify the result. Check Jarvis before trying again."
         case .invalidText: "Check the length of your response and try again."
         }
@@ -166,7 +168,8 @@ extension JarvisApprovalsClient {
                 return .undoPreview(task)
             case (200, "undone"): return .undone
             case (404, "gone"), (409, "changed"): return .unavailable
-            case (503, "running"), (503, "retry"): return .busy
+            case (503, "running"): return .busy
+            case (503, "retry"): return .retryLookup
             default: return .unverified
             }
         }

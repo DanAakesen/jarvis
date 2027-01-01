@@ -123,7 +123,7 @@ final class JarvisNotificationResponses {
             var retryable = false
             do {
                 result = try await JarvisApprovalsClient(client: client).respond(to: action, confirmDelete: confirmDelete)
-                retryable = result == .busy
+                retryable = result.canRetry
             } catch {
                 result = .unverified
                 retryable = JarvisReplyNotificationTarget.isPassingSelectionFailure(error)

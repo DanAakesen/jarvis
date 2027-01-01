@@ -439,7 +439,7 @@ final class WatchConnection: NSObject, ObservableObject, WCSessionDelegate {
                         deliverNotification()
                         return
                     }
-                    dispatched = notifications.finish(item, message: result.message, retry: result == .busy)
+                    dispatched = notifications.finish(item, message: result.message, retry: result.canRetry)
                 }
             } catch {
                 guard epoch == cacheGeneration else { return }
