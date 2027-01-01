@@ -1718,7 +1718,8 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
         expect(turn.text).toMatch(/live sources.*ask one focused question.*follow through on his answer/u);
         expect(turn.text).toContain('act once, verify the result');
         expect(turn.text).not.toMatch(/offer completion|offer a concrete next step|do not re-run (a tool|tools)/iu);
-        expect(turn.text).toMatch(/calendar_list_events.*complete live check.*conflict-free.*calendar_create_event/u);
+        expect(turn.text).toMatch(/calendar_list_events.*complete live check.*missing, use calendar_create_event.*overlap is normal/u);
+        expect(turn.text).not.toContain('conflict-free');
         expect(turn.text).toContain('exclusive endDate');
         expect(turn.text).toMatch(/vault_search.*vault_task_create/u);
         // The first turn also lists the tool in the capability index. Count the instruction itself.
