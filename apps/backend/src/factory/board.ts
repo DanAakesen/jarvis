@@ -192,6 +192,7 @@ export interface WorkIssue {
   url: string;
   state: 'open' | 'closed';
   stateReason: 'completed' | 'not_planned' | 'reopened' | null;
+  closedAt?: string | null;
 }
 
 export interface WorkBranch {
@@ -881,7 +882,8 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       }
       const reason = raw.state_reason;
       const stateReason = reason === 'completed' || reason === 'not_planned' || reason === 'reopened' ? reason : null;
-      return { number, url: raw.html_url, state: raw.state, stateReason };
+      const closedAt = typeof raw.closed_at === 'string' ? raw.closed_at : null;
+      return { number, url: raw.html_url, state: raw.state, stateReason, closedAt };
     },
     async readIssueLabels(repository, token, numbers) {
       if (!repositoryPattern.test(repository) || !token || token.length > 4096) {

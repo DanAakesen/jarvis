@@ -7,6 +7,7 @@ type Words = Readonly<Record<string, Readonly<Record<ReadoutLanguage, string>>>>
 const shownPullRequests = 3;
 const verdicts: Words = {
   delivered: { en: 'delivered', da: 'leveret' },
+  completed: { en: 'done', da: 'færdig' },
   in_progress: { en: 'in progress', da: 'i gang' },
   waiting: { en: 'waiting', da: 'venter' },
   unconfirmed: { en: 'not confirmed', da: 'ikke bekræftet' },
@@ -62,6 +63,8 @@ function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
     if (warning === "Dan's test of this change failed.") return [words.testFailed];
     if (warning === 'Dan approved this test.') return [words.testApproved];
     if (warning === 'Delivery of the app is not confirmed.') return [words.appUnconfirmed];
+    if (warning === 'The app release is not independently confirmed.') return [words.appUnproven];
+    if (warning === 'The release is not independently confirmed.') return [words.unproven];
     if (warning === 'Claimed, but no agent is executing it.') return [words.claimedIdle];
     const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
     return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
@@ -123,6 +126,8 @@ const wording = {
     testFailed: 'Your test of it failed.',
     testApproved: 'You approved the test.',
     appUnconfirmed: 'Delivery of the app is not confirmed.',
+    appUnproven: 'The app release is not independently confirmed.',
+    unproven: 'The release is not independently confirmed.',
     claimedIdle: 'It is claimed, but no agent is working on it.',
     otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
@@ -144,6 +149,8 @@ const wording = {
     testFailed: 'Din test af den fejlede.',
     testApproved: 'Du har godkendt testen.',
     appUnconfirmed: 'Levering af appen er ikke bekræftet.',
+    appUnproven: 'Udgivelsen af appen er ikke bekræftet særskilt.',
+    unproven: 'Udgivelsen er ikke bekræftet særskilt.',
     claimedIdle: 'Sagen er taget, men ingen agent arbejder på den.',
     otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',

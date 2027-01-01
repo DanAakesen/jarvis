@@ -259,20 +259,31 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
   for (const pull of answered) confirmed?.recordPull(project.repo, pull);
   if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
-  // Dan's answer to a test, until it is replaced: a failed one is never told as delivered. The saved verdict outlasts the label.
+  // Dan's answer to a test, until it is replaced. The saved verdict outlasts the label, which goes once the issue is closed.
   const testing = issue !== null && awaitsDanTest(issue);
-  const testAnswer = issue?.state === 'open' && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
+  const answer = issue && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
     .then((saved) => saved.get(issueNumber!)?.verdict ?? null).catch(() => null) ?? null : null;
+  // A failed one only concerns an issue that is still open.
+  const testAnswer = answer === 'approved' || issue?.state === 'open' ? answer : null;
   const approved = testAnswer === 'approved';
+  // Why GitHub closed an approved issue tells completed work from dropped work.
+  const closure = approved && issue?.state === 'closed' && app.factoryBoardReader.readIssue
+    ? await read(async () => app.factoryBoardReader.readIssue!(project.repo, await repositoryToken(), issueNumber!),
+      'Issue close reason unavailable.')
+    : null;
+  const closedAt = Date.parse(closure?.closedAt ?? '');
+  // Once closed, a later merge is not what the closure delivered and an open pull request does not reopen it.
+  const counts = (pull: WorkPullRequest) => issue?.state === 'open' ||
+    (pull.state === 'merged' && !(Date.parse(pull.mergedAt ?? '') > closedAt));
   // As the overview: an approved change is mostly linked only by `Refs`, so the newest of those counts for it.
   const referring = approved && app.factoryBoardReader.readPullFiles
-    ? await referringPull(answered.filter((pull) => !pulls.includes(pull) && pull.refsIssues?.includes(issueNumber!)), pulls,
-      project.default_branch, async (number) => {
-        const files = await read(async () => ({
-          paths: await app.factoryBoardReader.readPullFiles!(project.repo, await repositoryToken(), number),
-        }), 'Pull request files unavailable.');
-        return files && (files.paths === null || !documentationOnly(files.paths));
-      })
+    ? await referringPull(answered.filter((pull) => !pulls.includes(pull) && pull.refsIssues?.includes(issueNumber!) &&
+      counts(pull)), pulls, project.default_branch, async (number) => {
+      const files = await read(async () => ({
+        paths: await app.factoryBoardReader.readPullFiles!(project.repo, await repositoryToken(), number),
+      }), 'Pull request files unavailable.');
+      return files && (files.paths === null || !documentationOnly(files.paths));
+    })
     : null;
   if (referring) pulls.push(referring);
   result.pullRequests = pulls.map((pull) => ({
@@ -397,8 +408,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
+  // GitHub closed it as completed after his approval. That makes it done, and is not proof of a release.
+  const completed = closure?.stateReason === 'completed';
   if (testAnswer) warnings.push(testAnswer === 'failed' ? "Dan's test of this change failed." : 'Dan approved this test.');
-  if (appUnproven && !openPull && delivery.length > 0) warnings.push('Delivery of the app is not confirmed.');
+  if (appUnproven && !completed && !openPull && delivery.length > 0) warnings.push('Delivery of the app is not confirmed.');
   // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
   if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
@@ -409,7 +422,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
   else if (rollingOut) result.verdict = running ? 'in_progress' : idle();
   else if (result.deployments.some((deployment) => deployment.status === 'failed')) result.verdict = 'waiting';
-  else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
+  else if (completed && !notInDefault.length) {
+    warnings.push(appUnproven ? 'The app release is not independently confirmed.' : 'The release is not independently confirmed.');
+    result.verdict = 'completed';
+  } else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
     result.verdict = 'unconfirmed';
   } else if (blocked) result.verdict = 'waiting';
   else if (running) result.verdict = 'in_progress';

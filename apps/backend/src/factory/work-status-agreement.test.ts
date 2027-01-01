@@ -133,7 +133,15 @@ function actionsFetch(answer: Scenario['actions']) {
 
 /** What surrounds the deployment: the issue, its Factory tasks and its pull request. The default is a closed issue with a merged pull request. */
 interface World {
-  issue?: { state?: 'open' | 'closed'; labels?: string[] };
+  issue?: {
+    state?: 'open' | 'closed'; labels?: string[];
+    /** Why and when GitHub closed it: as completed, now, unless said otherwise. */
+    stateReason?: 'completed' | 'not_planned'; closedAt?: string;
+  };
+  /** Dan's saved answer, which outlasts the label. */
+  saved?: 'approved' | 'failed';
+  /** What the pull request does to the issue; it closes it when omitted. */
+  names?: 'refs' | 'nothing';
   tasks?: TaskRecord[];
   /** Omitted: a merged pull request. `null`: the work has no pull request. */
   pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks']; draft?: boolean } | null;
@@ -162,7 +170,7 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
     const state = world.pull?.state ?? 'merged';
     return {
       number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
-      mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+      mergeSha: state === 'merged' ? sha : null, linkedIssues: world.names ? [] : [20], refsIssues: world.names === 'refs' ? [20] : [],
       ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
       ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
     };
@@ -186,6 +194,15 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
       },
       readDeployNeed: async () => world.deployNeed ?? 'not_needed',
       readBlockedBy: async () => world.blockedBy ?? [],
+      readPullFiles: async () => ['apps/ios/Chat.swift'],
+      readIssue: async () => ({
+        number: 20, url: 'https://github.com/acme/app/issues/20', state: world.issue?.state ?? 'closed',
+        stateReason: world.issue?.stateReason ?? 'completed', closedAt: world.issue?.closedAt ?? at(0),
+      }),
+    },
+    testVerdictStore: {
+      current: async () => new Map(world.saved
+        ? [[20, { verdict: world.saved, rounds: 1, completedAt: now - minutes(2), revision: 'r'.repeat(32) }]] : []),
     },
     systemHealthDiagnostics: diagnostics,
   } as unknown as FastifyInstance;
@@ -203,7 +220,9 @@ async function readOverview(records: ReleaseViewRecords, mergedAt: number, answe
     blockedBy, blockedByCount: blockedBy.length, body: null,
   };
   const evidence = new Map<number, IssueEvidence>();
-  if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
+  // Only a pull request that closes the issue is its delivery evidence.
+  if (world.names) evidence.set(20, { pull: null, readAt: now, failed: false });
+  else if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
     evidence.set(20, world.unreadable
       ? { pull: null, readAt: now, failed: true }
       : {
@@ -385,7 +404,7 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       world: World;
       /** Minutes since the merge; 5 when omitted. */
       mergedAgo?: number;
-      verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
+      verdict: 'delivered' | 'completed' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
       tone: FactoryOverviewItem['tone'];
       health: 'ok' | 'degraded' | 'unknown';
       en: string[];
@@ -397,8 +416,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       boardNeedsDan?: number;
     }
     const toneOf = {
-      delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan',
-      ready_for_test: 'needs_dan',
+      delivered: 'done', completed: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued',
+      needs_attention: 'needs_dan', ready_for_test: 'needs_dan',
     } as const;
     const stories: Story[] = [
       {
@@ -597,6 +616,20 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         da: ['Status for Jarvis: venter.', 'Sagen er taget, men ingen agent arbejder på den.'],
       },
       {
+        name: 'an approved app change closed as completed, delivered by `Refs`, its label removed',
+        world: { issue: { labels: ['bug', 'area:iphone'] }, saved: 'approved', names: 'refs' },
+        verdict: 'completed', tone: 'done', health: 'ok', headline: 'Closed without a merged pull request',
+        en: ['Status for Jarvis: done.', 'You approved the test.', 'Pull request #77: merged.', 'The app release is not independently confirmed.'],
+        da: ['Status for Jarvis: færdig.', 'Du har godkendt testen.', 'Udgivelsen af appen er ikke bekræftet særskilt.'],
+      },
+      {
+        name: 'an approved server change closed as completed, delivered by `Refs`',
+        world: { issue: { labels: ['area:backend'] }, saved: 'approved', names: 'refs' },
+        verdict: 'delivered', tone: 'done', health: 'ok', headline: 'Closed without a merged pull request',
+        en: ['Status for Jarvis: delivered.', 'You approved the test.'],
+        da: ['Status for Jarvis: leveret.', 'Du har godkendt testen.'],
+      },
+      {
         name: 'a merge into a round branch on a closed issue',
         world: { base: 'round/windows-1' },
         records: empty,
@@ -645,6 +678,32 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         expect(danish).not.toContain('kræver din beslutning');
       }
       if (story.name.startsWith('a verified merge')) expect(overview.drift).toHaveLength(1);
+    });
+
+    const app = { labels: ['area:iphone'] };
+    const server = { labels: ['area:backend'] };
+    const failed = scenarios.find((scenario) => scenario.name === 'a failed production deployment')!.records(mergedAt);
+    it.each([
+      ['closed as not planned', { issue: { ...app, stateReason: 'not_planned' }, saved: 'approved', names: 'refs' }, 'unconfirmed'],
+      ['closed without his approval', { issue: server, names: 'refs' }, 'unconfirmed'],
+      ['sent back by him', { issue: server, saved: 'failed', names: 'refs' }, 'unconfirmed'],
+      ['delivered only by an unrelated pull request', { issue: server, saved: 'approved', names: 'nothing' }, 'completed'],
+      ['with no pull request at all', { issue: app, saved: 'approved', pull: null }, 'completed'],
+      ['with its label still on', { issue: { labels: ['test-approved', 'area:iphone'] } }, 'completed'],
+    ] as const)('reads a closed issue %s honestly', async (_, world, verdict) => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const status = await getWorkStatus(statusApp(live, mergedAt, undefined, world as unknown as World), { issueNumber: 20 });
+      expect(status.verdict).toBe(verdict);
+    });
+
+    it('does not call a closed approval done over a failed deployment, and keeps later follow-ups out of it', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const closed = (closedAt: string): World => ({ issue: { ...server, closedAt }, saved: 'approved', names: 'refs' });
+      const read = async (world: World) => (await getWorkStatus(statusApp(failed, mergedAt, undefined, world), { issueNumber: 20 }));
+      expect((await read(closed(at(0)))).verdict).toBe('waiting');
+      // Merged after the issue was closed, so it is not what that closure delivered.
+      expect(await read(closed(new Date(mergedAt - minutes(1)).toISOString())))
+        .toMatchObject({ verdict: 'completed', pullRequests: [], deployments: [] });
     });
   });
 });

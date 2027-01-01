@@ -45,7 +45,8 @@ export class SystemHealthDiagnostics {
   /** `idle` marks a `waiting` that only means no agent is executing. */
   recordWork(status: WorkStatus, idle = false): void {
     const current = status.verdict !== 'ready_for_test';
-    const failing = status.verdict !== 'delivered' && (status.deployments.some((deployment) => deployment.status === 'failed') ||
+    const done = status.verdict === 'delivered' || status.verdict === 'completed';
+    const failing = !done && (status.deployments.some((deployment) => deployment.status === 'failed') ||
       status.pullRequests.some((pull) => (current && pull.state === 'closed') || (pull.state === 'open' && pull.checks === 'failed')) ||
       (current && status.tasks.some((task) => task.state === 'NeedsAttention')));
     const attention = failing || status.verdict === 'needs_attention' || (status.verdict === 'waiting' && !idle);
