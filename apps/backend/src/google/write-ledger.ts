@@ -62,6 +62,9 @@ export class GoogleWriteNotRecorded extends ToolFailure {
 }
 
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+/** A title or place as space-padded plain words, so one can be found inside another at word boundaries. */
+export const words = (value: string) => ' ' + value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+const rewords = (left: string, right: string) => words(left).includes(words(right)) || words(right).includes(words(left));
 const keyOf = (write: GoogleWrite) => `google.write.${digest(JSON.stringify([write.messageId, write.effect]))}`;
 type BatchStatus = 'completed' | 'unverified' | 'failed' | 'not_attempted';
 const targetsKey = (messageId: string) => `google.targets.${digest(messageId)}`;
@@ -159,8 +162,8 @@ export function googleWriteLedger(store?: SettingsStore) {
     return next;
   }
 
-  // Only successes returned in this live turn can precede a distinct action. A concurrent call,
-  // another grant, an interrupted write or a replay after restart cannot establish that ordering.
+  // Successes returned in this live turn can precede a distinct action. Events asked for together also can, once the
+  // first succeeded and the titles are clearly different. An interrupted write, another grant or a restart cannot.
   const completed = new WeakMap<object, Map<string, string>>();
 
   // Reserve every target in one compare-and-write. Release only this worker's token,
@@ -299,8 +302,14 @@ export function googleWriteLedger(store?: SettingsStore) {
     const content = digest(write.content);
     const owner = randomUUID();
     const together = new Set([write.content, ...write.together ?? []].map(digest));
-    const subject = digest(write.subject.normalize('NFC').trim().toLowerCase());
+    const subject = write.subject.normalize('NFC').trim().toLowerCase();
     const prior = new Map(completed.get(write.turn));
+    const follows = (earlier: string) => {
+      const returned = prior.get(earlier);
+      if (returned !== undefined) return returned !== subject;
+      const beside = write.effect.startsWith('event:') ? completed.get(write.turn)?.get(earlier) : undefined;
+      return beside !== undefined && !rewords(beside, subject);
+    };
     return inTurn(key, async () => {
       if (signal.aborted) throw new GoogleWriteNotStarted();
       let claimed: GoogleWriteOutcome | undefined;
@@ -308,8 +317,7 @@ export function googleWriteLedger(store?: SettingsStore) {
         claimed = await update<GoogleWriteOutcome | undefined>(key, (entries, blocked) => {
           const same = entries.find((entry) => entry.content === content);
           if (same) return { value: { kind: 'earlier', ...(same.result ? { result: same.result } : {}) } };
-          const conflicts = entries.filter(entry => !entry.result || (!together.has(entry.content) &&
-            (!prior.has(entry.content) || prior.get(entry.content) === subject)));
+          const conflicts = entries.filter(entry => !entry.result || (!together.has(entry.content) && !follows(entry.content)));
           if (conflicts.length) return { value: { kind: 'conflict', completed: conflicts.every(entry => !!entry.result) } };
           if (blocked) return { value: { kind: 'conflict', completed: false, blockedBatch: true } };
           return { entries: [...entries, { content, owner }], value: undefined };
