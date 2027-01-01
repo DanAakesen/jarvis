@@ -499,7 +499,7 @@ public final class JarvisHomeBriefingModel {
         if kind == .queued || kind == .coalesced { startWatch(base: base) }
     }
 
-    private static func seconds(_ duration: Duration) -> TimeInterval {
+    static func seconds(_ duration: Duration) -> TimeInterval {
         Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
     }
 

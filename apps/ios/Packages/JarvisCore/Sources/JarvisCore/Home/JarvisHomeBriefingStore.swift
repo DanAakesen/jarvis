@@ -554,7 +554,7 @@ public final class JarvisHomeBriefingStore {
         case .success(.olderServer): return nil
         case .failure(let busy as JarvisHomeBriefingBusy):
             guard busy.retryAfter <= .seconds(10) else { return nil }
-            try? await sleep(Double(busy.retryAfter.components.seconds))
+            try? await sleep(JarvisHomeBriefingModel.seconds(busy.retryAfter))
         case .failure(JarvisClientError.serviceUnavailable): break
         case .failure(JarvisClientError.httpStatus(let status)): guard status >= 500 else { return nil }
         case .failure(let error): guard Self.isOffline(error) else { return nil }
@@ -655,7 +655,7 @@ public final class JarvisHomeBriefingStore {
         var named = busy?.retryAfter
         if case JarvisClientError.rateLimited(let wait) = error { named = wait }
         guard let named else { return }
-        let seconds = min(Double(named.components.seconds), 3_600)
+        let seconds = min(JarvisHomeBriefingModel.seconds(named), 3_600)
         guard seconds > 0 else { return }
         let until = max(holdUntil ?? .distantPast, now().addingTimeInterval(seconds))
         holdUntil = until
