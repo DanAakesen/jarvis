@@ -596,19 +596,50 @@ final class FactoryReleaseTimelineTests: XCTestCase {
     }
 
     func testAnOlderOrFailedReadNeverReplacesTheWidgetsFigures() throws {
-        let data = JarvisReleaseWidgetData(timeline: try widgetTimeline)
-        let older = JarvisReleaseWidgetData(
-            projectID: data.projectID, doneHours: 48, timeZone: data.timeZone,
-            observedAt: data.observedAt.addingTimeInterval(-60), isServerStale: false, now: [], today: [],
-            day: data.day, todayFrom: nil, releases: [])
-        let shown = JarvisReleaseWidgetData.section(after: .reading(data), over: .init())
-        XCTAssertEqual(JarvisReleaseWidgetData.section(after: .reading(older), over: shown).value, data)
-        let failed = JarvisReleaseWidgetData.section(after: .failed(projectID: "1", isOffline: true), over: shown)
-        XCTAssertEqual(failed, .init(status: .offline, value: data))
-        XCTAssertNil(
-            JarvisReleaseWidgetData.section(after: .failed(projectID: "2", isOffline: false), over: shown).value,
-            "Another project's figures are not kept")
-        XCTAssertNil(JarvisReleaseWidgetData.section(after: .unavailable, over: shown).value)
+        let data = JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now)
+        func reading(repo: String, observed: TimeInterval = 0, asked: TimeInterval) -> JarvisReleaseWidgetData {
+            JarvisReleaseWidgetData(
+                projectID: data.projectID, doneHours: 48, timeZone: data.timeZone,
+                observedAt: data.observedAt.addingTimeInterval(observed), isServerStale: false, now: [], today: [],
+                day: data.day, todayFrom: nil, releases: [], repo: repo, askedAt: now.addingTimeInterval(asked))
+        }
+        func section(
+            _ read: JarvisReleaseWidgetData.Read,
+            over stored: JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData>
+        ) -> JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData> {
+            JarvisReleaseWidgetData.section(after: read, over: stored)
+        }
+        let shown = section(.reading(data), over: .init())
+        XCTAssertEqual(section(.reading(reading(repo: "example/example", observed: -60, asked: 5)), over: shown), shown)
+        // The project moved: a later read wins although it observed earlier, and a late old one changes nothing.
+        let moved = reading(repo: "example/moved", observed: -3_600, asked: 10)
+        let after = section(.reading(moved), over: shown)
+        XCTAssertEqual(after.value, moved)
+        XCTAssertEqual(section(.reading(reading(repo: "example/example", observed: 60, asked: 5)), over: after), after)
+        // A temporary failure keeps this repository's figures, never another's, and an earlier one says nothing.
+        let failed = section(
+            .failed(projectID: "1", repo: nil, isOffline: true, askedAt: now.addingTimeInterval(20)), over: after)
+        XCTAssertEqual(failed, .init(status: .offline, value: moved))
+        XCTAssertNil(section(
+            .failed(projectID: "1", repo: "example/other", isOffline: false, askedAt: now.addingTimeInterval(20)),
+            over: after).value)
+        XCTAssertEqual(section(.unavailable(askedAt: now.addingTimeInterval(5)), over: after), after)
+        XCTAssertNil(section(.unavailable(askedAt: now.addingTimeInterval(20)), over: after).value)
+    }
+
+    func testWithdrawnAccessRemovesWidgetFiguresAndOnlyWithdrawnAccess() {
+        func read(_ error: any Error, revoked: Bool = false) -> JarvisReleaseWidgetData.Read? {
+            .failure(error, projectID: "1", repo: nil, askedAt: now, isOffline: false, isRevoked: revoked)
+        }
+        for error in [JarvisClientError.notOwner, .httpStatus(403), .httpStatus(404), .httpStatus(410)] {
+            XCTAssertEqual(read(error), .unavailable(askedAt: now), "\(error)")
+        }
+        for error in [JarvisClientError.networkFailure, .serviceUnavailable, .timedOut, .httpStatus(502)] {
+            XCTAssertEqual(read(error), .failed(projectID: "1", repo: nil, isOffline: false, askedAt: now), "\(error)")
+        }
+        XCTAssertNil(read(JarvisClientError.tokenStoreFailure), "Locked, so nothing is known")
+        XCTAssertNil(read(JarvisClientError.signInRequired))
+        XCTAssertEqual(read(JarvisClientError.signInRequired, revoked: true), .unavailable(askedAt: now))
     }
 
     func testReleaseWidgetsOpenReleasesAndOlderSnapshotsStillRead() throws {

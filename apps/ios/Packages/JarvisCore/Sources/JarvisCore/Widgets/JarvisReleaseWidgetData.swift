@@ -56,10 +56,14 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
     /// Where the day's movements start, when that is not its midnight.
     public let todayFrom: Date?
     public let releases: [Release]
+    /// The repository read and when its request began; nil only in a copy saved before they were kept.
+    public let repo: String?
+    public let askedAt: Date?
 
     public init(
         projectID: String, doneHours: Int, timeZone: String, observedAt: Date, isServerStale: Bool, now: [Figure],
-        today: [Figure], day: String, todayFrom: Date?, releases: [Release]
+        today: [Figure], day: String, todayFrom: Date?, releases: [Release], repo: String? = nil,
+        askedAt: Date? = nil
     ) {
         self.projectID = projectID
         self.doneHours = doneHours
@@ -71,9 +75,11 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
         self.day = day
         self.todayFrom = todayFrom
         self.releases = releases
+        self.repo = repo
+        self.askedAt = askedAt
     }
 
-    public init(timeline: FactoryReleaseTimeline) {
+    public init(timeline: FactoryReleaseTimeline, askedAt: Date? = nil) {
         let observed = FactoryOverviewTime.date(timeline.now.observedAt ?? timeline.generatedAt) ?? .distantPast
         let locale = Locale(identifier: "en_GB")
         let clock = FactoryTimelineClock(timeZone: timeline.timeZone, now: observed, locale: locale)
@@ -104,7 +110,7 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
             now: ledger.row(FactoryTimelineLedger.nowID)?.cells.map(Figure.init) ?? [],
             today: header, day: day,
             todayFrom: since.flatMap { clock.day($0) == day && clock.time($0) == "00:00" ? nil : $0 },
-            releases: Array(rows.prefix(Self.releaseLimit)))
+            releases: Array(rows.prefix(Self.releaseLimit)), repo: timeline.project.repo, askedAt: askedAt)
     }
 
     public var isEmpty: Bool { releases.isEmpty && now.allSatisfy { $0.total == nil } }
@@ -145,30 +151,55 @@ public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
     }
 
     /// What one read of the timeline brought.
-    public enum Read: Sendable {
+    public enum Read: Equatable, Sendable {
         case reading(JarvisReleaseWidgetData)
-        case failed(projectID: String, isOffline: Bool)
-        /// The server has no timeline, or there is no project to show.
-        case unavailable
+        /// A read that did not answer; `repo` when the project list named it.
+        case failed(projectID: String, repo: String?, isOffline: Bool, askedAt: Date)
+        /// Access is withdrawn, the server has no timeline or there is no project to show.
+        case unavailable(askedAt: Date)
+
+        /// What a failed read means for the widgets: withdrawn access removes the figures, anything temporary keeps
+        /// them. Nil says nothing, when the stored sign-in could not be read while locked or signing in handles it.
+        /// `isRevoked`: the server rejected that sign-in.
+        public static func failure(
+            _ error: any Error, projectID: String?, repo: String?, askedAt: Date, isOffline: Bool, isRevoked: Bool
+        ) -> Read? {
+            switch error as? JarvisClientError {
+            case .signInRequired: return isRevoked ? .unavailable(askedAt: askedAt) : nil
+            case .tokenStoreFailure: return nil
+            default: break
+            }
+            if JarvisReadFailure.withdrawsValue(error) { return .unavailable(askedAt: askedAt) }
+            return projectID.map { .failed(projectID: $0, repo: repo, isOffline: isOffline, askedAt: askedAt) }
+        }
     }
 
-    /// The section after a read: an older reading never replaces a newer one, a failure keeps this project's last one
-    /// and another project's figures are never kept.
+    /// The section after a read: an older answer never replaces a newer one, a temporary failure keeps this
+    /// repository's last reading and another's figures are never kept.
     public static func section(
         after read: Read, over stored: JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData>
     ) -> JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData> {
+        let kept = stored.value
         switch read {
         case .reading(let data):
-            if let kept = stored.value, kept.projectID == data.projectID, kept.observedAt > data.observedAt {
-                return .init(status: .ok, value: kept)
+            if let kept, kept.projectID == data.projectID {
+                // The same repository keeps the later observation, another one the later request.
+                let isOlder = kept.repo == data.repo
+                    ? (data.observedAt, data.asked) < (kept.observedAt, kept.asked)
+                    : data.asked < kept.asked
+                if isOlder { return .init(status: .ok, value: kept) }
             }
             return .init(status: .ok, value: data)
-        case .failed(let projectID, let isOffline):
-            return .init(
-                status: isOffline ? .offline : .error,
-                value: stored.value.flatMap { $0.projectID == projectID ? $0 : nil })
-        case .unavailable:
+        case .failed(let projectID, let repo, let isOffline, let askedAt):
+            // A request begun before the kept reading's says nothing about it.
+            if let kept, kept.asked > askedAt { return stored }
+            let isSame = kept?.projectID == projectID && (repo == nil || kept?.repo == repo)
+            return .init(status: isOffline ? .offline : .error, value: isSame ? kept : nil)
+        case .unavailable(let askedAt):
+            if let kept, kept.asked > askedAt { return stored }
             return .init(status: .error, value: nil)
         }
     }
+
+    private var asked: Date { askedAt ?? observedAt }
 }

@@ -387,6 +387,18 @@ struct JarvisFactoryArea: View {
             loadingView(releases: isReleases)
         } else if client == nil {
             failureView(retry: onRetryConfiguration)
+        } else if newTaskOpen && store.projects.isEmpty {
+            // The card keeps its words while the list is read or withdrawn, so a failed Create is seen.
+            scrollingPage { _ in
+                if store.isLoadingProjects {
+                    JarvisLoadingPlaceholder(shape: .rows(3), label: copy.text(.loadingTasks))
+                } else {
+                    JarvisFailureNotice(
+                        title: "Factory did not load", message: "Your new task is kept.",
+                        actionTitle: copy.text(.retry)
+                    ) { Task { await store.open(client: client) } }
+                }
+            }
         } else if store.isLoadingProjects && store.projects.isEmpty {
             loadingView(releases: false)
         } else if store.projectsFailed && store.projects.isEmpty {
@@ -965,10 +977,16 @@ struct JarvisFactoryArea: View {
 
     /// Only the Create task button calls this. The model refuses a second call while one is running.
     private func createTask() {
-        guard let client else { return }
         let submitted = draft
+        guard let client, store.page.draft === submitted else {
+            submitted.reportCreateFailure()
+            return
+        }
         Task {
-            guard store.page.draft === submitted else { return }
+            guard store.page.draft === submitted else {
+                submitted.reportCreateFailure()
+                return
+            }
             await submitted.create(client: client, language: language) {
                 guard store.page.draft === submitted else { return }
                 store.page.newTaskOpen = false
