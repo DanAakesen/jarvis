@@ -17,6 +17,7 @@ export interface PiActionReceipt {
   readonly tool: string;
   readonly certainty: PiActionCertainty;
   readonly confirmation: string;
+  readonly undoTarget?: string;
   /** SHA-256 of the tool and its exact arguments: what an autonomous wake set out to do. */
   readonly operationKey?: string;
   /** What that wake was judging: claimed event ids and stable source hashes. */
@@ -83,7 +84,7 @@ export interface PiActionReceiptStore {
    * nothing is written; the check and the write are one step, so two workers cannot both pass it.
    */
   record(action: PiActionReceipt & { readonly check?: PiActionCheck }): Promise<EarlierPiAction | undefined>;
-  settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation' | 'eventRef'>): Promise<void>;
+  settle(owner: string, id: string, outcome: Pick<PiActionReceipt, 'certainty' | 'confirmation' | 'eventRef' | 'undoTarget'>): Promise<void>;
   discard(owner: string, id: string, claimToken?: string): Promise<void>;
   ready(owner: string, runId: string): Promise<void>;
   touch(owner: string, runId: string): Promise<void>;
@@ -262,8 +263,10 @@ export function createPiActionReceiptStore(pool: sql.ConnectionPool, owner: stri
         .input('owner', sql.UniqueIdentifier, ownerId)
         .input('certainty', sql.VarChar(12), outcome.certainty)
         .input('source', sql.UniqueIdentifier, outcome.eventRef ?? null)
+        .input('undoTarget', sql.Char(64), outcome.certainty === 'confirmed' ? outcome.undoTarget ?? null : null)
         .input('confirmation', sql.NVarChar(1500), outcome.confirmation)
         .query(`UPDATE dbo.pi_action_receipts SET certainty = @certainty, confirmation = @confirmation, source_event_id = @source,
+          undo_target = @undoTarget,
           updated_at = SYSUTCDATETIME() WHERE id = @id AND owner_object_id = @owner AND message_id IS NULL;`);
     },
     async discard(ownerInput, id, claimToken) {

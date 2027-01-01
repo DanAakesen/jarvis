@@ -6,6 +6,7 @@ export interface ApprovalNotificationRegistration {
   deviceToken: string;
   showActions: boolean;
   reminderActions?: boolean;
+  notificationKinds?: number;
   timeZone: string;
 }
 
@@ -35,6 +36,7 @@ export function createApprovalNotificationStore(pool: sql.ConnectionPool): Appro
         .input('tokenHash', sql.Char(64), tokenHash)
         .input('showActions', sql.Bit, registration.showActions)
         .input('reminderActions', sql.Bit, registration.reminderActions === true)
+        .input('kinds', sql.TinyInt, registration.notificationKinds ?? null)
         .input('timeZone', sql.VarChar(64), registration.timeZone)
         .query<{ outcome: 'saved' | 'device_limit' | 'invalid_token' }>(`SET XACT_ABORT ON;
           BEGIN TRANSACTION;
@@ -123,6 +125,7 @@ export function createApprovalNotificationStore(pool: sql.ConnectionPool): Appro
             BEGIN
               UPDATE dbo.approval_notification_registrations
                 SET language='en', show_actions=@showActions, reminder_actions=@reminderActions, time_zone=@timeZone,
+                  notification_kinds=@kinds,
                   expires_at=DATEADD(day, 30, SYSUTCDATETIME())
                 WHERE owner_object_id=@owner AND device_token=@token;
               SET @outcome = 'saved';
@@ -131,8 +134,8 @@ export function createApprovalNotificationStore(pool: sql.ConnectionPool): Appro
               WHERE owner_object_id=@owner) < 5
             BEGIN
               INSERT dbo.approval_notification_registrations
-                (registration_id, owner_object_id, device_token, language, show_actions, reminder_actions, time_zone, expires_at)
-                VALUES (@registrationId, @owner, @token, 'en', @showActions, @reminderActions, @timeZone, DATEADD(day, 30, SYSUTCDATETIME()));
+                (registration_id, owner_object_id, device_token, language, show_actions, reminder_actions, time_zone, expires_at, notification_kinds)
+                VALUES (@registrationId, @owner, @token, 'en', @showActions, @reminderActions, @timeZone, DATEADD(day, 30, SYSUTCDATETIME()), @kinds);
               SET @outcome = 'saved';
             END
             ELSE SET @outcome = 'device_limit';
@@ -149,7 +152,7 @@ export function createApprovalNotificationStore(pool: sql.ConnectionPool): Appro
         .query<StoredApprovalNotificationRegistration>(`SELECT TOP (5)
           CONVERT(nvarchar(36), registration_id) AS registrationId,
           device_token AS deviceToken,
-          show_actions AS showActions, reminder_actions AS reminderActions, time_zone AS timeZone
+          show_actions AS showActions, reminder_actions AS reminderActions, time_zone AS timeZone, notification_kinds AS notificationKinds
           FROM dbo.approval_notification_registrations
           WHERE owner_object_id=@owner AND expires_at > SYSUTCDATETIME()
             AND NOT EXISTS (
@@ -169,6 +172,7 @@ export function createApprovalNotificationStore(pool: sql.ConnectionPool): Appro
         deviceToken: registration.deviceToken,
         timeZone: registration.timeZone,
         ...(registration.reminderActions ? { reminderActions: true } : {}),
+        ...(registration.notificationKinds == null ? {} : { notificationKinds: registration.notificationKinds }),
         registrationId: registration.registrationId.toLowerCase(),
         showActions: registration.showActions === true,
       }));

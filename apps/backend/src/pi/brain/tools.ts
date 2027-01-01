@@ -179,6 +179,7 @@ export function createBrainTools(options: {
         relatedCategories: { type: 'array', items: { enum: [...findingCategories] }, maxItems: 4, uniqueItems: true },
         // Any value passes the route's schema check: needs must never refuse or change a call. The tool reads it below.
         needs: {},
+        answerOptions: { type: 'array', items: { type: 'string' } },
         evidenceSources: {
           type: 'array',
           items: { enum: [...sourceIds] },
@@ -281,6 +282,10 @@ export function createBrainTools(options: {
       const eventIds = isRecord(input) && Array.isArray(input.eventIds) ? [...input.eventIds] : [];
       // Only recorded on the run, for counting; it changes no check and no delivery. Unknown or empty counts as not given.
       const needs = isRecord(input) && (messageNeeds as readonly unknown[]).includes(input.needs) ? input.needs as MessageNeed : undefined;
+      const optionsForDan = isRecord(input) && Array.isArray(input.answerOptions) ? input.answerOptions : [];
+      const answers = [...new Set(optionsForDan.filter((value): value is string =>
+        typeof value === 'string' && value.trim().length > 0 && value.length <= 100 &&
+        JSON.stringify(value).length <= 250).map(value => value.trim()))].slice(0, 4);
       const wakeEventIds = new Set((brain.evidence ?? []).flatMap(entry => entry.origin === 'event' && entry.ref !== null ? [entry.ref] : []));
       // Supply a missing citation only for a single ordinary event with its one matching declared source.
       // Never infer an outside read, a scheduled finding, or attribution for a different record.
@@ -660,6 +665,7 @@ export function createBrainTools(options: {
           ...(deliveryTitle === undefined ? {} : { notificationTitle: deliveryTitle }),
           ...(notificationBody === undefined ? {} : { notificationBody }),
           ...(needs ? { needs } : {}),
+          ...(answers.length ? { answerOptions: answers } : {}),
           ...(repeat ? { toldCheck: repeat } : {}),
           evidence: deliveredEvidence.map(entry => ({ ...entry, underlyingSources })),
           followUpIds: deliveredEvidence === canonicalEvidence ? followUpIds : [],

@@ -731,6 +731,7 @@ return {
         /** The iPhone app names itself for a selected message; Windows names itself through windowsOrigin. */
         mailSurface?: 'iphone';
         homeBriefingRef?: HomeBriefingRef;
+        notificationQuestionId?: string;
         draftRevision?: number;
         submissionId?: string;
         attachmentIds?: string[];
@@ -742,6 +743,11 @@ return {
       preValidation: async (request, reply) => {
         if (rejectCoercedDraftRevision(request, reply)) return reply;
         const body: unknown = request.body;
+        if (body && typeof body === 'object' && 'notificationQuestionId' in body &&
+            (typeof body.notificationQuestionId !== 'string' || Object.keys(body).some(key =>
+              !['notificationQuestionId', 'submissionId', 'text', 'engine'].includes(key)))) {
+          return reply.code(400).send({ error: 'invalid_notification_answer' });
+        }
         // A Home follow-up from Windows carries its origin; the iPhone app sends the ref alone.
         if (body && typeof body === 'object' && 'homeBriefingRef' in body &&
           (!homeBriefingRefSchema.safeParse(body.homeBriefingRef).success || 'mailSelection' in body)) {
@@ -767,6 +773,7 @@ return {
             mailSurface: { type: 'string', enum: ['iphone'] },
             draftRevision: draftRevisionSchema,
             submissionId: submissionIdSchema,
+            notificationQuestionId: submissionIdSchema,
             attachmentIds: {
               type: 'array',
               maxItems: 5,
@@ -856,6 +863,22 @@ return {
       // Isolated runtime tests keep their session's selected runtime, independent of the normal chat default.
       // A turn on PI never falls back: an unconfigured PI ends the turn with its own honest error.
       const piRequested = !session.runtimeTest;
+      let questionContext: string | undefined;
+      const questionId = request.body.notificationQuestionId?.toLowerCase();
+      if (questionId) {
+        if (!owner || !submission || !piRequested || submissionKey(submission.id) !== questionId) {
+          return reply.code(400).send({ error: 'invalid_notification_answer' });
+        }
+        if (!app.piAgent || !store.notificationQuestions || !app.proactiveConversationContext) {
+          return reply.code(503).send({ error: 'question_unavailable' });
+        }
+        const [question] = await store.notificationQuestions(owner, questionId);
+        if (!question || question.id !== questionId || question.sessionId !== sessionId) {
+          return reply.code(409).send({ error: 'question_changed' });
+        }
+        questionContext = await app.proactiveConversationContext.read(owner, { sessionId, messageId: question.messageId });
+        if (!questionContext) return reply.code(409).send({ error: 'question_changed' });
+      }
       let homeBriefing: BriefingTurn | undefined;
       if (request.body.homeBriefingRef) {
         if (!owner || !piRequested) return reply.code(400).send({ error: 'invalid_briefing_request' });
@@ -1198,8 +1221,8 @@ return {
                     visualResult = { visualPath: 'caption', visualReason: mapVisionErrorReason(error) };
                   }
                 };
-                let proactiveContext: string | undefined;
-                if (!session.runtimeTest && app.proactiveConversationContext) {
+                let proactiveContext: string | undefined = isSteering ? undefined : questionContext;
+                if (!proactiveContext && !session.runtimeTest && app.proactiveConversationContext) {
                   const readPromise = contextRead ?? app.proactiveConversationContext.read(request.principal!.objectId);
                   contextRead = undefined;
                   // Only the owner context read is independent. A possible draft save still has to pass the gate below first.

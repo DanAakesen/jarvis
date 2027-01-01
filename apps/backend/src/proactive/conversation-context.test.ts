@@ -387,6 +387,12 @@ describe('explicit outreach selection', () => {
     });
     try {
       expect(await chat.read(owner)).toContain('thread:32');
+      const answer = await chat.read(owner, { sessionId: '44', messageId: '31' });
+      expect(answer).toContain('thread:31');
+      expect(answer).not.toContain('thread:32');
+      expect(await chat.read(owner, { sessionId: '45', messageId: '31' })).toBeUndefined();
+      expect(await chat.read(findingB, { sessionId: '44', messageId: '31' })).toBeUndefined();
+      expect(await voice.read(owner)).toContain('thread:32');
       expect(selection).toBeUndefined();
       expect((await open('31', { sessionId: '44' }, findingB)).statusCode).toBe(404);
       expect((await open('31', { sessionId: '45' })).statusCode).toBe(404);

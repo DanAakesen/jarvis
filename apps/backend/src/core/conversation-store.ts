@@ -9,6 +9,15 @@ export type ConversationChannel = 'chat' | 'voice' | 'phone';
 export type ConversationLanguage = 'da' | 'en';
 export type ConversationRole = 'dan' | 'jarvis';
 
+export interface NotificationQuestion {
+  id: string;
+  sessionId: string;
+  messageId: string;
+  summary: string;
+  options: string[];
+  expiresAt: string;
+}
+
 export interface ConversationSession {
   readonly id: string;
   readonly channel: ConversationChannel;
@@ -271,6 +280,7 @@ export interface ConversationStore {
     readonly ownerObjectId?: string;
   }): Promise<ConversationSession>;
   getSession(sessionId: string): Promise<ConversationSession | null>;
+  notificationQuestions?(owner: string, id?: string): Promise<NotificationQuestion[]>;
   endSession(sessionId: string, voiceUsage?: {
     /** Cumulative provider-reported live audio duration. */
     readonly providerVoiceSeconds?: number;
@@ -381,6 +391,7 @@ export interface ConversationStore {
   finishInboxReview?(owner: string, token: string, runId: string, deferred?: boolean): Promise<void>;
   /** Atomically stores a proactive chat message and its durable continuation receipt. */
   addProactiveMessage?(input: {
+    readonly questionOptions?: readonly string[];
     readonly reviewAfter?: 'scheduled' | 'catchup';
     readonly signal?: AbortSignal;
     readonly sessionId: string;

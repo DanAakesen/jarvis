@@ -32,7 +32,7 @@ export interface ConversationSelectionStore {
 export interface ProactiveConversationContext {
   selectMessage?(owner: string, target: MessageTarget): Promise<{ sessionId: string; messageId: string } | undefined>;
   select(owner: string, itemId: string): Promise<boolean>;
-  read(owner: string): Promise<string | undefined>;
+  read(owner: string, answerTo?: MessageTarget): Promise<string | undefined>;
   openedFinding?(owner: string): Promise<OpenedFindingSnapshot | undefined>;
   subscribe(listener: () => Promise<void>): () => void;
 }
@@ -117,7 +117,7 @@ export function createProactiveConversationContext(
       await Promise.all([...listeners].map(listener => listener()));
       return true;
     },
-    async read(owner) {
+    async read(owner, answerTo) {
       if (!owned(owner)) return undefined;
       const at = now();
       const since = new Date(at.getTime() - lifetimeMs);
@@ -132,16 +132,22 @@ export function createProactiveConversationContext(
       };
       // An explicit selection supersedes recency. A missing or changed selection must
       // never silently substitute another message for the one that was opened.
-      const selection = await selections.read().catch(() => null);
+      // An answer to a push carries its own immutable target. A later selection on another
+      // device neither replaces this question nor becomes the object of its answer.
+      const question = answerTo && await exact(answerTo);
+      if (answerTo && (!question || question.delivery.at < since)) return undefined;
+      const selection = question
+        ? { sessionId: question.delivery.sessionId, messageId: question.delivery.messageId, material: question.material, selectedAt: at }
+        : await selections.read().catch(() => null);
       if (selection === null) return JSON.stringify({ proactiveSelection: { status: 'unavailable' } });
       const age = selection ? at.getTime() - selection.selectedAt.getTime() : Infinity;
       const active = selection && age >= 0 && age < lifetimeMs ? selection : undefined;
-      const listed = readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
+      const listed = question ? [] : readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
       let selected: SelectedDelivery | undefined;
       let opened: Record<string, unknown> | undefined;
       let unavailable: Record<string, unknown> | undefined;
       if (active && 'messageId' in active) {
-        const match = await exact(active).catch(() => undefined);
+        const match = question ?? await exact(active).catch(() => undefined);
         if (match && match.material === active.material) selected = match.delivery;
         else unavailable = { openedProactiveMessage: { messageId: active.messageId, status: 'changed_or_unavailable' } };
       } else if (active) {

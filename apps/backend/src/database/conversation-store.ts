@@ -611,6 +611,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return sessionFromRow(row);
     },
 
+    async notificationQuestions(owner, id) {
+      // The shared Chat submission receipt consumes a question on every device. No second answer ledger.
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, id ?? null)
+        .query<{ id: string; sessionId: string; messageId: string; summary: string; options: string; expiresAt: Date }>(`
+          SELECT TOP (10) LOWER(CONVERT(char(36),p.question_id)) AS id,
+            CONVERT(varchar(20),p.session_id) AS sessionId, CONVERT(varchar(20),p.message_id) AS messageId,
+            p.message_text AS summary, p.answer_options AS options, DATEADD(hour,24,p.at) AS expiresAt
+          FROM dbo.pi_message p
+          JOIN dbo.jarvis_sessions s ON s.id=p.session_id AND s.ended_at IS NULL AND s.channel=N'chat'
+          JOIN dbo.messages m ON m.id=p.message_id AND m.jarvis_session_id=p.session_id AND m.role=N'jarvis'
+          WHERE p.owner_object_id=@owner AND p.question_id IS NOT NULL AND (@id IS NULL OR p.question_id=@id)
+            AND p.at>DATEADD(hour,-24,SYSUTCDATETIME()) AND p.at<=SYSUTCDATETIME()
+            AND CONVERT(varbinary(max),m.text)=CONVERT(varbinary(max),p.message_text)
+            AND NOT EXISTS (SELECT 1 FROM dbo.conversation_submissions c WHERE c.owner_object_id=@owner AND c.submission_id=p.question_id)
+            AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests t WHERE t.jarvis_session_id=s.id)
+          ORDER BY p.at DESC,p.id DESC;`);
+      return recordset.map(row => ({ ...row, expiresAt: row.expiresAt.toISOString(), options: JSON.parse(row.options) as string[] }));
+    },
     async getSession(sessionId) {
       const result = await databaseReadRequest(pool)
         .input('sessionId', sql.BigInt, BigInt(sessionId))
@@ -1023,14 +1042,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
           .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('answers', sql.NVarChar(1024), input.questionOptions ? JSON.stringify(input.questionOptions) : null)
           .input('review', sql.VarChar(12), input.reviewAfter ?? null)
           .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review, question_id, answer_options
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps, @actionReceipt, @review
+            @owner, @text, @evidence, @followUps, @actionReceipt, @review, IIF(@answers IS NULL,NULL,NEWID()), @answers
           );`);
         let pushDeliveries: number | undefined;
         if (delivery) {
