@@ -41,8 +41,9 @@ struct JarvisUsageArea: View {
         onOpenProactiveSettings: @escaping () -> Void = {},
         fixedNow: Date? = nil,
         opensLiveCheck: Bool = false,
-        memory: Memory = Memory()
+        memory: Memory? = nil
     ) {
+        let memory = memory ?? Memory()
         self.memory = memory
         self.client = client
         self.providers = providers

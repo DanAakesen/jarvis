@@ -38,11 +38,13 @@ private enum JarvisGatePresentation: Equatable {
     case unlocked
 }
 
-private extension JarvisAppLanguage {
+extension JarvisAppLanguage {
     static var current: JarvisAppLanguage {
         .default
     }
+}
 
+private extension JarvisAppLanguage {
     func text(_ key: JarvisNotesLocalizationKey) -> String {
         JarvisNotesLocalization.string(key, language: self)
     }

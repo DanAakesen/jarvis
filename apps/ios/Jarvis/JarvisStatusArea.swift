@@ -17,8 +17,9 @@ struct JarvisStatusArea: View {
 
     init(
         client: JarvisStatusClient?, language: JarvisAppLanguage,
-        onRetryConfiguration: @escaping () -> Void, fixedNow: Date? = nil, memory: Memory = Memory()
+        onRetryConfiguration: @escaping () -> Void, fixedNow: Date? = nil, memory: Memory? = nil
     ) {
+        let memory = memory ?? Memory()
         self.client = client
         self.language = language
         self.onRetryConfiguration = onRetryConfiguration

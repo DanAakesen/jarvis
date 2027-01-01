@@ -229,8 +229,10 @@ struct JarvisHealthArea: View {
         onMealPhoto: ((Data) -> Void)? = nil,
         quickAction: Binding<JarvisQuickAction?> = .constant(nil),
         requestedTab: Binding<JarvisHealthTab?> = .constant(nil),
-        memory: JarvisHealthPageMemory = JarvisHealthPageMemory()
+        memory: JarvisHealthPageMemory? = nil
     ) {
+        // A default argument is evaluated off the main actor, so a missing memory is made here.
+        let memory = memory ?? JarvisHealthPageMemory()
         self.memory = memory
         let current = JarvisHealthPeriod.make(.thirtyDays, now: now)
         if client != nil, memory.period == current, let kept = memory.dashboard {

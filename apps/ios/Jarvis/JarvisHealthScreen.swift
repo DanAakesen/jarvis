@@ -39,8 +39,9 @@ struct JarvisHealthPage: View {
     init(
         snapshot: JarvisHealthSnapshot, actions: JarvisHealthActions,
         tab: JarvisHealthTab = .overview, span: Binding<JarvisHealthSpan>, syncOpen: Bool = false,
-        requestedTab: JarvisHealthTab? = nil, memory: JarvisHealthPageMemory = JarvisHealthPageMemory()
+        requestedTab: JarvisHealthTab? = nil, memory: JarvisHealthPageMemory? = nil
     ) {
+        let memory = memory ?? JarvisHealthPageMemory()
         self.memory = memory
         _training = State(initialValue: memory.training)
         self.snapshot = snapshot

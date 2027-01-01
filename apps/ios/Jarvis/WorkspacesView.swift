@@ -19,7 +19,8 @@ struct WorkspacesView: View {
 
     private let memory: Memory
 
-    init(runtime: WorkspaceRuntime, memory: Memory = Memory()) {
+    init(runtime: WorkspaceRuntime, memory: Memory? = nil) {
+        let memory = memory ?? Memory()
         self.runtime = runtime
         self.memory = memory
         _query = State(initialValue: memory.query)
