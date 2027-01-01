@@ -179,6 +179,7 @@ private final class JarvisGateModel: ObservableObject {
     /// active pre-ack tasks, leases, waiters, and remembered turns synchronously — even when off Chat or before
     /// `signOutGeneration` recreates ContentView.
     let chatTurnRecovery = JarvisChatTurnRecoveryStore()
+    let pageDrafts = JarvisPageDraftRecovery<JarvisTaskDraft>()
 
     private var heldLink = JarvisHeldLink<JarvisGateItem>()
     let responses = JarvisNotificationResponses()
@@ -364,7 +365,9 @@ private final class JarvisGateModel: ObservableObject {
         }
         tokenStore = try? KeychainTokenStore()
         if let provider = try? MicrosoftAccessTokenProvider(),
-           let client = try? JarvisComposition.makeClient(accessTokenProvider: provider) {
+           let client = try? JarvisComposition.makeClient(
+               accessTokenProvider: provider, sessionOwnerID: { provider.sessionOwnerID }
+           ) {
             self.provider = provider
             self.client = client
             JarvisFactoryLiveActivityController.configure(client: client)
@@ -435,7 +438,9 @@ private final class JarvisGateModel: ObservableObject {
         }
 
         do {
-            let token = try await tokenStore.read()
+            let session = try await tokenStore.readSession()
+            let token = session?.token
+            pageDrafts.activate(ownerID: session?.ownerID, epoch: contentEpoch)
             let isLocked = policy.shouldLock(lastBackgroundedAt: nil, now: Date(), isColdStart: true)
             switch policy.decision(
                 tokenPresent: token.map { !$0.isEmpty } ?? false,
@@ -669,6 +674,7 @@ private final class JarvisGateModel: ObservableObject {
             watchRevocationNotice = nil
             JarvisWatchBridge.shared.configure(client: client)
             await JarvisAppCache.clear()
+            pageDrafts.activate(ownerID: provider?.sessionOwnerID, epoch: contentEpoch + 1)
             JarvisComposition.setAccountAccessSuspended(false)
             contentEpoch += 1
             chatTurnRecovery.reset(toEpoch: contentEpoch)
@@ -687,6 +693,7 @@ private final class JarvisGateModel: ObservableObject {
     func signOut() async {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
+        pageDrafts.clear()
         openedNotification = nil
         openedLink = nil
         linkAccessMayHaveChanged()
@@ -738,6 +745,7 @@ private final class JarvisGateModel: ObservableObject {
 
     func sessionRevoked() {
         responses.reset()
+        pageDrafts.clear()
         chatTurnRecovery.invalidate()
         VoiceScreenModel.shared.invalidateTypedHandoff()
         Task { await signOut() }
@@ -928,6 +936,7 @@ struct JarvisGateRootView: View {
                 } else {
                     ContentView(
                         sessionEpoch: model.contentEpoch,
+                        pageDrafts: model.pageDrafts,
                         chatTurnRecovery: model.chatTurnRecovery,
                         openedURL: model.openedLink,
                         openedNotification: model.openedNotification

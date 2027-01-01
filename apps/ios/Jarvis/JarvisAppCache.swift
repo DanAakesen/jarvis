@@ -76,10 +76,12 @@ enum JarvisAppCache {
 
     /// The shared sleep goal. A failed read keeps the last value read from the server; a device value never stands in.
     /// nil means this read has no answer, so what is shown stays.
-    static func sleepTarget(client: JarvisHealthClient?, cacheOnly: Bool = false) async -> JarvisSharedSleepGoal? {
+    static func sleepTarget(
+        client: JarvisHealthClient?, cacheOnly: Bool = false, force: Bool = false
+    ) async -> JarvisSharedSleepGoal? {
         guard let client else { return nil }
         let repository = await sleepTargetRepository { try await client.fetchSleepTarget(validator: $0) }
-        return await JarvisSharedSleepGoal.read(repository, cacheOnly: cacheOnly)
+        return await JarvisSharedSleepGoal.read(repository, cacheOnly: cacheOnly, force: force)
     }
 
     static func pinnedSummaries(paths: Set<String>, client: JarvisNotesClient) async -> JarvisRepository<[VaultNoteSummary]> {

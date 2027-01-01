@@ -1047,7 +1047,7 @@ struct JarvisHealthArea: View {
 
     @MainActor
     private func loadSleepGoal(client: JarvisHealthClient, mode: JarvisHealthLoadMode) async {
-        let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly)
+        let value = await JarvisAppCache.sleepTarget(client: client, cacheOnly: mode.cacheOnly, force: mode.force)
         if !Task.isCancelled { sharedSleep = JarvisSharedSleepGoal.updated(sharedSleep, with: value) }
     }
 
@@ -1299,31 +1299,6 @@ struct JarvisHealthArea: View {
         }
     }
 
-    /// How often a read whose result the repository dropped is asked again.
-    private static let answerAttempts = 3
-
-    /// One repository read that tells a dropped result from a failure. A refresh whose cache entry was invalidated
-    /// while it ran (an Apple Health or scale upload, a saved workout) is superseded: its result was dropped and any
-    /// value is the one cached before the change, so it is asked again to read the changed data. A read that still
-    /// has no answer after that keeps what is on screen (or stays loading): nothing failed. A cancelled read is never
-    /// a failure. A cache-only pass never makes a request.
-    private func answer<Value: Codable & Sendable & Equatable>(
-        from repository: JarvisRepository<Value>, mode: JarvisHealthLoadMode
-    ) async -> JarvisHealthAnswer<Value> {
-        if mode.cacheOnly { return JarvisHealthAnswer(value: await repository.cachedValue(), error: nil) }
-        var outcome = JarvisHealthAnswer<Value>.pending
-        for attempt in 0..<Self.answerAttempts {
-            // A save or pull may have replaced this read. Rejoin it once instead of replacing it again.
-            let result = await repository.resolve(force: attempt == 0 && mode.force, revalidate: attempt == 0 && mode.revalidate)
-            if Task.isCancelled { return .pending }
-            outcome = JarvisHealthAnswer(value: result.value, error: result.error)
-            if result.superseded { continue }
-            if case .pending = outcome { continue }
-            return outcome
-        }
-        return outcome
-    }
-
     /// One cached read: the value (cached or fresh) and, when the refresh failed, the failure beside it. A
     /// cache-only pass and a cancelled read never report a failure.
     private func resolved<Value: Codable & Sendable & Equatable>(
@@ -1333,7 +1308,7 @@ struct JarvisHealthArea: View {
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async -> (value: Value?, failure: JarvisHealthFailure?) {
         let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
-        switch await answer(from: repository, mode: mode) {
+        switch await mode.answer(from: repository) {
         case .value(let value, let failure): return (value, failure)
         case .failed(let failure): return (nil, failure)
         case .pending: return (nil, nil)
@@ -1362,7 +1337,7 @@ struct JarvisHealthArea: View {
         let repository: JarvisRepository<JarvisHealthStoredRead> = await JarvisAppCache.repository(
             .health, scope: query.historyScope
         ) { _ in try await client.fetchStoredRead(query) }
-        let reply = await answer(from: repository, mode: mode)
+        let reply = await mode.answer(from: repository)
         if Task.isCancelled { return .pending(previous: previous) }
         return JarvisHealthRead.answered(reply, previous: previous) ?? .pending(previous: previous)
     }

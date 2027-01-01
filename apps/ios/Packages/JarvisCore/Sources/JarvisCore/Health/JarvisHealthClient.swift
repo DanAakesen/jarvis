@@ -215,13 +215,13 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     }
 
     /// nil when the read answered nothing (an empty cache, a cancelled or an overtaken read), which says nothing
-    /// about the goal. A read overtaken by a newer change is asked once more.
+    /// about the goal. A read overtaken by a newer change follows its replacement.
     public static func read(
-        _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false
+        _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false, force: Bool = false
     ) async -> JarvisSharedSleepGoal? {
-        var read = await repository.resolve(cacheOnly: cacheOnly, revalidate: !cacheOnly)
-        if read.superseded { read = await repository.resolve() }
-        guard !read.superseded, read.value != nil || read.error != nil else { return nil }
+        let mode = JarvisHealthLoadMode(cacheOnly: cacheOnly, force: force).forSharedGoals
+        let read = await mode.resolve(repository)
+        guard read.value != nil || read.error != nil else { return nil }
         var answer = Self(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
         if let error = read.error { answer.withdrawn = JarvisReadFailure.withdrawsValue(error) }
         return answer

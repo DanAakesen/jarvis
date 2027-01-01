@@ -68,6 +68,12 @@ final class JarvisTasksController: ObservableObject {
     /// A new card starts clean; an unclear create is only forgotten once the owner has looked at the reloaded list.
     func resetCreate() { createUnconfirmed = false }
 
+    /// A create in flight when access lapsed might have landed. Never enable a duplicate Add.
+    func restoreDraft(_ draft: JarvisTaskDraft, createUnconfirmed: Bool) {
+        self.draft = draft
+        self.createUnconfirmed = createUnconfirmed
+    }
+
     // MARK: Complete and delete, with Undo
 
     func requestComplete(_ task: VaultTask, title: String, _ context: JarvisTasksContext) {

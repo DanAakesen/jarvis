@@ -13,6 +13,8 @@ enum MicrosoftAccessTokenProviderError: Error {
 final class MicrosoftAccessTokenProvider: AccessTokenProvider {
     private let application: MSALPublicClientApplication
     private let scope: String
+    private var activeRequest: JarvisSignInRequest?
+    private(set) var sessionOwnerID: String?
     var onSignInRequired: (() -> Void)?
 
     init(bundle: Bundle = .main) throws {
@@ -57,9 +59,15 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
         webParameters.webviewType = .authenticationSession
         let parameters = MSALInteractiveTokenParameters(scopes: [scope], webviewParameters: webParameters)
 
-        return try await JarvisSignInRequest().token(start: { completion in
+        // Only the accepted callback for this exchange may identify the session written to Keychain.
+        let request = JarvisSignInRequest()
+        activeRequest = request
+        sessionOwnerID = nil
+        defer { if activeRequest === request { activeRequest = nil } }
+        return try await request.token(start: { completion in
             application.acquireToken(with: parameters) { result, error in
                 let outcome: Result<String, Error>
+                let identifier = result?.account.identifier
                 if let error {
                     let nsError = error as NSError
                     if nsError.domain == MSALErrorDomain, nsError.code == MSALError.userCanceled.rawValue {
@@ -74,7 +82,12 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
                 } else {
                     outcome = .failure(MicrosoftAccessTokenProviderError.emptyToken)
                 }
-                Task { @MainActor in completion(outcome) }
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeRequest === request else { return }
+                    self.activeRequest = nil
+                    if case .success = outcome { self.sessionOwnerID = identifier }
+                    completion(outcome)
+                }
             }
         }, cancel: {
             _ = MSALPublicClientApplication.cancelCurrentWebAuthSession()
@@ -86,6 +99,8 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
     }
 
     func signOut() throws {
+        sessionOwnerID = nil
+        activeRequest = nil
         for account in try application.allAccounts() {
             try application.remove(account)
         }

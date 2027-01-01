@@ -111,6 +111,7 @@ struct ContentView: View {
     @MainActor
     init(
         client: JarvisClient? = nil, sessionEpoch: Int = 0,
+        pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>? = nil,
         chatTurnRecovery: JarvisChatTurnRecoveryStore? = nil,
         openedURL: JarvisOpenedURL? = nil,
         openedNotification: JarvisOpenedNotification? = nil
@@ -172,6 +173,7 @@ struct ContentView: View {
         _sessionDependencies = StateObject(
             wrappedValue: SessionDependencies.make(
                 injectedClient: client,
+                pageDrafts: pageDrafts,
                 fixtureMode: fixtureMode,
                 calendarChangeFixture: calendarChangeFixture,
                 emptyActivity: activityScreenshotState == "empty",
@@ -435,7 +437,9 @@ struct ContentView: View {
                         proactiveSettingsModel.resetSession()
                         ownerControls.resetSession()
                         usageProviders = JarvisProviderUsageStore()
-                        notesSelectedTab = .notes
+                        if notesSelectedTab != .tasks || sessionDependencies.pages(for: sessionEpoch).notes.tasks.draft == nil {
+                            notesSelectedTab = .notes
+                        }
                         proactiveSelectedTab = .log
                         requestedHealthTab = nil
                         pendingNotePath = nil
@@ -1398,13 +1402,31 @@ struct ContentView: View {
         }
 
         private var keptPages: (epoch: Int, pages: Pages)?
+        private let pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?
         private var accessChanges: AnyCancellable?
 
         func pages(for epoch: Int) -> Pages {
             if let keptPages, keptPages.epoch == epoch { return keptPages.pages }
             let pages = Pages()
+            guard !JarvisComposition.accountAccessSuspended, (keptPages?.epoch ?? epoch) <= epoch else { return pages }
+            if let drafts = pageDrafts?.take(for: epoch) {
+                pages.today.composer = ComposerDraft(text: drafts.home)
+                if let task = drafts.task {
+                    pages.notes.tasks.restoreDraft(task, createUnconfirmed: drafts.createUnconfirmed)
+                }
+            }
             keptPages = (epoch, pages)
             return pages
+        }
+
+        private func suspendPages() {
+            guard let keptPages else { return }
+            let tasks = keptPages.pages.notes.tasks
+            pageDrafts?.suspend(
+                epoch: keptPages.epoch, home: keptPages.pages.today.composer.text,
+                task: tasks.draft, createUnconfirmed: tasks.createUnconfirmed || tasks.isCreating
+            )
+            self.keptPages = nil
         }
 
         let chatClient: JarvisClient?
@@ -1430,12 +1452,14 @@ struct ContentView: View {
 
         init(
             chatClient: JarvisClient?,
+            pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?,
             startupError: String?,
             settingsClient: JarvisSettingsClient?,
             workspaceRuntime: WorkspaceRuntime,
             todayModel: JarvisTodayModel
         ) {
             self.chatClient = chatClient
+            self.pageDrafts = pageDrafts
             self.startupError = startupError
             self.settingsClient = settingsClient
             self.workspaceRuntime = workspaceRuntime
@@ -1451,7 +1475,7 @@ struct ContentView: View {
             accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
                 .sink { [weak self] _ in
                     MainActor.assumeIsolated {
-                        if JarvisComposition.accountAccessSuspended { self?.keptPages = nil }
+                        if JarvisComposition.accountAccessSuspended { self?.suspendPages() }
                     }
                 }
             workspaceRuntimeChange = workspaceRuntime.objectWillChange.sink { _ in publisher.send() }
@@ -1481,6 +1505,7 @@ struct ContentView: View {
 
         static func make(
             injectedClient: JarvisClient?,
+            pageDrafts: JarvisPageDraftRecovery<JarvisTaskDraft>?,
             fixtureMode: Bool,
             calendarChangeFixture: Bool,
             emptyActivity: Bool,
@@ -1529,6 +1554,7 @@ struct ContentView: View {
             )
             return SessionDependencies(
                 chatClient: resolvedClient,
+                pageDrafts: pageDrafts,
                 startupError: resolvedStartupError,
                 settingsClient: resolvedSettingsClient,
                 workspaceRuntime: workspaceRuntime,
