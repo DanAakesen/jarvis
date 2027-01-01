@@ -1,7 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import type { ReleaseComparison } from '../github/release-evidence.js';
+import { retryLockFailure } from '../database/sql-error.js';
+import { createGitHubReleaseEvidenceReader, type ReleaseComparison } from '../github/release-evidence.js';
 import { mapGithubWebhook } from '../github/webhook-mapping.js';
-import { createReleaseCapture, deliveryFromJobs, releaseContents, releasePointOf } from './release-capture.js';
+import type { PullNaming } from './board.js';
+import {
+  applicationJobs, createReleaseCapture, deliveryFromJobs, releaseContents, releasePointOf, supportingJobs,
+} from './release-capture.js';
 import {
   attachDecision, buildReleaseTimeline, issueCountOf, movementsOf, observationStep, observationSignature,
   type ReleaseTimelineStore, type TimelineData, type TimelineMember, type TimelineObservation, type TimelinePointRecord,
@@ -136,6 +141,50 @@ describe('which runs are releases and what they delivered', () => {
     });
     expect(read).toMatchObject({ unread: true, contents: { status: 'partial', commits: [{ issues: [12] }] } });
     expect(issueCountOf(read.contents)).toBeNull();
+    // The pull request number is read from the whole first line, however long the title.
+    const long = await releaseContents({
+      repository: 'owner/app', base: sha('1'), head: sha('2'), knownIssues: new Set(),
+      naming: async () => { throw new Error('GitHub is late'); },
+      comparison: { status: 'ahead', total: 1, commits: [{ sha: sha('3'), message: `${'Long title '.repeat(20)}(#41)\n\nRefs #12` }] },
+    });
+    expect(long).toMatchObject({ unread: true, contents: { status: 'partial' } });
+    expect(long.contents.commits[0]!.title).toHaveLength(200);
+  });
+
+  it('counts an application job only by its exact name, and not one that did not succeed', () => {
+    const server = { kind: 'server' as const, outcome: 'success' as const, target: 'Deploy' };
+    expect(deliveryFromJobs(server, [job('Plan', 'success'), job('Backend (lint)', 'success')]).delivery).toBe('unconfirmed');
+    expect(deliveryFromJobs({ ...server, outcome: 'failure' },
+      [job('Plan', 'success'), job('Backend (ACR and Container Apps)', 'failure')]).delivery).toBe('unconfirmed');
+  });
+
+  it('knows every job of the release workflows, so a renamed one cannot pass unnoticed', () => {
+    const jobNames = (file: string) => readFileSync(new URL(`../../../../.github/workflows/${file}`, import.meta.url), 'utf8')
+      .split(/^jobs:\r?$/mu)[1]!.split(/^(?= {2}[\w-]+:\r?$)/mu).slice(1)
+      .map((block) => /^ {4}name: (.+?)\r?$/mu.exec(block)?.[1] ?? /^ {2}([\w-]+):/u.exec(block)![1]!);
+    for (const [target, file] of [['Deploy', 'deploy.yml'], ['Runner deploy', 'runner-deploy.yml']] as const) {
+      const names = jobNames(file);
+      expect(names.filter((name) => !applicationJobs[target]!.includes(name) && !supportingJobs.includes(name))).toEqual([]);
+      expect(applicationJobs[target]!.filter((name) => !names.includes(name))).toEqual([]);
+    }
+  });
+
+  it('takes no evidence from a jobs list or comparison that is not whole', async () => {
+    const reader = (body: unknown) => createGitHubReleaseEvidenceReader(
+      { issueForActions: async () => 'test', issueForContents: async () => 'test' }, async () => new Response(JSON.stringify(body)));
+    const done = { name: 'Plan', status: 'completed', conclusion: 'success' };
+    for (const body of [{ total_count: 0, jobs: [] }, { total_count: 2, jobs: [done] },
+      { total_count: 1, jobs: [{ ...done, conclusion: null }] }, { total_count: 1, jobs: [{ ...done, status: 'in_progress' }] }]) {
+      await expect(reader(body).jobs('owner/app', 9, 1)).rejects.toThrow('incomplete');
+    }
+    await expect(reader({ total_count: 1, jobs: [done] }).jobs('owner/app', 9, 1)).resolves.toHaveLength(1);
+    const commit = { sha: sha('3'), commit: { message: 'Change' } };
+    for (const body of [{ status: 'ahead', commits: [] }, { status: 'ahead', total_commits: 0, commits: [] },
+      { status: 'ahead', total_commits: 2, commits: [commit] }, { status: 'identical', total_commits: 1, commits: [commit] }]) {
+      await expect(reader(body).compare('owner/app', sha('1'), sha('2'))).rejects.toThrow('incomplete');
+    }
+    await expect(reader({ status: 'identical', total_commits: 0, commits: [] }).compare('owner/app', sha('1'), sha('2')))
+      .resolves.toMatchObject({ total: 0 });
   });
 
   it('lists unknown issue links as unknown and then counts nothing', async () => {
@@ -156,6 +205,29 @@ describe('which runs are releases and what they delivered', () => {
   });
 });
 
+describe('running a transaction again', () => {
+  it('repeats only what a lock rolled back, three times at most', async () => {
+    const failing = (number: number, times: number) => {
+      let runs = 0;
+      return {
+        runs: () => runs,
+        work: async () => {
+          runs += 1;
+          if (runs <= times) throw Object.assign(new Error('rolled back'), { number });
+          return 'done';
+        },
+      };
+    };
+    const victim = failing(1205, 2);
+    await expect(retryLockFailure(victim.work)).resolves.toBe('done');
+    const stuck = failing(1205, 5);
+    await expect(retryLockFailure(stuck.work)).rejects.toThrow('rolled back');
+    const duplicate = failing(2627, 1);
+    await expect(retryLockFailure(duplicate.work)).rejects.toThrow('rolled back');
+    expect([victim.runs(), stuck.runs(), duplicate.runs()]).toEqual([3, 3, 1]);
+  });
+});
+
 describe('capturing releases', () => {
   const unread: TimelinePointRecord = {
     id: '2', kind: 'server', target: 'Deploy', outcome: 'success', delivery: 'unconfirmed', deliveryDetail: 'Not confirmed',
@@ -163,9 +235,13 @@ describe('capturing releases', () => {
     recordedAt: at('2027-01-02T07:00:00Z'), observation: 'pending', observationId: null, observedAt: null, issueCount: null,
     contentsFinal: false,
   };
-  const harness = (overrides: Partial<ReleaseTimelineStore> = {}, record: TimelinePointRecord = unread) => {
+  const harness = (
+    overrides: Partial<ReleaseTimelineStore> = {}, record: TimelinePointRecord = unread,
+    jobs: () => Promise<never> = async () => { throw new Error('unavailable'); },
+  ) => {
     let now = at('2027-01-02T07:05:00Z');
     let pending = false;
+    let naming: (number: number) => Promise<PullNaming> = async () => { throw new Error('late'); };
     const saveDelivery = vi.fn(async () => undefined);
     const saveContents = vi.fn<ReleaseTimelineStore['saveContents']>(async () => undefined);
     const deferEvidence = vi.fn(async () => undefined);
@@ -176,12 +252,12 @@ describe('capturing releases', () => {
       saveDelivery, saveContents, deferEvidence, ...overrides,
     } as unknown as ReleaseTimelineStore;
     const evidence = {
-      jobs: async () => { throw new Error('unavailable'); },
+      jobs,
       compare: vi.fn(async (): Promise<ReleaseComparison> => { throw new Error('unavailable'); }),
     };
     const capture = createReleaseCapture({
       store: () => store, projects: async () => [{ id: '1', repo: 'owner/app', active: true } as never],
-      evidence: () => evidence, naming: async () => async () => { throw new Error('late'); }, now: () => now,
+      evidence: () => evidence, naming: async () => (number) => naming(number), now: () => now,
       log: { warn: () => undefined },
     });
     const observe = async (when: string) => {
@@ -189,7 +265,10 @@ describe('capturing releases', () => {
       capture.observed({ id: '1', repo: 'owner/app' } as never, { startedAt: now, observedAt: now, complete: true, members: [] });
       await capture.idle();
     };
-    return { capture, evidence, observe, saveDelivery, saveContents, deferEvidence, wait: () => { pending = true; } };
+    return {
+      capture, evidence, observe, saveDelivery, saveContents, deferEvidence, wait: () => { pending = true; },
+      naming: (read: typeof naming) => { naming = read; },
+    };
   };
 
   it('asks for a new reading only while a release waits for its picture, and retries evidence later', async () => {
@@ -209,6 +288,48 @@ describe('capturing releases', () => {
     await h.observe('2027-01-03T08:00:00Z');
     expect(h.saveDelivery).toHaveBeenCalledWith('2', 'unconfirmed', 'Not confirmed');
     expect(h.saveContents).toHaveBeenCalledWith(unread, expect.objectContaining({ status: 'unknown' }), { base: null, final: true });
+  });
+
+  it('records readings in the order they came while GitHub is still being read', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const recorded: string[] = [];
+    const h = harness({
+      observe: async (_scope, incoming, attach) => {
+        recorded.push(`${incoming.observedAt}:${attach}`);
+        return String(recorded.length);
+      },
+    }, unread, async () => { await gate; throw new Error('unavailable'); });
+    const reading = (observedAt: number) => ({ startedAt: observedAt, observedAt, complete: true, members: [] });
+    const project = { id: '1', repo: 'owner/app' } as never;
+    h.capture.observed(project, reading(1));
+    h.capture.observed(project, reading(2));
+    await expect(h.capture.keep(project, reading(3))).resolves.toBe('3');
+    expect(recorded).toEqual(['1:true', '2:true', '3:false']);
+    release();
+    await h.capture.idle();
+  });
+
+  it('reads at most a hundred pull requests in a pass and keeps what it read', async () => {
+    const records = ['2', '3'].map((id) => ({ ...unread, id, sha: sha(id), deliveryChecked: true }));
+    const saved: [string, boolean][] = [];
+    let reads = 0;
+    const h = harness({
+      unchecked: async () => records, point: async (_scope, id) => records.find((record) => record.id === id)!,
+      saveContents: async (point, _contents, basis) => { saved.push([point.id, basis.final]); },
+    });
+    h.evidence.compare.mockImplementation(async (_repository?: string, _base?: string, head?: string) => ({
+      status: 'ahead', total: 60,
+      commits: Array.from({ length: 60 }, (_, index) => ({ sha: head!, message: `Change (#${Number(head![0]) * 100 + index})` })),
+    }));
+    h.naming(async (number) => {
+      reads += 1;
+      return { number, linkedIssues: [], refsIssues: [] };
+    });
+    await h.observe('2027-01-02T07:05:00Z');
+    expect([reads, saved]).toEqual([100, [['2', true], ['3', false]]]);
+    await h.observe('2027-01-02T07:30:00Z');
+    expect([reads, saved.at(-1)]).toEqual([120, ['3', true]]);
   });
 
   it('compares nothing while an earlier delivery may still be the baseline, and keeps a late pull request open', async () => {

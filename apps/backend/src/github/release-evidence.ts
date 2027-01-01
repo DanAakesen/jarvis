@@ -68,14 +68,18 @@ export function createGitHubReleaseEvidenceReader(
     async jobs(repository, runId, attempt) {
       const body = object(await get(repository, `/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`,
         await tokens.issueForActions(repository)));
-      if (!body || !Array.isArray(body.jobs)) throw new Error('GitHub jobs response is invalid');
+      // A finished run lists every job with its conclusion; anything less is not evidence yet.
+      if (!body || !Array.isArray(body.jobs) || body.jobs.length === 0 || body.total_count !== body.jobs.length) {
+        throw new Error('GitHub jobs response is incomplete');
+      }
       return body.jobs.map((value) => {
         const job = object(value);
         const name = text(job?.name);
-        if (!job || name === null) throw new Error('GitHub jobs response is invalid');
+        const conclusion = text(job?.conclusion);
+        if (!job || !name || job.status !== 'completed' || !conclusion) throw new Error('GitHub jobs response is incomplete');
         return {
           name,
-          conclusion: text(job.conclusion),
+          conclusion,
           steps: Array.isArray(job.steps) ? job.steps.map((step) => ({
             name: text(object(step)?.name) ?? '', conclusion: text(object(step)?.conclusion),
           })) : [],
@@ -87,8 +91,14 @@ export function createGitHubReleaseEvidenceReader(
       const body = object(await get(repository, `/compare/${base}...${head}?per_page=${comparisonCommitLimit}`,
         await tokens.issueForContents(repository)));
       const status = body?.status;
+      const total = body?.total_commits;
       if (!body || (status !== 'ahead' && status !== 'identical' && status !== 'behind' && status !== 'diverged') ||
           !Array.isArray(body.commits)) throw new Error('GitHub comparison is invalid');
+      // Only a head ahead of the base adds commits, and the first page must hold all it can of them.
+      if (typeof total !== 'number' || !Number.isSafeInteger(total) || body.commits.length !== Math.min(total, comparisonCommitLimit) ||
+          (total === 0) !== (status === 'identical' || status === 'behind')) {
+        throw new Error('GitHub comparison is incomplete');
+      }
       const commits = body.commits.map((value) => {
         const commit = object(value);
         const sha = text(commit?.sha);
@@ -96,7 +106,7 @@ export function createGitHubReleaseEvidenceReader(
         if (!sha || !/^[\da-f]{40}$/iu.test(sha) || message === null) throw new Error('GitHub comparison is invalid');
         return { sha: sha.toLowerCase(), message };
       });
-      return { status, total: typeof body.total_commits === 'number' ? body.total_commits : commits.length, commits };
+      return { status, total, commits };
     },
   };
 }

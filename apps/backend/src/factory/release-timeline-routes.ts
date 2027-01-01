@@ -3,10 +3,11 @@ import { localDateKey, localDayStart } from '../core/windows-show-data-time.js';
 import { safeErrorFields } from '../logging.js';
 import type { FactoryOverviewService } from './overview-service.js';
 import type { Project } from './projects.js';
+import type { ReleaseCapture } from './release-capture.js';
 import {
   buildReleaseTimeline, buildReleaseTimelineDetail, compareReleases, dayDates, nowIdPattern, observationIdsFor,
-  timelineLookBehind, timelinePageSize, timelineTimeZone, type ReleaseTimelineStore, type TimelineNowPicture,
-  type TimelinePointRecord, type TimelineScope,
+  timelineLookBehind, timelinePageSize, timelineTimeZone, type TimelineNowPicture, type TimelinePointRecord,
+  type TimelineScope,
 } from './release-timeline.js';
 
 const maxResponseBytes = 1024 * 1024;
@@ -38,11 +39,11 @@ async function currentOf(service: FactoryOverviewService | null, project: Projec
 }
 
 /** Keeps the Now picture so its detail can show exactly it; releases are not given it here. */
-async function keptNow(store: ReleaseTimelineStore, scope: TimelineScope, now: TimelineNowPicture): Promise<TimelineNowPicture> {
+async function keptNow(keep: ReleaseCapture['keep'], project: Project, now: TimelineNowPicture): Promise<TimelineNowPicture> {
   if (now.status !== 'ready' || !now.members || now.observedAt === null) return now;
   try {
-    const observationId = await store.observe(scope,
-      { startedAt: now.observedAt, observedAt: now.observedAt, complete: now.complete, members: now.members }, false);
+    const observationId = await keep(project,
+      { startedAt: now.observedAt, observedAt: now.observedAt, complete: now.complete, members: now.members });
     return { ...now, observationId };
   } catch {
     // The row still counts; only its detail cannot be opened this time.
@@ -50,7 +51,9 @@ async function keptNow(store: ReleaseTimelineStore, scope: TimelineScope, now: T
   }
 }
 
-export function registerReleaseTimelineRoutes(app: FastifyInstance, overview: () => FactoryOverviewService | null) {
+export function registerReleaseTimelineRoutes(
+  app: FastifyInstance, overview: () => FactoryOverviewService | null, keep: ReleaseCapture['keep'],
+) {
   const send = (reply: import('fastify').FastifyReply, value: unknown) =>
     Buffer.byteLength(JSON.stringify(value)) > maxResponseBytes
       ? reply.code(413).send({ error: 'Response too large' })
@@ -75,7 +78,7 @@ export function registerReleaseTimelineRoutes(app: FastifyInstance, overview: ()
       const points = before === undefined ? latest
         : await store.points(scope, { olderThan: before, limit: timelineLookBehind });
       if (!latest || !points) return reply.code(404).send({ error: 'Not found' });
-      const now = await keptNow(store, scope, await currentOf(overview(), project));
+      const now = await keptNow(keep, project, await currentOf(overview(), project));
       const oldestDay = dayDates(points.slice(0, timelinePageSize)).at(-1);
       const from = Math.min(dayStartOf(at), oldestDay ? localDayStart(oldestDay, timelineTimeZone).getTime() : at);
       const [headers, historySince] = await Promise.all([store.headers(scope, from), store.historySince(scope)]);

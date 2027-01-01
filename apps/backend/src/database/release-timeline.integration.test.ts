@@ -3,7 +3,7 @@ import Fastify from 'fastify';
 import sql from 'mssql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Project } from '../factory/projects.js';
-import { createReleaseCapture } from '../factory/release-capture.js';
+import { createReleaseCapture, type ReleaseCapture } from '../factory/release-capture.js';
 import { registerReleaseTimelineRoutes } from '../factory/release-timeline-routes.js';
 import { nowId, type TimelineMember } from '../factory/release-timeline.js';
 import type { ReleaseEvidenceReader } from '../github/release-evidence.js';
@@ -73,15 +73,25 @@ const scope = () => ({ projectId: project.id, repository });
 const releases = async () => (await store.points(scope(), { limit: 50 }))!
   .map((point) => [point.runId, point.attempt, point.outcome, point.observation]);
 
+async function addProject(name: string): Promise<Project> {
+  const { recordset } = await pool.request().query<{ id: string }>(
+    `INSERT dbo.projects (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
+      VALUES (N'${name}', N'${name}', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');
+    SELECT CONVERT(varchar(19), SCOPE_IDENTITY()) AS id;`);
+  return { ...project, id: recordset[0]!.id, repo: name };
+}
+
 /** The routes over the real store, with the Overview answering for `read`. */
-function routes(project: () => Project, members: TimelineMember[], read: () => string) {
+function routes(
+  project: () => Project, members: TimelineMember[], read: () => string, keep: ReleaseCapture['keep'] = capture.keep,
+  readAt = Date.now(),
+) {
   const app = Fastify();
   app.decorate('releaseTimelineStore', store as never);
   app.decorate('projectStore', { list: async () => [project()] } as never);
-  const readAt = Date.now();
   registerReleaseTimelineRoutes(app, () => ({
     classification: async () => ({ repository: read(), members, observedAt: readAt, complete: true, stale: false }),
-  }) as never);
+  }) as never, keep);
   return app;
 }
 
@@ -116,6 +126,34 @@ const observe = async (at: number, members: TimelineMember[], complete = true) =
 };
 
 describe('release history from webhooks to the routes', () => {
+  // First, on an otherwise empty history: other rows change the query plans and with them the locks taken.
+  it('commits every receipt, run and release of several projects delivering together', async () => {
+    const repositories: string[] = [];
+    for (const name of ['one', 'two', 'three']) {
+      const added = await addProject(`example/${name}`);
+      repositories.push(added.repo);
+      // History already there, so the rows of the projects lie side by side in the indexes.
+      await pool.request().batch(`WITH n AS (SELECT TOP (120) ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) AS i FROM sys.all_objects)
+        INSERT dbo.factory_release_points (project_id, repository, source, source_id, attempt, run_id, kind, target, outcome,
+          delivery, delivery_detail, delivery_checked, head_sha, event_at, recorded_at)
+        SELECT ${added.id}, N'${added.repo}', 'run', ${added.id} * 100000 + i, 1, ${added.id} * 100000 + i, 'server', N'Deploy',
+          'success', 'live', N'Deployed', 1, REPLICATE('b', 40), DATEADD(MINUTE, -i, SYSUTCDATETIME()), SYSUTCDATETIME() FROM n;`);
+    }
+    const counts = async () => (await pool.request().query<{ receipts: number; runs: number; releases: number }>(`SELECT
+      (SELECT COUNT(*) FROM dbo.webhook_deliveries) AS receipts, (SELECT COUNT(*) FROM dbo.workflow_runs) AS runs,
+      (SELECT COUNT(*) FROM dbo.factory_release_points) AS releases;`)).recordset[0]!;
+    const before = await counts();
+    for (let batch = 0; batch < 60; batch += 1) {
+      const finished = await tick();
+      await Promise.all(repositories.map((from, index) => run(9_000_001 + batch * 10 + index, finished, {}, from)));
+    }
+    const after = await counts();
+    expect([after.receipts - before.receipts, after.runs - before.runs, after.releases - before.releases]).toEqual([180, 180, 180]);
+    // Gone again, so the tests below see only their own history.
+    await pool.request().batch(`DELETE p FROM dbo.factory_release_points AS p
+      INNER JOIN dbo.projects AS j ON j.id = p.project_id WHERE j.name IN (N'example/one', N'example/two', N'example/three');`);
+  });
+
   it('keeps every attempt once, ignores echoes and non-releases, and gives each picture only to its own release', async () => {
     const failedAt = await tick();
     await run(1001, failedAt, { conclusion: 'failure' });
@@ -159,7 +197,7 @@ describe('release history from webhooks to the routes', () => {
   it('reads deliveries and contents in the background and serves the same rows, Now and detail', async () => {
     const points = (await store.points(scope(), { limit: 50 }))!;
     expect(points.map((point) => [point.runId, point.delivery, point.build])).toEqual(
-      [[1003, 'none', null], [1002, 'uploaded', 2], [1001, 'live', null], [1001, 'none', null]]);
+      [[1003, 'none', null], [1002, 'uploaded', 2], [1001, 'live', null], [1001, 'unconfirmed', null]]);
     expect(points[0]!.issueCount).toBe(1);
     expect(compared).toContain('b...e');
     expect(await store.points(scope(), { olderThan: '999999', limit: 5 })).toBeNull();
@@ -232,11 +270,7 @@ describe('release history from webhooks to the routes', () => {
   });
 
   it('compares only with proven deliveries, waits for one that may be, and recompares on late evidence', async () => {
-    const { recordset } = await pool.request().query<{ id: string }>(
-      `INSERT dbo.projects (name, repo, default_branch, default_agent, policy, sandbox_size, tech)
-        VALUES (N'Baselines', N'example/baselines', N'main', N'copilot', N'deliver_pr', N'1x2', N'node');
-      SELECT CONVERT(varchar(19), SCOPE_IDENTITY()) AS id;`);
-    const other = { ...project, id: recordset[0]!.id, repo: 'example/baselines' };
+    const other = await addProject('example/baselines');
     const otherScope = { projectId: other.id, repository: other.repo };
     // Which jobs each run had: an application job, only the plan, something unknown, or not readable yet.
     const jobsOf = new Map<number, 'app' | 'plan' | 'lint' | 'down'>();
@@ -315,6 +349,16 @@ describe('release history from webhooks to the routes', () => {
     await read();
     expect(await of(3010)).toMatchObject({ issueCount: null, contents: { status: 'partial', base: sha('8') } });
 
+    // A successful retry that never became a release leaves what is between unknown, although its first attempt was recorded.
+    jobsOf.set(3011, 'plan');
+    await run(3011, await tick(), { conclusion: 'failure', head_sha: sha('d') }, other.repo);
+    await run(3011, await tick(), { run_attempt: 2, head_sha: sha('d') }, other.repo);
+    await pool.request().batch('DELETE FROM dbo.factory_release_points WHERE run_id = 3011 AND attempt = 2;');
+    await release(3012, 'e', 'app');
+    await read();
+    await read();
+    expect(await of(3012)).toMatchObject({ issueCount: null, contents: { status: 'partial', base: sha('a') } });
+
     // A production deployment used as the baseline later reports that it failed.
     const deployed = async (id: number, letter: string, state: 'success' | 'failure') => deliver('deployment_status', {
       deployment: { id, sha: sha(letter), environment: 'production' },
@@ -333,6 +377,62 @@ describe('release history from webhooks to the routes', () => {
     expect((await ofDeployment('c')).contents).toBeNull();
     await read();
     expect((await ofDeployment('c')).contents).toMatchObject({ status: 'unknown', base: null });
+  });
+
+  it('records a reading at once while GitHub is still being read for an earlier release', async () => {
+    const slow = await addProject('example/slow');
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const reader = createReleaseCapture({
+      store: () => store,
+      projects: async () => [slow],
+      evidence: () => ({ jobs: async () => { await gate; return [job('Plan', 'success')]; }, compare: evidence.compare }),
+      naming: async () => async () => { throw new Error('unused'); },
+      now: () => Date.now(),
+      log: { warn: () => undefined },
+    });
+    const observed = async () => {
+      const now = await tick();
+      reader.observed(slow, { startedAt: now, observedAt: now, complete: true, members: first });
+    };
+    await run(7001, await tick(), {}, slow.repo);
+    await observed();
+    await run(7002, await tick(), {}, slow.repo);
+    await observed();
+    await run(7003, await tick(), {}, slow.repo);
+    const app = routes(() => slow, third, () => slow.repo, reader.keep, await tick());
+    const list = (await app.inject(`/factory/projects/${slow.id}/release-timeline`)).json();
+    expect(list.days.flatMap((day: { points: { observation: string }[] }) => day.points.map((point) => point.observation)))
+      .toEqual(['pending', 'observed', 'observed']);
+    release();
+    await reader.idle();
+    await app.close();
+  });
+
+  it('keeps what one reader proved when another of the same release gives up', async () => {
+    const shared = await addProject('example/shared');
+    const sharedScope = { projectId: shared.id, repository: shared.repo };
+    await run(8001, await tick(), { head_sha: sha('1') }, shared.repo);
+    await run(8002, await tick(), { head_sha: sha('2') }, shared.repo);
+    const [later, earlier] = (await store.points(sharedScope, { limit: 5 }))!;
+    const read = async (id: string) => (await store.point(sharedScope, id))!;
+    await store.saveDelivery(earlier!.id, 'live', 'Deployed');
+    await store.saveDelivery(earlier!.id, 'unconfirmed', 'Gave up');
+    expect(await read(earlier!.id)).toMatchObject({ delivery: 'live', deliveryDetail: 'Deployed' });
+    await store.saveDelivery(later!.id, 'unconfirmed', 'Gave up');
+    await store.saveDelivery(later!.id, 'none', 'Nothing was deployed');
+    await store.saveDelivery(later!.id, 'live', 'Too late');
+    expect(await read(later!.id)).toMatchObject({ delivery: 'none' });
+
+    const listed = { status: 'partial' as const, reason: 'Some pull requests could not be read', base: sha('1'), head: sha('2'), commits: [] };
+    const gaveUp = { status: 'unknown' as const, reason: 'The changes could not be read', base: null, head: sha('2'), commits: [] };
+    const both = await read(later!.id);
+    const base = { id: earlier!.id, sha: sha('1'), eventAt: earlier!.eventAt };
+    await store.saveContents(both, listed, { base, final: false });
+    await store.saveContents(both, gaveUp, { base: null, final: true });
+    expect(await read(later!.id)).toMatchObject({ contents: listed, contentsFinal: true });
+    await store.saveContents(both, { ...listed, status: 'complete', reason: null }, { base, final: true });
+    expect((await read(later!.id)).contents).toEqual(listed);
   });
 
   it('reverses and re-applies the migration', async () => {

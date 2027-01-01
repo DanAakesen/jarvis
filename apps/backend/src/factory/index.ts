@@ -170,7 +170,7 @@ export const factoryModule: BackendModule = {
     const capture = releaseCaptureOf(app);
     const overview = registerFactoryOverview(app, overviewReconcileMs, capture);
     registerTestVerdicts(app, overview);
-    registerReleaseTimelineRoutes(app, overview);
+    registerReleaseTimelineRoutes(app, overview, capture.keep);
     registerFactoryCleanupRoute(app);
     app.get<{ Querystring: { refresh?: boolean } }>('/factory/repositories', {
       schema: {
