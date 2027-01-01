@@ -1012,7 +1012,8 @@ function summarizeToolCalls(message: ConversationHistoryMessage): string {
   if (calls.length === 0) return '';
   const summary = calls
     .slice(0, 6)
-    .map((call) => `${call.tool}:${call.outcome}`)
+    .map((call) => call.tool === 'draft_message' && call.itemNames?.[0]
+      ? `${call.tool}:${call.itemNames[0]}` : `${call.tool}:${call.outcome}`)
     .join(', ');
   return ` [tools already run: ${summary}]`;
 }

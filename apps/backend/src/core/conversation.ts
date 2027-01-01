@@ -13,6 +13,7 @@ import { bindWindowsTurn, releaseWindowsMail, releaseWindowsTurn, windowsOriginS
 import { forgetSharedScreen, rememberSharedScreen } from './shared-screen.js';
 import type { FastifyRequest } from 'fastify';
 import { chatBlockLimits, nativeResultsSchema, uiNavigationHeaders, type ConversationSearchPage } from '@jarvis/contracts';
+import { bindPhoneTurn, releasePhoneTurn } from './phone-origin.js';
 import type { PiTurnWriteOutcome } from '../pi/turns.js';
 import type { BackendModule } from '../modules.js';
 import type {
@@ -235,6 +236,7 @@ const steeringMessagesSchema = {
 
 interface PendingChatFollowUp {
   readonly message: ConversationSteeringMessage;
+  readonly messageDraftLogin?: string;
   readonly fastPathReply?: string;
   readonly fastPathNote?: string;
   readonly expectedMotion?: StopMotion | null;
@@ -1038,6 +1040,7 @@ return {
         const sharedScreenMessages = new Set<string>();
         const windowsMessages = new Set<string>();
         const phoneMailMessages = new Set<string>();
+        const messageDraftTurns = new Set<string>();
         const uiNavigationMessages = new Set<string>();
         const nativeResultMessages = new Set<string>([userMessage.id]);
         const readHeader = (name: string): string => {
@@ -1104,6 +1107,7 @@ return {
               workspaceSessionId => app.workspaceCommands?.windowsBrowserSessionLive(request.principal!.objectId, workspaceSessionId) === true)
             : undefined;
           let turnMessageId = userMessage.id;
+          let messageDraftLogin = readHeader('x-jarvis-messages') === '1' ? request.ownerSession?.id : undefined;
           let turnMotion = motionAtAcceptance;
           let turnText = text;
           let turnFastPathNote: string | undefined = answered ? undefined
@@ -1225,6 +1229,13 @@ return {
                     active: () => !signal.aborted && !!app.workspaceCommands.resolveWindowsContextUpdate(turnWindowsOrigin,request.body.windowsOrigin) } : undefined;
                   bindWindowsTurn(turnMessageId, mail ? { ...turnWindowsOrigin, mail } : turnWindowsOrigin, request, turnMotion);
                   windowsMessages.add(turnMessageId);
+                }
+                if (piRequested && owner && messageDraftLogin && !request.body.windowsOrigin) {
+                  const phone = app.workspaceCommands.phoneVoiceOrigin(owner, messageDraftLogin, true);
+                  if (phone?.ownerSessionId) {
+                    bindPhoneTurn(turnMessageId, { ...phone, messages: { sessionId } });
+                    messageDraftTurns.add(turnMessageId);
+                  }
                 }
                 // Only the message that carried the iPhone selection can read it; follow-ups and later turns cannot.
                 if (selection && phoneMail && !isSteering) {
@@ -1540,6 +1551,7 @@ return {
               releaseSelectedMail(turnMessageId);
               releaseWindowsMail(turnMessageId);
               turnMessageId = nextFollowUp.message.id;
+              messageDraftLogin = nextFollowUp.messageDraftLogin;
               turnMotion = nextFollowUp.expectedMotion;
               turnText = nextFollowUp.message.text;
               turnFastPathReply = nextFollowUp.fastPathReply;
@@ -1677,6 +1689,7 @@ return {
           for (const id of sharedScreenMessages) forgetSharedScreen(id);
           for (const id of windowsMessages) releaseWindowsTurn(id);
           for (const id of phoneMailMessages) releaseSelectedMail(id);
+          for (const id of messageDraftTurns) releasePhoneTurn(id);
           if (request.principal) {
             for (const id of uiNavigationMessages) app.uiNavigation.unbindChatTurn(request.principal.objectId, id);
           }
@@ -1805,7 +1818,9 @@ return {
                 ...motion,
               });
             } else {
-              activeTurn.pendingFollowUps.push({ message: saved, ...motion });
+              const phone = request.headers['x-jarvis-messages'] === '1' && request.ownerSession
+                ? { messageDraftLogin: request.ownerSession.id } : {};
+              activeTurn.pendingFollowUps.push({ message: saved, ...motion, ...phone });
             }
           }
         } else if (BigInt(saved.id) > BigInt(activeTurn.consumedThrough)) {

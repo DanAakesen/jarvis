@@ -993,7 +993,7 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'add_windows_passage_to_draft', 'calendar_confirm_change', 'calendar_get_pending_change', 'cancel_job', 'control_windows', 'get_current_location', 'mail_confirm_action', 'renew_credential', 'set_jarvis_model',
+          'add_windows_passage_to_draft', 'calendar_confirm_change', 'calendar_get_pending_change', 'cancel_job', 'control_windows', 'draft_message', 'get_current_location', 'mail_confirm_action', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });
