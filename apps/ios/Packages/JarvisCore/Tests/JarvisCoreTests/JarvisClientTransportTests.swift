@@ -80,6 +80,79 @@ final class JarvisClientTransportTests: XCTestCase {
                        ["text": "Earlier", "submissionId": id, "notificationQuestionId": id])
     }
 
+    func testNotificationActionReconcilesClosedQuestionWithoutPostingAndChecksWhoAnsweredWhat() async throws {
+        let id = UUID().uuidString.lowercased()
+        let tap = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        let closed = jsonResponse(status: 200, body: [
+            "updatedAt": stamp, "confirmations": [], "questions": [], "notificationActions": true
+        ])
+        let open = jsonResponse(status: 200, body: [
+            "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+            "questions": [["id": id, "sessionId": "7", "messageId": "31", "options": [],
+                           "summary": "When?", "expiresAt": stamp]]
+        ])
+        let stored = jsonResponse(status: 200, body: [
+            "submissionId": id, "sessionId": "7", "messageId": "55", "kind": "turn", "channel": "chat", "sourceTurnId": "55"
+        ])
+        func row(_ answer: String, _ message: String = "55") -> HTTPResponse {
+            jsonResponse(status: 200, body: ["messages": [[
+                "id": message, "sessionId": "7", "channel": "chat", "language": "en", "role": "dan",
+                "text": answer, "interrupted": false, "at": stamp, "toolCalls": [], "attachments": [],
+                "submissionKind": "turn", "submissionId": id
+            ]]])
+        }
+        let transport = FakeHTTPTransport([
+            .response(open), .failure(.network),
+            .response(closed), .response(stored), .response(row("Earlier")),
+            .response(closed), .response(stored), .response(row("Later")),
+            .response(closed), .response(stored), .response(row("Earlier", "54")),
+            .response(closed), .response(HTTPResponse(statusCode: 404)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        do {
+            _ = try await api.respond(to: tap)
+            XCTFail("The original response was lost")
+        } catch JarvisClientError.networkFailure {}
+        for expected in [JarvisNotificationResult.answerSaved, .unavailable, .unverified, .unavailable] {
+            let result = try await api.respond(to: tap)
+            XCTAssertEqual(result, expected)
+        }
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.filter { $0.method == .post }.map(\.url.path), ["/api/conversation/sessions/7/turns"])
+        XCTAssertTrue(requests.dropFirst(2).allSatisfy { $0.method == .get })
+        XCTAssertEqual(requests[3].url.path, "/api/conversation/submissions/" + id)
+        XCTAssertEqual(requests[4].url.query, "limit=1&before=56&sessionId=7")
+    }
+
+    func testNotificationActionRegistersDespiteUnknownSupportWithoutEnablingAnOptedOutKind() async throws {
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(HTTPResponse(statusCode: 400)),
+            .response(HTTPResponse(statusCode: 400)), .response(HTTPResponse(statusCode: 204))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let token = String(repeating: "fa", count: 32)
+        let modern = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC",
+                                                                enabled: [.updates], supported: nil)
+        XCTAssertTrue(modern)
+        do {
+            _ = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC", enabled: [], supported: nil)
+            XCTFail("Must not discard a disabled kind")
+        } catch JarvisClientError.httpStatus(400) {}
+        let legacy = try await api.registerNotificationChoices(token, showActions: false, timeZone: "UTC",
+                                                                enabled: Set(JarvisPushKind.allCases), supported: nil)
+        XCTAssertFalse(legacy)
+        let requests = await transport.recordedRequests()
+        let bodies = try requests.map { try JSONSerialization.jsonObject(with: XCTUnwrap($0.body)) as? [String: Any] }
+        XCTAssertEqual(bodies.count, 4)
+        XCTAssertEqual(bodies[0]?["notificationKinds"] as? [String], ["updates"])
+        XCTAssertEqual(bodies[1]?["notificationKinds"] as? [String], [])
+        XCTAssertEqual(bodies[2]?["notificationKinds"] as? [String], JarvisPushKind.allCases.map(\.rawValue))
+        XCTAssertNil(bodies[3]?["notificationKinds"])
+        XCTAssertTrue(bodies.allSatisfy { $0?["showActions"] as? Bool == false })
+    }
+
     func testNotificationActionUndoPreviewsBeforeDeletionAndHonoursChanges() async throws {
         let id = UUID().uuidString.lowercased()
         let info: [String: Any] = ["sessionID": "7", "messageID": "31", "undoID": id, "proactive": true]

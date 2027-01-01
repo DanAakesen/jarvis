@@ -180,7 +180,7 @@ private final class JarvisGateModel: ObservableObject {
     /// `signOutGeneration` recreates ContentView.
     let chatTurnRecovery = JarvisChatTurnRecoveryStore()
 
-    private var heldLink = JarvisHeldLink<JarvisGateItem>()
+    private var heldLinks = JarvisNotificationGate()
     let responses = JarvisNotificationResponses()
     private var heldLinkExpiry: Task<Void, Never>?
     private let policy = JarvisGatePolicy()
@@ -248,23 +248,20 @@ private final class JarvisGateModel: ObservableObject {
         }
     }
 
-    /// A link or tapped notification opens nothing until the gate is open: no screen under the overlay may start work
-    /// (a Keychain read, the microphone, an API call) before Face ID has passed. The decision itself lives in
-    /// `JarvisHeldLink`; there is one slot, so a newer link or notification replaces the older one.
+    /// Navigation is last-wins. Each distinct action waits separately for this unlock and keeps its original deadline.
     func receive(_ url: URL) {
-        apply(heldLink.receive(.link(url), access: linkAccess, now: Date()))
+        receive(JarvisNotificationTap(.link(url), account: openingMemory.account))
     }
 
-    func receive(_ item: JarvisGateItem, at receivedAt: Date = Date()) {
-        apply(heldLink.receive(item, access: linkAccess, now: receivedAt))
+    private func receive(_ tap: JarvisNotificationTap) {
+        guard tap.account == openingMemory.account else { return }
+        apply([heldLinks.receive(tap, access: linkAccess, now: Date())])
     }
 
-    /// Hands taps that arrived before this model existed (a cold start from a notification) to the gate, then every
-    /// later tap. It attaches in `init()`, before any unlock, and the minute a held item may wait counts from the tap.
     private func receiveNotificationTaps() {
         JarvisNotificationTarget.discardLegacyStoredTargets()
-        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] target, receivedAt in
-            self?.receive(target, at: receivedAt)
+        JarvisApprovalNotificationCoordinator.shared.tapHandler = { [weak self] tap in
+            self?.receive(tap)
         }
         // A Control Centre control opens the app through an intent, not a URL; its link takes the same way in.
         JarvisWidgetLinkInbox.shared.handler = { [weak self] url in
@@ -273,44 +270,46 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func linkAccessMayHaveChanged() {
-        if linkAccess == .signedOut { responses.reset(signingOut: isSigningOut) }
-        if linkAccess == .open { responses.restoreAfterSignIn() }
-        apply(heldLink.accessChanged(linkAccess, now: Date()))
+        responses.accessChanged(linkAccess, signingOut: isSigningOut)
+        apply(heldLinks.accessChanged(linkAccess, now: Date()))
     }
 
     private func authenticationDidNotSucceed() {
-        apply(heldLink.authenticationFailed())
+        responses.abandon()
+        apply(heldLinks.abandon())
     }
 
-    /// Face ID was unavailable or set aside: a held item waits for the passcode of the same attempt.
     private func authenticationFellBackToPasscode() {
-        heldLink.fellBackToPasscode()
+        heldLinks.fellBackToPasscode()
     }
 
-    private func apply(_ outcome: JarvisHeldLinkOutcome<JarvisGateItem>) {
-        switch outcome {
-        case .nothing:
-            break
-        case .held:
-            heldLinkExpiry?.cancel()
-            heldLinkExpiry = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(JarvisHeldLink<JarvisGateItem>.lifetime + 1))
-                guard !Task.isCancelled, let self else { return }
-                self.apply(self.heldLink.expire(now: Date()))
+    private func apply(_ outcomes: [JarvisNotificationGate.Outcome]) {
+        for outcome in outcomes {
+            switch outcome {
+            case .nothing, .held: break
+            case .open(let tap):
+                guard tap.account == openingMemory.account else { continue }
+                switch tap.item {
+                case .link(let url): openedLink = JarvisOpenedURL(url: url)
+                case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
+                case .reminder, .response: responses.send(tap, client: client)
+                }
+            case .dropped(let tap):
+                if linkAccess != .signedOut { responses.dropped(tap) }
             }
-        case .open(let item):
-            heldLinkExpiry?.cancel()
-            switch item {
-            case .link(let url): openedLink = JarvisOpenedURL(url: url)
-            case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
-            case .reminder(let action):
-                responses.answer(action, client: client)
-            case .response(let action):
-                responses.respond(action, client: client)
-            }
-        case .dropped:
-            heldLinkExpiry?.cancel()
         }
+        heldLinkExpiry?.cancel()
+        guard let next = heldLinks.nextExpiry else { return }
+        heldLinkExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow) + 0.1))
+            guard !Task.isCancelled, let self else { return }
+            self.apply(self.heldLinks.expire(now: Date()))
+        }
+    }
+
+    func retry(_ id: UUID, confirmDelete: Bool = false) {
+        guard !isOverlayVisible, linkAccess == .open else { return }
+        responses.retry(id, client: client, confirmDelete: confirmDelete)
     }
 
     /// The overlay window stays up while the opening runs, even once Home no longer needs covering.
@@ -484,7 +483,8 @@ private final class JarvisGateModel: ObservableObject {
             // Coming back is a warm resume, so the opening ends here.
             if openingState == .visible { finishOpening() }
             cover.left(backgroundedAt: Date())
-            apply(heldLink.movedToBackground())
+            responses.abandon()
+            apply(heldLinks.abandon())
             JarvisTaskActivityBackgroundRefresh.shared.schedule()
         case .active:
             if !Self.isNavigationFixture {
@@ -779,7 +779,6 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func sessionExpired() {
-        responses.sessionExpired()
         let decision = policy.decision(
             tokenPresent: true,
             tokenExpired: true,
@@ -908,6 +907,7 @@ struct JarvisGateRootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("jarvis.appTheme") private var storedTheme = "system"
     @StateObject private var model = JarvisGateModel()
+    @State private var presentedUndoID: UUID?
     @StateObject private var notices = JarvisInAppNoticeCenter.shared
     @StateObject private var navigation = JarvisNavigationModel(
         initialState: ContentView.initialNavigation(),
@@ -919,6 +919,8 @@ struct JarvisGateRootView: View {
     )
 
     var body: some View {
+        let visible = !model.isOverlayVisible && model.linkAccess == .open ? model.responses.receipt : nil
+        let review = visible?.preview != nil ? visible : nil
         ZStack {
             Group {
                 if Self.showsLockScreenTaskFixture {
@@ -946,28 +948,32 @@ struct JarvisGateRootView: View {
         }
         .environmentObject(navigation)
         .alert("Undo task creation?", isPresented: Binding(
-            get: { !model.isOverlayVisible && model.linkAccess == .open && model.responses.preview != nil },
-            set: { if !$0 { model.responses.preview = nil } }
-        ), presenting: model.responses.preview) { preview in
+            get: { review != nil && presentedUndoID == review?.id },
+            set: { if !$0, presentedUndoID == review?.id { presentedUndoID = nil } }
+        ), presenting: review) { preview in
             Button("Delete task", role: .destructive) {
-                guard !model.isOverlayVisible, model.linkAccess == .open else { return }
-                preview.confirm()
+                model.retry(preview.id, confirmDelete: true)
             }
-            Button("Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) { model.responses.dismiss(preview.id) }
         } message: { preview in
-            Text(preview.title)
+            Text(preview.preview ?? "")
+        }
+        .task(id: review?.id) {
+            // Let SwiftUI dismiss the previous alert before presenting another task.
+            await Task.yield()
+            if !Task.isCancelled { presentedUndoID = review?.id }
         }
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {
             Group {
-                if notices.current == nil, !model.isOverlayVisible, model.linkAccess == .open, let receipt = model.responses.receipt {
+                if notices.current == nil, let receipt = visible, receipt.preview == nil {
                     JarvisToast(
                         text: receipt.text,
                         actionTitle: receipt.openTasks ? "Tasks" : (receipt.retry == nil ? nil : "Retry"),
                         action: receipt.openTasks ? {
                             model.responses.dismiss(receipt.id)
                             model.receive(JarvisWidgetLink.url(for: .notes))
-                        } : receipt.retry,
+                        } : (receipt.retry == nil ? nil : { model.retry(receipt.id) }),
                         dismissLabel: "Dismiss",
                         onDismiss: { model.responses.dismiss(receipt.id) },
                         isStacked: true

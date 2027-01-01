@@ -124,9 +124,11 @@ extension JarvisApprovalsClient {
             guard !answer.isEmpty, answer.utf16.count <= 20_000 else { return .invalidText }
             // An older server may ignore a new field on a normal turn. Require its live question first.
             let feed = try await pendingConfirmations()
-            guard feed.notificationActions == true, feed.questions?.contains(where: {
-                id.matches($0.id) && $0.sessionId == target.sessionID && $0.messageId == target.messageID
-            }) == true else { return .unavailable }
+            guard feed.notificationActions == true else { return .unavailable }
+            guard let question = feed.questions?.first(where: { id.matches($0.id) }) else {
+                return try await storedAnswer(id, target: target, answer: answer)
+            }
+            guard question.sessionId == target.sessionID, question.messageId == target.messageID else { return .unavailable }
             try Task.checkCancellation()
             do {
                 let stream = try await JarvisChatClient(client: client).sendTurn(
@@ -139,7 +141,9 @@ extension JarvisApprovalsClient {
                           stored.role == .dan, stored.text == answer else { return .unverified }
                     return .answerSaved
                 }
-                return .unverified
+                return try await storedAnswer(id, target: target, answer: answer)
+            } catch JarvisChatClientError.streamEnded {
+                return try await storedAnswer(id, target: target, answer: answer)
             } catch JarvisChatClientError.submissionReceived(let receipt) {
                 guard receipt.kind == .turn, receipt.sessionID == target.sessionID,
                       receipt.submissionID == id else { return .unverified }
@@ -172,6 +176,27 @@ extension JarvisApprovalsClient {
             case (503, "retry"): return .retryLookup
             default: return .unverified
             }
+        }
+    }
+
+    /// Once the Chat write lands the question disappears from Now. A different device could have used the same
+    /// question ID for different words, so check the exact stored row as well as the receipt. Never send a new turn.
+    private func storedAnswer(_ id: ChatSubmissionID, target: JarvisReplyNotificationTarget,
+                              answer: String) async throws -> JarvisNotificationResult {
+        guard let expected = StoredSubmissionExpectation(submissionID: id, channel: .chat, kind: .turn,
+                                                         sessionID: target.sessionID) else { return .unverified }
+        let chat = JarvisChatClient(client: client)
+        try Task.checkCancellation()
+        switch try await chat.submission(expected) {
+        case .unknown(.notFound), .unknown(.conflict): return .unavailable
+        case .unknown: return .unverified
+        case .stored(let stored):
+            try Task.checkCancellation()
+            guard let cursor = StoredMessageID.cursorIncluding(stored.messageID) else { return .unverified }
+            let page = try await chat.history(limit: 1, before: cursor, sessionId: target.sessionID)
+            guard let row = page.messages.first, row.id == stored.messageID, row.role == .dan, row.channel == .chat,
+                  row.submissionId == id, row.submissionKind == .turn else { return .unverified }
+            return row.text == answer ? .answerSaved : .unavailable
         }
     }
 }
