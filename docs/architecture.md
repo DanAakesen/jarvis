@@ -639,7 +639,7 @@ The Usage reader and the UTC alert monitor share Cost Management quota deadlines
 
 ## Messages drafts from Chat and Live
 
-An opaque phone revision binds each follow-up to the exact preview visible when its turn started. A recipient selection or edit rotates the revision. The broker and the phone reject stale requests. A spoken revision updates the preview, approval opens Apple’s editor and cancellation dismisses the preview. Only the original request takes the terminal receipt. Each follow-up step records what its own call did. The live tool step carries the same words as History and goes out before a receipt can settle its row.
+An opaque phone revision binds each follow-up to the exact preview visible when its turn started. A recipient selection or edit rotates the revision. The broker and the phone reject stale requests. A spoken revision updates the preview, approval opens Apple’s editor and cancellation dismisses the preview. Only the original request takes the terminal receipt. Each follow-up step records what its own call did. The live tool step carries the same words as History and goes out before a receipt can settle its row. Dan's approved Messages wording ([messages-rule.ts](../apps/backend/src/core/messages-rule.ts)) reaches PI as a note on each owner message, and the Voice and Live sessions in their instructions.
 
 Within one turn, the broker can retry a definite preflight refusal or an undelivered frame. The tool holds an identical request while it runs, after acceptance or when the outcome is uncertain. Distinct recipients and text are separate requests. An existing iPhone preview stays in place until edited or dismissed.
 

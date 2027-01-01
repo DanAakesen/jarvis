@@ -187,6 +187,8 @@ export interface LiveCall {
   outputs(): Array<{ delegationId: string; output: Record<string, unknown> }>;
   /** Every frame the backend wrote to the provider's sideband. */
   sideband(): Array<Record<string, unknown>>;
+  /** The session body the Live provider was created with, instructions included. */
+  readonly session: Record<string, unknown>;
   confirmClose(): Promise<void>;
   end(): Promise<void>;
 }
@@ -964,6 +966,7 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
         return [{ delegationId: frame.delegation_id, content: String(frame.content), ...(before ? { before } : {}) }];
       }),
       sideband: () => liveService.received(providerSession),
+      session: liveService.creates.at(-1)!.session,
       async confirmClose() {
         await until(() => liveService.received(providerSession).some(frame => frame.type === 'session.close'), 'provider close request');
         liveService.closeSession(providerSession, 'close_requested', { input_tokens: 12 });

@@ -1963,8 +1963,14 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
   };
   const pending = 'Passed to iPhone. Sending unconfirmed.';
   const cancelled = 'Messages draft cancelled.';
-  const said = 'Draft a message to Alex that I’ll be ten minutes late';
-  const args = { recipient: 'Alex', body: 'I’ll be ten minutes late.' };
+  // Dan addresses the draft to himself in both languages; only the iPhone turns that word into a number.
+  const { said, args } = surface === 'chat'
+    ? { said: 'Skriv en besked til mig selv om at jeg bliver ti minutter forsinket',
+        args: { recipient: 'mig selv', body: 'Jeg bliver ti minutter forsinket.' } }
+    : { said: 'Draft a message to myself that I’ll be ten minutes late',
+        args: { recipient: 'myself', body: 'I’ll be ten minutes late.' } };
+  const rule = 'For Messages, say you’re preparing a draft, never that you’re sending it. Keep ‘myself’ or ‘mig selv’ as the ' +
+    'recipient for the iPhone to resolve. Report the draft status once. Only the user can tap Send in Apple’s composer.';
   let call: LiveCall | undefined;
   let answer: unknown;
   world.foundry.enqueue({ steps: [
@@ -2040,6 +2046,15 @@ it.each(['chat', 'live'] as const)('Messages from iPhone %s goes once to that ph
     expect(world.store.toolCalls.filter(row => (row.result as Result).draftBinding)).toHaveLength(1);
     // The live step says what History will say, and is out before its row can be settled.
     expect(liveSteps).toEqual([[pending], 'saved', ...followUps.flatMap(followUp => [[followUp.step], 'saved'])]);
+    // Every turn PI got carries the wording once, as does each instruction field of the Live session.
+    const turns = world.foundry.requests.filter(request => request.kind === 'turn');
+    expect(turns.map(turn => turn.text!.split(rule).length)).toEqual([2, ...followUps.map(() => 2)]);
+    if (call) {
+      const session = call.session as { instructions: string; delegation: { responses: { instructions: string } } };
+      expect([session.instructions, session.delegation.responses.instructions].map(text => text.split(rule).length)).toEqual([2, 2]);
+    }
+    // The phone is only ever asked to draft; nothing in this path can send.
+    expect(received.map(command => command.operation)).toEqual(received.map(() => 'message-draft'));
     world.app.toolCallStore!.settleMessageDraft = async (id, binding, outcome) => {
       if (id !== messageId || binding !== saved.draftBinding || !['prepared', outcome].includes(saved.messageDraft)) return false;
       saved.messageDraft = outcome;
