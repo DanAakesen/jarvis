@@ -938,6 +938,55 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.id), ["a", "b"])
     }
 
+    func testHomesOpeningIsServedByTheConnectReadInFlightOrSettledUntilItIsOld() async {
+        let reader = FakeBriefingReader(reads: [pair(), pair(-30, ["c"]), pair(-10, ["d"])], holdsReads: true)
+        let store = makeStore(reader)
+        store.prefetch()
+        let during = Task { await store.ensureUsable() }
+        for _ in 0..<50 { await Task.yield() }
+        await reader.openReads()
+        await during.value
+        clock.advance(1)
+        await store.ensureUsable()
+        var reads = await reader.readCount
+        XCTAssertEqual(reads, 1, "neither in flight nor settled is it sent twice")
+        XCTAssertTrue(store.canFollowUp(store.items[0]))
+
+        await store.reload()
+        XCTAssertEqual(store.items.map(\.id), ["c"], "pull to refresh and Try again still read at once")
+        clock.advance(JarvisHomeBriefingStore.freshWithItems)
+        await store.ensureUsable()
+        XCTAssertEqual(store.items.map(\.id), ["d"], "an old answer is read again")
+        store.disconnect()
+        await store.ensureUsable()
+        reads = await reader.readCount
+        XCTAssertEqual(reads, 3, "no account, no read")
+    }
+
+    func testHomesOpeningReadsAFailedOrUnavailableConnectReadAgainButNeverThroughAWait() async {
+        let unusable: [Result<JarvisHomeBriefingClient.Reading, Error>] = [
+            .failure(JarvisClientError.serviceUnavailable), .success(.briefing(briefing([], state: .unavailable))),
+        ]
+        for first in unusable {
+            let reader = FakeBriefingReader(reads: [first, pair()])
+            let store = makeStore(reader)
+            await store.reload()
+            await store.ensureUsable()
+            let reads = await reader.readCount
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(store.items.map(\.id), ["a", "b"])
+        }
+
+        let limited = FakeBriefingReader(reads: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(120)))])
+        let store = makeStore(limited)
+        await store.reload()
+        await store.ensureUsable()
+        let reads = await limited.readCount
+        XCTAssertEqual(reads, 1, "the server's Retry-After holds this too")
+        XCTAssertEqual(store.failure, .error)
+        store.disconnect()
+    }
+
     /// A cold start over the same preferences and saved copy, once the copy has been read.
     private func coldStart(
         _ defaults: UserDefaults, _ copies: any JarvisCacheStorage, _ reader: FakeBriefingReader = FakeBriefingReader()

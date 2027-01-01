@@ -502,6 +502,12 @@ public final class JarvisHomeBriefingStore {
         failure != nil ? Self.freshAfterFailure : (pages.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
     }
 
+    /// For Home's opening, which forces its other cards: the read sent as the account connected serves it, awaited
+    /// while it runs and kept while fresh. One that failed or answered unavailable is read again without waiting.
+    public func ensureUsable() async {
+        if failure != nil || server == .unavailable { await reload() } else { await ensure() }
+    }
+
     /// True while the server's own Retry-After holds back every read, the owner's retry included.
     public var isHeld: Bool {
         guard let holdUntil else { return false }
