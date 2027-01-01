@@ -23,6 +23,18 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Count only executing Factory issues as Working ([#3029](https://github.com/DanAakesen/jarvis/pull/3029))
+
+Count an issue as Working only while a Factory agent is executing a turn. Keep waiting work in Queued with a reason, retain the four columns and preserve historical observations. A test approval stays open until delivery is verified and the issue is closed. A verified server deployment alone cannot establish that an app shipped. Judge the newest relevant change by merge time, including code referenced by issue number. For a closed issue, include pull requests opened by the time of closure even when they merged later. Work opened afterwards belongs to a later change.
+
+### 2027-01-01 · Integrate approved Apple changes without replacing the preview ([#3031](https://github.com/DanAakesen/jarvis/pull/3031))
+
+Integrate the separable approved changes from TestFlight 396, 398 and 403. Retain the combined iPhone and Watch preview for testing the remaining changes. Do not close linked issues just because one platform merged.
+
+### 2027-01-01 · Keep newer Windows preview changes separate from the approved release ([#3030](https://github.com/DanAakesen/jarvis/pull/3030))
+
+Integrate the approved Windows changes separately from the newer preview. Preserve the installed private preview that also contains later fixes and features. Do not mark the related cross-platform issues complete until their Apple and backend portions are verified.
+
 ### 2027-01-01 · Keep notification actions with their original question, approval or task ([#3017](https://github.com/DanAakesen/jarvis/pull/3017))
 
 Each notification action belongs to the owner and the original question, approval or task. Save a correction and reject the original proposal together. A correction never approves a replacement. Put new proactive questions in a writable Chat conversation and use the question ID to recognise a repeated answer. A reply leaves the current conversation on other devices in place.
