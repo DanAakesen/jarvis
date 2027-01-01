@@ -267,6 +267,10 @@ When Google is configured, [`googleDrive`](../apps/backend/src/production-module
 
 [`dbo.vault_notes`](../db/migrations/0103_vault_note_metadata.sql) indexes path, blob SHA, title and content-update time apart from search chunks, including title-only notes. Sync marks inventory ready before title backfill (up to 32 newest-first legacy reads, 20-second deadline). Repair updates only the matching SHA and leaves the content date. A write or Vault push during sync schedules a fresh-tree pass. A Git commit can succeed before its index update; sync repairs it.
 
+On an edit or repair, [Vault indexing](../apps/backend/src/vault/index.ts) reuses a section vector only from the same note's indexed revision or the current indexing pass. The model input is the full heading hierarchy, a newline and the section text. An owner save keeps each matching vector's deployment label and makes the new text searchable immediately. Sync embeds missing sections and deployment mismatches. Repeated inputs share a result but retain their positions. The saved Markdown always supplies the links. Only fresh requests contribute to embedding usage.
+
+The five-second tool save deadline stops embedding requests. The index keeps completed and reused vectors, indexes the remaining text for keyword search and checks the prior revision before replacing it. A sync that finds its snapshot already replaced skips the obsolete work and still records the note change.
+
 Notes and Graph share titles. `/notes/summaries` checks up to 50 exact pin paths, outside page or graph limits. Missing or stale metadata uses a readable filename, not a scan or embedding lookup. iPhone can show an account-bound snapshot while revalidating newest-first pages without HTTP cache reuse.
 
 An iPhone edit and folder move use the original blob SHA and one Vault commit. The filename stays the same; a stale source or occupied destination leaves the draft unsaved.
