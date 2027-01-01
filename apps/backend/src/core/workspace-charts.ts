@@ -6,10 +6,13 @@ import {
   type WorkspaceCommand, type WorkspaceModelCommand,
 } from '@jarvis/contracts';
 import { chartDocument, readingSummary, type ChartDocument } from './chart-document.js';
+import { voiceWindowTurn } from './chat-blocks.js';
 import { generatedViewValidationOptions } from './generated-view-validation.js';
 import { validateHtmlApp } from './html-artifact-validation.js';
 import { nativeResultTurn } from './native-results.js';
+import { phoneTurn } from './phone-origin.js';
 import { dispatchFieldsOf, ToolFailure, ToolRefusal } from './tool-registry.js';
+import { windowsTurn } from './windows-origin.js';
 
 type Forecast = Extract<ChatBlockInput, { type: 'chart' }>;
 type Language = ChartDocument['language'];
@@ -28,6 +31,21 @@ interface PreparedChart {
 export interface WorkspaceChartState {
   forecasts: Map<string, { chart: Forecast; language: Language }>;
   commands: Map<string, PreparedChart>;
+}
+
+// Only an authenticated Voice origin makes "active" interchangeable with an explicit device.
+function boundForecastKey(ownerId: string, forecastId: string, target: WorkspaceCommand['target'] = 'active') {
+  const voice = voiceWindowTurn.getStore();
+  if (!voice || voice.carPlay) return undefined;
+  const windows = windowsTurn.getStore();
+  if (windows?.ownerId === ownerId) {
+    return target === 'active' || target === 'desktop' ? JSON.stringify([forecastId, 'desktop', windows.clientId]) : undefined;
+  }
+  const phone = phoneTurn.getStore();
+  if (phone?.ownerId === ownerId && phone.ownerSessionId && (target === 'active' || target === 'phone')) {
+    return JSON.stringify([forecastId, 'phone', phone.ownerSessionId]);
+  }
+  return undefined;
 }
 
 /** A read returns a ready-to-use view, never an unsolicited workspace command or a saved artifact. */
@@ -100,17 +118,23 @@ export async function workspaceChartCommand(app: FastifyInstance,
       xLabel: da ? 'Punkt' : 'Point', reason: view.source.reason || (da ? 'Nogle målinger mangler.' : 'Some readings are missing.') };
   }
   // Concurrent creates share one document. The broker owns the outcome for each delivery attempt.
-  const key = command.operation === 'create' && 'forecastId' in data && !view.actions?.length
-    ? JSON.stringify([data.forecastId, command.target ?? 'active']) : JSON.stringify(command);
+  const forecastId = command.operation === 'create' && 'forecastId' in data && !view.actions?.length ? data.forecastId : undefined;
+  const key = forecastId ? JSON.stringify([forecastId, command.target ?? 'active']) : JSON.stringify(command);
+  const boundKey = forecastId ? boundForecastKey(app.ownerObjectId, forecastId, command.target) : undefined;
   let prepared = state?.commands.get(key);
+  if (!prepared && boundKey) prepared = state?.commands.get(boundKey);
   if (!prepared) {
     prepared = { view: saveChart(app, view, document, signal, chart).catch(error => {
       state?.commands.delete(key);
+      if (boundKey) state?.commands.delete(boundKey);
       throw error;
     }) };
     state?.commands.set(key, prepared);
+    if (boundKey) state?.commands.set(boundKey, prepared);
   }
   const saved = await prepared.view;
+  // Remember a newly used alias too, even if a later retry loses the device binding.
+  if (boundKey && state && !state.commands.has(key)) state.commands.set(key, prepared);
   const outgoing = prepared.command ?? { ...command, view: saved };
   if (!isWorkspaceCommand(outgoing, generatedViewValidationOptions(app))) throw new ToolFailure('The chart could not be displayed.');
   prepared.command = outgoing;

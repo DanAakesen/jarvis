@@ -683,21 +683,30 @@ describe('Apple Maps through the shared PI door', () => {
     } finally { screen.close(); }
   });
 
-  it('lets a fresh forecast command recover from a command ID used for Notes', async () => {
+  async function forecastTurn() {
     const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
     const { registry, tool, saveVoiceWindow, documents } = suite;
     const create = vi.spyOn(documents, 'create');
     const { turn } = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7',
       signal: new AbortController().signal, activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
-    const screen = voiceScreen(suite, 'phone');
-    try {
-      await tool('find_tools', { turn, query: 'workspace_command' });
-      const command = (args: Json) => tool('call_tool', { turn, name: 'workspace_command', arguments: args });
-      expect(await command({ operation: 'navigate', page: 'notes', commandId: 'show-weather' })).toMatchObject({ outcome: 'ok' });
+    await tool('find_tools', { turn, query: 'workspace_command' });
+    const command = (args: Json) => tool('call_tool', { turn, name: 'workspace_command', arguments: args });
+    const readForecast = async () => {
       await tool('find_tools', { turn, query: 'weather' });
       const read = await tool('call_tool', { turn, name: 'weather',
         arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
-      const show = (id: string) => command({ operation: 'create', view: read.result.workspaceView, commandId: id, viewId: `window-${id}` });
+      return (id: string, target?: string) => command({ operation: 'create', view: read.result.workspaceView,
+        commandId: id, viewId: `window-${id}`, target });
+    };
+    return { suite, create, saveVoiceWindow, command, readForecast };
+  }
+
+  it('lets a fresh forecast command recover from a command ID used for Notes', async () => {
+    const { suite, create, saveVoiceWindow, command, readForecast } = await forecastTurn();
+    const screen = voiceScreen(suite, 'phone');
+    try {
+      expect(await command({ operation: 'navigate', page: 'notes', commandId: 'show-weather' })).toMatchObject({ outcome: 'ok' });
+      const show = await readForecast();
       const collision = await show('show-weather');
       expect(collision).toMatchObject({ outcome: 'refused', result: {
         refused: expect.stringContaining('already used'), dispatched: false, dispatchState: 'not_sent',
@@ -715,19 +724,10 @@ describe('Apple Maps through the shared PI door', () => {
 
   it.each(['sent_refused', 'not_sent', 'uncertain'] as const)(
     'only releases the forecast command for a definite failed delivery (%s)', async failure => {
-      const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
-      const { registry, tool, saveVoiceWindow, documents } = suite;
-      const create = vi.spyOn(documents, 'create');
-      const { turn } = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7',
-        signal: new AbortController().signal, activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+      const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
       let screen = voiceScreen(suite, 'phone', failure);
       try {
-        await tool('find_tools', { turn, query: 'weather' });
-        const read = await tool('call_tool', { turn, name: 'weather',
-          arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
-        await tool('find_tools', { turn, query: 'workspace_command' });
-        const show = (id: string) => tool('call_tool', { turn, name: 'workspace_command',
-          arguments: { view: read.result.workspaceView, operation: 'create', viewId: `window-${id}`, commandId: id } });
+        const show = await readForecast();
         expect(await show('original')).toMatchObject({ result: { dispatchState: failure } });
         expect(saveVoiceWindow).not.toHaveBeenCalled();
         const firstView = screen.frames[0]!.command.view;
@@ -736,8 +736,9 @@ describe('Apple Maps through the shared PI door', () => {
           screen.close();
           screen = voiceScreen(suite, 'phone');
           expect(await show('corrected')).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+          expect(await show('explicit', 'phone')).toMatchObject({ result: { dispatchState: 'uncertain' } });
           releasePhoneTurn('42');
-          expect(await show('unbound')).toMatchObject({ outcome: 'refused' });
+          expect(await show('unbound', 'phone')).toMatchObject({ outcome: 'refused' });
           expect(await show('repeat')).toMatchObject({ outcome: 'refused' });
           expect(screen.frames).toHaveLength(0);
           expect(saveVoiceWindow).not.toHaveBeenCalled();
@@ -752,6 +753,48 @@ describe('Apple Maps through the shared PI door', () => {
         expect(create).toHaveBeenCalledOnce();
       } finally { screen.close(); }
     });
+
+  it.each([['phone', 'desktop'], ['desktop', 'phone']] as const)(
+    'deduplicates an unconfirmed forecast on the originating %s while allowing an explicit %s or all devices', async (kind, otherKind) => {
+      const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
+      let screen = voiceScreen(suite, kind, 'uncertain');
+      try {
+        const show = await readForecast();
+        expect(await show('original')).toMatchObject({ result: { dispatchState: 'uncertain' } });
+        screen.close();
+        screen = voiceScreen(suite, kind);
+        expect(await show('explicit', kind)).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+        expect(await show('repeat', 'active')).toMatchObject({ result: { dispatchState: 'uncertain' } });
+        expect(screen.frames).toHaveLength(0);
+        expect(create).toHaveBeenCalledOnce();
+        expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+        const other = voiceScreen(suite, otherKind);
+        if (otherKind === 'phone') releasePhoneTurn('42');
+        else releaseWindowsTurn('42');
+        try {
+          expect(await show('other', otherKind)).toMatchObject({ outcome: 'ok' });
+          expect(await show('both', 'all')).toMatchObject({ outcome: 'ok' });
+          expect(other.frames.map(frame => frame.command.commandId)).toEqual(['other', 'both']);
+          expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['both']);
+        } finally { other.close(); }
+      } finally { screen.close(); }
+    });
+
+  it('keeps an explicit device separate from an unbound active forecast', async () => {
+    const { suite, readForecast } = await forecastTurn();
+    const phone = voiceScreen(suite, 'phone');
+    const desktop = voiceScreen(suite, 'desktop');
+    releasePhoneTurn('42');
+    releaseWindowsTurn('42');
+    try {
+      const show = await readForecast();
+      expect(await show('active')).toMatchObject({ outcome: 'ok' });
+      expect(await show('other', phone.frames.length ? 'desktop' : 'phone')).toMatchObject({ outcome: 'ok' });
+      expect(phone.frames).toHaveLength(1);
+      expect(desktop.frames).toHaveLength(1);
+    } finally { phone.close(); desktop.close(); }
+  });
 
   it.each([['phone', 'da', true], ['desktop', 'en', false]] as const)(
     'keeps one %s forecast after the %s read through workspace_command, a retry and History', async (kind, language, explicit) => {
@@ -791,9 +834,9 @@ describe('Apple Maps through the shared PI door', () => {
         expect(saveVoiceWindow).not.toHaveBeenCalled();
         expect(grant.receipts.some(receipt => receipt.visual)).toBe(false);
         await tool('find_tools', { turn, query: 'workspace_command' });
-        const show = (turn: string, id: string) => tool('call_tool', { turn, name: 'workspace_command',
-          arguments: { view, operation: 'create', viewId: id, commandId: id } });
-        expect(await show(turn, 'week')).toMatchObject({ outcome: 'ok' });
+        const show = (turn: string, id: string, target?: string) => tool('call_tool', { turn, name: 'workspace_command',
+          arguments: { view, operation: 'create', viewId: id, commandId: id, target } });
+        expect(await show(turn, 'week', kind)).toMatchObject({ outcome: 'ok' });
         expect(await show(turn, 'repeat')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'week' } });
         expect(create).toHaveBeenCalledOnce();
         expect(screen.frames).toHaveLength(1);
