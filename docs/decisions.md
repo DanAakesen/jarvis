@@ -23,6 +23,54 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Keep notification actions with their original question, approval or task ([#3017](https://github.com/DanAakesen/jarvis/pull/3017))
+
+Each notification action belongs to the owner and the original question, approval or task. Save a correction and reject the original proposal together. A correction never approves a replacement. Put new proactive questions in a writable Chat conversation and use the question ID to recognise a repeated answer. A reply leaves the current conversation on other devices in place.
+
+Offer Undo only for a confirmed task creation with a matching receipt. Show the exact unchanged task before asking for deletion. A failed read can be tried again. If a write may already have run, prevent a second deletion. Respect each registered device's selection of notification kinds at enqueue and delivery. Keep older clients working and leave Focus and sound behaviour unchanged.
+
+[Deploy 1345](https://github.com/DanAakesen/jarvis/actions/runs/53085259707) passed runtime readiness after migration 0179. Keep the migration if reverting the application. A reply without the question ID leaves the question open for up to 24 hours. If a correction loses its acknowledgement, the client can show that the proposal is no longer waiting without being able to confirm the correction. Real delivery and device checks remain open.
+
+### 2027-01-01 · Record Factory Overview at each release ([#3014](https://github.com/DanAakesen/jarvis/pull/3014))
+
+Releases uses the groups shown in Overview. Record completed attempts with their webhook. Store only an Overview observation started after that point, within 20 minutes and before another release. Otherwise mark the observation as missing. Keep movements separate from release contents. Compare against the last proven delivery to the same target. Recompute on late evidence. Unreadable or unconfirmed evidence makes the comparison partial and the count unknown. A known application job is required for Live. An upload alone cannot prove Apple availability.
+
+History belongs to the repository it was recorded against. Changing the repository starts a fresh visible history and preserves the previous records. Release history writers across projects share one SQL application lock. The transaction retries with the same delivery ID on contention. Record Overview observations separately from enrichment, require complete GitHub evidence and preserve proven delivery.
+
+[Deploy 1344](https://github.com/DanAakesen/jarvis/actions/runs/53076887485) passed readiness. Local SQL stress tests recorded all 450 simulated release events with snapshot reads enabled and all 450 with them disabled. Other webhook types could still fail during contention. Real delivery and device acceptance remain open.
+
+### 2027-01-01 · Show the complete forecast and reopen the saved version ([#3013](https://github.com/DanAakesen/jarvis/pull/3013))
+
+PI chooses when to show a forecast. Chat renders native chart data. Voice can use workspace_command with the current owner turn’s weather result. Resolve the reference into a versioned interactive document with one time axis, localized summary and accessible data. Keep real zeroes separate from gaps. Preserve the existing wire format for installed clients and reopen the saved version during follow-ups. No change to model settings, global schema validation or the PI read budget.
+
+Keep a saved forecast separate from each attempt to display it. A known refusal or unsent attempt permits a fresh command. An uncertain outcome stays protected against replay, including when a later request names the same verified device explicitly. Different explicit target devices remain independent.
+
+[Deploy 1343](https://github.com/DanAakesen/jarvis/actions/runs/53073952887) passed readiness. Offline tests checked 168 hourly values, missing readings, parity between Chat and spoken data, and retries after a known failure. An explicit device retry may need new request IDs. Verify natural tool choice and reopening on the devices.
+
+### 2027-01-01 · Start memory lookup while Usage records the request ([#3011](https://github.com/DanAakesen/jarvis/pull/3011))
+
+Keep serial ordering when the pool is busy and for Home. Await both operations and attempt Usage accounting once, even on cancellation or lookup failure. Keep the same retrieval context, request deadlines and action handling. Treat provider transcript timing as an indicator only.
+
+[Deploy 1342](https://github.com/DanAakesen/jarvis/actions/runs/53070964419) passed readiness. The improvement in the simulated calendar scenario matched its injected 60 ms accounting delay. It provides no production latency estimate.
+
+### 2027-01-01 · Review Messages on the requesting iPhone ([#3012](https://github.com/DanAakesen/jarvis/pull/3012))
+
+Bind one private Messages handoff to the original owner request, signed-in phone and active Live grant. Keep preparation and the later outcome on the original redacted tool call. Spoken edits, approval and cancellation use the preview revision visible when the request starts. A changed revision invalidates the earlier approval. Approval opens the editable Apple composer. The owner chooses Send or Cancel in Apple’s composer. Submission does not confirm delivery. No automatic sending, new migration or device registration change.
+
+[Deploy 1341](https://github.com/DanAakesen/jarvis/actions/runs/53067717243) passed readiness. Offline tests covered stale approvals, retries and cancellation. The Windows preview includes the compact Chat status fix. Check cancellation on both devices after the combined Apple build is available.
+
+### 2027-01-01 · Reuse unchanged note sections during indexing ([#3015](https://github.com/DanAakesen/jarvis/pull/3015))
+
+Editing one section used to repeat embedding work for the whole note. Reuse an embedding when the indexed note revision, deployment and full section input match. Preserve completed work when the save deadline expires. Make the latest text searchable and let sync fill gaps. When reusing earlier vectors, check the indexed revision before replacing it.
+
+[Deploy 1340](https://github.com/DanAakesen/jarvis/actions/runs/53057683497) passed readiness. An offline edit of one section in a ten-section note needed one request instead of ten. The review also reproduced duplicate work when a webhook arrives during embedding and a temporary stale index on a slow save without reused vectors. [Track both cases](https://github.com/DanAakesen/jarvis/issues/2845) alongside the native vector check and actual spending.
+
+### 2027-01-01 · Keep Google Drive available through calendar planning ([#3010](https://github.com/DanAakesen/jarvis/pull/3010))
+
+Copying the Google client into the calendar alert planner dropped optional methods. Bind supported file transfer and Gmail session methods to the original client before copying them. Only Calendar writes trigger replanning, including writes with an uncertain result. OAuth scopes and background access remain unchanged.
+
+Offline checks covered spreadsheet search and reading, attachment filing and the shared Chat and Voice path. [Deploy 1339](https://github.com/DanAakesen/jarvis/actions/runs/53054392244) passed readiness. The owner's consent and a real file read remain unverified.
+
 ### 2026-12-31 · Carry earlier Outreach corrections into each decision ([#3001](https://github.com/DanAakesen/jarvis/pull/3001))
 
 A newer, unrelated rating could displace repeated corrections. Scheduled and event-driven checks now read up to 1,000 recent rated messages, counting each message once and preferring its Outreach rating and note over a duplicate Chat vote. Match subjects before senders. Within 2,400 UTF-8 bytes, reserve space for repeated corrections and contrasting examples. Jarvis still judges new evidence. Source priorities, spending limits and direct server alerts are unchanged.
