@@ -23,6 +23,14 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Show the complete forecast and reopen the saved version ([#3013](https://github.com/DanAakesen/jarvis/pull/3013))
+
+PI chooses when to show a forecast. Chat renders native chart data. Voice can use workspace_command with the current owner turn’s weather result. Resolve the reference into a versioned interactive document with one time axis, localized summary and accessible data. Keep real zeroes separate from gaps. Preserve the existing wire format for installed clients and reopen the saved version during follow-ups. No change to model settings, global schema validation or the PI read budget.
+
+Keep a saved forecast separate from each attempt to display it. A known refusal or unsent attempt permits a fresh command. An uncertain outcome stays protected against replay, including when a later request names the same verified device explicitly. Different explicit target devices remain independent.
+
+[Deploy 1343](https://github.com/DanAakesen/jarvis/actions/runs/53073952887) passed readiness. Offline tests checked 168 hourly values, missing readings, parity between Chat and spoken data, and retries after a known failure. An explicit device retry may need new request IDs. Verify natural tool choice and reopening on the devices.
+
 ### 2027-01-01 · Start memory lookup while Usage records the request ([#3011](https://github.com/DanAakesen/jarvis/pull/3011))
 
 Keep serial ordering when the pool is busy and for Home. Await both operations and attempt Usage accounting once, even on cancellation or lookup failure. Keep the same retrieval context, request deadlines and action handling. Treat provider transcript timing as an indicator only.

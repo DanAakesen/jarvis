@@ -4,6 +4,8 @@
 
 ### Current focus
 
+**Visual answers.** [Deploy 1343](https://github.com/DanAakesen/jarvis/actions/runs/53073952887) released [saved forecast charts](https://github.com/DanAakesen/jarvis/pull/3013). Test a week of hourly rain in Chat, ask Live to show it, change location, then reopen the first chart. Check the last hour, missing values and the absence of duplicate windows. The private Windows preview includes the chart changes.
+
 **First answer.** [Deploy 1342](https://github.com/DanAakesen/jarvis/actions/runs/53070964419) released [overlapping memory lookup and Usage recording](https://github.com/DanAakesen/jarvis/pull/3011) when SQL has capacity. Compare first useful text and matched transcript timing on real requests before estimating the gain. [Audible response time](https://github.com/DanAakesen/jarvis/issues/2848) remains unmeasured.
 
 **iPhone Messages.** [Deploy 1341](https://github.com/DanAakesen/jarvis/actions/runs/53067717243) released the [Chat and Live handoff](https://github.com/DanAakesen/jarvis/pull/3012). Verify on the combined preview with a fictional recipient and Cancel only. Check a spoken edit, one Apple composer, return to the same call and one cancelled item on both clients. [Device acceptance](https://github.com/DanAakesen/jarvis/issues/3008) remains open.
