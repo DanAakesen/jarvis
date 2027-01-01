@@ -98,6 +98,8 @@ public enum JarvisNotesLocalizationKey: String, CaseIterable, Sendable {
     case unknownWrite = "notes.unknownWrite"
     case addUnconfirmedTitle = "notes.addUnconfirmedTitle"
     case addUnconfirmedHint = "notes.addUnconfirmedHint"
+    case addChecking = "notes.addChecking"
+    case addListPartial = "notes.addListPartial"
     case addCheckedTitle = "notes.addCheckedTitle"
     case addCheckedHint = "notes.addCheckedHint"
     case checkList = "notes.checkList"

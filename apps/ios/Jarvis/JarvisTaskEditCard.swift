@@ -468,7 +468,12 @@ struct JarvisTaskDraft: Equatable {
         let priority: VaultTask.Priority
     }
 
-    var text = ""
+    var text = "" {
+        didSet { if text != oldValue { sentOn = nil } }
+    }
+    /// The day these words were first sent on. "Tomorrow" keeps meaning the same date when the list is read again
+    /// before a second send.
+    var sentOn: String?
     var due: String?
     var dueTouched = false
     var time: String?
@@ -484,10 +489,11 @@ struct JarvisTaskDraft: Equatable {
         if dueTouched { parts.remove(.date) }
         if timeTouched { parts.remove(.time) }
         if scopeTouched { parts.remove(.scope) }
-        let parsed = JarvisTaskQuickAdd.parse(text, today: today, extracting: parts)
+        let day = sentOn ?? today
+        let parsed = JarvisTaskQuickAdd.parse(text, today: day, extracting: parts)
         let time = timeTouched ? self.time : parsed.time
         var due = dueTouched ? self.due : parsed.due
-        if time != nil, due == nil { due = today }
+        if time != nil, due == nil { due = day }
         return Resolved(title: parsed.title, due: due, time: time,
                         scope: scopeTouched ? scope : (parsed.scope ?? scope), priority: priority)
     }

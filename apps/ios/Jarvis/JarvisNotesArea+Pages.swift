@@ -98,6 +98,10 @@ extension JarvisNotesArea {
                 }
             },
             onChanged: { refreshVersion += 1 },
+            onListRead: { list in
+                taskList = list
+                loadError = nil
+            },
             onRefresh: { await loadSelectedTab(force: true) },
             onRevalidate: { await loadSelectedTab(newerThan: $0, onlyIfRequired: $0 == nil) },
             onRetry: refreshCurrent,

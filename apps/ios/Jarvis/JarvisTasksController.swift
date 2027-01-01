@@ -29,7 +29,7 @@ final class JarvisTasksController: ObservableObject {
     @Published private(set) var settling: [String: String] = [:]
     @Published private(set) var toast: Toast?
     @Published var errorText: String?
-    /// An unclear Add stays off until the list has been read again and Dan chooses to add again.
+    /// An unclear Add stays off until Dan has the freshly read list on screen and chooses to add again.
     @Published private(set) var add = JarvisTaskAddCard()
     /// Why the last Check list could not read the tasks; said on the card, which is what Dan is looking at.
     @Published private(set) var checkFailure: String?
@@ -233,21 +233,21 @@ final class JarvisTasksController: ObservableObject {
         return true
     }
 
-    /// Only a fresh read of the list lets Dan send an unclear Add again.
-    func checkAdd(_ context: JarvisTasksContext) async {
+    /// Only a fresh list on screen lets Dan send an unclear Add again.
+    func checkAdd(_ context: JarvisTasksContext, show: @MainActor (VaultTaskList) -> Void) async {
         guard let client = context.client else { checkFailure = context.copy.signIn; return }
+        guard !add.isChecking else { return }
         checkFailure = nil
-        do {
-            _ = try await client.fetchOpenTasks(validator: nil)
-            await JarvisAppCache.invalidateAll(.tasks)
-            context.onChanged()
-            add.listChecked()
-        } catch {
+        // A page read still on its way must not replace the answer below with an older list.
+        await JarvisAppCache.invalidateAll(.tasks)
+        if let error = await JarvisTaskAddCard.check(\.add, of: self, notes: client, show: show) {
             checkFailure = describe(error, fallback: context.copy.unavailable, copy: context.copy)
         }
     }
 
-    func allowAnotherAdd() { add.allowAnotherAdd() }
+    func allowAnotherAdd(showing list: VaultTaskList?, filter: JarvisTaskScopeFilter) {
+        add.allowAnotherAdd(showing: list, filter: filter)
+    }
 
     // MARK: Helpers
 
