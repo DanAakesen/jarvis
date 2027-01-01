@@ -6,6 +6,8 @@ public final class JarvisPageDraftRecovery<TaskDraft> {
         public let home: String
         public let task: TaskDraft?
         public let createUnconfirmed: Bool
+        /// An Add still on its way when access lapsed. Its own answer decides the card, not the moment of the lapse.
+        public let adding: JarvisTaskAddCard.Attempt?
     }
 
     private var owner: String?
@@ -23,10 +25,13 @@ public final class JarvisPageDraftRecovery<TaskDraft> {
         activeEpoch = epoch
     }
 
-    public func suspend(epoch: Int, home: String, task: TaskDraft?, createUnconfirmed: Bool) {
+    public func suspend(
+        epoch: Int, home: String, task: TaskDraft?, createUnconfirmed: Bool,
+        adding: JarvisTaskAddCard.Attempt? = nil
+    ) {
         guard activeEpoch == epoch else { return }
         activeEpoch = nil
-        saved = Drafts(home: home, task: task, createUnconfirmed: createUnconfirmed)
+        saved = Drafts(home: home, task: task, createUnconfirmed: createUnconfirmed, adding: adding)
     }
 
     public func take(for epoch: Int) -> Drafts? {

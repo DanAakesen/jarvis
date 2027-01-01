@@ -1414,7 +1414,9 @@ struct ContentView: View {
             if let drafts = pageDrafts?.take(for: epoch) {
                 pages.today.composer = ComposerDraft(text: drafts.home)
                 if let task = drafts.task {
-                    pages.notes.tasks.restoreDraft(task, createUnconfirmed: drafts.createUnconfirmed)
+                    pages.notes.tasks.restoreDraft(
+                        task, createUnconfirmed: drafts.createUnconfirmed, adding: drafts.adding
+                    )
                 }
             }
             keptPages = (epoch, pages)
@@ -1426,7 +1428,7 @@ struct ContentView: View {
             let tasks = keptPages.pages.notes.tasks
             pageDrafts?.suspend(
                 epoch: keptPages.epoch, home: keptPages.pages.today.composer.text,
-                task: tasks.draft, createUnconfirmed: tasks.createUnconfirmed || tasks.isCreating
+                task: tasks.draft, createUnconfirmed: tasks.createUnconfirmed, adding: tasks.add.attempt
             )
             self.keptPages = nil
         }

@@ -29,8 +29,12 @@ final class JarvisTasksController: ObservableObject {
     @Published private(set) var settling: [String: String] = [:]
     @Published private(set) var toast: Toast?
     @Published var errorText: String?
-    /// A create ended without a clear answer: the task may exist, so Add stays off until the owner starts again.
-    @Published private(set) var createUnconfirmed = false
+    /// An unclear Add stays off until the list has been read again and Dan chooses to add again.
+    @Published private(set) var add = JarvisTaskAddCard()
+    /// Why the last Check list could not read the tasks; said on the card, which is what Dan is looking at.
+    @Published private(set) var checkFailure: String?
+    /// Bumped when an Add taken over from an earlier page changes the list.
+    @Published private(set) var listRevision = 0
     /// Keep the unsent card beside its write state so a return cannot repeat an uncertain add.
     @Published var draft: JarvisTaskDraft?
     @Published var openID: String?
@@ -51,7 +55,8 @@ final class JarvisTasksController: ObservableObject {
     private var pending: [String: Pending] = [:]
     private var sequence = 0
     private var toastTimer: Task<Void, Never>?
-    @Published private(set) var isCreating = false
+    var isCreating: Bool { add.isAdding }
+    var createUnconfirmed: Bool { add.isUnconfirmed }
 
     /// After an edit the task has a new version until the list reloads; writing again before that would conflict.
     func isLocked(_ task: VaultTask) -> Bool {
@@ -65,13 +70,19 @@ final class JarvisTasksController: ObservableObject {
 
     func dismissError() { errorText = nil }
 
-    /// A new card starts clean; an unclear create is only forgotten once the owner has looked at the reloaded list.
-    func resetCreate() { createUnconfirmed = false }
+    /// A new card starts clean.
+    func resetCreate() {
+        add = JarvisTaskAddCard()
+        checkFailure = nil
+    }
 
-    /// A create in flight when access lapsed might have landed. Never enable a duplicate Add.
-    func restoreDraft(_ draft: JarvisTaskDraft, createUnconfirmed: Bool) {
+    /// An Add on its way when access lapsed keeps the card busy until its own answer arrives.
+    func restoreDraft(_ draft: JarvisTaskDraft, createUnconfirmed: Bool, adding: JarvisTaskAddCard.Attempt?) {
         self.draft = draft
-        self.createUnconfirmed = createUnconfirmed
+        add = JarvisTaskAddCard(unconfirmed: createUnconfirmed)
+        guard let adding else { return }
+        add.resume(adding)
+        Task { [weak self] in _ = await self?.finishAdd(adding, nil) }
     }
 
     // MARK: Complete and delete, with Undo
@@ -196,28 +207,47 @@ final class JarvisTasksController: ObservableObject {
         _ context: JarvisTasksContext
     ) async -> Bool {
         guard let client = context.client else { errorText = context.copy.signIn; return false }
-        guard !createUnconfirmed, !isCreating else { return false }
-        isCreating = true
-        defer { isCreating = false }
-        errorText = nil
-        do {
+        let attempt = add.start {
             _ = try await client.createTask(text: text, scope: scope, due: due, time: time, priority: priority)
-            await JarvisAppCache.invalidateAll(.tasks)
-            context.onChanged()
-            return true
-        } catch {
-            if isOutcomeUnknown(error) {
-                // The card says so; the list reloads so the owner can see whether the task landed.
-                createUnconfirmed = true
-                errorText = context.copy.unknownWrite
-                await JarvisAppCache.invalidateAll(.tasks)
-                context.onChanged()
-            } else {
+        }
+        guard let attempt else { return false }
+        errorText = nil
+        return await finishAdd(attempt, context)
+    }
+
+    /// Applies an Add's answer. `context` is nil for one taken over from a page that no longer exists.
+    private func finishAdd(_ attempt: JarvisTaskAddCard.Attempt, _ context: JarvisTasksContext?) async -> Bool {
+        let outcome = await attempt.value
+        guard add.finish(attempt, outcome) else { return false }
+        if case .refused(let error) = outcome {
+            if let context {
                 errorText = describe(error, fallback: context.copy[.saveFailed], copy: context.copy)
             }
             return false
         }
+        // The list reloads to show the task, or so Dan can see whether it landed.
+        await JarvisAppCache.invalidateAll(.tasks)
+        if let context { context.onChanged() } else { listRevision += 1 }
+        guard case .added = outcome else { return false }
+        if context == nil { draft = nil }
+        return true
     }
+
+    /// Only a fresh read of the list lets Dan send an unclear Add again.
+    func checkAdd(_ context: JarvisTasksContext) async {
+        guard let client = context.client else { checkFailure = context.copy.signIn; return }
+        checkFailure = nil
+        do {
+            _ = try await client.fetchOpenTasks(validator: nil)
+            await JarvisAppCache.invalidateAll(.tasks)
+            context.onChanged()
+            add.listChecked()
+        } catch {
+            checkFailure = describe(error, fallback: context.copy.unavailable, copy: context.copy)
+        }
+    }
+
+    func allowAnotherAdd() { add.allowAnotherAdd() }
 
     // MARK: Helpers
 
@@ -255,12 +285,6 @@ final class JarvisTasksController: ObservableObject {
         toast = Toast(text: copy.taskDeleted(named: title), systemImage: JarvisTaskMetrics.trash, canUndo: true)
     }
     #endif
-
-    private func isOutcomeUnknown(_ error: Error) -> Bool {
-        guard let issue = error as? JarvisNotesClientError else { return false }
-        if case .writeOutcomeUnknown = issue { return true }
-        return false
-    }
 
     private func describe(_ error: Error, fallback: String, copy: JarvisNotesCopy) -> String {
         if let issue = error as? JarvisNotesClientError {
