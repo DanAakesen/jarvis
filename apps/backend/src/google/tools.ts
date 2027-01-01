@@ -32,7 +32,7 @@ import {
 } from '../proactive/sources/calendar-reader.js';
 import { chatTravel } from '../core/chat-travel.js';
 import { calendarWakeWrites } from './calendar-wake-writes.js';
-import { googleWriteLedger, googleWriteTurn, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
+import { googleWriteLedger, googleWriteTurn, words, GoogleWriteNotRecorded, type GoogleWriteOutcome } from './write-ledger.js';
 import type { SettingsStore } from '../core/settings.js';
 import type { BackendModule } from '../modules.js';
 import { GoogleApiError, GoogleWriteNotStarted, type GoogleApiClient } from './api-client.js';
@@ -332,24 +332,33 @@ function refuseInWake(request: FastifyRequest, refusal: string): void {
 /** The private event property that ties an event a wake created to the mail thread it came from. */
 const mailThreadProperty = 'jarvisMailThread';
 
-// The owner's own travel can be marked free. Require the same direction and overlapping times.
+// A word that names a trip. A title of only such words and codes with digits, such as a flight number, says nothing else.
+const travelWord = '(?:drive|driving|travel|trip|train|flight|fly|bus|taxi|ride|commute|kørsel|kør|kører|køretur|tur|tog|rejse|transport)';
+const bareTravelTitle = new RegExp(`^ ${travelWord} (?:(?:${travelWord}|\\p{L}*\\p{N}[\\p{L}\\p{N}]*) )*$`, 'u');
+
+// The owner's own travel can be marked free. Skip a leg only when an overlapping entry states that very trip: its title
+// does, or it is titled only as travel and a detail line does, or it is Jarvis's block with the route line this tool
+// writes. Text that mentions the route, and Jarvis having made the entry, prove nothing.
 // Chat's phone route knows only the destination, so require an explicit arrival there.
 function coversDrive(event: Record<string, unknown>, from?: string, to?: string) {
-  const words = (value: string) => ' ' + value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
-  if (!to || !words(to).trim()) return false;
-  const destination = words(to);
-  const origin = from && words(from);
-  return [event.summary, event.description, event.location].some(field => {
-    if (typeof field !== 'string') return false;
-    const route = words(field.replace(/(?:[-=]>|→|–|—| - )/gu, ' to '));
-    const at = route.indexOf(destination);
-    if (at < 0) return false;
-    const before = route.slice(0, at + 1);
-    if (!origin) return /(?: to | til )$/u.test(before);
-    const start = before.indexOf(origin);
-    return start >= 0 && (/ (?:to|til) /u.test(before.slice(start + origin.length - 1)) ||
-      / (?:drive|driving|travel|kørsel|kør|tur) /u.test(before));
-  });
+  const origin = from ? words(from).trim() : '';
+  const destination = to ? words(to).trim() : '';
+  if (!destination) return false;
+  const travel = `(?:${travelWord} )+`;
+  const start = origin
+    ? `(?:${travel}(?:(?:from|fra) )?${origin} (?:(?:to|til) )?|(?:(?:from|fra) )?${origin} (?:to|til) )`
+    : `(?:${travel}|(?:home|hjem) )(?:to|til) `;
+  // The trip opens the text and may go on only with its purpose or the estimate mark. words() leaves no regex characters.
+  const trip = new RegExp(`^ ${start}${destination} (?:$|(?:for|to|til|before|after|with|via|by|med|før|efter|and|og|estimate|anslået|ca) )`, 'u');
+  const routeWords = (value: string) => words(value.replace(/(?:[-=]>|→|–|—| - )/gu, ' to '));
+  const text = (value: unknown) => typeof value === 'string' ? value : '';
+  const title = routeWords(text(event.summary));
+  if (trip.test(title)) return true;
+  const details = [...text(event.description).split('\n'), text(event.location)];
+  if (bareTravelTitle.test(title)) return details.some(line => trip.test(routeWords(line)));
+  return Boolean(origin) && madeByJarvis(String(event.id), event) &&
+    object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined &&
+    details.some(line => words(line) === words(`From ${from} to ${to}.`));
 }
 
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
@@ -1481,7 +1490,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_create_event',
-      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. For an entry from a mail confirmation, pass its mailThreadId.',
+      description: 'Create Dan’s Google Calendar event. To repeat it, set recurrence with Google Calendar lines such as RRULE:FREQ=WEEKLY;BYDAY=MO. For all-day events use startDate and exclusive endDate; for timed events use startDateTime and endDateTime. Location, description and attendees are optional. Never add guests unless requested. Create it even when other entries overlap. For an entry from a mail confirmation, pass its mailThreadId.',
       inputSchema: {
         ...createEventSchema,
         properties: { ...createEventSchema.properties, journey: journeySchema,
@@ -1562,13 +1571,19 @@ export function createGoogleModule(
                   google.calendarCounts?.({ duplicatesRefused: 1 });
                   throw new ToolRefusal('Google Calendar already has an event from this mail thread, or had one that was deleted. Nothing was created. If this mail is a new booking in the same thread, tell Dan in one line.');
                 }
+                // A shared title is not identity: only the same title, time and place is the same entry. A place left out matches.
+                const place = (value: unknown) => typeof value === 'string' && value.trim() ? words(value) : '';
+                const wanted = place(event.body.location);
                 if (copies.some(e => {
                   const times = eventTimes(e, timeZone);
-                  return times && times.start < event.window.end && times.end > event.window.start &&
+                  const held = place(e.location);
+                  return times && times.start.getTime() === event.window.start.getTime() &&
+                    times.end.getTime() === event.window.end.getTime() &&
+                    (!held || !wanted || held.includes(wanted) || wanted.includes(held)) &&
                     typeof e.summary === 'string' && e.summary.trim().toLowerCase() === event.subject.trim().toLowerCase();
                 })) {
                   google.calendarCounts?.({ duplicatesRefused: 1 });
-                  throw new ToolRefusal('An event with this title is already on the calendar at that time. Nothing was created.');
+                  throw new ToolRefusal('This event is already on the calendar, with the same title, time and place. Nothing was created.');
                 }
               }
               let created: Record<string, unknown> = {};
@@ -1656,7 +1671,7 @@ export function createGoogleModule(
     },
     {
       name: 'calendar_add_travel_buffer',
-      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, reports schedule conflicts without writing, writes a guest-free event without sending updates, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
+      description: 'Use this when PI has chosen a travel block and its exact interval and wording from current evidence. Supply fromEventId and toEventId for a linked transfer or one endpoint ID for a one-sided leg. A stable legKey can identify a leg without calendar event IDs. from and to name the place or town at each end; a background wake must give both. This tool validates real event references, writes a guest-free event without sending updates even when other entries overlap it, leaves those entries unchanged, and reads back the result. It does not choose routes, duration, title or related events. For a drive after an event to a place the owner names, use fromEventId and leave the event’s location as it is; take the owner’s time or duration, else an apple_maps route with origin set to the event’s location. It changes an existing block only while that block is as you last wrote it; change any other with calendar_update_event, and only when Dan asks.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1797,7 +1812,7 @@ export function createGoogleModule(
                 detail: 'This travel block changed after I wrote it, or I cannot verify that I wrote it. I left it as it is. Change it with calendar_update_event only if Dan asks.',
                 start: object(existing!.start)?.dateTime, end: object(existing!.end)?.dateTime };
             }
-            const conflicts: Record<string, unknown>[] = [];
+            // Overlap never blocks travel (#3020). Only Dan's own travel entry over the same time counts as this leg.
             const { copies } = await personalRange(google, calendars, { from: start, to: end });
             const endpoints = [fromEvent, toEvent].filter(isRecord);
             for (const event of copies) {
@@ -1810,14 +1825,7 @@ export function createGoogleModule(
                 google.calendarCounts?.({ legsSkipped: 1 });
                 return { status: 'completed', changed: false, eventId: event.id, detail: 'Travel already exists.' };
               }
-              if (event.transparency === 'transparent') continue;
-              conflicts.push({
-                eventId: event.id, summary: typeof event.summary === 'string' ? event.summary : '(No title)',
-                start: times.start.toISOString(), end: times.end.toISOString(),
-                ...(typeof event.location === 'string' ? { location: event.location } : {}),
-              });
             }
-            if (conflicts.length > 0) return { status: 'conflict', conflicts };
             const mirrorEmail = pendingMirrorSwap(existing, mirror.retiringEmails) ? undefined : mirror.email;
             const shouldMirror = Boolean(
               mirrorEmail && !isWorkMirrorOptedOut(existing) && canMirrorNewEvent(body, now(), timeZone),
@@ -1885,7 +1893,7 @@ export function createGoogleModule(
       },
     },    {
       name: 'calendar_create_events',
-      description: 'Create 2–10 requested Google Calendar events together without another approval. Use for both/all requested bookings. Writes are sequential, not atomic; after full success, confirm briefly with only the count. Report per item only on failure or unverified/not-attempted results, and never replay completed or unverified items.',
+      description: 'Create 2–10 requested Google Calendar events together without another approval. Use for both/all requested bookings, even when other entries overlap. Writes are sequential, not atomic; after full success, confirm briefly with only the count. Report per item only on failure or unverified/not-attempted results, and never replay completed or unverified items.',
       inputSchema: {
         type: 'object',
         properties: { events: { type: 'array', minItems: 2, maxItems: 10, items: createEventSchema } },

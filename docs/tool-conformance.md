@@ -45,7 +45,7 @@ and when this file no longer matches the registry.
 | 3 | `owner_reminders` | 1305 | 1305 | 1500 |
 | 4 | `set_theme` | 1114 | 1114 | 1211 |
 | 5 | `health_food_review` | 972 | 972 | 1325 |
-| 6 | `calendar_create_event` | 791 | 330 | 903 |
+| 6 | `calendar_create_event` | 791 | 330 | 913 |
 | 7 | `health_food` | 690 | 690 | 1037 |
 | 8 | `navigate_jarvis_ui` | 600 | 600 | 764 |
 | 9 | `github_write` | 590 | 590 | 946 |
