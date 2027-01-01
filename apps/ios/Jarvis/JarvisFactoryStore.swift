@@ -49,6 +49,8 @@ struct FactoryRevealNote: Equatable {
     }
 
     let projectID: String
+    /// The release's repository, which its GitHub link opens.
+    let repo: String
     let issue: Int
     let kind: Kind
 }
@@ -97,6 +99,8 @@ final class JarvisFactoryStore: ObservableObject {
     private var ledgers: [String: FactoryTimelineLedgerMemo] = [:]
     /// Bumped when a paced event asks an open releases page to read again.
     @Published private(set) var releaseChanges: [String: Int] = [:]
+    /// Rises with each widget tap that opens Releases, so a page on screen drops its History search.
+    @Published private(set) var releaseOpenings = 0
     /// Releases by project, kept so a return shows them at once.
     @Published private(set) var releases: [String: FactoryReleaseFeed] = [:]
     /// The Releases timeline by project, and the points opened from it.
@@ -409,10 +413,12 @@ final class JarvisFactoryStore: ObservableObject {
     /// The server said a project changed. Pages that show it read it, paced; others read it when shown.
     func changed(_ projectID: String) {
         guard projects.contains(where: { $0.id == projectID }) else { return }
-        eventAt[projectID] = Date()
-        issuesChangedAt[projectID] = Date()
-        releases[projectID, default: FactoryReleaseFeed()].changed(at: Date())
-        timelines[projectID, default: FactoryTimelineFeed()].changed(at: Date())
+        let now = Date()
+        eventAt[projectID] = now
+        feeds[projectID]?.noteChange(at: now)
+        issuesChangedAt[projectID] = now
+        releases[projectID, default: FactoryReleaseFeed()].changed(at: now)
+        timelines[projectID, default: FactoryTimelineFeed()].changed(at: now)
         itemsMoved(projectID, rereadsNow: false)
         schedulePacedRead(projectID)
     }
@@ -434,12 +440,15 @@ final class JarvisFactoryStore: ObservableObject {
         show(projectID)
     }
 
-    /// A release widget's tap: that project's Releases, at the top where Now is.
+    /// A release widget's tap: that project's Releases, at the top where Now is, without a History search over it.
     func openReleases(_ projectID: String?) {
         guard let projectID = projectID ?? context.projectID ?? projects.first?.id else { return }
         context.open(projectID)
         context.segment = .releases
         timelinePositions[projectID] = nil
+        page.searchText = ""
+        page.searching = false
+        releaseOpenings += 1
         show(projectID)
     }
 
@@ -539,7 +548,9 @@ final class JarvisFactoryStore: ObservableObject {
             isPlacingReveal = false
             if status.isSettled && !status.isConfirmed { kind = .lastSeen }
         }
-        revealNote = kind.map { FactoryRevealNote(projectID: reveal.projectID, issue: reveal.issue, kind: $0) }
+        revealNote = kind.map {
+            FactoryRevealNote(projectID: reveal.projectID, repo: reveal.repo, issue: reveal.issue, kind: $0)
+        }
     }
 
     /// Nothing more can change where the item is; a later request is left alone.

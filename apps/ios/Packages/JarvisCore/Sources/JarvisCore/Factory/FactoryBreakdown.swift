@@ -172,14 +172,19 @@ public struct FactoryQueueGroup: Equatable, Sendable, Identifiable {
     public let items: [FactoryOverviewItem]
 }
 
+public extension FactoryOverviewItem {
+    /// The part of Queued that lists it; nil outside Queued.
+    var queueGroup: FactoryQueueSection? {
+        tone == .queued ? queueSection.flatMap(FactoryQueueSection.init(rawValue:)) ?? .other : nil
+    }
+}
+
 public extension FactoryOverview {
     /// Queued told apart, empty parts left out. With the server's `queueCounts` the totals cover issues a cut list
     /// leaves out; without them every queued issue must be listed and say where it is. Otherwise nil, and Queued stays
     /// one group, so no partial count is shown as a total.
     var queueSplit: [FactoryQueueGroup]? {
-        let listed = Dictionary(grouping: items(in: .queued)) {
-            $0.queueSection.flatMap(FactoryQueueSection.init(rawValue:)) ?? .other
-        }
+        let listed = Dictionary(grouping: items(in: .queued)) { $0.queueGroup ?? .other }
         let total = count(of: .queued)
         let counts: [FactoryQueueSection: Int]
         if let queueCounts {

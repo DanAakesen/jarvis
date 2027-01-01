@@ -234,13 +234,15 @@ final class FactoryReleaseTimelineTests: XCTestCase {
     // MARK: - An item on its way from a release to Overview
 
     private func report(
-        _ items: [(number: Int, tone: String)], truncated: Bool = false, repo: String = "example/example"
+        _ items: [(number: Int, tone: String)], truncated: Bool = false, repo: String = "example/example",
+        section: String? = nil
     ) throws -> FactoryOverview {
         let listed = items.map { item in
             """
             {"issue":{"number":\(item.number),"url":"https://github.com/example/example/issues/\(item.number)",\
             "title":"Item"},"taskId":null,"worker":null,"priority":null,"area":null,"milestone":null,"phase":null,\
             "tone":"\(item.tone)","headline":"Item","action":null,"steps":[],"pr":null,"rollout":null,\
+            "queueSection":\(section.map { "\"\($0)\"" } ?? "null"),\
             "updatedAt":"2026-03-10T20:00:00Z","evidenceAt":"2026-03-10T20:00:00Z","stale":false}
             """
         }.joined(separator: ",")
@@ -319,6 +321,33 @@ final class FactoryReleaseTimelineTests: XCTestCase {
                 report: moved, board: try board("done", issue: 9, repo: "example/moved"), answered: true,
                 confirmed: true).row,
             .outside)
+    }
+
+    func testAMoveWithinQueuedIsANewPlace() throws {
+        let reveal = FactoryIssueReveal(projectID: "1", repo: "example/example", issue: 1, since: now)
+        func row(_ section: String) throws -> FactoryIssueReveal.Row? {
+            reveal.status(
+                report: try report([(1, "queued")], section: section), board: nil, answered: true, confirmed: true).row
+        }
+        XCTAssertEqual(try row("ready"), .listed(.queued, queue: .ready))
+        XCTAssertEqual(try row("backlog"), .listed(.queued, queue: .backlog))
+        var context = FactoryViewContext()
+        context.show(try XCTUnwrap(row("backlog")), issue: 1, report: nil, projectID: "1")
+        XCTAssertTrue(context.expandedQueue.contains(.backlog))
+        XCTAssertEqual(context.expandedIssue, 1)
+    }
+
+    func testAnotherRepositorysRowWithTheSameNumberIsNotOpenedWhileWaiting() throws {
+        var context = FactoryViewContext()
+        context.open("1")
+        context.expandedIssue = 402
+        // Only a report of another repository is on screen, which the store passes on as none.
+        context.showInOverview(402, place: .working, report: nil, projectID: "1")
+        XCTAssertNil(context.expandedIssue)
+        XCTAssertNil(context.revealedIssue)
+        XCTAssertTrue(context.expandedGroups.contains(.working))
+        context.show(.listed(.working), issue: 402, report: try report([(402, "working")]), projectID: "1")
+        XCTAssertEqual(context.expandedIssue, 402)
     }
 
     func testADelayedReportMovesTheItemToTheGroupThatListsItNow() throws {
@@ -610,7 +639,10 @@ final class FactoryReleaseTimelineTests: XCTestCase {
             JarvisReleaseWidgetData.section(after: read, over: stored)
         }
         let shown = section(.reading(data), over: .init())
-        XCTAssertEqual(section(.reading(reading(repo: "example/example", observed: -60, asked: 5)), over: shown), shown)
+        // The later request wins, as on the Releases page, and an earlier one changes nothing.
+        let later = reading(repo: "example/example", observed: -60, asked: 5)
+        XCTAssertEqual(section(.reading(later), over: shown).value, later)
+        XCTAssertEqual(section(.reading(reading(repo: "example/example", observed: 60, asked: -5)), over: shown), shown)
         // The project moved: a later read wins although it observed earlier, and a late old one changes nothing.
         let moved = reading(repo: "example/moved", observed: -3_600, asked: 10)
         let after = section(.reading(moved), over: shown)
@@ -620,11 +652,51 @@ final class FactoryReleaseTimelineTests: XCTestCase {
         let failed = section(
             .failed(projectID: "1", repo: nil, isOffline: true, askedAt: now.addingTimeInterval(20)), over: after)
         XCTAssertEqual(failed, .init(status: .offline, value: moved))
-        XCTAssertNil(section(
+        let other = section(
             .failed(projectID: "1", repo: "example/other", isOffline: false, askedAt: now.addingTimeInterval(20)),
-            over: after).value)
+            over: after)
+        XCTAssertNil(other.value)
+        XCTAssertEqual(section(.reading(moved), over: other), other, "Nor does an earlier read bring them back")
         XCTAssertEqual(section(.unavailable(askedAt: now.addingTimeInterval(5)), over: after), after)
-        XCTAssertNil(section(.unavailable(askedAt: now.addingTimeInterval(20)), over: after).value)
+        let removed = section(.unavailable(askedAt: now.addingTimeInterval(20)), over: after)
+        XCTAssertNil(removed.value)
+        XCTAssertEqual(section(.reading(moved), over: removed), removed, "An earlier read does not undo a removal")
+        let back = reading(repo: "example/moved", asked: 30)
+        XCTAssertEqual(section(.reading(back), over: removed), .init(status: .ok, value: back))
+    }
+
+    func testAnUnknownNowIsReplacedByTheNextAnswerAlthoughItsObservationIsEarlier() throws {
+        let json = page(points: [])
+        let unknown = page(points: [], nowCounts: "null").replacingOccurrences(
+            of: #""status":"ready","observedAt":"2026-03-10T20:59:00.000Z""#,
+            with: #""status":"unavailable","observedAt":null"#)
+        let next = json
+            .replacingOccurrences(of: #""generatedAt":"2026-03-10T21:00"#, with: #""generatedAt":"2026-03-10T21:01"#)
+            .replacingOccurrences(of: "2026-03-10T20:59", with: "2026-03-10T20:55")
+        let first = JarvisReleaseWidgetData(timeline: try decode(unknown))
+        let second = JarvisReleaseWidgetData(timeline: try decode(next))
+        XCTAssertGreaterThan(first.observedAt, second.observedAt)
+        let shown = JarvisReleaseWidgetData.section(after: .reading(first), over: .init())
+        XCTAssertTrue(try XCTUnwrap(shown.value).now.allSatisfy { $0.total == nil })
+        let recovered = JarvisReleaseWidgetData.section(after: .reading(second), over: shown)
+        XCTAssertEqual(recovered.value?.now.map(\.total), [70, 17, 22, 7])
+        XCTAssertEqual(
+            JarvisReleaseWidgetData.section(after: .reading(first), over: recovered), recovered,
+            "The earlier answer does not undo it")
+    }
+
+    func testTheWidgetsTurnTheDayAtTheProjectsMidnightWhateverZoneThePhoneIsIn() throws {
+        let data = JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now)
+        var phone = Calendar(identifier: .gregorian)
+        phone.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let midnight = try XCTUnwrap(FactoryOverviewTime.date("2026-03-10T23:00:00.000Z"))
+        let plan = JarvisWidgetTimeline.plan(
+            for: .snapshot(JarvisWidgetSnapshot(releases: .init(status: .ok, value: data))), topic: .releases,
+            now: midnight.addingTimeInterval(-300), calendar: phone)
+        let turned = try XCTUnwrap(plan.entries.first { $0.date == midnight })
+        guard case .content(let shown, _) = turned.releases else { return XCTFail("No figures") }
+        XCTAssertNil(shown.today(at: turned.date)[1].added)
+        XCTAssertEqual(shown.today(at: midnight.addingTimeInterval(-1))[1].added, 2)
     }
 
     func testWithdrawnAccessRemovesWidgetFiguresAndOnlyWithdrawnAccess() {

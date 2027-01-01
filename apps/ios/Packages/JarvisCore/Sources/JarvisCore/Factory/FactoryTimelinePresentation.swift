@@ -397,6 +397,8 @@ public struct FactoryTimelineClock: Sendable {
         return String(format: "%02d:%02d", parts.hour ?? 0, parts.minute ?? 0)
     }
 
+    public func endOfDay(_ date: Date) -> Date? { calendar.dateInterval(of: .day, for: date)?.end }
+
     /// "Today" or "Wed 30 Dec".
     public func dayTitle(_ day: String) -> String {
         if day == self.day(now) { return "Today" }

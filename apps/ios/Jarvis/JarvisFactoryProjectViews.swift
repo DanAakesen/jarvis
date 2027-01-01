@@ -338,7 +338,7 @@ struct FactoryOverviewView: View {
         let wantsBeyond = searchesBeyond || (!isSearching
             && ((context.showsEarlier && isOpen(.done)) || (context.showsUnlisted && report.truncated && unlisted > 0)))
         return VStack(alignment: .leading, spacing: theme.spacing.medium) {
-            if let revealNote { revealLine(revealNote, repo: report.project.repo) }
+            if let revealNote { revealLine(revealNote) }
             if !isQuiet && !isSearching { summary(report) }
             if let focus, report.count(of: focus.tone) == 0, focus.tone == .needsDan || focus.tone == .test {
                 FactoryQuietLine(text: copy.text(focus.tone == .test ? .focusNoTests : .focusNoDecisions))
@@ -379,7 +379,7 @@ struct FactoryOverviewView: View {
 
     private static let earlierTitle = "Earlier \u{B7} 14 days"
 
-    private func revealLine(_ note: FactoryRevealNote, repo: String) -> some View {
+    private func revealLine(_ note: FactoryRevealNote) -> some View {
         let text = switch note.kind {
         case .outside: "#\(note.issue) is not in this Overview or its 14-day history."
         case .unread: "Could not check where #\(note.issue) is now."
@@ -388,7 +388,7 @@ struct FactoryOverviewView: View {
         return VStack(alignment: .leading, spacing: theme.spacing.xSmall) {
             FactoryQuietLine(text: text)
             if let url = FactoryTimelineLedger.githubURL(
-                "https://github.com/\(repo)/issues/\(note.issue)", repo: repo) {
+                "https://github.com/\(note.repo)/issues/\(note.issue)", repo: note.repo) {
                 JarvisLabelledButton(
                     title: "Open on GitHub", identifier: "factory.reveal.github", isCompact: true
                 ) { openURL(url) }

@@ -65,10 +65,13 @@ public struct JarvisWidgetSnapshot: Codable, Equatable, Sendable {
 
         public var status: Status
         public var value: Value?
+        /// When the answer that removed the value was asked for, so an older one cannot bring it back.
+        public var removedAt: Date?
 
-        public init(status: Status = .loading, value: Value? = nil) {
+        public init(status: Status = .loading, value: Value? = nil, removedAt: Date? = nil) {
             self.status = status
             self.value = value
+            self.removedAt = removedAt
         }
     }
 }
