@@ -315,6 +315,8 @@ export interface PiSituationService {
     readonly settings: ProactiveSettings;
     readonly statuses: readonly SourceStatus[];
     readonly record: PiSituationRecord | null;
+    /** The active watches, from documents read with the rows. */
+    readonly watches?: (signal: AbortSignal) => Promise<readonly import('./watch/picture.js').Focus[]>;
   }, signal: AbortSignal): Promise<PiSituationView>;
   policy(signal: AbortSignal): Promise<{
     readonly revision: string;
@@ -895,11 +897,11 @@ export function createPiSituationService(options: {
   }
 
   async function judged(record: PiSituationRecord | null, settings: ProactiveSettings, statuses: readonly SourceStatus[],
-    signal: AbortSignal): Promise<PiSituationView> {
+    signal: AbortSignal, watches = options.watches): Promise<PiSituationView> {
     const view = visible(record, settings, statuses, now());
     // An owner correction, stop or disabled dependency takes effect before the next provider poll.
-    if (options.watches && view.state?.facts.some(f => f.id.startsWith('watch:'))) {
-      const current = new Set((await options.watches(signal).catch(() => [])).map(watchProjectionId));
+    if (watches && view.state?.facts.some(f => f.id.startsWith('watch:'))) {
+      const current = new Set((await watches(signal).catch(() => [])).map(watchProjectionId));
       const keep = ({ id }: { id: string }) => !id.startsWith('watch:') || current.has(id);
       view.state.facts = view.state.facts.filter(keep);
       view.state.followUps = view.state.followUps.filter(keep);
@@ -1582,7 +1584,7 @@ export function createPiSituationService(options: {
     read,
     view(rows, signal) {
       signal.throwIfAborted();
-      return judged(rows.record, rows.settings, rows.statuses, signal);
+      return judged(rows.record, rows.settings, rows.statuses, signal, rows.watches);
     },
     async policy(signal) {
       signal.throwIfAborted();

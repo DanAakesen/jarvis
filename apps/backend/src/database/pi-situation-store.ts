@@ -178,21 +178,24 @@ const situationSelect = `SELECT owner_object_id, schema_version, revision, state
   last_activation_id, last_activation_type, last_activation_source, last_activation_at,
   as_of_at, updated_at FROM dbo.pi_situational_state`;
 
-/**
- * Appended to another owner-scoped read (`@owner`), these statements return what `situationViewFromRows` needs in the
- * same round trip. The last one tells whether a commit landed between them.
- */
+/** The stored situation and the receipts a view of it uses. */
 export const situationViewSelect = `
   ${situationSelect} WHERE owner_object_id=@owner;
+  ${viewAuthoritySelect};`;
+
+/**
+ * Read after every other part of a judgement: what still authorizes the evidence, and whether a commit landed since
+ * `situationViewSelect`.
+ */
+export const situationViewCheckSelect = `
   ${sourceStatusSelect}
-  ${viewAuthoritySelect};
   SELECT revision FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`;
 
 /**
- * What a view read returns, from `situationViewSelect`'s recordsets. It writes nothing, so a stored legacy state is
- * sanitized here and migrated by the next read that writes.
+ * What a view read returns, from the recordsets of the two statements above. It writes nothing, so a stored legacy state
+ * is sanitized here and migrated by the next read that writes.
  */
-export function situationViewFromRows([state, statuses, authority, latest]: readonly unknown[][]) {
+export function situationViewFromRows([state, authority, statuses, latest]: readonly unknown[][]) {
   const row = (state as SituationRow[])[0];
   return {
     torn: String(row?.revision) !== String((latest as { revision: string | number }[])[0]?.revision),

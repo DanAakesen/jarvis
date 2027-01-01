@@ -2,11 +2,13 @@ import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import { brainSwitchSelect } from './pi-store.js';
 import {
-  situationMarkFromRows, situationMarkSelect, situationViewFromRows, situationViewSelect,
+  situationMarkFromRows, situationMarkSelect, situationViewCheckSelect, situationViewFromRows, situationViewSelect,
 } from './pi-situation-store.js';
 import { proactiveSettingsSelect, storedProactiveSettings, type ProactiveSettingsRow } from './proactive-store.js';
+import { operationalDocumentsFromRows, operationalDocumentsSelect } from './operational-documents.js';
 import type { BriefingReads, BriefingStore } from '../home/briefing.js';
 import type { PiSituationService } from '../pi/situation.js';
+import { archivedPicturePath, picturePath, type createPicture } from '../pi/watch/picture.js';
 
 // Cancel pool acquisition and active requests, but await driver settlement. An abort can race an autocommit.
 async function query<T>(request: sql.Request, statement: string, signal?: AbortSignal) {
@@ -18,23 +20,30 @@ async function query<T>(request: sql.Request, statement: string, signal?: AbortS
 }
 
 /**
- * The settings, stored feed and situation for one judgement in a single round trip, so under load a read waits for a
- * connection once. A commit that lands between the statements is read again.
+ * The stored feed, situation, watch document, switches and settings for one judgement in a single round trip, so under
+ * load a read waits for a connection once. The card is read first and permissions after the evidence they judge. A
+ * situation commit between those statements is read again; any other change is applied by the next statement that reads
+ * it, or by the next request.
  */
 export function sqlBriefingReads(pool: sql.ConnectionPool, owner: string,
-  situation: Pick<PiSituationService, 'view'>): () => BriefingReads {
+  situation: Pick<PiSituationService, 'view'>, watches: Pick<ReturnType<typeof createPicture>, 'active'>,
+): () => BriefingReads {
   async function load(signal?: AbortSignal) {
     for (let attempt = 1; ; attempt++) {
-      // The card row is read first, so what judges it is never older.
-      const result = await query<unknown>(databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
+      const request = databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner)
+        .input('documentOwner', sql.NVarChar(128), owner).input('document', sql.NVarChar(400), picturePath)
+        .input('otherDocument', sql.NVarChar(400), archivedPicturePath);
+      const result = await query<unknown>(request,
         `SELECT revision, state_json FROM dbo.home_briefing WITH (READCOMMITTEDLOCK) WHERE owner_object_id = @owner;
+        ${situationViewSelect}
+        ${operationalDocumentsSelect}
         ${brainSwitchSelect}
         ${proactiveSettingsSelect}
-        ${situationViewSelect}`, signal);
-      const [rows, brain, settings, state, statuses, authority, latest] = result.recordsets as unknown as [
-        { revision: string; state_json: string }[], { brain: boolean }[], ProactiveSettingsRow[],
-        unknown[], unknown[], unknown[], unknown[]];
-      const view = situationViewFromRows([state, statuses, authority, latest]);
+        ${situationViewCheckSelect}`, signal);
+      const [rows, state, authority, cutover, documents, brain, settings, statuses, latest] =
+        result.recordsets as unknown as [{ revision: string; state_json: string }[], unknown[], unknown[], unknown[],
+          unknown[], { brain: boolean }[], ProactiveSettingsRow[], unknown[], unknown[]];
+      const view = situationViewFromRows([state, authority, statuses, latest]);
       if (view.torn) {
         if (attempt === 3) throw new Error('briefing_contention');
         continue;
@@ -43,6 +52,7 @@ export function sqlBriefingReads(pool: sql.ConnectionPool, owner: string,
       const row = rows[0];
       return {
         enabled: brain[0]?.brain === true, saved, view,
+        documents: operationalDocumentsFromRows([cutover, documents]),
         row: row ? { revision: row.revision, state: JSON.parse(row.state_json),
           mark: situationMarkFromRows([settings, statuses, state, authority]) } : null,
       };
@@ -58,8 +68,12 @@ export function sqlBriefingReads(pool: sql.ConnectionPool, owner: string,
       },
       row: async signal => (await once(signal)).row,
       situation: async (signal, settings) => {
-        const { saved, view } = await once(signal);
-        return situation.view({ settings: settings ?? saved, statuses: view.statuses, record: view.record() }, signal);
+        const { saved, view, documents } = await once(signal);
+        const judging = settings ?? saved;
+        return situation.view({
+          settings: judging, statuses: view.statuses, record: view.record(),
+          watches: stop => watches.active(stop, { settings: judging, documents }),
+        }, signal);
       },
     };
   };

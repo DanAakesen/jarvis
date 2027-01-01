@@ -1554,7 +1554,7 @@ try {
   const currentPiWakePreflightDkk = () => piBrain.wakePreflightDkk(legacyPiPricingModel);
   let homeGenerator: HomeGenerator | undefined;
   const briefing = config.proactiveEnabled && database && piGateway && piStore && proactiveStore && piSituationService &&
-    brainComms && piArea && settingsStore ? createHomeBriefing({
+    brainComms && piArea && picture && settingsStore ? createHomeBriefing({
       store: sqlBriefingStore(database.pool, config.auth.ownerObjectId),
       situation: piSituationService,
       settings: async signal => {
@@ -1564,7 +1564,7 @@ try {
         return brain.enabled ? settings : null;
       },
       // Judging reads everything in one round trip; separate reads each waited for a connection under launch load.
-      reads: sqlBriefingReads(database.pool, config.auth.ownerObjectId, piSituationService),
+      reads: sqlBriefingReads(database.pool, config.auth.ownerObjectId, piSituationService, picture),
       instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
       aboutMe: async () => (await readSettings(settingsStore)).aboutMe.text,
       now: () => new Date(),

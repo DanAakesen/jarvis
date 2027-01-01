@@ -16,10 +16,11 @@ function settledWithin(earlier: Promise<void>, ms: number, signal: AbortSignal):
  * Concurrent callers share a read, but only one that starts after they asked, so nothing written before a call is missed and
  * nothing is kept once the read settles. While a read runs, later callers wait together for the next one; a read slower than
  * `patienceMs` is not waited for. A read's signal aborts once every caller waiting for it has given up, and when it settles,
- * so work it started side by side and left behind, as after one part failed, is cancelled too.
+ * so work it started side by side and left behind, as after one part failed, is cancelled too. `askedAt` is the
+ * `performance.now()` of the first caller it answers, whose deadline ends first.
  */
-export function sharedRead<T>(read: (signal: AbortSignal) => Promise<T>, patienceMs: number) {
-  type Batch = { result: Promise<T>; readonly stop: AbortController; callers: number };
+export function sharedRead<T>(read: (signal: AbortSignal, askedAt: number) => Promise<T>, patienceMs: number) {
+  type Batch = { result: Promise<T>; readonly stop: AbortController; readonly askedAt: number; callers: number };
   let running: Promise<void> | undefined;
   let next: Batch | undefined;
 
@@ -29,7 +30,7 @@ export function sharedRead<T>(read: (signal: AbortSignal) => Promise<T>, patienc
     // Closed to new callers from here on: they need a read that starts after they asked.
     if (next === batch) next = undefined;
     batch.stop.signal.throwIfAborted();
-    const result = read(batch.stop.signal);
+    const result = read(batch.stop.signal, batch.askedAt);
     const settled = result.then(() => undefined, () => undefined);
     running = settled;
     void settled.then(() => { if (running === settled) running = undefined; });
@@ -40,7 +41,7 @@ export function sharedRead<T>(read: (signal: AbortSignal) => Promise<T>, patienc
     signal?.throwIfAborted();
     let batch = next;
     if (!batch) {
-      batch = { stop: new AbortController(), callers: 0 } as Batch;
+      batch = { stop: new AbortController(), askedAt: performance.now(), callers: 0 } as Batch;
       next = batch;
       batch.result = start(batch, running);
       const { stop } = batch;

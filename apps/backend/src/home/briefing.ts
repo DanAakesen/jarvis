@@ -134,8 +134,18 @@ type Options = {
 };
 
 const slowReadMs = 2_000;
+/** How long `GET /home/briefing` has to answer. */
+export const homeReadDeadlineMs = 5_000;
+// Left of that deadline for judging and answering once the last dependency is in.
+const answerMarginMs = 500;
 type ReadStage = 'settings' | 'briefing' | 'situation' | 'health';
-type ReadTrace = { readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>> };
+type ReadTrace = {
+  readonly pending: Set<ReadStage>; readonly ms: Partial<Record<`${ReadStage}Ms`, number>>;
+  /** The `performance.now()` Health must answer by for this read to answer in time. */
+  readonly healthBy: number;
+  /** Set when today's figures were not read by then, so the cards citing them are left out. */
+  unverified?: boolean;
+};
 
 const minute = 60_000;
 const maxAge = 24 * 60 * minute;
@@ -569,7 +579,13 @@ export function createHomeBriefing(options: Options) {
     const loadHealth = async (changes = true) => {
       if (!healthRead || (changes && healthRead === 'day')) {
         const at = readOrder();
-        const read = await step(feed, 'health', signal, () => readHealth(settings, signal, healthMs, changes));
+        // The GET answer has a deadline, so Health gets at most what is left of it.
+        const limit = feed ? Math.max(0, Math.min(healthMs, Math.floor(feed.healthBy - performance.now()))) : healthMs;
+        const read = limit ? await step(feed, 'health', signal, () => readHealth(settings, signal, limit, changes)) : null;
+        if (feed && !read && limit < healthMs) {
+          feed.unverified = true;
+          feed.pending.add('health');
+        }
         if (read) {
           // A successful reread replaces the earlier figures, so one it no longer gives supports nothing.
           health.clear();
@@ -597,6 +613,8 @@ export function createHomeBriefing(options: Options) {
     const citing = state.entries.filter(citesToday);
     if (citing.length) await loadHealth(citesChange(citing));
     const valid = (entry: Entry) => {
+      // Less than its usual time was left and Health did not answer, so these figures are not shown as current.
+      if (feed?.unverified && citesToday(entry)) return false;
       // Judged at the time of use: a Health read or a wait can outlast a card.
       const stamps = stampsFor(view, settings, entry, now().getTime(), health,
         unread.size ? { stamps: entry.stamps, unread } : undefined);
@@ -622,16 +640,18 @@ export function createHomeBriefing(options: Options) {
     } };
   }
   // One GET read for everyone asking at once: the feed and which of its cards were read, from the same moment.
-  const feedRead = sharedRead(async signal => {
-    const trace: ReadTrace = { pending: new Set(), ms: {} };
+  const feedRead = sharedRead(async (signal, askedAt) => {
+    const trace: ReadTrace = { pending: new Set(), ms: {}, healthBy: askedAt + homeReadDeadlineMs - answerMarginMs };
     const started = performance.now();
     const report = (outcome: 'slow' | 'failed' | 'timeout') => options.log?.({ outcome,
       durationMs: Math.round(performance.now() - started), ...trace.ms,
       ...(trace.pending.size ? { stage: [...trace.pending].join('+') } : {}) });
     try {
       const snap = await snapshot(signal, undefined, 3_000, trace);
-      if (performance.now() - started >= slowReadMs) report('slow');
-      return snap && { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
+      if (trace.unverified || performance.now() - started >= slowReadMs) report('slow');
+      // Nothing left that could be checked is not "empty", which would say there is nothing to show.
+      if (!snap || (trace.unverified && !snap.entries.length)) return;
+      return { current: snap.current, seen: snap.entries.filter(entry => isSeen(snap.state, entry)).map(e => e.item.id) };
     } catch (error) {
       report(signal.aborted ? 'timeout' : 'failed');
       throw error;

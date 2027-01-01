@@ -223,7 +223,8 @@ async function homeMarkScenario() {
     // Production judges from one round trip; real SQL must give the same card.
     await createPiStore(pool).writeBrainSwitch(owner, true, at(), signal);
     const bound = createHomeBriefing({ store: rows, situation, settings: () => proactive.settings.read(),
-      reads: sqlBriefingReads(pool, owner, situation), instruction: async () => '', budget: async () => 'ok', now: at });
+      reads: sqlBriefingReads(pool, owner, situation, { active: async () => [] }), instruction: async () => '',
+      budget: async () => 'ok', now: at });
     expect((await bound.read(signal)).items).toEqual([card]);
     expect(await bound.resolve({ id: card.id, revision: card.revision }, signal))
       .toMatchObject({ grounding: [{ source: 'calendar', label: 'Walk' }] });
