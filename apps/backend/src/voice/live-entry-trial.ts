@@ -210,7 +210,7 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     signal: context.signal,
     speak: () => undefined,
     busy: () => undefined,
-    log: turn => { app.log.info({ ...turn, channel: 'voice' }, 'voice.pi_turn'); },
+    log: turn => { app.log.info({ ...turn, channel: 'voice', transport: 'live' }, 'voice.pi_turn'); },
   });
   // The same two notes the Realtime relay gives its PI turns, from the same owner (`voice-context.ts`). Only verified material goes in.
   // Stored order: two asks can reach PI in another order than Dan spoke them.
@@ -320,7 +320,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
             const epoch = turnEpochs.get(asked.turnId);
             replies.answered(epoch, answer, asked.typed ? () => Promise.resolve(true)
               : () => storeAnswer(asked, answer, settlement.itemizedBooking, run.replyStopped),
-            settlement.verifiedAction, asked.delegationId);
+            settlement.verifiedAction, asked.delegationId,
+            !asked.typed && epoch !== undefined && asked.delegationId && settlement.output.ok === true
+              ? transcripts.get(epoch)?.inputEnd(asked.delegationId) : undefined);
             if (settlement.itemizedBooking && epoch !== undefined && asked.delegationId) {
               replies.bookingReadback(epoch, { delegationId: asked.delegationId });
             }
@@ -421,7 +423,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
     writes = writes.then(async () => {
       // A matched readback belongs to the PI write even when storage is disabled or its outcome is unknown.
       if (said.voices) {
-        app.log.info({ outcome: await said.voices ? 'voiced_answer' : 'answer_unconfirmed' }, 'voice.live_entry.speech_stored');
+        const stored = await said.voices;
+        app.log.info({ outcome: stored ? 'voiced_answer' : 'answer_unconfirmed',
+          ...(stored && said.transcriptGapMs !== undefined ? { scope: context.scope, transcriptGapMs: said.transcriptGapMs } : {}) }, 'voice.live_entry.speech_stored');
         return;
       }
       try {
