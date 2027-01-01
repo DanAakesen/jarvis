@@ -131,6 +131,8 @@ public enum JarvisTodayLocalizationKey: String, CaseIterable, Sendable {
     case sleepShort = "today.activity.sleepShort"
     case noGoal = "today.activity.noGoal"
     case goalUnavailable = "today.activity.goalUnavailable"
+    case noSleepGoal = "today.activity.noSleepGoal"
+    case lastNight = "today.activity.lastNight"
     case notRecorded = "today.activity.notRecorded"
     case includedInActive = "today.activity.includedInActive"
     case viewWorkout = "today.activity.viewWorkout"

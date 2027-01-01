@@ -198,14 +198,17 @@ struct JarvisTodayActivityCard: View {
         var detail = copy(.notRecorded)
         var fraction = 0.0
         if let total {
-            if let goal {
-                let short = goal - total
+            if let hours = goal?.hours {
+                let short = hours - total
                 detail = short >= 1.0 / 60
-                    ? copy(.sleepShort, JarvisHomeSleep.text(hours: short), JarvisHomeSleep.text(hours: goal))
+                    ? copy(.sleepShort, JarvisHomeSleep.text(hours: short), JarvisHomeSleep.text(hours: hours))
                     : copy(.goalReached)
-                fraction = JarvisSleepGoal.fraction(total: total, goal: goal)
+                fraction = JarvisSleepGoal.fraction(total: total, goal: hours)
+            } else if let goal {
+                detail = copy(goal.isUnavailable ? .goalUnavailable : .noSleepGoal)
             } else {
-                detail = copy(model.sleepGoalUnavailable ? .goalUnavailable : .noGoal)
+                // No answer about the goal yet, so nothing is claimed about it.
+                detail = copy(.lastNight)
             }
         }
         return goalRow(.vitalSleep, systemImage: "moon", color: palette.data4,
