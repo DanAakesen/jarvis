@@ -2341,14 +2341,9 @@ describe('PI gateway', () => {
           expect(visual).not.toHaveBeenCalled();
         });
 
-        it('ends typed Chat on a presentation drawn after a read with no words of its own, and still tells it in Voice', async () => {
+        it('keeps a shown presentation with the sentence for a read that left no words', async () => {
           const { gateway, registry } = setup([call => progressOnly(registry, [quiet, page])(call)]);
           const { failure, visual } = await endsAfter(gateway, channel);
-          if (channel === 'chat') {
-            expect(failure).toBeUndefined();
-            expect(visual).toHaveBeenCalledTimes(1);
-            return;
-          }
           expect(failure).toMatchObject({
             detail: 'no_final_reply', kind: 'reply_not_written', userMessage: recoveryCopy.replyNotWritten.en, spokenMessage: recoveryCopy.replyNotWritten.en,
             receipt: recoveryCopy.replyNotWritten.en, answered: false,
@@ -2361,6 +2356,25 @@ describe('PI gateway', () => {
           const { failure, visual } = await endsAfter(gateway, channel);
           expect(failure).toBeUndefined();
           expect(visual).toHaveBeenCalledTimes(1);
+        });
+
+        it('never ends on a visual that leaves something out, and says what', async () => {
+          const partial = { confirmation: 'Shown in Chat.', action: false, partialVisual: true as const, gap: 'No data after 09:00.' };
+          const { gateway, registry } = setup([call => progressOnly(registry, [partial])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          const words = `No data after 09:00. ${recoveryCopy.replyNotWritten.en}`;
+          expect(failure).toMatchObject({ detail: 'no_final_reply', userMessage: words, receipt: words });
+          expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('does not let a visual pass over a failed call that left no receipt', async () => {
+          const { gateway, registry } = setup([call => {
+            registry.resolve(turnOf(call))!.unreceipted.push({ confirmation: '', action: false, failed: true });
+            return progressOnly(registry, [page])(call);
+          }]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toMatchObject({ detail: 'no_final_reply', userMessage: recoveryCopy.generic.en, receipt: recoveryCopy.generic.en });
+          expect(visual).not.toHaveBeenCalled();
         });
 
         it.each(unconfirmedBeside)('keeps the unconfirmed warning when the presentation %s, and tells the read as well', async (_name, receipt, userMessage) => {

@@ -1029,49 +1029,76 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     return { id: done.id, sessionId: turn.sessionId, text: done.text, blocks: (done.blocks ?? []).map(block => `${block.type}:${block.title}`) };
   }
 
-  it('shows English and Danish requests, follow-ups and a composed window without words, and reopens them unchanged', async () => {
-    const world = await createParityWorld();
-    world.daily.vault.files.set('Personal/Budget.md', { content: '# Budget\n\nOctober 12000 DKK. November 9800 DKK.\n', sha: 'budget' });
-    const answers = [
-      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg finder dine opgaver.' }, ...tasks,
-        ...draw(viewOf('Åbne opgaver', 'list', { items: [{ title: 'Pay rent' }] }))]),
-      await ask(world, 'Show me how October and November spending compare', [
-        ...call('vault_read', { path: 'Personal/Budget.md' }),
-        ...draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]))]),
-      await ask(world, 'Vis det som en tabel i stedet', draw(viewOf('Forbrug', 'table', { columns: ['Måned', 'DKK'], rows: [['Oktober', 12_000], ['November', 9_800]] }))),
-      await ask(world, 'Vis mig udviklingen i mine løft', [...lifts, ...draw(chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]))]),
-      await ask(world, 'Show me where the Jarvis work stands', [...call('get_work_status', { query: 'Jarvis work' }),
-        ...call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1', view: { version: 1, title: 'Jarvis work', renderer: 'timeline',
-          source: { id: 'now', status: 'complete' }, data: { events: [{ title: 'Change merged', label: 'done' }, { title: 'Deploy', label: 'pending' }] } } })]),
-    ];
-    expect(answers.map(answer => [answer.text, answer.blocks])).toEqual([
-      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['chart:Løft']], ['', ['view:Jarvis work']],
-    ]);
-
+  /** What History reopens: every reply must match what was first shown, words included. */
+  async function expectReopened(world: ParityWorld, answers: ReadonlyArray<Awaited<ReturnType<typeof ask>>>) {
     const history = await world.app.inject({ method: 'GET', url: `/conversation/history?sessionId=${answers[0]!.sessionId}`, headers: { authorization: 'Bearer a.b.c' } });
     const reopened = (history.json().messages as Array<{ id: string; role: string; text: string; blocks?: Array<{ title: string; type: string }> }>)
       .filter(message => message.role === 'jarvis').sort((a, b) => Number(a.id) - Number(b.id));
-    expect(reopened.map(message => [message.id, message.text, message.blocks!.map(block => `${block.type}:${block.title}`)]))
-      .toEqual(answers.map(answer => [answer.id, '', answer.blocks]));
+    expect(reopened.map(message => [message.id, message.text, (message.blocks ?? []).map(block => `${block.type}:${block.title}`)]))
+      .toEqual(answers.map(answer => [answer.id, answer.text, answer.blocks]));
+  }
+
+  const taskList = (title: string) => draw(viewOf(title, 'list', { items: [{ title: 'Pay rent' }] }));
+  const liftChart = draw(chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]));
+  const brokenChart = draw({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When', panels: [] } });
+
+  it('shows English and Danish requests, follow-ups and a composed window without words, and reopens them unchanged', async () => {
+    const world = await createParityWorld();
+    const answers = [
+      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg tegner dem.' }, { mcp: { tool: 'find_tools', args: { query: 'show in chat' } } }, ...taskList('Åbne opgaver')]),
+      await ask(world, 'Show me October 12000 and November 9800 DKK spending', draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]))),
+      await ask(world, 'Vis det som en tabel i stedet', draw(viewOf('Forbrug', 'table', { columns: ['Måned', 'DKK'], rows: [['Oktober', 12_000], ['November', 9_800]] }))),
+      await ask(world, 'Show me that as a timeline', call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1',
+        view: { version: 1, title: 'Spending timeline', renderer: 'timeline', source: { id: 'now', status: 'complete' },
+          data: { events: [{ title: '12000 DKK', label: 'October' }, { title: '9800 DKK', label: 'November' }] } } })),
+    ];
+    expect(answers.map(answer => [answer.text, answer.blocks])).toEqual([
+      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['view:Spending timeline']],
+    ]);
+    await expectReopened(world, answers);
   }, 60_000);
 
-  it('keeps words for a failed or mixed request, and drops only the refused attempt a redraw replaced', async () => {
+  it('says what a visual does not cover: another request, a failed one or a cut-off read', async () => {
+    const world = await createParityWorld({
+      google: async (_api, path) => path.includes('calendarList') ? { items: [{ id: 'fixture.owner@gmail.com', primary: true, accessRole: 'owner' }] }
+        : path.includes('/events') ? { items: ['Dentist', 'Lunch with Maja'].map((summary, at) => ({ id: `e${at}`, summary,
+          start: { dateTime: `2026-11-22T0${at + 8}:00:00+01:00` }, end: { dateTime: `2026-11-22T0${at + 8}:30:00+01:00` } })) } : {},
+    });
+
+    const distinct = await ask(world, 'What are my open tasks, and show me my lifting trend', [...tasks, ...lifts, ...liftChart]);
+    expect(distinct.blocks).toEqual(['chart:Løft']);
+    // Each read's own verified words answer him; a read with none gets the reply-not-written line (gateway tests).
+    expect(distinct.text).toContain('I found 1 task. Pay rent');
+    expect(distinct.text).toContain('Deadlift, 120 kg');
+
+    const unrelated = await ask(world, 'Vis mig mine løft og mine opgaver', [...brokenChart, ...taskList('Åbne opgaver')]);
+    expect(unrelated.blocks).toEqual(['view:Åbne opgaver']);
+    expect(unrelated.text).toContain(recoveryCopy.generic.da);
+
+    const cutOff = await ask(world, 'Vis mig min kalender den 22. november', call('calendar_list_events',
+      { start: '2026-11-22', end: '2026-11-23', maxResults: 1, present: 'visual' }));
+    expect(cutOff.blocks).toHaveLength(1);
+    expect(cutOff.text).toContain('More events exist than are shown.');
+
+    const partial = await ask(world, 'Show me my morning temperatures', draw({ ...chartOf('Temperature', '°C', 'line', [['08:00', 5]]),
+      source: { label: 'Open-Meteo', status: 'partial', reason: 'No readings after 08:00.' } }));
+    expect(partial.blocks).toEqual(['chart:Temperature']);
+    expect(partial.text).toContain('No readings after 08:00.');
+
+    await expectReopened(world, [distinct, unrelated, cutOff, partial]);
+  }, 60_000);
+
+  it('stays silent after a redraw of the same subject, and keeps the words of mixed and ordinary questions', async () => {
     const world = await createParityWorld();
-    const broken = draw({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When', panels: [] } });
 
-    const failed = await ask(world, 'Vis mig udviklingen i mine løft', [...lifts, ...broken]);
-    expect(failed.blocks).toEqual([]);
-    expect(failed.text).toContain('Squat');
-    expect(failed.text).toContain(recoveryCopy.generic.da);
-
-    const redrawn = await ask(world, 'Prøv igen og vis dem', [...lifts, ...broken, ...draw(chartOf('Løft', 'kg', 'line', [['16/11', 100]]))]);
+    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...brokenChart, ...liftChart]);
     expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løft']]);
 
-    const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks,
-      ...draw(viewOf('Open tasks', 'list', { items: [{ title: 'Pay rent' }] })), { say: 'Pay rent is first.' }]);
+    const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks'), { say: 'Pay rent is first.' }]);
     expect([mixed.text, mixed.blocks]).toEqual(['Pay rent is first.', ['view:Open tasks']]);
 
     const ordinary = await ask(world, 'What do I need to do today?', [...tasks, { say: 'Pay rent.' }]);
     expect([ordinary.text, ordinary.blocks]).toEqual(['Pay rent.', []]);
+    await expectReopened(world, [redrawn, mixed, ordinary]);
   }, 60_000);
 });

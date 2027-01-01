@@ -1480,6 +1480,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(readAnswer.body).toMatchObject({ outcome: 'ok' });
     expect(grant.actions.count).toBe(0);
     expect(grant.receipts).toEqual([]);
+    // No receipt, but typed Chat still counts the read, so a visual cannot pass it over.
+    expect(grant.unreceipted).toEqual([{ confirmation: '', action: false }]);
 
     const writeAnswer = await tool('call_tool', call(grant.turn, 'gh_issue_comment', { issue: 42 }), as('write-1'));
     expect(writeAnswer.body).toMatchObject({ outcome: 'ok' });

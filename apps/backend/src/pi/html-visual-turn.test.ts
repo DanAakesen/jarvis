@@ -348,24 +348,14 @@ describe.each<Channel>(['chat', 'voice'])('a delivered HTML visual in a %s turn'
   });
 
   describe.each<Ending>(['complete', 'break', 'deadline'])('a visual beside other results when the model ends with %s and no words', (ending) => {
-    // Typed Chat's clean finish: a visual drawn after the reads is the answer. Voice and cut-off turns still tell them.
-    const expectVisualAlone = (run: Run) => {
-      expect(run.error).toBeUndefined();
-      expect(run.visual).toHaveBeenCalledTimes(1);
-    };
-
     it.each([['create_html_view', [created, tasksRead]], ['update_html_view', [tasksRead, updated]]])('tells a separate verified read beside %s, in either order, and does not also end on the visual', async (_name, steps) => {
       const { turn } = setup(channel, { ending });
-      const run = await turn(steps);
-      if (channel === 'chat' && ending === 'complete' && steps[0] === tasksRead) return expectVisualAlone(run);
-      expectTold(run, ending, 'reply_not_written', tasksWords, { answered: true, receipt: true });
+      expectTold(await turn(steps), ending, 'reply_not_written', tasksWords, { answered: true, receipt: true });
     });
 
-    it('says the reply was not written when the read before the visual left no words, except where typed Chat drew it', async () => {
+    it('says the reply was not written when the read beside the visual left no words', async () => {
       const { turn } = setup(channel, { ending });
-      const run = await turn([quietRead, updated]);
-      if (channel === 'chat' && ending === 'complete') return expectVisualAlone(run);
-      expectTold(run, ending, 'reply_not_written', notWritten, { receipt: true });
+      expectTold(await turn([quietRead, updated]), ending, 'reply_not_written', notWritten, { receipt: true });
     });
 
     it('keeps the unconfirmed warning for a plain action beside a shown visual and a read', async () => {

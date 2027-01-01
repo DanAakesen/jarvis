@@ -177,7 +177,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     changeAfter[at]!.some(change => receipt.area === undefined || change.area === undefined || change.area === receipt.area);
   // A read whose result is on Dan's screen is not repeated in words; an action is always told.
   const entries = receipts.map((receipt, at) => ({ receipt, earlier: !receipt.action && mayBeSuperseded(receipt, at) }))
-    .filter(({ receipt }) => receipt.action || !receipt.visual);
+    .filter(({ receipt }) => receipt.action || !(receipt.visual || receipt.partialVisual));
   const group = ({ receipt, earlier }: { receipt: Receipt; earlier: boolean }) =>
     hasChange(receipt) ? 0 : receipt.action ? 1 : earlier ? 3 : 2;
   const ordered = [0, 1, 2, 3].flatMap(rank => entries.filter(entry => group(entry) === rank));
@@ -217,6 +217,10 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     retainedResult = 'partial_readout';
   }
   const rest: string[] = [];
+  // Beside a visual that was to need no words, what it or its source left out is said.
+  if (receipts.some(receipt => receipt.visual || receipt.partialVisual)) {
+    rest.push(...receipts.flatMap(receipt => receipt.gap && !told.some(item => item.text.includes(receipt.gap!)) ? [receipt.gap] : []));
+  }
   if (!evidence.completedBooking && !complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
   if (receipts.some(receipt => receipt.failed && !receipt.unresolved && !receipt.partialChange && !receipt.bookingFailure)) rest.push(recoveryCopy.generic[language]);
   rest.push(...unresolved);
