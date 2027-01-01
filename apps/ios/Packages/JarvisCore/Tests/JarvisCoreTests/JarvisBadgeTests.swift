@@ -385,6 +385,76 @@ final class JarvisBadgeTests: XCTestCase {
         XCTAssertEqual(badges.counts.chat, 0, "the sign-in before named and saw nothing here")
     }
 
+    /// Replies that cannot be read now never hold up the ones behind them: each read goes on from the last one asked,
+    /// also after a relaunch, within its limits, and only an answer drops one.
+    func testRepliesThatCannotBeReadDoNotHoldUpTheRest() async throws {
+        let defaults = emptyDefaults()
+        let (badges, _) = store(defaults)
+        badges.set(\.mail, to: 2, for: "one")
+        let history = History()
+        history.waiting = (1...25).map { alert($0) }
+        for id in 1...25 { history.stored["\(id + 1)"] = try page([reply(id)]) }
+        // 12 is gone: its page holds an older reply only. The three newest cannot be read for now.
+        history.stored["13"] = try page([reply(11)])
+        history.unreachable = ["id:26", "id:25", "id:24"]
+        let latest = try page([reply(50)], older: 50)
+
+        await observe(latest, badges, history: history)
+        XCTAssertEqual(history.asked, ["id:26", "id:25", "id:24"])
+        XCTAssertEqual(badges.counts.chat, 0)
+
+        let (second, _) = store(defaults)
+        await observe(latest, second, history: history)
+        XCTAssertEqual(history.asked.count, 3 + JarvisBadgeStore.chatLookups)
+        XCTAssertEqual(second.counts.chat, 10)
+        second.readChat(["22"], for: "one")
+        await second.chatArrived(target(22), from: history.source)
+
+        let (third, _) = store(defaults)
+        await observe(latest, third, history: history)
+        XCTAssertEqual(history.asked.count, 3 + 2 * JarvisBadgeStore.chatLookups)
+        XCTAssertEqual(third.counts.chat, 18, "12 is not there, and the shown 22 stays shown")
+        await observe(latest, third, history: history)
+        XCTAssertEqual(history.asked.count, 28)
+        XCTAssertEqual(third.counts.chat, 20)
+
+        history.unreachable = []
+        await observe(latest, third, history: history)
+        await observe(latest, third, history: history)
+        XCTAssertEqual(history.asked.count, 31, "each was asked again once it could be, and no answered one")
+        XCTAssertEqual(third.counts, JarvisBadgeCounts(mail: 2, chat: 23))
+
+        third.use(account: "two")
+        await observe(latest, third, account: "two", history: history)
+        XCTAssertEqual(history.asked.count, 31)
+        XCTAssertEqual(third.counts.chat, 0)
+    }
+
+    /// A gap page that cannot be read waits behind the other gaps, which go on within the same page limit.
+    func testAGapPageThatCannotBeReadDoesNotHoldUpOlderGaps() async throws {
+        let defaults = emptyDefaults()
+        let (badges, _) = store(defaults)
+        await observe(try page([reply(10)]), badges)
+        let history = History()
+        history.unreachable = ["100", "200", "300", "400", "500"]
+        for newest in [100, 200, 300, 400] {
+            await observe(try page([reply(newest)], older: newest), badges, history: history)
+        }
+        let latest = try page([reply(500)], older: 500)
+        var before = history.asked.count
+        await observe(latest, badges, history: history)
+        XCTAssertEqual(history.asked.count - before, JarvisBadgeStore.chatCatchUpPages)
+
+        // Only the oldest gap's page can be read again.
+        history.unreachable.remove("100")
+        history.older["100"] = try page([reply(10), reply(50)], older: 10)
+        before = history.asked.count
+        let (relaunched, _) = store(defaults)
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(history.asked.count - before, JarvisBadgeStore.chatCatchUpPages)
+        XCTAssertEqual(relaunched.counts.chat, 6)
+    }
+
     private static let savedAccount = "6B1F0F7C-7D55-4C57-9C43-0E2C1B1A5A01"
 
     /// Build 459's own saved bytes (68f006f6e): reply 101 unread, 102 shown, 80 named by an alert that History has

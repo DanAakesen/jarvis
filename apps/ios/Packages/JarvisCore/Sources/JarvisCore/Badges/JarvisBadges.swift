@@ -139,24 +139,31 @@ public final class JarvisBadgeStore {
         await fillChat(for: account, from: source)
     }
 
-    /// Gaps newest first, then named replies one by one. One pass runs at a time, and each step is saved, so a failed
-    /// read or a restart goes on from there.
+    /// Gaps, then named replies one by one. One pass runs at a time, and each step is saved, so the next read or a
+    /// restart goes on from there. A failed read never holds up the ones behind it.
     private func fillChat(for account: String, from source: JarvisChatHistorySource) async {
         guard filling != account else { return }
         filling = account
         defer { if filling == account { filling = nil } }
         var pages = 0
-        while pages < Self.chatCatchUpPages, let gap = chat.gaps.max(by: { $0.floor < $1.floor }) {
+        var failed = Set<Int64>()
+        while pages < Self.chatCatchUpPages, let gap = chat.gaps.first(where: { !failed.contains($0.floor) }) {
             let page = await source.page(100, gap.cursor, nil)
             guard account == self.account else { return }
-            guard let page else { break }
-            updateChat(for: account) { $0.observeOlder(page, in: gap) }
             pages += 1
+            if let page {
+                updateChat(for: account) { $0.observeOlder(page, in: gap) }
+            } else {
+                failed.insert(gap.floor)
+                updateChat(for: account) { $0.postpone(gap) }
+            }
         }
         var failures = 0
-        for (id, sessionID) in chat.named.sorted(by: { $0.key > $1.key }).prefix(Self.chatLookups) {
+        for (id, sessionID) in chat.lookups(Self.chatLookups) {
             guard failures < 3 else { break }
             guard chat.named[id] != nil, let before = StoredMessageID.cursorIncluding(String(id)) else { continue }
+            // Saved before the answer, so a read cut short goes on past it next time.
+            updateChat(for: account) { $0.asked(id) }
             let page = await source.page(1, before, sessionID.isEmpty ? nil : sessionID)
             guard account == self.account else { return }
             guard let page else {
