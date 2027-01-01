@@ -152,7 +152,7 @@ struct FactoryTimelineView<History: View>: View {
             ForEach(Array(ledger.days.enumerated()), id: \.element.id) { index, day in
                 // The newest day starts open.
                 let isOpen = (index == 0) != toggledDays.contains(day.id)
-                dayRow(day, isOpen: isOpen).id("day-\(day.id)")
+                dayRow(day, isOpen: isOpen, isFirst: index == 0).id("day-\(day.id)")
                 if isOpen {
                     ForEach(day.entries) { entry in entryRow(entry) }
                 }
@@ -167,7 +167,7 @@ struct FactoryTimelineView<History: View>: View {
         }
     }
 
-    private func dayRow(_ day: FactoryTimelineLedger.Day, isOpen: Bool) -> some View {
+    private func dayRow(_ day: FactoryTimelineLedger.Day, isOpen: Bool, isFirst: Bool) -> some View {
         JarvisRowButton(identifier: "factory.timeline.day.\(day.id)") {
             if toggledDays.contains(day.id) { toggledDays.remove(day.id) } else { toggledDays.insert(day.id) }
         } content: {
@@ -186,7 +186,8 @@ struct FactoryTimelineView<History: View>: View {
                 }
                 .padding(.vertical, theme.spacing.xSmall)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .overlay(alignment: .top) { JarvisDivider(isStrong: true) }
+                // The summary's full-width divider already separates the first day.
+                .overlay(alignment: .top) { if !isFirst { JarvisDivider(isStrong: true) } }
             }
             .fixedSize(horizontal: false, vertical: true)
         }
