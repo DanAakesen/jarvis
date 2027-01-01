@@ -82,6 +82,7 @@ private final class ChatWarmOpenLiveContext {
 
 struct JarvisChatScreen: View {
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
     @Environment(\.jarvisDesign) private var design
     @Environment(\.scenePhase) private var scenePhase
@@ -91,6 +92,7 @@ struct JarvisChatScreen: View {
     @State private var expandedChatBlock: ExpandedChatBlock?
     @State private var pendingNativeResult: ChatNativeResult?
     @State private var pendingActivityTaskID: String?
+    @State private var restoresKeyboardAfterActivity = false
     @StateObject private var dictation = ChatDictation()
     @State private var fileImporterPresented = false
     @State private var photosPickerPresented = false
@@ -580,6 +582,7 @@ struct JarvisChatScreen: View {
     private func teardownForDeparture() {
         expandedChatBlock = nil
         showsCameraScreen = false
+        restoresKeyboardAfterActivity = false
         presentedSheet = nil
         warmOpenContext.isActiveSession = false
         warmOpenOrchestrator.teardown()
@@ -676,7 +679,12 @@ struct JarvisChatScreen: View {
     }
 
     private func activitySheetDismissed() {
-        guard let taskID = pendingActivityTaskID else { return }
+        let restoresKeyboard = restoresKeyboardAfterActivity
+        restoresKeyboardAfterActivity = false
+        guard let taskID = pendingActivityTaskID else {
+            if restoresKeyboard { composerFocused = true }
+            return
+        }
         pendingActivityTaskID = nil
         navigation.openFactoryTask(taskID)
     }
@@ -834,8 +842,7 @@ struct JarvisChatScreen: View {
                         inspectedTurn: inspectedTurn,
                         expandedBlockDataIDs: model.expandedBlockDataIDs,
                         selectedTimestampID: selectedTimestampID,
-                        showsNowBar: !composerFocused,
-                        nowTitle: model.nowTitle,
+                        nowBarTitle: dockedNowTitle,
                         pendingAttachmentCount: model.pendingAttachments.count,
                         composerFocused: composerFocused
                     ),
@@ -1009,8 +1016,8 @@ struct JarvisChatScreen: View {
                 }
                 attachmentStrip(model.keptRequestAttachments, identifierPrefix: "chat.keptPhoto", removable: false)
             }
-            if !composerFocused {
-                nowDock.jarvisTypeBoundary()
+            if let title = dockedNowTitle {
+                nowDock(title).jarvisTypeBoundary()
             }
             if let voiceModel, voiceModel.isMinimized, !model.pendingAttachments.isEmpty {
                 VoiceMiniBar(model: voiceModel, onRestore: { onNavigate(.voice) })
@@ -1209,8 +1216,16 @@ struct JarvisChatScreen: View {
             onAction: { action in
                 model.endPlusChoice()
                 performPlusAction(action)
-            }
+            },
+            // Not a message action: a Home choice still waiting for its files is left as it is.
+            onOpenActivity: { deferred(openActivity) }
         )
+    }
+
+    /// The Now bar and the + menu open the same sheet, which reads Activity itself when it appears.
+    private func openActivity() {
+        restoresKeyboardAfterActivity = composerFocused
+        presentedSheet = .activity(.activity)
     }
 
     private func performPlusAction(_ action: JarvisComposerPlusAction) {
@@ -1405,48 +1420,43 @@ struct JarvisChatScreen: View {
         return ""
     }
 
+    /// The keyboard takes the Now bar's room. Nil draws no bar, so there is no gap and nothing for VoiceOver.
+    private var dockedNowTitle: String? {
+        composerFocused ? nil : model.nowTitle
+    }
+
     /// Now keeps its place while earlier messages are read, only unseen, so starting to scroll never moves them.
-    private var nowDock: some View {
-        nowBar
+    private func nowDock(_ title: String) -> some View {
+        nowBar(title)
             .opacity(readingHistory ? 0 : 1)
             .allowsHitTesting(!readingHistory)
             .accessibilityHidden(readingHistory)
             .jarvisMotion(.base, value: readingHistory)
     }
 
-    private var nowBar: some View {
+    /// The floating bar's surface is the only ground and border; the ghost button draws none of its own.
+    private func nowBar(_ title: String) -> some View {
         JarvisLabelledButton(
-            title: model.nowTitle,
+            title: title,
             systemImage: model.needsYouCount > 0 ? "bell.badge" : "bell",
             trailingSystemImage: "chevron.up",
             identifier: "chat.now",
             isFullWidth: true,
             isLeading: true,
-            accessibilityTitle: "Now, \(model.nowTitle)"
-        ) {
-            presentedSheet = .activity(.activity)
-            Task { await model.refreshActivity() }
-        }
+            accessibilityTitle: "Now, \(title)",
+            role: .ghost,
+            action: openActivity
+        )
         .background {
-            JarvisFloatingFill(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous),
-                               color: design.palette.surface)
-                .frame(height: JarvisControlMetrics.controlHeight)
+            JarvisFloatingSurface(shape: RoundedRectangle(cornerRadius: theme.radius.control, style: .continuous))
+                // At accessibility sizes the title wraps, so the surface grows with the button.
+                .frame(height: dynamicTypeSize.isAccessibilitySize ? nil : JarvisControlMetrics.controlHeight)
         }
         .jarvisPadding(.horizontal, .large)
     }
 
     private func timeString(_ value: String) -> String {
-        var parser = ISO8601DateFormatter()
-        let date = parser.date(from: value) ?? {
-            parser.formatOptions.insert(.withFractionalSeconds)
-            return parser.date(from: value)
-        }()
-        guard let date else { return value }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_GB")
-        formatter.timeZone = .current
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        JarvisChatTime.date(value).map { JarvisChatTime.time($0) } ?? value
     }
 
     private func importFiles(_ result: Result<[URL], Error>) {

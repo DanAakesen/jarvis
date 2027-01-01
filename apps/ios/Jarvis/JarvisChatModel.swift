@@ -511,29 +511,17 @@ final class JarvisChatModel: ObservableObject {
     var fixtureTurnUnavailable: Bool { fixtureMode && !JarvisChatFeedbackFixtureTransport.isEnabled && fixtureTurnUsed }
     var hasOlderMessages: Bool { historyPaging.nextCursor != nil }
 
-    var shouldShowNowBar: Bool {
-        needsYouCount > 0 || !backgroundPresentation.quiet.isEmpty || nowFeed?.items.isEmpty == false || activityError != nil
-    }
-
     var backgroundPresentation: BackgroundTaskPresentation {
         BackgroundTaskPresentation(tasks: backgroundTasks)
     }
 
     var needsYouCount: Int {
-        guard let nowFeed else { return backgroundPresentation.needsYouCount }
-        return nowFeed.confirmations.count
-            + backgroundPresentation.needsYouCount
-            + nowFeed.items.filter {
-            $0.category == .attention || $0.category == .credential || $0.category == .alert
-        }.count
+        JarvisNowBar.needsYouCount(feed: nowFeed, tasks: backgroundPresentation)
     }
 
-    var nowTitle: String {
-        guard shouldShowNowBar else { return "Nothing needs you" }
-        if needsYouCount > 0 { return "Needs you · \(needsYouCount)" }
-        if let item = nowFeed?.items.first { return item.title }
-        if !backgroundPresentation.quiet.isEmpty { return "Today’s updates" }
-        return "Now unavailable · Retry"
+    /// Nil while nothing needs Dan and Activity is readable, so Chat draws no Now bar.
+    var nowTitle: String? {
+        JarvisNowBar.title(needsYou: needsYouCount, isUnavailable: activityError != nil)
     }
 
     @discardableResult

@@ -222,7 +222,7 @@ struct WatchNotesView: View {
         WatchPage(
             hasLoaded: loader.hasLoaded, isEmpty: loader.items.isEmpty, isLoading: loader.isLoading,
             failure: loader.failure,
-            empty: .empty("No recent notes", message: "Notes you change on your iPhone show up here.", icon: .noteText),
+            empty: .empty("No recent notes", message: "Notes you change on your iPhone show up here.", icon: .bookClosed),
             reload: { await load(reset: true) },
             clear: { loader.clear() }
         ) {

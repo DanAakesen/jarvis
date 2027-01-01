@@ -108,7 +108,7 @@ struct JarvisTaskRowContent: View {
     }
 
     private var source: some View {
-        Label(JarvisTaskFormat.sourceName(task), systemImage: "doc.text")
+        Label(JarvisTaskFormat.sourceName(task), systemImage: JarvisTaskMetrics.sourceIcon)
             .font(JarvisFont.font(.bodySmall))
             .foregroundStyle(JarvisTextTone.secondary.style)
             .lineLimit(1)
@@ -226,7 +226,7 @@ struct JarvisTaskDetailSheet: View {
                             title: copy[.sourceNote],
                             subtitle: [JarvisTaskFormat.sourceName(task), task.path.contains("/") ? JarvisNoteTitle.location(path: task.path) : (task.heading ?? "")]
                                 .filter { !$0.isEmpty }.joined(separator: "\n"),
-                            systemImage: "doc.text", identifier: "task.source", isDisabled: busy || dirty,
+                            systemImage: JarvisTaskMetrics.sourceIcon, identifier: "task.source", isDisabled: busy || dirty,
                             action: onOpenSource.map { open in { open(task.path) } }
                         )
                         Divider().jarvisPadding(.leading, .large)

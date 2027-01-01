@@ -304,7 +304,7 @@ struct JarvisSettingsArea: View {
                 .init(id: "bodyGoals", title: JarvisSettingsCopy.bodyGoals, note: JarvisSettingsCopy.bodyGoalsNote,
                       value: JarvisSettingsCopy.unavailable, action: .unavailable),
                 .init(id: "chartGoals", title: JarvisSettingsCopy.chartGoals, note: JarvisSettingsCopy.chartGoalsNote,
-                      value: JarvisSettingsCopy.thisIPhone, action: .page(.healthGoals)),
+                      action: .page(.healthGoals)),
             ]
         case .phone:
             [
@@ -314,6 +314,8 @@ struct JarvisSettingsArea: View {
                       action: .page(.notifications)),
                 .init(id: "appleHealth", title: JarvisSettingsCopy.appleHealth, note: JarvisSettingsCopy.appleHealthNote,
                       action: .page(.healthCredential)),
+                .init(id: "appleReminders", title: JarvisGroceryCopy.title, note: JarvisGroceryCopy.settingsNote,
+                      action: .page(.appleReminders)),
             ]
         case .account:
             []
@@ -566,6 +568,8 @@ struct JarvisSettingsArea: View {
             )
         case .healthCredential:
             JarvisHealthCredentialView(client: client, language: language, onFailure: noteResourceFailure)
+        case .appleReminders:
+            JarvisGrocerySettingsPage(groceries: .shared)
         case .deployments:
             modelsPage(initialSection: .deployments)
         case .newDeployment:

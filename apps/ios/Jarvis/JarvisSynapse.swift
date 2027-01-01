@@ -59,7 +59,7 @@ private extension SynapseSource {
         switch self {
         case .calendar: "calendar"
         case .mail: "envelope"
-        case .notes: "square.and.pencil"
+        case .notes: "book.closed"
         case .tasks: "checkmark.circle"
         case .memory: "brain"
         case .health: "heart.text.square"

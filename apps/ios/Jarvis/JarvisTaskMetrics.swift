@@ -51,7 +51,7 @@ enum JarvisTaskMetrics {
     static let trash = "trash"
     static let calendar = "calendar"
     static let clock = "clock"
-    static let sourceIcon = "doc.text"
+    static let sourceIcon = "book.closed"
     static let repeatIcon = "arrow.2.squarepath"
     static let priorityIcon = "flag"
     static let noteIcon = "note.text"

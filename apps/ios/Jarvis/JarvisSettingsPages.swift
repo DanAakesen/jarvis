@@ -7,7 +7,7 @@ import SwiftUI
 enum JarvisSettingsPageID: Hashable {
     case instructions, liveInstruction, models, roleModels, limits, factory, appearance, account, notifications
     case savedMemories, trainingTargets, nutritionTargets, healthGoals, healthCredential
-    case deployments, newDeployment
+    case deployments, newDeployment, appleReminders
 }
 
 // MARK: - Instructions

@@ -201,9 +201,34 @@ public struct JarvisSharedSleepGoal: Equatable, Sendable {
     /// The read failed and the server was never read before, which is not the same as no goal set.
     public let isUnavailable: Bool
 
-    public init(_ read: JarvisResolved<JarvisSleepTarget>) {
-        hours = JarvisSleepGoal.valid(read.value?.targets.sleepHours)
-        isUnavailable = read.value == nil && read.error != nil
+    public init(hours: Double?, isUnavailable: Bool = false) {
+        self.hours = JarvisSleepGoal.valid(hours)
+        self.isUnavailable = isUnavailable
+    }
+
+    /// nil when the read answered nothing (an empty cache, a cancelled or an overtaken read), which says nothing
+    /// about the goal. A read overtaken by a newer change is asked once more.
+    public static func read(
+        _ repository: JarvisRepository<JarvisSleepTarget>, cacheOnly: Bool = false
+    ) async -> JarvisSharedSleepGoal? {
+        var read = await repository.resolve(cacheOnly: cacheOnly, force: !cacheOnly)
+        if read.superseded { read = await repository.resolve(force: true) }
+        guard !read.superseded, read.value != nil || read.error != nil else { return nil }
+        return .init(hours: read.value?.targets.sleepHours, isUnavailable: read.value == nil)
+    }
+
+    /// What to show after another read: no answer changes nothing, and a failure never replaces an answer.
+    public static func updated(_ shown: JarvisSharedSleepGoal?, with read: JarvisSharedSleepGoal?) -> JarvisSharedSleepGoal? {
+        guard let read else { return shown }
+        if read.isUnavailable, let shown, !shown.isUnavailable { return shown }
+        return read
+    }
+
+    /// Caches a goal the server just saved; `repository` must fetch that saved goal. A read that went out before the
+    /// save is dropped, so it cannot put the old goal back.
+    public static func keepSaved(_ repository: JarvisRepository<JarvisSleepTarget>) async {
+        await repository.invalidate()
+        _ = await repository.resolve(force: true)
     }
 }
 

@@ -137,6 +137,13 @@ public enum JarvisFactoryLocalizationKey: String, CaseIterable, Sendable {
     case deploying = "factory.deploying"
     case released = "factory.released"
     case failed = "factory.failed"
+    case releaseCurrent = "factory.releaseCurrent"
+    case releaseSuperseded = "factory.releaseSuperseded"
+    case releaseUnconfirmed = "factory.releaseUnconfirmed"
+    case releaseMerged = "factory.releaseMerged"
+    case releaseUntitled = "factory.releaseUntitled"
+    case releaseNoResult = "factory.releaseNoResult"
+    case builtFrom = "factory.builtFrom"
     case queued = "factory.queued"
     case success = "factory.success"
     case failure = "factory.failure"
@@ -180,14 +187,21 @@ public enum JarvisFactoryLocalization {
     }
 
     public static func formattedDate(_ value: String, language: JarvisAppLanguage) -> String {
+        guard let date = date(value) else { return value }
+        return date.formatted(.dateTime.year().month(.abbreviated).day().locale(language.locale))
+    }
+
+    public static func formattedDateTime(_ value: String, language: JarvisAppLanguage) -> String {
+        guard let date = date(value) else { return value }
+        return date.formatted(.dateTime.month(.abbreviated).day().hour().minute().locale(language.locale))
+    }
+
+    static func date(_ value: String) -> Date? {
         let formatter = ISO8601DateFormatter()
-        guard let date = formatter.date(from: value) ?? {
+        return formatter.date(from: value) ?? {
             formatter.formatOptions.insert(.withFractionalSeconds)
             return formatter.date(from: value)
-        }() else {
-            return value
-        }
-        return date.formatted(.dateTime.year().month(.abbreviated).day().locale(language.locale))
+        }()
     }
 }
 
@@ -357,6 +371,85 @@ public enum JarvisFactoryPresentation {
         case .pauseRequested, .done, .cancelled:
             return []
         }
+    }
+
+    /// The service says what the evidence shows, and its state always wins. A service or saved copy from before it has
+    /// only a stored status, which any successful deployment sets, staging and TestFlight receipts included. So
+    /// "released" needs a successful production deploy and nothing else recorded failed, cancelled or unfinished.
+    public static func releaseState(
+        _ release: FactoryRelease, in view: FactoryReleaseView, now: Date = Date()
+    ) -> FactoryReleaseState {
+        if let reported = release.state { return FactoryReleaseState(rawValue: reported) ?? .unconfirmed }
+        // The newest result of each deploy workflow, environment and TestFlight upload; nil while it runs.
+        var newest: [String: (at: Date, result: String?)] = [:]
+        func record(_ target: String, _ result: String?, at: String?) {
+            let time = at.flatMap(JarvisFactoryLocalization.date) ?? .distantPast
+            if newest[target].map({ time >= $0.at }) != false { newest[target] = (time, result) }
+        }
+        for run in view.workflowRuns where run.releaseId == release.id {
+            let name = run.workflow.lowercased()
+            let isUpload = name.hasPrefix("upload testflight build ")
+            guard isUpload || name.range(of: #"\bdeploy\b"#, options: .regularExpression) != nil else { continue }
+            record(
+                isUpload ? "upload" : "run:\(name)", run.status == "completed" ? run.conclusion ?? "unknown" : nil,
+                at: run.completedAt ?? run.startedAt)
+        }
+        for deployment in view.deployments where deployment.releaseId == release.id {
+            let environment = deployment.environment.lowercased()
+            // Receipt checks recorded the current main commit, not the build's source.
+            guard environment != "ios-testflight" else { continue }
+            record(
+                "environment:\(environment)",
+                ["success", "failure"].contains(deployment.status) ? deployment.status : nil, at: deployment.at)
+        }
+        if newest.values.contains(where: { $0.result == "failure" }) { return .failed }
+        if newest.contains(where: {
+            $0.key != "upload" && $0.value.result == nil && now.timeIntervalSince($0.value.at) <= 3 * 60 * 60
+        }) { return .deploying }
+        let production = ["run:deploy", "run:runner deploy", "environment:production"]
+        if production.contains(where: { newest[$0] != nil }), newest.values.allSatisfy({ $0.result == "success" }) {
+            return .released
+        }
+        return release.status == .failed ? .failed : .unconfirmed
+    }
+
+    public static func releaseStateKey(_ state: FactoryReleaseState) -> JarvisFactoryLocalizationKey {
+        switch state {
+        case .current: .releaseCurrent
+        case .released: .released
+        case .superseded: .releaseSuperseded
+        case .deploying: .deploying
+        case .failed: .failed
+        case .cancelled: .cancelled
+        case .unconfirmed: .releaseUnconfirmed
+        case .merged: .releaseMerged
+        }
+    }
+
+    /// The service's title, else a recorded tag or the commit subject. Never the commit hash.
+    public static func releaseTitle(_ release: FactoryRelease, in view: FactoryReleaseView) -> String? {
+        if let title = release.title { return title }
+        let version = release.version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !version.isEmpty && version.caseInsensitiveCompare(release.sha) != .orderedSame {
+            return version.allSatisfy(\.isNumber) ? "Release \(version)" : version
+        }
+        let message = view.graph?.commits.first { $0.sha.caseInsensitiveCompare(release.sha) == .orderedSame }?.message
+        return message?.split(whereSeparator: \.isNewline).first.map(String.init)
+    }
+
+    /// The release's title, or when it happened.
+    public static func releaseName(
+        _ release: FactoryRelease, in view: FactoryReleaseView, language: JarvisAppLanguage
+    ) -> String {
+        releaseTitle(release, in: view) ?? String(
+            format: JarvisFactoryLocalization.string(.releaseUntitled, language: language),
+            JarvisFactoryLocalization.formattedDateTime(release.createdAt, language: language)
+        )
+    }
+
+    public static func releaseMatches(_ release: FactoryRelease, in view: FactoryReleaseView, query: String) -> Bool {
+        [releaseTitle(release, in: view) ?? "", release.version, release.sha]
+            .contains { $0.localizedCaseInsensitiveContains(query) }
     }
 
     public static func linkedTaskIDs(for release: FactoryRelease, in view: FactoryReleaseView) -> [String] {

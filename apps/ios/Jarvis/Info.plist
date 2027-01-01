@@ -31,6 +31,7 @@
 		<string>audio</string>
 		<string>fetch</string>
 		<string>location</string>
+		<string>remote-notification</string>
 	</array>
 	<key>JARVIS_API_BASE_URL</key>
 	<string>$(JARVIS_API_BASE_URL)</string>
@@ -66,6 +67,8 @@
 	</array>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock Jarvis with Face ID.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Jarvis reads and edits only the grocery list you choose, so your shared Apple list stays in step with Jarvis.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
