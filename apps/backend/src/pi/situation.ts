@@ -310,6 +310,12 @@ export function situationMark(
 export interface PiSituationService {
   /** `settings` is the Proactive settings the caller has just read, so the view does not read them again. */
   read(signal: AbortSignal, settings?: ProactiveSettings): Promise<PiSituationView>;
+  /** What `read` shows for rows the caller has already read, without reading or writing them again. */
+  view(rows: {
+    readonly settings: ProactiveSettings;
+    readonly statuses: readonly SourceStatus[];
+    readonly record: PiSituationRecord | null;
+  }, signal: AbortSignal): Promise<PiSituationView>;
   policy(signal: AbortSignal): Promise<{
     readonly revision: string;
     readonly disabledSources: readonly SourceId[];
@@ -885,7 +891,12 @@ export function createPiSituationService(options: {
         signal,
       );
     }
-    const view = visible(record, policy.settings, policy.statuses, now());
+    return judged(record, policy.settings, policy.statuses, signal);
+  }
+
+  async function judged(record: PiSituationRecord | null, settings: ProactiveSettings, statuses: readonly SourceStatus[],
+    signal: AbortSignal): Promise<PiSituationView> {
+    const view = visible(record, settings, statuses, now());
     // An owner correction, stop or disabled dependency takes effect before the next provider poll.
     if (options.watches && view.state?.facts.some(f => f.id.startsWith('watch:'))) {
       const current = new Set((await options.watches(signal).catch(() => [])).map(watchProjectionId));
@@ -1569,6 +1580,10 @@ export function createPiSituationService(options: {
 
   return {
     read,
+    view(rows, signal) {
+      signal.throwIfAborted();
+      return judged(rows.record, rows.settings, rows.statuses, signal);
+    },
     async policy(signal) {
       signal.throwIfAborted();
       const settings = await options.proactive.settings.read();

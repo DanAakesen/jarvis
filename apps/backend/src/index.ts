@@ -291,7 +291,7 @@ import { createXStreamSource, searchRecentX } from './proactive/sources/x.js';
 import { readLooseEnds, readWakeSources } from './pi/brain/wake-sources.js';
 import { buildSourceRegistry } from './proactive/sources/registry.js';
 import type { ProactiveSource } from './proactive/types.js';
-import { sqlBriefingStore } from './database/home-briefing-store.js';
+import { sqlBriefingReads, sqlBriefingStore } from './database/home-briefing-store.js';
 import { createHomeBriefing } from './home/briefing.js';
 import {
   createHomeGenerationStore, createHomeGenerator, type HomeGenerator,
@@ -1563,6 +1563,8 @@ try {
         ]);
         return brain.enabled ? settings : null;
       },
+      // Judging reads everything in one round trip; separate reads each waited for a connection under launch load.
+      reads: sqlBriefingReads(database.pool, config.auth.ownerObjectId, piSituationService),
       instruction: async () => (await readSettings(settingsStore)).homeBriefing.instruction,
       aboutMe: async () => (await readSettings(settingsStore)).aboutMe.text,
       now: () => new Date(),

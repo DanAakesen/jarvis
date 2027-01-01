@@ -9,6 +9,8 @@ import { itemPolicySql } from './proactive-store.js';
 import { eventSourceSwitches } from '../proactive/events/types.js';
 import { sourceIds, type ProactiveSettings } from '../proactive/types.js';
 
+export const brainSwitchSelect = 'SELECT brain, updated_at FROM dbo.pi_switch WHERE owner_object_id=@owner;';
+
 async function query<T>(request: sql.Request, statement: string, signal: AbortSignal): Promise<sql.IResult<T>> {
   signal.throwIfAborted();
   const cancel = () => { request.cancel(); };
@@ -261,7 +263,7 @@ export function createPiStore(pool: sql.ConnectionPool, readSettings?: () => Pro
     },
     async readBrainSwitch(owner, signal) {
       const result = await query<{ brain: boolean; updated_at: Date }>(databaseReadRequest(pool).input('owner', sql.UniqueIdentifier, owner),
-        `SELECT brain, updated_at FROM dbo.pi_switch WHERE owner_object_id=@owner;`, signal);
+        brainSwitchSelect, signal);
       const row = result.recordset[0];
       return { enabled: row?.brain === true, updatedAt: row?.updated_at ?? null };
     },

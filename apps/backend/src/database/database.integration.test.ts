@@ -44,7 +44,7 @@ import { createPiBackgroundSlotService, MIN_WAKE_GAP_MS } from '../pi/activation
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { createHomeGenerationStore, homeLeaseMs, nilRevision } from '../home/generation.js';
 import { createSqlHomeBackend } from './home-generation-store.js';
-import { sqlBriefingStore } from './home-briefing-store.js';
+import { sqlBriefingReads, sqlBriefingStore } from './home-briefing-store.js';
 import { createHomeBriefing } from '../home/briefing.js';
 
 const configuration = loadDatabaseConfig();
@@ -220,6 +220,13 @@ async function homeMarkScenario() {
     expect(await marks()).toEqual([published, published]);
     const card = (await home.read(signal)).items[0]!;
     expect(card.headline).toBe('A planned walk is coming up');
+    // Production judges from one round trip; real SQL must give the same card.
+    await createPiStore(pool).writeBrainSwitch(owner, true, at(), signal);
+    const bound = createHomeBriefing({ store: rows, situation, settings: () => proactive.settings.read(),
+      reads: sqlBriefingReads(pool, owner, situation), instruction: async () => '', budget: async () => 'ok', now: at });
+    expect((await bound.read(signal)).items).toEqual([card]);
+    expect(await bound.resolve({ id: card.id, revision: card.revision }, signal))
+      .toMatchObject({ grounding: [{ source: 'calendar', label: 'Walk' }] });
 
     // Calendar is switched off after the view is read and before the row is.
     const release = Promise.withResolvers<void>();
@@ -235,6 +242,7 @@ async function homeMarkScenario() {
     expect(off).toEqual(offView);
     expect(off).not.toEqual(published);
     expect((await home.read(signal)).items).toEqual([]);
+    expect((await bound.read(signal)).items).toEqual([]);
   } finally { await pool.request().batch('DELETE FROM dbo.home_briefing;'); }
 }
 

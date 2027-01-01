@@ -102,10 +102,18 @@ export type BriefingGrounding = {
   source: string; ref?: string; identity?: string; label?: string; text?: string; url?: string; date?: string;
   facts?: string[]; followUps?: { text: string; dueAt: string | null }[];
 };
+/** One judgement's settings, stored feed and situation. A binding may serve all three from one round trip. */
+export type BriefingReads = {
+  settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
+  row: BriefingStore['read'];
+  situation: PiSituationService['read'];
+};
 type Options = {
   store: BriefingStore;
   situation: Pick<PiSituationService, 'read'>;
   settings(signal: AbortSignal): Promise<ProactiveSettings | null>;
+  /** A fresh binding for each attempt at a judgement. Without one, the three are read through the services above. */
+  reads?(): BriefingReads;
   budget(settings: ProactiveSettings, at: Date): Promise<'budget' | 'unavailable' | 'ok'>;
   /** The person's saved Home briefing instruction, verbatim. An empty string is a deliberate empty instruction, never a missing one. */
   instruction(): Promise<string>;
@@ -497,22 +505,29 @@ export function createHomeBriefing(options: Options) {
       return null;
     }
   }
+  const separateReads: BriefingReads = {
+    settings: signal => options.settings(signal),
+    row: signal => store.read(signal),
+    situation: (signal, settings) => options.situation.read(signal, settings),
+  };
   /**
-   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one. When
-   * the row's authority differs for a record a card cites, they were read across a change and both are read again.
+   * The stored feed and the situation that judges it, read side by side so a caller waits only for the slower one, or all
+   * in one round trip with `reads`. When the row's authority differs for a record a card cites, they were read across a
+   * change and both are read again.
    */
   async function feedAndSituation(signal: AbortSignal, activation?: PiSituationView, feed?: ReadTrace) {
     for (let attempt = 1; ; attempt++) {
-      const settings = await step(feed, 'settings', signal, () => options.settings(signal));
+      const reads = options.reads?.() ?? separateReads;
+      const settings = await step(feed, 'settings', signal, () => reads.settings(signal));
       if (!settings || settings.paused || !Object.values(settings.sources).some(Boolean)) return;
       // Whatever is still running when this attempt settles is cancelled, whichever side failed.
       const settled = new AbortController();
       const reading = AbortSignal.any([signal, settled.signal]);
       const dropped = new AbortController();
       const judging = AbortSignal.any([reading, dropped.signal]);
-      const stored = step(feed, 'briefing', reading, () => store.read(reading));
+      const stored = step(feed, 'briefing', reading, () => reads.row(reading));
       const situation = activation ? Promise.resolve(activation)
-        : step(feed, 'situation', judging, () => options.situation.read(judging, settings));
+        : step(feed, 'situation', judging, () => reads.situation(judging, settings));
       // The feed may turn out not to need the situation, so an early failure waits until that is known.
       situation.catch(() => {});
       // With no stored card left to show, the feed neither waits for the situation nor fails with it.
