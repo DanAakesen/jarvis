@@ -23,6 +23,12 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-01 · Start memory lookup while Usage records the request ([#3011](https://github.com/DanAakesen/jarvis/pull/3011))
+
+Keep serial ordering when the pool is busy and for Home. Await both operations and attempt Usage accounting once, even on cancellation or lookup failure. Keep the same retrieval context, request deadlines and action handling. Treat provider transcript timing as an indicator only.
+
+[Deploy 1342](https://github.com/DanAakesen/jarvis/actions/runs/53070964419) passed readiness. The improvement in the simulated calendar scenario matched its injected 60 ms accounting delay. It provides no production latency estimate.
+
 ### 2027-01-01 · Review Messages on the requesting iPhone ([#3012](https://github.com/DanAakesen/jarvis/pull/3012))
 
 Bind one private Messages handoff to the original owner request, signed-in phone and active Live grant. Keep preparation and the later outcome on the original redacted tool call. Spoken edits, approval and cancellation use the preview revision visible when the request starts. A changed revision invalidates the earlier approval. Approval opens the editable Apple composer. The owner chooses Send or Cancel in Apple’s composer. Submission does not confirm delivery. No automatic sending, new migration or device registration change.
