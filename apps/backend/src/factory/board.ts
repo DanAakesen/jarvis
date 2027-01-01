@@ -86,11 +86,15 @@ export function blockedReason(issue: { readonly labels: readonly string[]; reado
 export function parkedReason(issue: { readonly labels: readonly string[]; readonly blockedBy: readonly number[] }): string | null {
   return hasLabel(issue.labels, 'deferred') ? 'Deferred' : blockedReason(issue);
 }
-/** A Factory agent is working now; only that outranks a technical block. */
+/**
+ * A Factory agent is executing now, the only thing counted as work: its task runs, its session is open and its turn has not
+ * finished. A claim, a pull request, its checks or a rollout is not. Only this outranks a technical block.
+ */
 export function activelyWorked(
-  task: { readonly state: string; readonly latestSessionEndReason?: string | null } | null | undefined,
+  task: { readonly state: string; readonly activity?: string | null; readonly latestSessionEndReason?: string | null }
+    | null | undefined,
 ): boolean {
-  return task?.state === 'Running' && task.latestSessionEndReason !== 'idle_expired';
+  return task?.state === 'Running' && !task.latestSessionEndReason && task.activity !== 'Finishing delivery';
 }
 const closedIssueWindowMs = 14 * 24 * 60 * 60 * 1000;
 type FactoryBoardStage = 'project' | 'token' | 'source' | 'task' | 'release' | 'response';
@@ -140,6 +144,8 @@ export interface FactoryBoardIssue {
   readonly milestone?: string;
   /** When the issue was opened; read with the board and not part of its cards. */
   readonly openedAt?: string;
+  /** Why GitHub closed it (`completed`, `not_planned`, ...); read with the board and not part of its cards. */
+  readonly stateReason?: string | null;
 }
 
 export interface FactoryBoardPullRequestSource {
@@ -149,6 +155,7 @@ export interface FactoryBoardPullRequestSource {
   readonly url: string;
   readonly draft: boolean;
   readonly headBranch?: string | null;
+  readonly openedAt?: string;
 }
 
 export interface FactoryBoardSource {
@@ -188,6 +195,7 @@ export interface WorkIssue {
   url: string;
   state: 'open' | 'closed';
   stateReason: 'completed' | 'not_planned' | 'reopened' | null;
+  closedAt?: string | null;
 }
 
 export interface WorkBranch {
@@ -278,6 +286,7 @@ function issueFromGitHub(value: unknown): FactoryBoardIssue | null {
       ? { milestone: milestoneTitle } : {}),
     ...(typeof issue.created_at === 'string' && Number.isFinite(Date.parse(issue.created_at))
       ? { openedAt: new Date(issue.created_at).toISOString() } : {}),
+    ...(issue.state === 'closed' ? { stateReason: typeof issue.state_reason === 'string' ? issue.state_reason : null } : {}),
   };
 }
 
@@ -311,6 +320,8 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
     ...(headBranch ? { headBranch } : {}),
+    ...(typeof pullRequest.created_at === 'string' && Number.isFinite(Date.parse(pullRequest.created_at))
+      ? { openedAt: pullRequest.created_at } : {}),
   };
 }
 
@@ -848,7 +859,7 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
         refsIssues,
         headSha: head,
         ...(parsed.headBranch ? { headBranch: parsed.headBranch } : {}),
-        ...(!raw.merged && typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
+        ...(typeof raw.created_at === 'string' && Number.isFinite(Date.parse(raw.created_at))
           ? { openedAt: raw.created_at } : {}),
         ...(raw.merged && typeof raw.merged_at === 'string' && Number.isFinite(Date.parse(raw.merged_at))
           ? { mergedAt: new Date(raw.merged_at).toISOString() } : {}),
@@ -877,7 +888,8 @@ export function createGitHubFactoryBoardReader(fetchImpl: typeof fetch = fetch):
       }
       const reason = raw.state_reason;
       const stateReason = reason === 'completed' || reason === 'not_planned' || reason === 'reopened' ? reason : null;
-      return { number, url: raw.html_url, state: raw.state, stateReason };
+      const closedAt = typeof raw.closed_at === 'string' ? raw.closed_at : null;
+      return { number, url: raw.html_url, state: raw.state, stateReason, closedAt };
     },
     async readIssueLabels(repository, token, numbers) {
       if (!repositoryPattern.test(repository) || !token || token.length > 4096) {
@@ -1571,8 +1583,8 @@ export function linkedIssueNumbers(body: string | null, repository?: string): Se
 }
 
 /**
- * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It is for showing where an
- * issue's work is, never for delivery proof, completion, drift or holding a test back.
+ * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It shows where an issue's
+ * work is and, once Dan approved it, is its delivery; otherwise never delivery proof, completion, drift or holding a test back.
  */
 export function refsIssueNumbers(text: string | null, repository: string): Set<number> {
   const found = new Set<number>();

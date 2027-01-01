@@ -2448,8 +2448,12 @@ export interface WorkStatus {
    * Factory board's Needs Dan column counts both). A failure, a stopped agent, a missing deployment record or a verified merge with the issue
    * still open never use either on their own: those are `waiting`, `unconfirmed`, `in_progress` or `delivered`, and the failure itself stays in
    * `pullRequests`, `deployments` and `warnings`.
+   *
+   * `completed` is an issue GitHub closed as completed after Dan approved it, with nothing against its release, but whose release is
+   * not itself proven (an app, or no merged change naming it). `delivered` is that proof.
    */
-  verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test' | 'not_started';
+  verdict: 'delivered' | 'completed' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test' |
+    'not_started';
   project: { id: string; name: string; repo: string } | null;
   issue: { number: number; url: string; title: string; state: 'open' | 'closed'; labels: string[] } | null;
   tasks: { id: string; issueNumber: number | null; title: string; state: string; activity: string | null;

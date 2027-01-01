@@ -93,12 +93,12 @@ const scenarios: Scenario[] = [
     en: 'Deployment of the merged change: 1 verified.', da: 'Udrulning af den mergede ændring: 1 bekræftet.',
   },
   {
-    name: 'merged minutes ago with no deployment started yet', mergedAgo: 10, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0,
-    verdict: 'in_progress', records: () => empty,
+    name: 'merged minutes ago with no deployment started yet', mergedAgo: 10, actions: 'none', rollout: 'pending', tone: 'queued', lookups: 0,
+    verdict: 'waiting', records: () => empty,
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
   {
-    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0, verdict: 'in_progress',
+    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'queued', lookups: 0, verdict: 'waiting',
     records: (mergedAt) => ({ ...empty, workflowRuns: [run('in_progress', null, mergedAt)] }),
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
@@ -133,7 +133,17 @@ function actionsFetch(answer: Scenario['actions']) {
 
 /** What surrounds the deployment: the issue, its Factory tasks and its pull request. The default is a closed issue with a merged pull request. */
 interface World {
-  issue?: { state?: 'open' | 'closed'; labels?: string[] };
+  issue?: {
+    state?: 'open' | 'closed'; labels?: string[];
+    /** Why and when GitHub closed it: as completed, now, unless said otherwise. */
+    stateReason?: 'completed' | 'not_planned'; closedAt?: string;
+  };
+  /** Dan's saved answer, which outlasts the label. */
+  saved?: 'approved' | 'failed';
+  /** What the pull request does to the issue; it closes it when omitted. */
+  names?: 'refs' | 'nothing';
+  /** When the pull request was opened; half an hour before its merge when omitted. */
+  openedAt?: string;
   tasks?: TaskRecord[];
   /** Omitted: a merged pull request. `null`: the work has no pull request. */
   pull?: { state: WorkPullRequest['state']; checks: WorkPullRequest['checks']; draft?: boolean } | null;
@@ -162,7 +172,8 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
     const state = world.pull?.state ?? 'merged';
     return {
       number: 77, url: pullUrl, state, draft: world.pull?.draft ?? false, checks: world.pull?.checks ?? 'passed',
-      mergeSha: state === 'merged' ? sha : null, linkedIssues: [20],
+      openedAt: world.openedAt ?? new Date((mergedAt ?? now) - minutes(30)).toISOString(),
+      mergeSha: state === 'merged' ? sha : null, linkedIssues: world.names ? [] : [20], refsIssues: world.names === 'refs' ? [20] : [],
       ...(state === 'merged' ? { baseBranch: world.base ?? 'main' } : {}),
       ...(mergedAt === null || state !== 'merged' ? {} : { mergedAt: new Date(mergedAt).toISOString() }),
     };
@@ -186,6 +197,15 @@ function statusApp(records: ReleaseViewRecords, mergedAt: number | null,
       },
       readDeployNeed: async () => world.deployNeed ?? 'not_needed',
       readBlockedBy: async () => world.blockedBy ?? [],
+      readPullFiles: async () => ['apps/ios/Chat.swift'],
+      readIssue: async () => ({
+        number: 20, url: 'https://github.com/acme/app/issues/20', state: world.issue?.state ?? 'closed',
+        stateReason: world.issue?.stateReason ?? 'completed', closedAt: world.issue?.closedAt ?? at(0),
+      }),
+    },
+    testVerdictStore: {
+      current: async () => new Map(world.saved
+        ? [[20, { verdict: world.saved, rounds: 1, completedAt: now - minutes(2), revision: 'r'.repeat(32) }]] : []),
     },
     systemHealthDiagnostics: diagnostics,
   } as unknown as FastifyInstance;
@@ -203,7 +223,9 @@ async function readOverview(records: ReleaseViewRecords, mergedAt: number, answe
     blockedBy, blockedByCount: blockedBy.length, body: null,
   };
   const evidence = new Map<number, IssueEvidence>();
-  if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
+  // Only a pull request that closes the issue is its delivery evidence.
+  if (world.names) evidence.set(20, { pull: null, readAt: now, failed: false });
+  else if (world.pull !== null && (world.pull?.state ?? 'merged') === 'merged') {
     evidence.set(20, world.unreadable
       ? { pull: null, readAt: now, failed: true }
       : {
@@ -302,15 +324,16 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       item: await overviewItem(records, merged, 'none'),
     });
 
-    it('is working while production deploys, then delivered once production accepts it, the same in Chat, Voice and the dashboard', async () => {
+    it('is grey while production deploys, then delivered once production accepts it, the same in Chat, Voice and the dashboard', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
 
       const rolling = await readAll(deploying, mergedAt, health);
-      expect(rolling.status).toMatchObject({ verdict: 'in_progress', partial: false });
-      expect(rolling.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+      expect(rolling.status).toMatchObject({ verdict: 'waiting', partial: false });
+      expect(rolling.item).toMatchObject({ tone: 'queued', rollout: { status: 'pending' } });
+      // Waiting for a release is not trouble.
       expect(health.peekWork()?.status).toBe('ok');
-      for (const [language, words] of [['en', 'Status for Jarvis: in progress.'], ['da', 'Status for Jarvis: i gang.']] as const) {
+      for (const [language, words] of [['en', 'Status for Jarvis: waiting.'], ['da', 'Status for Jarvis: venter.']] as const) {
         const told = workStatusReadout(rolling.status, {}, language) as string;
         expect(told).toContain(words);
         expect(told).not.toMatch(/needs attention|kræver opmærksomhed|delivered|leveret/u);
@@ -360,8 +383,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       const health = new SystemHealthDiagnostics(() => now);
       const justUnder = now - rolloutStuckMs + minutes(1);
       const underBound = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(justUnder), justUnder, health);
-      expect(underBound.status).toMatchObject({ verdict: 'in_progress', partial: false });
-      expect(underBound.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+      expect(underBound.status).toMatchObject({ verdict: 'waiting', partial: false });
+      expect(underBound.item).toMatchObject({ tone: 'queued', rollout: { status: 'pending' } });
 
       const stuckAt = now - rolloutStuckMs - minutes(1);
       const stuck = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(stuckAt), stuckAt, health);
@@ -382,7 +405,9 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     interface Story {
       name: string;
       world: World;
-      verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
+      /** Minutes since the merge; 5 when omitted. */
+      mergedAgo?: number;
+      verdict: 'delivered' | 'completed' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
       tone: FactoryOverviewItem['tone'];
       health: 'ok' | 'degraded' | 'unknown';
       en: string[];
@@ -394,8 +419,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       boardNeedsDan?: number;
     }
     const toneOf = {
-      delivered: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued', needs_attention: 'needs_dan',
-      ready_for_test: 'needs_dan',
+      delivered: 'done', completed: 'done', in_progress: 'working', waiting: 'queued', unconfirmed: 'queued',
+      needs_attention: 'needs_dan', ready_for_test: 'needs_dan',
     } as const;
     const stories: Story[] = [
       {
@@ -560,9 +585,52 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         name: 'a merge into a round branch on an issue its worker still holds',
         world: { issue: { state: 'open' }, base: 'round/windows-1' },
         records: empty,
-        verdict: 'in_progress', tone: 'working', health: 'ok', headline: 'Working on it', column: 'in_progress',
-        en: ['Status for Jarvis: in progress.', 'Pull request #77 merged into another branch, so it is not delivered.'],
-        da: ['Status for Jarvis: i gang.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Claimed — no active work', column: 'in_progress',
+        en: ['Status for Jarvis: waiting.', 'Pull request #77 merged into another branch, so it is not delivered.'],
+        da: ['Status for Jarvis: venter.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+      },
+      {
+        name: 'an approved app change when only the server deployed',
+        world: { issue: { state: 'open', labels: ['test-approved', 'area:iphone'] } },
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Approved — delivery not confirmed',
+        en: ['Status for Jarvis: not confirmed.', 'Delivery of the app is not confirmed.'],
+        da: ['Status for Jarvis: ikke bekræftet.', 'Levering af appen er ikke bekræftet.'],
+      },
+      {
+        name: 'an approved app change whose merge needs no deployment',
+        world: { issue: { state: 'open', labels: ['test-approved', 'area:windows'] }, deployNeed: 'not_needed' },
+        records: empty, mergedAgo: 45,
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Approved — merged, issue still open',
+        en: ['Status for Jarvis: not confirmed.', 'Delivery of the app is not confirmed.'],
+        da: ['Status for Jarvis: ikke bekræftet.', 'Levering af appen er ikke bekræftet.'],
+      },
+      {
+        name: 'a finished agent turn',
+        world: { issue: { state: 'open' }, pull: null, tasks: [task({ activity: 'Finishing delivery' })] },
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Finishing delivery',
+        en: ['Status for Jarvis: waiting.', '1 Factory task: 1 not executing.'],
+        da: ['Status for Jarvis: venter.', '1 Factory-opgave: 1 kører ikke.'],
+      },
+      {
+        name: 'a claim with nothing else',
+        world: { issue: { state: 'open' }, pull: null },
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Claimed — no active work',
+        en: ['Status for Jarvis: waiting.', 'It is claimed, but no agent is working on it.'],
+        da: ['Status for Jarvis: venter.', 'Sagen er taget, men ingen agent arbejder på den.'],
+      },
+      {
+        name: 'an approved app change closed as completed, delivered by `Refs`, its label removed',
+        world: { issue: { labels: ['bug', 'area:iphone'] }, saved: 'approved', names: 'refs' },
+        verdict: 'completed', tone: 'done', health: 'ok', headline: 'Closed without a merged pull request',
+        en: ['Status for Jarvis: done.', 'You approved the test.', 'Pull request #77: merged.', 'The app release is not independently confirmed.'],
+        da: ['Status for Jarvis: færdig.', 'Du har godkendt testen.', 'Udgivelsen af appen er ikke bekræftet særskilt.'],
+      },
+      {
+        name: 'an approved server change closed as completed, delivered by `Refs`',
+        world: { issue: { labels: ['area:backend'] }, saved: 'approved', names: 'refs' },
+        verdict: 'delivered', tone: 'done', health: 'ok', headline: 'Closed without a merged pull request',
+        en: ['Status for Jarvis: delivered.', 'You approved the test.'],
+        da: ['Status for Jarvis: leveret.', 'Du har godkendt testen.'],
       },
       {
         name: 'a merge into a round branch on a closed issue',
@@ -577,8 +645,9 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     it.each(stories)('$name', async (story) => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
-      const status = await getWorkStatus(statusApp(story.records ?? live, mergedAt, health, story.world), { issueNumber: 20 });
-      const { overview, board } = await readOverview(story.records ?? live, mergedAt, 'none', story.world);
+      const merged = now - minutes(story.mergedAgo ?? 5);
+      const status = await getWorkStatus(statusApp(story.records ?? live, merged, health, story.world), { issueNumber: 20 });
+      const { overview, board } = await readOverview(story.records ?? live, merged, 'none', story.world);
       const item = overview.items[0]!;
 
       if (story.column) expect(board.columns.find((column) => column.cards.length > 0)!.id).toBe(story.column);
@@ -612,6 +681,66 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         expect(danish).not.toContain('kræver din beslutning');
       }
       if (story.name.startsWith('a verified merge')) expect(overview.drift).toHaveLength(1);
+    });
+
+    const app = { labels: ['area:iphone'] };
+    const server = { labels: ['area:backend'] };
+    const failed = scenarios.find((scenario) => scenario.name === 'a failed production deployment')!.records(mergedAt);
+    it.each([
+      ['closed as not planned', { issue: { ...app, stateReason: 'not_planned' }, saved: 'approved', names: 'refs' }, 'unconfirmed'],
+      ['closed without his approval', { issue: server, names: 'refs' }, 'unconfirmed'],
+      ['sent back by him', { issue: server, saved: 'failed', names: 'refs' }, 'unconfirmed'],
+      ['delivered only by an unrelated pull request', { issue: server, saved: 'approved', names: 'nothing' }, 'completed'],
+      ['with no pull request at all', { issue: app, saved: 'approved', pull: null }, 'completed'],
+      ['with its label still on', { issue: { labels: ['test-approved', 'area:iphone'] } }, 'completed'],
+    ] as const)('reads a closed issue %s honestly', async (_, world, verdict) => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const status = await getWorkStatus(statusApp(live, mergedAt, undefined, world as unknown as World), { issueNumber: 20 });
+      expect(status.verdict).toBe(verdict);
+    });
+
+    it.each([
+      ['title only', null, 'merged', 'completed'],
+      ['title only, still open', null, 'open', 'completed'],
+      ['linked to the issue', 20, 'merged', 'delivered'],
+    ] as const)('judges an approval by a task pull request only when the task is %s', async (_, issueNumber, state, verdict) => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const world: World = {
+        issue: { labels: ['area:backend'] }, saved: 'approved', names: 'nothing', pull: { state, checks: 'passed' },
+        tasks: [task({ id: '9', issueNumber, state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state } })],
+      };
+      const status = await getWorkStatus(statusApp(live, mergedAt, undefined, world), { issueNumber: 20 });
+      // The task and its pull request are still listed.
+      expect(status).toMatchObject({ verdict, tasks: [{ id: '9' }], pullRequests: [{ number: 77 }] });
+    });
+
+    it.each([['ready', false, 'ok'], ['draft', true, 'degraded']] as const)(
+      'keeps an approval waiting on a %s pull request that only references its open issue', async (_, draft, health) => {
+        vi.stubGlobal('fetch', actionsFetch('none'));
+        const diagnostics = new SystemHealthDiagnostics(() => now);
+        const world: World = {
+          issue: { state: 'open', labels: ['area:backend'] }, saved: 'approved', names: 'refs',
+          pull: { state: 'open', checks: 'passed', draft }, tasks: [task({ state: 'Done', activity: 'Done' })],
+        };
+        const status = await getWorkStatus(statusApp(live, mergedAt, diagnostics, world), { issueNumber: 20 });
+        expect(status).toMatchObject({ verdict: 'waiting', pullRequests: [{ number: 77 }] });
+        expect(diagnostics.peekWork()?.status).toBe(health);
+      });
+
+    it('does not call a closed approval done over a failed deployment, and keeps later follow-ups out of it', async () => {
+      vi.stubGlobal('fetch', actionsFetch('none'));
+      const closed = (closedAt: string, openedAt?: number): World => ({
+        issue: { ...server, closedAt }, saved: 'approved', names: 'refs',
+        ...(openedAt === undefined ? {} : { openedAt: new Date(openedAt).toISOString() }),
+      });
+      const read = async (world: World) => (await getWorkStatus(statusApp(failed, mergedAt, undefined, world), { issueNumber: 20 }));
+      expect((await read(closed(at(0)))).verdict).toBe('waiting');
+      const beforeMerge = new Date(mergedAt - minutes(1)).toISOString();
+      // Open at the closure and merged afterwards: still what the closure was about.
+      expect((await read(closed(beforeMerge))).verdict).toBe('waiting');
+      // Opened after the closure, so a follow-up.
+      expect(await read(closed(beforeMerge, mergedAt - minutes(0.5))))
+        .toMatchObject({ verdict: 'completed', pullRequests: [], deployments: [] });
     });
   });
 });
@@ -794,7 +923,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
 
     readable = true;
-    expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+    expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
     expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: true });
   });
 
@@ -838,9 +967,9 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     if (first === 'Factory') {
       clock += minutes(2);
       expect(await factory()).toMatchObject({ ...deploying, stale: false });
-      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
     } else {
-      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
       expect(await factory()).toMatchObject(deploying);
     }
     // A later rebuild, after Chat read cleanly, must not return to the older merge.
@@ -850,9 +979,9 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
 
   it.each([
     ['on a cold start, without Chat', [78, 77]],
-    ['that only Chat reaches, beyond the five the Factory reads', [90, 89, 88, 87, 86, 78, 77]],
+    ['beyond five linked pull requests', [90, 89, 88, 87, 86, 78, 77]],
   ] as const)('keeps the newer merge of a closed issue with an older task merge %s', async (_, linked) => {
-    const { world, reader, chat, factory } = sharedWorld('completed', 'success');
+    const { world, reader, factory } = sharedWorld('completed', 'success');
     world.issue = { state: 'closed' };
     world.tasks = [task({ state: 'Done', activity: 'Done', pullRequest: { number: 77, url: pullUrl, state: 'merged' } })];
     const readPull = reader.readPullRequest!;
@@ -864,10 +993,6 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
         : { ...first, number, state: 'open', mergeSha: null };
     };
     const deploying = { headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: false };
-    if (linked.length > 5) {
-      expect(await factory()).toMatchObject({ headline: 'Merged and live — PR #77' });
-      await chat();
-    }
     expect(await factory()).toMatchObject(deploying);
 
     clock += minutes(2);

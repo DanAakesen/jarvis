@@ -7,15 +7,16 @@ import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import type { IssueTimelineEntry } from '../github/issues.js';
 import {
-  awaitsDanTest, createFactoryBoard, refsIssueNumbers, type FactoryBoardPullRequestSource, type FactoryBoardReader,
-  type WorkPullRequest, type PullNaming,
+  awaitsDanTest, createFactoryBoard, linkedIssueNumbers, refsIssueNumbers, type FactoryBoardPullRequestSource,
+  type FactoryBoardReader, type WorkPullRequest, type PullNaming,
 } from './board.js';
+import { approvedWork, linkedPullLimit, type NamingPull } from './approved-work.js';
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs, withoutTestMarkers,
-  type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewBuild, type OverviewInput,
-  type RefsDisplay, type RefsPull,
+  approvedCards, buildFactoryOverview, deliveredMerge, isRecentlyClosed, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs,
+  withoutTestMarkers, type ApprovedWork, type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence,
+  type OverviewBuild, type OverviewInput, type RefsDisplay, type RefsPull,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseCapture } from './release-capture.js';
@@ -113,6 +114,19 @@ export const unreadBasis: TestBasis = {
 /** How a pull request names an issue, which can be edited even after the merge. */
 const namesOf = (pull: PullNaming | undefined, issue: number): string =>
   `${pull?.linkedIssues.includes(issue) ?? false} ${pull?.refsIssues?.includes(issue) ?? false}`;
+
+type ApprovalCandidate = NamingPull & Pick<RefsPull, 'url' | 'draft' | 'checks'> & {
+  readonly mergeSha: string | null;
+  readonly closes: boolean;
+};
+
+/** The open pull requests of the board list that name an issue, and whether each would close it. */
+function openNaming(open: readonly FactoryBoardPullRequestSource[], repository: string, issue: number) {
+  return open.flatMap((pull) => {
+    const closes = linkedIssueNumbers(pull.body ?? '', repository).has(issue);
+    return closes || refsIssueNumbers(`${pull.title ?? ''}\n${pull.body ?? ''}`, repository).has(issue) ? [{ pull, closes }] : [];
+  });
+}
 
 interface Built {
   readonly overview: FactoryOverview;
@@ -383,7 +397,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     }
     const linked = token === null ? []
       : await attempt(linkedPulls ? linkedPulls() : reader.issuePullRequests(project.repo, token, issue)) ?? [];
-    const newest = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, 5);
+    const newest = linked.filter((number) => number !== hint).sort((left, right) => right - left).slice(0, linkedPullLimit);
     // A merge counted so far is read again too, in case it no longer names the issue.
     const counted = afresh ? confirmedMerges(project, issue, task).map((pull) => pull.number) : [];
     const candidates = token === null ? []
@@ -405,6 +419,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
     tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number, generation: number,
     linkedPulls: (issue: number) => (() => Promise<readonly number[]>) | undefined, noteDue: ReadonlySet<number>,
+    waiting: ReadonlyMap<number, string>,
   ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlyMap<number, WorkPullRequest>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
@@ -414,7 +429,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       ...records.pullRequests.filter((pull) => pull.state === 'merged').map((pull) => pull.number),
       ...records.releases.map((release) => release.sha),
     ].join();
-    const markerOf = (card: BoardCard) => card.issue.state === 'open' ? `${card.issue.updatedAt}|${merges}` : '';
+    const markerOf = (card: BoardCard) => (card.issue.state === 'open' ? `${card.issue.updatedAt}|${merges}` : '') +
+      (waiting.get(card.issue.number) ? `|${waiting.get(card.issue.number)}` : '');
     const readAt = (card: BoardCard) => state.evidence.get(keyOf(card))?.entry.readAt ?? 0;
     const taskOf = (card: BoardCard) => card.task ? tasks.get(card.task.id) : undefined;
     // Chat/Voice has failed to read the issue in full since this answer was read, so it may lack a newer merge and is not final.
@@ -736,6 +752,62 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     return { refs, unread };
   }
 
+  /**
+   * What each approval is judged by (`approvedWork`), from the merges its evidence read found and the open pull requests of the
+   * board list, so no further pull request is read for it. An open issue with a closing pull request is not read and needs none.
+   */
+  async function readApprovedWork(
+    state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
+    open: readonly FactoryBoardPullRequestSource[], records: ReleaseViewRecords, evidence: ReadonlyMap<number, IssueEvidence>,
+  ): Promise<Map<number, ApprovedWork>> {
+    const found = new Map<number, ApprovedWork>();
+    const budget = { reads: 0 };
+    for (const { issue, pr } of cards) {
+      const cached = state.evidence.get(`${issue.number}:${issue.closedAt}`);
+      const entry = evidence.get(issue.number);
+      if (!cached || !entry) {
+        if (issue.state === 'closed' || !pr) found.set(issue.number, { delivery: null, outside: null, unknown: true });
+        continue;
+      }
+      const merged = [...cached.weighed.values(), ...cached.referring.filter((pull) => pull.state === 'merged')];
+      const candidates: ApprovalCandidate[] = [
+        ...merged.map((pull) => ({
+          number: pull.number, url: pull.url, state: pull.state, draft: pull.draft, openedAt: pull.openedAt,
+          mergedAt: pull.mergedAt, baseBranch: pull.baseBranch, mergeSha: pull.mergeSha, closes: cached.weighed.has(pull.number),
+          checks: pull.checksObserved ? checkStates[pull.checks] : 'none' as const,
+        })),
+        ...openNaming(open, project.repo, issue.number).filter(({ pull }) => !merged.some((other) => other.number === pull.number))
+          .map(({ pull, closes }) => {
+            const checks = records.pullRequests.find((record) => record.number === pull.number)?.checks;
+            return {
+              number: pull.number, url: pull.url, state: 'open' as const, draft: pull.draft, openedAt: pull.openedAt,
+              mergeSha: null, closes, checks: checks ? checkStates[checks] : 'none' as const,
+            };
+          }),
+      ];
+      const { delivery, outside, unknown } = await approvedWork({
+        pulls: candidates,
+        closedAt: issue.state === 'closed' ? Date.parse(issue.closedAt ?? '') : null,
+        defaultBranch: project.default_branch,
+        closes: (pull) => pull.closes,
+        changesCode: async (pull) => {
+          const only = await documentation(state, project, token, pull.number, pull.state === 'merged', budget);
+          return only === undefined ? null : !only;
+        },
+      });
+      found.set(issue.number, {
+        delivery: delivery ? {
+          number: delivery.number, url: delivery.url, mergeSha: delivery.mergeSha, checks: delivery.checks,
+          ...(delivery.mergedAt ? { mergedAt: delivery.mergedAt } : {}),
+          ...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
+        } : null,
+        outside: outside ? { number: outside.number, url: outside.url, draft: outside.draft, checks: outside.checks } : null,
+        unknown: unknown || entry.failed,
+      });
+    }
+    return found;
+  }
+
   async function build(project: Project, reason: Reason, news: { told: boolean }): Promise<Built> {
     const state = stateOf(project.id);
     const generation = state.generation;
@@ -756,9 +828,14 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
       const opened = new Map(source.issues.flatMap((issue) => issue.openedAt ? [[issue.number, issue.openedAt] as const] : []));
+      const closedAs = new Map(source.issues.flatMap((issue) =>
+        issue.stateReason === undefined ? [] : [[issue.number, issue.stateReason] as const]));
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
       const verdicts = await readVerdicts(project);
+      // An approval's evidence is read again when a pull request naming the issue leaves or joins the open list.
+      const waiting = new Map(approvedCards(cards, verdicts).map((card) =>
+        [card.issue.number, openNaming(source.pullRequests, project.repo, card.issue.number).map(({ pull }) => pull.number).join()]));
       // One reading of a test issue's timeline serves both its note and the search for its delivery.
       const timelines = new Map<number, Promise<readonly IssueTimelineEntry[]>>();
       const timelineOf = deps.timeline && ((issue: number) => {
@@ -778,6 +855,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
           reason === 'reconcile', now, generation, linkedPulls,
           new Set(timelineOf ? testing.filter((card) => noteDue(state, card, reason === 'reconcile')).map((card) => card.issue.number) : []),
+          waiting,
         ),
         refreshNotes(state, project, testing, reason === 'reconcile', generation, timelineOf),
       ]);
@@ -786,9 +864,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
         return found?.length ? [[card.issue.number, found] as const] : [];
       }));
-      const { refs, unread: unclassified } = await readRefs(state, project, token, cards, source.pullRequests, referring, records);
+      // Where pull request files cannot be read, approvals are told like any other work.
+      const approvals = deps.reader.readPullFiles ? approvedCards(cards, setAside ? verdicts : null) : [];
+      const { refs, unread: unclassified } = await readRefs(state, project, token,
+        cards.filter((card) => !approvals.includes(card)), source.pullRequests, referring, records);
+      // A closed issue that has left the Done window is not shown, so its evidence is not read and cannot be missing.
+      const approved = await readApprovedWork(state, project, token,
+        approvals.filter((card) => card.issue.state !== 'closed' || isRecentlyClosed(card, now)),
+        source.pullRequests, records, evidence);
       const display: DisplayEvidence = {
-        notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs,
+        notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs, approved,
         unread: new Set(timelineOf ? testing.flatMap(({ issue }) => state.notes.has(issue.number) ? [] : [issue.number]) : []),
       };
       const previous = state.snapshot;
@@ -800,7 +885,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       let unrefreshed: ReadonlySet<string> = new Set();
       const assemble = () => {
         const input: OverviewInput = {
-          board, milestones, opened, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
+          board, milestones, opened, closedAs, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
           deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
           reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift), verdicts: setAside ? verdicts : null, display,
         };
@@ -855,12 +940,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       }));
       if (reason === 'reconcile') state.reconciledAt = now;
       const observedAt = deps.now();
-      // What the release history needs to trust: the groups do not depend on test notes or pull request descriptions.
-      const complete = !evidenceIncomplete && !lookupsIncomplete && verdicts !== null && setAside;
+      // What the release history needs to trust: the groups do not depend on test notes or pull request descriptions. An
+      // approval's do depend on which pull requests change code.
+      const unsettled = [...approved.values()].some((work) => work.unknown);
+      const complete = !evidenceIncomplete && !lookupsIncomplete && verdicts !== null && setAside && !unsettled;
       state.snapshot = {
         overview, detailed, byDevice, basis, members: built.members, observedAt, complete,
         input, weighed, builtAt: observedAt, generation, changes,
-        incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || unclassified.size > 0 || verdicts === null || !setAside,
+        incomplete: evidenceIncomplete || lookupsIncomplete || notesIncomplete || unclassified.size > 0 || unsettled ||
+          verdicts === null || !setAside,
         boardSignature: signature,
       };
       state.failing = false;
