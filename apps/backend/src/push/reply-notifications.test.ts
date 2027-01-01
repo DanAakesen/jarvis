@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { connect, createServer, type IncomingHttpHeaders } from 'node:http2';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import type {
   ClaimedApprovalNotificationDelivery,
@@ -8,7 +10,11 @@ import type {
   ReplyNotificationStore,
 } from '../database/reply-notification-store.js';
 import type { ApprovalNotificationSender } from './approval-notifications.js';
-import { approvalNotificationPayload, createApprovalNotificationDispatcher } from './approval-notifications.js';
+import {
+  approvalNotificationPayload,
+  createApprovalNotificationDispatcher,
+  createApprovalNotificationSender,
+} from './approval-notifications.js';
 import {
   createReplyNotificationWorker,
   replyNotificationMaxAttempts,
@@ -327,10 +333,62 @@ describe('reply notification contract', () => {
     expect(payload).toEqual({
       kind: 'reply', proactive: true, sessionID: '41', messageID: messageId,
       aps: {
-        'thread-id': 'jarvis.proactive', category: 'jarvis.reply', sound: 'default',
+        'thread-id': 'jarvis.proactive', category: 'jarvis.reply', sound: 'default', 'content-available': 1,
         alert: { title: 'Morning check-in', body: proactiveText },
       },
     });
+  });
+
+  it('hands APNs one alert with a background wake and no badge, for older and current registrations', async () => {
+    const requests: { headers: IncomingHttpHeaders; body: Buffer }[] = [];
+    const server = createServer();
+    server.on('stream', (stream, headers) => {
+      const chunks: Buffer[] = [];
+      stream.on('data', (chunk: Buffer) => { chunks.push(chunk); });
+      stream.on('end', () => {
+        requests.push({ headers, body: Buffer.concat(chunks) });
+        stream.respond({ ':status': 200 });
+        stream.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const now = Date.parse('2026-11-20T04:00:00.000Z');
+      const signingKey = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+        .privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+      const sender = await createApprovalNotificationSender(
+        { teamId: 'TEAM', keyId: 'KEY', environment: 'sandbox', signingKey },
+        () => now,
+        () => connect(`http://127.0.0.1:${(server.address() as AddressInfo).port}`),
+      );
+      const proactiveText = 'alpha beta gamma '.repeat(400);
+      const capable = { reminderActions: true, interactive: true };
+      const store = new DurableReplyStoreFixture([
+        delivery({ notificationId: 'older-short' }),
+        delivery({ notificationId: 'current-short', ...capable }),
+        delivery({ notificationId: 'older-full', proactiveText }),
+        delivery({ notificationId: 'current-full', proactiveText, questionId: randomUUID(), ...capable }),
+      ]);
+
+      await createReplyNotificationWorker(randomUUID(), { store, sender }, logger(), { now: () => now }).runOnce();
+
+      expect(store.deliveries.map((row) => row.state)).toEqual(Array(4).fill('accepted'));
+      expect(requests.map(({ headers }) => headers['apns-collapse-id']))
+        .toEqual(['older-short', 'current-short', 'older-full', 'current-full']);
+      for (const { headers, body } of requests) {
+        expect(headers).toMatchObject({ 'apns-push-type': 'alert', 'apns-priority': '10' });
+        expect(body.length).toBeLessThanOrEqual(4096);
+        const payload = JSON.parse(body.toString('utf8'));
+        expect(payload).toMatchObject({ kind: 'reply', sessionID: '41', messageID: '42' });
+        expect(payload.aps['content-available']).toBe(1);
+        expect(payload.aps).toHaveProperty('alert.body');
+        expect(payload.aps).not.toHaveProperty('badge');
+      }
+      // The long cases really are at the size edge, so the flag is counted inside the limit.
+      expect(Math.min(requests[2]!.body.length, requests[3]!.body.length)).toBeGreaterThan(4070);
+    } finally {
+      server.close();
+    }
   });
 
   it('sends a proactive message as plain text while the stored Chat text keeps its Markdown', () => {
