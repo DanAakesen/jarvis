@@ -20,9 +20,9 @@ function app(labels: string[]) {
 }
 
 describe('Work status of an open issue with no task and no pull request', () => {
-  it.each(['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'])('is in progress when only %s claims it', async (worker) => {
+  it.each(['Jarvis', 'Copilot', 'CopilotLocal', 'Codex', 'Dan'])('is waiting, not in progress, when only %s claims it', async (worker) => {
     expect(await getWorkStatus(app([worker]), { issueNumber: 42 })).toMatchObject({
-      verdict: 'in_progress', partial: false, issue: { number: 42, state: 'open', labels: [worker] },
+      verdict: 'waiting', partial: false, issue: { number: 42, state: 'open', labels: [worker] },
     });
   });
 

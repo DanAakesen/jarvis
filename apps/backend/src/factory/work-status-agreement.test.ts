@@ -93,12 +93,12 @@ const scenarios: Scenario[] = [
     en: 'Deployment of the merged change: 1 verified.', da: 'Udrulning af den mergede ændring: 1 bekræftet.',
   },
   {
-    name: 'merged minutes ago with no deployment started yet', mergedAgo: 10, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0,
-    verdict: 'in_progress', records: () => empty,
+    name: 'merged minutes ago with no deployment started yet', mergedAgo: 10, actions: 'none', rollout: 'pending', tone: 'queued', lookups: 0,
+    verdict: 'waiting', records: () => empty,
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
   {
-    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'working', lookups: 0, verdict: 'in_progress',
+    name: 'deploying right now', mergedAgo: 4, actions: 'none', rollout: 'pending', tone: 'queued', lookups: 0, verdict: 'waiting',
     records: (mergedAt) => ({ ...empty, workflowRuns: [run('in_progress', null, mergedAt)] }),
     en: 'Deployment of the merged change: 1 pending.', da: 'Udrulning af den mergede ændring: 1 afventer.',
   },
@@ -302,15 +302,16 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       item: await overviewItem(records, merged, 'none'),
     });
 
-    it('is working while production deploys, then delivered once production accepts it, the same in Chat, Voice and the dashboard', async () => {
+    it('is grey while production deploys, then delivered once production accepts it, the same in Chat, Voice and the dashboard', async () => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
 
       const rolling = await readAll(deploying, mergedAt, health);
-      expect(rolling.status).toMatchObject({ verdict: 'in_progress', partial: false });
-      expect(rolling.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+      expect(rolling.status).toMatchObject({ verdict: 'waiting', partial: false });
+      expect(rolling.item).toMatchObject({ tone: 'queued', rollout: { status: 'pending' } });
+      // Waiting for a release is not trouble.
       expect(health.peekWork()?.status).toBe('ok');
-      for (const [language, words] of [['en', 'Status for Jarvis: in progress.'], ['da', 'Status for Jarvis: i gang.']] as const) {
+      for (const [language, words] of [['en', 'Status for Jarvis: waiting.'], ['da', 'Status for Jarvis: venter.']] as const) {
         const told = workStatusReadout(rolling.status, {}, language) as string;
         expect(told).toContain(words);
         expect(told).not.toMatch(/needs attention|kræver opmærksomhed|delivered|leveret/u);
@@ -360,8 +361,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
       const health = new SystemHealthDiagnostics(() => now);
       const justUnder = now - rolloutStuckMs + minutes(1);
       const underBound = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(justUnder), justUnder, health);
-      expect(underBound.status).toMatchObject({ verdict: 'in_progress', partial: false });
-      expect(underBound.item).toMatchObject({ tone: 'working', rollout: { status: 'pending' } });
+      expect(underBound.status).toMatchObject({ verdict: 'waiting', partial: false });
+      expect(underBound.item).toMatchObject({ tone: 'queued', rollout: { status: 'pending' } });
 
       const stuckAt = now - rolloutStuckMs - minutes(1);
       const stuck = await readAll(scenarios.find((scenario) => scenario.name === 'deploying right now')!.records(stuckAt), stuckAt, health);
@@ -560,9 +561,9 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         name: 'a merge into a round branch on an issue its worker still holds',
         world: { issue: { state: 'open' }, base: 'round/windows-1' },
         records: empty,
-        verdict: 'in_progress', tone: 'working', health: 'ok', headline: 'Working on it', column: 'in_progress',
-        en: ['Status for Jarvis: in progress.', 'Pull request #77 merged into another branch, so it is not delivered.'],
-        da: ['Status for Jarvis: i gang.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Claimed — no active work', column: 'in_progress',
+        en: ['Status for Jarvis: waiting.', 'Pull request #77 merged into another branch, so it is not delivered.'],
+        da: ['Status for Jarvis: venter.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
       },
       {
         name: 'a merge into a round branch on a closed issue',
@@ -794,7 +795,7 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     expect(await factory()).toMatchObject({ ...unconfirmed, stale: true });
 
     readable = true;
-    expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+    expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
     expect(await factory()).toMatchObject({ headline: 'Merged — deploying to production', rollout: { status: 'pending' }, stale: true });
   });
 
@@ -838,9 +839,9 @@ describe('Chat, Voice and the Factory overview agree on a test through a GitHub 
     if (first === 'Factory') {
       clock += minutes(2);
       expect(await factory()).toMatchObject({ ...deploying, stale: false });
-      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
     } else {
-      expect(await chat()).toMatchObject({ verdict: 'in_progress', partial: false });
+      expect(await chat()).toMatchObject({ verdict: 'waiting', partial: false });
       expect(await factory()).toMatchObject(deploying);
     }
     // A later rebuild, after Chat read cleanly, must not return to the older merge.

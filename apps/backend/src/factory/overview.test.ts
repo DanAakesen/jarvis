@@ -183,7 +183,23 @@ describe('Factory overview tones and Dan actions', () => {
       ['Cancelled', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'NeedsAttention', 'Running', 'Cancelled']);
   });
 
-  it('keeps a draft link without counting it as work unless a claim or a live task is behind it', () => {
+  it('counts an issue as working only while its agent turn is executing', () => {
+    const { overview } = overviewOf({
+      issues: [issue(1), issue(2), issue(3), issue(4, { labels: ['CopilotLocal'] })],
+      tasks: [
+        task({ id: '1', issueNumber: 1, activity: 'Editing' }),
+        task({ id: '2', issueNumber: 2, activity: 'Finishing delivery' }),
+        task({ id: '3', issueNumber: 3, activity: 'Editing', latestSessionEndReason: 'done' }),
+      ],
+    });
+    expect([1, 2, 3, 4].map((number) => [itemFor(overview, number).tone, itemFor(overview, number).headline])).toEqual([
+      ['working', 'Editing'], ['queued', 'Finishing delivery'], ['queued', 'Claimed — no active work'],
+      ['queued', 'Claimed — no active work'],
+    ]);
+    expect(overview.counts).toMatchObject({ working: 1, queued: 3 });
+  });
+
+  it('keeps a draft link without counting it as work unless a live task is behind it', () => {
     const draft = (number: number, ...issues: number[]) => ({
       number, body: issues.map((issueNumber) => `Closes #${issueNumber}`).join('\n'), url: `https://github.com/acme/app/pull/${number}`,
       draft: true,
@@ -201,13 +217,14 @@ describe('Factory overview tones and Dan actions', () => {
     expect(column('backlog')).toEqual([2294, 2424, 2523]);
     expect(column('in_progress')).toEqual([10, 11]);
     expect(column('ready')).toEqual([]);
-    expect(overview.counts).toMatchObject({ needsDan: 0, working: 2, queued: 3 });
+    expect(overview.counts).toMatchObject({ needsDan: 0, working: 1, queued: 4 });
     for (const number of [2294, 2424, 2523]) {
       expect(itemFor(overview, number)).toMatchObject({
         tone: 'queued', headline: 'Draft pull request #2501 — no active work', action: null, pr: { number: 2501, draft: true },
       });
     }
-    for (const number of [10, 11]) expect(itemFor(overview, number)).toMatchObject({ tone: 'working' });
+    expect(itemFor(overview, 10)).toMatchObject({ tone: 'queued', headline: 'Draft pull request #60 — no active work' });
+    expect(itemFor(overview, 11)).toMatchObject({ tone: 'working' });
   });
 
   it('orders by tone, then explicit priority, and reads area and phase from labels, the round branch or the title', () => {
@@ -342,7 +359,7 @@ describe('Factory overview tests that wait for Dan', () => {
     });
 
     expect(isFactoryOverview(overview)).toBe(true);
-    expect(overview.counts).toMatchObject({ needsDan: 2, awaitingTest: 1, working: 1, queued: 2 });
+    expect(overview.counts).toMatchObject({ needsDan: 2, awaitingTest: 1, working: 0, queued: 3 });
     expect(overview.items.slice(0, 2).map((item) => item.issue.number)).toEqual([2, 5]);
     expect(itemFor(overview, 1)).toMatchObject({
       tone: 'queued', headline: 'The deployment of the merged work failed', action: null, rollout: { status: 'failed' },
@@ -375,10 +392,10 @@ describe('Factory overview tests that wait for Dan', () => {
 
     expect(issuesNeedingEvidence(board, new Map(), now).map((card) => card.issue.number).sort()).toEqual([2, 3, 5]);
     expect([1, 2, 3, 4, 5].map((number) => itemFor(overview, number).tone))
-      .toEqual(['needs_dan', 'working', 'needs_dan', 'needs_dan', 'queued']);
+      .toEqual(['needs_dan', 'queued', 'needs_dan', 'needs_dan', 'queued']);
     expect(itemFor(overview, 2).headline).toBe('Merged — deploying to production');
     expect(itemFor(overview, 5).headline).toBe('Blocked by #3');
-    expect(overview.counts).toMatchObject({ needsDan: 3, awaitingTest: 3, working: 1, queued: 1 });
+    expect(overview.counts).toMatchObject({ needsDan: 3, awaitingTest: 3, working: 0, queued: 2 });
   });
 });
 
@@ -401,11 +418,11 @@ describe('Factory overview delivery', () => {
     deployments: [{ id: 'd1', releaseId: 'r1', environment: 'production', status: 'success', at: at(-minutes(1)) }],
   };
 
-  it('stays yellow while the deployment runs after the worker has exited, then turns green once production confirms', () => {
+  it('waits in grey while the deployment runs after the worker has exited, then turns green once production confirms', () => {
     const evidence = new Map([[20, mergedEvidence()]]);
     const pending = overviewOf({ issues: [closed], evidence, records: deploying }).overview;
     expect(itemFor(pending, 20)).toMatchObject({
-      tone: 'working', headline: 'Merged — deploying to production',
+      tone: 'queued', headline: 'Merged — deploying to production',
       rollout: { status: 'pending', basis: 'exact' },
     });
     expect(itemFor(pending, 20).steps.map((step) => step.state)).toEqual([
@@ -448,7 +465,7 @@ describe('Factory overview delivery', () => {
     }]);
 
     const rolling = overviewOf({ issues: [open], tasks: [merged], evidence, records: deploying }).overview;
-    expect(itemFor(rolling, 22)).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production' });
+    expect(itemFor(rolling, 22)).toMatchObject({ tone: 'queued', headline: 'Merged — deploying to production' });
 
     const unread = overviewOf({ issues: [open], tasks: [merged], records: live }).overview;
     expect(itemFor(unread, 22).tone).not.toBe('done');

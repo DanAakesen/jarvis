@@ -23,6 +23,7 @@ export const overviewDoneWindowMs = 48 * 60 * 60 * 1000;
 export const overviewStaleAfterMs = 30 * 60 * 1000;
 export const overviewMaxItems = 150;
 
+const claimedIdleHeadline = 'Claimed — no active work';
 const stepIds: readonly FactoryOverviewStepId[] = ['queued', 'coding', 'pull_request', 'checks', 'review', 'merged', 'released'];
 const toneRank: Record<FactoryOverviewTone, number> = { needs_dan: 0, working: 1, queued: 2, done: 3 };
 const priorityRank = { high: 0, normal: 1, low: 3 } as const;
@@ -72,7 +73,10 @@ export interface OverviewInput {
   readonly extraDrift?: readonly FactoryOverviewDrift[];
   /** Saved test verdicts, without what Dan wrote; null when they could not be read, so no test can be versioned. */
   readonly verdicts?: ReadonlyMap<number, CurrentVerdict> | null;
-  /** What only the detailed overview (`verdicts=1`) shows. It never changes a tone, completion, drift or a held test. */
+  /**
+   * What the detailed overview (`verdicts=1`) adds. It never changes a tone, completion, drift or a held test; only an approved
+   * issue's status is also read from `refs` in the other views.
+   */
   readonly display?: DisplayEvidence;
 }
 
@@ -347,7 +351,7 @@ function deriveClosed(
       };
     case 'pending':
       return {
-        tone: 'working', headline: 'Merged — deploying to production', action: null,
+        tone: 'queued', headline: 'Merged — deploying to production', action: null,
         steps: stepsAt(6, 'current', rollout.detail), ...found,
       };
     default:
@@ -383,6 +387,8 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
     return { tone: 'queued', headline: stop, action: null, steps: stepsAt(stoppedAt, 'current', stop), ...base };
   }
   const active = activelyWorked(card.task);
+  // Yellow is only an agent executing now; everything that waits is grey and says for what.
+  const tone: FactoryOverviewTone = active ? 'working' : 'queued';
   const blocked = blockedReason(card.issue);
   // A technical block is grey with its reason, unless a Factory agent is working on it now.
   if (blocked && !active) {
@@ -391,25 +397,25 @@ function deriveOpen(card: BoardCard, column: string, task: TaskRecord | undefine
   }
   if (pr) {
     if (pr.draft) {
-      // A draft link is not work by itself: the board's column says whether someone is on it.
-      if (!paused && column === 'in_progress') {
-        return { tone: 'working', headline: `Draft pull request #${pr.number}`, action: null, steps: stepsAt(1, 'current', `Draft PR #${pr.number}`), ...base };
-      }
-      const headline = paused ? 'Paused' : `Draft pull request #${pr.number} — no active work`;
-      return { tone: 'queued', headline, action: null, steps: stepsAt(1, 'current', headline), ...base };
+      const headline = active ? `Draft pull request #${pr.number}`
+        : paused ? 'Paused' : `Draft pull request #${pr.number} — no active work`;
+      return { tone, headline, action: null, steps: stepsAt(1, 'current', active ? `Draft PR #${pr.number}` : headline), ...base };
     }
     if (pr.checks === 'passing') {
-      return { tone: 'working', headline: `Checks passed — PR #${pr.number} is waiting to merge`, action: null, steps: stepsAt(4, 'current', 'Waiting for review or merge'), ...base };
+      return { tone, headline: `Checks passed — PR #${pr.number} is waiting to merge`, action: null, steps: stepsAt(4, 'current', 'Waiting for review or merge'), ...base };
     }
     const attempts = card.task?.attemptCount ?? 0;
     const detail = pr.checks !== 'failing' ? 'Running'
       : active && attempts > 1 ? `Failing — the agent is retrying (attempt ${attempts})` : 'Failing';
-    return { tone: 'working', headline: pr.checks === 'failing' ? `Checks failing on PR #${pr.number}` : `Checks running on PR #${pr.number}`, action: null, steps: stepsAt(3, 'current', detail), ...base };
+    return { tone, headline: pr.checks === 'failing' ? `Checks failing on PR #${pr.number}` : `Checks running on PR #${pr.number}`, action: null, steps: stepsAt(3, 'current', detail), ...base };
   }
   if (paused) return { tone: 'queued', headline: 'Paused', action: null, steps: stepsAt(0, 'current', 'Paused'), ...base };
   if (claimed) {
-    const activity = card.task?.activity ?? 'Working on it';
-    return { tone: 'working', headline: truncate(activity), action: null, steps: stepsAt(1, 'current', activity), ...base };
+    const ready = card.task?.state === 'Ready';
+    const headline = truncate(active ? card.task?.activity ?? 'Working on it'
+      : ready ? 'Waiting for an agent'
+        : card.task?.activity === 'Finishing delivery' ? 'Finishing delivery' : claimedIdleHeadline);
+    return { tone, headline, action: null, steps: stepsAt(ready ? 0 : 1, 'current', headline), ...base };
   }
   const headline = card.issue.labels.includes('deferred') ? 'Deferred' : 'Ready to start';
   return { tone: 'queued', headline, action: null, steps: stepsAt(0, 'current', headline), ...base };
@@ -431,7 +437,7 @@ function deriveOpenWithEvidence(
   // The merge's open questions are still asked when its reading is set aside.
   const lookups = { lookup: merge?.lookup ?? null, needOf: merge?.needOf ?? null };
   const verdict = verdictOf(card, input.verdicts);
-  if (verdict && !decisionOf(card)) return deriveHandled(card, column, task, verdict, shipped, lookups);
+  if (verdict && !decisionOf(card)) return deriveHandled(card, column, task, verdict, shipped, lookups, evidence, input);
   if (!awaitsDanTest(card.issue)) return shipped ?? { ...deriveOpen(card, column, task), ...lookups };
   if (shipped && isUndeployed(shipped.rollout)) return shipped;
   const test: Derived = shipped ?? {
@@ -443,13 +449,33 @@ function deriveOpenWithEvidence(
   return { ...test, tone: 'queued', headline: parked, action: null, steps };
 }
 
-/** Steps and tone of an approved issue that is still open: it waits to merge, deploy or be closed, never reads as done. */
+/** A verified server deployment never shows that an app he tested was shipped. */
+function approvedRollout(card: BoardCard, rollout: FactoryOverviewRollout | null): FactoryOverviewRollout | null {
+  if (rollout?.status !== 'verified') return rollout;
+  const devices = testDeviceKeysOf(card.issue.labels, areaOf(card)?.name);
+  return devices.every((device) => device === 'backend') ? rollout
+    : { ...rollout, status: 'unknown', detail: 'The server is deployed; delivery of the app is not confirmed' };
+}
+
+function refsRollout(merged: NonNullable<RefsDisplay['merged']>, input: OverviewInput) {
+  const { mergeSha, mergedAt, baseBranch, number } = merged;
+  const commit = mergeSha.toLowerCase();
+  const { needsActionsLookup, needsDeployNeed, ...rollout } = resolveRollout({
+    mergeSha, mergedAt, now: input.evaluatedAt ?? input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
+    ...(input.actions.has(commit) ? { actionsRun: input.actions.get(commit)! } : {}),
+    ...(input.deployNeeds.has(commit) ? { deployNeed: input.deployNeeds.get(commit)! } : {}),
+  });
+  return {
+    rollout, lookup: needsActionsLookup ? commit : null, needOf: needsDeployNeed ? { sha: commit, number } : null,
+  };
+}
+
+/** Steps and tone of an approved issue that is still open: it waits to merge, deploy or be closed, never reads as done or worked. */
 function approvedState(mergePending: boolean, rollout: FactoryOverviewRollout | null) {
   const headline = approvedHeadline(mergePending, rollout);
-  const tone: FactoryOverviewTone = !mergePending && rollout?.status === 'failed' ? 'queued' : 'working';
   const steps = mergePending || !rollout ? stepsAt(4, 'current', headline)
     : stepsAt(6, rollout.status === 'unknown' ? 'unknown' : 'current', headline);
-  return { tone, headline, steps };
+  return { tone: 'queued' as const, headline, steps };
 }
 
 /**
@@ -458,12 +484,26 @@ function approvedState(mergePending: boolean, rollout: FactoryOverviewRollout | 
  */
 function deriveHandled(
   card: BoardCard, column: string, task: TaskRecord | undefined, verdict: FactoryTestVerdict, shipped: Derived | null,
-  lookups: Pick<Derived, 'lookup' | 'needOf'>,
+  lookups: Pick<Derived, 'lookup' | 'needOf'>, evidence: IssueEvidence | undefined, input: OverviewInput,
 ): Derived {
-  const rework = activelyWorked(card.task) || (verdict === 'failed' && card.issue.labels.includes('CopilotLocal'));
+  // A claimed rework with its own pull request shows where that stands.
+  const rework = activelyWorked(card.task) ||
+    (verdict === 'failed' && card.pr !== null && card.issue.labels.includes('CopilotLocal'));
   if (rework) return { ...deriveOpen(card, column, task), ...lookups };
-  const rollout = shipped?.rollout ?? null;
-  if (verdict === 'approved') return { ...approvedState(card.pr !== null, rollout), action: null, rollout, ...lookups };
+  let rollout = shipped?.rollout ?? null;
+  if (verdict === 'approved') {
+    // Most work is only linked by `Refs`; both views read it here, so they never disagree.
+    const refs = !card.pr && !evidence?.pull ? input.display?.refs.get(card.issue.number) : undefined;
+    const pending = Boolean(refs?.open && (!refs.merged || refs.open.number > refs.merged.number));
+    let found = lookups;
+    if (!pending && refs?.merged) {
+      const { rollout: read, ...asked } = refsRollout(refs.merged, input);
+      rollout = read;
+      found = asked;
+    }
+    const proven = approvedRollout(card, rollout);
+    return { ...approvedState(pending || card.pr !== null, proven), action: null, rollout: proven, ...found };
+  }
   return {
     tone: 'queued', headline: failedTestHeadline, action: null, rollout,
     steps: stepsAt(card.pr ? 3 : 0, 'current', failedTestHeadline), ...lookups,
@@ -680,8 +720,9 @@ function detailItem(
   const { number } = card.issue;
   const current = verdicts?.get(number);
   const verdict = verdictOf(card, verdicts);
-  const approved = verdict === 'approved' && card.issue.state === 'open' && !activelyWorked(card.task);
-  const coding = !base.awaitingTest && base.tone === 'working' && stageOf(base.steps) === 'coding';
+  // Work at the coding step, worked on or only claimed, is moved on to where its `Refs` pull request stands.
+  const coding = !base.awaitingTest && (base.tone === 'working' || base.headline === claimedIdleHeadline) &&
+    stageOf(base.steps) === 'coding';
   let item = base;
   let lookup: string | null = null;
   let needOf: DeployNeedLookup | null = null;
@@ -691,24 +732,15 @@ function detailItem(
     item = { ...item, pr: { number: pr, url, draft, checks } };
     // The clients draw a test's pipeline, and whether a merge is pending, from these steps.
     if (base.awaitingTest) item = { ...item, steps: testSteps(item.pr) };
-    else if (approved && item.tone === 'working') {
-      const state = approvedState(true, null);
-      item = { ...item, headline: state.headline, steps: state.steps };
-    } else if (coding && !draft) {
+    else if (coding && !draft) {
       const index = checks === 'passing' ? 4 : 3;
       item = { ...item, steps: stepsAt(index, 'current', checks === 'failing' ? 'Failing' : `PR #${pr}`) };
     }
   } else if (refs?.merged) {
-    const { mergeSha, mergedAt, baseBranch, number: pr, url, draft, checks } = refs.merged;
-    const commit = mergeSha.toLowerCase();
-    const { needsActionsLookup, needsDeployNeed, ...rollout } = resolveRollout({
-      mergeSha, mergedAt, now: input.evaluatedAt ?? input.now, records: input.records, baseBranch, defaultBranch: input.defaultBranch,
-      ...(input.actions.has(commit) ? { actionsRun: input.actions.get(commit)! } : {}),
-      ...(input.deployNeeds.has(commit) ? { deployNeed: input.deployNeeds.get(commit)! } : {}),
-    });
-    lookup = needsActionsLookup ? commit : null;
-    needOf = needsDeployNeed ? { sha: commit, number: pr } : null;
-    item = { ...item, pr: { number: pr, url, draft, checks }, rollout };
+    const { number: pr, url, draft, checks } = refs.merged;
+    const { rollout, ...asked } = refsRollout(refs.merged, input);
+    ({ lookup, needOf } = asked);
+    item = { ...item, pr: { number: pr, url, draft, checks }, rollout: verdict === 'approved' ? approvedRollout(card, rollout) : rollout };
     if (base.awaitingTest) {
       const live = rollout.status === 'verified' || rollout.status === 'not_required';
       item = {
@@ -716,9 +748,6 @@ function detailItem(
         steps: live ? deliveredSteps(rollout.detail)
           : stepsAt(6, rollout.status === 'unknown' ? 'unknown' : 'current', rollout.detail),
       };
-    } else if (approved && item.tone !== 'done') {
-      const state = approvedState(false, rollout);
-      item = { ...item, headline: state.headline, steps: state.steps };
     } else if (coding && rollout.status === 'pending') {
       item = { ...item, steps: stepsAt(6, 'current', rollout.detail) };
     }

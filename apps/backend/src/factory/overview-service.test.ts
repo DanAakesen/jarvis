@@ -596,7 +596,7 @@ describe('Factory overview service', () => {
     h.world.pulls.set(20, merged(77, 20));
     h.world.records = deploying;
     const pending = h.item(await h.service.get(project), 20);
-    expect(pending).toMatchObject({ tone: 'working', rollout: { status: 'pending' }, stale: false });
+    expect(pending).toMatchObject({ tone: 'queued', rollout: { status: 'pending' }, stale: false });
 
     h.advance(minutes(4));
     h.world.records = live;
@@ -717,7 +717,7 @@ describe('Factory overview service', () => {
     h.world.records = secondMergeDeploying;
     h.service.invalidate(project.id);
     const item = h.item(await h.service.get(project), 30);
-    expect(item).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production' });
+    expect(item).toMatchObject({ tone: 'queued', headline: 'Merged — deploying to production' });
     expect(item).not.toHaveProperty('awaitingTest');
     expect(h.readPullRequest.mock.calls.filter((call) => call[2] === 90)).toHaveLength(1);
   });
@@ -730,7 +730,7 @@ describe('Factory overview service', () => {
       headSha: laterSha, startedAt: new Date(start).toISOString(), completedAt: null,
     } as never;
     await h.service.reconcile();
-    expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'working' });
+    expect(h.item(await h.service.get(project), 30)).toMatchObject({ tone: 'queued', rollout: { status: 'pending' } });
     expect(h.announce).toHaveBeenCalledWith(project.id, true);
   });
 
@@ -748,7 +748,7 @@ describe('Factory overview service', () => {
     h.world.records = status === 'failed' ? deployFailed : deploying;
     if (failure === 'the timeline cannot be read') h.issuePullRequests.mockRejectedValueOnce(new Error('rate limited'));
     else h.issuePullRequests.mockResolvedValueOnce([90, 91]);
-    const expected = { tone: status === 'failed' ? 'queued' : 'working', rollout: { status } };
+    const expected = { tone: 'queued', rollout: { status } };
 
     const partial = await h.service.get(project);
     expect(h.item(partial, 30)).toMatchObject({ ...expected, stale: true });
@@ -772,7 +772,7 @@ describe('Factory overview service', () => {
     h.readPullRequest.mockRejectedValue(new Error('GitHub is down'));
     h.advance(minutes(16));
     const item = h.item(await h.service.get(project), 30);
-    expect(item).toMatchObject({ tone: 'working', headline: 'Merged — deploying to production', stale: true });
+    expect(item).toMatchObject({ tone: 'queued', headline: 'Merged — deploying to production', stale: true });
     expect(item).not.toHaveProperty('awaitingTest');
   });
 
@@ -783,7 +783,7 @@ describe('Factory overview service', () => {
     h.world.pulls.set(23, { ...merged(80, 23), mergedAt: new Date(start - minutes(5)).toISOString() });
     h.world.records = live;
     h.world.pullReadFails = true;
-    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'working', rollout: null, stale: true });
+    expect(h.item(await h.service.get(project), 23)).toMatchObject({ tone: 'queued', rollout: null, stale: true });
 
     h.world.pullReadFails = false;
     h.advance(seconds(61));

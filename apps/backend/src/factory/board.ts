@@ -86,11 +86,15 @@ export function blockedReason(issue: { readonly labels: readonly string[]; reado
 export function parkedReason(issue: { readonly labels: readonly string[]; readonly blockedBy: readonly number[] }): string | null {
   return hasLabel(issue.labels, 'deferred') ? 'Deferred' : blockedReason(issue);
 }
-/** A Factory agent is working now; only that outranks a technical block. */
+/**
+ * A Factory agent is executing now, the only thing counted as work: its task runs, its session is open and its turn has not
+ * finished. A claim, a pull request, its checks or a rollout is not. Only this outranks a technical block.
+ */
 export function activelyWorked(
-  task: { readonly state: string; readonly latestSessionEndReason?: string | null } | null | undefined,
+  task: { readonly state: string; readonly activity?: string | null; readonly latestSessionEndReason?: string | null }
+    | null | undefined,
 ): boolean {
-  return task?.state === 'Running' && task.latestSessionEndReason !== 'idle_expired';
+  return task?.state === 'Running' && !task.latestSessionEndReason && task.activity !== 'Finishing delivery';
 }
 const closedIssueWindowMs = 14 * 24 * 60 * 60 * 1000;
 type FactoryBoardStage = 'project' | 'token' | 'source' | 'task' | 'release' | 'response';

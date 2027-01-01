@@ -159,7 +159,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function factory(repository = github(), verdicts = createMemoryTestVerdictStore(() => Date.now())) {
+async function factory(
+  repository = github(), verdicts = createMemoryTestVerdictStore(() => Date.now()), tasks: readonly object[] = [],
+) {
   // No test may reach GitHub: the overview's own Deploy lookup is the one client not injected here.
   vi.stubGlobal('fetch', vi.fn(async () => {
     if (!repository.deploys.answered) throw new Error('no network in tests');
@@ -179,7 +181,7 @@ async function factory(repository = github(), verdicts = createMemoryTestVerdict
       return { objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Dan Aakesen' };
     },
     projectStore: { list: async () => [project] } as never,
-    taskStore: { list: async () => [] } as never,
+    taskStore: { list: async () => tasks } as never,
     releaseViewStore: { read: async () => repository.records } as never,
     githubAppTokenIssuer: { issueForRepositoryRead: async () => 'token', issueForActions: async () => 'token' } as never,
     githubIssueClient: repository.client,
@@ -451,7 +453,10 @@ describe('Factory test verdict', () => {
     expect(await item(2858)).toMatchObject({ tone: 'queued', headline: 'Failed your test', testVerdict: 'failed' });
     repository.issues.get(2858)!.labels.push('CopilotLocal');
     apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
-    expect(await item(2858)).toMatchObject({ tone: 'working', testVerdict: 'failed', testFeedback: { note } });
+    // A claim alone is not rework in progress.
+    expect(await item(2858)).toMatchObject({
+      tone: 'queued', headline: 'Failed your test', testVerdict: 'failed', testFeedback: { note },
+    });
 
     repository.issues.get(2858)!.labels = ['area:iphone', 'awaiting-test'];
     repository.issues.get(2858)!.updatedAt = Date.now() + 3_600_000;
@@ -470,16 +475,17 @@ describe('Factory test verdict', () => {
     const repository = github();
     repository.add(1, ['awaiting-test', 'CopilotLocal']);
     repository.openPulls.push({ number: 5, body: 'Fixes #1', url: 'https://github.com/dan/app/pull/5', draft: false });
-    repository.add(2, ['awaiting-test']);
+    repository.add(2, ['awaiting-test', 'area:backend']);
+    repository.add(3, ['awaiting-test', 'area:iphone', 'area:backend']);
     repository.mergedPulls.set(6, {
       number: 6, url: 'https://github.com/dan/app/pull/6', state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
-      mergedAt: new Date(Date.now() - 3_600_000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2],
+      mergedAt: new Date(Date.now() - 3_600_000).toISOString(), baseBranch: 'main', linkedIssues: [], refsIssues: [2, 3],
     });
     const at = new Date(Date.now() - 1_800_000).toISOString();
     repository.records.releases = [{ id: '1', version: '1', sha, status: 'released', createdAt: at, releasedAt: at }];
     repository.records.deployments = [{ id: '1', releaseId: '1', environment: 'production', status: 'success', at }];
     const { read, item, send } = await factory(repository);
-    for (const number of [1, 2]) {
+    for (const number of [1, 2, 3]) {
       const offered = await item(number);
       const response = await send(number, request(offered.test!.revision, { verdict: 'approved', reasons: [] }));
       expect(response.statusCode).toBe(200);
@@ -487,19 +493,26 @@ describe('Factory test verdict', () => {
     expect(repository.issues.get(1)!.labels).toEqual(['CopilotLocal', 'test-approved']);
     expect(repository.comments.get(1)!.at(-1)!.body).toContain('The issue stays open until delivery is confirmed.');
     const overview = await read();
-    const state = (number: number) => overview.items.find((entry) => entry.issue.number === number)!;
-    expect(state(1)).toMatchObject({ tone: 'working', headline: 'Approved, waiting to merge', testVerdict: 'approved' });
+    const state = (number: number, view = overview) => view.items.find((entry) => entry.issue.number === number)!;
+    expect(state(1)).toMatchObject({ tone: 'queued', headline: 'Approved, waiting to merge', testVerdict: 'approved' });
     expect(state(2)).toMatchObject({
-      tone: 'working', headline: 'Approved — live, issue still open', testVerdict: 'approved', pr: { number: 6 },
+      tone: 'queued', headline: 'Approved — live, issue still open', testVerdict: 'approved', pr: { number: 6 },
       rollout: { status: 'verified' },
     });
-    expect(overview.counts.done).toBe(0);
+    // A deployed server change does not show that the app he tested was shipped.
+    expect(state(3)).toMatchObject({
+      tone: 'queued', headline: 'Approved — delivery not confirmed', rollout: { status: 'unknown' },
+    });
+    // The view behind Releases reads the same `Refs` evidence.
+    const compact = await read('&include=tests');
+    for (const number of [2, 3]) expect(state(number, compact).headline).toBe(state(number).headline);
+    expect(overview.counts).toMatchObject({ working: 0, done: 0 });
     expect(repository.writes.some((write) => /Jarvis|close|merge/u.test(write))).toBe(false);
 
     // Removing the label does not make a still open approval read as done.
     repository.issues.get(2)!.labels = [];
     apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
-    expect(await item(2)).toMatchObject({ tone: 'working', testVerdict: 'approved' });
+    expect(await item(2)).toMatchObject({ tone: 'queued', testVerdict: 'approved' });
   });
 
   it.each([
@@ -1558,7 +1571,11 @@ describe('Factory test verdict', () => {
     repository.add(204, ['test-failed']);
     repository.add(205, ['awaiting-test', 'area:chat', 'area:ios']);
     repository.add(206, ['awaiting-test', 'area:watchos']);
-    const { read } = await factory(repository);
+    const agents = [201, 202, 203].map((number) => ({
+      id: String(number), projectId: '2', issueNumber: number, state: 'Running', agent: 'codex', activity: null, attemptCount: 1,
+      branch: null, pullRequest: null, priority: 0, createdAt: new Date().toISOString(), startedAt: null,
+    }));
+    const { read } = await factory(repository, undefined, agents);
     // Comments are read a bounded number at a time, so the counts never wait for them.
     const overview = await read();
     expect(overview.truncated).toBe(true);

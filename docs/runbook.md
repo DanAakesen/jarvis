@@ -217,7 +217,7 @@ Sleep is refused while tasks are Ready, Running or PauseRequested. Finish or can
 
 How one Orchestrator picks up Dan's Approve and Failed, also after a restart. SQL, GitHub and Developer threads are not one transaction, so check what exists before doing or repeating a step.
 
-The hourly Factory loop only alerts that Orchestrator: about `test-failed` issues, and `test-approved` issues whose latest verdict comment has no pickup comment. It never reads notes, assigns, comments or changes labels on them.
+The hourly Factory loop only alerts that Orchestrator: about `test-failed` issues, and about every approval that is not yet delivered and closed, picked up or not. It never reads notes, assigns, comments or changes labels on them.
 
 ### 1. Find and verify
 
@@ -273,8 +273,9 @@ Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a
 **Approved**
 
 1. Post the pickup comment with the row's `build` (or "not recorded") and the next step. Nothing merges automatically; merge only when the gates are met.
-2. Keep `test-approved` until delivery is verified and the issue is closed. Later checks only look at delivery. Reopen an issue closed before delivery.
-3. Verify again, then remove the label.
+2. A pickup comment does not finish an approval. Keep `test-approved` and follow it until delivery is verified and the issue is closed. Reopen an issue closed before delivery.
+3. Verify delivery of the change that was tested, on every surface the issue names: it is in `main` and released there. A server deployment or a `Refs` pull request alone never shows that an app shipped.
+4. Verify again, close the issue and remove the label. Factory shows it Done only once it is closed.
 
 Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
 

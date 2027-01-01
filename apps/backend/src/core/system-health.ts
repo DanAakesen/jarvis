@@ -42,12 +42,13 @@ export class SystemHealthDiagnostics {
    * stays verified: an earlier failed attempt does not degrade it. On work that only waits for Dan's test, a leftover task or a closed pull
    * request is history, not a failure.
    */
-  recordWork(status: WorkStatus): void {
+  /** `idle` marks a `waiting` that only means no agent is executing. */
+  recordWork(status: WorkStatus, idle = false): void {
     const current = status.verdict !== 'ready_for_test';
     const failing = status.verdict !== 'delivered' && (status.deployments.some((deployment) => deployment.status === 'failed') ||
       status.pullRequests.some((pull) => (current && pull.state === 'closed') || (pull.state === 'open' && pull.checks === 'failed')) ||
       (current && status.tasks.some((task) => task.state === 'NeedsAttention')));
-    const attention = failing || status.verdict === 'needs_attention' || status.verdict === 'waiting';
+    const attention = failing || status.verdict === 'needs_attention' || (status.verdict === 'waiting' && !idle);
     const unconfirmed = status.partial || (status.verdict === 'unconfirmed' && !failing);
     this.work = { status: unconfirmed ? 'unknown' : attention ? 'degraded' : 'ok',
       checkedAt: new Date(this.now()).toISOString(),

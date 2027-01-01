@@ -27,10 +27,13 @@ export const workStatusSchema = {
   additionalProperties: false,
 };
 
+/** Reads whose `waiting` only means that no agent is executing. */
+const idleWork = new WeakSet<WorkStatus>();
+
 export async function getWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   signal: AbortSignal = AbortSignal.timeout(60_000)): Promise<WorkStatus> {
   const status = await readWorkStatus(app, input, signal);
-  app.systemHealthDiagnostics.recordWork(status);
+  app.systemHealthDiagnostics.recordWork(status, idleWork.has(status));
   return status;
 }
 
@@ -297,7 +300,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const verified = delivery.length > 0 && delivery.every((pull) => pull.mergeSha &&
     ['verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   // Red is Dan's alone: `needs_attention` means an explicit decision waits for him (the `needs-decision` label). A failure, a stopped agent
-  // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` while the agent or a rollout is still working) and stays
+  // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` only while an agent is executing) and stays
   // visible in the typed evidence, the warnings and the health check, but it is never presented as a request for Dan.
   const rollingOut = counted.some((pull) => deploymentOf(pull) === 'pending') &&
     counted.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
@@ -325,16 +328,22 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const latest = [...delivery].sort((left, right) => Date.parse(left.mergedAt ?? '') - Date.parse(right.mergedAt ?? '')).at(-1);
   const undeployed = latest !== undefined && ['pending', 'failed'].includes(deploymentOf(latest) ?? '') &&
     (!openPull || matched.some((task) => task.pullRequest?.number === latest.number));
-  // A `Running` task that reaches this list has an expired session: `running` already took every live one.
   const claimed = labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan');
   // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
   const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
     notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
   // A draft link is not work by itself, so it neither keeps a stopped task going nor counts as progress.
   const readyPull = pulls.some((pull) => pull.state === 'open' && !pull.draft);
+  // A `Running` task with an expired session stopped; one whose turn merely finished only waits.
   const stopped = matched.some((task) => task.state === 'NeedsAttention') ||
-    (!readyPull && matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state))) ||
+    (!readyPull && matched.some((task) => ['Cancelled', 'Paused', 'PauseRequested'].includes(task.state) ||
+      (task.state === 'Running' && task.latestSessionEndReason === 'idle_expired'))) ||
     (!openPull && (mergedElsewhere || pulls.some((pull) => pull.state === 'closed')));
+  // Waiting with nothing wrong is told as `waiting` like any other, but is no trouble for the health check.
+  const idle = (): WorkStatus['verdict'] => {
+    idleWork.add(result);
+    return 'waiting';
+  };
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
@@ -346,11 +355,11 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
   if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
   else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
-  else if (testAnswer === 'failed') result.verdict = running || labelled('copilotlocal') ? 'in_progress' : 'waiting';
+  else if (testAnswer === 'failed') result.verdict = running ? 'in_progress' : labelled('copilotlocal') ? idle() : 'waiting';
   else if (parked) result.verdict = 'waiting';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
-  else if (rollingOut) result.verdict = 'in_progress';
+  else if (rollingOut) result.verdict = running ? 'in_progress' : idle();
   else if (result.deployments.some((deployment) => deployment.status === 'failed')) result.verdict = 'waiting';
   else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
     result.verdict = 'unconfirmed';
@@ -358,7 +367,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   else if (running) result.verdict = 'in_progress';
   else if (stopped || (openPull && !readyPull && !claimed)) result.verdict = 'waiting';
   else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
-    result.verdict = 'in_progress';
+    result.verdict = idle();
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');
   return result;
