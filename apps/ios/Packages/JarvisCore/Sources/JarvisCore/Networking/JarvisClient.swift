@@ -569,7 +569,7 @@ public final class JarvisClient: Sendable {
         return Int64(value) != nil
     }
 
-    private static func parseRetryAfter(_ value: String?) -> Duration? {
+    static func parseRetryAfter(_ value: String?) -> Duration? {
         guard let value else { return nil }
         let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let seconds = Int64(trimmedValue), seconds >= 0 {

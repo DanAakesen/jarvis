@@ -227,7 +227,18 @@ public enum JarvisHomeBriefingOpening: Equatable, Sendable {
 /// The requests the Home briefing needs. A fake stands in for the client in tests.
 public protocol JarvisHomeBriefingReading: Sendable {
     func read() async throws -> JarvisHomeBriefingClient.Reading
+    /// The same read as exactly one request, for the store's own bounded retry of the read it sends at launch.
+    func readOnce() async throws -> JarvisHomeBriefingClient.Reading
     func markSeen(id: String, expectedRevision: String) async throws -> JarvisHomeBriefingClient.Seeing
+}
+
+public extension JarvisHomeBriefingReading {
+    func readOnce() async throws -> JarvisHomeBriefingClient.Reading { try await read() }
+}
+
+/// `readOnce` met a 503 that named how long to wait.
+public struct JarvisHomeBriefingBusy: Error, Equatable {
+    public let retryAfter: Duration
 }
 
 /// Reads the briefing and records that Dan saw a message. The requests are `GET /home/briefing` with no query and
@@ -257,10 +268,22 @@ public struct JarvisHomeBriefingClient: JarvisHomeBriefingReading {
 
     public init(client: JarvisClient) { self.client = client }
 
-    public func read() async throws -> Reading {
+    public func read() async throws -> Reading { try await read(transportRetries: true) }
+
+    public func readOnce() async throws -> Reading { try await read(transportRetries: false) }
+
+    private func read(transportRetries: Bool) async throws -> Reading {
         do {
             let response = try await client.performAuthenticatedRequest(
-                method: .get, path: ["home", "briefing"], headers: [Self.seenHeader: "1"], idempotent: true)
+                method: .get, path: ["home", "briefing"], headers: [Self.seenHeader: "1"], idempotent: transportRetries,
+                // The transport drops a 503's Retry-After, so the single request reads it here.
+                additionalSuccessStatuses: transportRetries ? [] : [503])
+            if response.statusCode == 503 {
+                guard let wait = JarvisClient.parseRetryAfter(response.header("Retry-After")) else {
+                    throw JarvisClientError.serviceUnavailable
+                }
+                throw JarvisHomeBriefingBusy(retryAfter: wait)
+            }
             guard let briefing = JarvisHomeBriefing.decode(response.body) else { throw JarvisClientError.responseDecodingFailure }
             return .briefing(briefing)
         } catch JarvisClientError.httpStatus(let status) where [404, 405, 501].contains(status) {

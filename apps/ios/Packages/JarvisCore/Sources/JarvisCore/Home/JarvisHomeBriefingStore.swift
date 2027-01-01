@@ -509,17 +509,10 @@ public final class JarvisHomeBriefingStore {
     }
 
     /// Sends the first read without waiting for a surface to ask. The app calls it as soon as the account connects, so
-    /// the briefing is not behind other reads. Home opens on this read, so one that fails or answers unavailable is
-    /// sent once more from here, whoever was waiting on it or had not asked yet; a wait the server named holds it.
+    /// the briefing is not behind other reads. Home opens on this read, so a fault that may pass is asked about once
+    /// more as part of it: two requests at most, and whoever joins it gets the final answer.
     public func prefetch() {
-        guard let first = startRead() else { return }
-        let current = session
-        Task { [weak self] in
-            await first.value
-            guard let self, self.session == current,
-                  self.failure != nil || self.server == .unavailable else { return }
-            self.startRead()
-        }
+        startRead(atLaunch: true)
     }
 
     /// Reads now, unless the server named a wait. Reads that overlap share one request.
@@ -529,7 +522,7 @@ public final class JarvisHomeBriefingStore {
 
     /// Sends that read, or hands back the one in flight. Nil when nothing may be sent.
     @discardableResult
-    private func startRead() -> Task<Void, Never>? {
+    private func startRead(atLaunch: Bool = false) -> Task<Void, Never>? {
         guard isConnected, let reader, !isHeld else { return nil }
         if let inflight { return inflight }
         let current = session
@@ -537,12 +530,37 @@ public final class JarvisHomeBriefingStore {
         let seenBefore = recordedSeen
         isLoading = true
         let task = Task { [weak self] in
-            let result: Result<JarvisHomeBriefingClient.Reading, Error>
-            do { result = .success(try await reader.read()) } catch { result = .failure(error) }
+            var result = await Self.answer(reader, once: atLaunch)
+            if atLaunch, let again = await self?.retryAtLaunch(reader, after: result) { result = again }
             self?.finishRead(result, session: current, epoch: started, seenBefore: seenBefore)
         }
         inflight = task
         return task
+    }
+
+    private static func answer(
+        _ reader: any JarvisHomeBriefingReading, once: Bool
+    ) async -> Result<JarvisHomeBriefingClient.Reading, Error> {
+        do { return .success(try await (once ? reader.readOnce() : reader.read())) } catch { return .failure(error) }
+    }
+
+    /// The second answer of the launch read, or nil when the first one stands: a 429 keeps its hold, and a sign-in, a
+    /// refusal or an older server would only answer the same. A short wait named on a 503 is waited out first.
+    private func retryAtLaunch(
+        _ reader: any JarvisHomeBriefingReading, after first: Result<JarvisHomeBriefingClient.Reading, Error>
+    ) async -> Result<JarvisHomeBriefingClient.Reading, Error>? {
+        switch first {
+        case .success(.briefing(let briefing)): guard briefing.state == .unavailable else { return nil }
+        case .success(.olderServer): return nil
+        case .failure(let busy as JarvisHomeBriefingBusy):
+            guard busy.retryAfter <= .seconds(10) else { return nil }
+            try? await sleep(Double(busy.retryAfter.components.seconds))
+        case .failure(JarvisClientError.serviceUnavailable): break
+        case .failure(JarvisClientError.httpStatus(let status)): guard status >= 500 else { return nil }
+        case .failure(let error): guard Self.isOffline(error) else { return nil }
+        }
+        guard !Task.isCancelled, !isHeld else { return nil }
+        return await Self.answer(reader, once: true)
     }
 
     /// The one read after Proactive saw that Jarvis looked again. A read already in flight may predate the look, so it

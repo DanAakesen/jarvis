@@ -942,63 +942,110 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(later, 1, "an answer that just arrived serves Home's opening")
     }
 
-    func testAFailedOrUnavailableConnectReadIsSentOnceMoreHoweverManyWaitOnIt() async {
+    func testAFailedOrUnavailableConnectReadIsSentOnceMoreAndEveryoneWaitingGetsThatAnswer() async {
         let unusable: [Result<JarvisHomeBriefingClient.Reading, Error>] = [
-            .failure(JarvisClientError.serviceUnavailable), .success(.briefing(briefing([], state: .unavailable))),
+            .failure(JarvisClientError.networkFailure), .success(.briefing(briefing([], state: .unavailable))),
         ]
         for first in unusable {
             let reader = FakeBriefingReader(reads: [first, pair()], holdsReads: true)
             let store = makeStore(reader)
             store.prefetch()
-            let waiting = [Task { await store.ensure() }, Task { await store.reload() }, Task { await store.ensure() }]
+            let waiting = Task {
+                await store.reload()
+                return store.items.map(\.id)
+            }
             for _ in 0..<50 { await Task.yield() }
             await reader.openReads()
-            for task in waiting { await task.value }
-            await settle(reader, reads: 2, in: store)
+            let seenByTheWaiter = await waiting.value
+            XCTAssertEqual(seenByTheWaiter, ["a", "b"], "never the failure in between")
             let reads = await reader.readCount
             XCTAssertEqual(reads, 2)
-            XCTAssertEqual(store.items.map(\.id), ["a", "b"])
         }
 
-        let failing = FakeBriefingReader()
-        let store = makeStore(failing)
-        store.prefetch()
-        await settle(failing, reads: 2, in: store)
-        await store.ensure()
-        let reads = await failing.readCount
-        XCTAssertEqual(reads, 2, "a second failure is not sent a third time")
-        XCTAssertEqual(store.failure, .offline)
-    }
-
-    func testTheSecondConnectReadKeepsTheServersWaitAndBelongsToItsSignIn() async {
-        let limited = FakeBriefingReader(reads: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(120)))])
-        let store = makeStore(limited, sleeper: ManualSleeper())
-        store.prefetch()
-        await settle(limited, reads: 1, in: store)
-        for _ in 0..<50 { await Task.yield() }
-        var reads = await limited.readCount
-        XCTAssertEqual(reads, 1)
-        XCTAssertEqual(store.failure, .error)
-        store.disconnect()
-
         let left = FakeBriefingReader(holdsReads: true)
-        store.connect(left)
+        let store = makeStore(left)
         store.prefetch()
+        for _ in 0..<50 { await Task.yield() }
         store.disconnect()
-        let next = FakeBriefingReader(reads: [.failure(JarvisClientError.serviceUnavailable)])
-        store.connect(next)
-        await store.reload()
         await left.openReads()
         for _ in 0..<200 { await Task.yield() }
-        reads = await next.readCount
-        XCTAssertEqual(reads, 1, "the ended sign-in's read sends nothing for the next one")
+        let reads = await left.readCount
+        XCTAssertEqual(reads, 1, "an ended sign-in's read is not sent again")
+    }
+
+    /// The real client over a fake transport, launched as the app launches it.
+    private func launched(
+        _ transport: RecordingTransport, sleeper: ManualSleeper = ManualSleeper()
+    ) throws -> JarvisHomeBriefingStore {
+        let clock = clock
+        let store = JarvisHomeBriefingStore(now: { clock.value }, sleep: { try await sleeper.sleep($0) })
+        store.connect(JarvisHomeBriefingClient(client: try apiClient(transport)))
+        store.prefetch()
+        return store
+    }
+
+    private let launchAnswer = #"{"state":"ready","generatedAt":"2027-01-01T10:00:00Z","items":[{"id":"a","revision":"r1","headline":"Leave at 14:10","body":"Leave at 14:10 now.","highlights":["14:10"],"expiresAt":"2027-02-01T00:00:00Z","feedback":null}]}"#
+
+    func testAtLaunchABusyServerGetsTwoRequestsAtMostAndOneFailureStillEndsInTheMessage() async throws {
+        let down = RecordingTransport(status: 503)
+        var store = try launched(down)
+        let opening = Task { [store] in await store.ensure() }
+        await store.beginVisit()
+        await opening.value
+        await store.ensure()
+        var sent = await down.sent.count
+        XCTAssertEqual(sent, 2)
+        XCTAssertEqual(store.failure, .error)
+        await store.reload()
+        sent = await down.sent.count
+        XCTAssertEqual(sent, 5, "his own retry keeps the transport's retries")
+        store.disconnect()
+
+        let once = RecordingTransport(body: launchAnswer, first: [HTTPResponse(statusCode: 503)])
+        store = try launched(once)
+        await store.ensure()
+        sent = await once.sent.count
+        XCTAssertEqual(sent, 2)
+        XCTAssertEqual(store.items.map(\.id), ["a"])
+        XCTAssertNil(store.failure)
         store.disconnect()
     }
 
-    private func settle(_ reader: FakeBriefingReader, reads: Int, in store: JarvisHomeBriefingStore) async {
-        for _ in 0..<2_000 {
-            if await reader.readCount == reads, !store.isLoading { return }
-            await Task.yield()
+    func testAtLaunchANamedWaitIsKeptAndAPermanentAnswerIsNotAskedAgain() async throws {
+        let busy = HTTPResponse(statusCode: 503, headers: ["Retry-After": "5"])
+        for leaves in [false, true] {
+            let transport = RecordingTransport(body: launchAnswer, first: [busy])
+            let sleeper = ManualSleeper()
+            let store = try launched(transport, sleeper: sleeper)
+            for _ in 0..<10_000 where sleeper.waits.isEmpty { await Task.yield() }
+            XCTAssertEqual(sleeper.waits, [5])
+            var sent = await transport.sent.count
+            XCTAssertEqual(sent, 1, "nothing more until the server's wait is over")
+            if leaves { store.disconnect() } else { sleeper.fire(0) }
+            await store.ensure()
+            for _ in 0..<200 { await Task.yield() }
+            sent = await transport.sent.count
+            XCTAssertEqual(sent, leaves ? 1 : 2)
+            XCTAssertEqual(store.items.map(\.id), leaves ? [] : ["a"])
+            store.disconnect()
+        }
+
+        let limited = RecordingTransport(first: [HTTPResponse(statusCode: 429, headers: ["Retry-After": "1"])])
+        var store = try launched(limited)
+        await store.ensure()
+        await store.reload()
+        var sent = await limited.sent.count
+        XCTAssertEqual(sent, 1)
+        XCTAssertTrue(store.isHeld)
+        store.disconnect()
+
+        for status in [400, 401, 403, 404] {
+            let refused = RecordingTransport(status: status)
+            store = try launched(refused)
+            await store.ensure()
+            sent = await refused.sent.count
+            XCTAssertEqual(sent, 1, "\(status)")
+            store.disconnect()
         }
     }
 
@@ -1055,7 +1102,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(cold.selected?.id, "b")
 
         await reader.openReads()
-        await settle(reader, reads: 2, in: cold)
+        await cold.ensure()
         XCTAssertEqual(cold.items.map(\.id), ["a", "b"])
         XCTAssertEqual(cold.failure, .offline)
         XCTAssertTrue(cold.isShowingOldItems)
@@ -2140,15 +2187,19 @@ private actor HeldCacheStorage: JarvisCacheStorage {
 private actor RecordingTransport: HTTPTransport {
     private let status: Int
     private let body: String
+    private var first: [HTTPResponse]
     private(set) var sent: [HTTPRequest] = []
 
-    init(status: Int = 200, body: String? = nil) {
+    /// `first` are answered before the standing `status` and `body`.
+    init(status: Int = 200, body: String? = nil, first: [HTTPResponse] = []) {
         self.status = status
         self.body = body ?? #"{"state":"empty","generatedAt":null,"items":[]}"#
+        self.first = first
     }
 
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
         sent.append(request)
+        if !first.isEmpty { return first.removeFirst() }
         return HTTPResponse(statusCode: status, body: Data(body.utf8))
     }
 }
