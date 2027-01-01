@@ -73,16 +73,18 @@ public final class JarvisBadgeStore {
     @ObservationIgnored private var stamps: [PartialKeyPath<JarvisBadgeCounts>: Int] = [:]
     @ObservationIgnored private var chat = JarvisChatUnread()
     @ObservationIgnored private var arrivals: [String: Task<Void, Never>] = [:]
-    @ObservationIgnored private var catchingUp = false
+    /// The sign-in whose gaps and named replies are being read.
+    @ObservationIgnored private var filling: String?
 
-    /// How many older History pages one read may ask for to close a gap.
+    /// How much one pass may read beyond the latest page: older pages of 100, then single replies by ID.
     public static let chatCatchUpPages = 4
+    public static let chatLookups = 10
 
     private struct Saved: Codable {
         var account: String
         var mailbox: String?
         var counts: JarvisBadgeCounts
-        var chat: JarvisChatUnread?
+        var unreadChat: JarvisChatUnread?
     }
 
     public init(account: String, defaults: UserDefaults = .standard, show: @escaping @MainActor (Int) -> Void) {
@@ -94,7 +96,7 @@ public final class JarvisBadgeStore {
         if saved.account == account {
             counts = saved.counts
             mailbox = saved.mailbox
-            chat = saved.chat ?? JarvisChatUnread()
+            chat = saved.unreadChat ?? JarvisChatUnread()
         }
         reapply()
     }
@@ -111,40 +113,56 @@ public final class JarvisBadgeStore {
         self.account = account
         mailbox = nil
         shown = nil
-        chat = JarvisChatUnread()
+        chat = JarvisChatUnread(since: Date())
         arrivals = [:]
         apply(JarvisBadgeCounts())
     }
 
-    /// A latest History page read with this sign-in. A page that does not reach what was counted before makes the
-    /// older ones be read, up to `chatCatchUpPages`; a failed one is tried again with the next read.
+    /// A latest History page read with this sign-in. What it does not hold is read afterwards, a bounded amount at a
+    /// time; the rest waits for the next read.
     public func observeChat(
         _ latest: ChatHistoryPage, for account: String, from source: JarvisChatHistorySource
     ) async {
         guard account == self.account else { return }
-        if chat.countedThrough == nil {
-            let waiting = await source.waitingAlerts().compactMap { Int64($0) }
-            updateChat(for: account) { chat in waiting.forEach { chat.name($0) } }
+        if chat.baseline == nil {
+            let waiting = await source.waitingAlerts()
             guard account == self.account else { return }
+            updateChat(for: account) { chat in
+                for reply in waiting where chat.since.map({ reply.deliveredAt >= $0 }) ?? true {
+                    chat.name(reply.target)
+                }
+            }
         }
-        let counted = chat.countedThrough
-        updateChat(for: account) { $0.observe(latest) }
-        var oldest = latest
-        var reads = 0
-        while let counted, let cursor = oldest.nextCursor,
-              !oldest.messages.contains(where: { Int64($0.id).map { $0 <= counted } == true }),
-              reads < Self.chatCatchUpPages {
-            guard !catchingUp else { return }
-            catchingUp = true
-            let older = await source.page(cursor)
-            catchingUp = false
-            guard let older, account == self.account else { return }
-            updateChat(for: account) { $0.observe(older) }
-            oldest = older
-            reads += 1
+        updateChat(for: account) { $0.observeLatest(latest) }
+        await fillChat(for: account, from: source)
+    }
+
+    /// Gaps newest first, then named replies one by one. One pass runs at a time, and each step is saved, so a failed
+    /// read or a restart goes on from there.
+    private func fillChat(for account: String, from source: JarvisChatHistorySource) async {
+        guard filling != account else { return }
+        filling = account
+        defer { if filling == account { filling = nil } }
+        var pages = 0
+        while pages < Self.chatCatchUpPages, let gap = chat.gaps.max(by: { $0.floor < $1.floor }) {
+            let page = await source.page(100, gap.cursor, nil)
+            guard account == self.account else { return }
+            guard let page else { break }
+            updateChat(for: account) { $0.observeOlder(page, in: gap) }
+            pages += 1
         }
-        let newest = latest.messages.compactMap { Int64($0.id) }.max() ?? 0
-        updateChat(for: account) { $0.count(through: newest) }
+        var failures = 0
+        for (id, sessionID) in chat.named.sorted(by: { $0.key > $1.key }).prefix(Self.chatLookups) {
+            guard failures < 3 else { break }
+            guard chat.named[id] != nil, let before = StoredMessageID.cursorIncluding(String(id)) else { continue }
+            let page = await source.page(1, before, sessionID)
+            guard account == self.account else { return }
+            guard let page else {
+                failures += 1
+                continue
+            }
+            updateChat(for: account) { $0.found(id, in: page) }
+        }
     }
 
     /// Chat had these rows on screen.
@@ -155,13 +173,14 @@ public final class JarvisBadgeStore {
     /// An alert named a reply. The name is kept before History is asked, so a read already under way counts it too.
     /// The background wake, the foreground alert and the tap of one alert share one read, and a reply already counted
     /// or shown asks for nothing.
-    public func chatArrived(_ messageID: String, from source: JarvisChatHistorySource) async {
+    public func chatArrived(_ target: JarvisReplyNotificationTarget, from source: JarvisChatHistorySource) async {
+        let messageID = target.messageID
         if let running = arrivals[messageID] { return await running.value }
         guard let id = Int64(messageID), !chat.knows(id) else { return }
         let account = account
-        updateChat(for: account) { $0.name(id) }
+        updateChat(for: account) { $0.name(target) }
         let task = Task { [weak self] in
-            if let page = await source.page(nil) {
+            if let page = await source.page(50, nil, nil) {
                 await self?.observeChat(page, for: account, from: source)
             }
         }
@@ -246,7 +265,7 @@ public final class JarvisBadgeStore {
     private func apply(_ next: JarvisBadgeCounts) {
         counts = next
         defaults.set(
-            try? JSONEncoder().encode(Saved(account: account, mailbox: mailbox, counts: next, chat: chat)),
+            try? JSONEncoder().encode(Saved(account: account, mailbox: mailbox, counts: next, unreadChat: chat)),
             forKey: Self.key)
         if next.total != shown { reapply() }
     }

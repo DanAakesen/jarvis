@@ -232,13 +232,12 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
         return Self.notificationsAllowed(status) ? .allowed : .denied
     }
 
-    /// The replies whose alerts still wait in Notification Center from the last day. Only the first count asks, so a
-    /// long-uncleared list never counts as new.
-    func waitingReplyAlerts() async -> [String] {
-        let since = Date().addingTimeInterval(-86_400)
-        return await center.deliveredNotifications()
-            .filter { $0.date > since }
-            .compactMap { JarvisReplyNotificationTarget.alert($0.request.content.userInfo)?.messageID }
+    /// The replies whose alerts still wait in Notification Center; only their IDs and delivery times are read.
+    func waitingReplyAlerts() async -> [JarvisWaitingReply] {
+        await center.deliveredNotifications().compactMap { notification in
+            JarvisReplyNotificationTarget.alert(notification.request.content.userInfo)
+                .map { JarvisWaitingReply($0, deliveredAt: notification.date) }
+        }
     }
 
     /// A permission given before Jarvis asked for the icon count has no badge switch. Asking again for it adds it and

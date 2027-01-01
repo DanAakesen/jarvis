@@ -3,50 +3,110 @@ import Foundation
 /// Jarvis's Chat replies Dan has not seen (#2992). The server keeps no read mark, so this iPhone does. A reply counts
 /// until its row has been on screen; nothing Dan writes, here or elsewhere, clears it.
 public struct JarvisChatUnread: Codable, Equatable, Sendable {
-    /// History has been counted up to here. Nil until the first read, which does not count what was already there.
-    public private(set) var countedThrough: Int64?
+    /// A stretch of History not read yet: pages before `cursor` until one reaches `floor`.
+    public struct Gap: Codable, Equatable, Sendable {
+        let floor: Int64
+        var cursor: String
+    }
+
+    /// When this sign-in began; an alert delivered before it belongs to another.
+    public private(set) var since: Date?
+    /// The newest message at the first read. What was there then counts only when an alert names it.
+    public private(set) var baseline: Int64?
+    /// The newest message a latest page has held.
+    private var top: Int64 = 0
+    public private(set) var gaps: [Gap] = []
     public private(set) var unread: Set<Int64> = []
-    /// The newest rows Chat has shown, so no later read or late alert counts them again.
-    public private(set) var seen: Set<Int64> = []
-    /// Named by an alert and not yet found in History. These count even when History already held them at the first
-    /// read, so a read racing the alert cannot swallow one.
-    public private(set) var named: Set<Int64> = []
+    /// Shown rows that a later read could still count.
+    private var seen: Set<Int64> = []
+    /// Replies alerts named that History has not answered for yet, with their conversation.
+    public private(set) var named: [Int64: String] = [:]
 
-    private static let kept = 200
-
-    public init() {}
+    public init(since: Date? = nil) {
+        self.since = since
+    }
 
     /// Nil until History has been read.
-    public var count: Int? { countedThrough == nil ? nil : unread.count }
+    public var count: Int? { baseline == nil ? nil : unread.count }
+
+    /// Everything up to here has been counted, apart from what alerts name.
+    private var countedThrough: Int64 { gaps.map(\.floor).min() ?? top }
+
+    private func isCounted(_ id: Int64) -> Bool {
+        baseline.map { id > $0 && id <= countedThrough } ?? false
+    }
 
     /// Whether this reply is already counted or was shown.
-    public func knows(_ id: Int64) -> Bool { unread.contains(id) || seen.contains(id) }
+    public func knows(_ id: Int64) -> Bool { unread.contains(id) || seen.contains(id) || isCounted(id) }
 
-    public mutating func name(_ id: Int64) {
-        if !knows(id) { named = Self.newest(named.union([id])) }
+    public mutating func name(_ target: JarvisReplyNotificationTarget) {
+        guard let id = Int64(target.messageID), !knows(id) else { return }
+        named[id] = target.sessionID
+        if named.count > 500, let oldest = named.keys.min() { named[oldest] = nil }
     }
 
-    /// One page of the unified History. The caller moves `countedThrough` once no page since it is missing.
-    public mutating func observe(_ page: ChatHistoryPage) {
-        let replies = Set(page.messages.filter(Self.isReply).compactMap { Int64($0.id) })
-        unread.formUnion(replies.filter { id in
-            !seen.contains(id) && (named.contains(id) || countedThrough.map { id > $0 } == true)
-        })
-        named.subtract(replies)
+    /// A latest page of the unified History. One that starts after the newest read before leaves a gap to read.
+    public mutating func observeLatest(_ page: ChatHistoryPage) {
+        let ids = page.messages.compactMap { Int64($0.id) }
+        let newest = ids.max() ?? 0
+        if baseline != nil, newest > top, let cursor = page.nextCursor, !ids.contains(where: { $0 <= top }) {
+            gaps.append(Gap(floor: top, cursor: cursor))
+        }
+        count(page.messages)
+        if baseline == nil { baseline = newest }
+        top = max(top, newest)
+        forget()
     }
 
-    public mutating func count(through id: Int64) {
-        countedThrough = max(countedThrough ?? id, id)
+    /// A page read for `gap`. Reaching its floor or the start of History closes it; otherwise the next read goes on
+    /// from this page.
+    public mutating func observeOlder(_ page: ChatHistoryPage, in gap: Gap) {
+        count(page.messages)
+        if let index = gaps.firstIndex(of: gap) {
+            let reached = page.messages.contains { Int64($0.id).map { $0 <= gap.floor } == true }
+            if !reached, let cursor = page.nextCursor, cursor != gap.cursor {
+                gaps[index].cursor = cursor
+            } else {
+                gaps.remove(at: index)
+            }
+        }
+        forget()
+    }
+
+    /// History's answer for one named reply: counted as in a page, or no longer there.
+    public mutating func found(_ id: Int64, in page: ChatHistoryPage) {
+        count(page.messages.filter { $0.id == String(id) })
+        named[id] = nil
+        forget()
     }
 
     public mutating func show(_ ids: Set<Int64>) {
-        seen = Self.newest(seen.union(ids))
+        seen.formUnion(ids)
         unread.subtract(ids)
-        named.subtract(ids)
+        for id in ids { named[id] = nil }
+        forget()
     }
 
-    private static func newest(_ ids: Set<Int64>) -> Set<Int64> {
-        ids.count <= kept ? ids : Set(ids.sorted().suffix(kept))
+    private mutating func count(_ messages: [ChatHistoryMessage]) {
+        for message in messages where Self.isReply(message) {
+            guard let id = Int64(message.id) else { continue }
+            if !seen.contains(id), !isCounted(id), named[id] != nil || baseline.map({ id > $0 }) == true {
+                unread.insert(id)
+            }
+            named[id] = nil
+        }
+    }
+
+    /// A shown row is remembered only while a later read could count it: past the counted stretch, or among the newest
+    /// from before the first read, which an alert could still name.
+    private mutating func forget() {
+        guard let baseline else {
+            seen = Set(seen.sorted().suffix(200))
+            return
+        }
+        let counted = countedThrough
+        seen = Set(seen.filter { $0 <= baseline }.sorted().suffix(200)).union(seen.filter { $0 > counted })
+        named = named.filter { !isCounted($0.key) }
     }
 
     /// Voice replies are heard in the call; a stopped or empty reply is nothing to read.
@@ -57,16 +117,29 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
     }
 }
 
+/// A reply alert still in Notification Center.
+public struct JarvisWaitingReply: Sendable {
+    public let target: JarvisReplyNotificationTarget
+    public let deliveredAt: Date
+
+    public init(_ target: JarvisReplyNotificationTarget, deliveredAt: Date) {
+        self.target = target
+        self.deliveredAt = deliveredAt
+    }
+}
+
 /// What the count reads from.
 public struct JarvisChatHistorySource: Sendable {
-    /// A unified History page; the latest one when `before` is nil. Nil when it could not be read.
-    let page: @MainActor @Sendable (_ before: String?) async -> ChatHistoryPage?
+    /// Up to `limit` messages before `before` of the unified History, or of one conversation when `sessionID` is given.
+    /// Nil when it could not be read.
+    let page: @MainActor @Sendable (_ limit: Int, _ before: String?, _ sessionID: String?) async -> ChatHistoryPage?
     /// The replies whose alerts still wait in Notification Center, asked before the first read only.
-    let waitingAlerts: @MainActor @Sendable () async -> [String]
+    let waitingAlerts: @MainActor @Sendable () async -> [JarvisWaitingReply]
 
     public init(
-        page: @escaping @MainActor @Sendable (_ before: String?) async -> ChatHistoryPage?,
-        waitingAlerts: @escaping @MainActor @Sendable () async -> [String] = { [] }
+        page: @escaping @MainActor @Sendable (_ limit: Int, _ before: String?, _ sessionID: String?) async
+            -> ChatHistoryPage?,
+        waitingAlerts: @escaping @MainActor @Sendable () async -> [JarvisWaitingReply] = { [] }
     ) {
         self.page = page
         self.waitingAlerts = waitingAlerts

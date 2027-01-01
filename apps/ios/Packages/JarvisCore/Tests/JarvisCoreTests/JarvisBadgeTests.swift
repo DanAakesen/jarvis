@@ -82,12 +82,15 @@ final class JarvisBadgeTests: XCTestCase {
 
     private func dan(_ id: Int, channel: String = "chat") -> Row { (id, "dan", channel, "Hi", false) }
 
-    /// History as the phone reads it: the latest page, older ones by cursor, and the alerts still waiting.
+    /// History as the phone reads it: the latest page, older ones by cursor, one message by ID, and the alerts still
+    /// waiting. A missing older page is a failed read; a message it does not hold is not found.
     @MainActor
     private final class History {
         var latest: ChatHistoryPage?
         var older: [String: ChatHistoryPage] = [:]
-        var waiting: [String] = []
+        var stored: [String: ChatHistoryPage] = [:]
+        var unreachable: Set<String> = []
+        var waiting: [JarvisWaitingReply] = []
         var held: Gate?
         private(set) var asked: [String] = []
 
@@ -95,16 +98,28 @@ final class JarvisBadgeTests: XCTestCase {
 
         var source: JarvisChatHistorySource {
             JarvisChatHistorySource(
-                page: { before in
-                    self.asked.append(before ?? "latest")
+                page: { _, before, sessionID in
+                    let key = (sessionID == nil ? "" : "id:") + (before ?? "latest")
+                    self.asked.append(key)
                     if let gate = self.held {
                         self.held = nil
                         await gate.wait()
                     }
-                    return before.map { self.older[$0] } ?? self.latest
+                    if self.unreachable.contains(key) { return nil }
+                    guard let before else { return self.latest }
+                    if sessionID == nil { return self.older[before] }
+                    return self.stored[before] ?? ChatHistoryPage(messages: [])
                 },
                 waitingAlerts: { self.waiting })
         }
+    }
+
+    private func target(_ id: Int) -> JarvisReplyNotificationTarget {
+        JarvisReplyNotificationTarget(sessionID: "1", messageID: "\(id)")!
+    }
+
+    private func alert(_ id: Int, daysAgo: Double = 0) -> JarvisWaitingReply {
+        JarvisWaitingReply(target(id), deliveredAt: Date(timeIntervalSinceNow: -daysAgo * 86_400))
     }
 
     private func observe(
@@ -161,7 +176,7 @@ final class JarvisBadgeTests: XCTestCase {
         let push = History(history)
         let gate = Gate()
         push.held = gate
-        let arrival = Task { await racing.chatArrived("42", from: push.source) }
+        let arrival = Task { await racing.chatArrived(target(42), from: push.source) }
         await gate.entered()
         await observe(history, racing)
         XCTAssertEqual(racing.counts.chat, 1)
@@ -173,20 +188,20 @@ final class JarvisBadgeTests: XCTestCase {
         let (late, _) = store(emptyDefaults())
         await observe(history, late)
         XCTAssertEqual(late.counts.chat, 0)
-        await late.chatArrived("42", from: History(history).source)
+        await late.chatArrived(target(42), from: History(history).source)
         XCTAssertEqual(late.counts.chat, 1)
 
         // Alerts that came while Jarvis was closed, none of them handled. An unknown ID counts nothing.
         let (cold, _) = store(emptyDefaults())
         let waiting = History()
-        waiting.waiting = ["41", "42", "999"]
+        waiting.waiting = [alert(41), alert(42), alert(999)]
         await observe(history, cold, history: waiting)
         XCTAssertEqual(cold.counts.chat, 2)
 
         // The push's read failed and Jarvis was closed: the name is kept for the next first read.
         let defaults = emptyDefaults()
         let (offline, _) = store(defaults)
-        await offline.chatArrived("42", from: History().source)
+        await offline.chatArrived(target(42), from: History().source)
         XCTAssertNil(offline.counts.chat)
         let (next, _) = store(defaults)
         await observe(history, next)
@@ -200,55 +215,139 @@ final class JarvisBadgeTests: XCTestCase {
         let history = History(try page([reply(40), reply(41), reply(42)]))
         let gate = Gate()
         history.held = gate
-        let wake = Task { await badges.chatArrived("42", from: history.source) }
+        let wake = Task { await badges.chatArrived(target(42), from: history.source) }
         await gate.entered()
-        let banner = Task { await badges.chatArrived("42", from: history.source) }
+        let banner = Task { await badges.chatArrived(target(42), from: history.source) }
         await Task.yield()
         gate.open()
         await wake.value
         await banner.value
-        await badges.chatArrived("42", from: history.source)
+        await badges.chatArrived(target(42), from: history.source)
         await observe(history.latest!, badges)
         XCTAssertEqual(history.asked, ["latest"])
         XCTAssertEqual(badges.counts.chat, 3)
 
         badges.readChat(["40", "41", "42"], for: "one")
-        await badges.chatArrived("42", from: history.source)
+        await badges.chatArrived(target(42), from: history.source)
         await observe(history.latest!, badges)
         XCTAssertEqual(history.asked, ["latest"], "a reply already shown asks for nothing")
         XCTAssertEqual(badges.counts.chat, 0)
     }
 
-    /// A latest page that starts after what was counted makes the older ones be read, a bounded number of them, and a
-    /// failed read is tried again.
-    func testRepliesBeyondTheLatestPageAreCountedWithBoundedReads() async throws {
+    /// A gap longer than one read's bound is resumed where it stopped, also after a relaunch, and no page is read
+    /// twice. A reply shown before the gap reached it is not counted by it.
+    func testAGapLongerThanOneReadIsResumedWhereItStopped() async throws {
+        let defaults = emptyDefaults()
+        let (badges, _) = store(defaults)
+        await observe(try page([reply(10)]), badges)
+        let history = History()
+        for cursor in stride(from: 1_000, through: 300, by: -100) {
+            history.older["\(cursor)"] = try page([reply(cursor - 100)], older: cursor - 100)
+        }
+        history.older["200"] = try page([reply(10), reply(20)], older: 10)
+        let latest = try page([reply(1_000)], older: 1_000)
+
+        await observe(latest, badges, history: history)
+        XCTAssertEqual(history.asked, ["1000", "900", "800", "700"])
+        XCTAssertEqual(badges.counts.chat, 5)
+        badges.readChat(["1000", "500"], for: "one")
+
+        let (relaunched, _) = store(defaults)
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(Array(history.asked.dropFirst(4)), ["600", "500", "400", "300"])
+        await observe(latest, relaunched, history: history)
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(history.asked.count, 9, "the gap closed and nothing is read again")
+        XCTAssertEqual(relaunched.counts.chat, 8)
+    }
+
+    /// A failed page is asked again, replies that arrive meanwhile open a gap of their own, a late older answer
+    /// changes nothing, and a reply shown on screen never returns.
+    func testAnInterruptedGapResumesBesideNewArrivals() async throws {
         let (badges, _) = store(emptyDefaults())
         await observe(try page([reply(10)]), badges)
         let history = History()
-        history.older["100"] = try page([reply(60), dan(61)], older: 60)
-        let latest = try page([reply(100)], older: 100)
-        await observe(latest, badges, history: history)
-        XCTAssertEqual(history.asked, ["100", "60"])
-        XCTAssertEqual(badges.counts.chat, 2, "the older page is missing")
+        let first = try page([reply(300)], older: 300)
+        await observe(first, badges, history: history)
+        XCTAssertEqual(badges.counts.chat, 1)
 
-        history.older["60"] = try page([reply(10), reply(20)], older: 10)
-        await observe(latest, badges, history: history)
+        history.older["500"] = try page([reply(300), reply(400)], older: 300)
+        history.older["300"] = try page([reply(200)], older: 200)
+        history.older["200"] = try page([reply(10), reply(150)], older: 10)
+        let second = try page([reply(500)], older: 500)
+        await observe(second, badges, history: history)
+        XCTAssertEqual(history.asked, ["300", "500", "300", "200"])
+        XCTAssertEqual(badges.counts.chat, 5)
+
+        badges.readChat(["150", "300", "500"], for: "one")
+        await observe(first, badges, history: history)
+        await observe(second, badges, history: history)
         XCTAssertEqual(history.asked.count, 4)
-        XCTAssertEqual(badges.counts.chat, 3)
-        await observe(latest, badges, history: history)
-        XCTAssertEqual(history.asked.count, 4, "counted pages are not read again")
+        XCTAssertEqual(badges.counts.chat, 2)
+    }
 
-        // Further back than the bound: the reads stop there and are not repeated.
-        let far = History()
-        for cursor in stride(from: 1_000, through: 400, by: -100) {
-            far.older["\(cursor)"] = try page([reply(cursor - 100)], older: cursor - 100)
+    /// Alerts still waiting count however old and also beyond the first page, a few lookups per read, and bring no
+    /// other old History. A lookup that cannot be read is tried again without holding up the others.
+    func testOldWaitingAlertsAreConfirmedAFewPerReadAndNothingElseIsCounted() async throws {
+        let defaults = emptyDefaults()
+        let (badges, _) = store(defaults)
+        let history = History()
+        history.waiting = (1...12).map { alert($0, daysAgo: 30) } + [alert(99), alert(9_999, daysAgo: 400)]
+        for id in 1...12 { history.stored["\(id + 1)"] = try page([reply(id)]) }
+        history.unreachable = ["id:13"]
+        let latest = try page([reply(50), reply(99), reply(100)], older: 50)
+
+        await observe(latest, badges, history: history)
+        XCTAssertEqual(history.asked.count, JarvisBadgeStore.chatLookups)
+        XCTAssertEqual(badges.counts.chat, 9)
+
+        let (relaunched, _) = store(defaults)
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(relaunched.counts.chat, 12)
+        history.unreachable = []
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(relaunched.counts.chat, 13)
+        await observe(latest, relaunched, history: history)
+        XCTAssertEqual(history.asked.count, JarvisBadgeStore.chatLookups + 5)
+    }
+
+    /// An alert delivered before this sign-in counts nothing.
+    func testOnlyAlertsFromThisSignInCount() async throws {
+        let (badges, _) = store(emptyDefaults())
+        badges.use(account: "two")
+        let history = History()
+        history.waiting = [alert(5, daysAgo: 0.001), alert(6, daysAgo: -0.001)]
+        for id in [5, 6] { history.stored["\(id + 1)"] = try page([reply(id)]) }
+        await observe(try page([reply(40)]), badges, account: "two", history: history)
+        XCTAssertEqual(badges.counts.chat, 1)
+        XCTAssertEqual(history.asked, ["id:7"])
+    }
+
+    /// An alert for a reply still inside a gap is confirmed by itself; a second alert, the gap and later alerts add
+    /// nothing, and once the reply was shown none of them brings it back.
+    func testADuplicateAlertForAReplyInAGapCountsOnceAndStaysShown() async throws {
+        let (badges, _) = store(emptyDefaults())
+        await observe(try page([reply(10)]), badges)
+        let history = History(try page([reply(900)], older: 900))
+        for cursor in stride(from: 900, through: 600, by: -100) {
+            history.older["\(cursor)"] = try page([reply(cursor - 100)], older: cursor - 100)
         }
-        let newest = try page([reply(1_000)], older: 1_000)
-        await observe(newest, badges, history: far)
-        XCTAssertEqual(far.asked.count, JarvisBadgeStore.chatCatchUpPages)
-        XCTAssertEqual(badges.counts.chat, 8)
-        await observe(newest, badges, history: far)
-        XCTAssertEqual(far.asked.count, JarvisBadgeStore.chatCatchUpPages)
+        history.older["500"] = try page([reply(10), reply(200)], older: 10)
+        history.stored["201"] = try page([reply(200)])
+
+        await badges.chatArrived(target(200), from: history.source)
+        XCTAssertEqual(history.asked, ["latest", "900", "800", "700", "600", "id:201"])
+        XCTAssertEqual(badges.counts.chat, 6)
+        await badges.chatArrived(target(200), from: history.source)
+        badges.readChat(["200"], for: "one")
+        await badges.chatArrived(target(200), from: history.source)
+        XCTAssertEqual(history.asked.count, 6)
+
+        await observe(history.latest!, badges, history: history)
+        await badges.chatArrived(target(200), from: history.source)
+        await badges.chatArrived(target(800), from: history.source)
+        XCTAssertEqual(history.asked.count, 7)
+        XCTAssertEqual(badges.counts.chat, 5)
     }
 
     /// Only History read with this sign-in counts a pushed reply, and nothing crosses a sign-out.
@@ -257,15 +356,15 @@ final class JarvisBadgeTests: XCTestCase {
         await observe(try page([reply(1)]), badges)
 
         // Signed out or offline: no History. Another account's ID: not in this History.
-        await badges.chatArrived("5", from: History().source)
-        await badges.chatArrived("6", from: History(try page([reply(1)])).source)
+        await badges.chatArrived(target(5), from: History().source)
+        await badges.chatArrived(target(6), from: History(try page([reply(1)])).source)
         XCTAssertEqual(badges.counts.chat, 0)
 
         // The History answers after Dan signed out.
         let history = History(try page([reply(1), reply(7)]))
         let gate = Gate()
         history.held = gate
-        let arrival = Task { await badges.chatArrived("7", from: history.source) }
+        let arrival = Task { await badges.chatArrived(target(7), from: history.source) }
         await gate.entered()
         badges.use(account: "two")
         gate.open()
