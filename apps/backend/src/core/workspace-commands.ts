@@ -29,7 +29,7 @@ import { isDirectWorkspaceCommand, workspaceChartCommand } from './workspace-cha
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { explainedArgumentsMessage, toolArgumentRefusal } from './tool-arguments.js';
 import { isFastPathToolCall, isJarvisToolCall } from './tool-origin.js';
-import { ToolFailure, ToolRefusal, type DispatchState } from './tool-registry.js';
+import { dispatchFieldsOf, ToolFailure, ToolRefusal, type DispatchState } from './tool-registry.js';
 import {
   bindWindowsControlV2FromConnections,
   buildValidatedWindowsControlV2Command,
@@ -844,7 +844,7 @@ export class WorkspaceCommandBroker {
     signal: AbortSignal,
     recipientsOnly?: 'browsers' | 'desktops',
     options?: { readonly visibleControlsOnly?: boolean; readonly archiveInVoiceHistory?: boolean; readonly artifactVersion?: number;
-      readonly holdingScreenOnly?: boolean },
+      readonly chartSummary?: string; readonly holdingScreenOnly?: boolean },
   ): Promise<AppleMapsReceipt | undefined> {
     if (
       command.operation !== 'apple-maps' &&
@@ -889,9 +889,13 @@ export class WorkspaceCommandBroker {
     if (existing) {
       if (existing.noReplay || existing.fingerprint !== digest) {
         const message = 'This command ID was already used for a different workspace operation.';
-        // A changed origin can reject a replay of a window that already reached a screen.
+        // A target alias can change the fingerprint of a failed chart. A changed origin can also reject
+        // a window that already reached a screen. Only a settled, definite failure permits a fresh send.
         if (htmlView && existing.htmlView?.viewId === htmlView.viewId && existing.htmlView.artifactId === htmlView.artifactId) {
-          throw new ToolRefusal(message);
+          const previous = options?.chartSummary && (existing.state === 'refused' || existing.state === 'error')
+            ? await existing.promise.then(() => undefined, error => dispatchFieldsOf(error)?.dispatchState)
+            : undefined;
+          if (previous !== 'sent_refused' && previous !== 'not_sent') throw new ToolRefusal(message);
         }
         throw new WorkspaceCommandIdConflict(message);
       }

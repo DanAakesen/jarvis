@@ -695,8 +695,8 @@ describe('Apple Maps through the shared PI door', () => {
       await tool('find_tools', { turn, query: 'weather' });
       const read = await tool('call_tool', { turn, name: 'weather',
         arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
-      return (id: string, target?: string) => command({ operation: 'create', view: read.result.workspaceView,
-        commandId: id, viewId: `window-${id}`, target });
+      return (id: string, target?: string, viewId = `window-${id}`) => command({ operation: 'create', view: read.result.workspaceView,
+        commandId: id, viewId, target });
     };
     return { suite, create, saveVoiceWindow, command, readForecast };
   }
@@ -754,6 +754,31 @@ describe('Apple Maps through the shared PI door', () => {
       } finally { screen.close(); }
     });
 
+  it.each([
+    ['phone', 'sent_refused'], ['phone', 'not_sent'], ['desktop', 'sent_refused'], ['desktop', 'not_sent'],
+  ] as const)('recovers on %s after %s and a same-ID retry naming the originating device', async (kind, failure) => {
+    const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
+    const screen = voiceScreen(suite, kind, failure);
+    try {
+      const show = await readForecast();
+      expect(await show('w', undefined, 'w')).toMatchObject({ result: { dispatchState: failure } });
+      expect(await show('w', kind, 'w')).toMatchObject({ outcome: 'refused', result: { dispatched: false, dispatchState: 'not_sent' } });
+      expect(screen.frames).toHaveLength(1);
+      expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+      const corrected = failure === 'sent_refused' ? kind : undefined;
+      expect(await show('fresh', corrected)).toMatchObject({ outcome: 'ok' });
+      const reused = { outcome: 'ok', result: { reusedViewId: 'window-fresh' } };
+      expect(await show('w', kind, 'w')).toMatchObject(reused);
+      expect(await show('repeat', corrected ? undefined : kind)).toMatchObject(reused);
+      expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['w', 'fresh']);
+      expect(screen.frames[1]!.command).toMatchObject({ viewId: 'window-fresh', view: screen.frames[0]!.command.view });
+      expect(create).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow.mock.calls[0]![3]).toMatchObject({ id: screen.frames[1]!.delivery.id, artifactVersion: 1 });
+    } finally { screen.close(); }
+  });
+
   it.each([['phone', 'desktop'], ['desktop', 'phone']] as const)(
     'deduplicates an unconfirmed forecast on the originating %s while allowing an explicit %s or all devices', async (kind, otherKind) => {
       const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
@@ -763,7 +788,7 @@ describe('Apple Maps through the shared PI door', () => {
         expect(await show('original')).toMatchObject({ result: { dispatchState: 'uncertain' } });
         screen.close();
         screen = voiceScreen(suite, kind);
-        expect(await show('explicit', kind)).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+        expect(await show('original', kind)).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
         expect(await show('repeat', 'active')).toMatchObject({ result: { dispatchState: 'uncertain' } });
         expect(screen.frames).toHaveLength(0);
         expect(create).toHaveBeenCalledOnce();
