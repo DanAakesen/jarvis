@@ -62,6 +62,12 @@ public enum JarvisReadFailure {
             false
         }
     }
+
+    /// The server refused or removed the value itself, so counts taken from it go too. A lapsed sign-in keeps them for
+    /// the same owner.
+    public static func confirmsLoss(_ error: any Error) -> Bool {
+        withdrawsValue(error) && error as? JarvisClientError != .signInRequired
+    }
 }
 
 /// One state a screen sees while a repository loads. A failure carries the last usable value, if any.

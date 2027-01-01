@@ -120,6 +120,15 @@ public final class JarvisBadgeStore {
         write(part, value)
     }
 
+    /// A figure whose source is refused or gone is dropped at once, and reads under way no longer count.
+    public func withdraw(_ part: WritableKeyPath<JarvisBadgeCounts, Int?>, for account: String) {
+        guard account == self.account else { return }
+        outdate(part)
+        var next = counts
+        next[keyPath: part] = nil
+        if next != counts { apply(next) }
+    }
+
     /// Starts a read. One that asks the server outdates the reads before it; a count of the phone's copy does not.
     public func begin(_ part: WritableKeyPath<JarvisBadgeCounts, Int?>, fetching: Bool = true) -> JarvisBadgeRead {
         if fetching { outdate(part) }
@@ -184,7 +193,13 @@ public final class JarvisBadgeStore {
     ) async {
         let ticket = begin(\.factory, fetching: fetching)
         let listed = await projects()
-        guard !listed.superseded, let projects = listed.value else { return }
+        guard !listed.superseded else { return }
+        guard let projects = listed.value else {
+            if isCurrent(ticket), let error = listed.error, JarvisReadFailure.confirmsLoss(error) {
+                withdraw(\.factory, for: ticket.account)
+            }
+            return
+        }
         var reports: [FactoryOverview] = []
         for project in projects {
             let read = await report(project.id)

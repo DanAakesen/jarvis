@@ -243,6 +243,49 @@ final class JarvisBadgeTests: XCTestCase {
         XCTAssertEqual(badges.counts.tasks, 2)
     }
 
+    /// The list is refused, not merely unread: the Factory figure goes, and no count begun before puts it back.
+    func testARefusedProjectListDropsTheFactoryFigureAndAnOlderCountCannotRestoreIt() async throws {
+        let (badges, icon) = store(emptyDefaults())
+        badges.set(\.tasks, to: 1, for: "one")
+        badges.set(\.factory, to: 3, for: "one")
+        let listed = [try project("1")]
+        let overview = try report("1", repo: "example/one", needsDan: 3, awaitingTest: 0)
+        func count(failing error: any Error) async {
+            await badges.countFactory(
+                projects: { JarvisResolved(value: nil, error: error) }, report: { _ in self.read(overview) },
+                answering: { $0 })
+        }
+        for error in [JarvisClientError.networkFailure, .tokenStoreFailure, .signInRequired] {
+            await count(failing: error)
+            XCTAssertEqual(badges.counts.factory, 3, "\(error)")
+        }
+        await count(failing: JarvisClientError.notOwner)
+        XCTAssertNil(badges.counts.factory)
+        XCTAssertEqual(icon.totals.last, 1)
+
+        // A page learns of the refusal while a count is still loading.
+        badges.set(\.factory, to: 3, for: "one")
+        let gate = Gate()
+        let older = Task {
+            await badges.countFactory(
+                projects: { self.read(listed) },
+                report: { _ in
+                    await gate.wait()
+                    return self.read(overview)
+                },
+                answering: { $0 })
+        }
+        await gate.entered()
+        badges.withdraw(\.factory, for: "one")
+        gate.open()
+        await older.value
+        XCTAssertNil(badges.counts.factory)
+        XCTAssertEqual(icon.totals.last, 1)
+
+        await badges.countFactory(projects: { self.read(listed) }, report: { _ in self.read(overview) }, answering: { $0 })
+        XCTAssertEqual(badges.counts.factory, 3, "A new authorized read counts again")
+    }
+
     /// Project 1's test is approved while project 2 is still loading.
     func testAVerdictSavedWhileTheFactoryLoadsIsCounted() async throws {
         let (badges, _) = store(emptyDefaults())

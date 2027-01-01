@@ -760,6 +760,26 @@ final class FactoryOverviewTests: XCTestCase {
         )
     }
 
+    func testARefusedReadTakesTheHomeCountsAndNoRunningReadBringsThemBack() async throws {
+        let load = try await readDelivery(mixedOverview())
+        var state = FactoryDeliveryHomeState()
+        state.finish(state.begin(), .success(load))
+        state.finish(state.begin(), .failure(JarvisClientError.signInRequired))
+        XCTAssertNotNil(state.data, "A lapsed sign-in keeps them")
+        state.finish(state.begin(), .failure(JarvisClientError.notOwner))
+        XCTAssertNil(state.data)
+        XCTAssertTrue(state.isAvailable, "Said as not loaded, never as nothing to do")
+
+        // The Factory page meets the refusal while a Home read is still running.
+        state.finish(state.begin(), .success(load))
+        let running = state.begin()
+        state.withdraw()
+        state.finish(running, .success(load))
+        XCTAssertNil(state.data)
+        state.finish(state.begin(), .success(load))
+        XCTAssertEqual(state.data?.needsDan, 1)
+    }
+
     func testHomeDeliveryDropsOlderReadsAndEverythingOnAnAccountChange() async throws {
         let load = try await readDelivery(mixedOverview())
         var state = FactoryDeliveryHomeState()

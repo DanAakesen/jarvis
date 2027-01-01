@@ -371,4 +371,13 @@ public extension JarvisWidgetSnapshot {
         factory = .init(status: factoryStatus, value: value)
         home = .init(status: homeStatus, value: JarvisWidgetBuilder.home(factory: value))
     }
+
+    /// The project list is refused or gone: every figure read from it goes, so none shows as last known. `refusedAt` is
+    /// when the refusal arrived, so a release read asked for before then cannot bring figures back.
+    mutating func withdrawFactory(refusedAt: Date) {
+        releases = JarvisReleaseWidgetData.section(after: .unavailable(askedAt: refusedAt), over: releases)
+        delivery = .init(status: .error)
+        factory = .init(status: .error)
+        home = .init(status: .error)
+    }
 }

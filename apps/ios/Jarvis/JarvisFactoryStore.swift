@@ -20,8 +20,8 @@ extension Notification.Name {
     /// A project's release timeline was read; its object is the timeline, which the release widgets take over, with
     /// when it was asked for under "askedAt".
     static let jarvisReleaseTimelineRead = Notification.Name("jarvis.releaseTimelineRead")
-    /// The project list is refused or gone, asked at "askedAt"; the release widgets drop their figures.
-    static let jarvisReleaseAccessWithdrawn = Notification.Name("jarvis.releaseAccessWithdrawn")
+    /// The project list is refused or gone, learnt at "refusedAt"; its figures leave Home, the widgets and the icon.
+    static let jarvisFactoryAccessWithdrawn = Notification.Name("jarvis.factoryAccessWithdrawn")
 }
 
 /// The task Dan asked to see, until the page has scrolled to its row or it is not coming.
@@ -976,10 +976,11 @@ final class JarvisFactoryStore: ObservableObject {
                     withdraw(error)
                     // A refused or removed list takes its kept copies along; a sign-in that could not be read keeps
                     // them for the same owner.
-                    if error as? JarvisClientError != .signInRequired {
+                    if JarvisReadFailure.confirmsLoss(error) {
+                        // The time now, not `since`, which is only the oldest copy accepted: a widget read made after
+                        // it would outlive the refusal.
                         NotificationCenter.default.post(
-                            name: .jarvisReleaseAccessWithdrawn, object: nil,
-                            userInfo: ["askedAt": askedAt ?? since])
+                            name: .jarvisFactoryAccessWithdrawn, object: nil, userInfo: ["refusedAt": Date()])
                         await JarvisAppCache.invalidateAll(.factory)
                     }
                     return

@@ -714,6 +714,37 @@ final class FactoryReleaseTimelineTests: XCTestCase {
         XCTAssertEqual(read(JarvisClientError.signInRequired, revoked: true), .unavailable(askedAt: now))
     }
 
+    func testARefusedProjectListTakesEveryFactoryFigureAndNoReadAskedBeforeItBringsThemBack() throws {
+        func releases(asked: TimeInterval) throws -> JarvisReleaseWidgetData.Read {
+            .reading(JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now.addingTimeInterval(asked)))
+        }
+        // The widgets read at `now`; the page, showing an older list, is refused 30 seconds later.
+        var snapshot = JarvisWidgetSnapshot(
+            factory: .init(status: .ok, value: JarvisFactoryWidgetData(
+                generatedAt: now, lastDay: now, running: 1, awaiting: 2, review: 0, failed: 0, doneLast7Days: [],
+                tasks: [])),
+            home: .init(status: .ok, value: JarvisHomeWidgetData(generatedAt: now, approvals: 2, running: 1, tests: 3)),
+            delivery: .init(status: .ok, value: JarvisDeliveryWidgetData(
+                generatedAt: now, needsDan: 2, working: 0, queued: 0, done: 0, items: [])),
+            releases: JarvisReleaseWidgetData.section(after: try releases(asked: 0), over: .init()))
+        snapshot.withdrawFactory(refusedAt: now.addingTimeInterval(30))
+        XCTAssertNil(snapshot.releases.value)
+        XCTAssertEqual(snapshot.factory, .init(status: .error))
+        XCTAssertEqual(snapshot.home, .init(status: .error))
+        XCTAssertEqual(snapshot.delivery, .init(status: .error))
+        snapshot.releases = JarvisReleaseWidgetData.section(after: try releases(asked: 29), over: snapshot.releases)
+        XCTAssertNil(snapshot.releases.value, "A response still on its way at the refusal")
+        snapshot.releases = JarvisReleaseWidgetData.section(after: try releases(asked: 31), over: snapshot.releases)
+        XCTAssertNotNil(snapshot.releases.value, "A new authorized read")
+
+        for error in [JarvisClientError.notOwner, .httpStatus(403), .httpStatus(404), .httpStatus(410)] {
+            XCTAssertTrue(JarvisReadFailure.confirmsLoss(error), "\(error)")
+        }
+        for error in [JarvisClientError.networkFailure, .timedOut, .tokenStoreFailure, .signInRequired] {
+            XCTAssertFalse(JarvisReadFailure.confirmsLoss(error), "\(error)")
+        }
+    }
+
     func testADelayedReadCannotBringBackRemovedFiguresAfterTheSnapshotIsReloaded() throws {
         let shown = JarvisReleaseWidgetData(timeline: try widgetTimeline, askedAt: now)
         func answer(asked: TimeInterval, observed: TimeInterval = 0, total: Int) -> JarvisReleaseWidgetData {

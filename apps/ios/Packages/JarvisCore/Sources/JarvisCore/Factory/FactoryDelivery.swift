@@ -120,9 +120,19 @@ public struct FactoryDeliveryHomeState: Sendable {
             if !addsBack { data = load.data }
             isLastAvailable = load.isLastAvailable
             couldNotLoad = false
-        case .failure:
+        case .failure(let error):
+            if JarvisReadFailure.confirmsLoss(error) {
+                data = nil
+                isLastAvailable = false
+            }
             if data == nil { couldNotLoad = true } else { isLastAvailable = true }
         }
+    }
+
+    /// The project list is refused or gone: the counts go at once and a read still running cannot bring them back.
+    public mutating func withdraw() {
+        clear()
+        couldNotLoad = true
     }
 
     public mutating func clear() {

@@ -48,10 +48,13 @@ enum FactoryDeliveryLoader {
 final class FactoryDeliveryHomeModel: ObservableObject {
     @Published private(set) var state = FactoryDeliveryHomeState()
     private var accessChanges: AnyCancellable?
+    private var refusals: AnyCancellable?
 
     init() {
         accessChanges = NotificationCenter.default.publisher(for: .jarvisAccountAccessChanged)
             .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.clear() } }
+        refusals = NotificationCenter.default.publisher(for: .jarvisFactoryAccessWithdrawn)
+            .sink { [weak self] _ in MainActor.assumeIsolated { self?.state.withdraw() } }
 #if DEBUG && targetEnvironment(simulator)
         if ProcessInfo.processInfo.arguments.contains("--ui-test-delivery") {
             let summary = JarvisDeliveryWidgetData(

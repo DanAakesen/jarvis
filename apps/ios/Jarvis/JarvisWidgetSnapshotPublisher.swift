@@ -18,7 +18,8 @@ final class JarvisWidgetSnapshotPublisher {
     private var generation = UUID()
     private var refreshingGeneration: UUID?
     private var timelineReads: NSObjectProtocol?
-    private var timelineWithdrawals: NSObjectProtocol?
+    private var factoryWithdrawals: NSObjectProtocol?
+    private var factoryRefusedAt = Date.distantPast
 
     /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
     /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
@@ -40,11 +41,11 @@ final class JarvisWidgetSnapshotPublisher {
             let askedAt = note.userInfo?["askedAt"] as? Date
             MainActor.assumeIsolated { self?.publishReleases(timeline, askedAt: askedAt) }
         }
-        timelineWithdrawals = NotificationCenter.default.addObserver(
-            forName: .jarvisReleaseAccessWithdrawn, object: nil, queue: .main
+        factoryWithdrawals = NotificationCenter.default.addObserver(
+            forName: .jarvisFactoryAccessWithdrawn, object: nil, queue: .main
         ) { [weak self] note in
-            guard let askedAt = note.userInfo?["askedAt"] as? Date else { return }
-            MainActor.assumeIsolated { self?.withdrawReleases(askedAt: askedAt) }
+            guard let refusedAt = note.userInfo?["refusedAt"] as? Date else { return }
+            MainActor.assumeIsolated { self?.withdrawFactory(refusedAt: refusedAt) }
         }
     }
 
@@ -148,6 +149,8 @@ final class JarvisWidgetSnapshotPublisher {
         for read in releaseReads {
             snapshot.releases = JarvisReleaseWidgetData.section(after: read, over: snapshot.releases)
         }
+        // A refusal met while this ran: nothing read before it puts a Factory figure back.
+        if factoryRefusedAt >= now { snapshot.withdrawFactory(refusedAt: factoryRefusedAt) }
         snapshot.homeBriefing = briefing.widgetSection()
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
@@ -175,10 +178,20 @@ final class JarvisWidgetSnapshotPublisher {
         saveReleases([.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: askedAt))])
     }
 
-    /// The Releases page learnt that the project list is refused or gone, so the widgets stop showing it too.
-    private func withdrawReleases(askedAt: Date) {
+    /// The project list is refused or gone, so no widget or icon keeps showing figures read from it.
+    private func withdrawFactory(refusedAt: Date) {
         guard factoryClient != nil, !JarvisComposition.accountAccessSuspended else { return }
-        saveReleases([.unavailable(askedAt: askedAt)])
+        factoryRefusedAt = refusedAt
+        JarvisBadges.shared.figures.withdraw(\.factory, for: JarvisBadges.shared.figures.account)
+        guard let store else { return }
+        var snapshot: JarvisWidgetSnapshot
+        if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
+        let before = snapshot
+        snapshot.withdrawFactory(refusedAt: refusedAt)
+        guard snapshot != before else { return }
+        snapshot.version = JarvisWidgetSnapshot.currentVersion
+        try? store.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private var shownReleaseProject: String? {
@@ -356,10 +369,17 @@ final class JarvisWidgetSnapshotPublisher {
 
     private func loadFactory() async -> Result<(tasks: [FactoryTaskRecord], confirmations: [PendingConfirmation]), Error> {
         guard let factoryClient, let approvalsClient else { return .failure(JarvisTodayDataError.unavailable) }
+        let current = generation
         do {
             var read = await FactoryDeliveryLoader.projects(client: factoryClient)
             if read.superseded, !Task.isCancelled { read = await FactoryDeliveryLoader.projects(client: factoryClient) }
-            if let error = read.error { throw error }
+            if let error = read.error {
+                // The widgets' own read of the list met the refusal before the Factory page did.
+                if generation == current, JarvisReadFailure.confirmsLoss(error) {
+                    withdrawFactory(refusedAt: Date())
+                }
+                throw error
+            }
             guard let list = read.value, !read.superseded else { throw JarvisTodayDataError.unavailable }
             async let approvals = approvalsClient.pendingConfirmations()
             var tasks: [FactoryTaskRecord] = []
