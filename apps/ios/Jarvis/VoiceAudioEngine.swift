@@ -196,10 +196,8 @@ final class VoiceAudioEngine: @unchecked Sendable {
             }
         }
         // Voice I/O can renegotiate the route. Pick speaker only at call start on the bare handset.
-        let session = AVAudioSession.sharedInstance()
-        if configureAudioSession && preferSpeakerOnBareHandset
-            && session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
-            do { try session.overrideOutputAudioPort(.speaker) }
+        if configureAudioSession && preferSpeakerOnBareHandset {
+            do { try VoiceLoudspeakerRule().apply(to: .sharedInstance()) }
             catch { log.notice("Built-in speaker override unavailable; using the active call route") }
         }
         #endif
