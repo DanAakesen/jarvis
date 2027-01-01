@@ -73,7 +73,7 @@ struct JarvisHealthGoalsSettingsView: View {
             field(.goalCarbs, text: $carbs, id: "health.goal.carbs")
             field(.goalFat, text: $fat, id: "health.goal.fat")
         }
-        .jarvisPushedPage(title: copy(.healthGoalsRow)) {
+        .jarvisPushedPage(title: JarvisSettingsCopy.chartGoals) {
             JarvisSheetConfirmButton(
                 title: copy(.save),
                 isWorking: saving,

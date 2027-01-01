@@ -2,7 +2,7 @@ import JarvisCore
 import SwiftUI
 
 /// Settings keep their names visible after values are entered. Larger text and long
-/// labels stack without clipping; ordinary compact values align with Health goals.
+/// labels stack without clipping; ordinary compact values align with Chart goals.
 struct JarvisSettingsTextField: View {
     let title: String
     @Binding var text: String
