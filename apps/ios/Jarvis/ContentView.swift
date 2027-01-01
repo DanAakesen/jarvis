@@ -320,6 +320,8 @@ struct ContentView: View {
             // never whichever was open last.
             if let focus = JarvisWidgetLink.factoryFocus(for: opened.url) {
                 navigation.requestFactoryFocus(focus)
+            } else if JarvisWidgetLink.opensReleases(opened.url) {
+                sessionDependencies.factory.openReleases(JarvisWidgetLink.releasesProject(for: opened.url))
             } else if destination == .softwareFactory {
                 sessionDependencies.factory.context.showProjects()
             }

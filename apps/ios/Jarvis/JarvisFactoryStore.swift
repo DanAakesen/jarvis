@@ -16,6 +16,11 @@ enum JarvisFactoryVerdicts {
     }
 }
 
+extension Notification.Name {
+    /// A project's release timeline was read; its object is the timeline, which the release widgets take over.
+    static let jarvisReleaseTimelineRead = Notification.Name("jarvis.releaseTimelineRead")
+}
+
 /// The task Dan asked to see, until the page has scrolled to its row or it is not coming.
 struct FactoryTaskReveal: Equatable {
     let taskID: String
@@ -395,6 +400,15 @@ final class JarvisFactoryStore: ObservableObject {
         show(projectID)
     }
 
+    /// A release widget's tap: that project's Releases, at the top where Now is.
+    func openReleases(_ projectID: String?) {
+        guard let projectID = projectID ?? context.projectID ?? projects.first?.id else { return }
+        context.open(projectID)
+        context.segment = .releases
+        timelinePositions[projectID] = nil
+        show(projectID)
+    }
+
     func apply(_ focus: FactoryWorkFocus) {
         context.apply(focus, listed: projects.map(\.id))
         if let projectID = context.projectID { show(projectID) }
@@ -664,6 +678,7 @@ final class JarvisFactoryStore: ObservableObject {
                     self.acceptTimeline(value, askedAt: askedAt, for: projectID)
                 case .fresh(let value):
                     self.acceptTimeline(value, askedAt: askedAt, for: projectID)
+                    NotificationCenter.default.post(name: .jarvisReleaseTimelineRead, object: value)
                     self.isOffline = false
                 case .failed(let error, _):
                     if error as? JarvisClientError == .httpStatus(404) {

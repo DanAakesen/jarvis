@@ -20,6 +20,7 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
     case displayNameHomeBriefing, noBriefing
     case delivery, working, queued, doneTitle, emptyDelivery, deliveryNeedsYou, deliveryAsOf, deliveryNothingOpen
     case awaitingTest
+    case releases, factoryToday, emptyReleases
     public func text(language: JarvisAppLanguage) -> String {
         Self.table[self] ?? ""
     }
@@ -123,6 +124,9 @@ public enum JarvisWidgetCopy: String, CaseIterable, Sendable {
         .deliveryAsOf: "As of %@",
         .deliveryNothingOpen: "Nothing open",
         .awaitingTest: "Awaiting test",
+        .releases: "Releases",
+        .factoryToday: "Factory today",
+        .emptyReleases: "No releases yet",
     ]
 
     public func formatted(_ argument: String, language: JarvisAppLanguage) -> String {

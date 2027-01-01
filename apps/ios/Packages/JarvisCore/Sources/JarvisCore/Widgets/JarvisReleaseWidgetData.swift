@@ -1,0 +1,174 @@
+import Foundation
+
+/// What the release widgets draw (#3005): the same reading as Releases, cut to Now and the latest releases, so their
+/// figures are the page's.
+public struct JarvisReleaseWidgetData: Codable, Equatable, Sendable {
+    /// The large widget's rows below Now.
+    public static let releaseLimit = 10
+
+    /// One group, in the order queued, working, to test, done.
+    public struct Figure: Codable, Equatable, Sendable {
+        public let total: Int?
+        public let added: Int?
+        public let removed: Int?
+
+        public init(total: Int?, added: Int? = nil, removed: Int? = nil) {
+            self.total = total
+            self.added = added
+            self.removed = removed
+        }
+
+        init(_ cell: FactoryTimelineCell) {
+            self.init(total: cell.total, added: cell.added, removed: cell.removed)
+        }
+    }
+
+    public enum Mark: String, Codable, Sendable { case testflight, server, unconfirmed, failed, cancelled }
+
+    public struct Release: Codable, Equatable, Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let mark: Mark
+        public let at: Date
+        public let figures: [Figure]
+
+        public init(id: String, name: String, mark: Mark, at: Date, figures: [Figure]) {
+            self.id = id
+            self.name = name
+            self.mark = mark
+            self.at = at
+            self.figures = figures
+        }
+    }
+
+    public let projectID: String
+    public let doneHours: Int
+    public let timeZone: String
+    /// When the server made the reading.
+    public let observedAt: Date
+    /// The server could not recheck it.
+    public let isServerStale: Bool
+    /// Now, with the movements since the last release.
+    public let now: [Figure]
+    /// Now's totals with the movements of `day`.
+    public let today: [Figure]
+    public let day: String
+    /// Where the day's movements start, when that is not its midnight.
+    public let todayFrom: Date?
+    public let releases: [Release]
+
+    public init(
+        projectID: String, doneHours: Int, timeZone: String, observedAt: Date, isServerStale: Bool, now: [Figure],
+        today: [Figure], day: String, todayFrom: Date?, releases: [Release]
+    ) {
+        self.projectID = projectID
+        self.doneHours = doneHours
+        self.timeZone = timeZone
+        self.observedAt = observedAt
+        self.isServerStale = isServerStale
+        self.now = now
+        self.today = today
+        self.day = day
+        self.todayFrom = todayFrom
+        self.releases = releases
+    }
+
+    public init(timeline: FactoryReleaseTimeline) {
+        let observed = FactoryOverviewTime.date(timeline.now.observedAt ?? timeline.generatedAt) ?? .distantPast
+        let locale = Locale(identifier: "en_GB")
+        let clock = FactoryTimelineClock(timeZone: timeline.timeZone, now: observed, locale: locale)
+        let ledger = FactoryTimelineLedger(timeline: timeline, now: observed, locale: locale)
+        let times = Dictionary(
+            timeline.days.flatMap(\.points).map { ($0.id, $0.at) }, uniquingKeysWith: { first, _ in first })
+        let rows = ledger.days.flatMap(\.entries).compactMap { entry -> Release? in
+            guard case .row(let row) = entry, let at = times[row.id].flatMap(FactoryOverviewTime.date) else {
+                return nil
+            }
+            let mark: Mark = switch row.mark {
+            case .testflight: .testflight
+            case .server: .server
+            case .unconfirmed, .now: .unconfirmed
+            case .failed: .failed
+            case .cancelled: .cancelled
+            }
+            return Release(id: row.id, name: row.title, mark: mark, at: at, figures: row.cells.map(Figure.init))
+        }
+        let day = clock.day(observed)
+        let header = FactoryTimelineCell.header(timeline: timeline, overview: nil, now: observed).map(Figure.init)
+        let since = timeline.today.flatMap { $0.date == day ? $0.changes?.since?.at : nil }
+            .flatMap(FactoryOverviewTime.date)
+        self.init(
+            projectID: timeline.project.id, doneHours: timeline.doneWindowHours ?? 48,
+            timeZone: timeline.timeZone ?? "Europe/Copenhagen", observedAt: observed,
+            isServerStale: timeline.now.stale == true,
+            now: ledger.row(FactoryTimelineLedger.nowID)?.cells.map(Figure.init) ?? [],
+            today: header, day: day,
+            todayFrom: since.flatMap { clock.day($0) == day && clock.time($0) == "00:00" ? nil : $0 },
+            releases: Array(rows.prefix(Self.releaseLimit)))
+    }
+
+    public var isEmpty: Bool { releases.isEmpty && now.allSatisfy { $0.total == nil } }
+
+    /// One group's figure as VoiceOver says it.
+    public static func spoken(_ group: FactoryTimelineGroup, _ figure: Figure, doneHours: Int) -> String {
+        FactoryTimelineCell(group: group, total: figure.total, added: figure.added, removed: figure.removed)
+            .spoken(doneHours: doneHours)
+    }
+
+    private func clock(_ date: Date, _ locale: Locale) -> FactoryTimelineClock {
+        FactoryTimelineClock(timeZone: timeZone, now: date, locale: locale)
+    }
+
+    /// Today's movements belong to the day they were counted on; past its midnight only the totals remain.
+    public func today(at date: Date) -> [Figure] {
+        clock(date, .current).day(date) == day ? today : today.map { Figure(total: $0.total) }
+    }
+
+    /// "Today", or where it starts when that is not midnight.
+    public func todayTitle(at date: Date) -> String {
+        let clock = clock(date, .current)
+        guard clock.day(date) == day, let todayFrom else { return "Today" }
+        return "Since \(clock.time(todayFrom))"
+    }
+
+    /// "22:59", with the weekday when the reading is from an earlier day.
+    public func asOf(at date: Date, locale: Locale) -> String {
+        let clock = clock(date, locale)
+        return clock.day(observedAt) == clock.day(date)
+            ? clock.time(observedAt) : "\(clock.weekday(observedAt)) \(clock.time(observedAt))"
+    }
+
+    /// A release's time today, else its weekday.
+    public func when(_ release: Release, at date: Date, locale: Locale) -> String {
+        let clock = clock(date, locale)
+        return clock.day(release.at) == clock.day(date) ? clock.time(release.at) : clock.weekday(release.at)
+    }
+
+    /// What one read of the timeline brought.
+    public enum Read: Sendable {
+        case reading(JarvisReleaseWidgetData)
+        case failed(projectID: String, isOffline: Bool)
+        /// The server has no timeline, or there is no project to show.
+        case unavailable
+    }
+
+    /// The section after a read: an older reading never replaces a newer one, a failure keeps this project's last one
+    /// and another project's figures are never kept.
+    public static func section(
+        after read: Read, over stored: JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData>
+    ) -> JarvisWidgetSnapshot.Section<JarvisReleaseWidgetData> {
+        switch read {
+        case .reading(let data):
+            if let kept = stored.value, kept.projectID == data.projectID, kept.observedAt > data.observedAt {
+                return .init(status: .ok, value: kept)
+            }
+            return .init(status: .ok, value: data)
+        case .failed(let projectID, let isOffline):
+            return .init(
+                status: isOffline ? .offline : .error,
+                value: stored.value.flatMap { $0.projectID == projectID ? $0 : nil })
+        case .unavailable:
+            return .init(status: .error, value: nil)
+        }
+    }
+}

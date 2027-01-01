@@ -57,15 +57,21 @@ struct JarvisAgendaSmallWidget: Widget {
     }
 }
 
-struct JarvisDeliverySmallWidget: Widget {
+struct JarvisReleasesSmallWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.deliverySmall, name: .delivery, family: .systemSmall) { JarvisDeliverySmallWidgetView(entry: $0) }
+        homeWidget(.releasesSmall, name: .factoryToday, family: .systemSmall) { JarvisReleasesSmallWidgetView(entry: $0) }
     }
 }
 
-struct JarvisDeliveryMediumWidget: Widget {
+struct JarvisReleasesMediumWidget: Widget {
     var body: some WidgetConfiguration {
-        homeWidget(.deliveryMedium, name: .delivery, family: .systemMedium) { JarvisDeliveryMediumWidgetView(entry: $0) }
+        homeWidget(.releasesMedium, name: .releases, family: .systemMedium) { JarvisReleasesMediumWidgetView(entry: $0) }
+    }
+}
+
+struct JarvisReleasesLargeWidget: Widget {
+    var body: some WidgetConfiguration {
+        homeWidget(.releasesLarge, name: .releases, family: .systemLarge) { JarvisReleasesLargeWidgetView(entry: $0) }
     }
 }
 
@@ -117,18 +123,6 @@ struct JarvisGymMediumWidget: Widget {
 struct JarvisGymLargeWidget: Widget {
     var body: some WidgetConfiguration {
         homeWidget(.gymLarge, name: .displayNameGym, family: .systemLarge) { JarvisGymLargeWidgetView(entry: $0) }
-    }
-}
-
-struct JarvisFactoryStatusWidget: Widget {
-    var body: some WidgetConfiguration {
-        homeWidget(.factoryStatus, name: .factory, family: .systemSmall) { JarvisFactoryStatusWidgetView(entry: $0) }
-    }
-}
-
-struct JarvisFactoryDoneWidget: Widget {
-    var body: some WidgetConfiguration {
-        homeWidget(.factoryDone, name: .done, family: .systemSmall) { JarvisFactoryDoneWidgetView(entry: $0) }
     }
 }
 

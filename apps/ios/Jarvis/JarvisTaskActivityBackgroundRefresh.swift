@@ -114,13 +114,16 @@ final class JarvisTaskActivityBackgroundRefresh {
             )
             // Beside the Live Activities, so neither a slow badge read nor a failed activity holds the other back.
             async let badges: Void = JarvisBadges.shared.refreshInBackground(client: client)
+            async let widgets: Void = JarvisWidgetSnapshotPublisher.shared.refreshReleasesInBackground(client: client)
             do {
                 try await JarvisFactoryLiveActivityController.refreshExisting(client: client)
             } catch {
                 await badges
+                await widgets
                 throw error
             }
             await badges
+            await widgets
         }
     }
 }

@@ -510,6 +510,75 @@ final class FactoryReleaseTimelineTests: XCTestCase {
             FactoryTimelineLedger.uploadingBuilds(releases, askedAt: now.addingTimeInterval(-600), now: now), [])
     }
 
+    // MARK: - The release widgets
+
+    private var widgetTimeline: FactoryReleaseTimeline {
+        get throws {
+            let today = change(at: "2026-03-09T23:00:00.000Z", point: nil, working: group(15, 17, added: [1, 2]))
+            let points = (1...12).reversed().map { number in
+                point(
+                    String(number), at: String(format: "2026-03-10T%02d:00:00.000Z", number + 5), build: 400 + number,
+                    changes: number == 12
+                        ? change(at: "2026-03-10T16:00:00.000Z", point: "11", working: group(18, 17, removed: [3]))
+                        : nil)
+            }
+            return try decode(page(points: points, todayChanges: today))
+        }
+    }
+
+    func testTheWidgetsShowThePagesOwnRows() throws {
+        let timeline = try widgetTimeline
+        let data = JarvisReleaseWidgetData(timeline: timeline)
+        let page = rows(ledger(timeline))
+        XCTAssertEqual(data.releases.count, JarvisReleaseWidgetData.releaseLimit)
+        XCTAssertEqual(data.releases.map(\.name), page.dropFirst().prefix(10).map(\.title))
+        XCTAssertEqual(data.releases[0].figures.map(\.total), page[1].cells.map(\.total))
+        XCTAssertEqual(data.releases[0].figures[1].removed, 1)
+        XCTAssertEqual(data.now.map(\.total), [70, 17, 22, 7])
+        XCTAssertEqual(data.today[1], .init(total: 17, added: 2, removed: 0))
+        XCTAssertEqual(data.observedAt, FactoryOverviewTime.date("2026-03-10T20:59:00.000Z"))
+        XCTAssertNil(data.todayFrom)
+        // The next day keeps the totals, names weekdays and drops the day's movements.
+        let next = now.addingTimeInterval(86_400)
+        XCTAssertEqual(data.asOf(at: now, locale: locale), "21:59")
+        XCTAssertEqual(data.asOf(at: next, locale: locale), "Tue 21:59")
+        XCTAssertEqual(data.when(data.releases[0], at: next, locale: locale), "Tue")
+        XCTAssertEqual(data.today(at: next)[1], .init(total: 17))
+        XCTAssertEqual(data.todayTitle(at: next), "Today")
+    }
+
+    func testAnOlderOrFailedReadNeverReplacesTheWidgetsFigures() throws {
+        let data = JarvisReleaseWidgetData(timeline: try widgetTimeline)
+        let older = JarvisReleaseWidgetData(
+            projectID: data.projectID, doneHours: 48, timeZone: data.timeZone,
+            observedAt: data.observedAt.addingTimeInterval(-60), isServerStale: false, now: [], today: [],
+            day: data.day, todayFrom: nil, releases: [])
+        let shown = JarvisReleaseWidgetData.section(after: .reading(data), over: .init())
+        XCTAssertEqual(JarvisReleaseWidgetData.section(after: .reading(older), over: shown).value, data)
+        let failed = JarvisReleaseWidgetData.section(after: .failed(projectID: "1", isOffline: true), over: shown)
+        XCTAssertEqual(failed, .init(status: .offline, value: data))
+        XCTAssertNil(
+            JarvisReleaseWidgetData.section(after: .failed(projectID: "2", isOffline: false), over: shown).value,
+            "Another project's figures are not kept")
+        XCTAssertNil(JarvisReleaseWidgetData.section(after: .unavailable, over: shown).value)
+    }
+
+    func testReleaseWidgetsOpenReleasesAndOlderSnapshotsStillRead() throws {
+        let url = JarvisWidgetLink.url(forReleases: "7")
+        XCTAssertEqual(JarvisWidgetLink.releasesProject(for: url), "7")
+        XCTAssertEqual(JarvisWidgetLink.destination(for: url), .softwareFactory)
+        XCTAssertTrue(JarvisWidgetLink.opensReleases(JarvisWidgetLink.url(for: .releases)))
+        XCTAssertNil(JarvisWidgetLink.factoryFocus(for: url))
+        // A widget already on the Home Screen keeps its kind, so it turns into the new one.
+        XCTAssertEqual(JarvisWidgetKind.releasesSmall.rawValue, "jarvis.widget.delivery.small")
+        var snapshot = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: try JSONEncoder().encode(JarvisWidgetSnapshot())) as? [String: Any])
+        snapshot.removeValue(forKey: "releases")
+        let read = try JSONDecoder().decode(
+            JarvisWidgetSnapshot.self, from: try JSONSerialization.data(withJSONObject: snapshot))
+        XCTAssertNil(read.releases.value)
+    }
+
     // MARK: - Requests
 
     func testTheReadsAskForThePageOrDetailAndAServerWithoutThemSays404() async throws {

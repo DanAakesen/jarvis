@@ -17,6 +17,7 @@ final class JarvisWidgetSnapshotPublisher {
     private var calendarSource: JarvisBackendCalendarSource?
     private var generation = UUID()
     private var refreshingGeneration: UUID?
+    private var timelineReads: NSObjectProtocol?
 
     /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
     /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
@@ -31,6 +32,12 @@ final class JarvisWidgetSnapshotPublisher {
     private init() {
         briefing.onChange = { [weak self] in self?.publishBriefing() }
         briefing.onSeenNotRecorded = { JarvisWatchBridge.shared.homeSeenNotRecorded($0) }
+        timelineReads = NotificationCenter.default.addObserver(
+            forName: .jarvisReleaseTimelineRead, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let timeline = note.object as? FactoryReleaseTimeline else { return }
+            MainActor.assumeIsolated { self?.publishReleases(timeline) }
+        }
     }
 
     func invalidate() {
@@ -105,6 +112,7 @@ final class JarvisWidgetSnapshotPublisher {
         async let gym = loadGym(now: now)
         async let factory = loadFactory()
         async let delivery = loadDelivery(now: now)
+        async let releases = loadReleases(factoryClient)
         async let notes = loadNotes(now: now)
         async let agenda = loadAgenda(now: now)
         // Beside the widget reads, never behind them: the briefing is what Home and the Lock Screen show first.
@@ -125,11 +133,81 @@ final class JarvisWidgetSnapshotPublisher {
             apply(.failure(error), to: &snapshot.home)
         }
         apply(notesResult, to: &snapshot.notes)
+        let releaseReads = await releases
         guard generation == current else { return }
+        // A read for the page may have stored newer release figures while this ran.
+        if case .snapshot(let latest) = store.load() { snapshot.releases = latest.releases }
+        for read in releaseReads {
+            snapshot.releases = JarvisReleaseWidgetData.section(after: read, over: snapshot.releases)
+        }
         snapshot.homeBriefing = briefing.widgetSection()
         try? store.save(snapshot)
         WidgetCenter.shared.reloadAllTimelines()
         await JarvisWatchBridge.shared.publishSnapshotIfReachable()
+    }
+
+    /// The release widgets follow without the app on screen; iOS decides when this runs.
+    func refreshReleasesInBackground(client: JarvisClient) async {
+        guard let store, !JarvisComposition.accountAccessSuspended else { return }
+        let current = generation
+        var shown: String?
+        if case .snapshot(let snapshot) = store.load() { shown = snapshot.releases.value?.projectID }
+        let reads = await loadReleases(JarvisFactoryClient(client: client), project: shown)
+        guard generation == current else { return }
+        saveReleases(reads)
+    }
+
+    /// A timeline the Releases page just read reaches the widgets as it is, without another request.
+    private func publishReleases(_ timeline: FactoryReleaseTimeline) {
+        guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
+              case .snapshot(let snapshot) = store.load(),
+              snapshot.releases.value?.projectID == timeline.project.id else { return }
+        saveReleases([.reading(JarvisReleaseWidgetData(timeline: timeline))])
+    }
+
+    private func saveReleases(_ reads: [JarvisReleaseWidgetData.Read]) {
+        guard let store, !reads.isEmpty else { return }
+        var snapshot: JarvisWidgetSnapshot
+        if case .snapshot(let previous) = store.load() { snapshot = previous } else { snapshot = JarvisWidgetSnapshot() }
+        let before = snapshot.releases
+        for read in reads {
+            snapshot.releases = JarvisReleaseWidgetData.section(after: read, over: snapshot.releases)
+        }
+        guard snapshot.releases != before else { return }
+        snapshot.version = JarvisWidgetSnapshot.currentVersion
+        try? store.save(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    /// The release widgets show the first listed project, read through the same cached copy as the Releases page.
+    /// `project` skips the list when the widgets already name one.
+    private func loadReleases(
+        _ client: JarvisFactoryClient?, project: String? = nil
+    ) async -> [JarvisReleaseWidgetData.Read] {
+        guard let client else { return [] }
+        var projectID = project
+        if projectID == nil {
+            let list = await FactoryDeliveryLoader.projects(client: client)
+            guard let projects = list.value, !list.superseded else { return [] }
+            projectID = projects.first?.id
+        }
+        guard let projectID else { return [.unavailable] }
+        let repository: JarvisRepository<FactoryReleaseTimeline> = await JarvisAppCache.repository(
+            .factory, scope: JarvisFactoryClient.releaseTimelineCacheScope(projectID),
+            refreshTimeout: JarvisFactoryClient.readTimeout
+        ) { _ in .modified(try await client.releaseTimeline(projectId: projectID), validator: nil) }
+        let read = await repository.resolve()
+        guard !read.superseded else { return [] }
+        var reads = read.value.map { [JarvisReleaseWidgetData.Read.reading(.init(timeline: $0))] } ?? []
+        if let error = read.error {
+            let failure = error as? JarvisClientError
+            if failure == .httpStatus(404) { return [.unavailable] }
+            // Signed out in the background says nothing about the figures.
+            if failure != .signInRequired {
+                reads.append(.failed(projectID: projectID, isOffline: Self.isOffline(error)))
+            }
+        }
+        return reads
     }
 
     /// Writes the Home briefing section on its own after the store changed, then reloads the widgets. The Watch glance

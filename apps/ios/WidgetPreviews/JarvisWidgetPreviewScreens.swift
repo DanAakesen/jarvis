@@ -8,7 +8,8 @@ import WidgetKit
 /// Real builds contain none of this. Launch arguments:
 /// - `--widgets-preview` opens the widgets; `--widgets-page=1…5` picks the page (small widgets, large Day, Health,
 ///   Factory, Lock Screen and Control Centre), and 6…11 the Home Screen families in full colour, with the background
-///   removed and tinted (see `JarvisWidgetPreviewCard` for what those stand-ins can and cannot show).
+///   removed and tinted (see `JarvisWidgetPreviewCard` for what those stand-ins can and cannot show). 12 is the
+///   release widgets.
 /// - `--activities-preview` opens the activities; `--activities-page=1…2` picks Factory or Voice.
 /// The system's own tinted and clear renderings are approximated, not reproduced.
 private func previewPage(_ name: String) -> Int {
@@ -28,6 +29,7 @@ struct JarvisWidgetsPreviewScreen: View {
             case 4: pageFactory
             case 5: pageLock
             case 6...11: pagePresentation
+            case 12: pageReleases
             default: pageSmall
             }
         }
@@ -105,7 +107,7 @@ struct JarvisWidgetsPreviewScreen: View {
                 JarvisWidgetPreviewCard(family: .systemSmall) {
                     JarvisUpcomingWidgetView(entry: entry, family: .systemSmall)
                 }
-                JarvisWidgetPreviewCard(family: .systemSmall) { JarvisFactoryStatusWidgetView(entry: entry) }
+                JarvisWidgetPreviewCard(family: .systemSmall) { JarvisReleasesSmallWidgetView(entry: entry) }
             }
             JarvisWidgetPreviewCard(family: .systemMedium) { JarvisHomeMediumWidgetView(entry: entry) }
         }
@@ -133,12 +135,16 @@ struct JarvisWidgetsPreviewScreen: View {
 
     private var pageFactory: some View {
         VStack(spacing: 12) {
-            HStack(spacing: 12) {
-                JarvisWidgetPreviewCard(family: .systemSmall) { JarvisFactoryStatusWidgetView(entry: entry) }
-                JarvisWidgetPreviewCard(family: .systemSmall) { JarvisFactoryDoneWidgetView(entry: entry) }
-            }
             JarvisWidgetPreviewCard(family: .systemMedium) { JarvisFactoryMediumWidgetView(entry: entry) }
             JarvisWidgetPreviewCard(family: .systemLarge) { JarvisFactoryLargeWidgetView(entry: entry) }
+        }
+    }
+
+    private var pageReleases: some View {
+        VStack(spacing: 12) {
+            JarvisWidgetPreviewCard(family: .systemSmall) { JarvisReleasesSmallWidgetView(entry: entry) }
+            JarvisWidgetPreviewCard(family: .systemMedium) { JarvisReleasesMediumWidgetView(entry: entry) }
+            JarvisWidgetPreviewCard(family: .systemLarge) { JarvisReleasesLargeWidgetView(entry: entry) }
         }
     }
 

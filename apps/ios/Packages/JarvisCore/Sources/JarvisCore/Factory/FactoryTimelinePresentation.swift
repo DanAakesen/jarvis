@@ -401,6 +401,15 @@ public struct FactoryTimelineClock: Sendable {
         return formatter.string(from: date)
     }
 
+    /// "Wed".
+    public func weekday(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = calendar.timeZone
+        formatter.dateFormat = "EEE"
+        return formatter.string(from: date)
+    }
+
     public func stamp(_ date: Date) -> String { "\(dayTitle(day(date))) \(time(date))" }
 
     public func span(_ from: Date, _ to: Date) -> String {
