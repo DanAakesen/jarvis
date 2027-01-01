@@ -25,7 +25,7 @@ import {
   type PiUsage,
 } from './pricing.js';
 import { windowsPresentation } from '../core/windows-origin.js';
-import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, personalContextNote, showMeNote, voiceChannelNote } from './prompt.js';
+import { carPlayVoiceNote, chatSteeringNote, formatTurn, formatWarmup, messagesNote, personalContextNote, showMeNote, voiceChannelNote } from './prompt.js';
 import { rateLimitCodes, rateLimitDetails } from './rate-limit.js';
 import { azureToolPrefix } from './remote-mcp.js';
 import {
@@ -1822,7 +1822,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
     const deadlineAt = Math.min(started + turnTimeoutMs, input.deadlineAt ?? Infinity);
     const timedOut = () => deadline.reason instanceof DOMException && deadline.reason.name === 'TimeoutError';
     const carPlay = input.channel === 'voice' && input.voiceSurface === 'carplay';
-    const notes = [personalContextNote, showMeNote];
+    const notes = [personalContextNote, showMeNote, messagesNote];
     const selection = input.homeBriefing;
     if (channel === 'voice') notes.push(carPlay ? carPlayVoiceNote : voiceChannelNote);
     const voiceTabShared = Boolean(input.windowsVoiceTabShared && input.windowsSurface === 'browser');

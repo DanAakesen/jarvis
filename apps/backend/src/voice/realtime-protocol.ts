@@ -7,6 +7,7 @@ import type {
   VoiceTurnDetectionEagerness,
 } from '@jarvis/contracts';
 import WebSocket, { type RawData } from 'ws';
+import { MESSAGES_RULE } from '../core/messages-rule.js';
 import { OWNER_CONTEXT_ALOUD } from '../core/owner-context-aloud.js';
 import type { FoundryTokenModalityBreakdown } from '../core/usage.js';
 import type { SpokenGreetingBrief } from '../pi/greeting-continuity.js';
@@ -698,7 +699,7 @@ export function buildRealtimeInstructions(options: RealtimeSessionConfigOptions)
       `This Jarvis client supports contextual in-app UI control via ${VOICE_TOOL_NAVIGATE_JARVIS_UI} (open screen, go back, open/select visible item, filter, date range, sort, view mode${draftClause}). Use ${VOICE_TOOL_NAVIGATE_JARVIS_UI} only for Jarvis UI navigation, selection, filtering, or non-submitted local draft staging/undo. After filling a draft, acknowledge ONLY local staging (for example: "Draft filled, staged locally, not saved") — never claim a draft was saved, submitted, or sent. Route "save that" / "gem det" and every persistent write, data question, or external action to ${VOICE_TOOL_ASK_JARVIS} (PI), and never retry an unverified navigation or draft command automatically.`,
     );
   }
-  if (!options.phoneMode) suffixes.push(ACTION_ROUTING_NOTE);
+  if (!options.phoneMode) suffixes.push(ACTION_ROUTING_NOTE, MESSAGES_RULE);
   if (!options.phoneMode && options.startupGreeting) suffixes.push(startupGreetingNote(options.startupGreeting));
   if (options.proactiveContext?.trim()) {
     suffixes.push(

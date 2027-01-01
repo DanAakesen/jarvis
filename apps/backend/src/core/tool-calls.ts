@@ -243,7 +243,7 @@ export function confirmToolCall(
     if (tool === 'apple_maps') return confirmAppleMaps(result);
     if (tool === 'draft_message') {
       switch ((result as { status?: unknown } | null)?.status) {
-        case 'ready': return 'Draft prepared on iPhone. Sending and delivery are unconfirmed.';
+        case 'pending_on_iphone': return 'Passed to iPhone. Sending unconfirmed.';
         case 'revised': return 'Messages preview revised on iPhone. Nothing sent.';
         case 'composer_requested': return 'Apple’s composer requested on iPhone. Sending and delivery are unconfirmed.';
         case 'cancellation_requested': return 'Messages preview cancelled on iPhone. Nothing sent.';

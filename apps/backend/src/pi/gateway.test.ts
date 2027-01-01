@@ -16,7 +16,7 @@ import { briefingTurn, createHomeBriefing, type BriefingStore, type HomeBriefing
 import { registerBriefingRoutes } from '../home/briefing-routes.js';
 import { createMemoryProactiveStore } from '../proactive/store.js';
 import { createMemoryPiSituationStore, createPiSituationService } from './situation.js';
-import { personalContextNote, showMeNote } from './prompt.js';
+import { messagesNote, personalContextNote, showMeNote } from './prompt.js';
 import { createPiGateway, createUnconfiguredPiAgent, type PiToolActivity } from './gateway.js';
 import { createOwnerGreetingContinuity } from './greeting-continuity.js';
 import { createVaultPiContext, gateVaultReadOnNotesSource } from './vault-context.js';
@@ -399,7 +399,7 @@ describe('PI gateway', () => {
     expect(responses[0]!.body).toMatchObject({ conversation: 'conv_1', stream: true });
     const first = (responses[0]!.body!.input as Array<{ content: string }>)[0]!.content;
     const second = (responses[1]!.body!.input as Array<{ content: string }>)[0]!.content;
-    expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\n\[For this request,[^\]]+\]\n\n\[When Dan asks to see [^\]]+\]\n\nhi$/u);
+    expect(first).toMatch(/^\[Turn jt-[A-Za-z0-9_-]{22} \| 2026-11-15 17:00 Europe\/Copenhagen\]\nCONTEXT BLOCK\n\n\[For this request,[^\]]+\]\n\n\[When Dan asks to see [^\]]+\]\n\n\[For Messages,[^\]]+\]\n\nhi$/u);
     expect(second).not.toContain('CONTEXT BLOCK');
     // An existing conversation keeps its context unsent, yet still gets the show-me note with the next message.
     expect(second).toContain(showMeNote);
@@ -1048,11 +1048,11 @@ describe('PI gateway', () => {
       for (const text of [chat, wake]) {
         for (const block of [context, environment, situation, overview.text]) expect(text).toContain(block);
       }
-      // Both share the same authoritative blocks. Only the foreground turn gets the request-specific recall and show-me notes.
+      // Both share the same authoritative blocks. Only the foreground turn gets the request-specific recall, show-me and Messages notes.
       expect(chat).toContain(personalContextNote);
       expect(chat).toContain(showMeNote);
       const shape = (text: string | undefined, message: string) => text?.replace(/jt-[A-Za-z0-9_-]{22}/u, '[turn]').replace(message, '[message]');
-      expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat?.replace(`${personalContextNote}\n\n${showMeNote}\n\n`, ''), 'CHAT MESSAGE'));
+      expect(shape(wake, 'WAKE MESSAGE')).toBe(shape(chat?.replace(`${personalContextNote}\n\n${showMeNote}\n\n${messagesNote}\n\n`, ''), 'CHAT MESSAGE'));
     });
 
     it('attaches the complete current owner block once for events, scheduled wakes and rehearsals', async () => {
