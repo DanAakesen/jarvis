@@ -12,7 +12,7 @@ export type Places = Record<string, Box>;
 /** `auto` marks places that were only read from the page's own arrangement: saving them keeps the tab as the page lists it. */
 export type TabLayout = { columns: number; items: Places; hidden: string[]; auto?: boolean };
 // Saved layouts are keyed by title, so a reworded panel keeps its key and only shows the new name.
-const names: Record<string, string> = { Energy: "Calories", "Energy budget": "Calorie budget" };
+const names: Record<string, string> = { Energy: "Calories", "Energy budget": "Calorie budget", Shipped: "Merged" };
 export const panelName = (title: string) => names[title] ?? title;
 type All = Record<string, TabLayout>;
 type Scope = { page: string; editing: boolean; places: Places | null; hidden: string[]; set: (items: Places) => void; hide: (title: string) => void; register: (title: string, w: number) => () => void };

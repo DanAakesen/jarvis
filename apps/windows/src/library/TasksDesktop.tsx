@@ -2,17 +2,19 @@ import { useReflow } from "../design/useReflow";
 import { usePageState, usePageTopic } from "../design/PageMemory";
 import { Roll } from "../design/Roll";
 import { tick } from "../design/motion";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { DateInput, TimeInput } from "../design/DateInput";
 import { ArrowLeft, ArrowUpRight, Briefcase, House, CalendarBlank, Flag, Bell, Check, CheckCircle, FileText, MagnifyingGlass, PencilSimple, Plus, PushPin, X } from "@phosphor-icons/react";
 import { formatDate, localDate, type Library, type Scope, type Task } from "./useLibrary";
-import { DeleteRecord, ListState, MoveButtons, Seg, useChange, VaultFresh, type RecordPane } from "./DesktopParts";
+import { DeleteRecord, ListState, MoveButtons, PinTaskButton, Seg, useChange, usePinFocus, VaultFresh, type RecordPane } from "./DesktopParts";
 import { weekStrip } from "./task-week.mjs";
 import { doneShown, groupNames, groupOf, taskList } from "./task-list.mjs";
 import { useControl, useControlPart, useVisibleKeys, type ControlItem } from "../control/useWorkspaceControl";
 import { useGuidedView } from "../control/useGuidedView";
 import { resolveTasksGuide } from "../control/guided-data-views.mjs";
 import "../design/library.css";
+import { GroceryList } from "./GroceryList";
+import { showsGroceries, type Groceries } from "./useGroceries";
 
 export { groupNames, groupOf };
 
@@ -169,13 +171,15 @@ export function TaskDetail({ library, task, existing, showSource, pane }: { libr
   </form>;
 }
 
-export function TasksDesktop({ library, showSource }: { library: Library; showSource: (id: string) => void }) {
+export function TasksDesktop({ library, groceries, showSource }: { library: Library; groceries: Groceries; showSource: (id: string) => void }) {
   const { tasks, notes, scope, setScope, taskScope, toggleTask } = library;
   const { anchor, draft, query } = tasks;
   const list = useReflow<HTMLElement>(tasks.items, ".jv-task");
   const today = localDate();
   const [day, setDay] = usePageState("day", "");
-  usePageTopic([scope, day, draft?.title].filter(Boolean).join(" · "));
+  const grocery = useSyncExternalStore(groceries.subscribe, groceries.snapshot);
+  const onGroceries = showsGroceries(grocery, draft?.id);
+  usePageTopic(onGroceries ? "Groceries" : [scope, day, draft?.title].filter(Boolean).join(" · "));
   const [allDone, setAllDone] = usePageState("done", false);
   const [ordering, setOrdering] = useState(false);
   const [adding, setAdding] = useState("");
@@ -192,7 +196,7 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
   function add() {
     const title = adding.trim().slice(0, 400);
     quick.current = title;
-    library.suggestTask(title, day === "undated" ? "" : /^\d{4}-/.test(day) ? day : null, scope);
+    library.suggestTask(title, /^\d{4}-/.test(day) ? day : null, scope);
     setAdding("");
   }
 
@@ -214,34 +218,41 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
 
   // Voice and Chat can point at what is on screen: the scope choices, then the rows in the order drawn and in sight.
   const scroller = useRef<HTMLDivElement>(null);
+  const focusPin = usePinFocus(scroller, pins);
   const opened = (id: string) => (state: { surface: string; parts: Record<string, any> }) => state.surface === "tasks" && state.parts.tasks?.selected === id;
   const rows: ControlItem[] = [
     ...pending.map(edit => ({ key: "task-edit:" + edit.draft.id, label: "Unsaved task · " + (edit.draft.title || "Untitled task"), action: "open" as const, run: () => openEdit(edit.draft.id), check: opened(edit.draft.id) })),
     ...groups.flatMap(group => group.shown.map(task => ({ key: "task:" + task.id, label: group.name + " · " + name(task), action: "open" as const, run: () => tasks.open(task.id), check: opened(task.id) }))),
   ];
-  const visible = useVisibleKeys(scroller, rows.map(row => row.key).join("\n"));
-  useControlPart(useControl(), "tasks", [
+  const visible = useVisibleKeys(scroller, onGroceries ? "" : rows.map(row => row.key).join("\n"));
+  useControlPart(useControl(), "tasks", onGroceries ? [] : [
     ...(["All", "Work", "Personal"] as Scope[]).map(value => ({ key: "scope:" + value, label: "Task scope · " + value + (value === scope ? " (shown)" : ""), action: "select" as const,
       run: () => setScope(value), check: (state: { parts: Record<string, any> }) => state.parts.tasks?.scope === value })),
     ...rows.filter(row => visible.has(row.key)),
   ], { scope, selected: draft?.id ?? null });
-  useGuidedView("tasks", request => resolveTasksGuide(request, {
-    signedOut: library.remote && !library.account,
-    loading: library.loading,
-    error: !!library.error && tasks.rows.length === 0,
-    scope,
-    day,
-    query,
-    today: localDate(),
-    groups,
-    filteredCount: filtered.length,
-    listElement: list.current,
-    groupElement: groupName => Array.from(scroller.current?.querySelectorAll<HTMLElement>('[role="group"]') ?? []).find(el => el.getAttribute("aria-label") === groupName) ?? null,
-  }, {
-    setScope,
-    setDay,
-    clearQuery: () => tasks.setQuery(""),
-  }));
+  useGuidedView("tasks", request => {
+    // A task view asked for while Groceries is open switches back first, then resolves on the next look.
+    if (onGroceries) { groceries.show("tasks"); return null; }
+    return resolveTasksGuide(request, {
+      signedOut: library.remote && !library.account,
+      loading: library.loading,
+      error: !!library.error && tasks.rows.length === 0,
+      scope,
+      day,
+      query,
+      today: localDate(),
+      groups,
+      filteredCount: filtered.length,
+      listElement: list.current,
+      groupElement: groupName => Array.from(scroller.current?.querySelectorAll<HTMLElement>('[role="group"]') ?? []).find(el => el.getAttribute("aria-label") === groupName) ?? null,
+    }, {
+      setScope,
+      setDay,
+      clearQuery: () => tasks.setQuery(""),
+    });
+  });
+  const viewSwitch = <Seg label="Tasks view" control value={onGroceries ? "Groceries" : "Tasks"} options={["Tasks", "Groceries"]}
+    onChange={value => groceries.show(value === "Groceries" ? "groceries" : "tasks", draft?.id ?? null)} />;
 
   function row(task: Task, pinnedIds?: string[]) {
     const selected = task.id === anchor?.id, late = !task.done && !!task.due && task.due < today;
@@ -253,7 +264,6 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
           <span className="jv-row">
             <Priority task={task} />
             <span className="jv-task__title jv-trunc" title={name(task)}>{name(task)}</span>
-            {library.taskPinned(task) && <PushPin className="jv-task__pin" weight="fill" aria-hidden="true" />}
           </span>
           <span className="jv-row"><TaskScope value={taskScope(task)} />
             <span className="jv-task__src jv-trunc" title={sourceName(task.noteId)}><span className="jv-trunc">{sourceName(task.noteId)}</span></span>
@@ -264,15 +274,22 @@ export function TasksDesktop({ library, showSource }: { library: Library; showSo
           {late && <span className="jv-sr">Overdue, </span>}{dueText(task, today)}
         </span>}
       </button>
+      <PinTaskButton library={library} task={task} onPin={focusPin} />
       {pinnedIds && <MoveButtons name={task.title} ids={pinnedIds} index={pinnedIds.indexOf(library.taskPinId(task))} disabled={order.busy} onChange={reorder} />}
     </div>;
   }
+
+  if (onGroceries) return <div className="jv jv-page jv-lib-page jv-tasks-page">
+    <header className="jv-pagehead"><h1>Tasks</h1><span className="jv-grow" />{viewSwitch}</header>
+    <div className="jv-lib-cols"><GroceryList groceries={groceries} /></div>
+  </div>;
 
   return <div className="jv jv-page jv-lib-page jv-tasks-page">
     <header className="jv-pagehead"><h1>Tasks</h1>
       <VaultFresh library={library} />
       <span className="jv-sub">{open} open · {tiles[0].count} overdue</span>
       <span className="jv-grow" />
+      {viewSwitch}
       <Seg label="Task scope" value={scope} options={["All", "Work", "Personal"] as Scope[]} onChange={setScope} />
       <Seg label="Sort tasks" value={library.prefs.taskSort} options={[["due", "Due"], ["priority", "Priority"]]} onChange={value => void order.perform(() => library.preference({ op: "taskSort", value }))} />
       <label className="jv-field jv-lib-search"><MagnifyingGlass size={14} aria-hidden="true" />

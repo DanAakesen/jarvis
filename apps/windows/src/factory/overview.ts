@@ -31,8 +31,10 @@ export const testAction = "Try it and say whether it works";
 export const testsSorted = (overview: Overview) => overview.counts.awaitingTest !== undefined;
 /** Waits on Dan: a decision, a test, or one of the two when the labels are unknown. */
 export const forDan = (tone: ShownTone) => tone === "needs_dan" || tone === "test" || tone === "needs_you";
-/** The one "Needs you" total: every decision, test and unsorted wait. */
+/** Everything that waits on Dan. It only says whether anything waits: decisions and tests are never shown as one figure. */
 export const waitingCount = (counts: ShownOverview["counts"]) => counts.needsDan + (counts.tests ?? 0) + (counts.unverified ?? 0);
+/** What may be a decision. Tests are counted apart, so they never read as something to decide. */
+export const decisionCount = (counts: ShownOverview["counts"]) => counts.needsDan + (counts.unverified ?? 0);
 const waits = (tone: ShownTone) => tone === "queued" || tone === "test" || tone === "needs_you";
 export const stepNames: Record<OverviewStepId, string> = { queued: "Queued", coding: "Coding", pull_request: "PR open", checks: "Checks", review: "Review", merged: "Merged", released: "Released" };
 export const priorityNames = { high: "High", normal: "Normal", low: "Low" } as const;
@@ -116,13 +118,23 @@ export function openSummary(overview: ShownOverview) {
 /** What waits on Dan about a task or its issue: a decision or a test. Only a decision makes a task red. */
 export const waitingFor = (overview: ShownOverview | undefined, task: { id: string; issueNumber?: number }) =>
   overview?.items.find(item => forDan(item.tone) && (item.taskId === task.id || item.issue.number === task.issueNumber));
+export type BoardTest = { state: "ready" | "decision" | "held" | "unknown"; column: "needs_dan" | "in_progress" | "backlog" | "done"; item?: ShownItem };
+/** Where the Board puts an issue labelled `awaiting-test`. The label alone never makes it ready: the report holds one back while it is
+ *  deploying, failed to deploy, deferred or blocked, and a report that lacks the issue or predates its last change says nothing. */
+export function boardTest(overview: ShownOverview | undefined, issue: { number: number; updatedAt: string }): BoardTest {
+  const item = overview?.items.find(entry => entry.issue.number === issue.number);
+  if (!item || item.tone === "needs_you" || Date.parse(issue.updatedAt) > Date.parse(item.evidenceAt)) return { state: "unknown", column: "needs_dan", item };
+  if (item.tone === "test") return { state: "ready", column: "needs_dan", item };
+  if (item.tone === "needs_dan") return { state: "decision", column: "needs_dan", item };
+  return { state: "held", column: item.tone === "working" ? "in_progress" : item.tone === "done" ? "done" : "backlog", item };
+}
 export type Failure = { key: string; error: string } | null;
 /** A failed read stays failed while it is retried: only a report that lands clears it. */
 export const keepFailure = (previous: Failure, read: { key: string; loading: boolean; error?: string }): Failure =>
   read.error ? { key: read.key, error: read.error } : read.loading && previous?.key === read.key ? previous : null;
 /** The tones with their counts, in the order they are drawn. A tone with nothing in it still shows its zero, except unread labels. */
 export const toneCounts = (overview: ShownOverview) => (["needs_dan", "test", "needs_you", "working", "queued", "done"] as const)
-  .map(tone => ({ tone, name: toneNames[tone], count: overview.counts[countKey[tone]] ?? 0 }))
+  .map(tone => ({ tone, name: tone === "needs_you" ? "Not sorted" : toneNames[tone], count: overview.counts[countKey[tone]] ?? 0 }))
   .filter(({ tone, count }) => tone !== "needs_you" || count > 0);
 /** "Last available" once the server says it could not refresh, or when this app could not reach it. */
 export const freshness = (overview: ShownOverview, failed: boolean) => overview.stale || failed ? "stale" as const : undefined;

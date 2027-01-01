@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKey, type PointerEvent as ReactPointer } from "react";
 import { ArrowClockwise, MagnifyingGlass, PencilSimpleLine, SidebarSimple, Signature, X, Envelope } from "@phosphor-icons/react";
 import { Button, IconButton } from "../design/Buttons";
 import { Menu, MenuRow } from "../design/Menu";
-import { notify } from "../design/Feedback";
+import { notify, withdraw } from "../design/Feedback";
 import { still } from "../design/motion";
 import { Empty, Loading } from "../design/Widget";
 import { useExitGuard } from "../ui/useExitGuard";
@@ -11,23 +11,22 @@ import "./mail.css";
 import { MailCompose } from "./MailCompose.tsx";
 import { MailList } from "./MailList.tsx";
 import { MailReader } from "./MailReader.tsx";
+import { createReading } from "./reading.ts";
 import { Slot } from "./Slot.tsx";
 import { dropAction, MailSidebar } from "./MailSidebar.tsx";
 import { askJarvis, chosenMessage, deriveSelection, findDraftId, isUnsent, onMailIntent, setMailSelection, takeMailIntent } from "./assist.ts";
 import { adrift, remember, restore, type Spot } from "./focus.ts";
-import { draftUnreadable, gmailDrafts } from "./compose.ts";
+import { draftKeepsContent, draftNotOpened, draftSentOrRemoved, draftUnreadable, gmailDrafts, type Composer } from "./compose.ts";
 import { riskyFile, senderName } from "./format.ts";
-import { MailError, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
+import { MailError, draftGone, type ActionKind, type Attachment, type Draft, type DraftMode, type FolderId, type Label, type Message, type Place, type Thread } from "./mail-types.ts";
 import { leaves, visibleItems, type MailState } from "./mail-store.ts";
 import { useReaderHeight } from "./readerHeight.ts";
 import { kept, useMailStore, useWriting } from "./useMail.ts";
+import { parkedEvent, readParked, writeParked, type Held } from "./parked.ts";
 
 type Chip = "all" | "unread" | "needs_reply";
 type Dialog = { title: string; body?: string; confirm: string; cancel?: string; input?: { label: string; value: string; multiline?: boolean; max?: number }; danger?: boolean; resolve: (value: string | null) => void };
 type Layout = { side: boolean; sideW: number };
-type Held = { threadId: string; mode: DraftMode; messageId?: string };
-/** Replies the person closed, by draft: a conversation can hold several, for different messages. Only hints; the draft in the service says what it answers. */
-type Parked = Record<string, Held>;
 /** Sends whose Undo or failure still has to bring a draft back: the receipt names the send, not the draft, so the pointer is kept here. */
 type Outbox = Record<string, { draftId: string; at: number }>;
 
@@ -37,26 +36,7 @@ const readLayout = (): Layout => {
   catch { return { side: false, sideW: 208 }; }
 };
 const signatureKey = (account: string) => "jarvis.windows.mail.signature." + account;
-// Replies the person closed and can resume, and sends whose Undo or outcome the list still has to act on. A draft lives in the service; these are only pointers to it.
-const parkedKey = (account: string) => "jarvis.windows.mail.replies." + account;
-const modes: DraftMode[] = ["reply", "reply_all", "forward", "compose"];
-const readParked = (account: string): Parked => {
-  const out: Parked = {};
-  try {
-    const raw = JSON.parse(localStorage.getItem(parkedKey(account)) ?? "{}");
-    if (!raw || typeof raw !== "object") return out;
-    for (const [key, v] of Object.entries(raw as Record<string, Record<string, unknown>>)) {
-      if (!v || typeof v !== "object") continue;
-      const mode = modes.includes(v.mode as DraftMode) ? v.mode as DraftMode : "reply";
-      const messageId = typeof v.messageId === "string" ? v.messageId : undefined;
-      // The first version kept one entry per conversation, keyed by the conversation and holding the draft id.
-      if (typeof v.draftId === "string") out[v.draftId] = { threadId: key, mode, messageId };
-      else if (typeof v.threadId === "string") out[key] = { threadId: v.threadId, mode, messageId };
-    }
-  } catch { /* no pointers: the drafts are still in the Drafts folder */ }
-  return out;
-};
-const writeParked = (account: string, all: Parked) => { try { if (Object.keys(all).length) localStorage.setItem(parkedKey(account), JSON.stringify(all)); else localStorage.removeItem(parkedKey(account)); } catch { /* the pointer then lasts until the draft is found in Drafts */ } };
+// Sends whose Undo or outcome the list still has to act on. A draft lives in the service; these are only pointers to it.
 const outboxKey = (account: string) => "jarvis.windows.mail.outbox." + account;
 const outboxDays = 3;
 const readOutbox = (account: string | null): Outbox => {
@@ -112,6 +92,8 @@ function Separator({ label, value, min, max, set, commit }: { label: string; val
 export function MailView({ account }: { account: string | null }) {
   const { runtime, store, state } = useMailStore(account);
   const accountId = state.accountId;
+  // One per connected account, so nothing read for an earlier one can be shown under this one.
+  const reading = useMemo(() => accountId ? createReading(store.adapter, window.jarvisWindow?.mailPictures) : undefined, [store, accountId]);
   const writing = useWriting(store, accountId);
   const { composer } = writing;
   const [layout, setLayoutState] = useState(readLayout);
@@ -132,6 +114,11 @@ export function MailView({ account }: { account: string | null }) {
   const [ghost, setGhost] = useState<{ id: string; detail: MailState["detail"]; height: number } | null>(null);
   const [replyClosing, setReplyClosing] = useState(false);
   const [parkedTick, setParkedTick] = useState(0);
+  useEffect(() => {
+    const reread = () => setParkedTick(n => n + 1);
+    window.addEventListener(parkedEvent, reread);
+    return () => window.removeEventListener(parkedEvent, reread);
+  }, []);
   const cols = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const searchBox = useRef<HTMLInputElement>(null);
@@ -212,9 +199,11 @@ export function MailView({ account }: { account: string | null }) {
     if (!w) return true;
     await w.composer.flush();
     if (w.composer.state.phase === "ready" && (w.composer.state.saveError || w.composer.hasUnsaved())) {
-      const final = w.composer.state.final;
-      const choice = await ask(final
-        ? { title: "This draft can’t be saved", body: "Gmail can’t read all of this draft, so your edits can’t be saved. Leave and they are lost. Copy your text or open the draft in Gmail first.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
+      const { final, removed, saveError } = w.composer.state;
+      const choice = await ask(removed
+        ? { title: "This draft was removed elsewhere", body: "Leave and your unsaved text is lost. Keep editing to save it as a new draft.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
+        : final
+        ? { title: "This draft can’t be saved", body: saveError === draftKeepsContent ? "Saving here would remove its links or pictures. Leave and your edits are lost. Copy your text or make the change in Gmail first." : "Gmail can’t read all of this draft, so your edits can’t be saved. Leave and they are lost. Copy your text or open the draft in Gmail first.", confirm: "Leave anyway", cancel: "Keep editing", danger: true }
         : { title: "This draft could not be saved", body: "Leave and the last changes are lost. Keep editing to try again.", confirm: "Leave anyway", cancel: "Keep editing", danger: true });
       if (choice === null) return false;
       writing.drop();
@@ -226,6 +215,7 @@ export function MailView({ account }: { account: string | null }) {
   function park() {
     const w = writing.writing, draftId = w?.composer.state.draft?.draftId;
     if (!w || !accountId || !w.inline || !kept(w) || !draftId || !w.threadId) return;
+    if (w.composer.state.removed) return unpark(draftId);
     writeParked(accountId, { ...readParked(accountId), [draftId]: { threadId: w.threadId, mode: w.mode, messageId: w.messageId } });
     setParkedTick(n => n + 1);
   }
@@ -260,6 +250,7 @@ export function MailView({ account }: { account: string | null }) {
   /** The row folds away; whatever is being written is saved and stays mounted until the fold is done. */
   async function closeRow() {
     if (!(await saveWriting())) return;
+    store.forgo();
     if (state.openId) carry([state.openId]);
     afterShut.current = () => { park(); void writing.leave(); };
     setClosing(true);
@@ -278,18 +269,18 @@ export function MailView({ account }: { account: string | null }) {
     setActive("");
     setReplyClosing(false);
     if (thread.draftId && state.place.kind === "folder" && state.place.id === "drafts") { await openDraft(thread.draftId); return; }
-    void openRow(thread.threadId, thread.messageId);
+    void openRow(thread.threadId, thread.messageId, true);
   }
   // A row names its conversation's newest message. When that turns out to be a saved draft, the newest mail is the one in view instead.
   const rowTarget = useRef("");
-  /** Opens a row. One that is open folds away while this one opens, so the rows move continuously. Resolves when the conversation has been read. */
-  function openRow(threadId: string, messageId?: string): Promise<void> {
+  /** Opens a row. One that is open folds away while this one opens, so the rows move continuously. Resolves when the conversation has been read. `markRead` says Dan opened it. */
+  function openRow(threadId: string, messageId?: string, markRead = false, folder?: FolderId): Promise<void> {
     if (state.openId && state.openId !== threadId && state.detail) setGhost({ id: state.openId, detail: state.detail, height: height.shown });
     setClosing(false);
     setActive(messageId ?? "");
     rowTarget.current = messageId ?? "";
     if (pin && pin.id !== threadId) setPin(null);
-    const read = store.open(threadId, messageId);
+    const read = store.open(threadId, messageId, { markRead, folder });
     requestAnimationFrame(() => reveal(threadId));
     return read;
   }
@@ -310,12 +301,34 @@ export function MailView({ account }: { account: string | null }) {
       if (store.state.openId !== message.threadId) return;
       if (draftId) return void await resume(draftId);
       notify("That draft is no longer in Drafts. It may have been changed or sent.", { error: true });
-      void store.open(message.threadId, undefined, { fresh: true });
+      void store.open(message.threadId, undefined, { fresh: true, current: true });
     } catch (error) { notify(reason(error, "Drafts could not be read. Try again."), { error: true }); }
     finally { finding.current = false; }
   }
 
-  const gone = "That draft was sent or removed. Check Sent.";
+  // One notice per draft: its latest outcome replaces what was said before, and opening it takes it down.
+  const draftTag = (draftId: string) => "mail-draft:" + accountId + ":" + draftId;
+  /** A draft the provider confirmed is missing: its own pointer goes, it is said once and Drafts is read again. Nothing else is touched. */
+  function saidGone(draftId: string) {
+    unpark(draftId); notify(draftSentOrRemoved, { error: true, tag: draftTag(draftId) });
+    store.invalidate();
+    if (store.state.place.kind === "folder" && store.state.place.id === "drafts") void store.load({ fresh: true });
+  }
+  // Missing when the editor read it, on the first try or a Retry: there is nothing to write in, so it closes.
+  const dismissed = useRef<Composer | null>(null);
+  function closeGone(made: Composer, draftId: string) {
+    if (dismissed.current === made) return;
+    dismissed.current = made;
+    writing.close(made);
+    saidGone(draftId);
+  }
+  useEffect(() => {
+    const w = writing.writing;
+    if (!w?.draftId) return;
+    if (writing.state.phase === "ready") withdraw(draftTag(w.draftId));
+    else if (writing.state.phase === "failed" && writing.state.removed) closeGone(w.composer, w.draftId);
+  }, [writing.state]);
+
   /**
    * Opens a saved draft where it belongs: beside the exact original it answers, read from the draft's own source (`threadId`, `messageId`
    * and mode), the same way from the Drafts folder, Resume, Undo and a failed send. The service is the authority; the pointers kept on this PC
@@ -324,18 +337,24 @@ export function MailView({ account }: { account: string | null }) {
    */
   async function openDraft(draftId: string): Promise<boolean> {
     let draft: Draft;
+    const tag = draftTag(draftId);
     try { draft = await store.adapter.getDraft(draftId); }
     catch (error) {
-      if (error instanceof MailError && error.code === "not-found") { unpark(draftId); notify(gone, { error: true }); }
-      else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, open: () => openLink(gmailDrafts) });
-      else notify(reason(error, "That draft could not be opened. It is still saved."), { error: true });
+      if (draftGone(error)) saidGone(draftId);
+      else if (error instanceof MailError && error.code === "content") notify(draftUnreadable.open, { error: true, tag, open: () => openLink(gmailDrafts) });
+      else notify(error instanceof MailError && error.code === "not-found" ? draftNotOpened : reason(error, draftNotOpened), { error: true, tag });
       return false;
     }
     const { threadId, messageId } = draft;
+    /** The editor reads the draft once more, so it can fail too. */
+    const failed = (made: Composer) => {
+      if (made.state.removed) return closeGone(made, draftId);
+      notify(made.state.error, { error: true, tag });
+    };
     const alone = async (why?: string) => {
       store.closeDetail(); setGhost(null); setClosing(false); setReplyClosing(false); setActive("");
       const made = await writing.begin({ mode: "compose", draftId });
-      if (made?.state.phase === "failed") { if (!made.state.final) notify(gone, { error: true }); return false; }
+      if (made?.state.phase === "failed") { if (!made.state.final) failed(made); return false; }
       if (why) notify(why);
       return true;
     };
@@ -349,7 +368,13 @@ export function MailView({ account }: { account: string | null }) {
     const row = store.state.detail!.thread;
     if (!store.state.items.some(t => t.threadId === threadId)) setExtra(row);
     const made = await writing.begin({ mode: draft.mode, threadId, messageId, draftId, inline: true });
-    if (made?.state.phase === "failed") { void writing.leave(); notify(made.state.final ? draftUnreadable.open : gone, { error: true, ...(made.state.final ? { open: () => openLink(gmailDrafts) } : {}) }); return false; }
+    if (made?.state.phase === "failed") {
+      // A removed draft's editor is closed by `failed`.
+      if (!made.state.removed) void writing.leave();
+      if (made.state.final) notify(draftUnreadable.open, { error: true, tag, open: () => openLink(gmailDrafts) });
+      else failed(made);
+      return false;
+    }
     return true;
   }
 
@@ -377,7 +402,7 @@ export function MailView({ account }: { account: string | null }) {
     const out = await store.act(action, target, labelId).finally(settled);
     if (!out || !out.applied || action === "read" || action === "unread") return;
     if (leaving) { park(); void writing.leave(); }
-    if (out.undo) notify(phrase[action], { undo: () => { void store.undo(out.undo!); } });
+    if (out.undo) notify(out.applied < target.length ? phrase[action] + " " + out.applied + " of " + target.length : phrase[action], { undo: () => { void store.undo(out.undo!); } });
   }
 
   // Two presses can arrive before React mounts the editor, including across a refresh or a draft save.
@@ -407,8 +432,8 @@ export function MailView({ account }: { account: string | null }) {
     if (startingReply.current) return;
     startingReply.current = true;
     try {
-      // Mark as read can still be refreshing the original when a new suggestion is requested.
-      if (withJarvis) await store.refreshed();
+      // A new suggestion, or a reply draft, waits for a change still on its way (the read of an opened conversation) so it names the current message.
+      await store.refreshed();
       const current = store.state.accountId === accountId && store.state.openId === threadId
         ? store.state.detail?.messages.find(m => m.messageId === messageId) : undefined;
       if (!current) { notify("Reopen the original message before replying.", { error: true }); return; }
@@ -521,7 +546,7 @@ export function MailView({ account }: { account: string | null }) {
       const intent = takeMailIntent();
       if (!intent) return;
       if (intent.compose) void compose();
-      else if (intent.thread) { const { threadId, messageId } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId); }); }
+      else if (intent.thread) { const { threadId, messageId, folder } = intent.thread; void leaveWriting().then(stay => { if (!stay) return; setCursor(threadId); setAim(messageId ? { id: messageId, n: Date.now() } : null); void openRow(threadId, messageId, true, folder); }); }
     };
     take();
     return onMailIntent(take);
@@ -579,7 +604,8 @@ export function MailView({ account }: { account: string | null }) {
     event.preventDefault();
   }
 
-  const unreadTotal = state.labels.find(l => l.id === "INBOX")?.unread;
+  // The header speaks only for the Inbox while it is on screen, as on the iPhone; other folders show theirs beside their names.
+  const unreadTotal = state.place.kind === "folder" && state.place.id === "inbox" ? state.labels.find(l => l.id === "INBOX")?.unread : undefined;
   const dragIds = (thread: Thread) => state.selected.includes(thread.threadId) ? state.selected : [thread.threadId];
   const placeName = store.placeName();
   const showSide = narrow ? pane === "side" : layout.side;
@@ -607,6 +633,12 @@ export function MailView({ account }: { account: string | null }) {
     const el = event.target as HTMLElement;
     if (!el.closest(".jv-mail-over, [role=dialog]")) outside.current = remember(el);
   };
+
+  // A message whose formatted view landed may make its row taller: keep it in view unless the person has scrolled past it.
+  useEffect(() => {
+    const area = box.current, row = height.settled ? document.getElementById("mail-row-" + height.settled) : null;
+    if (area && row && row.getBoundingClientRect().top >= area.getBoundingClientRect().top) reveal(height.settled!);
+  }, [height.settled]);
 
   // Fit takes the open row to the top of the list and Restore returns the list to where it was, both from where it is now.
   const listAt = useRef<number | null>(null);
@@ -655,11 +687,11 @@ export function MailView({ account }: { account: string | null }) {
 
   const slotFor = (threadId: string) => {
     const reader = (detail: MailState["detail"], frozen: boolean) => <MailReader state={{ detail, detailState: frozen ? "idle" : state.detailState, detailError: state.detailError, detailRetryAt: frozen ? null : state.detailRetryAt, detailContent: !frozen && state.detailContent, recovery: state.recovery, recoverAt: state.recoverAt }}
-      place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen}
+      place={state.place} status={state.status} active={active} setActive={setActive} aim={aim} height={height} frozen={frozen} reading={reading}
       act={a => void act(a, [threadId])} label={anchor => openLabelMenu(anchor, [threadId])}
       reply={(mode, message) => void reply(mode, message)} suggest={message => void reply("reply", message, true)}
-      ask={text => askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: state.detail, active }))}
-      editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true })} recover={() => void store.recover(threadId)}
+      ask={text => void store.refreshed().then(() => { if (store.state.openId === threadId) askChat(text, deriveSelection({ ready, assist: !!caps?.assist, accountId, writing: false, composerSelection: null, detail: store.state.detail, active })); })}
+      editDraft={caps?.drafts ? message => void editDraft(message) : undefined} download={(m, f) => void download(m, f)} openLink={openLink} retry={() => void store.open(threadId, undefined, { retry: true, markRead: true })} recover={() => void store.recover(threadId)}
       compose={!frozen && composer && writing.writing?.inline && writing.writing.threadId === threadId ? <MailCompose composer={composer} state={writing.state} page={false} touch={writing.touch} close={() => void closeReply()}
         sent={sentFrom} retry={() => void composer.retry()} assist={caps?.assist ? askChat : undefined}
         suggest={writing.writing.source ? () => void suggestAgain() : undefined} openLink={openLink} /> : undefined}

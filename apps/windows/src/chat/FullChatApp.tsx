@@ -39,6 +39,7 @@ import { Button, IconButton } from "../design/Buttons";
 import { CallComposer } from "./CallComposer";
 import { desktopCallBar } from "../../shared/chat.mjs";
 import type { Library } from "../library/useLibrary";
+import type { Groceries } from "../library/useGroceries";
 import { useControl, useControlPart } from "../control/useWorkspaceControl";
 import { useMailBackground } from "../mail/useMailBackground";
 import { SendBar } from "../mail/SendBar";
@@ -110,6 +111,7 @@ export default function FullChatApp({
   section,
   appearance,
   library,
+  groceries,
   chat,
   desktopPage, openDestination, workspace, panelTabs, attention, discussAlert,
   reduced,
@@ -119,6 +121,7 @@ export default function FullChatApp({
   section: Section;
   appearance: AppearanceController;
   library: Library;
+  groceries: Groceries;
   chat: PreviewChat;
   desktopPage: DesktopPage | null;
   openDestination: (id: Destination) => void;
@@ -244,7 +247,8 @@ export default function FullChatApp({
       return <AccountAccess controller={appearance}/>;
     }
     switch(desktopPage){
-      case "settings": return <DesktopSettings key={account??"guest"} controller={appearance}/>;
+      case "settings": return <DesktopSettings key={account??"guest"} controller={appearance} groceries={groceries}
+        openGroceries={()=>{groceries.show("groceries",library.tasks.selected()??null);openDestination("tasks");}}/>;
       case "appearance": return <AppearanceView controller={appearance}/>;
 
       case "factory": return <DesktopFactory key={account??"preview"} account={account} incoming={attention.factory} consume={attention.setFactory}/>;
@@ -255,7 +259,9 @@ export default function FullChatApp({
       case "proactive": return <DesktopProactive key={account??"preview"} account={account} openNote={inspectNote} editing={path=>library.notes.edits.has(path)} discuss={discussAlert}/>;
       case "calendar": return <DesktopCalendar incoming={linkedEvent} consumed={()=>setLinkedEvent(undefined)} account={account} library={library} openTask={inspectTask} createTask={date=>createRecord("tasks",date)}/>;
       case "home": return <HomeView beside={beside} key={account??"preview"} account={account} appearance={appearance} library={library} chat={chat} reduced={reduced}
-        records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);openDestination(id);}}
+        records={{inspectNote,inspectTask,createRecord}} navigate={id=>{if(id==="chat")workspace.setPanel(false);
+          // Home's link to Tasks promises the whole list, so the day picked on the last visit is forgotten.
+          if(id==="tasks"){history.delete("tasks");groceries.show("tasks");}openDestination(id);}}
         openHealth={route=>{setHealthRoute(route);openDestination("health");}}
         openFactory={location=>{if(location)attention.setFactory(location);openDestination("factory");}}/>;
       case "knowledge":

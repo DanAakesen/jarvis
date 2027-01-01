@@ -1,11 +1,12 @@
 /**
  * The strict decoders for the Mail mirror (`/mail/sync/*`), the sync-specific parsers of the agreed additive contract
- * (`mailSyncStateSchema`, `mailSyncPageSchema`, `mailSyncDetailSchema`, `mailSyncChangesSchema`, `mailSyncLabelsSchema`).
+ * (`mailSyncStateSchema`, `mailSyncPageSchema`, `mailSyncDetailSchema`, `mailSyncChangesSchema`).
  * An answer that does not match exactly is refused as a whole (`server`, status 0) and never stored: nothing is repaired or invented, and
  * a body the mirror has not read stays empty with its state. The direct `/mail` parsers in `adapter.ts` stay loose and are not used here.
  */
+import { isDraftId } from "../../shared/mail-routes.mjs";
 import { decodeEntities } from "./format.ts";
-import { MailError, type BodiesResult, type ContentGap, type Detail, type Label, type Message, type Page, type Sender, type SyncChanges, type SyncPhase, type SyncState, type Thread } from "./mail-types.ts";
+import { MailError, type BodiesResult, type ContentGap, type Detail, type Message, type Page, type Sender, type SyncChanges, type SyncPhase, type SyncState, type Thread } from "./mail-types.ts";
 
 const id = /^[\w-]{1,1024}$/u;
 // eslint-disable-next-line no-control-regex
@@ -31,6 +32,7 @@ const array = (value: unknown, max = 100_000): unknown[] => Array.isArray(value)
 const text = (value: unknown, max = 1_000_000): string => typeof value === "string" && value.length <= max ? value : bad();
 const line = (value: unknown, max: number): string => { const v = text(value, max); return header.test(v) ? v : bad(); };
 const ident = (value: unknown): string => typeof value === "string" && id.test(value) ? value : bad();
+const draftIdent = (value: unknown): string => isDraftId(value) ? value as string : bad();
 const flag = (value: unknown): boolean => typeof value === "boolean" ? value : bad();
 const count = (value: unknown): number => Number.isInteger(value) && (value as number) >= 0 ? value as number : bad();
 const stamp = (value: unknown): string => typeof value === "string" && stampPattern.test(value) && Number.isFinite(Date.parse(value)) ? value : bad();
@@ -67,7 +69,7 @@ function thread(value: unknown): Thread {
     labelIds: array(o.labelIds, 1000).map(ident), unread: flag(o.unread), starred: flag(o.starred), important: flag(o.important),
     // Gmail escapes snippets as HTML; they are drawn as plain text, so the entities are decoded once, here.
     snippet: decodeEntities(text(o.snippet, 100_000)), hasAttachments: flag(o.hasAttachments), count: o.count as number,
-    ...optional(o, "draftId", ident),
+    ...optional(o, "draftId", draftIdent),
   };
 }
 export function decodeGap(value: unknown): ContentGap {
@@ -137,16 +139,6 @@ export function decodeSyncChanges(value: unknown): SyncChanges {
     changedThreadIds: array(o.changedThreadIds, 5000).map(ident), removedThreadIds: array(o.removedThreadIds, 5000).map(ident),
     syncCursor: ident(o.syncCursor), resetRequired: flag(o.resetRequired), hasMore: flag(o.hasMore), phase: o.phase as SyncPhase,
   };
-}
-
-export function decodeSyncLabels(value: unknown): Label[] {
-  const o = record(value, ["labels", "fetchedAt"]);
-  stamp(o.fetchedAt);
-  return array(o.labels, 10_000).map(entry => {
-    const l = record(entry, ["id", "name", "type", "unread", "revision"]);
-    if (l.type !== "system" && l.type !== "user") bad();
-    return { id: ident(l.id), name: line(l.name, 255), type: l.type as "system" | "user", unread: maybe(l.unread, count), revision: ident(l.revision) };
-  });
 }
 
 const bodyResults: readonly BodiesResult[] = ["refreshed", "still_incomplete", "deferred", "complete"];

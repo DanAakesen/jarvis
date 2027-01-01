@@ -62,7 +62,7 @@ export function MailCompose({ composer, state, page, touch, sent, close, retry, 
   useEffect(() => {
     const area = editor.current;
     if (!area || !state.draft) return;
-    const html = state.draft.html ?? textToHtml(state.draft.text);
+    const html = state.fields.html ?? textToHtml(state.fields.text);
     area.innerHTML = sanitizeHtml(html).html;
     setTyping({}); setBad({});
   }, [draftId]);
@@ -151,7 +151,8 @@ export function MailCompose({ composer, state, page, touch, sent, close, retry, 
     {state.final && <div className="jv-mail-alt" role="alert">
       <p>{state.saveError}</p>
       <div className="jv-mail-altacts">
-        {openLink && <Button onClick={() => openLink(gmailDrafts)}>Open Gmail drafts</Button>}
+        {state.removed ? <Button onClick={() => { touch(); void composer.saveAsNew(); }}>Save as new draft</Button>
+          : openLink && <Button onClick={() => openLink(gmailDrafts)}>Open Gmail drafts</Button>}
         <Button variant="quiet" onClick={() => {
           const f = composer.state.fields;
           const copy = navigator.clipboard?.writeText([f.subject, f.text].filter(Boolean).join("\n\n"));

@@ -1,6 +1,6 @@
-import { htmlToText, textToHtml } from "./format.ts";
+import { htmlFrom, htmlToText, originalIn, originalInHtml, spellOutLinks, textToHtml } from "./format.ts";
 import { proposeShorter, type ShortenProposal } from "./shorten.ts";
-import { MailError, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
+import { MailError, draftGone, type Address, type Attachment, type AttachmentRef, type Draft, type DraftCreate, type DraftMode, type DraftPatch, type MailAdapter, type Receipt, type Selection } from "./mail-types.ts";
 import type { Sends, Submitted } from "./sends.ts";
 
 /**
@@ -50,6 +50,8 @@ export type ComposeState = {
    * Nothing here retries or autosaves it again; the person's edits stay in this window and the original stays untouched in Gmail.
    */
   final: boolean;
+  /** The draft was discarded in another app while this window still held changes. Nothing is saved until the person makes a new one. */
+  removed: boolean;
   /** Counts the suggestions put into the body, so the editor knows to show the new text. */
   suggested: number;
   /** A suggestion that arrived after the person had started writing. It waits here, for this draft only, until they use or dismiss it. */
@@ -73,7 +75,7 @@ export type Reviewed = {
 export const emptyCompose = (): ComposeState => ({
   phase: "idle", draft: null, fields: { to: [], cc: [], bcc: [], subject: "", text: "", html: null }, attachments: [], uploading: [],
   dirty: false, saving: false, saveError: "", notice: "", error: "", recipientHint: false, sending: false, receipt: null, selection: null, target: null,
-  suggesting: false, suggestError: "", suggestFinal: false, suggestRetryAt: 0, suggested: 0, alternative: "", rewritable: false, shortening: null, reviewing: null, final: false,
+  suggesting: false, suggestError: "", suggestFinal: false, suggestRetryAt: 0, suggested: 0, alternative: "", rewritable: false, shortening: null, reviewing: null, final: false, removed: false,
 });
 /** Where a draft Mail cannot read is recovered. Gmail opens the account the browser is signed in to; no per-draft link exists in the contract. */
 export const gmailDrafts = "https://mail.google.com/mail/#drafts";
@@ -82,6 +84,17 @@ export const draftUnreadable = {
   save: "Gmail can’t read all of this draft, so nothing was saved. The original is unchanged in Gmail and your edits are kept in this window.",
   send: "Gmail can’t read all of this draft, so it was not sent. The original is unchanged in Gmail and your edits are kept in this window.",
   discard: "Gmail can’t read all of this draft, so it can’t be discarded from here. Open it in Gmail to remove it.",
+};
+const draftRemoved = "This draft was removed in another app. Your text is still here: save it as a new draft to keep it.";
+export const draftNotOpened = "That draft could not be opened. It is still saved.";
+export const draftKeepsContent = "This draft has links or pictures that saving here would remove, so nothing was changed. Make the change in Gmail; your text is still here to copy.";
+/** Said only for a draft the provider confirmed is missing. */
+export const draftSentOrRemoved = "That draft was sent or removed. Check Sent.";
+/** Refusals that write nothing and that the person can put right in the editor, by the service's reason. */
+const saveRefusals: Record<string, string> = {
+  plain_text_differs_from_formatted_text: "Mail could not save this formatting and its words together, so nothing was changed. Your text is still here; change it and try again.",
+  write_the_link_address_in_the_text: "Mail can’t save a link hidden behind words, so nothing was changed. Write its address in the text, then try again.",
+  remove_pictures_or_custom_list_numbers: "Mail can’t save pictures or lists that start at another number, so nothing was changed. Remove or retype them, then try again.",
 };
 const printOf = (s: Pick<ComposeState, "fields" | "attachments">) => JSON.stringify([s.fields.to, s.fields.cc, s.fields.bcc, s.fields.subject, s.fields.text, s.fields.html, s.attachments.map(a => a.id)]);
 
@@ -114,6 +127,8 @@ export function createComposer(options: {
   const now = options.now ?? Date.now;
   /** The key of a suggestion request whose outcome is not settled (a lost answer or a Gmail pause), so asking again is the same request. */
   let suggestKey: { id: string; tag: string } | null = null;
+  /** The request keys of an unsettled Save as new draft, for the removed draft it recovers. */
+  let recovery: { draftId: string; keys: [string, string]; asked: boolean } | null = null;
   let state = emptyCompose();
   let pending: Edit = {};
   let pendingAttachments = false;
@@ -200,6 +215,20 @@ export function createComposer(options: {
           set({ saving: false, dirty: has(), notice: "An attachment is no longer available. Add it again." });
           return;
         }
+        if (error instanceof MailError && error.code === "not-found" && await adapter.getDraft(draftId, { fresh: true }).then(() => false, draftGone)) {
+          set({ saving: false, dirty: true, final: true, removed: true, saveError: draftRemoved });
+          return;
+        }
+        if (error instanceof MailError && error.reason === "edit_in_gmail_to_keep_links_and_images") {
+          // The stored draft stays as it is: the edits stay here, to copy or to make again in Gmail.
+          set({ saving: false, dirty: true, final: true, saveError: draftKeepsContent });
+          return;
+        }
+        const refusal = error instanceof MailError && error.reason ? saveRefusals[error.reason] : undefined;
+        if (refusal) {
+          set({ saving: false, dirty: true, saveError: refusal });
+          return;
+        }
         if (error instanceof MailError && error.outcomeUnknown) {
           // The change may have landed: read the real revision so the repeat starts from it.
           try { const latest = await adapter.getDraft(draftId); if (state.draft) set({ draft: { ...state.draft, revision: latest.revision, mailSelection: undefined } }); } catch { /* the next save retries */ }
@@ -282,7 +311,11 @@ export function createComposer(options: {
         const draft = await adapter.getDraft(draftId);
         if (disposed) return;
         set({ phase: "ready", draft, fields: fieldsOf(draft), attachments: held(draft.attachments), recipientHint: draft.recipientReviewRequired === true });
-      } catch (error) { set(error instanceof MailError && error.code === "content" ? { phase: "failed", error: draftUnreadable.open, final: true } : { phase: "failed", error: message(error, "The draft could not be opened.") }); }
+      } catch (error) {
+        if (error instanceof MailError && error.code === "content") return set({ phase: "failed", error: draftUnreadable.open, final: true });
+        // Only a confirmed missing draft is gone; any other not-found never reads as if it were.
+        set({ phase: "failed", removed: draftGone(error), error: draftGone(error) ? draftSentOrRemoved : error instanceof MailError && error.code === "not-found" ? draftNotOpened : message(error, draftNotOpened) });
+      }
     },
 
     /** A change to the draft. A person's change is dirty, withdraws the assist selection and schedules an autosave; `internal` is Jarvis's own (signature, suggestion). */
@@ -298,7 +331,11 @@ export function createComposer(options: {
         (fields as Record<string, unknown>)[key] = next;
         (pending as Record<string, unknown>)[key] = next;
       }
-      if (typeof change.html === "string" && change.text === undefined) { fields.text = htmlToText(change.html); pending.text = fields.text; }
+      // With formatting, the plain text is always read from it, so the two alternatives can never say different things.
+      if (typeof change.html === "string") {
+        fields.html = pending.html = spellOutLinks(change.html);
+        fields.text = pending.text = htmlToText(fields.html);
+      }
       // New text with no new HTML: the old HTML no longer matches it. It is never sent (the service drops it and answers without it), here or from an earlier edit still waiting.
       else if (change.text !== undefined && change.html === undefined && change.text !== state.fields.text) { fields.html = null; delete pending.html; }
       if (!has()) return;
@@ -352,14 +389,30 @@ export function createComposer(options: {
       const before = { text: state.fields.text, html: state.fields.html };
       const clean = state.alternative;
       const existing = state.fields.text;
-      const quoted = existing.search(/^(>|On .+ wrote:\s*$)/m);
-      const tail = quoted < 0 ? "" : existing.slice(quoted);
       const html = state.fields.html;
-      const at = html ? html.search(/<(blockquote|div class="gmail_quote)/i) : -1;
-      rewound = before;
-      api.edit(html ? { html: textToHtml(clean) + (at < 0 ? "" : html.slice(at)), text: clean + (tail ? "\n\n" + tail : "") } : { text: clean + (tail ? "\n\n" + tail : "") }, true);
+      const rich = html ? originalInHtml(html) : null, plain = originalIn(existing);
+      const found = rich && rich.at >= 0 ? rich : plain;
+      // Where the original starts is unclear: nothing changes, so none of it is lost and none of the person's words stay by mistake.
+      if (found.doubt) {
+        set({ notice: "Jarvis can’t tell where your reply ends and the original starts (“" + found.doubt + "”), so nothing was changed. Delete your old words yourself and paste the suggestion above the original." });
+        return;
+      }
+      // Undo rewrite brings back what was there before the first rewrite since the person last typed.
+      rewound = state.rewritable && rewound ? rewound : before;
+      // Only what was written is replaced: the original conversation, its attribution included, stays as it is.
+      let kept = "";
+      if (html) {
+        const history = rich!.at >= 0 ? htmlFrom(html, rich!.at) : plain.at >= 0 ? textToHtml(existing.slice(plain.at)) : "";
+        kept = htmlToText(history);
+        api.edit({ html: textToHtml(clean) + (history ? "<div><br></div>" + history : "") }, true);
+      } else {
+        kept = plain.at < 0 ? "" : existing.slice(plain.at);
+        api.edit({ text: clean + (kept ? "\n\n" + kept : "") }, true);
+      }
       written = true;
-      set({ alternative: "", rewritable: true, suggested: state.suggested + 1 });
+      // When the start of what was kept is a guess, the person is told, to check it.
+      const notice = found.guessed && kept ? "Kept everything from “" + kept.split("\n", 1)[0]!.trim() + "” down as the original. Check it before sending, or use Undo rewrite." : "";
+      set({ alternative: "", rewritable: true, suggested: state.suggested + 1, notice });
     },
     dismissAlternative() { if (state.alternative) set({ alternative: "" }); },
     /** Looks for pleasantries Shorten can remove without touching a fact. Nothing changes until the person applies the exact lines shown. */
@@ -392,6 +445,44 @@ export function createComposer(options: {
     flush(): Promise<void> {
       cancelTimer?.(); cancelTimer = null;
       return run(async () => { while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; } });
+    },
+
+    /**
+     * Keeps what is written in a removed draft: a new draft of the same kind, only when the person asks. The old draft's files went with it.
+     * A retry repeats the same request keys, so an answer lost on the way back cannot make a second draft.
+     */
+    saveAsNew(): Promise<void> {
+      return run(async () => {
+        const old = state.draft;
+        if (disposed || !state.removed || !old) return;
+        set({ saving: true });
+        if (recovery?.draftId !== old.draftId) recovery = { draftId: old.draftId, keys: [uuid(), uuid()], asked: false };
+        const { keys, asked } = recovery, replay = asked ? { replay: true as const } : undefined;
+        recovery.asked = true;
+        const source = old.mode !== "compose" && old.messageId ? { mode: old.mode, ...(old.threadId ? { threadId: old.threadId } : {}), messageId: old.messageId } : null;
+        let draft: Draft;
+        try {
+          const receipt = await adapter.createDraft(source ?? { mode: "compose" }, keys[0], replay).catch(error => {
+            // The original went too: what is written is kept as a new message.
+            if (source && draftGone(error)) return adapter.createDraft({ mode: "compose" }, keys[1], replay);
+            throw error;
+          });
+          // A repeated key answers with the first receipt, so the draft is read as it is now.
+          draft = asked ? await adapter.getDraft(receipt.draftId, { fresh: true }) : receipt;
+        } catch (error) {
+          if (asked && draftGone(error)) recovery = null;
+          set({ saving: false, saveError: message(error, "A new draft could not be created. Your text is still here.") });
+          return;
+        }
+        if (disposed) return;
+        recovery = null;
+        const files = state.attachments.length > 0;
+        // As any other save: with formatting, the plain text is read from it, not taken from what the old draft held.
+        const fields = state.fields.html === null ? state.fields : { ...state.fields, text: htmlToText(state.fields.html) };
+        pending = { ...fields }; pendingAttachments = false; written = true; fresh = false; rewound = null;
+        set({ draft, fields, attachments: held(draft.attachments), removed: false, final: false, saving: false, dirty: true, saveError: "", rewritable: false, notice: files ? "Saved as a new draft. Add any files again." : "" });
+        while (has() && !disposed && state.phase === "ready") { await save(); if (state.saveError) break; }
+      });
     },
 
     async attach(file: { name: string; mimeType: string; bytes: ArrayBuffer }): Promise<boolean> {
@@ -491,7 +582,7 @@ export function createComposer(options: {
             try { const latest = await adapter.getDraft(draft.draftId); await adapter.deleteDraft(latest.draftId, latest.revision, uuid()); }
             catch { set({ saveError: "The draft could not be discarded." }); return false; }
           } else if (error instanceof MailError && error.code === "content") { set({ final: true, saveError: draftUnreadable.discard }); return false; }
-          else if (!(error instanceof MailError && error.code === "not-found")) { set({ saveError: message(error, "The draft could not be discarded.") }); return false; }
+          else if (!draftGone(error)) { set({ saveError: message(error, "The draft could not be discarded.") }); return false; }
         }
       }
       set(emptyCompose());

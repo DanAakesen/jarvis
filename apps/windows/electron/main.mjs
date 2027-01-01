@@ -5,6 +5,7 @@ import { readDanBookmarks } from "./chrome-bookmarks.mjs";
 import { registerPanelBrowser } from "./panel-browser.mjs";
 import { externalWebUrl } from "../shared/markdown-links.mjs";
 import { createArtifactStore } from "./artifact-store.mjs";
+import { createMailPictures } from "./mail-pictures.mjs";
 import { allowsRequest, artifactScheme, guardOwnerFrames, permissionGuards } from "./artifact-guard.mjs";
 import { createArtifactViews, registerArtifactViews } from "./artifact-view.mjs";
 import { registerOwnerService } from "./owner-service.mjs";
@@ -255,8 +256,9 @@ else {
         scale:()=>screen.getDisplayMatching(win.getBounds()).scaleFactor});
       app.on("will-quit",()=>browserPanel.shutdown());
       const artifacts=createArtifactStore();
-      // The owner window serves stored pictures only; a generated document is served to the views that draw it (artifact-view.mjs).
-      protocol.handle("jarvis-artifact",request=>artifacts.serve(request,{documents:false}));
+      // The owner window serves stored pictures and an open email's pictures only; a generated document is served to the views that draw it (artifact-view.mjs).
+      const mailPictures=createMailPictures();
+      protocol.handle("jarvis-artifact",request=>mailPictures.has(request.url)?mailPictures.serve(request):artifacts.serve(request,{documents:false}));
       let artifactViews;
       // The app is the PC host: it acts on the PC for Jarvis, in place of the old PC bridge.
       const toWindow=(channel,value)=>{ if (win && !win.isDestroyed()) win.webContents.send(channel, value); };
@@ -265,7 +267,7 @@ else {
       // The Live call host is part of every package: this is the supported host for the Voice model choice. Whether Dan can pick Live is decided by the server (voice settings) and by
       // this host's presence, never by the package. Registering it starts nothing: a call starts only when Dan selected Live 1.2 and presses Voice.
       win.webContents.session.registerPreloadScript({type:"frame",filePath:resolve(root,"electron/live-trial-preload.cjs")});
-      const ownerService=registerOwnerService({ owns, userData, artifacts, liveTrial: registerLiveTrial, closeDocuments:()=>artifactViews?.clear(), pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, panelPassage:browserPanel.resolvePassage, sharedTab:browserPanel.sharedContext, revokeShare:browserPanel.revokeShare, jarvisSource:()=>win?.getMediaSourceId(), monitors:screen, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
+      const ownerService=registerOwnerService({ owns, userData, artifacts, mailPictures, liveTrial: registerLiveTrial, closeDocuments:()=>artifactViews?.clear(), pcHost, resetPanel:browserPanel.reset, panelDecision:browserPanel.runDecision, panelPassage:browserPanel.resolvePassage, sharedTab:browserPanel.sharedContext, revokeShare:browserPanel.revokeShare, jarvisSource:()=>win?.getMediaSourceId(), monitors:screen, send: (channel, value) => { if (win && !win.isDestroyed()) win.webContents.send(channel, value); } });
       windowChrome = createWindowChrome(
         win,
         () => screen.getDisplayMatching(win.getBounds()).workArea,
@@ -499,7 +501,7 @@ else {
       win.once("closed",ownerService.close);
       win.webContents.session.webRequest.onBeforeRequest(
         (details, callback) => {
-          callback({ cancel: !allowsRequest(details.url, { artifacts, development }) });
+          callback({ cancel: !allowsRequest(details.url, { artifacts, pictures: mailPictures, development }) });
         },
       );
       win.on("blur", () => {

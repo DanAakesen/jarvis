@@ -9,11 +9,12 @@ import { createHub } from "../src/mail/hub.ts";
 import { createComposer, draftUnreadable } from "../src/mail/compose.ts";
 import { createMailStore, visibleItems } from "../src/mail/mail-store.ts";
 import { MailError } from "../src/mail/mail-types.ts";
-import { parseAddresses, isEmail, size, decodeEntities, emptyWords } from "../src/mail/format.ts";
+import { parseAddresses, isEmail, size, decodeEntities, emptyWords, htmlToText, textToHtml, spellOutLinks, quoteAt, quoteAtHtml } from "../src/mail/format.ts";
 import { createMailCache } from "../src/mail/mail-cache.ts";
 import { deriveSelection, findDraftId, isUnsent } from "../src/mail/assist.ts";
 import { bodyOf, readsBody } from "../src/mail/body.ts";
 import { mailWorkspaceEvent } from "../src/mail/useMailBackground.ts";
+import { createReading } from "../src/mail/reading.ts";
 import { homeFilter, homeCount, homeNote, readHomeCount, writeHomeCount, homeRows } from "../src/mail/home.ts";
 import { defaultLayout, normalize } from "../src/home/home-layout.mjs";
 
@@ -34,6 +35,36 @@ const settle = () => new Promise(r => setTimeout(r, 0));
 const ready = async (c, mode, ids) => { await c.create({ mode, ...ids }); assert.equal(c.state.phase, "ready", c.state.error); return c.state.draft; };
 /** What the person does: look at the review, then press Send on it. */
 const reviewedSend = async c => { assert.equal(await c.startReview(), true, c.state.saveError || c.state.notice); return c.send(); };
+
+test("a formatted view is read for exactly the message asked for, once, and a failed read is not kept", async () => {
+  const account = "acct-a";
+  assert.deepEqual(mailRoute("mailPresentation", { account, threadId: "t1", messageId: "m1" }),
+    { method: "GET", path: "/mail/messages/m1/presentation?threadId=t1", headers: { "x-jarvis-mail-account": account } });
+  for (const input of [{ threadId: "t1" }, { messageId: "m1" }, { threadId: "t1", messageId: "../m" }]) assert.throws(() => mailRoute("mailPresentation", { account, ...input }), /Invalid Mail/);
+
+  const replies = [], seen = [];
+  const adapter = createAdapter(async (operation, input) => { seen.push([operation, input.account, input.messageId]); return replies.shift(); }, () => account);
+  const reading = createReading(adapter);
+  replies.push({ status: 404, body: {} });
+  await assert.rejects(reading.page("t1", "m1"), error => error.code === "not-found");
+  replies.push({ status: 200, body: { messageId: "other", threadId: "t1", html: "<p>x</p>" } });
+  await assert.rejects(reading.page("t1", "m1"), "an answer for another message is never shown");
+  replies.push({ status: 200, body: { messageId: "m1", threadId: "t1", html: "<p>Receipt</p>" } });
+  const [first, second] = await Promise.all([reading.page("t1", "m1"), reading.page("t1", "m1")]);
+  assert.deepEqual([first, second, await reading.page("t1", "m1"), reading.peek("t1", "m1")], Array(4).fill("<p>Receipt</p>"));
+  replies.push({ status: 200, body: { messageId: "m2", threadId: "t1", html: null } });
+  assert.equal(await reading.page("t1", "m2"), null);
+  assert.equal(await reading.page("t1", "m2"), null);
+  assert.deepEqual(seen, [["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m1"], ["mailPresentation", account, "m2"]]);
+
+  const calls = [];
+  const host = { open: async urls => { calls.push("open " + urls.length); return { id: "o1", urls: ["jarvis-artifact://mail-picture/o1/0"] }; }, close: async id => { calls.push("close " + id); } };
+  const opening = createReading(adapter, host).pictures(["https://a.example.test/1.png"]);
+  opening.close();
+  assert.deepEqual(await opening.urls, ["jarvis-artifact://mail-picture/o1/0"]);
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(calls, ["open 1", "close o1"], "closing before the app answered still cancels it");
+});
 
 test("Retry never substitutes a newer message, changed revision or different mailbox after create fails", async () => {
   for (const change of ["missing", "changed", "account"]) {
@@ -215,7 +246,7 @@ test("store: an empty search that may be partial says nothing was found yet, a c
   assert.equal(store.state.partial, true, "the flag follows the page, never an older view");
 });
 
-test("actions: a mixed bulk result keeps what applied, restores what did not, and reloads", async () => {
+test("actions: a mixed bulk result keeps what applied, puts back what was refused, claims nothing of an unsure one and offers no Undo", async () => {
   const fx = createFixture();
   const store = createMailStore({ adapterFor: () => createAdapter(fx.transport, () => fx.accountId) });
   await store.init();
@@ -223,15 +254,58 @@ test("actions: a mixed bulk result keeps what applied, restores what did not, an
   fx.controls.actionFault.set("t05", "failed");
   fx.controls.revisionOnApplied = true;
   const outcome = await store.act("archive", ["t02", "t03", "t05"]);
-  assert.equal(outcome.applied, 1);
-  assert.equal(outcome.refused, 2);
+  assert.deepEqual([outcome.applied, outcome.refused, outcome.unknown, outcome.undo], [1, 1, 1, null]);
   await settle(); await settle();
   const ids = store.state.items.map(t => t.threadId);
-  assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t02"));
-  assert.match(store.state.notice.text, /2 conversations could not be changed/);
-  assert.ok(outcome.undo && outcome.undo.action === "inbox" && outcome.undo.items[0].expectedRevision);
-  await store.undo(outcome.undo);
-  assert.ok(store.state.items.some(t => t.threadId === "t02"), "undo brings the conversation back");
+  assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t02"), "the fresh list shows what the service holds");
+  assert.match(store.state.notice.text, /1 conversation could not be changed and was put back\. Jarvis could not confirm 1 conversation/);
+  fx.controls.actionFault.clear();
+  const proven = await store.act("archive", ["t05"]);
+  assert.ok(proven.undo && proven.undo.action === "inbox" && proven.undo.items[0].expectedRevision);
+  await store.undo(proven.undo);
+  assert.ok(store.state.items.some(t => t.threadId === "t05"), "undo brings the conversation back");
+});
+
+test("actions: a missing, repeated or stray answer leaves the outcome unknown, never put back, restored or undoable", async () => {
+  for (const answer of ["missing", "repeated", "stray"]) {
+    const fx = createFixture();
+    fx.controls.revisionOnApplied = true;
+    const transport = async (operation, input) => {
+      const reply = await fx.transport(operation, input);
+      if (operation !== "mailActions") return reply;
+      const [first, second] = reply.body.results;
+      return { ...reply, body: { results: answer === "missing" ? [first] : answer === "repeated" ? [first, second, second] : [first, second, { ...second, threadId: "t07" }] } };
+    };
+    const store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId) });
+    await store.init();
+    const outcome = await store.act("archive", ["t02", "t03"]);
+    assert.equal(outcome.undo, null, answer);
+    assert.equal(outcome.refused, 0, answer);
+    assert.match(store.state.notice.text, /could not confirm/, answer);
+    assert.doesNotMatch(store.state.notice.text, /put back|restored|could not be changed/, answer);
+    await settle(); await settle();
+    assert.ok(!store.state.items.some(t => t.threadId === "t02" || t.threadId === "t03"), "the fresh list shows both archived");
+  }
+});
+
+test("actions: a server failure or an unreadable answer is unknown, not a refusal, and so is an Undo", async () => {
+  for (const reply of [{ status: 502, body: {} }, { status: 200, body: { nothing: true } }]) {
+    const fx = createFixture();
+    let broken = true;
+    fx.controls.revisionOnApplied = true;
+    const transport = async (operation, input) => operation === "mailActions" && broken ? reply : fx.transport(operation, input);
+    const store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId) });
+    await store.init();
+    const outcome = await store.act("archive", ["t03"]);
+    assert.deepEqual([outcome.refused, outcome.unknown, outcome.undo], [0, 1, null]);
+    assert.match(store.state.notice.text, /could not confirm that change/);
+    broken = false;
+    await settle(); await settle();
+    const done = await store.act("archive", ["t03"]);
+    broken = true;
+    await store.undo(done.undo);
+    assert.match(store.state.notice.text, /could not confirm the Undo/);
+  }
 });
 
 test("actions: a stale revision is a conflict, not a silent overwrite", async () => {
@@ -282,7 +356,7 @@ function timers() {
   return api;
 }
 
-test("unread: opening, navigating and syncing a conversation never change what is read", async () => {
+test("unread: an open Dan did not make (a restored view, a refresh, a sync) never changes what is read", async () => {
   const { fx, store, sent } = unreadRig();
   await store.init();
   await store.setUnreadOnly(true);
@@ -296,7 +370,9 @@ test("unread: opening, navigating and syncing a conversation never change what i
   const detail = await store.adapter.detail("t02");
   assert.equal(detail.messages.map(m => m.labelIds.includes("UNREAD")).join(), "true,true,true", "every message keeps the state Gmail has");
   assert.equal(store.state.items.find(t => t.threadId === "t02").unread, true);
-  assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "an opened unread conversation stays unread");
+  assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "a conversation Dan did not open stays unread");
+  const detail2 = await store.adapter.detail("t03");
+  assert.equal(detail2.thread.unread, true);
 });
 
 test("unread: an explicit read leaves the Unread view only after the service confirms, stays in All, and the reader stays open", async () => {
@@ -417,7 +493,7 @@ test("unread: a conflict, a failure and an unsure answer change nothing on scree
   fx.controls.actionFault.set("t05", "uncertain");
   const out = await store.act("read", ["t03", "t05", "t01"]);
   assert.equal(out.applied, 1);
-  assert.equal(out.refused, 2);
+  assert.deepEqual([out.refused, out.unknown], [1, 1]);
   await flush();
   const ids = visibleIds(store);
   assert.ok(ids.includes("t03") && ids.includes("t05") && !ids.includes("t01"), "only the confirmed one left");
@@ -451,6 +527,371 @@ test("unread: a conflict on an explicit read changes nothing and is not replayed
   assert.equal(sent.length, 1, "sent once, never replayed");
   assert.equal(store.state.items.find(t => t.threadId === "t03").unread, true, "still unread: the service did not confirm");
   assert.equal(store.state.openId, "t03");
+});
+
+/** A store over the synthetic service whose changes and reads a test can hold back, fail or answer without a revision. */
+function openRig() {
+  const fx = createFixture();
+  const sent = [], held = new Map(), clock = { t: T0 }, rig = { fx, clock, sent, strip: () => false, timers: timers() };
+  rig.hold = key => { let release; held.set(key, new Promise(r => { release = r; })); return () => { held.delete(key); release(); }; };
+  const transport = async (operation, input) => {
+    if (operation === "mailActions") sent.push(input.action + " " + input.items.map(i => i.threadId).join());
+    const gate = held.get(operation + " " + (input.threadId ?? input.action)) ?? held.get(operation);
+    if (gate) await gate;
+    const answer = await fx.transport(operation, input);
+    if (operation === "mailDetail" && rig.shape) return { ...answer, body: rig.shape(answer.body) };
+    return operation !== "mailActions" ? answer : { ...answer, body: { results: answer.body.results.map(r => rig.strip(r, input.action) ? (({ revision: _, ...rest }) => rest)(r) : r) } };
+  };
+  rig.store = createMailStore({ adapterFor: () => createAdapter(transport, () => fx.accountId), settleMs: 0, cache: createMailCache(() => clock.t), now: () => clock.t, schedule: rig.timers.schedule, visible: rig.timers.visible });
+  rig.opened = id => rig.store.open(id, undefined, { markRead: true });
+  return rig;
+}
+
+test("open: a slow read is followed at once by Archive or Mark as unread on a mixed thread, with the revision current then", async () => {
+  for (const next of ["archive", "unread"]) for (const revisions of [false, true]) {
+    const r = openRig(), { fx, store, sent } = r;
+    fx.deliver("t08", { subject: "Re: Contract draft", text: "One more point." });
+    fx.controls.revisionOnApplied = revisions;
+    await store.init();
+    const release = r.hold("mailActions read");
+    await r.opened("t08");
+    assert.equal(store.state.detail.thread.unread, false, "shown read as soon as it loaded");
+    const acting = store.act(next, ["t08"]);
+    await flush();
+    assert.deepEqual(sent, ["read t08"], "the next change waits for the read");
+    assert.equal(store.state.items.some(t => t.threadId === "t08"), next !== "archive", "and the screen does not wait");
+    release();
+    const out = await acting;
+    await flush();
+    assert.deepEqual(sent, ["read t08", next + " t08"]);
+    assert.deepEqual([out.applied, out.refused, store.state.notice], [1, 0, null], "no stale revision, returned or not");
+    assert.equal(fx.thread("t08").labelIds.has("INBOX"), next !== "archive");
+    assert.equal(fx.thread("t08").unread, next === "unread", "Mark as unread stands");
+    assert.equal(!!out.undo, revisions, "Undo only where the service returned the revision");
+  }
+});
+
+test("open: a new message that arrives after the read is never changed by the next action", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  await store.init();
+  const release = r.hold("mailActions read");
+  await r.opened("t03");
+  const acting = store.act("archive", ["t03"]);
+  await flush();
+  release();
+  fx.deliver("t03", { subject: "Re: shipped", text: "A newer message." });
+  const out = await acting;
+  await flush();
+  assert.equal(out.refused, 1);
+  assert.deepEqual(sent, ["read t03"], "no archive was sent");
+  assert.ok(fx.thread("t03").labelIds.has("INBOX") && fx.thread("t03").unread);
+  assert.ok(store.state.items.find(t => t.threadId === "t03").unread, "the row and its new arrival are shown");
+});
+
+test("open: a refused or lost read, or a thread holding a draft, stays quiet and unread and is never sent again", async () => {
+  for (const fault of ["failed", "uncertain", "draft"]) {
+    const r = openRig(), { fx, store, sent } = r;
+    if (fault === "draft") {
+      const t = fx.thread("t03");
+      t.messages.push({ ...t.messages[0], messageId: "t03d", revision: "rd", labelIds: ["DRAFT"] });
+      t.labelIds.add("DRAFT");
+    } else fx.controls.actionFault.set("t03", fault);
+    await store.init();
+    await r.opened("t03");
+    await flush();
+    assert.deepEqual([store.state.items.find(t => t.threadId === "t03").unread, store.state.detail.thread.unread, store.state.notice], [true, true, null], fault);
+    assert.deepEqual(store.state.detail.messages.filter(m => m.labelIds.includes("UNREAD")).map(m => m.messageId), ["t03m1"], fault);
+    fx.controls.actionFault.delete("t03");
+    await store.sync();
+    await store.load({ fresh: true });
+    await store.open("t03", undefined, { fresh: true });
+    await flush();
+    assert.deepEqual(sent, ["read t03"], fault);
+  }
+});
+
+test("open: a read-looking Inbox row with an unread sibling in Archive, Trash or Spam writes nothing; Mark read still covers the whole conversation", async () => {
+  for (const sibling of [["UNREAD"], ["TRASH", "UNREAD"], ["SPAM", "UNREAD"]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = [...sibling]; t.unread = true;
+    await store.init();
+    const row = () => store.state.items.find(x => x.threadId === "t08");
+    const shown = () => [row().unread, row().messageId, row().count, row().revision];
+    const before = shown();
+    assert.equal(before[0], false);
+    await r.opened("t08"); await flush();
+    await store.sync(); await flush();
+    await store.open("t08", undefined, { fresh: true }); await flush();
+    assert.deepEqual(sent, [], sibling.join());
+    assert.deepEqual(t.messages[1].labelIds, sibling, "the other folder keeps its unread message");
+    assert.equal(store.state.detail.thread.unread, true, "the reader still shows it");
+    assert.deepEqual(shown(), before);
+    await store.act("read", ["t08"]); await flush();
+    assert.deepEqual(sent, ["read t08"]);
+    assert.ok(t.messages.every(m => !m.labelIds.includes("UNREAD")), "an explicit Mark read is the whole conversation");
+    await store.act("unread", ["t08"]); await flush();
+    assert.ok(t.messages.every(m => m.labelIds.includes("UNREAD")), "and so is Mark unread");
+  }
+});
+
+test("open: Retry after a failed load keeps the list he opened from, and writes nothing for a sibling alone", async () => {
+  for (const [folder, marks] of [[undefined, false], ["waiting", true]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    await store.init();
+    fx.controls.fail.set("mailDetail", { status: 503, once: true });
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.equal(store.state.detailState, "error");
+    r.clock.t += 5_000;
+    await store.open("t08", undefined, { retry: true, markRead: true }); await flush();
+    assert.equal(store.state.detailState, "idle");
+    assert.deepEqual(sent, marks ? ["read t08"] : [], String(folder));
+  }
+});
+
+test("open: a conversation that moved before the mark is checked again, so a message read elsewhere leaves the sibling unread", async () => {
+  for (const [readElsewhere, answered] of [[true, false], [true, true], [false, false]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = ["INBOX", "UNREAD"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    fx.controls.revisionOnApplied = answered;
+    const release = r.hold("mailActions star");
+    await store.init();
+    const starred = store.act("star", ["t08"]);
+    await r.opened("t08"); await flush();
+    // The Inbox message is read on the iPhone while the mark waits behind the star.
+    if (readElsewhere) t.messages[0].labelIds = ["INBOX"];
+    release(); await starred; await flush();
+    const what = JSON.stringify({ readElsewhere, answered });
+    assert.deepEqual(sent, readElsewhere ? ["star t08"] : ["star t08", "read t08"], what);
+    assert.equal(t.messages[1].labelIds.includes("UNREAD"), readElsewhere, what);
+    assert.equal(store.state.detail.thread.unread, readElsewhere, what);
+    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, false, what);
+  }
+});
+
+test("a draft discarded elsewhere keeps the unsaved text, saves nothing by itself, and becomes a new draft only on request", async () => {
+  const r = rig(), composer = r.composer();
+  const m = r.fx.thread("t03").messages.at(-1);
+  const old = (await ready(composer, "reply", { threadId: "t03", messageId: m.messageId, revision: m.revision })).draftId;
+  r.fx.state.drafts.delete(old);
+  composer.edit({ text: "My own words" });
+  await composer.flush();
+  assert.deepEqual([composer.state.removed, composer.state.final, composer.hasUnsaved()], [true, true, true]);
+  assert.match(composer.state.saveError, /removed in another app/);
+  assert.equal(await composer.startReview(), false);
+  assert.equal(r.fx.state.drafts.size, 0, "nothing was created by itself");
+  await composer.saveAsNew();
+  const [draft] = r.fx.state.drafts.values();
+  assert.deepEqual([draft.mode, draft.messageId, draft.text], ["reply", m.messageId, "My own words"]);
+  assert.deepEqual([composer.state.removed, composer.state.dirty, composer.state.saveError, composer.state.draft.draftId], [false, false, "", draft.draftId]);
+});
+
+test("a lost answer to Save as new draft is repeated with the same key, so there is one draft", async () => {
+  const r = rig(), lose = { next: false };
+  const transport = async (operation, input) => {
+    const reply = await r.fx.transport(operation, input);
+    if (lose.next && operation === "mailDraftCreate") { lose.next = false; throw new TypeError("connection lost"); }
+    return reply;
+  };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  const m = r.fx.thread("t03").messages.at(-1);
+  const old = (await ready(composer, "reply", { threadId: "t03", messageId: m.messageId, revision: m.revision })).draftId;
+  r.fx.state.drafts.delete(old);
+  composer.edit({ text: "My own words" });
+  await composer.flush();
+  lose.next = true;
+  await composer.saveAsNew();
+  assert.deepEqual([composer.state.removed, r.fx.state.drafts.size], [true, 1]);
+  await composer.saveAsNew();
+  assert.deepEqual([...r.fx.state.drafts.values()].map(d => d.text), ["My own words"]);
+  assert.deepEqual([composer.state.removed, composer.state.dirty, composer.state.saveError], [false, false, ""]);
+});
+
+test("provider draft ids with a colon go out encoded on every draft route, and no other id may carry one", () => {
+  const account = "a", key = "11111111-2222-4333-8444-555555555555";
+  for (const [draft, sent] of [["s:1234567890123456789", "s%3A1234567890123456789"], ["s:-1234567890123456789", "s%3A-1234567890123456789"]]) {
+    assert.equal(mailRoute("mailDraftGet", { account, id: draft }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailDraftPatch", { account, id: draft, revision: "d1", subject: "x", key }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailDraftDelete", { account, id: draft, revision: "d1", key }).path, "/mail/drafts/" + sent);
+    assert.equal(mailRoute("mailSend", { account, draftId: draft, revision: "d1", key }).path, "/mail/drafts/" + sent + "/send");
+    assert.equal(mailRoute("mailSendLookup", { account, draftId: draft, revision: "d1" }).path, "/mail/sends?draftId=" + sent + "&revision=d1");
+  }
+  for (const bad of ["s/1", "s:../x", "s:1%2F2", "a.1", "..", ""]) assert.throws(() => mailRoute("mailDraftGet", { account, id: bad }), undefined, bad);
+  assert.throws(() => mailRoute("mailDetail", { account, threadId: "s:1" }));
+});
+
+test("open: from Archive, an unread Sent or Draft message beside a read archived one writes nothing; an unread archived one is marked once", async () => {
+  for (const [first, sibling, marks] of [[[], ["SENT", "UNREAD"], false], [[], ["DRAFT", "UNREAD"], false], [["UNREAD"], ["SENT", "UNREAD"], true]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08"), what = JSON.stringify([first, sibling]);
+    t.messages[0].labelIds = [...first]; t.messages[1].labelIds = [...sibling]; t.labelIds.delete("INBOX"); t.unread = true;
+    await store.init();
+    await store.setPlace({ kind: "folder", id: "archive" });
+    assert.equal(store.state.items.find(x => x.threadId === "t08").unread, marks, what);
+    await r.opened("t08"); await flush();
+    store.closeDetail(); await r.opened("t08"); await flush();
+    assert.deepEqual(sent, marks ? ["read t08"] : [], what);
+    assert.equal(t.messages[1].labelIds.includes("UNREAD"), !marks, what);
+  }
+});
+
+test("open: nothing is written without an unread message of the opening list: an unread draft, the Drafts list, or a reply lacking the message", async () => {
+  const lacking = body => ({ ...body, messages: body.messages.map(m => ({ ...m, labelIds: m.labelIds.filter(l => l !== "UNREAD") })) });
+  for (const [what, first, second, folder, shape] of [
+    ["an unread draft", ["INBOX"], ["DRAFT", "UNREAD"]],
+    ["opened from Drafts", ["INBOX", "UNREAD"], ["DRAFT"], "drafts"],
+    ["the unread message missing", ["INBOX", "UNREAD"], ["INBOX"], undefined, lacking],
+  ]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = first; t.messages[1].labelIds = second; t.unread = true;
+    r.shape = shape;
+    await store.init();
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.deepEqual([store.state.detailState, store.state.detail.thread.unread], ["idle", true], what);
+    assert.deepEqual(sent, [], what);
+  }
+});
+
+test("open: an unread row, or Home's Waiting row showing it unread, still marks the whole conversation once", async () => {
+  for (const [inbox, folder] of [[true, undefined], [false, "waiting"]]) {
+    const r = openRig(), { fx, store, sent } = r;
+    const t = fx.thread("t08");
+    t.messages[0].labelIds = inbox ? ["INBOX", "UNREAD"] : ["INBOX"]; t.messages[1].labelIds = ["UNREAD"]; t.unread = true;
+    await store.init();
+    await store.open("t08", undefined, { markRead: true, folder }); await flush();
+    assert.deepEqual(sent, ["read t08"], String(folder));
+    assert.ok(t.messages.every(m => !m.labelIds.includes("UNREAD")));
+  }
+});
+
+test("counts: the Inbox number follows an open, Archive, Trash and Undo without waiting for a sync", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.revisionOnApplied = true;
+  await store.init();
+  await flush();
+  const count = () => store.state.labels.find(l => l.id === "INBOX").unread;
+  const start = count();
+  await r.opened("t03"); await flush();
+  assert.equal(count(), start - 1, "open");
+  await store.act("archive", ["t05"]); await flush();
+  assert.equal(count(), start - 2, "Archive");
+  const out = await store.act("trash", ["t01"]); await flush();
+  assert.equal(count(), start - 3, "Trash");
+  await store.undo(out.undo); await flush();
+  assert.equal(count(), start - 2, "Undo");
+});
+
+test("counts: a missing count is read again on a quiet sync, the change feed starting over reads them again, and zero is a number", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.fail.set("mailLabels", { status: 503, once: true });
+  await store.init();
+  await flush();
+  const count = () => store.state.labels.find(l => l.id === "INBOX")?.unread;
+  const asked = () => fx.controls.calls.filter(c => c.operation === "mailLabels").length;
+  assert.equal(count(), undefined);
+  await store.sync(); await flush();
+  assert.ok(count() > 0, "read again");
+  const before = asked();
+  await store.sync(); await flush();
+  assert.equal(asked(), before, "a quiet sync with every count asks for none");
+  for (const m of [...fx.state.threads.values()].flatMap(t => t.messages)) m.labelIds = m.labelIds.filter(l => l !== "UNREAD");
+  fx.controls.fail.set("mailChanges", { status: 200, body: { changedThreadIds: [], removedThreadIds: [], syncCursor: "s999", resetRequired: true }, once: true });
+  await store.sync(); await flush();
+  assert.equal(count(), 0);
+});
+
+test("open: a failed load marks nothing, not even when Mail reads it again by itself; Dan's Retry does", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  await store.init();
+  fx.controls.fail.set("mailDetail", { status: 503, once: true });
+  await r.opened("t03");
+  r.clock.t += 5_000;
+  await r.timers.fire();
+  assert.equal(store.state.detail.thread.threadId, "t03", "the automatic read landed");
+  assert.deepEqual(sent, []);
+  fx.controls.fail.set("mailDetail", { status: 503, once: true });
+  await store.open("t05", undefined, { markRead: true });
+  r.clock.t += 5_000;
+  await store.open("t05", undefined, { retry: true, markRead: true });
+  await flush();
+  assert.deepEqual(sent, ["read t05"]);
+});
+
+test("open: a conversation left or closed before it loaded is not marked, and one without permission or from the saved copy neither", async () => {
+  const r = openRig(), { store, sent } = r;
+  await store.init();
+  let release = r.hold("mailDetail t03");
+  const slow = r.opened("t03");
+  await r.opened("t05");
+  release();
+  await slow;
+  await flush();
+  assert.deepEqual(sent.splice(0), ["read t05"], "only the conversation Dan ended on");
+  release = r.hold("mailDetail t01");
+  const closed = r.opened("t01");
+  store.closeDetail();
+  release();
+  await closed;
+  await flush();
+  assert.deepEqual(sent, []);
+
+  const fx = createFixture(), base = createAdapter(fx.transport, () => fx.accountId);
+  let status, saved = false, acted = 0;
+  const adapter = { ...base, detail: async (...args) => ({ ...await base.detail(...args), ...(saved ? { saved: true } : {}) }), act: (...args) => { acted++; return base.act(...args); } };
+  const limited = createMailStore({ adapterFor: () => adapter, status: async () => status ?? base.status(), settleMs: 0 });
+  status = { ...await base.status(), capabilities: { ...(await base.status()).capabilities, modify: false } };
+  await limited.init();
+  await limited.open("t03", undefined, { markRead: true });
+  status = undefined;
+  await limited.init();
+  saved = true;
+  await limited.open("t05", undefined, { markRead: true });
+  await flush();
+  assert.equal(acted, 0);
+});
+
+test("open: the Unread view keeps the opened row through a refresh and a sync until it is closed", async () => {
+  const r = openRig(), { fx, store } = r;
+  await store.init();
+  await store.setUnreadOnly(true);
+  await r.opened("t03");
+  await flush();
+  await store.load({ fresh: true });
+  fx.deliver("t99", { subject: "Fresh arrival", text: "Hello." });
+  await store.sync();
+  await flush();
+  assert.ok(store.state.items.some(t => t.threadId === "t03" && !t.unread));
+  assert.equal(store.state.openId, "t03");
+});
+
+test("undo: part of what was applied is never offered as the whole, so one missing revision means no Undo", async () => {
+  const r = openRig(), { fx, store } = r;
+  fx.controls.revisionOnApplied = true;
+  r.strip = result => result.threadId === "t05";
+  await store.init();
+  assert.equal((await store.act("archive", ["t03", "t05"])).undo, null);
+  assert.equal((await store.act("archive", ["t04", "t07"])).undo.items.length, 2);
+});
+
+test("undo: it names only the returned revision, so a later change is refused once with no new read and no second try", async () => {
+  const r = openRig(), { fx, store, sent } = r;
+  fx.controls.revisionOnApplied = true;
+  await store.init();
+  const out = await store.act("archive", ["t03"]);
+  assert.equal((await store.act("read", ["t04"])).undo, null, "unchanged: nothing to undo");
+  fx.deliver("t03", { subject: "Re: shipped", text: "A newer message." });
+  const reads = () => fx.controls.calls.filter(c => c.operation === "mailDetail").length;
+  const before = reads();
+  await store.undo(out.undo);
+  await flush();
+  assert.equal(sent.filter(s => s === "inbox t03").length, 1);
+  assert.equal(reads(), before);
+  assert.match(store.state.notice.text, /could not be restored/);
 });
 
 test("unread: the Home Unread view lists only unread conversations and says when more may follow", () => {
@@ -1371,7 +1812,8 @@ test("home widget: needs reply is the default view, the count is per account and
   assert.equal(readHomeCount(storage, "a2"), 5);
   assert.equal(homeCount(1000), 5);
   assert.match(homeNote("Needs reply", 2, false), /may need a reply/);
-  assert.match(homeNote("Unread", 3, true), /^At least 3/);
+  // Unread is the provider's count of unread messages, never the rows: unknown is not zero.
+  assert.deepEqual([homeNote("Unread", 3, true, 13), homeNote("Unread", 0, false, 0), homeNote("Unread", 3, true, null), homeNote("Unread", 3, true)], ["13 unread", "0 unread", "Unread mail", "Unread mail"]);
 });
 
 test("incident: opening Mail asks once per read, a failed list keeps only its own last copy, and nothing retries but one scheduled read", async () => {
@@ -1985,6 +2427,371 @@ test("reply: Shorten only proposes whole pleasantry lines, applies exactly those
   c.undoRewrite();
   assert.equal(c.state.fields.text, long);
   assert.equal(c.state.rewritable, false);
+});
+
+const orderUrl = "https://example.test/A2";
+test("plain text of a formatted draft keeps every line and link boundary, as the service reads it", () => {
+  for (const [html, text] of [
+    ['<div><a href="' + orderUrl + '">' + orderUrl + "</a><p>Order 5</p></div>", orderUrl + "\nOrder 5"],
+    ["<div>" + orderUrl + "<h2>Order</h2></div>", orderUrl + "\nOrder"],
+    ["<table><tbody><tr><td>" + orderUrl + "</td><td>Order</td></tr></tbody></table>", orderUrl + "\nOrder"],
+    ["<ul><li>" + orderUrl + "<ul><li>Order</li></ul></li></ul>", orderUrl + "\nOrder"],
+    ['<div>Jar<b>vis</b> at <a href="x>y">https://example.test/<i>A2</i></a></div>', "Jarvis at " + orderUrl],
+    ["<div>a<br></div><div>b</div>", "a\nb"],
+    ["<div>Tom &amp; &quot;Jo&quot; &#39;x&#x27; &amp;lt;&nbsp;y</div><style>p{}</style><!-- note -->", "Tom & \"Jo\" 'x' &lt; y"],
+  ]) assert.equal(htmlToText(html), text, html);
+  const typed = "Hi <Anna> & \"Bo\",\n\n\nSee " + orderUrl + "\nOrder  2\n\n-- \nDan";
+  assert.equal(htmlToText(textToHtml(typed)), typed, "an ordinary draft reads back as typed");
+});
+
+// A reply made on a phone, as the service hands it over (it keeps tags and drops attributes): the attribution sits before the quote.
+const attribution = "On Thu, 30 Dec 2026 at 10:00, Anna &lt;anna@example.test&gt; wrote:";
+const phoneQuotes = {
+  Gmail: "<div><div>" + attribution + "<br></div><blockquote><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div></blockquote></div>",
+  "Gmail in Danish": "<div><div>Den tors. 30. dec. 2026 kl. 10.00 skrev Anna &lt;anna@example.test&gt;:<br></div><blockquote><div>Ordre " + orderUrl + "</div></blockquote></div>",
+  Outlook: "<hr><div><b>From:</b> Anna<br><b>Sent:</b> Thursday<br><b>To:</b> Dan</div><div>I hope this finds you well.</div><div>Order " + orderUrl + "</div>",
+};
+async function phoneReply(quote, written = "<div>My own words.</div><div>I hope this finds you well.</div><br>", plain = false) {
+  const r = rig(), sent = [];
+  const transport = async (operation, input) => { if (operation === "mailDraftPatch") sent.push(input); return r.fx.transport(operation, input); };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  const m = r.fx.thread("t03").messages.at(-1);
+  const source = { threadId: "t03", messageId: m.messageId, revision: m.revision };
+  const id = (await ready(composer, "reply", source)).draftId;
+  const html = written + quote;
+  Object.assign(r.fx.state.drafts.get(id), { html: plain ? undefined : html, text: htmlToText(html) });
+  await composer.open(id);
+  const saved = async () => { await composer.flush(); assert.equal(composer.state.saveError, ""); return sent.at(-1); };
+  return { composer, source, html, saved };
+}
+for (const [app, quote] of Object.entries(phoneQuotes)) test("a phone reply from " + app + " keeps its attribution and quote through Use alternative, Shorten and Undo", async () => {
+  const { composer, source, html, saved } = await phoneReply(quote);
+  const whole = htmlToText(quote);
+  await composer.suggest(source);
+  assert.ok(composer.state.alternative, "Jarvis's suggestion waits beside the reply");
+  composer.useAlternative();
+  let patch = await saved();
+  assert.equal(patch.text, htmlToText(patch.html), "one reading in both alternatives");
+  assert.ok(patch.html.endsWith(quote), "the quoted history, attribution first, is untouched");
+  assert.ok(patch.text.endsWith(whole));
+  assert.ok(!patch.text.includes("My own words."));
+  composer.undoRewrite();
+  patch = await saved();
+  assert.deepEqual([patch.html, patch.text], [html, htmlToText(html)]);
+  composer.shorten();
+  assert.deepEqual(composer.state.shortening.lines, ["I hope this finds you well."], "only the written part is offered");
+  composer.applyShorten();
+  patch = await saved();
+  assert.ok(patch.html.endsWith(quote));
+  assert.equal(patch.text, htmlToText(patch.html));
+  composer.undoRewrite();
+  assert.deepEqual([(await saved()).html, composer.state.fields.text], [html, htmlToText(html)]);
+});
+
+test("Use alternative and Shorten never keep an own \"On …\" or \"Den …\" line that sits above the real attribution", async () => {
+  for (const [mine, theirs] of [["On Monday I can pay 500 kr.", "On Tue, Anna wrote:"], ["Den mandag kan jeg betale 500 kr.", "Den 2. jun. skrev Anna:"]]) {
+    for (const gap of ["<div><br></div>", ""]) {
+      const quote = "<div>" + theirs + "</div><blockquote><div>Can you pay?</div></blockquote>";
+      const { composer, source, html, saved } = await phoneReply(quote, "<div>I hope this finds you well.</div><div>" + mine + "</div>" + gap);
+      await composer.suggest(source);
+      composer.useAlternative();
+      let patch = await saved();
+      assert.ok(!patch.html.includes(mine) && !patch.text.includes(mine), "the old commitment is replaced: " + mine + gap);
+      assert.ok(patch.html.endsWith(quote) && patch.text.endsWith(htmlToText(quote)), theirs + gap);
+      composer.undoRewrite();
+      assert.equal((await saved()).html, html);
+      composer.shorten();
+      composer.applyShorten();
+      patch = await saved();
+      assert.ok(patch.html.includes(mine) && patch.html.endsWith(quote), "Shorten keeps what carries a fact");
+      composer.undoRewrite();
+      assert.equal((await saved()).html, html);
+    }
+  }
+});
+
+test("a dated commitment above a wrapped attribution is replaced, twice, through review and reopening", async () => {
+  for (const [commitment, first, second] of [
+    ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen &lt;", "anna@example.test&gt;:"],
+    ["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen &lt;", "anna@example.test&gt; wrote:"],
+  ]) for (const plain of [false, true]) {
+    const quote = "<div>" + first + "</div><div>" + second + "</div><blockquote><div>Kan du betale?</div></blockquote>";
+    const original = htmlToText("<div>" + first + "</div><div>" + second + "</div><div>Kan du betale?</div>");
+    const { composer, source, saved } = await phoneReply(quote, "<div>" + commitment + "</div>", plain);
+    for (const alternative of ["first", "second"]) {
+      await composer.suggest(source);
+      composer.useAlternative();
+      const patch = await saved();
+      assert.ok(!patch.text.includes("500") && !(patch.html ?? "").includes("500"), alternative + " " + commitment);
+      assert.ok(patch.text.endsWith(original), patch.text);
+    }
+    assert.equal(await composer.startReview(), true);
+    await composer.open(composer.state.draft.draftId);
+    const { text, html } = composer.state.fields;
+    assert.ok(!text.includes("500") && !(html ?? "").includes("500") && text.endsWith(original), text);
+  }
+});
+
+// Attributions as mail apps write them: wrapped at the address, in the name, before the time or inside the date, and dated
+// with or without "On"/"Den".
+const attributionFixtures = [
+  ["Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:"],
+  ["Den tirs. 29. dec. 2026 skrev Anna", "Andersen <anna@example.test>:"],
+  ["Den tirs. 29. dec. 2026", "kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["Den tirs. 29. dec.", "2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026, Anna", "Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026", "at 10:00 Anna Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Anna M.", "Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00, Dr.", "Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs.", "29. dec. 2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue,", "29 Dec 2026 at 10:00, Anna Andersen wrote:"],
+  ["29. dec. 2026 kl. 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["tir. 29. dec. 2026 kl. 10.00 skrev Anna:"],
+  ["2026-12-29 10:00 GMT+01:00 Anna Andersen <anna@example.test>:"],
+  ["29/12/2026 10:00 Anna Andersen wrote:"],
+  ["Tue, 29 Dec 2026 at 10:00, Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs. 29. dec. 2026", "klokken 10.00 skrev Anna Andersen <anna@example.test>:"],
+  ["On Tue, 29 Dec 2026", "at 10:00 a.m., Anna Andersen <anna@example.test> wrote:"],
+  ["On Tue, 29 Dec 2026 at 10:00 a.m.", "Anna Andersen <anna@example.test> wrote:"],
+  ["Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna fra Support <", "anna@example.test>:"],
+  ["On Tue, 29 Dec 2026 at 10:00, anna", "andersen <anna@example.test> wrote:"],
+];
+
+test("an attribution keeps its history, quoted or not, and never takes the commitment above it", async () => {
+  const question = "Kan du betale på mandag? https://example.test/A2";
+  for (const lines of attributionFixtures) {
+    // With and without a full stop, with and without a time, opening with "Den" or with the date itself.
+    const commitments = lines.join(" ").includes("skrev") || lines[0].startsWith("2026")
+      ? ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den 4. januar 2027 kl. 12.00 overføres 500 kr", "4. januar 2027 betales 500 kr."]
+      : ["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Monday 4 January 2027 at 12:00 the 500 kr. go out", "4 January 2027: 500 kr"];
+    const header = textToHtml(lines.join("\n")), asked = textToHtml(question);
+    // Marked history straight under the commitment, and unmarked history straight under it or after a blank line.
+    for (const commitment of commitments) for (const [quote, gap] of [["<blockquote>" + asked + "</blockquote>", ""], [asked, ""], [asked, "<div><br></div>"]]) {
+      for (const plain of [false, true]) {
+        const original = htmlToText(header + asked), at = [commitment, lines[0], plain, gap, quote === asked].join(" | ");
+        const { composer, source, html, saved } = await phoneReply(header + quote, textToHtml(commitment) + gap, plain);
+        const before = composer.state.fields.text;
+        const replace = async () => {
+          await composer.suggest(source);
+          composer.useAlternative();
+          const patch = await saved();
+          assert.ok(!patch.text.includes("500") && !(patch.html ?? "").includes("500"), "commitment kept: " + at);
+          assert.ok(patch.text.endsWith(original), "history lost: " + at + "\n" + patch.text);
+        };
+        await replace();
+        composer.undoRewrite();
+        const restored = await saved();
+        assert.deepEqual([restored.text, plain ? undefined : restored.html], [before, plain ? undefined : html], at);
+        await replace();
+        await replace();
+        composer.undoRewrite();
+        assert.equal((await saved()).text, before, "Undo brings back the original after two replacements: " + at);
+        await replace();
+        assert.equal(await composer.startReview(), true);
+        await composer.open(composer.state.draft.draftId);
+        const { text, html: stored } = composer.state.fields;
+        assert.ok(!text.includes("500") && !(stored ?? "").includes("500") && text.endsWith(original), at);
+      }
+    }
+  }
+});
+
+test("an unclear start of the original changes nothing and says why", async () => {
+  const address = "&lt;anna@example.test&gt;";
+  for (const [own, header] of [
+    ["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Anna Andersen " + address + " wrote:"],
+    ["Den 4. januar kl. 10.00 overføres 500 kr", "skrev Anna Andersen " + address + ":"],
+    ["Den 4. januar 2027 overføres 500 kr kl. 10.00", "Anna " + address + " wrote:"],
+    ["On 4 January the payment of 500 kr goes through at 10:00", "Anna " + address + " wrote:"],
+    ["DEN 4. JANUAR KL. 10.00 OVERFØRES 500 KR!", "skrev anna andersen " + address + ":"],
+    ["On Friday, 1 January 2027 the 500 kr goes out,", "Anna wrote:"],
+    ["Den 4. januar 2027 overføres 500 kr, desværre", "wrote:"],
+    ["I will pay 500 kr.", "2026 skrev anna:"],
+    ["4. januar 2027 overføres 500 kr som Anna wrote:", ""],
+  ]) for (const marked of [false, true]) for (const plain of [false, true]) {
+    // A marked quote straight under a line that is no attribution of its own settles the start.
+    if (marked && (own.startsWith("I will") || !header)) continue;
+    const asked = "<div>Kan du betale?</div>";
+    const { composer, source } = await phoneReply(marked ? "<blockquote>" + asked + "</blockquote>" : asked,
+      "<div>" + own + "</div>" + (header && "<div>" + header + "</div>"), plain);
+    const before = composer.state.fields;
+    await composer.suggest(source);
+    composer.useAlternative();
+    assert.equal(composer.hasUnsaved(), false, "nothing is written: " + own);
+    assert.deepEqual([composer.state.fields.text, composer.state.fields.html], [before.text, before.html], own);
+    assert.ok(composer.state.alternative && composer.state.notice.includes("nothing was changed"), own + " | " + composer.state.notice);
+  }
+});
+
+test("Use alternative replaces exactly the own words: an unmarked chain is kept, own prose and preformatted words are not", async () => {
+  const chain = "<div>On Tue, Anna wrote:</div><div>Can you confirm?</div><div>On Mon, Bo wrote:</div><blockquote><div>Hi</div></blockquote>";
+  const quoted = "<blockquote><div>Can you pay?</div></blockquote>";
+  for (const [written, quote, kept, noted] of [
+    ["<div>I will pay 500 kr.</div>", chain, chain, "On Tue, Anna wrote:"],
+    ["<div>Den aftale vi skrev om er på plads:</div><div>Jeg betaler 500 kr. på mandag.</div>", "", "", ""],
+    ["<pre>On Monday I can pay 500 kr.\n\nOn Tue, Anna wrote:</pre>", quoted, "<pre>On Tue, Anna wrote:</pre>" + quoted, ""],
+  ]) {
+    const { composer, source, html, saved } = await phoneReply(quote, written);
+    await composer.suggest(source);
+    const alternative = composer.state.alternative;
+    composer.useAlternative();
+    assert.equal((await saved()).html, textToHtml(alternative) + (kept && "<div><br></div>" + kept), written);
+    if (noted) assert.ok(composer.state.notice.includes("“" + noted + "”"), "says what was kept");
+    else assert.equal(composer.state.notice, "");
+    composer.undoRewrite();
+    assert.equal((await saved()).html, html);
+  }
+});
+
+test("the quoted original starts at its own attribution, wrapped or not, in plain and formatted text", () => {
+  for (const own of ["Den aftale vi skrev om er på plads:\nJeg betaler 500 kr. på mandag.", "Den 5. maj skrev vi om aftalen:\nJeg betaler.",
+    "On the plan we wrote:\nI will pay 500 kr.", "On Monday, I'll pay what Anna wrote:\nThanks"]) {
+    assert.equal(quoteAt(own), -1, own);
+    assert.equal(quoteAtHtml(textToHtml(own)), -1, own);
+  }
+  const cases = [
+    [["Fine.", "On Tue, Anna wrote:", "Can you confirm?", "", "On Mon, Bo wrote:", "> Hi"], 1],
+    [["Fint.", "Den 2. jun. skrev Anna:", "Kan du bekræfte?", "Den 1. jun. skrev Bo:", "> Hej"], 1],
+    [["Fine.", "On Tue, 30 Dec 2026 at 10:00, Anna", "Andersen", "<anna@example.test> wrote:", "> Hi"], 1],
+    [["Den 4. januar 2027 overføres 500 kr. som aftalt.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:", "> Hej"], 1],
+    [["On Monday 4 January 2027 the 500 kr. will be transferred as agreed.", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["On Monday 4 January 2027 at 12:00 the 500 kr. go out", "On Tue, 29 Dec 2026 at 10:00, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["Fine.", "On Tue, 30 Dec 2026, Anna Andersen <", "anna@example.test> wrote:", "> Hi"], 1],
+    [["Den 4. januar Betaling 500", "29. dec. 2026 kl. 10.00 skrev Anna", "Andersen <anna@example.test>:", "> Hej"], 1],
+    [["Den tirsdag.", "29. dec. 2026 kl. 10.00 skrev Anna:", "> Hej"], 1],
+    [["Den 4. januar kl. 12.00", "29. dec. 2026 kl. 10.00 skrev Anna:", "> Hej"], 1],
+    [["Den 4. januar kl. 12.00.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
+    [["Fint.", "Den tirs. 29. dec. 2026 kl. 10.00 skrev Anna", "Andersen <anna@example.test>:", "> Hej"], 1],
+    [["Fine.", "On Tue Anna wrote:", "Can you confirm?", "On Mon, Bo wrote:", "> Hi"], 1],
+    [["Fine.", "Anna <anna@example.test> wrote:", "> Hi"], 1],
+    [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:", "> Can you pay?"], 2],
+    [["On Monday I can pay 500 kr.", "On Tue, Anna wrote:", "> Can you pay?"], 1],
+    [["On Monday I can pay 500 kr.", "", "On Tue, Anna wrote:"], 2],
+    [["Den mandag kan jeg betale 500 kr.", "Den 2. jun. skrev Anna:", "> Kan du betale?"], 1],
+    [["On Monday I wrote:", "I will pay 500 kr.", "", "On Tue, Anna wrote:", "> Hi"], 3],
+    [["Fine.", "", "On Mon, Jun 1, 2026 at 10:00 AM Anna Andersen <", "anna@example.test> wrote:", "", "> Hi"], 2],
+    [["Fine.", "On Mon, 1 Jun 2026 at 10:00, Anna Andersen", "wrote:", "> Hi"], 1],
+    [["Fine.", "", "On Mon, 1 Jun 2026 at 10:00, Anna M.", "Andersen <anna@example.test> wrote:", "> Hi"], 2],
+    [["Fint.", "", "Den man. 1. jun. 2026 kl. 10.00 skrev Anna Andersen <", "anna@example.test>:", "> Hej"], 2],
+    [["OK.", "", "On Tue, Anna wrote:", "> On Mon, Dan wrote:", "> > Hi"], 2],
+    [["OK.", "", "> On Tue, Anna wrote:", "> Hi"], 2],
+  ];
+  for (const [lines, start] of cases) {
+    const text = lines.join("\n");
+    assert.equal(quoteAt(text), lines.slice(0, start).join("\n").length + 1, text);
+    const rich = lines.map(line => textToHtml(line.replace(/^(> )+/, "")));
+    const marked = lines.findIndex(line => line.startsWith(">"));
+    if (marked >= 0) rich.splice(marked, rich.length - marked, "<blockquote>" + rich.slice(marked).join("") + "</blockquote>");
+    const html = rich.join("");
+    assert.equal(htmlToText(html.slice(quoteAtHtml(html))), htmlToText(rich.slice(start).join("")), html);
+    const flat = textToHtml(text);
+    assert.equal(htmlToText(flat.slice(quoteAtHtml(flat))), lines.slice(start).join("\n"), flat);
+  }
+});
+
+test("spelling out links stays quick enough to run on every keystroke of a long reply", () => {
+  const url = "https://example.test/A2";
+  const html = Array.from({ length: 800 }, (_, i) => "<div>Reply " + i + " " + "content ".repeat(22) + '<a href="' + url + '">' + url + "</a>.</div>").join("");
+  const start = performance.now();
+  spellOutLinks(html);
+  // Milliseconds when the draft is read once; several seconds when every link reads it all again.
+  assert.ok(performance.now() - start < 1000);
+});
+
+test("a user-added link's address is written out, so the service never refuses it or loses it", () => {  const url = "https://example.test/A2", link = '<a href="' + url + '">' + url + "</a>";
+  for (const [html, text] of [
+    ['<div><a href="https://example.test/?code=a2">https://example.test/?code=A2</a></div>', "https://example.test/?code=A2 (https://example.test/?code=a2)"],
+    ['<div><a href="https://example.test/a2">example.test/A2</a></div>', "example.test/A2 (https://example.test/a2)"],
+    ['<div><a href="https://example.test/#a">https://example.test/#A</a></div>', "https://example.test/#A (https://example.test/#a)"],
+    ['<div><a href="mailto:Anna@example.test">anna@example.test</a></div>', "anna@example.test (Anna@example.test)"],
+    ["<div>" + link + "-old</div>", url + " -old"],
+    ["<div>" + link + "<b>?x=1</b></div>", url + " ?x=1"],
+    ["<div>ref=" + link + ".</div>", "ref= " + url + "."],
+    ["<div>(" + link + ").</div>", "(" + url + ")."],
+    ["<div>" + link + link + "</div>", url + " " + url],
+    ["<div>x" + link + "</div><div>-old</div>", "x " + url + "\n-old"],
+    ['<div><a href="' + url + '">see ' + url + "</a>-old</div>", "see " + url + " -old"],
+    ['<div><a href="' + url + '">Read</a>' + url + "</div>", "Read " + url],
+    ['<div><a href="' + url + '">here</a>-old</div>', "here (" + url + ") -old"],
+    ['<div>Read the <a href="https://example.test/a-b">quote</a> today.</div>', "Read the quote (https://example.test/a-b) today."],
+    ['<div><a href="https://example.test/?a=1&amp;b=2"><b>here</b></a></div>', "here (https://example.test/?a=1&b=2)"],
+    ['<div>Jar<a href="https://example.test/x">vis</a>bar</div>', "Jarvis (https://example.test/x) bar"],
+    ['<div><a href="https://example.test/">https://example.test</a></div>', "https://example.test"],
+    ['<div>See <a href="https://example.test/">example.test</a>.</div>', "See https://example.test/."],
+    ['<div>see<a href="https://example.test/q">https://example.test/q</a>now</div>', "see https://example.test/q now"],
+    ['<div><a href="https://example.test/a-b">https://example.test/a-b2</a></div>', "https://example.test/a-b2 (https://example.test/a-b)"],
+    ['<div>Write <a href="mailto:anna@example.test">Anna</a> or <a href="mailto:bo@example.test">bo@example.test</a></div>', "Write Anna (anna@example.test) or bo@example.test"],
+    ['<div>the <a href="https://example.test/a/b">quote</a> (https://example.test/a/b)</div>', "the quote (https://example.test/a/b)"],
+    ["<div><a>no address</a></div>", "no address"],
+  ]) {
+    const saved = spellOutLinks(html);
+    assert.equal(htmlToText(saved), text, html);
+    assert.doesNotMatch(saved, /<a\b[^>]*href/i, html);
+  }
+});
+
+const readPatches = async () => {
+  const r = rig(), sent = [];
+  let refusal = null;
+  const transport = async (operation, input) => {
+    if (operation === "mailDraftPatch") {
+      sent.push(input);
+      if (refusal) return { status: 400, body: { error: refusal, message: refusal.replaceAll("_", " ") } };
+    }
+    return r.fx.transport(operation, input);
+  };
+  const adapter = createAdapter(transport, () => r.fx.accountId);
+  const composer = createComposer({ adapter, accountId: r.fx.accountId, sends: r.sends, uuid: r.uuid });
+  return { r, composer, sent, refuse: reason => { refusal = reason; } };
+};
+
+test("Save as new draft sends one reading, though the removed draft's plain part differed from its formatting", async () => {
+  const { r, composer, sent } = await readPatches();
+  const old = (await ready(composer, "compose", {})).draftId;
+  Object.assign(r.fx.state.drafts.get(old), { html: '<ul><li>Refund -5 at /a-b</li></ul>', text: "* Refund 5 at /a/b" });
+  await composer.open(old);
+  r.fx.state.drafts.delete(old);
+  composer.edit({ subject: "Refund" });
+  await composer.flush();
+  assert.equal(composer.state.removed, true);
+  await composer.saveAsNew();
+  const patch = sent.at(-1);
+  assert.deepEqual([patch.text, patch.html], ["Refund -5 at /a-b", "<ul><li>Refund -5 at /a-b</li></ul>"]);
+});
+
+test("a save the service refuses keeps the draft and the words, and says what to do", async () => {
+  const { r, composer, sent, refuse } = await readPatches();
+  const id = (await ready(composer, "compose", {})).draftId;
+  refuse("plain_text_differs_from_formatted_text");
+  composer.edit({ html: "<div>Refund -5</div>" });
+  await composer.flush();
+  assert.match(composer.state.saveError, /nothing was changed/i);
+  assert.deepEqual([composer.state.final, composer.hasUnsaved(), r.fx.state.drafts.get(id).text], [false, true, ""]);
+  assert.equal(await composer.startReview(), false);
+  refuse(null);
+  composer.edit({ html: "<div>Refund -5 please</div>" });
+  await composer.flush();
+  assert.deepEqual([composer.state.saveError, r.fx.state.drafts.get(id).text], ["", "Refund -5 please"]);
+  for (const [reason, said] of [["write_the_link_address_in_the_text", /Write its address/], ["remove_pictures_or_custom_list_numbers", /pictures or lists/]]) {
+    refuse(reason);
+    composer.edit({ html: "<div>Refund -5 again</div>" });
+    await composer.flush();
+    assert.match(composer.state.saveError, said, reason);
+    assert.deepEqual([composer.state.final, composer.hasUnsaved(), r.fx.state.drafts.get(id).text], [false, true, "Refund -5 please"], reason);
+    refuse(null);
+    composer.edit({ html: "<div>Refund -5 please</div>" });
+    await composer.flush();
+  }
+  refuse("edit_in_gmail_to_keep_links_and_images");
+  composer.edit({ html: "<div>Changed here</div>" });
+  await composer.flush();
+  const count = sent.length;
+  assert.deepEqual([composer.state.final, composer.state.fields.text, r.fx.state.drafts.get(id).text], [true, "Changed here", "Refund -5 please"]);
+  assert.match(composer.state.saveError, /links or pictures.*Gmail/);
+  await composer.flush();
+  assert.equal(sent.length, count, "not sent again");
 });
 
 test("reply: Shorten refuses a line with a fact, is void when the text changed, and says so when nothing is safe", async () => {

@@ -59,8 +59,9 @@ export function useReaderHeight(box: RefObject<HTMLElement | null>, openId: stri
   const [fit, setFit] = useState(false);
   const [room, setRoom] = useState(() => roomFor(600));
   const [drag, setDrag] = useState<number | null>(null);
-  // What the open letter measured when it was first shown (null: it could not be measured, so it opens at the default). One measure per opened conversation.
-  const [measured, setMeasured] = useState<{ id: string; px: number | null } | null>(null);
+  // What the open letter measured when it was first shown (null: it could not be measured, so it opens at the default). One measure per opened conversation,
+  // and one more (`again`) when a formatted view that was still on its way has landed.
+  const [measured, setMeasured] = useState<{ id: string; px: number | null; again?: boolean } | null>(null);
   const content = measured && measured.id === openId ? measured.px : null;
   const shown = usable({ preferred, content, fit, room, drag });
   const live = useRef({ shown, room });
@@ -83,12 +84,15 @@ export function useReaderHeight(box: RefObject<HTMLElement | null>, openId: stri
   useEffect(() => { setFit(false); }, [openId]);
 
   const keep = (value: number | null) => { setPreferred(value); savePreferred(value); };
-  const measure = useCallback((id: string, px: number | null) => setMeasured(old => old && old.id === id ? old : { id, px }), []);
+  const measure = useCallback((id: string, px: number | null, again = false) => setMeasured(old => old && old.id === id && !again ? old : { id, px, again }), []);
   const step = useCallback((direction: 1 | -1) => { const next = stepped(live.current.shown, direction, live.current.room); setFit(false); setPreferred(next); savePreferred(next); }, []);
   return {
     shown, room, fit, preferred, dragging: drag !== null,
     canShrink: shown > lowest(room), canGrow: shown < room,
-    /** The letter's content height when it was first shown (null: it could not be measured). Taken once per opened conversation, so a reply, a review, an attachment or a restored draft never moves it. */
+    /** The conversation whose height was taken again once its formatted view landed. */
+    settled: measured?.again && measured.id === openId ? openId : null,
+    /** The letter's content height when it was first shown (null: it could not be measured). A reply, a review, an attachment or a restored draft never moves it;
+     * only a formatted view that was still on its way measures once more (`again`). */
     measure,
     step,
     reset: () => { setFit(false); keep(null); },

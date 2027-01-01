@@ -160,6 +160,14 @@ export function createMailCache(now: () => number = Date.now) {
       for (const id of [...detailFlights.keys()]) if (id.startsWith(account + "|")) detailFlights.delete(id);
       labelFlights.delete(account);
     },
+    /** One conversation changed and nothing else: the lists and counts go, with that conversation's kept copy; other opened conversations stay. */
+    changed(account: string, threadId: string) {
+      generation.set(account, gen(account) + 1);
+      copies.delete(account); labelCopies.delete(account); labelFlights.delete(account);
+      for (const id of [...flights.keys()]) if (id.startsWith(account + "|")) flights.delete(id);
+      for (const id of [...detailFlights.keys()]) if (id.startsWith(account + "|" + threadId + "|")) detailFlights.delete(id);
+      api.dropDetail(account, threadId);
+    },
     /** Sign-out or another owner: nothing stays. */
     clear() { copies.clear(); flights.clear(); holds.clear(); labelCopies.clear(); labelFlights.clear(); generation.clear(); details.clear(); detailFlights.clear(); broken.clear(); },
     labels(account: string, load: () => Promise<Label[]>, reuse: boolean): Promise<Label[]> {

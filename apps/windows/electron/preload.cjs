@@ -65,6 +65,7 @@ contextBridge.exposeInMainWorld("jarvisWindow", {
   uploadAttachment: (name,bytes)=>ipcRenderer.invoke("owner:upload-attachment",name,bytes),
   mailSave: (name,bytes)=>ipcRenderer.invoke("owner:mail-save",name,bytes),
   mailSelect: value=>ipcRenderer.invoke("owner:mail-selection",value),
+  mailPictures: {open: urls=>ipcRenderer.invoke("owner:mail-pictures-open",urls), close: id=>ipcRenderer.invoke("owner:mail-pictures-close",id)},
   downloadAttachment:(id,name,size)=>ipcRenderer.invoke("owner:download-attachment",id,name,size),
   listDisplays:()=>ipcRenderer.invoke("owner:display-list"),
   chooseDisplay:id=>ipcRenderer.invoke("owner:display-select",id).catch(error => { throw new Error(String(error?.message ?? error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "")); }),
