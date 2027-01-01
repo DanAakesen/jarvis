@@ -1052,7 +1052,10 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const turn = await world.chat.turn(text);
     expect(turn.events.filter(event => event.name === 'error')).toEqual([]);
     const done = turn.events.find(event => event.name === 'done')!.data as { id: string; text: string; blocks?: Array<{ title: string; type: string }> };
-    return { id: done.id, sessionId: turn.sessionId, text: done.text, blocks: (done.blocks ?? []).map(block => `${block.type}:${block.title}`) };
+    // Every stream event a client puts on screen as words, before and beside the stored reply.
+    const live = turn.events.filter(event => ['delta', 'acknowledgment', 'commentary', 'progress'].includes(event.name))
+      .map(event => [event.name, event.data.text]);
+    return { id: done.id, sessionId: turn.sessionId, text: done.text, blocks: (done.blocks ?? []).map(block => `${block.type}:${block.title}`), live };
   }
 
   /** What History reopens: every reply must match what was first shown, words included. */
@@ -1072,7 +1075,7 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const world = await createParityWorld();
     world.daily.vault.files.set('Personal/Budget.md', { content: '# Budget\n\nOctober 12000 DKK. November 9800 DKK.\n', sha: 'budget' });
     const answers = [
-      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg finder dine opgaver.' }, ...tasks, ...taskList('Åbne opgaver', true)]),
+      await ask(world, 'Vis mig mine åbne opgaver', [...tasks, ...taskList('Åbne opgaver', true)]),
       await ask(world, 'Show me how October and November spending compare', [
         ...call('vault_read', { path: 'Personal/Budget.md' }),
         ...draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]), true)]),
@@ -1082,8 +1085,8 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
         ...call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1', view: { version: 1, title: 'Jarvis work', renderer: 'timeline',
           source: { id: 'now', status: 'complete' }, data: { events: [{ title: 'Change merged', label: 'done' }, { title: 'Deploy', label: 'pending' }] } } }, true)]),
     ];
-    expect(answers.map(answer => [answer.text, answer.blocks])).toEqual([
-      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['chart:Løft']], ['', ['view:Jarvis work']],
+    expect(answers.map(answer => [answer.live, answer.text, answer.blocks])).toEqual([
+      [[], '', ['view:Åbne opgaver']], [[], '', ['chart:Spending']], [[], '', ['view:Forbrug']], [[], '', ['chart:Løft']], [[], '', ['view:Jarvis work']],
     ]);
     await expectReopened(world, answers);
   }, 60_000);
@@ -1134,19 +1137,28 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const points: Array<[string, number]> = [['16/11', 100], ['17/11', 120]];
     const broken = (title: string, unit: string) => draw(chartOf(title, unit, 'line', []), true);
     const chart = (title: string, unit: string) => draw(chartOf(title, unit, 'line', points), true);
-    const table = (title: string) => draw(viewOf(title, 'table', { columns: ['Løft', 'kg'], rows: [['Squat', 100]] }), true);
+    const table = (title: string, rows: unknown[] = [['Squat', 100]]) => viewOf(title, 'table', { columns: ['Løft', 'kg'], rows });
+    /** Holds its data but no text alternative, so it is refused. */
+    const unfinished = (block: Record<string, unknown>) => draw({ ...block, summary: '' }, true);
+    const lift = (series: Record<string, number>) => ({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When',
+      panels: [{ title: 'Løft', unit: 'kg', kind: 'line', series: Object.entries(series).map(([name, y]) => ({ name, points: [{ x: '17/11', y }] })) }] } });
     // One read, two requests: the drawn one never stands for the failed one.
     const cases: ReadonlyArray<readonly [string, ReturnType<typeof draw>, ReturnType<typeof draw>, string]> = [
-      ['Show me a budget trend and the monthly totals', broken('Budget trend', 'DKK'), table('Monthly totals'), recoveryCopy.generic.en],
-      ['Vis mig mine løft som graf og tabel', broken('Løft', 'kg'), table('Løft'), recoveryCopy.generic.da],
+      ['Show me a budget trend and the monthly totals', broken('Budget trend', 'DKK'), draw(table('Monthly totals'), true), recoveryCopy.generic.en],
+      ['Vis mig mine løft som graf og tabel', broken('Løft', 'kg'), draw(table('Løft'), true), recoveryCopy.generic.da],
       ['Show me my weight and my reps', broken('Reps', 'reps'), chart('Weight', 'kg'), recoveryCopy.generic.en],
       ['Vis mig mine løft i kilo og gentagelser', broken('Løft', 'reps'), chart('Løft', 'kg'), recoveryCopy.generic.da],
+      // Same title, results, form and unit: only what each one holds tells them apart.
+      ['Show me the deadlift and the squat', unfinished(lift({ Deadlift: 120 })), draw(lift({ Squat: 100 }), true), recoveryCopy.generic.en],
+      ['Vis mig mit nye og mit gamle løft', unfinished(lift({ Squat: 200 })), draw(lift({ Squat: 100 }), true), recoveryCopy.generic.da],
+      ['Show me both lifts', unfinished(lift({ Squat: 120, Deadlift: 100 })), draw(lift({ Squat: 100, Deadlift: 120 }), true), recoveryCopy.generic.en],
+      ['Vis mig mine løft som tabeller', unfinished(table('Løft', [['Deadlift', 120]])), draw(table('Løft'), true), recoveryCopy.generic.da],
     ];
     const answers = [];
     for (const [text, failed, drawn, words] of cases) {
       const answer = await ask(world, text, [...lifts, ...failed, ...drawn]);
-      expect(answer.blocks).toHaveLength(1);
-      expect(answer.text).toContain(words);
+      expect(answer.blocks, text).toHaveLength(1);
+      expect(answer.text, text).toContain(words);
       answers.push(answer);
     }
 
@@ -1157,20 +1169,30 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     await expectReopened(world, [...answers, early]);
   }, 60_000);
 
-  it('stays silent after the same chart is corrected, draws it once, and keeps the words of mixed and ordinary questions', async () => {
+  it('stays silent live and in History after a proven correction, and keeps the words of mixed and ordinary turns', async () => {
     const world = await createParityWorld();
+    const block = chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]);
+    const noKind = structuredClone(block);
+    delete (noKind.data.panels[0] as { kind?: string }).kind;
 
-    const redrawn = await ask(world, 'Prøv igen og vis mine løft', [...lifts, ...brokenChart(true), ...liftChart(true), ...liftChart(true)]);
-    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løft']]);
+    const redrawn = await ask(world, 'Prøv igen og vis mine løft',
+      [...lifts, ...draw({ ...block, summary: '' }, true), ...liftChart(true), ...liftChart(true)]);
+    expect([redrawn.live, redrawn.text, redrawn.blocks]).toEqual([[], '', ['chart:Løft']]);
 
-    const repaired = await ask(world, 'Show me my lifts again', [...lifts, ...draw(chartOf('Løft', 'kg', 'line', []), true), ...liftChart(true)]);
-    expect([repaired.text, repaired.blocks]).toEqual(['', ['chart:Løft']]);
+    const repaired = await ask(world, 'Show me my lifts again', [...lifts, ...draw(noKind, true), ...liftChart(true)]);
+    expect([repaired.live, repaired.text, repaired.blocks]).toEqual([[], '', ['chart:Løft']]);
+
+    // The server strips no words: keeping quiet around tools is the model's part. A note it writes anyway streams, unstored.
+    const narrated = await ask(world, 'Show me my tasks', [{ say: 'I will check your tasks.' }, ...tasks, ...taskList('Open tasks', true)]);
+    expect(narrated.live).toContainEqual(['acknowledgment', 'I will check your tasks.']);
+    expect(narrated.text).toBe('');
 
     const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks, ...taskList('Open tasks', true), { say: 'Pay rent is first.' }]);
     expect([mixed.text, mixed.blocks]).toEqual(['Pay rent is first.', ['view:Open tasks']]);
 
-    const ordinary = await ask(world, 'What do I need to do today?', [...tasks, { say: 'Pay rent.' }]);
+    const ordinary = await ask(world, 'What do I need to do today?', [{ say: 'Checking your tasks.' }, ...tasks, { say: 'Pay rent.' }]);
+    expect(ordinary.live).toContainEqual(['acknowledgment', 'Checking your tasks.']);
     expect([ordinary.text, ordinary.blocks]).toEqual(['Pay rent.', []]);
-    await expectReopened(world, [redrawn, repaired, mixed, ordinary]);
+    await expectReopened(world, [redrawn, repaired, narrated, mixed, ordinary]);
   }, 60_000);
 });

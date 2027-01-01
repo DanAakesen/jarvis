@@ -401,33 +401,42 @@ interface VisualAttempt {
 /** What each failed call of typed Chat asked for, kept so that a later call for the same thing can replace it. */
 const failedAttempts = new WeakMap<PiTurnGrant['receipts'][number], VisualAttempt & { readonly refused: boolean }>();
 
-/** What a drawing call presents: its form, its name (a saved app by its id) and the units a chart plots. */
-function presentationOf(args: Record<string, unknown>) {
+/** What a drawing call presents: its form, its name (a saved app by its id) and the data or page it holds. */
+function drawingOf(args: Record<string, unknown>) {
   const data = isRecord(args.data) ? args.data : {};
   // A window or view block names its form in the view's renderer, another Chat block in `type`; the rest are saved HTML apps.
   const view = isRecord(args.view) ? args.view : isRecord(data.view) ? data.view : undefined;
   const title = args.title ?? view?.title;
-  const panels: unknown[] = Array.isArray(data.panels) ? data.panels : [];
   return {
     form: view?.renderer ?? args.type ?? 'html',
     name: args.artifactId ?? (typeof title === 'string' ? title.trim().toLocaleLowerCase() : ''),
-    units: new Set(panels.flatMap(panel => isRecord(panel) && typeof panel.unit === 'string' ? [panel.unit] : [])),
+    content: view ? view.data : args.data ?? args.html,
   };
 }
 
+/** An empty or missing list or object leaves nothing to compare. */
+const comparable = (value: unknown): boolean => Array.isArray(value) ? value.length > 0 && value.every(comparable)
+  : isRecord(value) ? Object.keys(value).length > 0 && Object.values(value).every(comparable) : value !== undefined;
+
+/** True when all of `part` is in `whole`: list entries in any order, fields by name, values exactly. */
+const heldBy = (part: unknown, whole: unknown): boolean => Array.isArray(part)
+  ? Array.isArray(whole) && part.every(entry => whole.some(other => heldBy(entry, other)))
+  : isRecord(part) ? isRecord(whole) && Object.entries(part).every(([key, value]) => heldBy(value, whole[key]))
+    : isDeepStrictEqual(part, whole);
+
 /**
- * A redraw replaces a failed drawing only when it is the same presentation: same form, name, named results and, where the failed
- * one gave any, chart units. Shared results or a shared title alone never do.
+ * A redraw replaces a failed drawing only on positive evidence that it is the same one: same form, name and named results, and it
+ * holds everything the failed one did. A failed call with nothing to compare stays failed.
  */
 function sameDrawing(failed: VisualAttempt, done: VisualAttempt): boolean {
-  const was = presentationOf(failed.args);
-  const is = presentationOf(done.args);
+  const was = drawingOf(failed.args);
+  const is = drawingOf(done.args);
   return !!was.name && was.name === is.name && was.form === is.form && isDeepStrictEqual(new Set(failed.shows), new Set(done.shows)) &&
-    (!was.units.size || isDeepStrictEqual(was.units, is.units));
+    comparable(was.content) && heldBy(was.content, is.content);
 }
 
 /**
- * A failed call stops counting only when a later one provably did the same thing: the same presentation shown, or the same data
+ * A failed call stops counting only when a later one provably did the same thing: the same drawing shown, or the same data
  * tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
  */
 function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly shown: boolean }): void {
