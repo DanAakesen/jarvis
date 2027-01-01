@@ -73,6 +73,12 @@
 "notes.latestVersion" = "Latest version";
 "notes.savedNeedsRefresh" = "Saved · reload to continue";
 "notes.unknownWrite" = "The result is unknown. Refresh before trying again.";
+"notes.addUnconfirmedTitle" = "Not confirmed.";
+"notes.addUnconfirmedHint" = "The task may have been added.";
+"notes.addCheckedTitle" = "List updated.";
+"notes.addCheckedHint" = "Add again only if the task is not there.";
+"notes.checkList" = "Check list";
+"notes.addAgain" = "Add again";
 "notes.taskChanged" = "The task changed. Refreshing the list.";
 "notes.noteMissing" = "The note no longer exists.";
 "notes.create" = "Create";

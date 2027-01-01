@@ -145,6 +145,7 @@ struct JarvisTasksPage: View {
                 )
             }
         }
+        .onChange(of: controller.listRevision) { onChanged() }
         .onChange(of: list?.items.map(\.id), initial: true) { _, ids in
             guard let ids else { return }
             controller.prune(keeping: Set(ids))
@@ -453,6 +454,7 @@ struct JarvisTasksPage: View {
     @ViewBuilder private var newTaskGroup: some View {
         VStack(alignment: .leading, spacing: JarvisTaskMetrics.gapSmall) {
             JarvisGroupHeading(title: copy.newTask)
+            if controller.createUnconfirmed { unconfirmedNotice }
             JarvisPanel(isFlush: true) {
                 JarvisTaskNewCard(
                     draft: draftBinding, today: today, copy: copy, isSaving: isCreating, focus: $composing,
@@ -460,6 +462,26 @@ struct JarvisTasksPage: View {
                 )
             }
         }
+    }
+
+    /// The way out of an unclear Add: read the list again first, then choose to send it once more.
+    private var unconfirmedNotice: some View {
+        let isChecked = controller.add.isChecked
+        return JarvisStatusBanner(
+            systemImage: JarvisTaskMetrics.problem,
+            title: copy[isChecked ? .addCheckedTitle : .addUnconfirmedTitle],
+            message: isChecked ? copy[.addCheckedHint] : controller.checkFailure ?? copy[.addUnconfirmedHint],
+            actionTitle: copy[isChecked ? .addAgain : .checkList],
+            action: {
+                guard isChecked else {
+                    Task { await controller.checkAdd(context) }
+                    return
+                }
+                controller.allowAnotherAdd()
+                submit()
+            }
+        )
+        .accessibilityIdentifier("notes.task.new.unconfirmed")
     }
 
     // MARK: Floating layer
