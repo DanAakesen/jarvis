@@ -31,7 +31,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { aborted } from 'node:util';
 import { defaultSettings, readSettings, type SettingsStore } from '../core/settings.js';
 import {
-  embeddingFailureStatus, MemoryEmbeddingHttpError, type MemoryEmbedder,
+  embeddingFailureStatus, MEMORY_EMBEDDING_DIMENSIONS, MemoryEmbeddingHttpError, type MemoryEmbedder,
 } from '../core/memory-embeddings.js';
 import {
   containsSensitiveOwnerData,
@@ -439,7 +439,7 @@ function applyPathTracking(
 const folderRules: FolderRules = { isNote: isIndexedNotePath, visibleSegment: visibleDirectorySegment };
 
 export interface VaultLogFields {
-  readonly reason?: 'unmatched_legacy_task' | 'notice_failed';
+  readonly reason?: 'unmatched_legacy_task' | 'notice_failed' | 'embedding_lookup_failed';
   readonly outcome: 'ok' | 'error' | 'refused';
   readonly added?: number;
   readonly changed?: number;
@@ -781,6 +781,19 @@ function indexedDirectoryTree(allPaths: readonly string[], markdownPaths: readon
     rootNoteCount,
     truncated: sorted.length > maxDirectoryEntries,
   };
+}
+
+// Match exactly what the embedding deployment sees, including all parent headings.
+const embeddingInput = (section: { heading: string; content: string }) => `${section.heading}\n${section.content}`;
+
+function sharesEmbeddingInput(previous: VaultFile, sections: ReturnType<typeof chunkMarkdown>): boolean {
+  const inputs = new Set(sections.map(embeddingInput));
+  try {
+    return chunkMarkdown(previous.content).some(chunk => inputs.has(embeddingInput(chunk)));
+  } catch {
+    // The edit may have brought an oversized note back within the indexing limit.
+    return false;
+  }
 }
 
 function chunkMarkdown(text: string): Array<{ heading: string; content: string }> {
@@ -1493,16 +1506,53 @@ export function createVaultModule(options: {
     sections: ReturnType<typeof chunkMarkdown>,
     signal: AbortSignal,
     embedder: MemoryEmbedder | undefined,
-    embeddingModel: string,
-  ): Promise<VaultIndexedChunk[]> {
+    embeddingModel: string | null,
+    previous?: Pick<VaultIndexedFile, 'path' | 'blobSha'>,
+    saveEmbeddingSignal?: AbortSignal,
+  ): Promise<{ chunks: VaultIndexedChunk[]; expectedBlobSha: string | undefined } | undefined> {
+    // Saving has a shorter deadline for provider requests. It must still finish
+    // the lexical rows and retain reusable vectors when that deadline expires.
+    const requestSignal = saveEmbeddingSignal ?? signal;
+    // Scoped to this note and deployment. A changed order or repeated section still
+    // gets its own fresh row. Never copy a position, link or revision from the index.
+    const vectors = new Map<string, Pick<VaultIndexedChunk, 'embedding' | 'embeddingModel'>>();
+    if (previous && sections.length) {
+      try {
+        const read = saveEmbeddingSignal ? AbortSignal.any([signal, AbortSignal.timeout(1_000)]) : signal;
+        const stored = await options.indexStore.embeddedSections(previous.path, previous.blobSha, embeddingModel, read);
+        // Sync can only publish over its original snapshot. A save may be the first insert.
+        if (stored === undefined && !saveEmbeddingSignal) return undefined;
+        for (const chunk of stored ?? []) {
+          const { embedding, embeddingModel: model } = chunk;
+          if (model && (embeddingModel === null || model === embeddingModel) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model) &&
+              embedding?.length === MEMORY_EMBEDDING_DIMENSIONS && embedding.every(Number.isFinite) && embedding.some(value => value !== 0)) {
+            vectors.set(embeddingInput(chunk), { embedding, embeddingModel: model });
+          }
+        }
+      } catch {
+        signal.throwIfAborted();
+        log('vault.index', { outcome: 'error', reason: 'embedding_lookup_failed' });
+      }
+    }
+    // Only guard an immediate save if we observed that revision in the index.
+    // A brand new or previously unindexed note still needs its first insert.
+    const expectedBlobSha = vectors.size ? previous?.blobSha : undefined;
     const chunks: VaultIndexedChunk[] = [];
     for (const [index, section] of sections.entries()) {
+      signal.throwIfAborted();
+      const input = embeddingInput(section);
+      const reused = vectors.get(input);
+      if (reused) {
+        chunks.push({ index, ...section, ...reused });
+        continue;
+      }
       let embedding: readonly number[] | null = null;
-      if (embedder) {
+      if (embedder && embeddingModel && !requestSignal.aborted) {
         const startedAt = performance.now();
         try {
-          const embedded = await embedThrottled(embedder, `${section.heading}\n${section.content}`, signal);
+          const embedded = await embedThrottled(embedder, input, requestSignal);
           embedding = embedded.embedding;
+          vectors.set(input, { embedding, embeddingModel });
           options.logEmbedding?.({
             outcome: 'ok',
             durationMs: Math.max(0, performance.now() - startedAt),
@@ -1524,7 +1574,7 @@ export function createVaultModule(options: {
           }
         } catch (error) {
           options.logEmbedding?.({
-            outcome: signal.aborted ? 'cancelled' : 'fallback',
+            outcome: requestSignal.aborted ? 'cancelled' : 'fallback',
             durationMs: Math.max(0, performance.now() - startedAt),
             ...embeddingFailureStatus(error),
           });
@@ -1533,7 +1583,7 @@ export function createVaultModule(options: {
       }
       chunks.push({ index, ...section, embedding, embeddingModel: embedding ? embeddingModel : null });
     }
-    return chunks;
+    return { chunks, expectedBlobSha };
   }
 
   async function performSynchronization(signal: AbortSignal, origin?: VaultSyncOrigin) {
@@ -1649,13 +1699,18 @@ export function createVaultModule(options: {
       const sections = indexSections(note.path, note.content);
       if (sameContent && !isManagedPiMap(note.path) && sections.length > remainingBackfillEmbeddings) continue;
       if (sameContent && !isManagedPiMap(note.path)) remainingBackfillEmbeddings -= sections.length;
-      const chunks = await makeChunks(sections, signal, isManagedPiMap(note.path) ? undefined : embedder, embeddingModel);
+      const provider = isManagedPiMap(note.path) ? undefined : embedder;
+      // A single missing chunk cannot have a reusable sibling on the same revision.
+      const reusable = provider && (!sameContent || sections.length > 1) && previous?.path === note.path ? previous : undefined;
+      const prepared = await makeChunks(sections, signal, provider, embeddingModel, reusable);
       if (!sameContent && options.onIndexChange) {
         const before = !jarvisMade && previous ? await previousContent(previous.blobSha) : !jarvisMade ? '' : undefined;
         const edit = before === undefined ? undefined : noteEdit(before, note.content);
         await record(note.path, previous ? 'changed' : 'added', note.sha, jarvisMade, edit);
       }
-      await options.indexStore.replaceFile(note.path, note.sha, title, chunks, extractLinkTargets(note.content), signal);
+      if (!prepared) continue;
+      await options.indexStore.replaceFile(note.path, note.sha, title, prepared.chunks, extractLinkTargets(note.content), signal,
+        previous ? { expectedBlobSha: previous.blobSha } : undefined);
       if (oldByPath.has(note.path)) changed += 1;
       else added += 1;
       touchedFolders.add(safeFolder(note.path));
@@ -1694,10 +1749,12 @@ export function createVaultModule(options: {
         const sections = indexSections(note.path, note.content);
         if (sections.length > remainingBackfillEmbeddings) return;
         remainingBackfillEmbeddings -= sections.length;
-        const chunks = await makeChunks(sections, batchSignal, embedder, embeddingModel);
+        const prepared = await makeChunks(sections, batchSignal, embedder, embeddingModel,
+          sections.length > 1 ? oldByPath.get(note.path) : undefined);
         batchSignal.throwIfAborted();
+        if (!prepared) return;
         await options.indexStore.replaceFile(
-          note.path, note.sha, title, chunks, extractLinkTargets(note.content), batchSignal, { onlyIfCurrent: true },
+          note.path, note.sha, title, prepared.chunks, extractLinkTargets(note.content), batchSignal, { expectedBlobSha: note.sha },
         );
       },
     };
@@ -2228,7 +2285,7 @@ export function createVaultModule(options: {
         if (placement.result.embed !== file.result.embed || placement.result.path !== file.result.path) throw new VaultWriteConflictError();
         return {changes:[...placement.changes,{path,sha:noteSha}],result:null};
       },'jarvis: save note and requested mail attachment',signal);
-      await indexWrittenNote(path,next,signal,true);
+      await indexWrittenNote(path, next, signal, true, current);
       return {path,commit};
     }
     const sha = await options.client.write(
@@ -2238,7 +2295,7 @@ export function createVaultModule(options: {
       current?.sha,
       signal,
     );
-    await indexWrittenNote(path, next, signal, true);
+    await indexWrittenNote(path, next, signal, true, current);
     return { path, commit: sha };
   }
 
@@ -2315,19 +2372,28 @@ export function createVaultModule(options: {
   }
 
   /** A committed note is browseable before the background sync. Tool writes also try to make it searchable by vector. */
-  async function indexWrittenNote(path: string, content: string, signal: AbortSignal, embed = false): Promise<void> {
+  async function indexWrittenNote(path: string, content: string, signal: AbortSignal, embed = false, previous?: VaultFile | null): Promise<void> {
     try {
       const sections = indexSections(path, content);
       let chunks: VaultIndexedChunk[] | undefined;
-      if (embed && !isManagedPiMap(path) && sections.length > 0) {
+      let expectedBlobSha: string | undefined;
+      if ((embed || previous) && !isManagedPiMap(path) && sections.length > 0) {
+        const reusable = previous?.path === path && sharesEmbeddingInput(previous, sections)
+          ? { path, blobSha: previous.sha } : undefined;
         const bounded = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
         const startedAt = performance.now();
         try {
-          const embedder = await activeEmbedder();
-          chunks = await makeChunks(sections, bounded, embedder, await activeEmbeddingModel(embedder));
+          // A manual save carries the original deployment label without a model lookup.
+          // Sync checks it against the active deployment before repairing missing or mismatched rows.
+          const embedder = embed ? await activeEmbedder() : undefined;
+          const model = embedder ? await activeEmbeddingModel(embedder) : null;
+          const prepared = await makeChunks(sections, signal, embedder, model, reusable, bounded);
+          chunks = prepared?.chunks;
+          expectedBlobSha = prepared?.expectedBlobSha;
         } catch (error) {
+          signal.throwIfAborted();
           // makeChunks already logs cancellation; configuration failures need their own record.
-          if (!bounded.aborted) {
+          if (embed && !bounded.aborted) {
             options.logEmbedding?.({
               outcome: 'fallback',
               durationMs: Math.max(0, performance.now() - startedAt),
@@ -2340,6 +2406,7 @@ export function createVaultModule(options: {
       await options.indexStore.replaceFile(
         path, gitBlobSha(content), noteTitle(path, content), chunks, extractLinkTargets(content),
         AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+        expectedBlobSha ? { expectedBlobSha } : undefined,
       );
     } catch {
       // The note is saved either way, and the background sync indexes it if this did not finish.
@@ -4148,7 +4215,7 @@ export function createVaultModule(options: {
               await reconcilePreferences({ op: 'renameNote', from: note.path, to: destination });
               await options.indexStore.deleteFiles([note.path], signal);
             }
-            await indexWrittenNote(destination, note.content, signal);
+            await indexWrittenNote(destination, note.content, signal, false, moving ? undefined : current);
           } finally {
             indexAfterNoteWrite();
           }
