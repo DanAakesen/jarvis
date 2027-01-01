@@ -1480,6 +1480,9 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(readAnswer.body).toMatchObject({ outcome: 'ok' });
     expect(grant.actions.count).toBe(0);
     expect(grant.receipts).toEqual([]);
+    // No receipt, but typed Chat still counts the read, so only a visual that names it can speak for it.
+    expect(grant.unreceipted).toEqual([{ confirmation: '', action: false, ref: 'r1' }]);
+    expect(readAnswer.body).toMatchObject({ resultRef: 'r1' });
 
     const writeAnswer = await tool('call_tool', call(grant.turn, 'gh_issue_comment', { issue: 42 }), as('write-1'));
     expect(writeAnswer.body).toMatchObject({ outcome: 'ok' });
@@ -2482,8 +2485,8 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     await tool('call_tool', call(grant.turn, 'probe_throwing', {}), as('r-2'));
     await tool('call_tool', call(grant.turn, 'probe_refused_read', {}), as('r-3'));
     expect(grant.receipts).toEqual([
-      { confirmation: 'Looked it up.', action: false, area: 'probe', answer: words },
-      { confirmation: 'Looked it up.', action: false, area: 'probe' },
+      { confirmation: 'Looked it up.', action: false, area: 'probe', answer: words, ref: 'r1' },
+      { confirmation: 'Looked it up.', action: false, area: 'probe', ref: 'r2' },
       { confirmation: 'Not done. Not allowed.', action: false, area: 'probe', failed: true },
     ]);
     expect(answered.text).not.toContain(words);

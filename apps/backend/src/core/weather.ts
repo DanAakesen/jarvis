@@ -13,7 +13,7 @@ import { toolCancel } from './windows-origin.js';
 import { chatReplySession, deliverChatWindow, finalizeChatBlock, isCarPlayVisualTurn, voiceWindowTurn } from './chat-blocks.js';
 import { forecastWorkspaceView } from './workspace-charts.js';
 import { readingSummary } from './chart-document.js';
-import { markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
+import { markPartialVisual, markTurnVisual, nativeResultTurn, visualAnswerRule, wantsVisualPresentation } from './native-results.js';
 import { offlineWeatherPlace } from './weather-places.js';
 
 const requestTimeoutMs = 8_000;
@@ -343,7 +343,10 @@ async function attachForecastChart(request: FastifyRequest, chart: ChatBlockInpu
   if (!chatBlocks.matchingChart(sessionId, block, turn.turnId) && !chatBlocks.add(sessionId, block, Date.now(), turn.turnId)) {
     return 'Forecast returned. This reply is full, so no chart was added.';
   }
-  if (block.source.status === 'partial') return 'A chart of this forecast is attached below your reply. It is marked partial.';
+  if (block.source.status === 'partial') {
+    markPartialVisual(block.source.reason);
+    return 'A chart of this forecast is attached below your reply. It is marked partial.';
+  }
   markTurnVisual();
   return `A chart of this forecast is attached below your reply. ${visualAnswerRule}`;
 }
@@ -715,6 +718,8 @@ export function createWeatherModule(
       ? undefined
       : 'Background wakes cannot open a weather report in the workspace. Use report: false or read the stored forecast via situation_read instead. Nothing was opened.'),
     sensitive: true,
+    // The report form saves and shows the forecast; it writes nothing else.
+    presentationOnly: input => input.report !== false,
     async execute(input: unknown, request: FastifyRequest, signal: AbortSignal) {
       if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days (up to 62 with startDate and without hourly), and optional hourly and report flags; present "visual" needs report false.');
       signal.throwIfAborted();

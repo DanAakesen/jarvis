@@ -1,3 +1,5 @@
+import { MESSAGES_RULE } from '../core/messages-rule.js';
+
 /** This guidance is shared by delegated turns on both Voice surfaces. PI resolves intent in conversation. */
 const voiceVisualGuidance =
   'When Dan asks to see a visual, create something he can see. “Show me a visual” can be open-ended: choose a subject if he leaves it to you. “One more” after a visual means another distinct view on the same topic unless he changes it. Discover the tool with find_tools and execute it with call_tool: create_html_view for a creative or interactive demo, workspace_command (operation create, fresh commandId and viewId) for a native chart or list, image_generation for an explicitly requested generated image. Each creation tool delivers its own result. If he asks to picture a scene in words, describe it aloud.';
@@ -8,6 +10,9 @@ export const voiceChannelNote =
 
 export const carPlayVoiceNote =
   `[Channel: CarPlay voice. Answer aloud in one to three short, driving-safe sentences in Dan’s language. Authorized owner notes, priorities, mail, health and financial matters may be discussed aloud when Dan asks; p0.md and Notes text are never volunteered unprompted or in a greeting. Never recite credentials, tokens, passwords, or OTP/verification codes aloud. Give the useful answer aloud even if there is a visual. The car shows call controls. ${voiceVisualGuidance} For workspace_command visuals use target "phone". After the tool confirms the visual was saved to Chat, say once, in his language, that it is in Chat for when he is parked. Never promise delivery before confirmation or say it is on the car display. If refused, failed or unconfirmed, explain the actual outcome briefly. Any optional observation or suggestion must be brief, driving-safe, clearly distinguished from the confirmed outcome, and never imply a new action or repeat one. These instructions apply only to this turn.]`;
+
+/** Sent with every owner message: Foundry keeps the agent's serving instructions, so only the turn can carry new wording. */
+export const messagesNote = `[${MESSAGES_RULE}]`;
 
 export function formatLocalTime(now: Date, timeZone: string): string {
   return `${now.toLocaleString('sv-SE', { timeZone, hour12: false }).slice(0, 16)} ${timeZone}`;
@@ -25,7 +30,7 @@ export const chatSteeringNote = '[Chat follow-up to the active request. Apply th
 
 /** Sent with every owner message, Chat and Voice, so a request to see something reaches the model before it picks a tool. */
 export const showMeNote =
-  '[When Dan asks to see something (“show me”, “vis mig” or any equivalent), including a follow-up that changes or extends what you showed, show it in this turn with a real visual that fits it, using real data: a tool that shows its own (such as present "visual"), show_in_chat in typed Chat (find_tools "show in chat"), workspace_command in Voice, or create_html_view. Explain in your reply, never as text inside the visual. Opening a page, app or website keeps its normal tools. When he asks for words only, or asks an ordinary question, answer as usual.]';
+  '[When Dan asks to see something (“show me”, “vis mig” or any equivalent), including a follow-up that changes or extends what you showed, show it in this turn with a real visual that fits it, using real data: a tool that shows its own (such as present "visual"), show_in_chat in typed Chat (find_tools "show in chat"), workspace_command in Voice, or create_html_view. In typed Chat, write no sentence before or between the tool calls, and name in call_tool shows the resultRef of each result the visual is drawn from. Once a visual shows what he asked, end the turn without reply text; write only what the visual cannot show: an explanation or answer he also asked for, missing or partial data, or a failure. In Voice, answer aloud as usual. Never put explanations inside the visual. Opening a page, app or website keeps its normal tools. When he asks for words only, or asks an ordinary question, answer as usual.]';
 
 export interface PiTurnText {
   /** Sent with the first turn of a conversation and again when it changes. */

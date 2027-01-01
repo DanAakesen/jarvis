@@ -1,6 +1,7 @@
 import { askedOf } from './brain/work.js';
 import { createdTaskTarget } from '../push/notification-undo.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
@@ -32,7 +33,9 @@ import type { EarlierPiAction, PiActionCertainty, PiActionCheck, PiActionReceipt
 import { isBrainOnlyTool } from './brain/policy.js';
 import { safeActionConfirmation } from './brain/comms.js';
 import { persistedDraftWrite } from '../ui-navigation/draft-write-bindings.js';
-import { boundedConfirmation, classifyResult, classifyResultStatus, hasNoChangeFlag, receiptOutcome, unconfirmedOutcome } from './action-outcome.js';
+import { boundedConfirmation, classifyResult, classifyResultStatus, hasNoChangeFlag, receiptOutcome, saysSomethingIsMissing, unconfirmedOutcome } from './action-outcome.js';
+import { partialNote } from '../core/list-readout.js';
+import { wantsVisualPresentation } from '../core/native-results.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 import { toldBy, unresolvedReceipt } from './tool-telling.js';
 
@@ -59,6 +62,9 @@ const callSchema = z.object({
   turn,
   name: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/u),
   arguments: z.record(z.string(), z.unknown()),
+  shows: z.array(z.string().regex(/^r[1-9]\d{0,2}$/u)).max(32).optional().describe(
+    'Only on a call that shows Dan a visual: the resultRef of each earlier result of this turn that the visual is drawn from. ' +
+    'Leave out anything he asked about that the visual does not show.'),
 }).strict();
 
 type Outcome = PiToolAnswer['outcome'];
@@ -382,6 +388,83 @@ const providerOf = (name: string): Provider =>
 
 const channelOf = (grant: PiTurnGrant) =>
   grant.smoke === true ? 'smoke' : grant.brain ? 'wake' : grant.activation?.type === 'voice' ? 'voice' : 'chat';
+
+interface VisualAttempt {
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+  /** The call draws the model's own content (`composesVisual`), so it is told apart by what it draws, not by its tool. */
+  readonly composes: boolean;
+  /** The results this call says its visual is drawn from. */
+  readonly shows?: readonly string[] | undefined;
+}
+
+/** What each failed call of typed Chat asked for, kept so that a later call for the same thing can replace it. */
+const failedAttempts = new WeakMap<PiTurnGrant['receipts'][number], VisualAttempt & { readonly refused: boolean }>();
+
+/** What a drawing call presents: its form, its name (a saved app by its id) and the data or page it holds. */
+function drawingOf(args: Record<string, unknown>) {
+  const data = isRecord(args.data) ? args.data : {};
+  // A window or view block names its form in the view's renderer, another Chat block in `type`; the rest are saved HTML apps.
+  const view = isRecord(args.view) ? args.view : isRecord(data.view) ? data.view : undefined;
+  const title = args.title ?? view?.title;
+  return {
+    form: view?.renderer ?? args.type ?? 'html',
+    name: args.artifactId ?? (typeof title === 'string' ? title.trim().toLocaleLowerCase() : ''),
+    content: view ? view.data : args.data ?? args.html,
+  };
+}
+
+/** An empty or missing list or object leaves nothing to compare. */
+const comparable = (value: unknown): boolean => Array.isArray(value) ? value.length > 0 && value.every(comparable)
+  : isRecord(value) ? Object.keys(value).length > 0 && Object.values(value).every(comparable) : value !== undefined;
+
+/** True when `whole` holds `part`: lists entry for entry, object fields by name (more may be filled in), values exactly. */
+const heldBy = (part: unknown, whole: unknown): boolean => Array.isArray(part)
+  ? Array.isArray(whole) && part.length === whole.length && part.every((entry, at) => heldBy(entry, whole[at]))
+  : isRecord(part) ? isRecord(whole) && Object.entries(part).every(([key, value]) => heldBy(value, whole[key]))
+    : isDeepStrictEqual(part, whole);
+
+/**
+ * A redraw replaces a failed drawing only on positive evidence that it is the same one: same form, name and named results, and it
+ * holds everything the failed one did. A failed call with nothing to compare stays failed.
+ */
+function sameDrawing(failed: VisualAttempt, done: VisualAttempt): boolean {
+  const was = drawingOf(failed.args);
+  const is = drawingOf(done.args);
+  return !!was.name && was.name === is.name && was.form === is.form && isDeepStrictEqual(new Set(failed.shows), new Set(done.shows)) &&
+    comparable(was.content) && heldBy(was.content, is.content);
+}
+
+/**
+ * A failed call stops counting only when a later one provably did the same thing: the same drawing shown, or the same data
+ * tool succeeding with the same arguments (after a refusal, arguments may be added). Anything else keeps its failure.
+ */
+function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly shown: boolean }): void {
+  for (const list of [grant.receipts, grant.unreceipted]) {
+    list.forEach((earlier, at) => {
+      const attempt = failedAttempts.get(earlier);
+      if (!attempt || earlier.unresolved || (earlier.action && !earlier.presentationOnly)) return;
+      const replaced = attempt.composes
+        ? done.composes && done.shown && sameDrawing(attempt, done)
+        : attempt.tool === done.tool && (done.shown || !wantsVisualPresentation(attempt.args)) &&
+          (attempt.refused || Object.keys(done.args).length === Object.keys(attempt.args).length) &&
+          Object.entries(attempt.args).every(([key, value]) => isDeepStrictEqual(done.args[key], value));
+      if (replaced) list[at] = { ...earlier, superseded: true };
+    });
+  }
+}
+
+/** The name a visual uses for a read of this turn in `call_tool` `shows`. */
+const nextRef = (grant: PiTurnGrant) => `r${grant.receipts.length + grant.unreceipted.length + 1}`;
+
+/** A typed Chat call that left no receipt: recorded so that no visual passes it over unnamed. */
+function noteUnreceipted(grant: PiTurnGrant, entry: { readonly failed?: true; readonly gap?: string; readonly ref?: string },
+  attempt?: VisualAttempt & { readonly refused: boolean }): void {
+  if (channelOf(grant) !== 'chat') return;
+  const receipt = { confirmation: '', action: false, ...entry };
+  grant.unreceipted.push(receipt);
+  if (attempt) failedAttempts.set(receipt, attempt);
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -818,8 +901,10 @@ export function createPiMcpRoutes(options: {
       } catch {
         grant.results.push({ tool: name, outcome: 'error' });
         const unknown = remoteEffect !== 'read';
-        if (!unknown) grant.remote.unverified -= 1;
-        else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args)));
+        if (!unknown) {
+          grant.remote.unverified -= 1;
+          noteUnreceipted(grant, { failed: true });
+        } else if (!grant.brain && !grant.smoke) grant.receipts.push(unresolvedReceipt('', intentOf(remoteReceipt, args)));
         const errorResult = unknown
           ? { error: `${bridge.label} did not answer in time, so it may or may not have gone through. Check before trying again.`, outcomeUnknown: true }
           : { error: `${bridge.label} could not be reached. Nothing is confirmed as done.` };
@@ -864,9 +949,15 @@ export function createPiMcpRoutes(options: {
       }
       const result = attachReceiptId(done.result, actionReceiptId);
       const shortened = done.outcome === 'ok' && done.readOnly ? shortenResult(done.result) : undefined;
+      let resultRef: string | undefined;
+      if (!isRemoteAction && channelOf(grant) === 'chat') {
+        resultRef = done.outcome === 'ok' ? nextRef(grant) : undefined;
+        noteUnreceipted(grant, done.outcome !== 'ok' ? { failed: true }
+          : { ref: resultRef!, ...(shortened || saysSomethingIsMissing(done.result) ? { gap: partialNote[grant.language ?? 'en'] } : {}) });
+      }
       return {
         outcome: done.outcome, isError: done.outcome === 'error', truncated: shortened !== undefined,
-        text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result }),
+        text: JSON.stringify({ tool: name, outcome: done.outcome, result: shortened ?? result, resultRef }),
         ...(done.outcomeUnknown ? { outcomeUnknown: true } : {}),
       };
     };
@@ -1040,6 +1131,9 @@ export function createPiMcpRoutes(options: {
       const { grant } = door;
       if (!grant) return say({ tool: input.name, outcome: 'refused', result: { refused: unknownTurn } }, true);
       grant.requests.count += 1;
+      // A visual shows only what was read before it was asked for: a guessed, unknown or later name is dropped.
+      const read = new Set([...grant.receipts, ...grant.unreceipted].flatMap(call => call.ref ? [call.ref] : []));
+      const shows = input.shows?.filter(ref => read.has(ref));
       if (grant.brain) {
         let disabled: ReadonlySet<string> = new Set<string>(grant.activation?.disabledSources ?? []);
         if (options.situation) {
@@ -1114,13 +1208,17 @@ export function createPiMcpRoutes(options: {
         return rehearsalStub(grant, tool.name, input.arguments, tool.receipt);
       }
       /** `mayHaveRun`: the route gave up after it could have started the tool, so an action is not reported as having done nothing. */
-      const failed = (mayHaveRun: boolean, actionReceiptId?: string): PiToolAnswer => {
+      const failed = (mayHaveRun: boolean, actionReceiptId?: string, refused = false): PiToolAnswer => {
         grant.results.push({ tool: tool.name, outcome: 'error' });
         const unknown = mayHaveRun && effect === 'action';
         recordWriteOutcome(grant, observedWriteOutcome(tool, effect, 'error', input.arguments, undefined, unknown));
         // A route that gave up after it could have started a write says so in the one shared recovery, not in a line per tool.
         if (unknown && !grant.brain && !grant.smoke) {
           grant.receipts.push(unresolvedReceipt('', tool.receipt ? intentOf(tool.receipt, input.arguments) : undefined));
+        } else if (!unknown) {
+          noteUnreceipted(grant, { failed: true }, {
+            tool: tool.name, args: input.arguments, composes: tool.composesVisual === true, refused, shows,
+          });
         }
         return {
           outcome: 'error', isError: true, truncated: false, ...(unknown ? { outcomeUnknown: true } : {}),
@@ -1213,16 +1311,26 @@ export function createPiMcpRoutes(options: {
               await ahead.discard();
               return failed(false, ahead.reused ? ahead.id : undefined);
             }
-            return failed(mayHaveRun, ahead?.id);
+            return failed(mayHaveRun, ahead?.id, response.statusCode === 400);
           }
-          const serialized = response.body;
-          const parsed = JSON.parse(serialized) as { outcome?: unknown; result?: unknown; confirmation: string; visual?: unknown };
+          const parsed = JSON.parse(response.body) as {
+            outcome?: unknown; result?: unknown; confirmation: string; visual?: unknown; partialVisual?: unknown;
+          };
+          // The route's note about an incomplete visual is for this door only; the model reads the answer without it.
+          const partialVisual = typeof parsed.partialVisual === 'string' ? parsed.partialVisual : undefined;
+          delete parsed.partialVisual;
+          const serialized = partialVisual === undefined ? response.body : JSON.stringify(parsed);
           const outcome = parsed.outcome === 'ok' || parsed.outcome === 'refused' ? parsed.outcome : 'error';
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
+          // A tool that only presents for some arguments counts in typed Chat, where the visual lands in the reply itself.
+          const presents = typeof tool.presentationOnly === 'function'
+            ? channelOf(grant) === 'chat' && tool.presentationOnly(input.arguments)
+            : tool.presentationOnly === true;
           // Set by the route only for a visual the owner can see; see core/index.ts.
-          const shown = outcome === 'ok' && tool.presentationOnly === true && parsed.visual === true;
+          const attached = parsed.visual === true || partialVisual !== undefined;
+          const shown = outcome === 'ok' && presents && attached;
           const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown, shown);
           recordWriteOutcome(grant, observed);
           // Staging still uses action replay protection. Only the gateway's successful publication changes Home.
@@ -1260,6 +1368,15 @@ export function createPiMcpRoutes(options: {
             await reconcileJob(grant.brain, job, complete, outcome, parsed.result);
           }
           const readOnly = effect === 'read' || (tool.execution === undefined && readOnlyTools.has(tool.name));
+          // The capability catalogue and the grocery list have no page or range selector, so keep every tool, feature and row
+          // visible: a shortened row could not be edited without cutting its title.
+          const result = grant.brain && outcome === 'ok' && readOnly
+            ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
+          if (lookup && outcome === 'ok') home!.found(tool.name, result);
+          if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
+          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
+            ? shortenResult(result) : undefined;
+          let resultRef: string | undefined;
           if (!grant.brain && !grant.smoke) {
             const notDone = toolReportsNotDone(parsed.result);
             const confirmation = typeof parsed.confirmation === 'string' ? parsed.confirmation : '';
@@ -1277,31 +1394,40 @@ export function createPiMcpRoutes(options: {
             });
             // An error on an unconfirmed write is told through `unresolved`, so it is kept even when the route sent no sentence.
             if (typeof parsed.confirmation === 'string' || told.unresolved) {
-              grant.receipts.push({
+              const chat = channelOf(grant) === 'chat';
+              const incomplete = partialVisual !== undefined || shortened !== undefined ||
+                (readOnly && saysSomethingIsMissing(parsed.result));
+              const gap = chat && outcome === 'ok' && incomplete ? partialVisual || partialNote[grant.language ?? 'en'] : undefined;
+              if (chat && outcome === 'ok' && readOnly && !told.failed && !attached) resultRef = nextRef(grant);
+              const receipt = {
                 confirmation,
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
-                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true } : {}),
+                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true as const } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
-                ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
-                ...(tool.presentationOnly ? { presentationOnly: true } : {}),
-              });
+                ...(outcome === 'ok' && parsed.visual === true && partialVisual === undefined ? { visual: true } : {}),
+                ...(outcome === 'ok' && partialVisual !== undefined ? { partialVisual: true as const } : {}),
+                ...(gap ? { gap } : {}),
+                ...(resultRef ? { ref: resultRef } : {}),
+                ...(chat && attached && shows ? { shows } : {}),
+                ...(presents ? { presentationOnly: true as const } : {}),
+              };
+              grant.receipts.push(receipt);
+              if (chat) {
+                const attempt = { tool: tool.name, args: input.arguments, shows,
+                  composes: tool.composesVisual === true && (tool.presentationOnly === undefined || presents) };
+                if (told.failed) failedAttempts.set(receipt, { ...attempt, refused: outcome === 'refused' });
+                else if (outcome === 'ok') supersedeAttempts(grant, { ...attempt, shown: attached });
+              }
             }
           }
-          // The capability catalogue and the grocery list have no page or range selector, so keep every tool, feature and row
-          // visible: a shortened row could not be edited without cutting its title.
-          const result = grant.brain && outcome === 'ok' && readOnly
-            ? withWakeReadEvidence(grant.brain, tool.name, parsed.result, new Date()) : parsed.result;
-          if (lookup && outcome === 'ok') home!.found(tool.name, result);
-          if (outcome === 'ok' && readOnly) grant.brain?.screenRead?.(tool.name, parsed.result);
-          const shortened = outcome === 'ok' && readOnly && tool.name !== 'list_capabilities' && tool.name !== 'grocery_list'
-            ? shortenResult(result) : undefined;
           const answerText = shortened ? JSON.stringify({ ...parsed, result: shortened, confirmation: `${parsed.confirmation} Result shortened.` })
             : result === parsed.result ? serialized : JSON.stringify({ ...parsed, result });
+          const added = { ...(actionReceiptId ? { actionReceiptId } : {}), ...(resultRef ? { resultRef } : {}) };
           return {
             outcome, isError: parsed.outcome === 'error', truncated: shortened !== undefined,
-            text: actionReceiptId ? JSON.stringify({ ...JSON.parse(answerText), actionReceiptId }) : answerText,
+            text: Object.keys(added).length ? JSON.stringify({ ...JSON.parse(answerText), ...added }) : answerText,
             ...(outcomeUnknown ? { outcomeUnknown } : {}),
           };
         } catch {

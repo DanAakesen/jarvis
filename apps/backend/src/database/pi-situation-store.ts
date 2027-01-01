@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
-import { proactiveSettingsFromRow, type ProactiveSettingsRow } from './proactive-store.js';
-import { defaultProactiveSettings } from '../proactive/store.js';
+import {
+  proactiveSettingsSelect, sourceStatusFromRow, sourceStatusSelect, storedProactiveSettings,
+  type ProactiveSettingsRow, type SourceStatusRow,
+} from './proactive-store.js';
 import { proactiveSettingsRevision } from '../proactive/preferences.js';
 import { hasCredentialMarkerDeep } from '../core/memory-policy.js';
 import {
@@ -167,14 +169,48 @@ const viewAuthoritySelect = `SELECT ${authorityColumns}
     ON authority.owner_object_id = @owner AND authority.source_id = wanted.source_id AND authority.ref_id = wanted.ref_id
       AND authority.activated_at IS NOT NULL AND authority.invalidated_at IS NULL`;
 
+// A superseded copy of a generation goes first, so matching by generation ends on the one still standing.
+const receipts = (rows: readonly AuthorityRow[]) => safeAuthorityRefs([...new Map(rows.map(row => [row.receipt_id, row])).values()]
+  .sort((a, b) => Number(!a.invalidated_at) - Number(!b.invalidated_at))
+  .map(authorityRef));
+
+const situationSelect = `SELECT owner_object_id, schema_version, revision, state_json, content_hash,
+  last_activation_id, last_activation_type, last_activation_source, last_activation_at,
+  as_of_at, updated_at FROM dbo.pi_situational_state`;
+
+/** The stored situation and the receipts a view of it uses. */
+export const situationViewSelect = `
+  ${situationSelect} WHERE owner_object_id=@owner;
+  ${viewAuthoritySelect};`;
+
+/**
+ * Read after every other part of a judgement: what still authorizes the evidence, and whether a commit landed since
+ * `situationViewSelect`.
+ */
+export const situationViewCheckSelect = `
+  ${sourceStatusSelect}
+  SELECT revision FROM dbo.pi_situational_state WHERE owner_object_id=@owner;`;
+
+/**
+ * What a view read returns, from the recordsets of the two statements above. It writes nothing, so a stored legacy state
+ * is sanitized here and migrated by the next read that writes.
+ */
+export function situationViewFromRows([state, authority, statuses, latest]: readonly unknown[][]) {
+  const row = (state as SituationRow[])[0];
+  return {
+    torn: String(row?.revision) !== String((latest as { revision: string | number }[])[0]?.revision),
+    statuses: (statuses as SourceStatusRow[]).map(sourceStatusFromRow),
+    // Decoded on demand: a state that cannot be read fails only a caller that has a card to judge.
+    record: () => row ? decodeRow(row, receipts(authority as AuthorityRow[])).record : null,
+  };
+}
+
 /**
  * Appended to another owner-scoped read (`@owner`), these statements return what `situationMarkFromRows` needs in the
  * same round trip, so a reader learns whether its view is still current without another one.
  */
 export const situationMarkSelect = `
-  SELECT paused, monthly_budget_dkk, background_turns_per_day, daily_outreach_limit, daily_x_watch_checks_limit,
-    sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
-  FROM dbo.proactive_settings WHERE owner_object_id = @owner;
+  ${proactiveSettingsSelect}
   SELECT source_id, state, observed_at, verified_at, invalidated_at
   FROM dbo.proactive_source_status WHERE owner_object_id = @owner;
   SELECT state_json FROM dbo.pi_situational_state WHERE owner_object_id = @owner;
@@ -186,7 +222,7 @@ export function situationMarkFromRows([settings, statuses, state, authority]: re
   const time = (value: Date | string | null) => value === null ? null : date(value).toISOString();
   try {
     return situationMark(
-      proactiveSettingsRevision(row ? proactiveSettingsFromRow(row) : defaultProactiveSettings()),
+      proactiveSettingsRevision(storedProactiveSettings(row)),
       (statuses as { source_id: SourceId; state: 'ok' | 'unavailable' | 'stale'; observed_at: Date | string | null;
         verified_at: Date | string; invalidated_at: Date | string | null }[]).map((status) => ({
         id: status.source_id, state: status.state, observedAt: time(status.observed_at),
@@ -205,9 +241,7 @@ export function situationMarkFromRows([settings, statuses, state, authority]: re
 
 /** Bounded, owner-scoped situational state. The row is revision checked; provider conversation state is never used. */
 export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationStore {
-  const select = `SELECT owner_object_id, schema_version, revision, state_json, content_hash,
-    last_activation_id, last_activation_type, last_activation_source, last_activation_at,
-    as_of_at, updated_at FROM dbo.pi_situational_state`;
+  const select = situationSelect;
   // Writers can use a ref's active receipt, the exact generation it names (even once superseded) and one unused lookup of
   // the same material. Other pending generations are never loaded, however many there are. One activated receipt of an
   // observed source shows it was seen before; the oldest come first, so unused lookups are not walked.
@@ -244,10 +278,6 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
     .input('refs', sql.NVarChar(sql.MAX), JSON.stringify(refs.map(({ source, id, verifiedAt, materialHash }) =>
       ({ source, id, verifiedAt, materialHash }))))
     .input('observed', sql.NVarChar(16), observed ?? null);
-  const receipts = (rows: readonly AuthorityRow[]) => safeAuthorityRefs([...new Map(rows.map(row => [row.receipt_id, row])).values()]
-    // A superseded copy of a generation goes first, so matching by generation ends on the one still standing.
-    .sort((a, b) => Number(!a.invalidated_at) - Number(!b.invalidated_at))
-    .map(authorityRef));
 
   return {
     atomicObservations: true,
@@ -404,9 +434,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
               daily_outreach_limit, daily_x_watch_checks_limit, sources_json, categories_json, suggestion_scope, news_feeds_json, brain_instructions, schedule_json
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id=@owner;`);
-        const settings = policy.recordset[0]
-          ? proactiveSettingsFromRow(policy.recordset[0])
-          : defaultProactiveSettings();
+        const settings = storedProactiveSettings(policy.recordset[0]);
         if (proactiveSettingsRevision(settings) !== input.policyRevision) {
           throw new PiSituationError('conflict', 'Proactive policy changed. Read the situation again before committing.');
         }
@@ -878,9 +906,7 @@ export function createPiSituationStore(pool: sql.ConnectionPool): PiSituationSto
             FROM dbo.proactive_settings WITH (UPDLOCK, HOLDLOCK)
             WHERE owner_object_id = @owner;`,
         );
-        const settings = policy.recordset[0]
-          ? proactiveSettingsFromRow(policy.recordset[0])
-          : defaultProactiveSettings();
+        const settings = storedProactiveSettings(policy.recordset[0]);
         if (!settings.sources[ref.source] || proactiveSettingsRevision(settings) !== policyRevision) {
           throw new PiSituationError(
             'conflict',
