@@ -1138,6 +1138,7 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const broken = (title: string, unit: string) => draw(chartOf(title, unit, 'line', []), true);
     const chart = (title: string, unit: string) => draw(chartOf(title, unit, 'line', points), true);
     const table = (title: string, rows: unknown[] = [['Squat', 100]]) => viewOf(title, 'table', { columns: ['Løft', 'kg'], rows });
+    const budget = (rows: number[][], columns = ['Income', 'Expenses']) => viewOf('Budget', 'table', { columns, rows });
     /** Holds its data but no text alternative, so it is refused. */
     const unfinished = (block: Record<string, unknown>) => draw({ ...block, summary: '' }, true);
     const lift = (series: Record<string, number>) => ({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When',
@@ -1153,12 +1154,16 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
       ['Vis mig mit nye og mit gamle løft', unfinished(lift({ Squat: 200 })), draw(lift({ Squat: 100 }), true), recoveryCopy.generic.da],
       ['Show me both lifts', unfinished(lift({ Squat: 120, Deadlift: 100 })), draw(lift({ Squat: 100, Deadlift: 120 }), true), recoveryCopy.generic.en],
       ['Vis mig mine løft som tabeller', unfinished(table('Løft', [['Deadlift', 120]])), draw(table('Løft'), true), recoveryCopy.generic.da],
+      // A row, a header row and a repeated row mean what their order and count say.
+      ['Show me the budget both ways', unfinished(budget([[80, 20]])), draw(budget([[20, 80]]), true), recoveryCopy.generic.en],
+      ['Vis mig budgettet med byttede kolonner', unfinished(budget([[80, 20]], ['Expenses', 'Income'])), draw(budget([[80, 20]]), true), recoveryCopy.generic.da],
+      ['Show me both budget rows', unfinished(budget([[80, 20], [80, 20]])), draw(budget([[80, 20]]), true), recoveryCopy.generic.en],
     ];
     const answers = [];
     for (const [text, failed, drawn, words] of cases) {
       const answer = await ask(world, text, [...lifts, ...failed, ...drawn]);
       expect(answer.blocks, text).toHaveLength(1);
-      expect(answer.text, text).toContain(words);
+      expect.soft(answer.text, text).toContain(words);
       answers.push(answer);
     }
 
@@ -1182,6 +1187,10 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const repaired = await ask(world, 'Show me my lifts again', [...lifts, ...draw(noKind, true), ...liftChart(true)]);
     expect([repaired.live, repaired.text, repaired.blocks]).toEqual([[], '', ['chart:Løft']]);
 
+    const budget = viewOf('Budget', 'table', { columns: ['Income', 'Expenses'], rows: [[80, 20], [80, 20]] });
+    const retried = await ask(world, 'Show me the budget', [...lifts, ...draw({ ...budget, summary: '' }, true), ...draw(budget, true)]);
+    expect([retried.live, retried.text, retried.blocks]).toEqual([[], '', ['view:Budget']]);
+
     // The server strips no words: keeping quiet around tools is the model's part. A note it writes anyway streams, unstored.
     const narrated = await ask(world, 'Show me my tasks', [{ say: 'I will check your tasks.' }, ...tasks, ...taskList('Open tasks', true)]);
     expect(narrated.live).toContainEqual(['acknowledgment', 'I will check your tasks.']);
@@ -1193,6 +1202,6 @@ describe('a show-me in typed Chat ends on the visual alone', () => {
     const ordinary = await ask(world, 'What do I need to do today?', [{ say: 'Checking your tasks.' }, ...tasks, { say: 'Pay rent.' }]);
     expect(ordinary.live).toContainEqual(['acknowledgment', 'Checking your tasks.']);
     expect([ordinary.text, ordinary.blocks]).toEqual(['Pay rent.', []]);
-    await expectReopened(world, [redrawn, repaired, narrated, mixed, ordinary]);
+    await expectReopened(world, [redrawn, repaired, retried, narrated, mixed, ordinary]);
   }, 60_000);
 });

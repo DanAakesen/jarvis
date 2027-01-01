@@ -418,9 +418,9 @@ function drawingOf(args: Record<string, unknown>) {
 const comparable = (value: unknown): boolean => Array.isArray(value) ? value.length > 0 && value.every(comparable)
   : isRecord(value) ? Object.keys(value).length > 0 && Object.values(value).every(comparable) : value !== undefined;
 
-/** True when all of `part` is in `whole`: list entries in any order, fields by name, values exactly. */
+/** True when `whole` holds `part`: lists entry for entry, object fields by name (more may be filled in), values exactly. */
 const heldBy = (part: unknown, whole: unknown): boolean => Array.isArray(part)
-  ? Array.isArray(whole) && part.every(entry => whole.some(other => heldBy(entry, other)))
+  ? Array.isArray(whole) && part.length === whole.length && part.every((entry, at) => heldBy(entry, whole[at]))
   : isRecord(part) ? isRecord(whole) && Object.entries(part).every(([key, value]) => heldBy(value, whole[key]))
     : isDeepStrictEqual(part, whole);
 
