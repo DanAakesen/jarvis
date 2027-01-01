@@ -61,6 +61,8 @@ function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
     if (warning === 'Deferred: the issue carries the deferred label.') return [words.deferredLabel];
     if (warning === "Dan's test of this change failed.") return [words.testFailed];
     if (warning === 'Dan approved this test.') return [words.testApproved];
+    if (warning === 'Delivery of the app is not confirmed.') return [words.appUnconfirmed];
+    if (warning === 'Claimed, but no agent is executing it.') return [words.claimedIdle];
     const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
     return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
   });
@@ -76,6 +78,15 @@ function tally(values: readonly unknown[], words: Words, language: ReadoutLangua
   const named = Object.keys(words).filter(key => counts.has(key)).map(key => `${counts.get(key)} ${words[key]![language]}`);
   const rest = counts.get('');
   return [...named, ...(rest ? [`${rest} ${otherState[language]}`] : [])].join(', ');
+}
+
+/** A task still marked running with no agent executing it is counted as that, never as running. */
+function taskTally(tasks: readonly unknown[], warnings: unknown, language: ReadoutLanguage): string {
+  const idle = new Set((Array.isArray(warnings) ? warnings : []).flatMap((warning) =>
+    typeof warning === 'string' ? /^No agent is executing Factory task (\d+)\.$/u.exec(warning)?.[1] ?? [] : []));
+  return tally(tasks.map((task) => !isRecord(task) ? undefined
+    : task.state === 'Running' && typeof task.id === 'string' && idle.has(task.id) ? 'Idle' : task.state),
+  { ...taskStateWords, Idle: { en: 'not executing', da: 'kører ikke' } }, language);
 }
 
 /** Keep the board verdict (including branch rules and commit status), qualifying it with exact job outcomes. */
@@ -111,6 +122,8 @@ const wording = {
     deferredLabel: 'It is deferred.',
     testFailed: 'Your test of it failed.',
     testApproved: 'You approved the test.',
+    appUnconfirmed: 'Delivery of the app is not confirmed.',
+    claimedIdle: 'It is claimed, but no agent is working on it.',
     otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
   },
@@ -130,6 +143,8 @@ const wording = {
     deferredLabel: 'Sagen er udskudt.',
     testFailed: 'Din test af den fejlede.',
     testApproved: 'Du har godkendt testen.',
+    appUnconfirmed: 'Levering af appen er ikke bekræftet.',
+    claimedIdle: 'Sagen er taget, men ingen agent arbejder på den.',
     otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',
   },
@@ -176,7 +191,7 @@ export const workStatusReadout: NonNullable<JarvisTool['readout']> = (result, _i
     ...waitReasons(result.warnings, lang),
     // Work that waits for Dan's test has no agent to report; a task record left `Running` must not read as one.
     result.verdict === 'ready_for_test' ? undefined : tasks.length > 0
-      ? words.tasks(tasks.length, tally(tasks.map(task => isRecord(task) ? task.state : undefined), taskStateWords, lang))
+      ? words.tasks(tasks.length, taskTally(tasks, result.warnings, lang))
       : incomplete ? undefined : words.noTask,
     ...shown.map(pull => words.pull(
       pull.number as number,

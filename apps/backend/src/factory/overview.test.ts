@@ -3,7 +3,7 @@ import { isFactoryOverview, type FactoryOverview } from '@jarvis/contracts';
 import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createFactoryBoard, type FactoryBoardIssue, type FactoryBoardPullRequestSource } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
-import { buildFactoryOverview, issuesNeedingEvidence, type IssueEvidence } from './overview.js';
+import { buildFactoryOverview, issuesNeedingEvidence, type IssueEvidence, type OverviewInput } from './overview.js';
 import { resolveRollout, rolloutGraceMs } from './rollout.js';
 import type { ReleaseViewRecords } from './release-view.js';
 import type { TaskRecord } from './task-store.js';
@@ -40,6 +40,7 @@ function overviewOf(options: {
   evidence?: Map<number, IssueEvidence>;
   actions?: Map<string, GitHubActionsDeploymentRun | null>;
   deployNeeds?: Map<string, DeployNeed>;
+  display?: OverviewInput['display'];
   at?: number;
 }) {
   const clock = options.at ?? now;
@@ -52,6 +53,7 @@ function overviewOf(options: {
       evidence: options.evidence ?? new Map(), actions: options.actions ?? new Map(),
       deployNeeds: options.deployNeeds ?? new Map(), defaultBranch: 'main',
       records: options.records ?? emptyRecords, now: clock, reason: 'request', reconciledAt: null,
+      ...(options.display ? { display: options.display } : {}),
     }),
     board,
   };
@@ -435,6 +437,19 @@ describe('Factory overview delivery', () => {
       tone: 'done', headline: 'Merged and live — PR #77', rollout: { status: 'verified', basis: 'exact' },
     });
     expect(itemFor(verified, 20).steps.every((step) => step.state === 'complete')).toBe(true);
+  });
+
+  it('keeps a closed approved app delivery that only refers to the issue as it was proven', () => {
+    const approved = { ...closed, labels: ['test-approved', 'area:iphone', 'area:backend'] };
+    const merged = {
+      number: 78, url: 'https://github.com/acme/app/pull/78', draft: false, checks: 'passing' as const, mergeSha: sha,
+      mergedAt: Date.parse(closedAt), baseBranch: 'main',
+    };
+    const { detailed } = overviewOf({
+      issues: [approved], records: live, evidence: new Map([[20, { pull: null, readAt: now, failed: false }]]),
+      display: { notes: new Map(), refs: new Map([[20, { merged }]]), unread: new Set() },
+    });
+    expect(itemFor(detailed, 20)).toMatchObject({ tone: 'done', testVerdict: 'approved', rollout: { status: 'verified' } });
   });
 
   it('queues a failed deployment of the merge with the failure stated and no ask of Dan', () => {

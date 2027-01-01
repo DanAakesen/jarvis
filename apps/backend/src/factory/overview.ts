@@ -203,18 +203,25 @@ function priorityOf(card: BoardCard, task: TaskRecord | undefined): FactoryOverv
   return null;
 }
 
-function areaOf(card: BoardCard): FactoryOverviewItem['area'] {
+function areaOf(labels: readonly string[], title: string, branch: string | null | undefined): FactoryOverviewItem['area'] {
   // The device Dan tests on wins over a more general area label.
   for (const device of ['iphone', 'ios', 'windows', 'watch', 'watchos', 'backend']) {
     const pattern = new RegExp(`^area:\\s*${device}$`, 'iu');
-    if (card.issue.labels.some((label) => pattern.test(label.trim()))) return { name: device, source: 'label' };
+    if (labels.some((label) => pattern.test(label.trim()))) return { name: device, source: 'label' };
   }
-  const labelled = labelValue(card.issue.labels, /^area:\s*([A-Za-z0-9][A-Za-z0-9 _-]{0,39})$/u);
+  const labelled = labelValue(labels, /^area:\s*([A-Za-z0-9][A-Za-z0-9 _-]{0,39})$/u);
   if (labelled) return { name: labelled.trim().toLowerCase(), source: 'label' };
-  const round = /^(?:refs\/heads\/)?round\/([a-z0-9][a-z0-9-]*?)-\d+$/iu.exec(card.task?.branch ?? '')?.[1];
+  const round = /^(?:refs\/heads\/)?round\/([a-z0-9][a-z0-9-]*?)-\d+$/iu.exec(branch ?? '')?.[1];
   if (round && round.length <= 40) return { name: round.toLowerCase(), source: 'branch' };
-  const named = new Set(areaKeywords.filter(([pattern]) => pattern.test(card.issue.title)).map(([, name]) => name));
+  const named = new Set(areaKeywords.filter(([pattern]) => pattern.test(title)).map(([, name]) => name));
   return named.size === 1 ? { name: [...named][0]!, source: 'title' } : null;
+}
+
+const areaOfCard = (card: BoardCard) => areaOf(card.issue.labels, card.issue.title, card.task?.branch);
+
+/** A server deployment can show that an issue shipped only when it has no app to test. */
+export function serverProvesDelivery(labels: readonly string[], title: string, branch: string | null | undefined): boolean {
+  return testDeviceKeysOf(labels, areaOf(labels, title, branch)?.name).every((device) => device === 'backend');
 }
 
 function truncate(text: string, limit = 200): string {
@@ -449,11 +456,10 @@ function deriveOpenWithEvidence(
   return { ...test, tone: 'queued', headline: parked, action: null, steps };
 }
 
-/** A verified server deployment never shows that an app he tested was shipped. */
+/** A verified server deployment never shows that an app he tested was shipped. A closed approval keeps what was proven. */
 function approvedRollout(card: BoardCard, rollout: FactoryOverviewRollout | null): FactoryOverviewRollout | null {
-  if (rollout?.status !== 'verified') return rollout;
-  const devices = testDeviceKeysOf(card.issue.labels, areaOf(card)?.name);
-  return devices.every((device) => device === 'backend') ? rollout
+  if (rollout?.status !== 'verified' || card.issue.state !== 'open') return rollout;
+  return serverProvesDelivery(card.issue.labels, card.issue.title, card.task?.branch) ? rollout
     : { ...rollout, status: 'unknown', detail: 'The server is deployed; delivery of the app is not confirmed' };
 }
 
@@ -492,11 +498,14 @@ function deriveHandled(
   if (rework) return { ...deriveOpen(card, column, task), ...lookups };
   let rollout = shipped?.rollout ?? null;
   if (verdict === 'approved') {
-    // Most work is only linked by `Refs`; both views read it here, so they never disagree.
-    const refs = !card.pr && !evidence?.pull ? input.display?.refs.get(card.issue.number) : undefined;
-    const pending = Boolean(refs?.open && (!refs.merged || refs.open.number > refs.merged.number));
+    // Most work is only linked by `Refs`; both views read it here, so they never disagree. A newer open one is still to merge,
+    // also when an older merge closed the issue before it was reopened.
+    const refs = !card.pr ? input.display?.refs.get(card.issue.number) : undefined;
+    const pending = Boolean(refs?.open &&
+      refs.open.number > Math.max(evidence?.pull?.number ?? 0, refs.merged?.number ?? 0));
     let found = lookups;
-    if (!pending && refs?.merged) {
+    if (pending) rollout = null;
+    else if (!evidence?.pull && refs?.merged) {
       const { rollout: read, ...asked } = refsRollout(refs.merged, input);
       rollout = read;
       found = asked;
@@ -583,7 +592,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         taskId: card.task?.id ?? null,
         worker: derived.awaitingTest ? null : card.issue.labels.includes('CopilotLocal') ? 'CopilotLocal' : card.issue.worker,
         priority: priorityOf(card, task),
-        area: areaOf(card),
+        area: areaOfCard(card),
         milestone: input.milestones.get(card.issue.number) ?? null,
         phase,
         tone: derived.tone,

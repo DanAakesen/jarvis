@@ -4,6 +4,8 @@ import type { WorkStatus, WorkStatusInput } from '@jarvis/contracts';
 import type { GitHubIssue } from '../github/issues.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { resolveRollout } from './rollout.js';
+import { serverProvesDelivery } from './overview.js';
+import { documentationOnly } from './test-handoff.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
 import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, testVerdictOf, type WorkPullRequest } from './board.js';
@@ -26,6 +28,32 @@ export const workStatusSchema = {
   },
   additionalProperties: false,
 };
+
+/**
+ * The newest pull request that only refers to an issue, as the Factory overview reads it for an approval: an open one newer
+ * than every merge, else the latest merge into the default branch when nothing closes the issue. Documentation alone is
+ * neither, and a newer one that cannot be read is not passed over.
+ */
+async function referringPull(
+  referring: readonly WorkPullRequest[], own: readonly WorkPullRequest[], defaultBranch: string,
+  changesCode: (number: number) => Promise<boolean | null>,
+): Promise<WorkPullRequest | null> {
+  const first = async (newestFirst: readonly WorkPullRequest[]) => {
+    for (const pull of newestFirst) {
+      const code = await changesCode(pull.number);
+      if (code === null) return null;
+      if (code) return pull;
+    }
+    return null;
+  };
+  const closing = Math.max(0, ...own.filter((pull) => pull.state === 'merged').map((pull) => pull.number));
+  const open = await first(referring.filter((pull) => pull.state === 'open').sort((left, right) => right.number - left.number));
+  const merged = await first(referring
+    .filter((pull) => pull.state === 'merged' && (pull.baseBranch ?? defaultBranch) === defaultBranch)
+    .sort((left, right) => Date.parse(right.mergedAt ?? '') - Date.parse(left.mergedAt ?? '') || right.number - left.number));
+  if (open && open.number > Math.max(closing, merged?.number ?? 0)) return open;
+  return closing ? null : merged;
+}
 
 /** Reads whose `waiting` only means that no agent is executing. */
 const idleWork = new WeakSet<WorkStatus>();
@@ -152,6 +180,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (matched.some((task) => !task.issueNumber)) {
     warnings.push('Unlinked legacy tasks are advisory matches, not issue links.');
   }
+  // A task can stay `Running` after its turn finished or its session ended; it is not told as work.
+  for (const task of matched.slice(0, 100)) {
+    if (task.state === 'Running' && !activelyWorked(task)) warnings.push(`No agent is executing Factory task ${task.id}.`);
+  }
   if (selectedTask && !selectedTask.issueNumber) {
     const peers = matched.filter((task) => task.id !== selectedTask.id && task.issueNumber);
     if (peers.length > 20) warn('Legacy peer evidence limit reached.');
@@ -227,6 +259,22 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
   for (const pull of answered) confirmed?.recordPull(project.repo, pull);
   if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
+  // Dan's answer to a test, until it is replaced: a failed one is never told as delivered. The saved verdict outlasts the label.
+  const testing = issue !== null && awaitsDanTest(issue);
+  const testAnswer = issue?.state === 'open' && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
+    .then((saved) => saved.get(issueNumber!)?.verdict ?? null).catch(() => null) ?? null : null;
+  const approved = testAnswer === 'approved';
+  // As the overview: an approved change is mostly linked only by `Refs`, so the newest of those counts for it.
+  const referring = approved && app.factoryBoardReader.readPullFiles
+    ? await referringPull(answered.filter((pull) => !pulls.includes(pull) && pull.refsIssues?.includes(issueNumber!)), pulls,
+      project.default_branch, async (number) => {
+        const files = await read(async () => ({
+          paths: await app.factoryBoardReader.readPullFiles!(project.repo, await repositoryToken(), number),
+        }), 'Pull request files unavailable.');
+        return files && (files.paths === null || !documentationOnly(files.paths));
+      })
+    : null;
+  if (referring) pulls.push(referring);
   result.pullRequests = pulls.map((pull) => ({
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',
@@ -239,7 +287,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       ...(pull.rulesVerified !== undefined ? { rulesVerified: pull.rulesVerified } : {}) } : {}),
   }));
   const merged = pulls.filter((pull) => pull.state === 'merged');
-  const deliveryMerged = merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||
+  const deliveryMerged = merged.filter((pull) => pull === referring || pull.linkedIssues.includes(issueNumber ?? 0) ||
     matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
       records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id))));
   // A merge into another branch is not delivery, and stops counting once a later default-branch merge covers the issue.
@@ -307,13 +355,15 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
   const openPull = pulls.some((pull) => pull.state === 'open');
   const running = matched.some(activelyWorked);
+  // A deployment or a merge shows nothing about an app build, so an approved app change is never told as delivered.
+  const appUnproven = approved && !serverProvesDelivery(issue!.labels, issue!.title,
+    matched.find((task) => task.branch)?.branch);
   // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
-  const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial &&
+  const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial && !appUnproven &&
     (issue!.state === 'closed' || !openPull);
   // The same technical block the board and the overview show: an open issue with no agent on it right now, or a test waiting on it.
   let blocked: string | null = null;
   let parked: string | null = null;
-  const testing = issue !== null && awaitsDanTest(issue);
   if (issue?.state === 'open' && (testing || (!delivered && !running && !labelled('needs-decision')))) {
     const links = app.factoryBoardReader.readBlockedBy
       ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
@@ -347,10 +397,8 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
-  // Dan's answer to a test, until it is replaced: a failed one is never told as delivered. The saved verdict outlasts the label.
-  const testAnswer = issue?.state === 'open' && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
-    .then((saved) => saved.get(issue.number)?.verdict ?? null).catch(() => null) ?? null : null;
   if (testAnswer) warnings.push(testAnswer === 'failed' ? "Dan's test of this change failed." : 'Dan approved this test.');
+  if (appUnproven && !openPull && delivery.length > 0) warnings.push('Delivery of the app is not confirmed.');
   // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
   if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
@@ -365,8 +413,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     result.verdict = 'unconfirmed';
   } else if (blocked) result.verdict = 'waiting';
   else if (running) result.verdict = 'in_progress';
+  else if (appUnproven && !openPull && delivery.length > 0) result.verdict = 'unconfirmed';
   else if (stopped || (openPull && !readyPull && !claimed)) result.verdict = 'waiting';
-  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
+  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed || approved) {
+    if (claimed && !approved && !openPull) warnings.push('Claimed, but no agent is executing it.');
     result.verdict = idle();
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');

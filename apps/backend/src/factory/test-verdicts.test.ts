@@ -16,6 +16,7 @@ import type { ReleaseViewRecords } from './release-view.js';
 import { createMemoryTestVerdictStore } from './test-verdict-store.testkit.js';
 import { testVerdictSweepMs } from './test-verdicts.js';
 import { testBuildOf, testRevision, verdictMarker } from './test-handoff.js';
+import { getWorkStatus } from './work-status.js';
 import { checkVerdictOwnership } from './test-verdict-ownership.testkit.js';
 
 const project: Project = {
@@ -122,9 +123,10 @@ function github() {
         pullRequests: [...openPulls],
       };
     },
-    issuePullRequests: async (_repository, _token, number) =>
-      [...mergedPulls.values()].filter((pull) => pull.refsIssues?.includes(number) || pull.linkedIssues.includes(number))
-        .map((pull) => pull.number),
+    issuePullRequests: async (_repository, _token, number) => [
+      ...[...mergedPulls.values()].filter((pull) => pull.refsIssues?.includes(number) || pull.linkedIssues.includes(number)),
+      ...openPulls.filter((pull) => `${pull.title}\n${pull.body}`.includes(`#${number}`)),
+    ].map((pull) => pull.number),
     readPullRequest: async (_repository, _token, number) => {
       const merged = mergedPulls.get(number);
       if (merged) return merged;
@@ -213,7 +215,8 @@ async function factory(
     await vi.advanceTimersByTimeAsync(testVerdictSweepMs);
     await vi.waitFor(() => expect(attempts()).toBeGreaterThan(before));
   };
-  return { app, repository, verdicts, logged, read, item, send, sweep };
+  const chat = (number: number) => getWorkStatus(app, { issueNumber: number });
+  return { app, repository, verdicts, logged, read, item, send, sweep, chat };
 }
 
 /** A failed test whose comment reached GitHub while the answer to it was lost. */async function loseFirstCommentResponse() {
@@ -513,6 +516,42 @@ describe('Factory test verdict', () => {
     repository.issues.get(2)!.labels = [];
     apps[0]!.publishFactoryBoardChange('2', 'github_webhook');
     expect(await item(2)).toMatchObject({ tone: 'queued', testVerdict: 'approved' });
+  });
+
+  it('reads an approval linked by `Refs` the same in Factory and Chat, newer open work first', async () => {
+    const repository = github();
+    // A reopened server issue: an old merge closed it, and newer work only refers to it.
+    repository.add(1, ['awaiting-test', 'area:backend']);
+    repository.add(2, ['awaiting-test', 'area:backend']);
+    repository.add(3, ['awaiting-test', 'area:iphone']);
+    const merged = (number: number, linkedIssues: number[], refsIssues: number[]) => repository.mergedPulls.set(number, {
+      number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed', mergeSha: sha,
+      mergedAt: new Date(Date.now() - 3_600_000).toISOString(), baseBranch: 'main', linkedIssues, refsIssues,
+    });
+    merged(6, [1], []);
+    merged(7, [], [2, 3]);
+    const at = new Date(Date.now() - 1_800_000).toISOString();
+    repository.records.releases = [{ id: '1', version: '1', sha, status: 'released', createdAt: at, releasedAt: at }];
+    repository.records.deployments = [{ id: '1', releaseId: '1', environment: 'production', status: 'success', at }];
+    const { read, item, send, chat } = await factory(repository);
+    for (const number of [1, 2, 3]) {
+      const offered = await item(number);
+      expect((await send(number, request(offered.test!.revision, { verdict: 'approved', reasons: [] }))).statusCode).toBe(200);
+    }
+    const both = async (number: number) => {
+      apps.at(-1)!.publishFactoryBoardChange('2', 'github_webhook');
+      const detailed = await item(number);
+      const compact = (await read('&include=tests')).items.find((entry) => entry.issue.number === number)!;
+      expect(compact.headline).toBe(detailed.headline);
+      return [detailed.headline, (await chat(number)).verdict];
+    };
+    expect(await both(2)).toEqual(['Approved — live, issue still open', 'delivered']);
+    expect(await both(3)).toEqual(['Approved — delivery not confirmed', 'unconfirmed']);
+    expect(await both(1)).toEqual(['Approved — live, issue still open', 'delivered']);
+    repository.openPulls.push({
+      number: 9, title: 'Follow-up', body: 'Refs #1', url: 'https://github.com/dan/app/pull/9', draft: false,
+    });
+    expect(await both(1)).toEqual(['Approved, waiting to merge', 'waiting']);
   });
 
   it.each([

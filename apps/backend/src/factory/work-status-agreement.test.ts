@@ -383,6 +383,8 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     interface Story {
       name: string;
       world: World;
+      /** Minutes since the merge; 5 when omitted. */
+      mergedAgo?: number;
       verdict: 'delivered' | 'in_progress' | 'waiting' | 'unconfirmed' | 'needs_attention' | 'ready_for_test';
       tone: FactoryOverviewItem['tone'];
       health: 'ok' | 'degraded' | 'unknown';
@@ -566,6 +568,35 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
         da: ['Status for Jarvis: venter.', 'Pull request #77 er merget til en anden branch, så den er ikke leveret.'],
       },
       {
+        name: 'an approved app change when only the server deployed',
+        world: { issue: { state: 'open', labels: ['test-approved', 'area:iphone'] } },
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Approved — delivery not confirmed',
+        en: ['Status for Jarvis: not confirmed.', 'Delivery of the app is not confirmed.'],
+        da: ['Status for Jarvis: ikke bekræftet.', 'Levering af appen er ikke bekræftet.'],
+      },
+      {
+        name: 'an approved app change whose merge needs no deployment',
+        world: { issue: { state: 'open', labels: ['test-approved', 'area:windows'] }, deployNeed: 'not_needed' },
+        records: empty, mergedAgo: 45,
+        verdict: 'unconfirmed', tone: 'queued', health: 'unknown', headline: 'Approved — merged, issue still open',
+        en: ['Status for Jarvis: not confirmed.', 'Delivery of the app is not confirmed.'],
+        da: ['Status for Jarvis: ikke bekræftet.', 'Levering af appen er ikke bekræftet.'],
+      },
+      {
+        name: 'a finished agent turn',
+        world: { issue: { state: 'open' }, pull: null, tasks: [task({ activity: 'Finishing delivery' })] },
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Finishing delivery',
+        en: ['Status for Jarvis: waiting.', '1 Factory task: 1 not executing.'],
+        da: ['Status for Jarvis: venter.', '1 Factory-opgave: 1 kører ikke.'],
+      },
+      {
+        name: 'a claim with nothing else',
+        world: { issue: { state: 'open' }, pull: null },
+        verdict: 'waiting', tone: 'queued', health: 'ok', headline: 'Claimed — no active work',
+        en: ['Status for Jarvis: waiting.', 'It is claimed, but no agent is working on it.'],
+        da: ['Status for Jarvis: venter.', 'Sagen er taget, men ingen agent arbejder på den.'],
+      },
+      {
         name: 'a merge into a round branch on a closed issue',
         world: { base: 'round/windows-1' },
         records: empty,
@@ -578,8 +609,9 @@ describe('Chat, Voice and the Factory overview read the same delivery evidence',
     it.each(stories)('$name', async (story) => {
       vi.stubGlobal('fetch', actionsFetch('none'));
       const health = new SystemHealthDiagnostics(() => now);
-      const status = await getWorkStatus(statusApp(story.records ?? live, mergedAt, health, story.world), { issueNumber: 20 });
-      const { overview, board } = await readOverview(story.records ?? live, mergedAt, 'none', story.world);
+      const merged = now - minutes(story.mergedAgo ?? 5);
+      const status = await getWorkStatus(statusApp(story.records ?? live, merged, health, story.world), { issueNumber: 20 });
+      const { overview, board } = await readOverview(story.records ?? live, merged, 'none', story.world);
       const item = overview.items[0]!;
 
       if (story.column) expect(board.columns.find((column) => column.cards.length > 0)!.id).toBe(story.column);
