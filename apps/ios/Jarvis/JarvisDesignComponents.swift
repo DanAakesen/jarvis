@@ -2429,6 +2429,7 @@ struct JarvisPermissionItem: Identifiable {
 /// The list of a first-run step (`.jv-pflist`): rows of an icon, a name and a short description in one raised card.
 struct JarvisPermissionList: View {
     let items: [JarvisPermissionItem]
+    var selection: ((String) -> Binding<Bool>)?
     @Environment(\.jarvisDesign) private var design
     @Environment(\.jarvisTheme) private var theme
 
@@ -2438,7 +2439,7 @@ struct JarvisPermissionList: View {
         VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { JarvisDivider() }
-                HStack(spacing: 11) {
+                let label = HStack(spacing: 11) {
                     JarvisIcon(item.icon)
                         .font(JarvisFont.font(size: 18))
                         .foregroundStyle(palette.inkMuted)
@@ -2451,10 +2452,18 @@ struct JarvisPermissionList: View {
                     }
                     Spacer(minLength: 0)
                 }
+                Group {
+                    if let selection {
+                        Toggle(isOn: selection(item.id)) { label }
+                            .toggleStyle(JarvisToggleStyle())
+                            .accessibilityIdentifier("firstRun.notifications." + item.id)
+                    } else {
+                        label.accessibilityElement(children: .combine)
+                    }
+                }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .frame(minHeight: 52)
-                .accessibilityElement(children: .combine)
             }
         }
         .background {

@@ -54,6 +54,7 @@ public enum WatchAction: String, Codable, Sendable {
     case dashboard, brief, agenda, bodyFat, notes, note
     case createWatchTask, updateWatchTask, completeWatchTask
     case answerReminder
+    case respondToNotification
     case startVoice, voiceHeartbeat, audio, muteVoice, playbackCompleted, endVoice
     case startDictation, dictationAudio, finishDictation, cancelDictation
 }
@@ -79,6 +80,7 @@ public struct WatchRequest: Codable, Equatable, Sendable {
             (action != .updateWatchTask || updateWatchTaskRequest != nil) &&
             (action != .completeWatchTask || completionWatchTask != nil) &&
             (action != .answerReminder || reminder != nil) &&
+            (action != .respondToNotification || notificationResponse != nil) &&
             (action != .captureLift || liftCapture != nil) &&
             (action != .logWorkout || sessionInput != nil) && validDictation
     }
@@ -103,6 +105,24 @@ public struct WatchRequest: Codable, Equatable, Sendable {
 public extension WatchRequest {
     static func answerReminder(_ action: JarvisReminderAction, session: UUID) throws -> Self {
         .init(action: .answerReminder, text: action.decision.rawValue, itemID: action.id, data: try WatchCodec.encode(session))
+    }
+
+    static func respond(to action: JarvisNotificationAction, session: UUID, confirmDelete: Bool = false) throws -> Self {
+        .init(action: .respondToNotification, itemID: session.uuidString,
+              data: try WatchCodec.encode(action), flag: confirmDelete)
+    }
+
+    func response(for session: UUID) -> JarvisNotificationAction? {
+        guard itemID == session.uuidString else { return nil }
+        return notificationResponse
+    }
+
+    private var notificationResponse: JarvisNotificationAction? {
+        guard action == .respondToNotification, let itemID, UUID(uuidString: itemID) != nil,
+              text == nil, sequence == nil, let flag, let data,
+              let value = try? JSONDecoder().decode(JarvisNotificationAction.self, from: data) else { return nil }
+        if flag, case .undo = value { return value }
+        return flag ? nil : value
     }
 
     func reminder(for session: UUID) -> JarvisReminderAction? {
@@ -253,7 +273,7 @@ public struct WatchReply: Codable, Sendable {
     public var voicePipeline: Bool?
     /// The data leaves something out: for Workouts, the iPhone could not read Apple Health.
     public var partial: Bool?
-    /// Ephemeral identity of the paired phone session that answered a live dashboard read.
+    /// Opaque sign-in scope of the paired phone that answered a live dashboard read.
     public var reminderSession: UUID?
     public init(id: UUID, data: Data? = nil, failure: WatchFailure? = nil, taskError: WatchTaskMutationFailure? = nil, voicePipeline: Bool? = nil, partial: Bool? = nil) {
         self.id = id; self.data = data; self.failure = failure; self.taskError = taskError; self.voicePipeline = voicePipeline

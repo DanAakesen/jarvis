@@ -8,9 +8,10 @@ public enum JarvisNotificationKind: String, CaseIterable, Sendable {
 
     public init?(category: String) {
         switch category {
-        case "jarvis.approval", "jarvis.approval.private": self = .needsYou
+        case "jarvis.approval", "jarvis.approval.private", JarvisNotificationAction.editable, JarvisNotificationAction.question:
+            self = .needsYou
         case "jarvis.proactive", "jarvis.reminder": self = .reminder
-        case "jarvis.reply": self = .reply
+        case "jarvis.reply", JarvisNotificationAction.done: self = .reply
         default: return nil
         }
     }

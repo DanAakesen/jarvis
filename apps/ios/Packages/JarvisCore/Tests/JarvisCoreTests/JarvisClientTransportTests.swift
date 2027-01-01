@@ -4,6 +4,136 @@ import XCTest
 
 // Minimal guard set: session token storage, auth failure mapping, and the HTTP transport contract.
 final class JarvisClientTransportTests: XCTestCase {
+    func testNotificationActionChangeRejectsBlankInputAndOnlyAcceptsItsConfirmation() async throws {
+        let id = String(repeating: "a", count: 43)
+        let transport = FakeHTTPTransport([
+            .response(HTTPResponse(statusCode: 204)), .response(HTTPResponse(statusCode: 404)),
+            .response(HTTPResponse(statusCode: 204)),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let blank = try await api.respond(to: .change(id, "   "))
+        XCTAssertEqual(blank, .invalidText)
+        let tap = try XCTUnwrap(JarvisNotificationAction(
+            category: "jarvis.approval.edit", identifier: "jarvis.approval.change", userInfo: ["confirmationID": id],
+            text: "Archive instead"
+        ))
+        let changed = try await api.respond(to: tap)
+        let stale = try await api.respond(to: tap)
+        XCTAssertEqual(changed, .correctionSent)
+        XCTAssertEqual(stale, .unavailable)
+        XCTAssertNil(JarvisNotificationAction(category: "jarvis.approval.private", identifier: "jarvis.approval.change",
+                                              userInfo: ["confirmationID": id], text: "Archive instead"))
+        try await api.registerDeviceToken(String(repeating: "fa", count: 32), showActions: false, timeZone: "UTC",
+                                          reminderActions: true, notificationKinds: [.reminder, .needsYou])
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertEqual(requests[0].url.path, "/api/now/confirmations/" + id)
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(requests[0].body)),
+                       ["decision": "change", "text": "Archive instead"])
+        let registration = try JSONSerialization.jsonObject(with: XCTUnwrap(requests[2].body)) as? [String: Any]
+        XCTAssertEqual(registration?["notificationKinds"] as? [String], ["needsYou", "reminder"])
+        XCTAssertEqual(registration?["showActions"] as? Bool, false)
+    }
+
+    func testNotificationActionQuestionRequiresItsLiveTargetAndChatReceipt() async throws {
+        let id = UUID().uuidString.lowercased()
+        let tap = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        func now(_ message: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+                "questions": [["id": id, "sessionId": "7", "messageId": message, "options": ["Earlier", "Later"],
+                               "summary": "When?", "expiresAt": stamp]]
+            ])
+        }
+        func event(_ echo: String) -> HTTPResponse {
+            let body = "event: user\ndata: {\"id\":\"55\",\"role\":\"dan\",\"at\":\"\(stamp)\",\"sessionId\":\"7\",\"text\":\"Earlier\",\"submissionId\":\"\(echo)\"}\n\n"
+            return HTTPResponse(statusCode: 200, headers: ["Content-Type": "text/event-stream"], body: Data(body.utf8))
+        }
+        let transport = FakeHTTPTransport([
+            .response(now("32")), .response(now("31")), .response(event(id)),
+            .response(now("31")), .response(event(UUID().uuidString)),
+            .response(now("31")), .response(jsonResponse(status: 409, body: [
+                "code": "submission_received", "submissionId": id, "sessionId": "7", "messageId": "55", "kind": "turn", "sourceTurnId": "55"
+            ])),
+            .response(now("31")),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let wrongMessage = try await api.respond(to: tap)
+        let accepted = try await api.respond(to: tap)
+        let wrongReceipt = try await api.respond(to: tap)
+        let duplicate = try await api.respond(to: tap)
+        XCTAssertEqual(wrongMessage, .unavailable)
+        XCTAssertEqual(accepted, .answerSaved)
+        XCTAssertEqual(wrongReceipt, .unverified)
+        XCTAssertEqual(duplicate, .answerSaved)
+        do {
+            _ = try await api.respond(to: tap, beforeAnswer: { throw CancellationError() })
+            XCTFail("Session changed after the question was read")
+        } catch is CancellationError {}
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.count, 8)
+        XCTAssertEqual(requests.last?.url.path, "/api/now")
+        XCTAssertEqual(requests[2].url.path, "/api/conversation/sessions/7/turns")
+        XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(requests[2].body)),
+                       ["text": "Earlier", "submissionId": id, "notificationQuestionId": id])
+    }
+
+    func testNotificationActionUndoPreviewsBeforeDeletionAndHonoursChanges() async throws {
+        let id = UUID().uuidString.lowercased()
+        let info: [String: Any] = ["sessionID": "7", "messageID": "31", "undoID": id, "proactive": true]
+        let undo = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.done", identifier: "jarvis.done.undo",
+                                                          userInfo: info, text: nil))
+        let session = UUID()
+        let watch = try WatchRequest.respond(to: undo, session: session)
+        XCTAssertTrue(watch.isValid)
+        XCTAssertEqual(watch.flag, false)
+        XCTAssertNil(watch.response(for: UUID()))
+        XCTAssertEqual(watch.response(for: session)?.key, undo.key)
+        XCTAssertFalse(try WatchRequest.respond(to: .change("wrong", "Wait"), session: session, confirmDelete: true).isValid)
+        XCTAssertNil(JarvisNotificationAction(category: "jarvis.reply", identifier: "jarvis.done.undo", userInfo: info, text: nil))
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: ["status": "ready", "task": "Check the invoice"])),
+            .response(jsonResponse(status: 409, body: ["status": "changed"])),
+            .response(jsonResponse(status: 503, body: ["status": "retry"])),
+            .response(jsonResponse(status: 200, body: ["status": "undone"]))
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let preview = try await api.respond(to: undo)
+        let changed = try await api.respond(to: undo, confirmDelete: true)
+        let retry = try await api.respond(to: undo, confirmDelete: true)
+        let confirmed = try await api.respond(to: undo, confirmDelete: true)
+        XCTAssertEqual(preview, .undoPreview("Check the invoice"))
+        XCTAssertEqual(changed, .unavailable)
+        XCTAssertEqual(retry, .retryLookup)
+        XCTAssertTrue(retry.canRetry)
+        XCTAssertFalse(JarvisNotificationResult.unverified.canRetry)
+        XCTAssertEqual(try JSONDecoder().decode(JarvisNotificationResult.self, from: WatchCodec.encode(retry)), retry)
+        XCTAssertEqual(confirmed, .undone)
+        let requests = await transport.recordedRequests()
+        for (request, operation) in zip(requests, ["preview", "delete", "delete", "delete"]) {
+            XCTAssertEqual(request.url.path, "/api/now/actions/" + id + "/undo")
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: XCTUnwrap(request.body)),
+                           ["sessionId": "7", "messageId": "31", "operation": operation])
+        }
+    }
+
+    func testNotificationActionChecksTheAccountAgainAfterTokenReadBeforeSendingReminder() async throws {
+        let transport = FakeHTTPTransport([])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let tap = try XCTUnwrap(JarvisReminderAction(occurrence: UUID().uuidString, decision: .done))
+        let stale = try WatchRequest.answerReminder(tap, session: UUID())
+        do {
+            _ = try await api.answerReminder(tap) {
+                try stale.checkNotificationSession(UUID(), suspended: false)
+            }
+            XCTFail("New owner must not send an earlier owner's tap")
+        } catch { XCTAssertEqual(error as? WatchFailure, .failed) }
+        let writes = await transport.recordedRequests()
+        XCTAssertTrue(writes.isEmpty)
+    }
+
     func testNotificationActionMirroredOnWatchRequiresTheSamePhoneSessionAndReturnsTheWinningReceipt() async throws {
         let session = UUID()
         let info = ["reminderActionID": UUID().uuidString, "proactiveItemID": UUID().uuidString]

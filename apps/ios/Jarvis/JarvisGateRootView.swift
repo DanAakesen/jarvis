@@ -305,6 +305,8 @@ private final class JarvisGateModel: ObservableObject {
             case .notification(let target): openedNotification = JarvisOpenedNotification(target: target)
             case .reminder(let action):
                 responses.answer(action, client: client)
+            case .response(let action):
+                responses.respond(action, client: client)
             }
         case .dropped:
             heldLinkExpiry?.cancel()
@@ -943,6 +945,18 @@ struct JarvisGateRootView: View {
             .accessibilityHidden(model.blocksTouches)
         }
         .environmentObject(navigation)
+        .alert("Undo task creation?", isPresented: Binding(
+            get: { !model.isOverlayVisible && model.linkAccess == .open && model.responses.preview != nil },
+            set: { if !$0 { model.responses.preview = nil } }
+        ), presenting: model.responses.preview) { preview in
+            Button("Delete task", role: .destructive) {
+                guard !model.isOverlayVisible, model.linkAccess == .open else { return }
+                preview.confirm()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { preview in
+            Text(preview.title)
+        }
         // An in-app notice sits above the navigation, in the thumb's reach, and never over the gate.
         .overlay(alignment: .bottom) {
             Group {
