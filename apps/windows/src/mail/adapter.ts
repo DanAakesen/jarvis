@@ -1,6 +1,6 @@
 import { mailReceipt } from "../../shared/mail-routes.mjs";
 import { decodeEntities } from "./format.ts";
-import { decodeBodies, decodeSyncChanges, decodeSyncDetail, decodeSyncLabels, decodeSyncPage, decodeSyncState } from "./sync-wire.ts";
+import { decodeBodies, decodeSyncChanges, decodeSyncDetail, decodeSyncPage, decodeSyncState } from "./sync-wire.ts";
 import { MailError, type ActionItem, type ActionKind, type ActionResult, type Changes, type Detail, type Draft, type DraftCreate, type DraftPatch, type HomeFilter, type Label, type MailAdapter, type Page, type Receipt, type Status, type ThreadsQuery, type Attachment } from "./mail-types.ts";
 
 export type Reply = { status: number; body?: unknown; bytes?: ArrayBuffer | Uint8Array; mimeType?: string };
@@ -126,6 +126,13 @@ export function createAdapter(transport: Transport, account: () => string | null
     async drafts(cursor) { needAccount(); return page(await json("mailThreads", { folder: "drafts", limit: 50, ...(cursor ? { cursor } : {}) }).catch(e => { throw readFailure(e); })); },
     async home(filter: HomeFilter, limit: number) { needAccount(); return page(await json("mailHome", { filter, limit }).catch(e => { throw readFailure(e); })); },
     async detail(threadId, messageId) { return direct(threadId, messageId); },
+    async presentation(threadId, messageId) {
+      needAccount();
+      const o = object(await json("mailPresentation", { threadId, messageId }));
+      // Only the answer for the message that was asked may be shown under it. The service's own ceiling is 8 MiB.
+      if (o.messageId !== messageId || o.threadId !== threadId || (o.html !== null && typeof o.html !== "string") || (typeof o.html === "string" && o.html.length > 8 * 1024 * 1024)) throw fail();
+      return o.html as string | null;
+    },
     async changes(cursor) {
       needAccount();
       const c = object(await json("mailChanges", { cursor }));
@@ -148,7 +155,6 @@ export function createAdapter(transport: Transport, account: () => string | null
       async home(filter: HomeFilter, limit: number) { needAccount(); return decodeSyncPage(await json("mailSyncHome", { filter, limit })); },
       async detail(threadId) { needAccount(); return decodeSyncDetail(await json("mailSyncDetail", { threadId })); },
       async changes(cursor, limit) { needAccount(); return decodeSyncChanges(await json("mailSyncChanges", { cursor, limit })); },
-      async labels() { needAccount(); return decodeSyncLabels(await json("mailSyncLabels")); },
       refreshThread,
       async download(messageId, attachmentId) {
         needAccount();
@@ -161,7 +167,14 @@ export function createAdapter(transport: Transport, account: () => string | null
     async act(items: ActionItem[], action: ActionKind, labelId?: string) {
       needAccount();
       // One key per call: a repeat of the same call after a lost answer is safe, a new call is a new decision.
-      return list(object(await json("mailActions", { items, action, labelId, key: crypto.randomUUID() })).results) as ActionResult[];
+      // A server failure or an answer that cannot be read says nothing about what Gmail did, so neither is reported as a refusal.
+      const body = await json("mailActions", { items, action, labelId, key: crypto.randomUUID() }).catch(error => {
+        if (error instanceof MailError && error.status >= 500) error.outcomeUnknown = true;
+        throw error;
+      });
+      const results = (body as { results?: unknown } | null)?.results;
+      if (!Array.isArray(results) || !results.every(r => r && typeof r === "object")) throw new MailError("server", "Mail returned something unexpected.", { outcomeUnknown: true });
+      return results as ActionResult[];
     },
     async createDraft(input: DraftCreate, key) { needAccount(); return draft(await json("mailDraftCreate", { ...input, key }, [200, 201])); },
     async getDraft(id) { needAccount(); return draft(await json("mailDraftGet", { id }).catch(e => { throw draftFailure(e); })); },

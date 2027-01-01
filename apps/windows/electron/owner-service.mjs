@@ -38,7 +38,7 @@ const liveAccount = session => typeof session.ownerKey === "string" && session.o
   ? session.ownerKey
   : "session:" + createHash("sha256").update("jarvis-windows-live-account\n" + session.token).digest("hex");
 
-export function registerOwnerService({ owns, userData, send, artifacts, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
+export function registerOwnerService({ owns, userData, send, artifacts, mailPictures, closeDocuments, resetPanel, panelDecision, panelPassage, sharedTab, revokeShare, pcHost, liveTrial, jarvisSource, monitors }) {
   const file = join(userData, "owner-session.dat");
   let session;
   const splitRecovery = calendarRecovery(() => session, request);
@@ -361,8 +361,11 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     send("owner:media-stop",null);
   }
   // A sign-out also clears what a Live call left in doubt; a session expiry or a closed window keeps it for the same account.
-  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();closeDocuments?.();}
+  function clearDevices(preserve=false){resetPanel?.(preserve);stopMedia();if(!preserve)live?.reset();voice.selectMail(null);live?.selectMail?.(null);chat.reset();feed.stop();if(!preserve)pcHost?.stop();artifacts.clear();mailPictures?.clear();closeDocuments?.();}
   handle("mail-selection",value=>{voice.selectMail(value);live?.selectMail?.(value);});
+  // Pictures of the message the reader shows open (mail-pictures.mjs); closing it cancels what is still queued or loading.
+  handle("mail-pictures-open",urls=>mailPictures.open(urls));
+  handle("mail-pictures-close",id=>mailPictures.close(id));
   handle("chat-send",chat.send);
   handle("chat-resume",chat.resume);
   handle("chat-find",chat.find);
@@ -437,7 +440,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if(!owner)throw Error("Sign in to load your data.");
     if(operation==="locationOnce")return locateDevice();
     if(operation==="loadLocal"||operation==="saveLocal"){
-      if(owner.name!==input?.owner||!(["calendar-edit","calendar-visibility","chat-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
+      if(owner.name!==input?.owner||!(["calendar-edit","calendar-visibility","chat-edit","grocery-edit"].includes(input?.key)||/^health:[\w.-]{1,96}$/.test(input?.key)))throw Error("Local account mismatch.");
       return operation==="loadLocal"?cache.load(owner.token,input.key):cache.save(owner.token,input.key,input.value);
     }
     if(operation==="keepOriginalEvent")return splitRecovery.keep(owner,input?.offer);
@@ -455,6 +458,8 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
       : operation==="homeBriefing" ? [404,405,429,501,503] : operation==="homeBriefingStatus" ? [404,405,429,501,503] : operation==="homeBriefingFeedback"||operation==="homeBriefingRefresh" ? [400,404,405,409,429,503]
       // The ceiling is written once: a stale revision is a 409 the page answers with one read, and nothing here repeats the write.
       : operation==="homeBriefingSettings" ? [400,404,405,409,422,429,503]
+      // A grocery edit Jarvis refuses (stale link, too large, full queue) is an answer the page shows; anything unanswered stays unconfirmed and is retried with the same requestId.
+      : operation==="groceries" ? [404,501] : operation==="groceryRefresh" ? [400,404,409,501,503] : operation==="groceryChange" ? [400,404,409,413,429,501]
       // An older server has no GitHub usage route; the page says so instead of showing a failure.
       : operation==="githubUsage" ? [404,405,501]
       // Owner controls an older server may not have yet. The page tells "not on this server" (404) from "try again" (503) from "not allowed" (403).
@@ -514,6 +519,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
     if((operation==="discussOutreach"||operation==="discussFinding")&&session?.token!==owner.token)throw Error("The signed-in account changed.");
     // A fresh verification bypasses offline fallback, but its validated response is
     // authoritative for the next offline visit. Fence older reads and out-of-order saves.
+    // A fresh task read does the same.
     const saveCopy=()=>cache.save(owner.token,path,value).catch(()=>send("owner:offline-error",null));
     if(goal){
       if(session?.token!==owner.token)throw Error("The signed-in account changed.");
@@ -526,7 +532,7 @@ export function registerOwnerService({ owns, userData, send, artifacts, closeDoc
         goal.savedRead=goalWrite?goal.read:read;
         await saveCopy();
       }
-    }else if(remember)void saveCopy();
+    }else if(remember||operation==="tasks"&&input?.fresh)void saveCopy();
     return value;
   });
   // The sealed Backdrop picture is kept only while it is the picture saved to the account. It is deleted when the account no longer

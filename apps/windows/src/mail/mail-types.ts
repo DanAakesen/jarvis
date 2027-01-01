@@ -30,6 +30,8 @@ export type Thread = {
   unread: boolean; starred: boolean; important: boolean; hasAttachments: boolean; count: number;
   draftId?: string;
 };
+/** What tells list rows apart across pages: a Drafts row by its draft (two can answer one conversation), any other by its conversation. */
+export const rowKey = (t: Pick<Thread, "threadId" | "draftId">) => t.draftId ? "draft:" + t.draftId : t.threadId;
 /** `html` is sanitized by the service, and sanitized again here before it reaches the screen (`sanitize.ts`). */
 export type Message = {
   threadId: string; messageId: string; revision: string;
@@ -41,7 +43,8 @@ export type Message = {
   bodyState?: "ready" | "pending" | "unavailable";
 };
 export type ContentGap = { status: "alternative" | "partial" | "unavailable"; parts: { part: "text" | "html"; reason: "incomplete" | "invalid" | "unsupported_encoding" | "too_large" | "missing" }[] };
-export type Detail = { thread: Thread; messages: Message[] };
+/** `saved`: the service could not be asked, so this is the copy kept on this PC. It is shown, but it is not a load that may change anything. */
+export type Detail = { thread: Thread; messages: Message[]; saved?: true };
 
 export type Status = {
   accountId: string | null;
@@ -84,7 +87,6 @@ export interface Mirror {
   /** Messages carry `bodyState` and `contentGap` exactly as the mirror stated them. */
   detail(threadId: string): Promise<Detail>;
   changes(cursor: string, limit?: number): Promise<SyncChanges>;
-  labels(): Promise<Label[]>;
   download(messageId: string, attachmentId: string): Promise<{ mimeType: string; bytes: ArrayBuffer }>;
   /**
    * Asks the service to read the truncated bodies of one conversation of any age again (`POST /mail/sync/refresh`, scope `bodies` with `threadId`). Only Dan's explicit request calls it.
@@ -133,10 +135,14 @@ export class MailError extends Error {
   }
 }
 export const isContentError = (error: unknown): error is MailError => error instanceof MailError && error.code === "content";
+/** Only `404 missing` says a draft is gone; any other not-found (a route, a source, an attachment) leaves it where it is. */
+export const draftGone = (error: unknown) => error instanceof MailError && error.code === "not-found" && error.reason === "missing";
 
 export interface MailAdapter {
   status(): Promise<Status>;
   labels(): Promise<Label[]>;
+  /** When `labels` answered from a saved copy, the read already under way that replaces it (once). */
+  pendingLabels?(): Promise<Label[]> | null;
   createLabel(name: string): Promise<Label>;
   renameLabel(id: string, revision: string, name: string): Promise<Label>;
   /** Removes the label from every thread. The threads stay. */
@@ -146,6 +152,10 @@ export interface MailAdapter {
   drafts(cursor?: string): Promise<Page>;
   home(filter: HomeFilter, limit: number): Promise<Page>;
   detail(threadId: string, messageId?: string): Promise<Detail>;
+  /** The service's formatted HTML for one message, or null when it has none. Only for display; never saved, quoted or sent. */
+  presentation(threadId: string, messageId: string): Promise<string | null>;
+  /** The conversation as Gmail holds it now, never a saved or mirrored copy, for the revision the next change names. Absent when `detail` is already that. */
+  current?(threadId: string): Promise<Detail>;
   changes(cursor: string): Promise<Changes>;
   /** Dan's explicit request to read a truncated message again: the service re-reads Gmail once for that conversation (bounded, rate limited) and the saved result is read back. Absent when there is no mirror. */
   recover?(threadId: string): Promise<Reread>;

@@ -6,6 +6,8 @@ import {mkdtempSync,readFileSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createImageBroker,ImageRefused,publicAddress,safeImageUrl,sniffImage} from "../electron/artifact-images.mjs";
+import {createMailPictures,mailPictureLimits,mailPictureOrigin} from "../electron/mail-pictures.mjs";
+import {allowsRequest} from "../electron/artifact-guard.mjs";
 
 // A real TLS server on this PC stands in for the public internet. Its certificate is made for the test and thrown away; the broker's resolver, address
 // test, pinned connection, name check, redirect, type and size rules are the shipped code (`route` only swaps the address for the local one).
@@ -151,6 +153,39 @@ test("a certificate that does not name the host is refused (the name check is on
   assert.match(await reason(broker().fetchImage("https://mismatch.test/ok.png")),/^connect:/);
 });
 
+
+test("an opened email gets every picture it names, four at a time, at addresses the app policy allows; closing it cancels what is left",async()=>{
+  reset();peak=0;
+  const mail=createMailPictures({broker:broker(mailPictureLimits)});
+  const serve=url=>mail.serve({url,method:"GET"});
+  const {urls}=mail.open(Array.from({length:40},(_,i)=>"https://images.test/slow?n="+i));
+  assert.ok(urls.every(url=>url.startsWith(mailPictureOrigin)&&allowsRequest(url,{artifacts:{has:()=>false},pictures:mail})));
+  const answers=await Promise.all(urls.map(serve));
+  assert.deepEqual([answers.filter(a=>a.status===200&&a.headers.get("content-type")==="image/png").length,seen.length,peak],[40,40,4]);
+  assert.ok(seen.every(r=>!r.headers.cookie&&!r.headers.referer&&!r.headers.authorization));
+  assert.equal((await serve(mail.open(["https://images.test/ok.png?t="+"a".repeat(5000)]).urls[0])).status,200,"a long signed address is kept");
+
+  reset();
+  const left=mail.open(Array.from({length:10},(_,i)=>"https://images.test/hang?n="+i)),waiting=left.urls.map(serve);
+  await new Promise(resolve=>setTimeout(resolve,300));
+  assert.equal(seen.length,4,"four run and six wait");
+  mail.close(left.id);
+  assert.deepEqual((await Promise.all(waiting)).map(a=>a.status),Array(10).fill(404));
+  await new Promise(resolve=>setTimeout(resolve,200));
+  assert.equal(seen.length,4,"nothing queued starts after closing");
+  assert.equal(mail.has(left.urls[0]),false);
+  assert.equal((await serve(left.urls[0])).status,404);
+
+  reset();
+  const again=()=>serve(mail.open(["https://images.test/slow?n=3"]).urls[0]);
+  assert.equal((await again()).status,200);
+  assert.equal(seen.length,0,"a loaded picture is not fetched again");
+  mail.clear();
+  assert.equal((await again()).status,200);
+  assert.equal(seen.length,1,"sign-out keeps nothing");
+  assert.equal((await serve("jarvis-artifact://view/some-artifact")).status,404);
+  assert.throws(()=>mail.open("https://images.test/ok.png"),/Invalid/);
+});
 
 test("one document's session: identical asks share a fetch, and the cache is bounded and drops the least recently used picture",async()=>{
   reset();

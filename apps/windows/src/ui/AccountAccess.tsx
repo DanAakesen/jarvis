@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { Groceries } from "../library/useGroceries";
 import { JarvisLogo } from "./JarvisLogo";
 import { ArrowUpRight } from "@phosphor-icons/react";
 import { Button } from "../design/Buttons";
@@ -6,6 +7,8 @@ import type { AppearanceController } from "./useAppearance";
 import { useWorkspaceRead } from "./useWorkspaceRead";
 import { Row, Section } from "../settings/parts";
 import "./account-access.css";
+
+const noGroceries=()=>()=>{};
 
 /** The sign-in prompt. In the full window it stands in for a whole page, so there it draws the page frame and header itself;
  *  in the widget it stays the small centred prompt. */
@@ -51,10 +54,12 @@ export function HealthUploads({account}:{account:string|null}){
 }
 
 /** Sign out of this device, or of every device after one confirmation. */
-export function SignOut({controller}:{controller:AppearanceController}){
+export function SignOut({controller,groceries}:{controller:AppearanceController;groceries?:Groceries}){
   const [confirm,setConfirm]=useState(false);
+  const unsent=useSyncExternalStore(groceries?.subscribe??noGroceries,()=>groceries?.unsent()??0);
   return <Section title="Sign out">
     {controller.error&&<Row plain label="Could not change account" help={<span role="alert">{controller.error}</span>}/>}
+    {!!unsent&&<Row plain label="Grocery changes not sent yet" help="Signing out discards them. Changes Jarvis already has are kept.">{unsent}</Row>}
     <Row plain label="Sign out of this device">
       <button type="button" className="jv-btn jv-btn--sm" disabled={controller.saving} onClick={()=>void controller.changeAccount()}>Sign out of this device</button>
     </Row>

@@ -10,7 +10,8 @@ import {createAdapter} from "../src/mail/adapter.ts";
 import {createComposer} from "../src/mail/compose.ts";
 import {createDurable} from "../src/mail/durable.ts";
 import {bridgeBlobs} from "../src/mail/mailbox.ts";
-import {createMailStore} from "../src/mail/mail-store.ts";
+import {createMailStore,visibleItems} from "../src/mail/mail-store.ts";
+import {createMailCache} from "../src/mail/mail-cache.ts";
 import {recoverable,needsRecovery,recoverNote,settleRecovery} from "../src/mail/recover.ts";
 
 // Synthetic only: the fixture is the Mail service (with the Mail mirror, `/mail/sync/*`, on or off), safeStorage is a reversible fake, and every clock is injected.
@@ -49,9 +50,11 @@ async function rig({sync=true,page=50}={}){
     const transport=id=>async(op,input)=>{
       if(options.gate&&(op==="mailThreads"||op==="mailSyncThreads"))await options.gate;
       await options.hold?.(op);
-      return service(id??options.active??"acct-a").transport(op,input);
+      const reply=options.answer?.(op,input)??await service(id??options.active??"acct-a").transport(op,input);
+      await options.late?.(op);
+      return reply;
     };
-    return createDurable({blobs,base:id=>createAdapter(transport(id),()=>id),defer:run=>{queue.push(run);},now,tuning:{page,...options.tuning}});
+    return createDurable({blobs,base:id=>createAdapter(transport(id),()=>id),defer:run=>{queue.push(run);},now,pointers:options.pointers,tuning:{page,...options.tuning}});
   };
   const files=async()=>(await readdir(join(dir,"mailbox"),{recursive:true}).catch(()=>[])).filter(f=>f.endsWith(".bin"));
   return {dir,clock,state,fx,service,calls,reads,open,files,done:()=>rm(dir,{recursive:true,force:true})};
@@ -480,6 +483,22 @@ test("durable: a read message keeps the damaged body it had when the write-throu
   }finally{await r.done();}
 });
 
+test("durable: after a change the current conversation is read from Gmail, not the mirror, and shares the write-through read",async()=>{
+  const r=await rig();
+  try{
+    const durable=r.open();
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const target=(await mail.threads({folder:"inbox",limit:30})).items.find(x=>x.threadId==="t01");
+    r.fx.controls.calls.length=0;
+    await mail.act([{threadId:"t01",expectedRevision:target.revision}],"read");
+    const now=await mail.current("t01");
+    assert.equal(now.thread.revision,"t"+r.fx.thread("t01").revision);
+    assert.equal(now.thread.unread,false);
+    assert.deepEqual([r.calls("mailDetail"),r.calls("mailSyncDetail")],[1,0]);
+  }finally{await r.done();}
+});
+
 test("durable: a downloaded attachment is reused only when its size is the declared one",async()=>{
   const r=await rig();
   try{
@@ -890,5 +909,761 @@ test("recover: only Dan's explicit refresh re-reads one cut-short conversation o
     assert.equal(kept.messages[0].text,"The whole text, read again","the saved copy holds the recovered body after a restart, offline");
     assert.equal(kept.messages[0].bodyState,"ready");
     await again.release();
+  }finally{await r.done();}
+});
+
+// #2941: a list row speaks for its folder and the open conversation for all of it; neither may overwrite the other in the saved copy.
+for(const sync of [true,false])test(`folders: a read Inbox message with an unread archived sibling keeps both apart, after a restart and offline too (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    const row=async(mail,folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
+    const check=async(mail,when)=>{
+      assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox "+when);
+      // The service files Archive per message, so a conversation with an Inbox message is listed there too.
+      assert.equal((await row(mail,"archive"))?.unread,true,"Archive "+when);
+      assert.equal((await mail.detail("t08")).thread.unread,true,"the conversation "+when);
+      assert.equal((await row(mail,"inbox"))?.unread,false,"Inbox after the open conversation "+when);
+      assert.ok(!(await row(mail,"inbox")).labelIds.includes("UNREAD"),when);
+      assert.equal(await row(mail,"inbox","is:unread"),undefined,"not in Inbox Unread "+when);
+    };
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    await check(durable.adapterFor("acct-a"),"at first");
+    await durable.release();
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after a restart");
+    await durable.release();
+    r.fx.controls.offline=true;
+    await check(r.open().adapterFor("acct-a"),"offline");
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`folders: a mixed conversation the service listed stays in the saved Archive view through a label, Mark read and a restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const archived=async mail=>(await mail.threads({folder:"archive",limit:50})).items.find(x=>x.threadId==="t08");
+    const act=async(action,labelId)=>{
+      const mail=durable.adapterFor("acct-a"),[done]=await mail.act([{threadId:"t08",expectedRevision:"t"+r.fx.thread("t08").revision}],action,labelId);
+      assert.equal(done.status,"applied",action);
+      const at=(await archived(mail))?.unread;
+      for(let i=0;i<20;i++)await new Promise(done=>setTimeout(done,5));
+      return [at,(await archived(mail))?.unread];
+    };
+    assert.equal((await archived(durable.adapterFor("acct-a")))?.unread,true);
+    assert.deepEqual(await act("add_label","L-home"),[true,true],"a label changes no folder");
+    assert.deepEqual(await act("read"),[false,false],"marking read moves nothing");
+    await durable.release();
+    durable=r.open();
+    assert.equal((await archived(durable.adapterFor("acct-a")))?.unread,false,"after a restart");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`opening: after a restart a read Inbox row with an unread binned sibling writes nothing, a new Inbox message is marked once, and the Inbox keeps the row (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["TRASH","UNREAD"];t.labelIds.add("TRASH");t.unread=true;
+    const start=async()=>{
+      const durable=r.open(),store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+      return {durable,store};
+    };
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    const first=await start();
+    if(sync)await settleSync(r,first.durable);
+    await first.store.init();await flush();
+    await first.durable.release();
+    const {durable,store}=await start();
+    await store.init();await flush();
+    const row=()=>store.state.items.find(x=>x.threadId==="t08");
+    assert.equal(row().unread,false,"the kept Inbox row");
+    await store.open("t08",undefined,{markRead:true});await flush();
+    assert.equal(r.calls("mailActions"),0);
+    assert.ok(t.messages[1].labelIds.includes("UNREAD"));
+    await store.act("add_label",["t08"],"L-home");
+    assert.ok((await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50})).items.some(x=>x.threadId==="t08"),"the binned sibling does not hide it");
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"A new reply"});
+    await store.sync();await flush();
+    assert.equal(row().unread,true);
+    store.closeDetail();
+    await store.open("t08",undefined,{markRead:true});await flush();
+    assert.equal(r.calls("mailActions"),2,"the label and one read");
+    assert.ok(t.messages.every(m=>!m.labelIds.includes("UNREAD")),"opening an unread row marks the whole conversation");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`opening: a read Inbox row with an unread archived sibling writes nothing during a refresh, at a new revision and through Sent and back (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    const t=r.fx.thread("t08");
+    t.messages[0].labelIds=["INBOX"];t.messages[1].labelIds=["UNREAD"];t.unread=true;
+    t.messages.push({...t.messages[0],messageId:"t08s",revision:"rs",labelIds:["SENT"]});
+    let gate=null,held=0;
+    const durable=r.open({hold:op=>gate&&/Threads|Changes/.test(op)?(held++,gate):undefined});
+    if(sync)await settleSync(r,durable);
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    const row=()=>store.state.items.find(x=>x.threadId==="t08");
+    const total=()=>store.state.labels.find(l=>l.id==="INBOX").unread;
+    const open=async()=>{await store.open("t08",undefined,{markRead:true});await flush();assert.equal(store.state.detailState,"idle");};
+    const go=async id=>{store.closeDetail();await store.setPlace({kind:"folder",id});await flush();};
+    const untouched=when=>{assert.equal(r.calls("mailActions"),0,when);assert.ok(t.messages[1].labelIds.includes("UNREAD"),when);};
+    await store.init();await flush();
+    const before=total();
+    assert.equal(row().unread,false);
+
+    let release;gate=new Promise(done=>{release=done;});
+    r.clock.t+=60_000;
+    const refresh=store.sync();
+    await flush();
+    assert.ok(held>0,"a refresh is in flight");
+    await open();
+    untouched("during a refresh");
+    gate=null;release();await refresh;await flush();
+    untouched("after the refresh");
+
+    const revision=row().revision;
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"Archived elsewhere"});
+    t.messages.at(-1).labelIds=["UNREAD"];
+    store.closeDetail();await store.sync();await flush();
+    assert.notEqual(row().revision,revision);
+    await open();
+    assert.equal(store.state.detail.thread.revision,row().revision);
+    untouched("at a new revision");
+
+    await go("sent");
+    await open();
+    untouched("from Sent");
+    await go("inbox");
+    assert.equal(row().unread,false);
+    await open();
+    untouched("back in the Inbox");
+    assert.equal(total(),before,"the service's Inbox number stands");
+
+    store.closeDetail();
+    r.clock.t+=60_000;r.fx.deliver("t08",{subject:"Re: Contract draft",text:"A new reply"});
+    await store.sync();await flush();
+    assert.equal(row().unread,true);
+    await open();
+    assert.equal(r.calls("mailActions"),1,"a new unread Inbox message is marked");
+    store.closeDetail();await open();
+    assert.equal(r.calls("mailActions"),1,"once");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// #2966: the provider's Drafts list names a reply draft under its conversation's id, and its own draft ids carry a colon.
+const replyDraft="s:1234567890123456789",ownDraft="s:-1234567890123456789";
+const providerDrafts=r=>{
+  const t=r.fx.thread("t08");t.messages[0].labelIds=["INBOX","UNREAD"];t.unread=true;
+  r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text:"A reply in progress"});
+  r.fx.providerDraft(ownDraft,"t-own",{subject:"Own note",text:"A new message"});
+};
+const draftIds=async mail=>(await mail.threads({folder:"drafts",limit:50})).items.map(x=>x.draftId).sort();
+const mailbox=async(r,sync)=>{
+  const durable=r.open();
+  if(sync)await settleSync(r,durable);
+  const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+  const go=async id=>{await store.setPlace({kind:"folder",id});await flush();};
+  return {durable,store,flush,go};
+};
+for(const sync of [true,false])test(`drafts: the provider's Drafts list leaves the conversation as it was, and its drafts open by their own ids, after a restart too (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const inbox=async mail=>{const x=(await mail.threads({folder:"inbox",limit:50})).items.find(x=>x.threadId==="t08");return x&&[x.count,x.unread,x.draftId,x.subject];};
+    let mail=durable.adapterFor("acct-a");
+    const conversation=await inbox(mail);
+    assert.deepEqual(conversation.slice(0,3),[3,true,undefined]);
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+    assert.deepEqual(await inbox(mail),conversation);
+    assert.equal((await mail.getDraft(ownDraft)).subject,"Own note");
+    await durable.release();
+    durable=r.open();mail=durable.adapterFor("acct-a");
+    assert.deepEqual(await inbox(mail),conversation,"after a restart");
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`drafts: discards made in the provider app leave the Drafts page and the conversation, down to a confirmed empty list (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const {durable,store,flush,go}=await mailbox(r,sync);
+    const listed=()=>store.state.items.map(x=>x.draftId).sort();
+    const discard=async id=>{r.fx.providerDiscard(id);r.clock.t+=60_000;await store.sync();await flush();};
+    const conversation=()=>{const x=store.state.items.find(x=>x.threadId==="t08");return [x.count,x.unread,x.labelIds.includes("DRAFT"),x.draftId];};
+    await store.init();await flush();
+    await go("drafts");
+    assert.deepEqual(listed(),[ownDraft,replyDraft]);
+    await discard(ownDraft);
+    assert.deepEqual(listed(),[replyDraft]);
+    await go("inbox");
+    assert.deepEqual(conversation(),[3,true,true,undefined],"the conversation still holds its draft");
+    await go("drafts");
+    await discard(replyDraft);
+    assert.deepEqual([listed(),store.state.list,store.state.listError,store.state.stale],[[],"idle","",false]);
+    await go("inbox");
+    assert.deepEqual(conversation(),[2,true,false,undefined],"no draft left, and still unread");
+    assert.ok(!(await durable.adapterFor("acct-a").detail("t08")).messages.some(m=>m.labelIds.includes("DRAFT")));
+    await durable.release();
+    const again=r.open();
+    assert.deepEqual(await draftIds(again.adapterFor("acct-a")),[],"after a restart");
+    await again.release();
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`drafts: a discard the change feed never reported is gone once the saved list is a few minutes old, and offline the saved list is marked saved (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const durable=r.open();
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    assert.deepEqual(await draftIds(mail),[ownDraft,replyDraft]);
+    r.fx.providerDiscard(ownDraft);r.fx.state.log.pop();
+    r.clock.t+=4*60_000;
+    assert.deepEqual(await draftIds(mail),[replyDraft]);
+    r.fx.controls.offline=true;r.clock.t+=4*60_000;
+    const saved=await mail.threads({folder:"drafts",limit:50});
+    assert.deepEqual([saved.items.map(x=>x.draftId),saved.stale],[[replyDraft],true]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// The Resume pointers the page keeps, as the saved copy sees them.
+const pointers=()=>{const held=new Map();return {held:()=>[...held].map(([draftId,threadId])=>({draftId,threadId})),drop:(_,id)=>{held.delete(id);},park:(id,threadId)=>held.set(id,threadId),ids:()=>[...held.keys()].sort()};};
+const keptReply="s:2234567890123456789",laggingDraft="s:3234567890123456789";
+for(const sync of [true,false])for(const how of ["change feed","Drafts list"])test(`drafts: a reply discarded elsewhere and found by the ${how} is gone offline with its Resume pointer, and nothing else is retired (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Another reply"});
+    // Gmail has this one, though no list shows it yet.
+    r.fx.providerDraft(laggingDraft,"t-lag",{subject:"Just written",text:"Not listed yet"});r.fx.state.threads.delete("t-lag");
+    const park=pointers();park.park(replyDraft,"t08");park.park(keptReply,"t08");park.park(laggingDraft,"t-lag");
+    const durable=r.open({pointers:park});
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    await mail.threads({folder:"drafts",limit:50});
+    await mail.detail("t08");
+    for(const id of [replyDraft,keptReply,ownDraft])await mail.getDraft(id);
+    const seen=r.calls("mailChanges")+r.calls("mailSyncChanges");
+    r.fx.providerDiscard(replyDraft);r.fx.providerDiscard(ownDraft);
+    if(how==="change feed"){r.clock.t+=60_000;await durable.step("acct-a");assert.ok(r.calls("mailChanges")+r.calls("mailSyncChanges")>seen);}
+    else{r.fx.state.log.splice(-2);r.clock.t+=4*60_000;assert.deepEqual(await draftIds(mail),[keptReply]);}
+    assert.deepEqual(park.ids(),[keptReply,laggingDraft]);
+    r.fx.controls.offline=true;
+    await assert.rejects(mail.getDraft(replyDraft));
+    if(how==="Drafts list")await assert.rejects(mail.getDraft(ownDraft));
+    assert.equal((await mail.getDraft(keptReply)).draftId,keptReply,"what is still in Gmail opens offline");
+    await durable.release();
+    const again=r.open({pointers:park});
+    await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,"after a restart too");
+    await again.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a search over Drafts keeps every page, though its rows are conversations",async()=>{
+  const r=await rig({sync:true});
+  try{
+    for(let i=0;i<32;i++){r.clock.t+=60_000;const t=r.fx.deliver("s"+String(i).padStart(2,"0"),{subject:"Quarterly synthetic",text:"body"});t.labelIds.add("DRAFT");}
+    const durable=r.open();
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const q={folder:"drafts",q:"Quarterly",limit:30};
+    const first=await mail.threads(q),rest=await mail.threads({...q,cursor:first.nextCursor});
+    assert.deepEqual([first.items.length,rest.items.length,rest.nextCursor],[30,2,null]);
+    assert.equal(new Set([...first.items,...rest.items].map(x=>x.threadId)).size,32);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: two replies on one conversation with only the discarded one saved here still lose it offline",async()=>{
+  for(const sync of [true,false]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Another reply"});
+      const park=pointers();park.park(replyDraft,"t08");
+      const durable=r.open({pointers:park});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.detail("t08");
+      await mail.getDraft(replyDraft);
+      r.fx.providerDiscard(replyDraft);
+      r.clock.t+=60_000;await durable.step("acct-a");
+      assert.deepEqual(park.ids(),[],sync?"mirror":"direct");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open({pointers:park});
+      await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,sync?"mirror":"direct");
+      await again.release();
+    }finally{await r.done();}
+  }
+});
+
+test("drafts: a read that answers after the draft was confirmed gone restores nothing",async()=>{
+  for(const sync of [true,false]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      const park=pointers();park.park(replyDraft,"t08");
+      let release,held=false,armed=false;
+      const slow=new Promise(done=>{release=done;});
+      const durable=r.open({pointers:park,late:async op=>{if(armed&&op==="mailDraftGet"&&!held){held=true;await slow;}}});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.detail("t08");
+      armed=true;
+      const reading=mail.getDraft(replyDraft);
+      reading.catch(()=>{});
+      for(let i=0;i<50&&!held;i++)await wait();
+      assert.ok(held);
+      r.fx.providerDiscard(replyDraft);
+      r.clock.t+=60_000;await durable.step("acct-a");
+      release();
+      await assert.rejects(reading,e=>e.code==="not-found",sync?"mirror":"direct");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open({pointers:park});
+      await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft),undefined,"after a restart");
+      await again.release();
+    }finally{await r.done();}
+  }
+});
+
+for(const sync of [true,false])test(`drafts: a confirmation that fails once is asked again after the change position moved on and a restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    const park=pointers();park.park(replyDraft,"t08");
+    let fail=false;
+    const answer=op=>{if(fail&&op==="mailDraftGet"){fail=false;return {status:503,body:{error:"unavailable"}};}};
+    let durable=r.open({pointers:park,answer});
+    if(sync)await settleSync(r,durable);
+    await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50});
+    await durable.adapterFor("acct-a").getDraft(replyDraft);
+    r.fx.providerDiscard(replyDraft);
+    fail=true;
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.equal(fail,false,"the confirmation was asked and failed");
+    assert.deepEqual(park.ids(),[replyDraft],"an outage retires nothing");
+    r.fx.controls.offline=true;
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.equal((await durable.adapterFor("acct-a").getDraft(replyDraft)).draftId,replyDraft,"not yet confirmed, so it still opens");
+    await durable.release();
+    r.fx.controls.offline=false;
+    durable=r.open({pointers:park,answer});
+    r.clock.t+=60_000;await durable.step("acct-a");
+    assert.deepEqual(park.ids(),[],"confirmed by the next sync, though nothing changed since");
+    const asked=r.calls("mailDraftGet");
+    for(let i=0;i<3;i++){r.clock.t+=60_000;await durable.step("acct-a");}
+    assert.equal(r.calls("mailDraftGet"),asked,"and not asked again");
+    await durable.release();
+    r.fx.controls.offline=true;
+    const again=r.open({pointers:park});
+    await assert.rejects(again.adapterFor("acct-a").getDraft(replyDraft));
+    await again.release();
+  }finally{await r.done();}
+});
+
+for(const sync of [true,false])test(`drafts: a slow background retry or editor read never overwrites a newer save, on disk or for the editor (${sync?"mirror":"direct"})`,async()=>{
+  for(const reader of ["background retry","editor read"]){
+    const r=await rig({sync});
+    try{
+      providerDrafts(r);
+      r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Other reply"});
+      let fail=false,armed=false,held=false,release;
+      const gate=new Promise(done=>{release=done;});
+      const durable=r.open({
+        answer:op=>{if(fail&&op==="mailDraftGet"){fail=false;return {status:503,body:{error:"unavailable"}};}},
+        late:async op=>{if(armed&&op==="mailDraftGet"){armed=false;held=true;await gate;}}});
+      if(sync)await settleSync(r,durable);
+      const mail=durable.adapterFor("acct-a");
+      await mail.threads({folder:"inbox",limit:50});
+      await mail.getDraft(replyDraft);await mail.getDraft(keptReply);
+      let reading;
+      if(reader==="background retry"){
+        // Saved again elsewhere, and the first check of it fails: the next sync asks again, slowly.
+        r.fx.providerDiscard(replyDraft);r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text:"Saved elsewhere"});
+        fail=true;r.clock.t+=60_000;await durable.step("acct-a");
+        assert.equal(fail,false,"the check failed once");
+        armed=true;r.clock.t+=60_000;reading=durable.step("acct-a");
+      }else{armed=true;reading=mail.getDraft(replyDraft);}
+      for(let i=0;i<50&&!held;i++)await wait();
+      assert.ok(held,reader);
+      const d=r.fx.state.drafts.get(replyDraft);
+      await mail.patchDraft(replyDraft,"d"+d.revision,{text:"Newer words"},"00000000-0000-4000-8000-0000000000aa");
+      release();
+      const got=await reading;
+      if(reader==="editor read")assert.equal(got.text,"Newer words","the editor gets the saved text");
+      await durable.release();
+      r.fx.controls.offline=true;
+      const again=r.open().adapterFor("acct-a");
+      assert.equal((await again.getDraft(replyDraft)).text,"Newer words",reader+" offline after a restart");
+      assert.equal((await again.getDraft(keptReply)).text,"Other reply","the other reply is untouched");
+    }finally{await r.done();}
+  }
+});
+
+for(const sync of [true,false])test(`drafts: an older read never overwrites what a later successful read brought, in either arrival order, and offline shows the newer text (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    providerDrafts(r);
+    r.fx.providerDraft(keptReply,"t08",{subject:"Re: Contract draft",text:"Other reply"});
+    let holding=0,fail=false,down=false;
+    const gates=[];
+    const durable=r.open({
+      answer:op=>{if(op!=="mailDraftGet")return;if(fail){fail=false;return {status:503,body:{error:"unavailable"}};}if(down){down=false;return {status:404,body:{error:"missing"}};}},
+      late:async op=>{if(holding&&op==="mailDraftGet"){holding--;await new Promise(done=>gates.push(done));}}});
+    if(sync)await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    await mail.threads({folder:"inbox",limit:50});
+    await mail.getDraft(replyDraft);await mail.getDraft(keptReply);
+    // Saved again in another app: what Gmail holds from now on.
+    const resave=text=>{r.fx.providerDiscard(replyDraft);r.fx.providerDraft(replyDraft,"t08",{subject:"Re: Contract draft",text});};
+    const held=async start=>{const n=gates.length;holding=1;const promise=start();for(let i=0;i<50&&gates.length===n;i++)await wait();assert.equal(gates.length,n+1,"held");return {promise,release:gates[n]};};
+    // What a restart would find with Gmail out of reach: a second copy over the same files.
+    const offlineText=async()=>{await (await durable.peek("acct-a")).flush();r.fx.controls.offline=true;const other=r.open();const got=await other.adapterFor("acct-a").getDraft(replyDraft);await other.release();r.fx.controls.offline=false;return got.text;};
+    const step=()=>{r.clock.t+=60_000;return durable.step("acct-a");};
+
+    // A slow background retry, then the editor opens a newer outside edit.
+    resave("Saved elsewhere");fail=true;await step();
+    const retry=await held(step);
+    resave("Newer words");
+    assert.equal((await mail.getDraft(replyDraft)).text,"Newer words");
+    retry.release();await retry.promise;
+    assert.equal(await offlineText(),"Newer words","after the slow retry");
+
+    // Two editor reads, the older answering last: its caller gets the newer text too.
+    resave("Third");const older=await held(()=>mail.getDraft(replyDraft));
+    resave("Fourth");
+    assert.equal((await mail.getDraft(replyDraft)).text,"Fourth");
+    older.release();
+    assert.equal((await older.promise).text,"Fourth");
+    assert.equal(await offlineText(),"Fourth","the older editor read answered last");
+
+    // Both held, answering in request order: the later request still wins.
+    resave("Fifth");const first=await held(()=>mail.getDraft(replyDraft));
+    resave("Sixth");const second=await held(()=>mail.getDraft(replyDraft));
+    first.release();await first.promise;second.release();
+    assert.equal((await second.promise).text,"Sixth");
+    assert.equal(await offlineText(),"Sixth","the slower later request wins");
+
+    // A later read that fails replaces nothing: the earlier success is still kept.
+    resave("Seventh");const slow=await held(()=>mail.getDraft(replyDraft));
+    fail=true;
+    assert.equal((await mail.getDraft(replyDraft)).text,"Sixth","an outage answers from the copy");
+    slow.release();
+    assert.equal((await slow.promise).text,"Seventh");
+    assert.equal(await offlineText(),"Seventh","a failure is not a newer answer");
+
+    // A late "missing" from an older request does not undo a newer success.
+    down=true;const stale=await held(()=>mail.getDraft(replyDraft));
+    assert.equal((await mail.getDraft(replyDraft)).text,"Seventh");
+    stale.release();
+    assert.equal((await stale.promise).text,"Seventh");
+    assert.equal(await offlineText(),"Seventh");
+    assert.equal((await mail.getDraft(keptReply)).text,"Other reply","the other reply is untouched");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a 404 that does not say the draft is missing retires nothing",async()=>{
+  const r=await rig({sync:false});
+  try{
+    providerDrafts(r);
+    const park=pointers();park.park(replyDraft,"t08");
+    let lost=false;
+    const durable=r.open({pointers:park,answer:op=>lost&&op==="mailDraftGet"?{status:404,body:{error:"not_found"}}:undefined});
+    const mail=durable.adapterFor("acct-a");
+    await mail.getDraft(replyDraft);
+    lost=true;
+    await assert.rejects(mail.getDraft(replyDraft),e=>e.code==="not-found");
+    await mail.detail("t08");
+    assert.deepEqual(park.ids(),[replyDraft]);
+    lost=false;r.fx.controls.offline=true;
+    assert.equal((await mail.getDraft(replyDraft)).draftId,replyDraft,"the saved copy still opens");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// 32 provider drafts, the mirrored Drafts list on screen with its first page, and one of the rest saved again behind it.
+async function pagedDrafts(r,options){
+  for(let i=0;i<32;i++){r.clock.t+=60_000;r.fx.providerDraft("s:"+(100+i),"d"+String(i).padStart(2,"0"),{subject:"Draft "+i,text:"text"});}
+  const durable=r.open(options);
+  await settleSync(r,durable);
+  const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+  const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+  await store.init();await flush();
+  await store.setPlace({kind:"folder",id:"drafts"});await flush();
+  assert.equal(store.state.items.length,30);
+  const resave=()=>{r.clock.t+=60_000;r.fx.providerDiscard("s:100");r.fx.providerDraft("s:100","d00",{subject:"Saved again",text:"newer"});};
+  return {durable,store,flush,resave};
+}
+
+test("drafts: Load More after a draft was saved again reads the list once from page one and keeps every draft once",async()=>{
+  const r=await rig({sync:true});
+  try{
+    const {durable,store,flush,resave}=await pagedDrafts(r);
+    resave();
+    const before=r.calls("mailSyncThreads");
+    await store.more();await flush();
+    const ids=store.state.items.map(x=>x.draftId);
+    assert.deepEqual([ids.length,new Set(ids).size,ids[0],store.state.items[0].subject],[32,32,"s:100","Saved again"]);
+    assert.deepEqual([store.state.list,store.state.listError,store.state.nextCursor],["idle","",null]);
+    assert.equal(r.calls("mailSyncThreads")-before,3,"the refused page, page one and page two");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a list that keeps changing is read again only once, and the rows on screen stay",async()=>{
+  const r=await rig({sync:true});
+  try{
+    let refuse=false;
+    const {durable,store,flush,resave}=await pagedDrafts(r,{answer:(op,input)=>refuse&&op==="mailSyncThreads"&&input.cursor?{status:409,body:{error:"stale_cursor"}}:undefined});
+    const shown=store.state.items.map(x=>x.draftId);
+    resave();refuse=true;
+    const before=r.calls("mailSyncThreads");
+    await store.more();await flush();
+    assert.deepEqual(store.state.items.map(x=>x.draftId),shown);
+    assert.equal(store.state.list,"error");
+    assert.match(store.state.listError,/changed while it was loading/);
+    assert.equal(r.calls("mailSyncThreads")-before,1,"only page one: the answers that refuse never reach the fixture");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: a list left while it is read again is not overwritten by it",async()=>{
+  const r=await rig({sync:true});
+  try{
+    let release,asked=-1;
+    const slow=new Promise(done=>{release=done;});
+    // The refused page goes through; the reread of page one waits.
+    const {durable,store,flush,resave}=await pagedDrafts(r,{hold:async op=>{if(asked>=0&&op==="mailSyncThreads"&&++asked===2)await slow;}});
+    resave();asked=0;
+    const more=store.more();
+    for(let i=0;i<50&&asked<2;i++)await wait();
+    assert.equal(asked,2);
+    await store.setPlace({kind:"folder",id:"inbox"});await flush();
+    release();await more;await flush();
+    assert.ok(store.state.items.every(x=>!x.draftId),"the Inbox is on screen");
+    assert.equal(store.state.list,"idle");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("drafts: two drafts answering one conversation on different pages are both kept and listed",async()=>{
+  const r=await rig({sync:false});
+  try{
+    const row=(draftId,threadId)=>({threadId,messageId:"m-"+draftId.slice(2),revision:"r1",subject:draftId,from:{email:"owner@example.test"},at:"2026-02-01T10:00:00.000Z",labelIds:["DRAFT"],unread:false,starred:false,important:false,snippet:"",hasAttachments:false,count:1,draftId});
+    const pages=[[...Array.from({length:29},(_,i)=>row("r-"+String(i).padStart(2,"0"),"f"+String(i).padStart(2,"0"))),row(replyDraft,"t08")],[row(keptReply,"t08")]];
+    const durable=r.open({answer:(op,input)=>op==="mailThreads"&&input.folder==="drafts"?{status:200,body:{items:pages[input.cursor?1:0],nextCursor:input.cursor?null:"c1",syncCursor:null,stale:false,fetchedAt:"2026-03-01T10:00:00Z"}}:undefined});
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<40;i++)await new Promise(done=>setTimeout(done,2));};
+    await store.init();await flush();
+    await store.setPlace({kind:"folder",id:"drafts"});await flush();
+    assert.equal(store.state.items.length,30);
+    await store.more();await flush();
+    assert.deepEqual(store.state.items.slice(29).map(x=>x.draftId),[replyDraft,keptReply]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// The release before this kept one row per conversation with no status per folder, so its unread was whatever list came last.
+for(const sync of [true,false])test(`update: a row the previous release saved from the Sent list is rebuilt, so the Inbox stays unread after update, refresh and restart (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    for(const t of r.fx.state.threads.values()){for(const m of t.messages)m.labelIds=m.labelIds.filter(l=>l!=="UNREAD");t.unread=false;}
+    const t=r.fx.thread("t08");t.messages[0].labelIds=["INBOX","UNREAD"];t.messages[1].labelIds=["SENT"];t.labelIds.add("SENT");t.unread=true;
+    let durable=r.open();
+    if(sync)await settleSync(r,durable);
+    await durable.adapterFor("acct-a").threads({folder:"inbox",limit:50});
+    await durable.adapterFor("acct-a").labels();
+    await durable.release();
+
+    const store=mailboxStore(r.dir,crypto,()=>r.state.session),{lease}=await store.begin();
+    let saved=0;
+    for(const {name} of await store.list(lease,"acct-a","")){
+      if(name!=="meta"&&!name.startsWith("t."))continue;
+      const data=JSON.parse(new TextDecoder().decode(await store.read(lease,"acct-a",name)));
+      if(name==="meta")data.v=1;
+      else for(const [id,row] of Object.entries(data)){
+        delete row.f;delete row.m;
+        if(id==="t08"){row.t={...row.t,unread:false,labelIds:row.t.labelIds.filter(l=>l!=="UNREAD")};saved++;}
+      }
+      await store.write(lease,"acct-a",name,new TextEncoder().encode(JSON.stringify(data)));
+    }
+    assert.equal(saved,1);
+
+    const check=async(mail,when)=>{
+      const row=async(folder,q)=>(await mail.threads({folder,limit:50,...(q?{q}:{})})).items.find(x=>x.threadId==="t08");
+      assert.equal((await row("inbox"))?.unread,true,"Inbox "+when);
+      assert.equal((await row("sent"))?.unread,false,"Sent "+when);
+      assert.equal((await row("inbox"))?.unread,true,"Inbox after Sent "+when);
+      assert.equal((await row("inbox","is:unread"))?.unread,true,"under Unread "+when);
+      assert.equal((await mail.labels()).find(l=>l.id==="INBOX").unread,1,when);
+    };
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after the update");
+    if(sync)await settleSync(r,durable);
+    await check(durable.adapterFor("acct-a"),"after the background copy");
+    await durable.release();
+    durable=r.open();
+    await check(durable.adapterFor("acct-a"),"after a restart");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("counts: the saved numbers are read again after every change made or heard of; an earlier slow read is never kept and callers share one read",async()=>{
+  const r=await rig();
+  try{
+    let gate=null,broken=false;
+    const durable=r.open({hold:op=>{if(broken&&op==="mailLabels")throw new TypeError("offline");},late:op=>op==="mailLabels"?gate:undefined});
+    await settleSync(r,durable);
+    const mail=durable.adapterFor("acct-a");
+    const inbox=list=>list.find(l=>l.id==="INBOX").unread;
+    const asked=()=>r.calls("mailLabels");
+    const [first,second]=await Promise.all([mail.labels(),mail.labels()]);
+    assert.equal(asked(),1,"one shared read");
+    assert.equal(r.calls("mailSyncLabels"),0,"Gmail's own counts, not the saved mirror's");
+    assert.equal(inbox(second),inbox(first));
+    await mail.labels();
+    assert.equal(asked(),1,"a fresh copy is used");
+    let count=inbox(first);
+    const act=async(action,id,change)=>{
+      const thread=r.fx.thread(id),before=asked();
+      const [done]=await mail.act([{threadId:id,expectedRevision:"t"+thread.revision}],action);
+      assert.equal(done.status,"applied",action);
+      const now=await mail.labels();
+      assert.equal(asked(),before+1,action+" reads again");
+      assert.equal(inbox(now),count+=change,action);
+    };
+    await act("read","t01",-1);
+    await act("archive","t03",-1);
+    await act("trash","t05",-1);
+    await act("restore","t05",1);
+    await act("inbox","t03",1);
+    await act("spam","t09",0);
+
+    // Heard of through the change feed.
+    const {syncCursor}=await mail.threads({folder:"inbox",limit:10});
+    r.clock.t+=60_000;r.fx.deliver("n0001",{subject:"Synthetic arrival",text:"body"});
+    await mail.changes(syncCursor);
+    assert.equal(inbox(await mail.labels()),count+=1,"sync");
+
+    // A read that was answered before a later change is not kept.
+    let release;gate=new Promise(res=>{release=res;});
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"read");
+    const pending=asked();
+    const slow=mail.labels();
+    while(asked()===pending)await wait();
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"unread");
+    gate=null;release();
+    await slow;
+    const before=asked();
+    assert.equal(inbox(await mail.labels()),count,"the later change is counted");
+    assert.equal(asked(),before+1);
+
+    // After a change, a failed read says unknown rather than an old number.
+    broken=true;
+    await mail.act([{threadId:"n0001",expectedRevision:"t"+r.fx.thread("n0001").revision}],"read");
+    const unknown=await mail.labels();
+    assert.equal(inbox(unknown),null);
+    assert.ok(unknown.some(l=>l.id==="INBOX"),"the names stay");
+    await durable.release();
+  }finally{await r.done();}
+});
+
+test("counts: after a restart the saved number is shown first and replaced when Gmail answers",async()=>{
+  const r=await rig();
+  try{
+    let durable=r.open();
+    await settleSync(r,durable);
+    const kept=(await durable.adapterFor("acct-a").labels()).find(l=>l.id==="INBOX").unread;
+    await durable.release();
+    r.clock.t+=60_000;r.fx.deliver("n0001",{subject:"Synthetic arrival",text:"body"});
+    durable=r.open();
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),settleMs:0,now:()=>r.clock.t});
+    const seen=[];store.subscribe(()=>{const n=store.state.labels.find(l=>l.id==="INBOX")?.unread;if(n!==undefined&&n!==seen.at(-1))seen.push(n);});
+    await store.init();
+    for(let i=0;i<50&&seen.at(-1)!==kept+1;i++)await new Promise(done=>setTimeout(done,5));
+    assert.deepEqual(seen,[kept,kept+1]);
+    await durable.release();
+  }finally{await r.done();}
+});
+
+// The number is Gmail's unread Inbox messages: never conversations, never the rows that happen to be loaded.
+for(const sync of [true,false])test(`counts: 13 unread messages in five conversations on two pages stay Gmail's number through open, Archive, Trash, Undo, late and failed reads (${sync?"mirror":"direct"})`,async()=>{
+  const r=await rig({sync});
+  try{
+    r.fx.controls.revisionOnApplied=true;
+    for(const t of r.fx.state.threads.values()){for(const m of t.messages)m.labelIds=m.labelIds.filter(l=>l!=="UNREAD");t.unread=false;}
+    for(const [id,n] of [["u1",5],["u2",4],["u3",3],["u4",2],["u5",2]])for(let i=0;i<n;i++){r.clock.t+=60_000;r.fx.deliver(id,{subject:"Synthetic "+id,text:"body "+i});}
+    // Mixed labels: an archived sibling, a starred read one, a binned sibling and unread spam are not Inbox unread messages.
+    r.fx.thread("u1").messages[0].labelIds=["UNREAD"];
+    const u2=r.fx.thread("u2");u2.starred=true;u2.labelIds.add("STARRED");u2.messages[0].labelIds=["INBOX","STARRED"];
+    r.fx.thread("u5").messages[0].labelIds=["TRASH","UNREAD"];
+    const spam=r.fx.thread("t23");spam.messages[0].labelIds.push("UNREAD");spam.unread=true;
+    const truth=()=>[...r.fx.state.threads.values()].flatMap(t=>t.messages).filter(m=>["UNREAD","INBOX"].every(l=>m.labelIds.includes(l))&&!m.labelIds.includes("TRASH")&&!m.labelIds.includes("SPAM")).length;
+    assert.equal(truth(),13);
+
+    let gate=null,broken=false;
+    const durable=r.open({hold:op=>{if(broken&&op==="mailLabels")throw new TypeError("offline");},late:op=>op==="mailLabels"?gate:undefined});
+    if(sync)await settleSync(r,durable);
+    const store=createMailStore({adapterFor:id=>durable.adapterFor(id),pageSize:3,settleMs:0,cache:createMailCache(()=>r.clock.t),now:()=>r.clock.t});
+    const flush=async()=>{for(let i=0;i<60;i++)await new Promise(done=>setTimeout(done,2));};
+    const count=()=>store.state.labels.find(l=>l.id==="INBOX")?.unread;
+    await store.init();await flush();
+    assert.equal(count(),13);
+    await store.setUnreadOnly(true);await flush();
+    assert.equal(visibleItems(store.state).length,3,"one page");
+    assert.equal(count(),13,"not the loaded rows");
+    await store.more();await flush();
+    assert.deepEqual(visibleItems(store.state).map(t=>t.threadId),["u5","u4","u3","u2","u1"]);
+    assert.equal(count(),13,"not the conversations");
+    const starred=(await durable.adapterFor("acct-a").threads({folder:"starred",limit:30})).items.find(t=>t.threadId==="u2");
+    assert.equal(starred.unread,false,"only its read message is starred");
+    await store.setUnreadOnly(false);await store.more();await flush();
+
+    const step=async(what,expected)=>{await flush();assert.equal(truth(),expected,what+" (service)");assert.equal(count(),expected,what);};
+    await store.open("u1",undefined,{markRead:true});await step("open",9);
+    await store.act("archive",["u2"]);await step("Archive",6);
+    const trashed=await store.act("trash",["u3"]);await step("Trash",3);
+    await store.undo(trashed.undo);await step("Undo",6);
+
+    // An answer asked before a later change never lands after it.
+    let release;gate=new Promise(res=>{release=res;});
+    await store.act("read",["u4"]);await flush();
+    await store.act("read",["u5"]);
+    const seen=[];const stop=store.subscribe(()=>seen.push(count()));
+    gate=null;release();
+    await step("after a late answer",3);
+    assert.ok(!seen.includes(4),"the number from before the last change never shows: "+seen);
+    stop();
+
+    r.clock.t+=60_000;r.fx.deliver("n1",{subject:"Synthetic arrival",text:"body"});
+    await store.sync();await step("a new arrival",4);
+
+    broken=true;
+    await store.act("read",["n1"]);await flush();
+    assert.equal(count(),null,"unknown, never an old or a guessed number");
+    broken=false;r.clock.t+=60_000;
+    await store.sync();await step("read again on the next sync",3);
+    await store.more();await store.act("read",["u3"]);await step("zero",0);
+    await durable.release();
   }finally{await r.done();}
 });
