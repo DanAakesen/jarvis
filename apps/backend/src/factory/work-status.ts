@@ -4,6 +4,9 @@ import type { WorkStatus, WorkStatusInput } from '@jarvis/contracts';
 import type { GitHubIssue } from '../github/issues.js';
 import { createGitHubActionsRunClient, type GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { resolveRollout } from './rollout.js';
+import { approvedWork, linkedPullLimit } from './approved-work.js';
+import { serverProvesDelivery } from './overview.js';
+import { documentationOnly } from './test-handoff.js';
 import type { DeployNeed } from './deploy-need.js';
 import type { TaskRecord } from './task-store.js';
 import { activelyWorked, awaitsDanDecision, awaitsDanTest, blockedReason, parkedReason, testVerdictOf, type WorkPullRequest } from './board.js';
@@ -27,10 +30,13 @@ export const workStatusSchema = {
   additionalProperties: false,
 };
 
+/** Reads whose `waiting` only means that no agent is executing. */
+const idleWork = new WeakSet<WorkStatus>();
+
 export async function getWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   signal: AbortSignal = AbortSignal.timeout(60_000)): Promise<WorkStatus> {
   const status = await readWorkStatus(app, input, signal);
-  app.systemHealthDiagnostics.recordWork(status);
+  app.systemHealthDiagnostics.recordWork(status, idleWork.has(status));
   return status;
 }
 
@@ -149,6 +155,10 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   if (matched.some((task) => !task.issueNumber)) {
     warnings.push('Unlinked legacy tasks are advisory matches, not issue links.');
   }
+  // A task can stay `Running` after its turn finished or its session ended; it is not told as work.
+  for (const task of matched.slice(0, 100)) {
+    if (task.state === 'Running' && !activelyWorked(task)) warnings.push(`No agent is executing Factory task ${task.id}.`);
+  }
   if (selectedTask && !selectedTask.issueNumber) {
     const peers = matched.filter((task) => task.id !== selectedTask.id && task.issueNumber);
     if (peers.length > 20) warn('Legacy peer evidence limit reached.');
@@ -202,14 +212,15 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
     const linked = await read(async () => app.factoryBoardReader.issuePullRequests!(project.repo,
       await repositoryToken(), issueNumber!), 'Historical pull request links unavailable.');
     complete = linked !== null;
-    for (const number of linked ?? confirmed?.mergedPulls(project.repo)
-      .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []) prNumbers.add(number);
+    for (const number of [...linked ?? confirmed?.mergedPulls(project.repo)
+      .filter((pull) => pull.linkedIssues.includes(issueNumber!)).map((pull) => pull.number) ?? []]
+      .sort((left, right) => right - left)) prNumbers.add(number);
   }
   const pulls: WorkPullRequest[] = [];
   const answered: WorkPullRequest[] = [];
-  complete &&= prNumbers.size <= 20;
-  if (prNumbers.size > 20) warn('Pull request result limit reached.');
-  for (const number of [...prNumbers].slice(0, 20)) {
+  complete &&= prNumbers.size <= linkedPullLimit;
+  if (prNumbers.size > linkedPullLimit) warn('Pull request result limit reached.');
+  for (const number of [...prNumbers].slice(0, linkedPullLimit)) {
     const live = await read(async () => app.factoryBoardReader.readPullRequest!(project.repo,
       await repositoryToken(), number), 'Pull request or checks unavailable.');
     complete &&= live !== null;
@@ -224,6 +235,36 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   // Recorded together, so the overview never sees a new merge without knowing whether this reading missed one.
   for (const pull of answered) confirmed?.recordPull(project.repo, pull);
   if (issueNumber) confirmed?.recordReading(project.repo, issueNumber, issue !== null && complete, Date.now());
+  // Dan's answer to a test, until it is replaced. The saved verdict outlasts the label, which goes once the issue is closed.
+  const testing = issue !== null && awaitsDanTest(issue);
+  const answer = issue && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
+    .then((saved) => saved.get(issueNumber!)?.verdict ?? null).catch(() => null) ?? null : null;
+  // A failed one only concerns an issue that is still open.
+  const testAnswer = answer === 'approved' || issue?.state === 'open' ? answer : null;
+  const approved = testAnswer === 'approved';
+  // Why GitHub closed an approved issue tells completed work from dropped work.
+  const closure = approved && issue?.state === 'closed' && app.factoryBoardReader.readIssue
+    ? await read(async () => app.factoryBoardReader.readIssue!(project.repo, await repositoryToken(), issueNumber!),
+      'Issue close reason unavailable.')
+    : null;
+  // A task matched only by its title or code is listed, but its pull request is not this issue's work.
+  const issueLinked = (pull: WorkPullRequest) => pull.linkedIssues.includes(issueNumber ?? 0) ||
+    matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
+      records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id)));
+  // The same rule as the overview: an approval is judged by one delivery and by code still outside the default branch.
+  const work = approved && app.factoryBoardReader.readPullFiles ? await approvedWork({
+    pulls: answered.filter((pull) => issueLinked(pull) || pull.refsIssues?.includes(issueNumber!)),
+    closedAt: issue!.state === 'closed' ? Date.parse(closure?.closedAt ?? '') : null,
+    defaultBranch: project.default_branch,
+    closes: issueLinked,
+    changesCode: async (pull) => {
+      const files = await read(async () => ({
+        paths: await app.factoryBoardReader.readPullFiles!(project.repo, await repositoryToken(), pull.number),
+      }), 'Pull request files unavailable.');
+      return files && (files.paths === null || !documentationOnly(files.paths));
+    },
+  }) : null;
+  for (const pull of [work?.delivery, work?.outside]) if (pull && !pulls.includes(pull)) pulls.push(pull);
   result.pullRequests = pulls.map((pull) => ({
     number: pull.number, url: pull.url, state: pull.state, draft: pull.draft,
     merged: pull.state === 'merged',
@@ -236,19 +277,19 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
       ...(pull.rulesVerified !== undefined ? { rulesVerified: pull.rulesVerified } : {}) } : {}),
   }));
   const merged = pulls.filter((pull) => pull.state === 'merged');
-  const deliveryMerged = merged.filter((pull) => pull.linkedIssues.includes(issueNumber ?? 0) ||
-    matched.some((task) => task.issueNumber === issueNumber && (task.pullRequest?.number === pull.number ||
-      records?.pullRequests.some((record) => record.number === pull.number && record.taskId === task.id))));
+  // For an approval only the selected delivery is judged; other merges are history.
+  const judged = work ? merged.filter((pull) => pull === work.delivery) : merged;
+  const deliveryMerged = work ? judged : merged.filter(issueLinked);
   // A merge into another branch is not delivery, and stops counting once a later default-branch merge covers the issue.
   const elsewhere = (pull: WorkPullRequest) => pull.baseBranch !== undefined && pull.baseBranch !== project.default_branch;
   const superseded = (pull: WorkPullRequest) => elsewhere(pull) && deliveryMerged.some((other) =>
     other.baseBranch === project.default_branch && Date.parse(other.mergedAt ?? '') >= Date.parse(pull.mergedAt ?? ''));
-  const counted = merged.filter((pull) => !superseded(pull));
+  const counted = judged.filter((pull) => !superseded(pull));
   const now = Date.now();
-  for (const sha of [...new Set(merged.flatMap((pull) => pull.mergeSha ? [pull.mergeSha] : []))]) {
+  for (const sha of [...new Set(judged.flatMap((pull) => pull.mergeSha ? [pull.mergeSha] : []))]) {
     // One authority for "is this merge live": the same resolver the Factory overview shows (later live release, 30-minute grace, no Deploy run,
     // changed files).
-    const pull = merged.find((item) => item.mergeSha === sha)!;
+    const pull = judged.find((item) => item.mergeSha === sha)!;
     const mergedAt = Date.parse(pull.mergedAt ?? '');
     const resolve = (actionsRun?: GitHubActionsDeploymentRun | null, deployNeed?: DeployNeed) => resolveRollout({
       mergeSha: sha, mergedAt, now, baseBranch: pull.baseBranch, defaultBranch: project.default_branch,
@@ -289,7 +330,7 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   for (const pull of notInDefault) {
     warnings.push(`PR #${pull.number} merged into ${pull.baseBranch}, not ${project.default_branch}; it is not delivered.`);
   }
-  if (merged.some((pull) => !pull.mergeSha)) warn('Merged pull request has no verified merge commit SHA.');
+  if (judged.some((pull) => !pull.mergeSha)) warn('Merged pull request has no verified merge commit SHA.');
   if (counted.some((pull) => !elsewhere(pull) && deploymentOf(pull) === 'unknown')) {
     warn('No deployment evidence found for the exact merge commit.');
   }
@@ -297,20 +338,27 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const verified = delivery.length > 0 && delivery.every((pull) => pull.mergeSha &&
     ['verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   // Red is Dan's alone: `needs_attention` means an explicit decision waits for him (the `needs-decision` label). A failure, a stopped agent
-  // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` while the agent or a rollout is still working) and stays
+  // or missing evidence is told as it is (`waiting`, `unconfirmed`, or `in_progress` only while an agent is executing) and stays
   // visible in the typed evidence, the warnings and the health check, but it is never presented as a request for Dan.
   const rollingOut = counted.some((pull) => deploymentOf(pull) === 'pending') &&
     counted.every((pull) => ['pending', 'verified', 'not_required'].includes(deploymentOf(pull) ?? ''));
   const labelled = (...names: string[]) => issue?.labels.some((label) => names.includes(label.toLowerCase())) ?? false;
-  const openPull = pulls.some((pull) => pull.state === 'open');
+  // An approval counts its own open pull requests and the one the shared rule holds it on, also when that only references it.
+  const openPulls = pulls.filter((pull) => pull.state === 'open' && (!work || pull === work.outside || issueLinked(pull)));
+  const openPull = openPulls.length > 0;
   const running = matched.some(activelyWorked);
+  // A deployment or a merge shows nothing about an app build, so an approved app change is never told as delivered.
+  const appUnproven = approved && !serverProvesDelivery(issue!.labels, issue!.title,
+    matched.find((task) => task.issueNumber === issueNumber && task.branch)?.branch);
+  // An approved issue dropped instead of completed, or whose code is still outside the default branch.
+  const dropped = closure !== null && closure.stateReason !== 'completed';
+  const outside = work?.outside ?? null;
   // A verified merge is delivered even when the issue is still open: that is cleanup, unless a different open pull request is live work.
-  const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial &&
+  const delivered = Boolean(issue) && delivery.length > 0 && verified && !result.partial && !appUnproven && !dropped && !outside &&
     (issue!.state === 'closed' || !openPull);
   // The same technical block the board and the overview show: an open issue with no agent on it right now, or a test waiting on it.
   let blocked: string | null = null;
   let parked: string | null = null;
-  const testing = issue !== null && awaitsDanTest(issue);
   if (issue?.state === 'open' && (testing || (!delivered && !running && !labelled('needs-decision')))) {
     const links = app.factoryBoardReader.readBlockedBy
       ? await read(async () => app.factoryBoardReader.readBlockedBy!(project.repo, await repositoryToken(), issueNumber!),
@@ -325,40 +373,53 @@ async function readWorkStatus(app: FastifyInstance, input: WorkStatusInput,
   const latest = [...delivery].sort((left, right) => Date.parse(left.mergedAt ?? '') - Date.parse(right.mergedAt ?? '')).at(-1);
   const undeployed = latest !== undefined && ['pending', 'failed'].includes(deploymentOf(latest) ?? '') &&
     (!openPull || matched.some((task) => task.pullRequest?.number === latest.number));
-  // A `Running` task that reaches this list has an expired session: `running` already took every live one.
   const claimed = labelled('jarvis', 'copilot', 'copilotlocal', 'codex', 'dan');
   // A claimed issue with no task-owned merge is still its worker's, as the board shows it; the warning above says what merged where.
   const mergedElsewhere = notInDefault.length > 0 && (!claimed ||
     notInDefault.some((pull) => matched.some((task) => task.pullRequest?.number === pull.number)));
   // A draft link is not work by itself, so it neither keeps a stopped task going nor counts as progress.
-  const readyPull = pulls.some((pull) => pull.state === 'open' && !pull.draft);
+  const readyPull = openPulls.some((pull) => !pull.draft);
+  // A `Running` task with an expired session stopped; one whose turn merely finished only waits.
   const stopped = matched.some((task) => task.state === 'NeedsAttention') ||
-    (!readyPull && matched.some((task) => ['Running', 'Cancelled', 'Paused', 'PauseRequested'].includes(task.state))) ||
+    (!readyPull && matched.some((task) => ['Cancelled', 'Paused', 'PauseRequested'].includes(task.state) ||
+      (task.state === 'Running' && task.latestSessionEndReason === 'idle_expired'))) ||
     (!openPull && (mergedElsewhere || pulls.some((pull) => pull.state === 'closed')));
+  // Waiting with nothing wrong is told as `waiting` like any other, but is no trouble for the health check.
+  const idle = (): WorkStatus['verdict'] => {
+    idleWork.add(result);
+    return 'waiting';
+  };
   if (issue && delivered && issue.state === 'open') {
     warnings.push('The change is delivered, but its issue is still open.');
   }
-  // Dan's answer to a test, until it is replaced: a failed one is never told as delivered. The saved verdict outlasts the label.
-  const testAnswer = issue?.state === 'open' && !testing ? testVerdictOf(issue) ?? await app.testVerdictStore?.current(project.id)
-    .then((saved) => saved.get(issue.number)?.verdict ?? null).catch(() => null) ?? null : null;
+  // GitHub closed it as completed after his approval. That makes it done, and is not proof of a release.
+  const completed = closure?.stateReason === 'completed' && !outside;
   if (testAnswer) warnings.push(testAnswer === 'failed' ? "Dan's test of this change failed." : 'Dan approved this test.');
+  if (dropped) warnings.push('The issue was closed without being completed.');
+  if (outside) warnings.push(`PR #${outside.number} is not merged into ${project.default_branch}; it is not delivered.`);
+  if (appUnproven && !completed && !outside && delivery.length > 0) warnings.push('Delivery of the app is not confirmed.');
   // An open test or decision comes first whatever else is true of the issue (verified delivery, a live pull request or a stopped agent), and
   // the Factory board's Needs Dan column counts both. Only a decision is red; a test label wins over a leftover decision label.
   if (testing && !parked && !undeployed) result.verdict = 'ready_for_test';
   else if (issue !== null && awaitsDanDecision(issue)) result.verdict = 'needs_attention';
-  else if (testAnswer === 'failed') result.verdict = running || labelled('copilotlocal') ? 'in_progress' : 'waiting';
+  else if (testAnswer === 'failed') result.verdict = running ? 'in_progress' : labelled('copilotlocal') ? idle() : 'waiting';
   else if (parked) result.verdict = 'waiting';
   else if (delivered) result.verdict = 'delivered';
   else if (result.partial || (selectedTask && !selectedTask.issueNumber)) result.verdict = 'unconfirmed';
-  else if (rollingOut) result.verdict = 'in_progress';
+  else if (rollingOut) result.verdict = running ? 'in_progress' : idle();
   else if (result.deployments.some((deployment) => deployment.status === 'failed')) result.verdict = 'waiting';
-  else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
+  else if (completed && !notInDefault.length) {
+    warnings.push(appUnproven ? 'The app release is not independently confirmed.' : 'The release is not independently confirmed.');
+    result.verdict = 'completed';
+  } else if (issue?.state === 'closed' || (!merged.length && matched.some((task) => task.state === 'Done') && !openPull && !running)) {
     result.verdict = 'unconfirmed';
   } else if (blocked) result.verdict = 'waiting';
   else if (running) result.verdict = 'in_progress';
+  else if (appUnproven && !outside && delivery.length > 0) result.verdict = 'unconfirmed';
   else if (stopped || (openPull && !readyPull && !claimed)) result.verdict = 'waiting';
-  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed) {
-    result.verdict = 'in_progress';
+  else if (pulls.length || matched.some((task) => task.state !== 'Ready' || task.attemptCount > 0) || claimed || approved) {
+    if (claimed && !approved && !openPull) warnings.push('Claimed, but no agent is executing it.');
+    result.verdict = idle();
   } else if (issue || matched.length) result.verdict = 'not_started';
   else warn('Work not found.');
   return result;
