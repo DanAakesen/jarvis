@@ -187,6 +187,52 @@ describe('Factory overview service', () => {
     expect(overview.items.map((item) => item.headline.split(' — ')[0])).toEqual(numbers.map(() => 'Merged, no deployment needed'));
   });
 
+  const ran = (status: string, conclusion: string | null) => ({ status, conclusion, url: 'https://github.com/acme/app/actions' });
+
+  it.each([
+    ['closed', ran('completed', 'success'), null, 'done', 'Approved and closed — PR #77 merged'],
+    ['open', ran('completed', 'success'), null, 'queued', 'Approved — merged, issue still open'],
+    ['closed', ran('in_progress', null), ran('completed', 'failure'), 'queued', 'The deployment of the merged work failed'],
+  ] as const)('reads every release commit of a %s approval in builds that come far apart', async (state, server, app, tone, headline) => {
+    const receipt = '<!-- jarvis-delivery-receipt -->\nDelivered iphone: #77\nDelivered backend: #78';
+    const h = harness(undefined, async () => [
+      ...[77, 78].map((number) => ({ type: 'pull' as const, url: `https://github.com/acme/app/pull/${number}`, text: null })),
+      { type: 'commented' as const, author: 'acme', body: receipt },
+    ], async () => ['apps/ios/Chat.swift']);
+    const closedAt = state === 'closed' ? new Date(start - minutes(60)).toISOString() : null;
+    h.world.issues = [issue(1, { state, closedAt, labels: ['test-approved', 'area:iphone', 'area:backend'] })];
+    for (const [number, mergeSha, age] of [[77, sha, 65], [78, laterSha, 70]] as const) {
+      const mergedAt = new Date(start - minutes(age)).toISOString();
+      h.world.pulls.set(number, { ...merged(number, 1, mergeSha), linkedIssues: [], refsIssues: [1], mergedAt });
+    }
+    h.latestDeployment.mockImplementation(async (...args: unknown[]) => args[3] === laterSha ? server : app);
+    for (let build = 0; build < 3; build += 1) {
+      await h.service.refresh(project);
+      expect(h.item(await h.service.get(project), 1)).toMatchObject({ tone, headline });
+      h.advance(minutes(15));
+    }
+  });
+
+  it('reads a withdrawn release receipt again, also on an issue that a merge closed', async () => {
+    const timeline = [
+      ...[77, 90].map((number) => ({ type: 'pull' as const, url: `https://github.com/acme/app/pull/${number}`, text: null })),
+      { type: 'commented' as const, author: 'acme', body: '<!-- jarvis-delivery-receipt -->\nDelivered iphone: #77\nNot part of this approval: #90' },
+    ];
+    const h = harness(undefined, async () => [...timeline], async () => ['apps/ios/Chat.swift']);
+    const closedAt = new Date(start - minutes(60)).toISOString();
+    h.world.issues = [issue(1, { state: 'closed', closedAt, labels: ['test-approved', 'area:iphone'] })];
+    h.world.pulls.set(1, { ...merged(77, 1), mergedAt: new Date(start - minutes(70)).toISOString() });
+    h.world.pulls.set(2, {
+      ...merged(90, 1, laterSha), linkedIssues: [], refsIssues: [1], baseBranch: 'round/ios-1', mergedAt: closedAt,
+    });
+    await h.service.refresh(project);
+    expect(h.item(await h.service.get(project), 1).headline).toBe('Approved and closed — PR #77 merged');
+    timeline.pop();
+    h.advance(minutes(15));
+    await h.service.refresh(project);
+    expect(h.item(await h.service.get(project), 1).headline).toBe('Approved — PR #90 is not merged into main');
+  });
+
   it('records each completed reading for release history and classifies the same items', async () => {
     const observed = vi.fn();
     const h = harness(undefined, undefined, undefined, observed);

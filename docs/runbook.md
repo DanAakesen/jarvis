@@ -290,9 +290,9 @@ Not part of this approval: #2888
 ```
 
 - One `Delivered <device>:` line for **every** device in the issue's `area:` labels (`iphone`, `windows`, `watch`, `backend`, `other`), naming pull requests merged into `main` with code. A missing device voids the receipt.
-- `Not part of this approval:` lists each pull request that names the issue and holds nothing of the approved change. Check all of them, not only the one Factory shows. Anything approved that is still only in one of them means: post no receipt.
+- `Not part of this approval:` lists each pull request that names the issue and holds nothing of the approved change. Check all of them, not only the one Factory shows. Anything approved that is still only in one of them means: post no receipt. One that closes the issue (`Closes #N`) cannot be set aside.
 - Other lines are free text. No `Build:` lines. Lists are `#N, #M`, 20 pull requests at most.
-- A new test request, verdict or reopening voids it. To withdraw it, delete the comment; to correct it, post a new one.
+- Adding the `awaiting-test`, `test-approved` or `test-failed` label, a new verdict comment or reopening the issue after the receipt voids it; post it again. To withdraw it, delete the comment; to correct it, post a new one. Factory reads either within 15 minutes.
 
 Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
 

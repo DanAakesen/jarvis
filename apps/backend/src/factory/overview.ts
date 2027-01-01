@@ -305,6 +305,8 @@ interface Derived {
   readonly rollout: FactoryOverviewRollout | null;
   readonly lookup: string | null;
   readonly needOf: DeployNeedLookup | null;
+  /** The other commits of a release, whose questions are asked in the same build. */
+  readonly also?: readonly Pick<Derived, 'lookup' | 'needOf'>[];
   readonly awaitingTest?: true;
 }
 
@@ -358,14 +360,12 @@ function deriveApprovedClosed(card: BoardCard, evidence: IssueEvidence | undefin
   };
 }
 
-/** The selected delivery, unless a server change a release receipt names is not live. */
+/** The selected delivery, unless a server change a release receipt names is not live; a failed one is told first. */
 function deriveWork(card: BoardCard, work: ApprovedWork, readAt: number, input: OverviewInput): Derived {
-  const read = (pull: IssueEvidence['pull']) => deriveShipped(card, { pull, readAt, failed: work.unknown }, input);
-  for (const pull of work.server ?? []) {
-    const found = read(pull);
-    if (found.tone !== 'done') return found;
-  }
-  return read(work.delivery);
+  const all = [...work.server ?? [], work.delivery]
+    .map((pull) => deriveShipped(card, { pull, readAt, failed: work.unknown }, input));
+  const shown = all.find(({ rollout }) => rollout?.status === 'failed') ?? all.find(({ tone }) => tone !== 'done') ?? all.at(-1)!;
+  return { ...shown, also: all };
 }
 
 function deriveShipped(
@@ -558,7 +558,7 @@ function approvedState(mergePending: boolean, rollout: FactoryOverviewRollout | 
  */
 function deriveHandled(
   card: BoardCard, column: string, task: TaskRecord | undefined, verdict: FactoryTestVerdict, shipped: Derived | null,
-  lookups: Pick<Derived, 'lookup' | 'needOf'>, input: OverviewInput,
+  lookups: Pick<Derived, 'lookup' | 'needOf' | 'also'>, input: OverviewInput,
 ): Derived {
   // A claimed rework with its own pull request shows where that stands.
   const rework = activelyWorked(card.task) ||
@@ -572,7 +572,7 @@ function deriveHandled(
     if (work && !pending) {
       const read = deriveWork(card, work, input.now, input);
       rollout = read.rollout;
-      found = { lookup: read.lookup, needOf: read.needOf };
+      found = { lookup: read.lookup, needOf: read.needOf, also: read.also ?? [] };
     }
     const proven = approvedRollout(card, work && pending ? null : rollout);
     return { ...approvedState(pending, proven), action: null, rollout: proven, ...found };
@@ -640,8 +640,10 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
       const evidence = closed || readsOpenEvidence(card, input.tasks, input.verdicts)
         ? input.evidence.get(card.issue.number) : undefined;
       const derived = closed ? deriveClosed(card, evidence, input) : deriveOpenWithEvidence(card, column.id, task, evidence, input);
-      if (derived.lookup) lookups.add(derived.lookup);
-      if (derived.needOf) needs.set(derived.needOf.sha, derived.needOf);
+      for (const { lookup, needOf } of [derived, ...derived.also ?? []]) {
+        if (lookup) lookups.add(lookup);
+        if (needOf) needs.set(needOf.sha, needOf);
+      }
       drift.push(...driftOf(card, task, evidence, verdictOf(card, input.verdicts)));
       // A merged pull request never changes, so its cached read stays valid; only a "no pull request" answer ages.
       const evidenceAt = closed && evidence && (evidence.failed || !evidence.pull) ? evidence.readAt : boardFetchedAt;

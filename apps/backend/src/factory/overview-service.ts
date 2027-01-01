@@ -493,9 +493,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const released = timeline && waiting.has(card.issue.number)
         ? await readRelease(project, token, card, reads, timeline) : noRelease;
       const failed = entry.failed || released.failed;
-      // Only a closed issue's default-branch merge is final; everything else can still change.
+      // Only a closed issue's default-branch merge is final; everything else can still change, a release receipt included.
       const expiresAt = failed ? now + failedReadTtlMs
-        : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
+        : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch && !released.receipt ? null
+          : now + noPullRequestTtlMs;
       state.evidence.set(keyOf(card), {
         entry: { ...entry, failed }, expiresAt, marker: markerOf(card), weighed, referring, seen, generation, released,
       });

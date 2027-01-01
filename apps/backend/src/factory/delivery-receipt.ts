@@ -48,8 +48,8 @@ function parseBody(body: string, devices: readonly FactoryTestDeviceKey[]): Deli
 }
 
 /**
- * The owner's newest receipt for the approval that stands, or null. A test request, verdict or reopening after it ends it, and
- * an unusable newer receipt does not bring an older one back.
+ * The owner's newest receipt for the approval that stands, or null. A test or verdict label, a verdict comment or a reopening
+ * after it ends it, and an unusable newer receipt does not bring an older one back.
  */
 export function parseDeliveryReceipt(
   timeline: readonly IssueTimelineEntry[], owner: string, devices: readonly FactoryTestDeviceKey[],
