@@ -131,6 +131,9 @@ final class FactoryNewTaskModel: ObservableObject {
         }
     }
 
+    /// A create that could not be sent is said, never dropped silently.
+    func reportCreateFailure() { createFailed = true }
+
     /// One task per tap. The same draft keeps its submission id, so a retry after a failure cannot create twice.
     func create(client: JarvisFactoryClient, language: JarvisAppLanguage, onCreated: () -> Void) async {
         guard canCreate else { return }

@@ -17,8 +17,11 @@ enum JarvisFactoryVerdicts {
 }
 
 extension Notification.Name {
-    /// A project's release timeline was read; its object is the timeline, which the release widgets take over.
+    /// A project's release timeline was read; its object is the timeline, which the release widgets take over, with
+    /// when it was asked for under "askedAt".
     static let jarvisReleaseTimelineRead = Notification.Name("jarvis.releaseTimelineRead")
+    /// The project list is refused or gone, asked at "askedAt"; the release widgets drop their figures.
+    static let jarvisReleaseAccessWithdrawn = Notification.Name("jarvis.releaseAccessWithdrawn")
 }
 
 /// The task Dan asked to see, until the page has scrolled to its row or it is not coming.
@@ -137,10 +140,29 @@ final class JarvisFactoryStore: ObservableObject {
         }
     }
 
+    /// Signing out or another account: nothing of the session is kept.
     func clear() {
-        generation = UUID()
+        dropServerData()
         page = FactoryPageMemory()
         verdicts.disconnect()
+        timelinePositions = [:]
+        context = FactoryViewContext()
+        isShown = false
+        unreconciled = []
+    }
+
+    /// The server refused or removed the project list without the account changing. What it said is hidden; the New
+    /// task draft, filters, where Dan was and answers he has not sent stay with this session. A refused sign-in also
+    /// stops sending until a page connects again; warm-up connects nothing.
+    private func withdraw(_ error: any Error) {
+        dropServerData()
+        let failure = error as? JarvisClientError
+        if failure == .notOwner || failure == .signInRequired { verdicts.disconnect() }
+        list.unavailable()
+    }
+
+    private func dropServerData() {
+        generation = UUID()
         loops.values.forEach { $0.cancel() }
         loops = [:]
         pacedReads.values.forEach { $0.cancel() }
@@ -151,7 +173,6 @@ final class JarvisFactoryStore: ObservableObject {
         releases = [:]
         timelines = [:]
         timelineDetails = [:]
-        timelinePositions = [:]
         issueReveal = nil
         revealNote = nil
         detailChanges = [:]
@@ -165,12 +186,9 @@ final class JarvisFactoryStore: ObservableObject {
         issuesChangedAt = [:]
         feeds = [:]
         projects = []
-        context = FactoryViewContext()
         list = FactoryListReads()
         isOffline = false
         unresolvedTaskID = nil
-        isShown = false
-        unreconciled = []
     }
 
     /// The Factory came on screen or to the front: what is kept shows at once and only older copies are read again,
@@ -705,7 +723,9 @@ final class JarvisFactoryStore: ObservableObject {
                     self.acceptTimeline(value, askedAt: askedAt, for: projectID)
                 case .fresh(let value):
                     self.acceptTimeline(value, askedAt: askedAt, for: projectID)
-                    NotificationCenter.default.post(name: .jarvisReleaseTimelineRead, object: value)
+                    NotificationCenter.default.post(
+                        name: .jarvisReleaseTimelineRead, object: value,
+                        userInfo: askedAt.map { ["askedAt": $0] })
                     self.isOffline = false
                 case .failed(let error, _):
                     if error as? JarvisClientError == .httpStatus(404) {
@@ -935,8 +955,15 @@ final class JarvisFactoryStore: ObservableObject {
                 isOffline = false
             case .failed(let error, _):
                 if JarvisReadFailure.withdrawsValue(error) {
-                    clear()
-                    list.unavailable()
+                    withdraw(error)
+                    // A refused or removed list takes its kept copies along; a sign-in that could not be read keeps
+                    // them for the same owner.
+                    if error as? JarvisClientError != .signInRequired {
+                        NotificationCenter.default.post(
+                            name: .jarvisReleaseAccessWithdrawn, object: nil,
+                            userInfo: ["askedAt": askedAt ?? since])
+                        await JarvisAppCache.invalidateAll(.factory)
+                    }
                     return
                 }
                 list.fail(asked: since, behind: behind)

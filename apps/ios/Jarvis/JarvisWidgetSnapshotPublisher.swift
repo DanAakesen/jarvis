@@ -18,6 +18,7 @@ final class JarvisWidgetSnapshotPublisher {
     private var generation = UUID()
     private var refreshingGeneration: UUID?
     private var timelineReads: NSObjectProtocol?
+    private var timelineWithdrawals: NSObjectProtocol?
 
     /// The one Home briefing the Home card, the Lock Screen widget and the widget tap share. It writes the widget copy
     /// itself whenever it changes, so a dismissal, a replacement, an expiry or a sign-out reaches the Lock Screen at once.
@@ -36,7 +37,14 @@ final class JarvisWidgetSnapshotPublisher {
             forName: .jarvisReleaseTimelineRead, object: nil, queue: .main
         ) { [weak self] note in
             guard let timeline = note.object as? FactoryReleaseTimeline else { return }
-            MainActor.assumeIsolated { self?.publishReleases(timeline) }
+            let askedAt = note.userInfo?["askedAt"] as? Date
+            MainActor.assumeIsolated { self?.publishReleases(timeline, askedAt: askedAt) }
+        }
+        timelineWithdrawals = NotificationCenter.default.addObserver(
+            forName: .jarvisReleaseAccessWithdrawn, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let askedAt = note.userInfo?["askedAt"] as? Date else { return }
+            MainActor.assumeIsolated { self?.withdrawReleases(askedAt: askedAt) }
         }
     }
 
@@ -148,21 +156,34 @@ final class JarvisWidgetSnapshotPublisher {
 
     /// The release widgets follow without the app on screen; iOS decides when this runs.
     func refreshReleasesInBackground(client: JarvisClient) async {
-        guard let store, !JarvisComposition.accountAccessSuspended else { return }
+        // Without a sign-in that can be read (the phone is locked) the kept figures stay as they are.
+        guard let store, !JarvisComposition.accountAccessSuspended, let session = try? KeychainTokenStore(),
+              (try? await session.read()) != nil else { return }
         let current = generation
-        var shown: String?
-        if case .snapshot(let snapshot) = store.load() { shown = snapshot.releases.value?.projectID }
-        let reads = await loadReleases(JarvisFactoryClient(client: client), project: shown)
+        let reads = await loadReleases(JarvisFactoryClient(client: client), project: shownReleaseProject) {
+            // The client deletes the stored sign-in only when the server rejects it.
+            do { return try await session.read() == nil } catch { return false }
+        }
         guard generation == current else { return }
         saveReleases(reads)
     }
 
     /// A timeline the Releases page just read reaches the widgets as it is, without another request.
-    private func publishReleases(_ timeline: FactoryReleaseTimeline) {
-        guard let store, factoryClient != nil, !JarvisComposition.accountAccessSuspended,
-              case .snapshot(let snapshot) = store.load(),
-              snapshot.releases.value?.projectID == timeline.project.id else { return }
-        saveReleases([.reading(JarvisReleaseWidgetData(timeline: timeline))])
+    private func publishReleases(_ timeline: FactoryReleaseTimeline, askedAt: Date?) {
+        guard factoryClient != nil, !JarvisComposition.accountAccessSuspended,
+              shownReleaseProject == timeline.project.id else { return }
+        saveReleases([.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: askedAt))])
+    }
+
+    /// The Releases page learnt that the project list is refused or gone, so the widgets stop showing it too.
+    private func withdrawReleases(askedAt: Date) {
+        guard factoryClient != nil, !JarvisComposition.accountAccessSuspended else { return }
+        saveReleases([.unavailable(askedAt: askedAt)])
+    }
+
+    private var shownReleaseProject: String? {
+        guard let store, case .snapshot(let snapshot) = store.load() else { return nil }
+        return snapshot.releases.value?.projectID
     }
 
     private func saveReleases(_ reads: [JarvisReleaseWidgetData.Read]) {
@@ -180,33 +201,43 @@ final class JarvisWidgetSnapshotPublisher {
     }
 
     /// The release widgets show the first listed project, read through the same cached copy as the Releases page.
-    /// `project` skips the list when the widgets already name one.
+    /// `project` skips the list when the widgets already name one; `isRevoked` says the server rejected the sign-in.
     private func loadReleases(
-        _ client: JarvisFactoryClient?, project: String? = nil
+        _ client: JarvisFactoryClient?, project: String? = nil, isRevoked: () async -> Bool = { false }
     ) async -> [JarvisReleaseWidgetData.Read] {
         guard let client else { return [] }
+        let began = Date()
+        func failure(_ error: any Error, _ projectID: String?, _ repo: String?) async -> [JarvisReleaseWidgetData.Read] {
+            let read = await JarvisReleaseWidgetData.Read.failure(
+                error, projectID: projectID, repo: repo, askedAt: began, isOffline: Self.isOffline(error),
+                isRevoked: isRevoked())
+            return read.map { [$0] } ?? []
+        }
         var projectID = project
+        var repo: String?
         if projectID == nil {
             let list = await FactoryDeliveryLoader.projects(client: client)
-            guard let projects = list.value, !list.superseded else { return [] }
+            guard !list.superseded else { return [] }
+            if list.value == nil, let error = list.error { return await failure(error, shownReleaseProject, nil) }
+            guard let projects = list.value else { return [] }
             projectID = projects.first?.id
+            repo = projects.first?.repo
         }
-        guard let projectID else { return [.unavailable] }
+        guard let projectID else { return [.unavailable(askedAt: began)] }
         let repository: JarvisRepository<FactoryReleaseTimeline> = await JarvisAppCache.repository(
             .factory, scope: JarvisFactoryClient.releaseTimelineCacheScope(projectID),
             refreshTimeout: JarvisFactoryClient.readTimeout
         ) { _ in .modified(try await client.releaseTimeline(projectId: projectID), validator: nil) }
-        let read = await repository.resolve()
+        var read = await repository.resolve()
+        // A kept copy of a repository the list no longer names is read again, and never shown.
+        if let repo, let kept = read.value, kept.project.repo != repo { read = await repository.resolve(force: true) }
         guard !read.superseded else { return [] }
-        var reads = read.value.map { [JarvisReleaseWidgetData.Read.reading(.init(timeline: $0))] } ?? []
-        if let error = read.error {
-            let failure = error as? JarvisClientError
-            if failure == .httpStatus(404) { return [.unavailable] }
-            // Signed out in the background says nothing about the figures.
-            if failure != .signInRequired {
-                reads.append(.failed(projectID: projectID, isOffline: Self.isOffline(error)))
-            }
+        var reads: [JarvisReleaseWidgetData.Read] = []
+        if let timeline = read.value, repo == nil || timeline.project.repo == repo {
+            let askedAt = await repository.cachedAskedAt() ?? began
+            reads.append(.reading(JarvisReleaseWidgetData(timeline: timeline, askedAt: askedAt)))
         }
+        if let error = read.error { reads += await failure(error, projectID, repo) }
         return reads
     }
 
