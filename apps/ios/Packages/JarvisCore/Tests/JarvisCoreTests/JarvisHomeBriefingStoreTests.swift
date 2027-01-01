@@ -936,55 +936,70 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         let reads = await reader.readCount
         XCTAssertEqual(reads, 1)
         XCTAssertEqual(store.items.map(\.id), ["a", "b"])
-    }
-
-    func testHomesOpeningIsServedByTheConnectReadInFlightOrSettledUntilItIsOld() async {
-        let reader = FakeBriefingReader(reads: [pair(), pair(-30, ["c"]), pair(-10, ["d"])], holdsReads: true)
-        let store = makeStore(reader)
-        store.prefetch()
-        let during = Task { await store.ensureUsable() }
-        for _ in 0..<50 { await Task.yield() }
-        await reader.openReads()
-        await during.value
         clock.advance(1)
-        await store.ensureUsable()
-        var reads = await reader.readCount
-        XCTAssertEqual(reads, 1, "neither in flight nor settled is it sent twice")
-        XCTAssertTrue(store.canFollowUp(store.items[0]))
-
-        await store.reload()
-        XCTAssertEqual(store.items.map(\.id), ["c"], "pull to refresh and Try again still read at once")
-        clock.advance(JarvisHomeBriefingStore.freshWithItems)
-        await store.ensureUsable()
-        XCTAssertEqual(store.items.map(\.id), ["d"], "an old answer is read again")
-        store.disconnect()
-        await store.ensureUsable()
-        reads = await reader.readCount
-        XCTAssertEqual(reads, 3, "no account, no read")
+        await store.ensure()
+        let later = await reader.readCount
+        XCTAssertEqual(later, 1, "an answer that just arrived serves Home's opening")
     }
 
-    func testHomesOpeningReadsAFailedOrUnavailableConnectReadAgainButNeverThroughAWait() async {
+    func testAFailedOrUnavailableConnectReadIsSentOnceMoreHoweverManyWaitOnIt() async {
         let unusable: [Result<JarvisHomeBriefingClient.Reading, Error>] = [
             .failure(JarvisClientError.serviceUnavailable), .success(.briefing(briefing([], state: .unavailable))),
         ]
         for first in unusable {
-            let reader = FakeBriefingReader(reads: [first, pair()])
+            let reader = FakeBriefingReader(reads: [first, pair()], holdsReads: true)
             let store = makeStore(reader)
-            await store.reload()
-            await store.ensureUsable()
+            store.prefetch()
+            let waiting = [Task { await store.ensure() }, Task { await store.reload() }, Task { await store.ensure() }]
+            for _ in 0..<50 { await Task.yield() }
+            await reader.openReads()
+            for task in waiting { await task.value }
+            await settle(reader, reads: 2, in: store)
             let reads = await reader.readCount
             XCTAssertEqual(reads, 2)
             XCTAssertEqual(store.items.map(\.id), ["a", "b"])
         }
 
+        let failing = FakeBriefingReader()
+        let store = makeStore(failing)
+        store.prefetch()
+        await settle(failing, reads: 2, in: store)
+        await store.ensure()
+        let reads = await failing.readCount
+        XCTAssertEqual(reads, 2, "a second failure is not sent a third time")
+        XCTAssertEqual(store.failure, .offline)
+    }
+
+    func testTheSecondConnectReadKeepsTheServersWaitAndBelongsToItsSignIn() async {
         let limited = FakeBriefingReader(reads: [.failure(JarvisClientError.rateLimited(retryAfter: .seconds(120)))])
-        let store = makeStore(limited)
-        await store.reload()
-        await store.ensureUsable()
-        let reads = await limited.readCount
-        XCTAssertEqual(reads, 1, "the server's Retry-After holds this too")
+        let store = makeStore(limited, sleeper: ManualSleeper())
+        store.prefetch()
+        await settle(limited, reads: 1, in: store)
+        for _ in 0..<50 { await Task.yield() }
+        var reads = await limited.readCount
+        XCTAssertEqual(reads, 1)
         XCTAssertEqual(store.failure, .error)
         store.disconnect()
+
+        let left = FakeBriefingReader(holdsReads: true)
+        store.connect(left)
+        store.prefetch()
+        store.disconnect()
+        let next = FakeBriefingReader(reads: [.failure(JarvisClientError.serviceUnavailable)])
+        store.connect(next)
+        await store.reload()
+        await left.openReads()
+        for _ in 0..<200 { await Task.yield() }
+        reads = await next.readCount
+        XCTAssertEqual(reads, 1, "the ended sign-in's read sends nothing for the next one")
+        store.disconnect()
+    }
+
+    private func settle(_ reader: FakeBriefingReader, reads: Int, in store: JarvisHomeBriefingStore) async {
+        for _ in 0..<2_000 {
+            if await reader.readCount == reads, !store.isLoading { return }
+            await Task.yield()
+        }
     }
 
     /// A cold start over the same preferences and saved copy, once the copy has been read.
@@ -1024,7 +1039,9 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         clock.advance(600)
 
         let reader = FakeBriefingReader(
-            reads: [.failure(JarvisClientError.timedOut), pair(-10, ["c", "a"])], holdsReads: true)
+            reads: [
+                .failure(JarvisClientError.timedOut), .failure(JarvisClientError.timedOut), pair(-10, ["c", "a"]),
+            ], holdsReads: true)
         let cold = store(reader, defaults: defaults, copies: copies)
         cold.prefetch()
         await cold.settleCopies()
@@ -1038,7 +1055,7 @@ final class JarvisHomeBriefingStoreTests: XCTestCase {
         XCTAssertEqual(cold.selected?.id, "b")
 
         await reader.openReads()
-        await settle { cold.failure != nil }
+        await settle(reader, reads: 2, in: cold)
         XCTAssertEqual(cold.items.map(\.id), ["a", "b"])
         XCTAssertEqual(cold.failure, .offline)
         XCTAssertTrue(cold.isShowingOldItems)

@@ -502,12 +502,6 @@ public final class JarvisHomeBriefingStore {
         failure != nil ? Self.freshAfterFailure : (pages.isEmpty ? Self.freshWithoutItems : Self.freshWithItems)
     }
 
-    /// For Home's opening, which forces its other cards: the read sent as the account connected serves it, awaited
-    /// while it runs and kept while fresh. One that failed or answered unavailable is read again without waiting.
-    public func ensureUsable() async {
-        if failure != nil || server == .unavailable { await reload() } else { await ensure() }
-    }
-
     /// True while the server's own Retry-After holds back every read, the owner's retry included.
     public var isHeld: Bool {
         guard let holdUntil else { return false }
@@ -515,9 +509,17 @@ public final class JarvisHomeBriefingStore {
     }
 
     /// Sends the first read without waiting for a surface to ask. The app calls it as soon as the account connects, so
-    /// the briefing is not behind other reads.
+    /// the briefing is not behind other reads. Home opens on this read, so one that fails or answers unavailable is
+    /// sent once more from here, whoever was waiting on it or had not asked yet; a wait the server named holds it.
     public func prefetch() {
-        startRead()
+        guard let first = startRead() else { return }
+        let current = session
+        Task { [weak self] in
+            await first.value
+            guard let self, self.session == current,
+                  self.failure != nil || self.server == .unavailable else { return }
+            self.startRead()
+        }
     }
 
     /// Reads now, unless the server named a wait. Reads that overlap share one request.

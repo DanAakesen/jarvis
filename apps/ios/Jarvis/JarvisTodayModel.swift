@@ -164,8 +164,8 @@ final class JarvisTodayModel: ObservableObject {
     // MARK: Loading
 
     /// Reads through the repositories: cached cards show at once and only stale ones refresh. `force` (retry)
-    /// refreshes every card; under the opening the briefing keeps its usable, fresh read. `opening` hears what the
-    /// tasks, steps and their counts answered.
+    /// refreshes every card; under the opening the briefing only `ensure()`s, because the read sent as the account
+    /// connected is its opening read. `opening` hears what the tasks, steps and their counts answered.
     func refresh(force: Bool = false, opening: JarvisOpeningReporter? = nil) async {
         now = dependencies.now()
         if let fixture = dependencies.fixture {
@@ -183,23 +183,13 @@ final class JarvisTodayModel: ObservableObject {
         async let loadedWorkouts: Void = flushAndLoadWorkouts()
         async let loadedSleep: Void = loadSleep()
         async let loadedEnergy: Void = refreshEnergy()
-        async let loadedBriefing: Void = loadBriefing(force: force, atOpening: opening != nil)
+        async let loadedBriefing: Void = force && opening == nil ? briefing.reload() : briefing.ensure()
         let targets = try? await dependencies.healthClient?.trainingTargets()
         if !Task.isCancelled { trainingTargets = targets }
         _ = await (loadedTasks, loadedSteps, loadedWorkouts, loadedSleep, loadedEnergy, loadedSleepGoal)
         // The briefing card says its own freshness, so a slow or failing briefing read does not hold back the time.
         if !Task.isCancelled { lastLoadedAt = dependencies.now() }
         await loadedBriefing
-    }
-
-    private func loadBriefing(force: Bool, atOpening: Bool) async {
-        if atOpening {
-            await briefing.ensureUsable()
-        } else if force {
-            await briefing.reload()
-        } else {
-            await briefing.ensure()
-        }
     }
 
     private func loadTasks(force: Bool, reportingTo opening: JarvisOpeningReporter?, account: String) async {
