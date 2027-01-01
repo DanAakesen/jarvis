@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { FastifyReply } from 'fastify';
+import type { FastifyInstance, FastifyReply } from 'fastify';
 import type { BackendModule } from '../modules.js';
 import { ToolFailure, ToolRefusal } from '../core/tool-registry.js';
 import { about } from '../core/tool-receipt.js';
@@ -59,7 +59,10 @@ import {
   validateIssueDraft,
 } from './issues.js';
 import { enrichTasksWithIssueLabels, registerFactoryBoardRoute } from './board.js';
-import { registerFactoryOverview } from './overview-service.js';
+import { overviewReconcileMs, registerFactoryOverview } from './overview-service.js';
+import { createReleaseCapture } from './release-capture.js';
+import { registerReleaseTimelineRoutes } from './release-timeline-routes.js';
+import { createGitHubReleaseEvidenceReader } from '../github/release-evidence.js';
 import { registerTestVerdicts } from './test-verdicts.js';
 import { registerFactoryCleanupRoute } from './cleanup.js';
 
@@ -98,6 +101,24 @@ function sendBounded(reply: FastifyReply, value: unknown) {
     return reply.code(413).send({ error: 'Response too large' });
   }
   return reply.send(value);
+}
+
+/** Release history reads run through the app's own stores and GitHub App tokens, in the background only. */
+function releaseCaptureOf(app: FastifyInstance) {
+  return createReleaseCapture({
+    store: () => app.releaseTimelineStore,
+    projects: async () => await app.projectStore?.list() ?? [],
+    evidence: () => app.releaseEvidenceReader ??
+      (app.githubAppTokenIssuer ? createGitHubReleaseEvidenceReader(app.githubAppTokenIssuer) : null),
+    naming: async (repository) => {
+      const reader = app.factoryBoardReader;
+      const token = await app.githubAppTokenIssuer!.issueForRepositoryRead(repository);
+      if (!reader.readPullNaming) throw new Error('What a pull request names cannot be read');
+      return (number) => reader.readPullNaming!(repository, token, number);
+    },
+    now: Date.now,
+    log: app.log,
+  });
 }
 
 export const factoryModule: BackendModule = {
@@ -146,7 +167,10 @@ export const factoryModule: BackendModule = {
   registerRoutes: async (app) => {
     registerReleaseViewRoutes(app);
     registerFactoryBoardRoute(app);
-    registerTestVerdicts(app, registerFactoryOverview(app));
+    const capture = releaseCaptureOf(app);
+    const overview = registerFactoryOverview(app, overviewReconcileMs, capture);
+    registerTestVerdicts(app, overview);
+    registerReleaseTimelineRoutes(app, overview, capture.keep);
     registerFactoryCleanupRoute(app);
     app.get<{ Querystring: { refresh?: boolean } }>('/factory/repositories', {
       schema: {
