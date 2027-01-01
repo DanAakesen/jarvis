@@ -252,12 +252,16 @@ public protocol FactoryVerdictStorage: Sendable {
     func save(_ entries: [FactoryVerdictEntry])
     func loadSettled() -> [FactorySettledVerdict]
     func save(settled: [FactorySettledVerdict])
+    /// Whether the server refused the account, so nothing may be sent yet.
+    func loadRefused() -> Bool
+    func save(refused: Bool)
 }
 
 public final class FactoryMemoryVerdictStorage: FactoryVerdictStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [FactoryVerdictEntry]
     private var settled: [FactorySettledVerdict] = []
+    private var refused = false
 
     public init(_ entries: [FactoryVerdictEntry] = []) { self.entries = entries }
 
@@ -268,6 +272,10 @@ public final class FactoryMemoryVerdictStorage: FactoryVerdictStorage, @unchecke
     public func loadSettled() -> [FactorySettledVerdict] { lock.withLock { settled } }
 
     public func save(settled: [FactorySettledVerdict]) { lock.withLock { self.settled = settled } }
+
+    public func loadRefused() -> Bool { lock.withLock { refused } }
+
+    public func save(refused: Bool) { lock.withLock { self.refused = refused } }
 }
 
 /// Unsent and unconfirmed verdicts, notes included, in a private protected file outside backups, with the confirmed
@@ -275,6 +283,7 @@ public final class FactoryMemoryVerdictStorage: FactoryVerdictStorage, @unchecke
 public struct FactoryFileVerdictStorage: FactoryVerdictStorage {
     private let file: URL
     private var settledFile: URL { file.deletingPathExtension().appendingPathExtension("settled.json") }
+    private var refusedFile: URL { file.deletingPathExtension().appendingPathExtension("refused.json") }
 
     public init(file: URL = FactoryFileVerdictStorage.defaultFile()) { self.file = file }
 
@@ -291,6 +300,10 @@ public struct FactoryFileVerdictStorage: FactoryVerdictStorage {
     public func loadSettled() -> [FactorySettledVerdict] { read(settledFile) }
 
     public func save(settled: [FactorySettledVerdict]) { write(settled, to: settledFile) }
+
+    public func loadRefused() -> Bool { !(read(refusedFile) as [Bool]).isEmpty }
+
+    public func save(refused: Bool) { write(refused ? [true] : [], to: refusedFile) }
 
     private func read<Value: Decodable>(_ file: URL) -> [Value] {
         guard let data = try? Data(contentsOf: file) else { return [] }
@@ -344,6 +357,9 @@ public final class FactoryVerdictStore {
     }
 
     public private(set) var entries: [FactoryVerdictEntry]
+    /// The server refused this account's projects. Nothing is sent, however the app is entered or restarted, until
+    /// `allow`.
+    @ObservationIgnored public private(set) var isRefused: Bool
     public private(set) var notice: FactoryVerdictNotice?
     /// The server answered or an answer is in doubt, so the project is read again, at or after `since`. `reached` is
     /// true when the server itself answered.
@@ -381,6 +397,7 @@ public final class FactoryVerdictStore {
     ) {
         self.storage = storage
         self.sleep = sleep
+        isRefused = storage.loadRefused()
         settled = storage.loadSettled()
         // What still waited when the app closed had been decided, so it is sent once connected.
         entries = storage.load().map { entry in
@@ -399,8 +416,9 @@ public final class FactoryVerdictStore {
     }
 
     /// The owner is signed in: what still has to be sent goes now, and lost answers are asked about, with the same
-    /// requests.
+    /// requests. Nothing goes while the account is refused.
     public func connect(_ sender: any FactoryVerdictSending) {
+        guard !isRefused else { return }
         self.sender = sender
         for entry in entries where entry.phase == .sending { send(entry.id) }
         recover()
@@ -434,9 +452,25 @@ public final class FactoryVerdictStore {
         overtaken = []
     }
 
+    /// The server refused the account's projects: what waits is kept and not sent.
+    public func refuse() {
+        setRefused(true)
+        disconnect()
+    }
+
+    /// The account is let in again, or signs in anew; the next `connect` sends what waited.
+    public func allow() { setRefused(false) }
+
+    private func setRefused(_ value: Bool) {
+        guard isRefused != value else { return }
+        isRefused = value
+        storage.save(refused: value)
+    }
+
     /// Sign-out: nothing decided here is ever sent by a later session.
     public func clear() {
         disconnect()
+        allow()
         holds.values.forEach { $0.cancel() }
         holds = [:]
         entries = []

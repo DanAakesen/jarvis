@@ -1413,6 +1413,38 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertTrue(none.isEmpty)
     }
 
+    /// Every way into the app connects the outbox, also after a restart; none may send into a refusal.
+    func testARefusalHoldsAnswersThroughUnlocksAndARestartAndThenSendsThemOnce() async throws {
+        let storage = FactoryMemoryVerdictStorage()
+        let sender = FakeVerdictSender()
+        let outbox = store(sender, storage: storage)
+        let value = try report([item(1)])
+        outbox.refuse()
+        outbox.record(.approved, on: value.items[0], project: "1", isOnline: true)
+        outbox.connect(sender)
+        outbox.flush()
+        await outbox.waitForSends()
+        let restarted = store(sender, storage: storage)
+        await restarted.waitForSends()
+        XCTAssertTrue(restarted.isRefused)
+        XCTAssertEqual(restarted.entries.first?.phase, .sending)
+        var sent = await sender.sent
+        XCTAssertTrue(sent.isEmpty)
+
+        restarted.allow()
+        restarted.connect(sender)
+        restarted.connect(sender)
+        await restarted.waitForSends()
+        await eventually { restarted.entries.first?.phase == .saved }
+        sent = await sender.sent
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertFalse(storage.loadRefused())
+
+        restarted.refuse()
+        restarted.clear()
+        XCTAssertFalse(store(nil, storage: storage).isRefused, "Sign-out leaves no refusal for the next session")
+    }
+
     func testTheOutboxFileRoundTripsAndIsRemovedWhenEmpty() throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("verdicts.json")
@@ -1429,6 +1461,10 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertTrue(FactoryFileVerdictStorage(file: file).load().isEmpty)
         storage.save(settled: [])
         XCTAssertTrue(FactoryFileVerdictStorage(file: file).loadSettled().isEmpty)
+        storage.save(refused: true)
+        XCTAssertTrue(FactoryFileVerdictStorage(file: file).loadRefused())
+        storage.save(refused: false)
+        XCTAssertFalse(FactoryFileVerdictStorage(file: file).loadRefused())
     }
 }
 
