@@ -105,13 +105,14 @@ struct WatchRoot: View {
         ), presenting: shown) { receipt in
             if let action = receipt.retry {
                 Button("Retry") {
-                    connection.receiveNotification(action, label: connection.notificationTitle(receipt), session: receipt.session)
+                    connection.receiveNotification(action, label: receipt.retryLabel, session: receipt.session,
+                                                   unconfirmed: receipt.unconfirmed)
                 }
             }
             if let action = receipt.confirmDelete, linkAccess == .open {
                 Button("Delete task", role: .destructive) {
                     if linkAccess == .open {
-                        connection.receiveNotification(action, label: connection.notificationTitle(receipt), session: receipt.session)
+                        connection.receiveNotification(action, label: receipt.retryLabel, session: receipt.session)
                     }
                 }
             }

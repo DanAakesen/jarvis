@@ -41,6 +41,8 @@ public enum JarvisReminderOutcome: Equatable, Codable, Sendable {
     case done, alreadyDone, stopped, moved(Date), alreadyMoved(Date), gone, changed, tooLate, busy, unavailable, unverified
 
     public var canRetry: Bool { self == .busy || self == .unavailable }
+    /// False when this answer does not say whether an earlier request landed.
+    public var isSettled: Bool { !canRetry && self != .unverified }
     public var shouldOpenTasks: Bool {
         switch self {
         case .alreadyMoved, .stopped, .gone, .changed, .tooLate, .unverified: true

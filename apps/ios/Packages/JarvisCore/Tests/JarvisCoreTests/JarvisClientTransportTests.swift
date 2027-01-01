@@ -126,6 +126,45 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(requests[4].url.query, "limit=1&before=56&sessionId=7")
     }
 
+    func testNotificationActionRetryThatOnlyReadsBackNeverBecomesNotSent() async throws {
+        let id = UUID().uuidString.lowercased()
+        let action = try XCTUnwrap(JarvisNotificationAction(category: "jarvis.question", identifier: "jarvis.question.answer",
+            userInfo: ["sessionID": "7", "messageID": "31", "questionID": id, "proactive": true], text: "Earlier"))
+        let stamp = "2027-01-02T06:00:00Z"
+        let transport = FakeHTTPTransport([
+            .response(jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "notificationActions": true,
+                "questions": [["id": id, "sessionId": "7", "messageId": "31", "options": [],
+                               "summary": "When?", "expiresAt": stamp]]
+            ])),
+            .failure(.network),
+            .response(jsonResponse(status: 200, body: [
+                "updatedAt": stamp, "confirmations": [], "questions": [], "notificationActions": true
+            ])),
+            .failure(.network),
+        ])
+        let api = JarvisApprovalsClient(client: try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "js.fixture")))
+        let leaving = LeavingCount()
+        let tap = JarvisNotificationTap(.response(action), account: "A")
+        do {
+            _ = try await api.respond(to: action, beforeAnswer: { await leaving.add() })
+            XCTFail("The saved reply's response was lost")
+        } catch JarvisClientError.networkFailure {}
+        var sent = await leaving.count
+        let retry = tap.after(wrote: sent == 1, settled: false)
+        let readBack = try await api.respond(to: action, beforeAnswer: { await leaving.add() })
+        sent = await leaving.count
+        XCTAssertEqual(sent, 1, "A read-back sends nothing, so the app still counts this Retry as unsent")
+        XCTAssertEqual(readBack, .unverified)
+        XCTAssertFalse(readBack.isSettled)
+        XCTAssertTrue(retry.after(wrote: false, settled: readBack.isSettled).unconfirmed)
+        let interrupted = JarvisNotificationResults.Receipt(interrupted: retry)
+        XCTAssertEqual(interrupted.text, "Couldn’t confirm the result. Check Needs you in Chat.")
+        XCTAssertEqual(interrupted.retry, retry)
+        let posts = await transport.recordedRequests().filter { $0.method == .post }
+        XCTAssertEqual(posts.count, 1)
+    }
+
     func testNotificationActionRegistersDespiteUnknownSupportWithoutEnablingAnOptedOutKind() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 204)), .response(HTTPResponse(statusCode: 400)),
@@ -3142,6 +3181,11 @@ private actor SignedInAgainTransport: HTTPTransport {
         try await tokens.write("session.newer.token")
         return HTTPResponse(statusCode: 401)
     }
+}
+
+private actor LeavingCount {
+    private(set) var count = 0
+    func add() { count += 1 }
 }
 
 private actor FakeTokenStore: TokenStore {

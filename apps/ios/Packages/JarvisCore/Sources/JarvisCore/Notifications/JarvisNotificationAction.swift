@@ -82,6 +82,8 @@ public enum JarvisNotificationAction: Sendable, Equatable, Codable {
 public enum JarvisNotificationResult: Sendable, Equatable, Codable {
     case correctionSent, answerSaved, undoPreview(String), undone, unavailable, busy, retryLookup, unverified, invalidText
     public var canRetry: Bool { self == .busy || self == .retryLookup }
+    /// False when this answer does not say whether an earlier request landed.
+    public var isSettled: Bool { !canRetry && self != .unverified }
     public var message: String {
         switch self {
         case .correctionSent: "Change requested. The original was declined."

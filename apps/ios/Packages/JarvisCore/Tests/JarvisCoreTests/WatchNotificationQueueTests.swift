@@ -97,6 +97,33 @@ final class WatchNotificationQueueTests: XCTestCase {
         XCTAssertNil(queue.receipts.first?.retry)
     }
 
+    func testInterruptedRetryOfALostSendStaysUnconfirmedAndKeepsItsTitle() throws {
+        var queue = Queue()
+        queue.enqueue("done", key: "a", retry: "done", receivedAt: time, session: first, label: "Bins")
+        let item = try XCTUnwrap(queue.next(confirmed: first, now: time))
+        try queue.leaving(item, confirmed: first, now: time)
+        XCTAssertTrue(queue.finish(item, message: "Lost", retry: true, unconfirmed: true))
+        for backgrounded in [true, false] {
+            let lost = try XCTUnwrap(queue.receipts.first)
+            queue.dismiss(lost.id)
+            queue.enqueue("done", key: "a", retry: "done", receivedAt: time, session: lost.session,
+                          label: lost.retryLabel, unconfirmed: lost.unconfirmed)
+            if backgrounded { queue.background() }
+            else { XCTAssertNil(queue.next(confirmed: nil, now: time)) }
+            let receipt = try XCTUnwrap(queue.receipts.first)
+            XCTAssertEqual(receipt.message, "Couldn’t confirm the result. Check Jarvis on your iPhone.")
+            XCTAssertEqual(receipt.retry, "done")
+            XCTAssertEqual(receipt.title(confirmed: first), "Bins")
+        }
+        // A lapsed session keeps only a generic note for the unread result, however often it is reported.
+        queue.signOut()
+        queue.signOut()
+        XCTAssertEqual(queue.receipts.map(\.message),
+                       ["Couldn’t confirm the result. Sign in on your iPhone and check Jarvis."])
+        XCTAssertNil(queue.receipts.first?.retry)
+        XCTAssertNil(queue.receipts.first?.retryLabel)
+    }
+
     func testInFlightBackgroundReceiptSurvivesButDeleteConfirmationDoesNot() throws {
         var queue = Queue()
         queue.enqueue("done", key: "one", retry: "done", receivedAt: time, session: first, label: "First")

@@ -30,6 +30,8 @@ public struct WatchNotificationQueue<Tap: Sendable>: Sendable {
         fileprivate let receivedAt: Date
         fileprivate var session: UUID?
         fileprivate let label: String?
+        /// An earlier request for this action may have landed, and nothing since has settled whether it did.
+        public let unconfirmed: Bool
     }
 
     public struct Receipt: Identifiable, Sendable {
@@ -40,6 +42,10 @@ public struct WatchNotificationQueue<Tap: Sendable>: Sendable {
         public var showTasks = false
         public var session: UUID?
         fileprivate var label: String?
+        public var unconfirmed = false
+
+        /// Kept for a Retry pressed before the account is confirmed again. Only `title` may show it.
+        public var retryLabel: String? { label }
 
         /// The visible notification body is for recognition only. It never leaves this Watch or selects a task.
         public func title(confirmed: UUID?) -> String {
@@ -56,10 +62,12 @@ public struct WatchNotificationQueue<Tap: Sendable>: Sendable {
     public init() {}
 
     @discardableResult
-    public mutating func enqueue(_ tap: Tap, key: String, retry: Tap, receivedAt: Date, session: UUID?, label: String?) -> Bool {
+    public mutating func enqueue(_ tap: Tap, key: String, retry: Tap, receivedAt: Date, session: UUID?, label: String?,
+                                 unconfirmed: Bool = false) -> Bool {
         guard current?.key != key, !waiting.contains(where: { $0.key == key }) else { return false }
         let title = label.map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96)) }
-        waiting.append(Item(key: key, tap: tap, retry: retry, receivedAt: receivedAt, session: session, label: title))
+        waiting.append(Item(key: key, tap: tap, retry: retry, receivedAt: receivedAt, session: session, label: title,
+                            unconfirmed: unconfirmed))
         return true
     }
 
@@ -91,12 +99,13 @@ public struct WatchNotificationQueue<Tap: Sendable>: Sendable {
 
     @discardableResult
     public mutating func finish(_ item: Item, message: String, retry: Bool = false,
-                                confirmDelete: Tap? = nil, showTasks: Bool = false) -> Bool {
+                                confirmDelete: Tap? = nil, showTasks: Bool = false, unconfirmed: Bool = false) -> Bool {
         guard current?.id == item.id else { return false }
         current = nil
         guard sent else { notSent(item); return false }
         receipts.append(Receipt(message: message, retry: retry ? item.retry : nil, confirmDelete: confirmDelete,
-                                showTasks: showTasks, session: item.session, label: item.label))
+                                showTasks: showTasks, session: item.session, label: item.label,
+                                unconfirmed: unconfirmed))
         return true
     }
 
@@ -121,14 +130,19 @@ public struct WatchNotificationQueue<Tap: Sendable>: Sendable {
     }
 
     public mutating func signOut() {
-        let hadWork = current != nil || hasPending
+        let lost = current != nil || hasPending || receipts.contains(where: \.unconfirmed)
         self = Self()
-        if hadWork { receipts.append(Receipt(message: "Couldn’t confirm the result. Sign in on your iPhone and check Jarvis.")) }
+        if lost {
+            receipts.append(Receipt(message: "Couldn’t confirm the result. Sign in on your iPhone and check Jarvis.",
+                                    unconfirmed: true))
+        }
     }
 
     private mutating func notSent(_ item: Item, changed: Bool = false) {
-        receipts.append(Receipt(message: changed ? "Not sent. Your sign-in changed. Check Jarvis on your iPhone." :
-                                    "Not sent. Check Jarvis on your iPhone.", retry: changed ? nil : item.retry,
-                                session: changed ? nil : item.session, label: changed ? nil : item.label))
+        // Leaving before a retry says nothing about the earlier request.
+        let outcome = item.unconfirmed ? "Couldn’t confirm the result." : "Not sent."
+        receipts.append(Receipt(message: outcome + (changed ? " Your sign-in changed." : "") + " Check Jarvis on your iPhone.",
+                                retry: changed ? nil : item.retry, session: changed ? nil : item.session,
+                                label: changed ? nil : item.label, unconfirmed: item.unconfirmed))
     }
 }

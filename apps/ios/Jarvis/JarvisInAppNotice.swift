@@ -54,11 +54,11 @@ final class JarvisNotificationResponses {
         if signingOut {
             UserDefaults.standard.removeObject(forKey: Self.reminderKey)
             UserDefaults.standard.removeObject(forKey: Self.responseKey)
+        } else {
+            // Running actions and unread results that may have landed. Each is in only one of the two.
+            for tap in running.values.map(\.tap) + results.unconfirmed { uncertain(tap) }
         }
-        for pending in running.values {
-            if !signingOut { uncertain(pending.tap) }
-            pending.task.cancel()
-        }
+        for pending in running.values { pending.task.cancel() }
         running.removeAll()
         results = JarvisNotificationResults()
     }
@@ -75,12 +75,7 @@ final class JarvisNotificationResponses {
 
     func dropped(_ tap: JarvisNotificationTap) {
         guard tap.item.actionKey != nil, tap.account == JarvisOpeningMemory().account else { return }
-        let tasks = switch tap.item {
-        case .reminder, .response(.undo): true
-        default: false
-        }
-        results.append(Receipt(tasks ? "Not sent. Check Tasks." : "Not sent. Check Needs you in Chat.",
-                               for: tap, openTasks: tasks))
+        results.append(Receipt(interrupted: tap))
     }
 
     func dismiss(_ id: UUID) {
@@ -95,7 +90,8 @@ final class JarvisNotificationResponses {
               !JarvisComposition.accountAccessSuspended, let key = tap.item.actionKey, running[key] == nil else { return }
         results.take(id)
         // Approval applies only to this one visible preview. Every retry goes back through the read.
-        send(JarvisNotificationTap(tap.item, account: tap.account, label: tap.label), client: client, confirmDelete: confirmDelete)
+        send(JarvisNotificationTap(tap.item, account: tap.account, label: tap.label, unconfirmed: tap.unconfirmed),
+             client: client, confirmDelete: confirmDelete)
     }
 
     private func leaving(_ tap: JarvisNotificationTap) throws {
@@ -111,6 +107,8 @@ final class JarvisNotificationResponses {
         guard let client, unlocked, tap.account == JarvisOpeningMemory().account,
               !JarvisComposition.accountAccessSuspended else { dropped(tap); return }
         let progress = Receipt("Checking with Jarvis…", for: tap)
+        // An Undo review only reads. Every other send can change something.
+        let writes = if case .response(.undo) = tap.item { confirmDelete } else { true }
         let task = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
             let check: @Sendable () async throws -> Void = { [weak self] in
@@ -127,16 +125,23 @@ final class JarvisNotificationResponses {
                     case .moved, .done, .alreadyDone: true
                     default: false
                     }
-                    result = Receipt(response.message, for: tap, retry: response.canRetry, transient: transient,
+                    let after = tap.after(wrote: writes && running[key]?.sent == true, settled: response.isSettled)
+                    result = Receipt(response.message, for: after, retry: response.canRetry, transient: transient,
                                      openTasks: !response.canRetry && response.shouldOpenTasks)
                 case .response(let action):
                     let response = try await api.respond(to: action, confirmDelete: confirmDelete, beforeAnswer: check)
                     if case .undoPreview(let title) = response {
-                        result = unlocked ? Receipt(response.message, for: tap, preview: title)
-                                          : Receipt("Task not deleted. Review it again.", for: tap, retry: true)
+                        // The review found the task, so no earlier request deleted it.
+                        let reviewed = tap.after(wrote: false, settled: true)
+                        result = unlocked ? Receipt(response.message, for: reviewed, preview: title)
+                                          : Receipt("Task not deleted. Review it again.", for: reviewed, retry: true)
                     } else {
                         let transient = response == .answerSaved || response == .correctionSent || response == .undone
-                        result = Receipt(response.message, for: tap, retry: response.canRetry, transient: transient)
+                        let after = tap.after(wrote: writes && running[key]?.sent == true, settled: response.isSettled)
+                        // A Retry whose read-back failed keeps its button. Checking again never repeats a saved change.
+                        result = Receipt(response.message, for: after,
+                                         retry: response.canRetry || (tap.unconfirmed && response == .unverified),
+                                         transient: transient)
                     }
                 case .link, .notification: return
                 }
@@ -147,12 +152,14 @@ final class JarvisNotificationResponses {
                     dropped(tap)
                     return
                 }
-                if error as? JarvisClientError == .signInRequired { uncertain(tap) }
-                let retry = JarvisReplyNotificationTarget.isPassingSelectionFailure(error)
+                var after = tap.after(wrote: writes && running[key]?.sent == true, settled: false)
+                // A lost session clears the results. This one is counted with the other unread ones.
+                if error as? JarvisClientError == .signInRequired { after.unconfirmed = true }
+                let retry = tap.unconfirmed || JarvisReplyNotificationTarget.isPassingSelectionFailure(error)
                 if case .reminder = tap.item {
-                    result = Receipt(JarvisReminderOutcome.unverified.message, for: tap, retry: retry, openTasks: !retry)
+                    result = Receipt(JarvisReminderOutcome.unverified.message, for: after, retry: retry, openTasks: !retry)
                 } else {
-                    result = Receipt(JarvisNotificationResult.unverified.message, for: tap, retry: retry)
+                    result = Receipt(JarvisNotificationResult.unverified.message, for: after, retry: retry)
                 }
             }
             guard !Task.isCancelled else { return }
