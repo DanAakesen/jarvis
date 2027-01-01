@@ -275,7 +275,7 @@ Look first for the pickup comment, `<!-- jarvis-test-pickup:REQUEST_ID -->` in a
 1. Post the pickup comment with the row's `build` (or "not recorded") and the next step. Nothing merges automatically; merge only when the gates are met.
 2. A pickup comment does not finish an approval. Keep `test-approved` and follow it until delivery is verified and the issue is closed. Reopen an issue closed before delivery.
 3. Verify delivery of the change that was tested, on every surface the issue names: it is in `main` and released there. A server deployment or a `Refs` pull request alone never shows that an app shipped.
-4. Verify again, close the issue as completed and remove the label. Factory, Chat and Voice show it done only once it is closed; for an app they also say its release is not independently confirmed.
+4. Verify again, close the issue as completed and remove the label. Factory, Chat and Voice show it done only once it is closed; for an app they also say its release is not independently confirmed, and they keep it out of done while a pull request with its change is still open.
 
 Pickup comments never contain `Try:`, `Expect:` or `Build:` lines:
 

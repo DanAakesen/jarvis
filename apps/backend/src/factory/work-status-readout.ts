@@ -65,6 +65,9 @@ function waitReasons(warnings: unknown, language: ReadoutLanguage): string[] {
     if (warning === 'Delivery of the app is not confirmed.') return [words.appUnconfirmed];
     if (warning === 'The app release is not independently confirmed.') return [words.appUnproven];
     if (warning === 'The release is not independently confirmed.') return [words.unproven];
+    if (warning === 'The issue was closed without being completed.') return [words.dropped];
+    const unmerged = /^PR #(\d+) is not merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
+    if (unmerged) return [words.unmerged(Number(unmerged))];
     if (warning === 'Claimed, but no agent is executing it.') return [words.claimedIdle];
     const elsewhere = /^PR #(\d+) merged into .+; it is not delivered\.$/u.exec(warning)?.[1];
     return elsewhere ? [words.otherBranch(Number(elsewhere))] : [];
@@ -128,6 +131,8 @@ const wording = {
     appUnconfirmed: 'Delivery of the app is not confirmed.',
     appUnproven: 'The app release is not independently confirmed.',
     unproven: 'The release is not independently confirmed.',
+    dropped: 'It was closed without being completed.',
+    unmerged: (pull: number) => `Pull request #${pull} is not merged, so it is not delivered.`,
     claimedIdle: 'It is claimed, but no agent is working on it.',
     otherBranch: (pull: number) => `Pull request #${pull} merged into another branch, so it is not delivered.`,
     incomplete: 'Some of it could not be read, so this may be incomplete.',
@@ -151,6 +156,8 @@ const wording = {
     appUnconfirmed: 'Levering af appen er ikke bekræftet.',
     appUnproven: 'Udgivelsen af appen er ikke bekræftet særskilt.',
     unproven: 'Udgivelsen er ikke bekræftet særskilt.',
+    dropped: 'Sagen blev lukket uden at være fuldført.',
+    unmerged: (pull: number) => `Pull request #${pull} er ikke merget, så den er ikke leveret.`,
     claimedIdle: 'Sagen er taget, men ingen agent arbejder på den.',
     otherBranch: (pull: number) => `Pull request #${pull} er merget til en anden branch, så den er ikke leveret.`,
     incomplete: 'Noget kunne ikke læses, så det kan være ufuldstændigt.',

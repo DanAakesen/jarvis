@@ -30,7 +30,9 @@ const note2858 = 'Try: Ask one question in Chat.\nExpect: The sources show in th
 /** A repository GitHub would answer for: labels and comments written by Jarvis are what the next overview reads. */
 function github() {
   let clock = Date.now() - 60_000;
-  const issues = new Map<number, { title: string; labels: string[]; state: 'open' | 'closed'; updatedAt: number }>();
+  const issues = new Map<number, {
+    title: string; labels: string[]; state: 'open' | 'closed'; updatedAt: number; closedAt?: string; stateReason?: string;
+  }>();
   const comments = new Map<number, { author: string; body: string }[]>();
   const openPulls: FactoryBoardPullRequestSource[] = [];
   const mergedPulls = new Map<number, WorkPullRequest>();
@@ -117,8 +119,9 @@ function github() {
       return {
         issues: [...issues].map(([number, found]): FactoryBoardIssue => ({
           number, url: `https://github.com/dan/app/issues/${number}`, title: found.title, taskCode: null, labels: [...found.labels],
-          worker: null, state: found.state, updatedAt: new Date(found.updatedAt).toISOString(), closedAt: null,
+          worker: null, state: found.state, updatedAt: new Date(found.updatedAt).toISOString(), closedAt: found.closedAt ?? null,
           blockedBy: [], blockedByCount: 0, body: null,
+          ...(found.state === 'closed' ? { stateReason: found.stateReason ?? 'completed' } : {}),
         })),
         pullRequests: [...openPulls],
       };
@@ -135,6 +138,14 @@ function github() {
       return {
         number, url: open.url, state: 'open', draft: open.draft, checks: 'pending', mergeSha: null, baseBranch: 'main',
         linkedIssues: [...linkedIssueNumbers(open.body ?? '', 'dan/app')], refsIssues: [...refsIssueNumbers(text, 'dan/app')],
+        ...(open.openedAt ? { openedAt: open.openedAt } : {}),
+      };
+    },
+    readIssue: async (_repository, _token, number) => {
+      const found = issues.get(number)!;
+      return {
+        number, url: `https://github.com/dan/app/issues/${number}`, state: found.state,
+        stateReason: (found.stateReason ?? 'completed') as 'completed' | 'not_planned', closedAt: found.closedAt ?? null,
       };
     },
     readPullNaming: async (_repository, _token, number) => {
@@ -552,6 +563,75 @@ describe('Factory test verdict', () => {
       number: 9, title: 'Follow-up', body: 'Refs #1', url: 'https://github.com/dan/app/pull/9', draft: false,
     });
     expect(await both(1)).toEqual(['Approved, waiting to merge', 'waiting']);
+  });
+
+  it('tells an approved issue closed as completed the same in both Factory views and Chat', async () => {
+    const repository = github();
+    for (const [number, area] of [
+      [1, 'iphone'], [2, 'backend'], [3, 'iphone'], [4, 'iphone'], [5, 'backend'], [6, 'backend'], [11, 'windows'], [12, 'backend'],
+    ] as const) {
+      repository.add(number, ['awaiting-test', `area:${area}`]);
+    }
+    const failedSha = 'f'.repeat(40);
+    const merged = (number: number, mergeSha: string, refsIssues: number[], baseBranch = 'main', ago = 3_600_000) =>
+      repository.mergedPulls.set(number, {
+        number, url: `https://github.com/dan/app/pull/${number}`, state: 'merged', draft: false, checks: 'passed', mergeSha,
+        mergedAt: new Date(Date.now() - ago).toISOString(), baseBranch, linkedIssues: [], refsIssues,
+      });
+    merged(7, sha, [1, 2, 3, 5, 12]);
+    // Issue 11 only reached a round branch.
+    merged(13, 'a'.repeat(40), [11], 'round/windows-1');
+    // Issue 4 was only tried on a preview, and the release of issue 6 fails after his approval.
+    const open = (number: number, refs: string, openedAt: number) => repository.openPulls.push({
+      number, title: 'Round', body: `Refs ${refs}`, url: `https://github.com/dan/app/pull/${number}`, draft: false,
+      openedAt: new Date(openedAt).toISOString(),
+    });
+    open(9, '#3, #4, #12', Date.now() - 1_800_000);
+    const at = new Date(Date.now() - 1_800_000).toISOString();
+    repository.records.releases = [{ id: '1', version: '1', sha, status: 'released', createdAt: at, releasedAt: at }];
+    repository.records.deployments = [{ id: '1', releaseId: '1', environment: 'production', status: 'success', at }];
+    merged(8, failedSha, [6]);
+    repository.records.releases.push({ id: '2', version: '2', sha: failedSha, status: 'released', createdAt: at, releasedAt: at });
+    const { read, item, send, chat } = await factory(repository);
+    const numbers = [1, 2, 3, 4, 5, 6, 11, 12];
+    for (const number of numbers) {
+      const offered = await item(number);
+      expect((await send(number, request(offered.test!.revision, { verdict: 'approved', reasons: [] }))).statusCode).toBe(200);
+    }
+    repository.records.releases[1] = { ...repository.records.releases[1]!, status: 'failed', releasedAt: null };
+    const closedAt = new Date().toISOString();
+    for (const number of numbers) {
+      const found = repository.issues.get(number)!;
+      Object.assign(found, { state: 'closed', closedAt, stateReason: number === 5 ? 'not_planned' : 'completed' });
+      found.labels = found.labels.filter((label) => label !== 'test-approved');
+      found.updatedAt = Date.now();
+    }
+    // A follow-up opened or merged after the closure does not undo it.
+    open(10, '#1', Date.now() + 60_000);
+    merged(14, failedSha, [1], 'main', -60_000);
+    apps.at(-1)!.publishFactoryBoardChange('2', 'github_webhook');
+    const detailed = await read();
+    const compact = await read('&include=tests');
+    const told: Record<number, unknown[]> = {};
+    for (const number of numbers) {
+      const [full, short] = [detailed, compact].map((view) => view.items.find((entry) => entry.issue.number === number)!);
+      expect([short!.tone, short!.headline]).toEqual([full!.tone, full!.headline]);
+      told[number] = [full!.tone, full!.headline, full!.pr?.number ?? null, (await chat(number)).verdict];
+    }
+    expect(told).toEqual({
+      1: ['done', 'Approved and closed — PR #7 merged', 7, 'completed'],
+      2: ['done', 'Merged and live — PR #7', 7, 'delivered'],
+      3: ['queued', 'Approved — PR #9 is not merged into main', 9, 'unconfirmed'],
+      4: ['queued', 'Approved — PR #9 is not merged into main', 9, 'unconfirmed'],
+      5: ['queued', 'Closed as not planned', 7, 'unconfirmed'],
+      6: ['queued', 'The deployment of the merged work failed', 8, 'waiting'],
+      11: ['queued', 'Approved — PR #13 is not merged into main', null, 'unconfirmed'],
+      // A server change that is live stays delivered beside an open follow-up.
+      12: ['done', 'Merged and live — PR #7', 7, 'delivered'],
+    });
+    for (const view of [detailed, compact]) expect(view.counts).toMatchObject({ done: 3, queued: 5, total: 8 });
+    const app = detailed.items.find((entry) => entry.issue.number === 1)!;
+    expect(app.steps.at(-1)).toMatchObject({ state: 'unknown', detail: 'The app release is not independently confirmed' });
   });
 
   it.each([

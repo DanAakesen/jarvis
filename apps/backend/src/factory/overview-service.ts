@@ -7,15 +7,15 @@ import type { GitHubActionsDeploymentRun } from '../github/actions-runs.js';
 import { createGitHubActionsRunClient } from '../github/actions-runs.js';
 import type { IssueTimelineEntry } from '../github/issues.js';
 import {
-  awaitsDanTest, createFactoryBoard, refsIssueNumbers, type FactoryBoardPullRequestSource, type FactoryBoardReader,
-  type WorkPullRequest, type PullNaming,
+  awaitsDanTest, createFactoryBoard, linkedIssueNumbers, refsIssueNumbers, type FactoryBoardPullRequestSource,
+  type FactoryBoardReader, type WorkPullRequest, type PullNaming,
 } from './board.js';
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs, withoutTestMarkers,
-  type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewBuild, type OverviewInput,
-  type RefsDisplay, type RefsPull,
+  approvedClosures, buildFactoryOverview, deliveredMerge, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs,
+  withoutTestMarkers, type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence, type OverviewBuild,
+  type OverviewInput, type RefsDisplay, type RefsPull,
 } from './overview.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseCapture } from './release-capture.js';
@@ -663,11 +663,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
 
   /**
    * The newest open and merged pull requests that only refer to each issue that has no closing pull request of its own or awaits a
-   * test. `unread` are the issues where one could not be told from documentation.
+   * test. `unread` are the issues where one could not be told from documentation. For an approved closed issue, what existed at
+   * the closure is read: also the closing pull requests still open, and a merge that only reached another branch.
    */
   async function readRefs(
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[], open: readonly FactoryBoardPullRequestSource[],
     referring: ReadonlyMap<number, readonly WorkPullRequest[]>, records: ReleaseViewRecords,
+    closures: ReadonlyMap<number, number>,
   ): Promise<{ refs: Map<number, RefsDisplay>; unread: Set<number> }> {
     const refs = new Map<number, RefsDisplay>();
     const unread = new Set<number>();
@@ -697,12 +699,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     const ordered = [...cards].sort((left, right) =>
       Number(state.recheck.has(right.issue.number)) - Number(state.recheck.has(left.issue.number)));
     for (const { issue, pr } of ordered) {
-      if (pr && !awaitsDanTest(issue)) continue;
-      const openPull = await firstDelivery(issue.number,
-        [...openByIssue.get(issue.number) ?? []].sort((left, right) => right.number - left.number), false);
+      const closedAt = closures.get(issue.number);
+      if (pr && !awaitsDanTest(issue) && closedAt === undefined) continue;
+      const after = (time: string | undefined) => closedAt !== undefined && Date.parse(time ?? '') > closedAt;
+      const candidates = closedAt === undefined ? openByIssue.get(issue.number) ?? []
+        : open.filter((pull) => !after(pull.openedAt) && (linkedIssueNumbers(pull.body ?? '', project.repo).has(issue.number) ||
+          openByIssue.get(issue.number)?.includes(pull)));
+      const openPull = await firstDelivery(issue.number, [...candidates].sort((left, right) => right.number - left.number), false);
       // A merge that cannot be placed in time may be the newest delivery, unless it is documentation only.
-      const landed = (referring.get(issue.number) ?? []).filter((pull) => pull.state === 'merged' &&
-        (pull.baseBranch ?? project.default_branch) === project.default_branch);
+      const merges = (referring.get(issue.number) ?? []).filter((pull) => pull.state === 'merged' && !after(pull.mergedAt));
+      const landed = merges.filter((pull) => (pull.baseBranch ?? project.default_branch) === project.default_branch);
       const timed = (pull: WorkPullRequest) =>
         Boolean(pull.baseBranch && pull.mergeSha && Number.isFinite(Date.parse(pull.mergedAt ?? '')));
       for (const pull of landed.filter((pull) => !timed(pull))) {
@@ -719,7 +725,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         if (only === undefined) unread.add(issue.number);
         else if (!only) tied.push(pull.mergeSha!);
       }
-      if (!openPull && !merged) continue;
+      const away = closedAt === undefined ? undefined : await firstDelivery(issue.number,
+        merges.filter((pull) => !landed.includes(pull))
+          .sort((left, right) => Date.parse(right.mergedAt ?? '') - Date.parse(left.mergedAt ?? '')), true);
+      if (!openPull && !merged && !away) continue;
       const checks = openPull ? records.pullRequests.find((record) => record.number === openPull.number)?.checks : undefined;
       const shownOpen: RefsPull | undefined = openPull
         ? { number: openPull.number, url: openPull.url, draft: openPull.draft, checks: checks ? checkStates[checks] : 'none' }
@@ -731,6 +740,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           mergeSha: merged.mergeSha!, mergedAt: Date.parse(merged.mergedAt!), baseBranch: merged.baseBranch!,
           ...(tied.length ? { tied } : {}),
         } : undefined,
+        elsewhere: away ? { number: away.number, mergedAt: Date.parse(away.mergedAt ?? '') } : undefined,
       });
     }
     return { refs, unread };
@@ -756,6 +766,8 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const taskMap = new Map(tasks.map((task) => [task.id, task]));
       const milestones = new Map(source.issues.flatMap((issue) => issue.milestone ? [[issue.number, issue.milestone] as const] : []));
       const opened = new Map(source.issues.flatMap((issue) => issue.openedAt ? [[issue.number, issue.openedAt] as const] : []));
+      const closedAs = new Map(source.issues.flatMap((issue) =>
+        issue.stateReason === undefined ? [] : [[issue.number, issue.stateReason] as const]));
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
       const verdicts = await readVerdicts(project);
@@ -786,9 +798,10 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         const found = state.evidence.get(`${card.issue.number}:${card.issue.closedAt}`)?.referring;
         return found?.length ? [[card.issue.number, found] as const] : [];
       }));
-      const { refs, unread: unclassified } = await readRefs(state, project, token, cards, source.pullRequests, referring, records);
+      const { refs, unread: unclassified } = await readRefs(state, project, token, cards, source.pullRequests, referring, records,
+        approvedClosures(cards, setAside ? verdicts : null));
       const display: DisplayEvidence = {
-        notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs,
+        notes: new Map([...state.notes].map(([number, { note, request }]) => [number, { ...note, request }])), refs, unclassified,
         unread: new Set(timelineOf ? testing.flatMap(({ issue }) => state.notes.has(issue.number) ? [] : [issue.number]) : []),
       };
       const previous = state.snapshot;
@@ -800,7 +813,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       let unrefreshed: ReadonlySet<string> = new Set();
       const assemble = () => {
         const input: OverviewInput = {
-          board, milestones, opened, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
+          board, milestones, opened, closedAs, tasks: taskMap, evidence, actions: confirmed.actions(project.repo, now, lastKnownRuns), unrefreshed,
           deployNeeds: currentDeployNeeds(state, now), defaultBranch: project.default_branch, records, now,
           reason, reconciledAt, extraDrift: state.missed.map((entry) => entry.drift), verdicts: setAside ? verdicts : null, display,
         };

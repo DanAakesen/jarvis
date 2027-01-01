@@ -56,6 +56,8 @@ export interface OverviewInput {
   readonly milestones: ReadonlyMap<number, string>;
   /** When each issue was opened, where the board read said so. */
   readonly opened?: ReadonlyMap<number, string>;
+  /** Why GitHub closed each closed issue, where the board read said so. */
+  readonly closedAs?: ReadonlyMap<number, string | null>;
   readonly tasks: ReadonlyMap<string, TaskRecord>;
   readonly evidence: ReadonlyMap<number, IssueEvidence>;
   readonly actions: ReadonlyMap<string, GitHubActionsDeploymentRun | null>;
@@ -87,13 +89,18 @@ export interface RefsPull {
   readonly checks: 'none' | 'pending' | 'passing' | 'failing';
 }
 
-/** The open and the merged-into-default pull requests that only refer to an issue, documentation-only ones left out. */
+/**
+ * The open and the merged-into-default pull requests that only refer to an issue, documentation-only ones left out. For an
+ * approved closed issue `open` also holds pull requests that close it, and nothing opened or merged after the closure counts.
+ */
 export interface RefsDisplay {
   readonly open?: RefsPull | undefined;
   /** `tied` are other such merges in the same second as this one. */
   readonly merged?: (RefsPull & {
     readonly mergeSha: string; readonly mergedAt: number; readonly baseBranch: string; readonly tied?: readonly string[];
   }) | undefined;
+  /** For an approved closed issue: its newest merge that only reached another branch. */
+  readonly elsewhere?: { readonly number: number; readonly mergedAt: number } | undefined;
 }
 
 /**
@@ -127,6 +134,8 @@ export interface DisplayEvidence {
   readonly refs: ReadonlyMap<number, RefsDisplay>;
   /** Open test issues whose timeline could not be read, so their test is withheld. */
   readonly unread: ReadonlySet<number>;
+  /** Issues where a pull request could not be told from documentation, so `refs` may lack one. */
+  readonly unclassified?: ReadonlySet<number>;
 }
 
 export interface OverviewBuild {
@@ -157,6 +166,12 @@ export interface DeployNeedLookup {
 function verdictOf(card: BoardCard, verdicts: OverviewInput['verdicts']): FactoryTestVerdict | null {
   if (awaitsDanTest(card.issue)) return null;
   return testVerdictOf(card.issue) ?? verdicts?.get(card.issue.number)?.verdict ?? null;
+}
+
+/** The closed issues Dan had approved, with when each was closed. The saved verdict outlasts the label. */
+export function approvedClosures(cards: readonly BoardCard[], verdicts: OverviewInput['verdicts']): Map<number, number> {
+  return new Map(cards.flatMap((card) => card.issue.state === 'closed' && verdictOf(card, verdicts) === 'approved'
+    ? [[card.issue.number, Date.parse(card.issue.closedAt ?? '')] as const] : []));
 }
 
 /**
@@ -300,7 +315,51 @@ function isUndeployed(rollout: FactoryOverviewRollout | null | undefined): boole
   return rollout?.status === 'pending' || rollout?.status === 'failed';
 }
 
-function deriveClosed(
+const unmergedHeadline = (number: number, branch: string) => truncate(`Approved — PR #${number} is not merged into ${branch}`);
+
+function deriveClosed(card: BoardCard, evidence: IssueEvidence | undefined, input: OverviewInput): Derived {
+  return card.issue.state === 'closed' && verdictOf(card, input.verdicts) === 'approved'
+    ? deriveApprovedClosed(card, evidence, input) : deriveShipped(card, evidence, input);
+}
+
+/**
+ * A closed issue Dan approved. Closing it as completed completes it; what shipped is read as for a closing merge, from its
+ * newest `Refs` merge when nothing closes it. Known evidence against the release keeps it out of Done, as in Chat.
+ */
+function deriveApprovedClosed(card: BoardCard, evidence: IssueEvidence | undefined, input: OverviewInput): Derived {
+  const { number } = card.issue;
+  const reason = input.closedAs?.get(number);
+  if (reason !== undefined && reason !== 'completed') {
+    const headline = reason === 'not_planned' ? 'Closed as not planned' : 'Closed without being completed';
+    return {
+      tone: 'queued', headline, action: null, steps: stepsAt(0, 'current', headline), rollout: null, lookup: null, needOf: null,
+    };
+  }
+  if (!evidence || (evidence.failed && !evidence.pull) || input.display?.unclassified?.has(number)) {
+    return deriveShipped(card, undefined, input);
+  }
+  const refs = input.display?.refs.get(number);
+  const pull = evidence.pull ?? (refs?.merged ? {
+    number: refs.merged.number, url: refs.merged.url, mergeSha: refs.merged.mergeSha, baseBranch: refs.merged.baseBranch,
+    mergedAt: new Date(refs.merged.mergedAt).toISOString(),
+  } : null);
+  const shipped = deriveShipped(card, { ...evidence, pull }, input);
+  const serverOnly = serverProvesDelivery(card.issue.labels, card.issue.title, card.task?.branch);
+  const deliveredAt = Date.parse(pull?.mergedAt ?? '');
+  const outside = refs?.open ?? (refs?.elsewhere && !(refs.elsewhere.mergedAt <= deliveredAt) ? refs.elsewhere : undefined);
+  // For an app, a merged server part does not show that what is still outside the default branch shipped.
+  if (outside && (!serverOnly || !pull)) {
+    const headline = unmergedHeadline(outside.number, input.defaultBranch);
+    return { ...shipped, tone: 'queued', headline, steps: stepsAt(5, 'current', headline), rollout: null };
+  }
+  if (!pull || serverOnly || shipped.tone !== 'done') return shipped;
+  return {
+    ...shipped, headline: `Approved and closed — PR #${pull.number} merged`,
+    steps: stepsAt(6, 'unknown', 'The app release is not independently confirmed'),
+  };
+}
+
+function deriveShipped(
   card: BoardCard,
   evidence: IssueEvidence | undefined,
   input: OverviewInput,
@@ -736,8 +795,11 @@ function detailItem(
   let lookup: string | null = null;
   let needOf: DeployNeedLookup | null = null;
   const refs = !card.pr && !evidence?.pull ? display?.refs.get(number) : undefined;
-  if (refs?.open && (!refs.merged || refs.open.number > refs.merged.number)) {
-    const { number: pr, url, draft, checks } = refs.open;
+  // A closed approval held back shows the pull request that is still open; a completed one what it delivered.
+  const showOpen = refs?.open && (!refs.merged || (verdict === 'approved' && card.issue.state === 'closed'
+    ? base.headline === unmergedHeadline(refs.open.number, input.defaultBranch) : refs.open.number > refs.merged.number));
+  if (showOpen) {
+    const { number: pr, url, draft, checks } = refs!.open!;
     item = { ...item, pr: { number: pr, url, draft, checks } };
     // The clients draw a test's pipeline, and whether a merge is pending, from these steps.
     if (base.awaitingTest) item = { ...item, steps: testSteps(item.pr) };

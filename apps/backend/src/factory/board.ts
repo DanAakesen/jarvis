@@ -144,6 +144,8 @@ export interface FactoryBoardIssue {
   readonly milestone?: string;
   /** When the issue was opened; read with the board and not part of its cards. */
   readonly openedAt?: string;
+  /** Why GitHub closed it (`completed`, `not_planned`, ...); read with the board and not part of its cards. */
+  readonly stateReason?: string | null;
 }
 
 export interface FactoryBoardPullRequestSource {
@@ -153,6 +155,7 @@ export interface FactoryBoardPullRequestSource {
   readonly url: string;
   readonly draft: boolean;
   readonly headBranch?: string | null;
+  readonly openedAt?: string;
 }
 
 export interface FactoryBoardSource {
@@ -283,6 +286,7 @@ function issueFromGitHub(value: unknown): FactoryBoardIssue | null {
       ? { milestone: milestoneTitle } : {}),
     ...(typeof issue.created_at === 'string' && Number.isFinite(Date.parse(issue.created_at))
       ? { openedAt: new Date(issue.created_at).toISOString() } : {}),
+    ...(issue.state === 'closed' ? { stateReason: typeof issue.state_reason === 'string' ? issue.state_reason : null } : {}),
   };
 }
 
@@ -316,6 +320,8 @@ function pullRequestFromGitHub(value: unknown): FactoryBoardPullRequestSource {
     url: githubUrl(pullRequest.html_url),
     draft: pullRequest.draft,
     ...(headBranch ? { headBranch } : {}),
+    ...(typeof pullRequest.created_at === 'string' && Number.isFinite(Date.parse(pullRequest.created_at))
+      ? { openedAt: pullRequest.created_at } : {}),
   };
 }
 
@@ -1577,8 +1583,8 @@ export function linkedIssueNumbers(body: string | null, repository?: string): Se
 }
 
 /**
- * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It is for showing where an
- * issue's work is, never for delivery proof, completion, drift or holding a test back.
+ * Issues a pull request only refers to (`Refs #1, #2`). Rounds use this instead of a closing keyword. It shows where an issue's
+ * work is and, once Dan approved it, is its delivery; otherwise never delivery proof, completion, drift or holding a test back.
  */
 export function refsIssueNumbers(text: string | null, repository: string): Set<number> {
   const found = new Set<number>();
