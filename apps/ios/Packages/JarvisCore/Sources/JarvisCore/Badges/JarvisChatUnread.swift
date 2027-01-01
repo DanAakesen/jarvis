@@ -15,12 +15,15 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
     public private(set) var baseline: Int64?
     /// The newest message a latest page has held.
     private var top: Int64 = 0
+    /// In the order to read them: the newest first, one that could not be read behind the others.
     public private(set) var gaps: [Gap] = []
     public private(set) var unread: Set<Int64> = []
     /// Shown rows that a later read could still count.
     private var seen: Set<Int64> = []
     /// Replies alerts named that History has not answered for yet, with their conversation, empty when unknown.
     public private(set) var named: [Int64: String] = [:]
+    /// The last named reply asked for by itself; the next read goes on below it.
+    private var lastAsked: Int64?
     /// Whether the alerts still waiting have been asked for.
     private(set) var askedAlerts = false
 
@@ -70,7 +73,7 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
         let ids = page.messages.compactMap { Int64($0.id) }
         let newest = ids.max() ?? 0
         if baseline != nil, newest > top, let cursor = page.nextCursor, !ids.contains(where: { $0 <= top }) {
-            gaps.append(Gap(floor: top, cursor: cursor))
+            gaps.insert(Gap(floor: top, cursor: cursor), at: 0)
         }
         count(page.messages)
         if baseline == nil { baseline = newest }
@@ -92,6 +95,23 @@ public struct JarvisChatUnread: Codable, Equatable, Sendable {
             }
         }
         forget()
+    }
+
+    /// A gap whose page could not be read waits behind the others, so it never holds them up.
+    public mutating func postpone(_ gap: Gap) {
+        if let index = gaps.firstIndex(of: gap) { gaps.append(gaps.remove(at: index)) }
+    }
+
+    /// Named replies to ask for next: on from the last one asked and round to the newest again, so that ones that
+    /// cannot be read never hold up the rest.
+    func lookups(_ limit: Int) -> [(id: Int64, sessionID: String)] {
+        let newest = named.sorted { $0.key > $1.key }
+        let start = lastAsked.flatMap { last in newest.firstIndex { $0.key < last } } ?? 0
+        return (newest[start...] + newest[..<start]).prefix(limit).map { ($0.key, $0.value) }
+    }
+
+    mutating func asked(_ id: Int64) {
+        lastAsked = id
     }
 
     /// History's answer for one named reply: counted as in a page, or no longer there.
