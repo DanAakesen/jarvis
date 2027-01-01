@@ -612,7 +612,8 @@ describe('size: the door bounds what the model sees without changing what the to
       const catalogue = await world.client.call(turn, 'list_capabilities', {});
       expect(catalogue.outcome).toBe('ok');
       expect(catalogue.truncated).toBe(false);
-      expect(catalogue.raw).toBe(response.body);
+      // The whole answer, plus only the name a visual would use for it.
+      expect(JSON.parse(catalogue.raw)).toEqual({ ...response.json<object>(), resultRef: 'r1' });
     } finally {
       turn.close();
     }

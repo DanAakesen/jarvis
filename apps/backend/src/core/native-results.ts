@@ -142,6 +142,8 @@ export interface NativeResultTurnContext {
   readonly deletedCalendarEvents: Array<{ readonly calendarId: string; readonly eventId: string }>;
   /** Set by whichever component attached a visual for Dan during this call, so the route can report it to the turn. */
   visual?: boolean;
+  /** What this call attached is not the whole result: why, or '' when it does not say. */
+  partialVisual?: string;
 }
 
 /** Active only inside verified, non-smoke, non-brain authenticated tool executions. */
@@ -151,6 +153,12 @@ export const nativeResultTurn = new AsyncLocalStorage<NativeResultTurnContext>()
 export function markTurnVisual(): void {
   const turn = nativeResultTurn.getStore();
   if (turn) turn.visual = true;
+}
+
+/** Records that the attached visual leaves something out, so typed Chat never lets it stand alone. */
+export function markPartialVisual(reason = ''): void {
+  const turn = nativeResultTurn.getStore();
+  if (turn) turn.partialVisual = reason;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

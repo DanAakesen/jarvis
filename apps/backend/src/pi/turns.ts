@@ -235,6 +235,15 @@ export interface PiTurnGrant {
     readonly partialChange?: true;
     /** A Calendar batch stopped without a confirmed item. This is evidence of failure, never of a change. */
     readonly bookingFailure?: true;
+    /** A failed attempt that a later call of this turn provably replaced (`pi/mcp.ts`). It is neither told nor counted. */
+    readonly superseded?: true;
+    /** Typed Chat: what this call read or showed is not all of it, said in one sentence. A visual then never stands alone. */
+    readonly gap?: string;
+    /** Typed Chat: a visual of this call is in the reply and leaves something out. */
+    readonly partialVisual?: true;
+    /** Typed Chat: the name of this read's result, and the results a visual call says it is drawn from (`call_tool` `shows`). */
+    readonly ref?: string;
+    readonly shows?: readonly string[];
     /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
     readonly bookingTargets?: string;
     readonly bookingReplay?: true;
@@ -243,6 +252,11 @@ export interface PiTurnGrant {
     /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */
     readonly area?: string;
   }[];
+  /**
+   * Typed Chat calls that leave no receipt: a bridge read, or a call the route never answered. No visual speaks for them; only a
+   * failed or incomplete one is ever told.
+   */
+  readonly unreceipted: PiTurnGrant['receipts'];
   /** Bridge calls still in flight or with an unknown outcome (not cleanly answered by the remote service). */
   readonly remote: { unverified: number };
   /** Content-free diagnostics from the latest completed discovery and from authenticated Azure call attempts. */
@@ -297,7 +311,7 @@ export interface PiTurnGrant {
 }
 
 export interface PiTurnRegistry {
-  open(input: Omit<PiTurnGrant, 'calendarDiscovery' | 'turn' | 'discovered' | 'results' | 'writeOutcomes' | 'receipts' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
+  open(input: Omit<PiTurnGrant, 'calendarDiscovery' | 'turn' | 'discovered' | 'results' | 'writeOutcomes' | 'receipts' | 'unreceipted' | 'remote' | 'azure' | 'actions' | 'actionRuns' | 'remoteTools' | 'identities' | 'pushes' | 'requests'>): PiTurnGrant;
   resolve(turn: unknown): PiTurnGrant | undefined;
   resolveActivation(id: unknown): PiTurnGrant | undefined;
   /** The live grant of a brain wake, by run id. Brain-only tools prove they run inside a real wake with it. */
@@ -340,7 +354,7 @@ export function createPiTurnRegistry(): PiTurnRegistry {
       if (grants.size >= maxOpenTurns) throw new Error('Too many open PI turns');
       const turn = `jt-${randomBytes(16).toString('base64url')}`;
       const grant: PiTurnGrant = {
-        ...input, turn, calendarDiscovery: calendarDiscovery.getStore() ?? {}, discovered: new Set(), results: [], writeOutcomes: [], receipts: [], remote: { unverified: 0 },
+        ...input, turn, calendarDiscovery: calendarDiscovery.getStore() ?? {}, discovered: new Set(), results: [], writeOutcomes: [], receipts: [], unreceipted: [], remote: { unverified: 0 },
         azure: { catalogue: 'not_searched', attempts: 0, undiscoveredRefusals: 0 },
         actions: { count: 0 }, actionRuns: [], remoteTools: new Map(), identities: { asked: new Map(), reused: false },
         pushes: { count: 0 }, requests: { count: 0, completed: 0 },

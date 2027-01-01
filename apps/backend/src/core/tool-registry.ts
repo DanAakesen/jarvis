@@ -36,9 +36,12 @@ export interface JarvisTool {
   readonly sensitive?: boolean;
   /**
    * The tool's only effect is showing Dan a visual (it is still classified as an action). A turn whose receipts are all
-   * successful presentations of a visual Dan can see needs no words; any other action still does.
+   * successful presentations of a visual Dan can see needs no words; any other action still does. A function names the
+   * arguments that only present, and counts in typed Chat only.
    */
-  readonly presentationOnly?: true;
+  readonly presentationOnly?: true | ((input: Record<string, unknown>) => boolean);
+  /** The visual holds the model's own content, so in typed Chat a later call that shows one replaces a refused attempt. */
+  readonly composesVisual?: true;
   /**
    * The same call may safely run again for work a wake already tried: it recognises what it wrote and only completes what is
    * missing. Every other action tool is refused when an earlier attempt at the same work already ran it with the same arguments.

@@ -17,7 +17,7 @@ import {
 } from '@jarvis/contracts';
 import { appleMapsGuidance, generatedViewValidationOptions, proseViewGuidance } from './generated-view-validation.js';
 import { htmlDeliveryId, isHtmlAppView, voiceWindowSourceItemId } from './html-delivery.js';
-import { markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
+import { markPartialVisual, markTurnVisual, nativeResultTurn, visualAnswerRule } from './native-results.js';
 import { ToolFailure, ToolRefusal, type JarvisTool } from './tool-registry.js';
 import { isNewerMessage } from './work-context.js';
 
@@ -183,6 +183,7 @@ export async function deliverChatWindow(app: FastifyInstance, sessionId: string,
       app.nativeResults?.syncDeliveredChatWindow(nativeTurn.ownerId, nativeTurn.turnId, windowId, view, block);
     }
     markTurnVisual();
+    if (view.source.status === 'partial') markPartialVisual(view.source.reason);
   }
   // Browsers show generated content in the workspace; native Chat renders the saved inline block.
   try {
@@ -258,6 +259,7 @@ export const showInChatTool: JarvisTool = {
     isChatBlock(input, { stored: false }),
   execution: { defaultEffect: 'read' },
   sensitive: true,
+  composesVisual: true,
   explainInvalidInput: appleMapsGuidance,
   async execute(input, request) {
     const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);
@@ -288,7 +290,8 @@ export const showInChatTool: JarvisTool = {
     }
     const partial = (input as { source?: { status?: unknown } }).source?.status === 'partial';
     // A partial block needs its caveat in words, so it never makes the turn visual-only.
-    if (!partial) markTurnVisual();
+    if (partial) markPartialVisual(block.source.reason);
+    else markTurnVisual();
     return {
       blockId: existing ? existing.id : block.id,
       confirmation: `The block will appear under your reply. ${visualAnswerRule}` +

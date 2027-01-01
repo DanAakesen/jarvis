@@ -166,9 +166,9 @@ interface Telling { readonly text: string; readonly link?: string | undefined }
 export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const { language } = evidence;
   // A rephrased replay can return only skipped slots. Keep the original itemization, including its uncertainty.
-  const receipts = evidence.receipts.filter((receipt, index, all) =>
-    !receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
-      (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved)));
+  const receipts = evidence.receipts.filter((receipt, index, all) => !receipt.superseded &&
+    (!receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
+      (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved))));
   const confirmed = (receipt: Receipt) => receipt.action && receipt.changed === true && !receipt.presentationOnly && !receipt.failed && !receipt.unresolved;
   const hasChange = (receipt: Receipt) => confirmed(receipt) || (receipt.action && !!receipt.partialChange);
   const changeAfter = receipts.map((_, at) => receipts.slice(at + 1).filter(hasChange));
@@ -176,8 +176,9 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const mayBeSuperseded = (receipt: Receipt, at: number) =>
     changeAfter[at]!.some(change => receipt.area === undefined || change.area === undefined || change.area === receipt.area);
   // A read whose result is on Dan's screen is not repeated in words; an action is always told.
+  const named = new Set(receipts.flatMap(receipt => receipt.visual && !receipt.gap ? receipt.shows ?? [] : []));
   const entries = receipts.map((receipt, at) => ({ receipt, earlier: !receipt.action && mayBeSuperseded(receipt, at) }))
-    .filter(({ receipt }) => receipt.action || !receipt.visual);
+    .filter(({ receipt }) => receipt.action || !(receipt.visual || receipt.partialVisual || (receipt.ref && named.has(receipt.ref))));
   const group = ({ receipt, earlier }: { receipt: Receipt; earlier: boolean }) =>
     hasChange(receipt) ? 0 : receipt.action ? 1 : earlier ? 3 : 2;
   const ordered = [0, 1, 2, 3].flatMap(rank => entries.filter(entry => group(entry) === rank));
@@ -192,7 +193,7 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     }, []);
   const answers = tellings(receipt => receipt.answer);
   // A list of matches is only search evidence, so it is told beside a write, but never beside the answer of a read it could stand in for.
-  const readAnswered = receipts.some(receipt => !receipt.action && !receipt.visual && !receipt.partialReadout && receipt.answer?.trim());
+  const readAnswered = entries.some(({ receipt }) => !receipt.action && !receipt.partialReadout && receipt.answer?.trim());
   const told = readAnswered ? answers : tellings(receipt => receipt.answer ?? receipt.partial);
   const firstEarlier = told.findIndex(item => item.earlier);
   const lines = firstEarlier < 0 ? told : [...told.slice(0, firstEarlier), { text: recoveryCopy.earlier[language], earlier: false }, ...told.slice(firstEarlier)];
@@ -217,6 +218,10 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
     retainedResult = 'partial_readout';
   }
   const rest: string[] = [];
+  // Beside a visual that was to need no words, what it or its source left out is said.
+  if (receipts.some(receipt => receipt.visual || receipt.partialVisual)) {
+    rest.push(...receipts.flatMap(receipt => receipt.gap && !told.some(item => item.text.includes(receipt.gap!)) ? [receipt.gap] : []));
+  }
   if (!evidence.completedBooking && !complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
   if (receipts.some(receipt => receipt.failed && !receipt.unresolved && !receipt.partialChange && !receipt.bookingFailure)) rest.push(recoveryCopy.generic[language]);
   rest.push(...unresolved);

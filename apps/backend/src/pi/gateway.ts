@@ -791,7 +791,8 @@ function actionUnverified(turn: ResponseTurn, closed = false): boolean {
  * and never an effect that still has to be confirmed. A call the display never reached, or that failed or is unresolved, is not.
  */
 const settledPresentation = (receipt: PiTurnGrant['receipts'][number]): boolean =>
-  receipt.action && receipt.presentationOnly === true && receipt.visual === true && !receipt.failed && !receipt.unresolved;
+  receipt.action && receipt.presentationOnly === true && (receipt.visual === true || receipt.partialVisual === true) &&
+  !receipt.failed && !receipt.unresolved;
 
 /**
  * What this server's own door ledger proves, whatever the stream said: no action ran, is running or is in flight, and every
@@ -821,15 +822,22 @@ function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, langu
   });
 }
 
+/** The results a complete shown visual names as drawn from (`call_tool` `shows`). */
+const namedByVisual = (calls: PiTurnGrant['receipts']): ReadonlySet<string> =>
+  new Set(calls.flatMap(call => call.visual && !call.gap ? call.shows ?? [] : []));
+
 /**
  * A visual Dan can see is the whole answer only when it accounts for every call of the turn: each call produced a display itself
- * (`visual`) or only presented one. Nothing records which earlier read a model-composed visual shows, so a read that produced no
- * display of its own is a result of its own, told with or without words and never silenced by a display beside it. An action is told
- * in words, even when its receipt carries a visual, unless the tool only presents it, and a failed call always is.
+ * (`visual`) or only presented one, or is a read the visual names, and nothing was left out of any of it. Any other read is a result
+ * of its own, never silenced by a display beside it. An action is told in words, even when its receipt carries a visual, unless the
+ * tool only presents it, and a failed call always is. A name only counts when the model `finished` the reply: a cut-off turn may
+ * still have owed words about what it read.
  */
-function visualIsTheAnswer(grant: PiTurnGrant): boolean {
-  return grant.receipts.length > 0 && grant.receipts.every(receipt =>
-    !receipt.failed && !receipt.unresolved && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
+function visualIsTheAnswer(grant: PiTurnGrant, finished = false): boolean {
+  const calls = [...grant.receipts, ...grant.unreceipted].filter(call => !call.superseded);
+  const named = finished ? namedByVisual(calls) : new Set<string>();
+  return calls.some(call => call.visual) && calls.every(call => !call.failed && !call.unresolved && !call.gap &&
+    (call.visual ? !call.action || call.presentationOnly === true : !call.action && call.ref !== undefined && named.has(call.ref)));
 }
 
 /** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
@@ -841,7 +849,9 @@ function recordedRecovery(turn: ResponseTurn, language: Language, completedBooki
   const readsOnly = ledgerShowsReadsOnly(turn.grant);
   const unverified = actionUnverified(turn, readsOnly);
   const effects = effectsPossible(turn, readsOnly);
-  const recovery = recoveryWords({ receipts: turn.grant.receipts, language, unverified, effects, completedBooking });
+  // A failed or incomplete call that left no receipt is still told.
+  const receipts = [...turn.grant.receipts, ...turn.grant.unreceipted.filter(call => call.failed || call.gap)];
+  const recovery = recoveryWords({ receipts, language, unverified, effects, completedBooking });
   return { unverified, effects, recovery };
 }
 
@@ -867,7 +877,7 @@ function withRecordedOutcome(error: PiGatewayError, turn: ResponseTurn | undefin
   if (!recovery.told && !recoveryKinds.has(kind)) return kind === error.kind ? error : new PiGatewayError(error.code, kind, { cause: error, detail: error.detail });
   // Chat keeps the blocks of a turn only beside a told message, so a reply that was not written must not cost Dan a visual he can
   // see, whatever else failed or is unconfirmed beside it. A visual receipt is always a call that finished and is not a failure.
-  const keepsVisual = grant.receipts.some(receipt => receipt.visual === true && !receipt.failed);
+  const keepsVisual = grant.receipts.some(receipt => (receipt.visual === true || receipt.partialVisual === true) && !receipt.failed);
   return new PiGatewayError(error.code, kind, {
     cause: error, detail: error.detail, words: recovery.words,
     ...(recovery.itemizedBooking ? { itemizedBooking: true } : {}),
@@ -2145,7 +2155,7 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       // Even long pre-tool text retained in the stream cannot answer a later incomplete booking.
       if (grant.receipts.length && !segment.trim() && (!retainedReply || hasItemizedBooking(grant.receipts))) {
-        if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+        if (!visualIsTheAnswer(grant, true)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }
       if (segment.trim()) {
