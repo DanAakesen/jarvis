@@ -158,6 +158,12 @@ export function createVaultIndexFake(): VaultIndexStore & {
           note.chunks.some((chunk) => chunk.embedding === null || chunk.embeddingModel !== embeddingModel),
       }));
     },
+    async embeddedSections(path, sha, model, signal) {
+      signal.throwIfAborted();
+      const note = notes.get(path);
+      return note?.blobSha === sha ? note.chunks.filter(chunk =>
+        chunk.heading.length < 500 && (model === null || chunk.embeddingModel === model) && chunk.embedding !== null) : undefined;
+    },
     async replaceFile(path, sha, title, chunks, links, signal, options) {
       signal.throwIfAborted();
       if (!/^[\da-f]{40}$/u.test(sha) || chunks.length > 512 || links.length > 512) throw new TypeError('Vault index entry is invalid');
@@ -168,7 +174,7 @@ export function createVaultIndexFake(): VaultIndexStore & {
         if (!valid) throw new TypeError('Vault index embedding is invalid');
       }
       const previous = notes.get(path);
-      if (options?.onlyIfCurrent && previous?.blobSha !== sha) return;
+      if (options && previous?.blobSha !== options.expectedBlobSha) return;
       const indexedAt = previous?.blobSha === sha ? previous.indexedAt : new Date();
       notes.set(path, { blobSha: sha, title, chunks: [...chunks], links: [...links], indexedAt });
     },

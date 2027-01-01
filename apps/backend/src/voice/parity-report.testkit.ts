@@ -111,17 +111,17 @@ export interface ObserveOptions { readonly background?: (text: string, role: str
 
 type StoredFact = Observation['stored'][number];
 
-// Ordinary Voice and Live both log as voice. The gateway and logger tests check these
-// per-turn diagnostics. Keep every other field, including any copy on a Chat record.
-const voiceTurnDiagnostics = [
-  'admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'contextReadyMs', 'activationReadyMs',
-  'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'responseDoneMs', 'turnHash',
+// Compare reply presence and outcomes, not elapsed times. Only Voice has a tool correlation hash.
+const foregroundTimings = [
+  'admittedMs', 'budgetReadyMs', 'conversationReadyMs', 'memoryReadyMs', 'contextReadyMs', 'activationReadyMs',
+  'firstSendMs', 'firstStreamEventMs', 'firstToolItemMs', 'firstAnswerTextMs', 'responseDoneMs', 'settledMs',
 ];
 
 export function observePiTurnLog(record: Record<string, unknown>): Record<string, unknown> {
   return {
     ...without(record, 'time', 'firstTextMs', 'totalMs', 'reqId', 'level', 'service',
-      ...(record.channel === 'voice' ? voiceTurnDiagnostics : [])),
+      ...foregroundTimings, ...(record.channel === 'voice' ? ['turnHash'] : [])),
+    sawAnswerText: typeof record.firstAnswerTextMs === 'number',
     sawText: typeof record.firstTextMs === 'number', timed: typeof record.totalMs === 'number',
   };
 }

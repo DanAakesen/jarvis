@@ -12,6 +12,7 @@ import {
   testVerdictOf,
 } from './board.js';
 import type { DeployNeed } from './deploy-need.js';
+import type { TimelineMember } from './release-timeline.js';
 import { resolveRollout } from './rollout.js';
 import {
   approvedHeadline, failedTestHeadline, testDeviceKeysOf, testRevision, type TestNote,
@@ -52,6 +53,8 @@ export interface IssueEvidence {
 export interface OverviewInput {
   readonly board: FactoryBoard;
   readonly milestones: ReadonlyMap<number, string>;
+  /** When each issue was opened, where the board read said so. */
+  readonly opened?: ReadonlyMap<number, string>;
   readonly tasks: ReadonlyMap<string, TaskRecord>;
   readonly evidence: ReadonlyMap<number, IssueEvidence>;
   readonly actions: ReadonlyMap<string, GitHubActionsDeploymentRun | null>;
@@ -134,6 +137,8 @@ export interface OverviewBuild {
   readonly deployNeedLookups: readonly DeployNeedLookup[];
   /** Each offered test's revision as releases before the test request was part of it built it. */
   readonly legacyRevisions: ReadonlyMap<number, string>;
+  /** Every listed item, before any list is cut, as the release history records it. */
+  readonly members: readonly TimelineMember[];
 }
 
 export interface DeployNeedLookup {
@@ -512,6 +517,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
   const detailed: FactoryOverviewItem[] = [];
   const testDevices = new Map<number, (keyof FactoryTestDeviceCounts)[]>();
   const legacyRevisions = new Map<number, string>();
+  const members: TimelineMember[] = [];
   let anyStale = board.stale || now - boardFetchedAt > overviewStaleAfterMs;
   for (const column of board.columns) {
     for (const card of column.cards) {
@@ -552,6 +558,7 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
         ...(derived.awaitingTest ? { awaitingTest: true as const } : {}),
       };
       items.push(item);
+      members.push(memberOf(card, item, input.opened?.get(card.issue.number)));
       const detail = detailItem(card, column.id, item, evidence, input);
       if (detail.lookup) lookups.add(detail.lookup);
       if (detail.needOf) needs.set(detail.needOf.sha, detail.needOf);
@@ -607,6 +614,22 @@ export function buildFactoryOverview(input: OverviewInput): OverviewBuild {
     actionsLookups: [...lookups],
     deployNeedLookups: [...needs.values()],
     legacyRevisions,
+    members,
+  };
+}
+
+/** The item as the release history records it: the same group the counts above put it in. */
+function memberOf(card: BoardCard, item: FactoryOverviewItem, openedAt: string | undefined): TimelineMember {
+  const area = item.area && item.area.source !== 'title' ? item.area.name : undefined;
+  return {
+    number: card.issue.number,
+    group: item.tone === 'needs_dan' ? item.awaitingTest ? 'toTest' : 'decision' : item.tone,
+    title: truncate(card.issue.title),
+    headline: truncate(item.headline),
+    ...(card.issue.closedAt ? { closedAt: card.issue.closedAt } : {}),
+    ...(openedAt ? { openedAt } : {}),
+    ...(area ? { devices: testDeviceKeysOf(card.issue.labels, area) } : {}),
+    ...(item.stale ? { uncertain: true as const } : {}),
   };
 }
 

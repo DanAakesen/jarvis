@@ -46,6 +46,7 @@ export interface VoiceToolHost {
   readonly sessionSignal: AbortSignal;
   readonly ownerId: string;
   readonly ownerSessionId: string | undefined;
+  readonly liveGrantId?: string;
   readonly uiNavSessionId: string;
   readonly voiceScope: ReturnType<typeof resolveVoiceScopeFromRequest>;
   readonly piTurns: PiVoiceTurns;
@@ -66,7 +67,7 @@ export interface VoiceToolHost {
  * against it, so both come from this one function and a drift between them cannot make two different origins look equal.
  */
 export function voiceTurnOrigin(
-  host: Pick<VoiceToolHost, 'app' | 'ownerId' | 'ownerSessionId' | 'voiceScope'>,
+  host: Pick<VoiceToolHost, 'app' | 'ownerId' | 'ownerSessionId' | 'voiceScope' | 'liveGrantId'> & { readonly uiNavSessionId?: string },
   from: { readonly windowsOrigin: WindowsTurnOrigin | undefined; readonly carPlay: boolean },
 ): Pick<PiVoiceCorrection, 'voiceSurface' | 'windowsOrigin' | 'phoneOrigin' | 'windowsScopeUnbound'> {
   const { windowsOrigin, carPlay } = from;
@@ -77,7 +78,8 @@ export function voiceTurnOrigin(
     ...(carPlay ? { voiceSurface: 'carplay' as const } : {}),
     ...(windowsOrigin ? { windowsOrigin } : {}),
     ...(!windowsOrigin && host.voiceScope === 'windows' ? { windowsScopeUnbound: { ownerId: host.ownerId } } : {}),
-    ...(phoneOrigin ? { phoneOrigin } : {}),
+    ...(phoneOrigin ? { phoneOrigin: host.liveGrantId && host.uiNavSessionId && host.voiceScope === 'iphone'
+      ? { ...phoneOrigin, messages: { sessionId: host.uiNavSessionId, grantId: host.liveGrantId } } : phoneOrigin } : {}),
   };
 }
 

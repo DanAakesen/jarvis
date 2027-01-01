@@ -1,0 +1,822 @@
+{
+  "list": {
+    "project": {
+      "id": "7",
+      "repo": "owner/app"
+    },
+    "generatedAt": "2027-01-02T10:00:00.000Z",
+    "timeZone": "Europe/Copenhagen",
+    "doneWindowHours": 48,
+    "historySince": "2027-01-01T17:01:00.000Z",
+    "now": {
+      "id": "now-33-14-33-1798883700000-0",
+      "status": "ready",
+      "observedAt": "2027-01-02T09:55:00.000Z",
+      "stale": false,
+      "incomplete": false,
+      "counts": {
+        "queued": 16,
+        "working": 2,
+        "toTest": 2,
+        "done": 2
+      },
+      "changes": {
+        "since": {
+          "at": "2027-01-02T07:33:00.000Z",
+          "pointId": "14",
+          "skippedPoints": 0
+        },
+        "incomplete": false,
+        "groups": {
+          "queued": {
+            "before": 16,
+            "after": 16,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "working": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "toTest": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "done": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          }
+        }
+      }
+    },
+    "today": {
+      "date": "2027-01-02",
+      "counts": {
+        "queued": 16,
+        "working": 2,
+        "toTest": 2,
+        "done": 2
+      },
+      "incomplete": false,
+      "changes": {
+        "since": {
+          "at": "2027-01-01T23:00:00.000Z",
+          "pointId": null,
+          "skippedPoints": 0,
+          "atMidnight": true
+        },
+        "incomplete": false,
+        "groups": {
+          "queued": {
+            "before": 15,
+            "after": 16,
+            "addedCount": 2,
+            "removedCount": 1,
+            "added": [
+              116,
+              117
+            ],
+            "removed": [
+              101
+            ],
+            "truncated": false
+          },
+          "working": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 2,
+            "removedCount": 2,
+            "added": [
+              101,
+              203
+            ],
+            "removed": [
+              201,
+              202
+            ],
+            "truncated": false
+          },
+          "toTest": {
+            "before": 1,
+            "after": 2,
+            "addedCount": 1,
+            "removedCount": 0,
+            "added": [
+              201
+            ],
+            "removed": [],
+            "truncated": false
+          },
+          "done": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 1,
+            "removedCount": 1,
+            "added": [
+              202
+            ],
+            "removed": [
+              402
+            ],
+            "truncated": false
+          }
+        }
+      }
+    },
+    "days": [
+      {
+        "date": "2027-01-02",
+        "counts": {
+          "queued": 16,
+          "working": 2,
+          "toTest": 2,
+          "done": 2
+        },
+        "incomplete": false,
+        "changes": {
+          "since": {
+            "at": "2027-01-01T23:00:00.000Z",
+            "pointId": null,
+            "skippedPoints": 0,
+            "atMidnight": true
+          },
+          "incomplete": false,
+          "groups": {
+            "queued": {
+              "before": 15,
+              "after": 16,
+              "addedCount": 2,
+              "removedCount": 1,
+              "added": [
+                116,
+                117
+              ],
+              "removed": [
+                101
+              ],
+              "truncated": false
+            },
+            "working": {
+              "before": 2,
+              "after": 2,
+              "addedCount": 2,
+              "removedCount": 2,
+              "added": [
+                101,
+                203
+              ],
+              "removed": [
+                201,
+                202
+              ],
+              "truncated": false
+            },
+            "toTest": {
+              "before": 1,
+              "after": 2,
+              "addedCount": 1,
+              "removedCount": 0,
+              "added": [
+                201
+              ],
+              "removed": [],
+              "truncated": false
+            },
+            "done": {
+              "before": 2,
+              "after": 2,
+              "addedCount": 1,
+              "removedCount": 1,
+              "added": [
+                202
+              ],
+              "removed": [
+                402
+              ],
+              "truncated": false
+            }
+          }
+        },
+        "points": [
+          {
+            "id": "14",
+            "kind": "server",
+            "target": "Deploy",
+            "at": "2027-01-02T07:32:00.000Z",
+            "outcome": "success",
+            "delivery": "live",
+            "deliveryDetail": "Deployed: Backend (ACR and Container Apps)",
+            "build": null,
+            "attempt": 1,
+            "sha": "4444444444444444444444444444444444444444",
+            "url": "https://github.com/owner/app/actions/runs/9014",
+            "issueCount": 1,
+            "observation": "observed",
+            "observedAt": "2027-01-02T07:33:00.000Z",
+            "counts": {
+              "queued": 16,
+              "working": 2,
+              "toTest": 2,
+              "done": 2
+            },
+            "incomplete": false,
+            "changes": {
+              "since": {
+                "at": "2027-01-02T07:11:00.000Z",
+                "pointId": "12",
+                "skippedPoints": 1
+              },
+              "incomplete": false,
+              "groups": {
+                "queued": {
+                  "before": 17,
+                  "after": 16,
+                  "addedCount": 0,
+                  "removedCount": 1,
+                  "added": [],
+                  "removed": [
+                    101
+                  ],
+                  "truncated": false
+                },
+                "working": {
+                  "before": 2,
+                  "after": 2,
+                  "addedCount": 1,
+                  "removedCount": 1,
+                  "added": [
+                    101
+                  ],
+                  "removed": [
+                    202
+                  ],
+                  "truncated": false
+                },
+                "toTest": {
+                  "before": 2,
+                  "after": 2,
+                  "addedCount": 0,
+                  "removedCount": 0,
+                  "added": [],
+                  "removed": [],
+                  "truncated": false
+                },
+                "done": {
+                  "before": 2,
+                  "after": 2,
+                  "addedCount": 1,
+                  "removedCount": 1,
+                  "added": [
+                    202
+                  ],
+                  "removed": [
+                    402
+                  ],
+                  "truncated": false
+                }
+              }
+            },
+            "sincePreviousMs": 120000
+          },
+          {
+            "id": "13",
+            "kind": "server",
+            "target": "Deploy",
+            "at": "2027-01-02T07:30:00.000Z",
+            "outcome": "failure",
+            "delivery": "none",
+            "deliveryDetail": "Nothing was deployed",
+            "build": null,
+            "attempt": 1,
+            "sha": "3333333333333333333333333333333333333333",
+            "url": "https://github.com/owner/app/actions/runs/9013",
+            "issueCount": 1,
+            "observation": "missed",
+            "observedAt": null,
+            "counts": null,
+            "incomplete": false,
+            "changes": null,
+            "sincePreviousMs": 1200000
+          },
+          {
+            "id": "12",
+            "kind": "testflight",
+            "target": "TestFlight",
+            "at": "2027-01-02T07:10:00.000Z",
+            "outcome": "success",
+            "delivery": "uploaded",
+            "deliveryDetail": "Uploaded to TestFlight; Apple availability is not confirmed",
+            "build": 412,
+            "attempt": 1,
+            "sha": "2222222222222222222222222222222222222222",
+            "url": "https://github.com/owner/app/actions/runs/9012",
+            "issueCount": 2,
+            "observation": "observed",
+            "observedAt": "2027-01-02T07:11:00.000Z",
+            "counts": {
+              "queued": 17,
+              "working": 2,
+              "toTest": 2,
+              "done": 2
+            },
+            "incomplete": false,
+            "changes": {
+              "since": {
+                "at": "2027-01-01T17:01:00.000Z",
+                "pointId": "11",
+                "skippedPoints": 0
+              },
+              "incomplete": false,
+              "groups": {
+                "queued": {
+                  "before": 15,
+                  "after": 17,
+                  "addedCount": 2,
+                  "removedCount": 0,
+                  "added": [
+                    116,
+                    117
+                  ],
+                  "removed": [],
+                  "truncated": false
+                },
+                "working": {
+                  "before": 2,
+                  "after": 2,
+                  "addedCount": 1,
+                  "removedCount": 1,
+                  "added": [
+                    203
+                  ],
+                  "removed": [
+                    201
+                  ],
+                  "truncated": false
+                },
+                "toTest": {
+                  "before": 1,
+                  "after": 2,
+                  "addedCount": 1,
+                  "removedCount": 0,
+                  "added": [
+                    201
+                  ],
+                  "removed": [],
+                  "truncated": false
+                },
+                "done": {
+                  "before": 2,
+                  "after": 2,
+                  "addedCount": 0,
+                  "removedCount": 0,
+                  "added": [],
+                  "removed": [],
+                  "truncated": false
+                }
+              }
+            },
+            "sincePreviousMs": 51000000
+          }
+        ]
+      },
+      {
+        "date": "2027-01-01",
+        "counts": {
+          "queued": 15,
+          "working": 2,
+          "toTest": 1,
+          "done": 2
+        },
+        "incomplete": false,
+        "changes": null,
+        "points": [
+          {
+            "id": "11",
+            "kind": "server",
+            "target": "Deploy",
+            "at": "2027-01-01T17:00:00.000Z",
+            "outcome": "success",
+            "delivery": "live",
+            "deliveryDetail": "Deployed: Backend (ACR and Container Apps)",
+            "build": null,
+            "attempt": 1,
+            "sha": "1111111111111111111111111111111111111111",
+            "url": "https://github.com/owner/app/actions/runs/9011",
+            "issueCount": null,
+            "observation": "observed",
+            "observedAt": "2027-01-01T17:01:00.000Z",
+            "counts": {
+              "queued": 15,
+              "working": 2,
+              "toTest": 1,
+              "done": 2
+            },
+            "incomplete": false,
+            "changes": null,
+            "sincePreviousMs": null
+          }
+        ]
+      }
+    ],
+    "gaps": [],
+    "nextBefore": null
+  },
+  "point": {
+    "project": {
+      "id": "7",
+      "repo": "owner/app"
+    },
+    "generatedAt": "2027-01-02T10:00:00.000Z",
+    "point": {
+      "id": "14",
+      "kind": "server",
+      "target": "Deploy",
+      "at": "2027-01-02T07:32:00.000Z",
+      "outcome": "success",
+      "delivery": "live",
+      "deliveryDetail": "Deployed: Backend (ACR and Container Apps)",
+      "build": null,
+      "attempt": 1,
+      "sha": "4444444444444444444444444444444444444444",
+      "url": "https://github.com/owner/app/actions/runs/9014",
+      "issueCount": 1,
+      "observation": "observed",
+      "observedAt": "2027-01-02T07:33:00.000Z",
+      "counts": {
+        "queued": 16,
+        "working": 2,
+        "toTest": 2,
+        "done": 2
+      },
+      "incomplete": false,
+      "changes": {
+        "since": {
+          "at": "2027-01-02T07:11:00.000Z",
+          "pointId": "12",
+          "skippedPoints": 1
+        },
+        "incomplete": false,
+        "groups": {
+          "queued": {
+            "before": 17,
+            "after": 16,
+            "addedCount": 0,
+            "removedCount": 1,
+            "added": [],
+            "removed": [
+              101
+            ],
+            "truncated": false
+          },
+          "working": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 1,
+            "removedCount": 1,
+            "added": [
+              101
+            ],
+            "removed": [
+              202
+            ],
+            "truncated": false
+          },
+          "toTest": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "done": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 1,
+            "removedCount": 1,
+            "added": [
+              202
+            ],
+            "removed": [
+              402
+            ],
+            "truncated": false
+          }
+        }
+      },
+      "sincePreviousMs": 120000
+    },
+    "now": null,
+    "changes": {
+      "since": {
+        "at": "2027-01-02T07:11:00.000Z",
+        "pointId": "12",
+        "skippedPoints": 1
+      },
+      "incomplete": false,
+      "groups": {
+        "queued": {
+          "before": 17,
+          "after": 16,
+          "addedCount": 0,
+          "removedCount": 1,
+          "added": [],
+          "removed": [
+            101
+          ],
+          "truncated": false
+        },
+        "working": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 1,
+          "removedCount": 1,
+          "added": [
+            101
+          ],
+          "removed": [
+            202
+          ],
+          "truncated": false
+        },
+        "toTest": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 0,
+          "removedCount": 0,
+          "added": [],
+          "removed": [],
+          "truncated": false
+        },
+        "done": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 1,
+          "removedCount": 1,
+          "added": [
+            202
+          ],
+          "removed": [
+            402
+          ],
+          "truncated": false
+        }
+      }
+    },
+    "movements": [
+      {
+        "from": "queued",
+        "to": "working",
+        "count": 1,
+        "issues": [
+          101
+        ]
+      },
+      {
+        "from": "working",
+        "to": "done",
+        "count": 1,
+        "issues": [
+          202
+        ]
+      },
+      {
+        "from": "done",
+        "to": "expired",
+        "count": 1,
+        "issues": [
+          402
+        ]
+      }
+    ],
+    "contents": {
+      "status": "complete",
+      "reason": null,
+      "base": "1111111111111111111111111111111111111111",
+      "head": "4444444444444444444444444444444444444444",
+      "commits": [
+        {
+          "sha": "4444444444444444444444444444444444444444",
+          "title": "202: Sample change (#502)",
+          "url": "https://github.com/owner/app/commit/4444444444444444444444444444444444444444",
+          "pr": 502,
+          "issues": [
+            202
+          ]
+        }
+      ]
+    },
+    "itemsCurrent": "ready",
+    "items": [
+      {
+        "number": 101,
+        "title": "Sample item 101",
+        "url": "https://github.com/owner/app/issues/101",
+        "current": {
+          "group": "working",
+          "headline": "Working on it",
+          "stale": false
+        },
+        "openedAt": null,
+        "builds": [],
+        "servers": []
+      },
+      {
+        "number": 202,
+        "title": "Sample item 202",
+        "url": "https://github.com/owner/app/issues/202",
+        "current": {
+          "group": "done",
+          "headline": "Merged and live",
+          "stale": false
+        },
+        "devices": [
+          "backend"
+        ],
+        "openedAt": null,
+        "builds": [
+          {
+            "pointId": "12",
+            "at": "2027-01-02T07:10:00.000Z",
+            "outcome": "success",
+            "delivery": "uploaded",
+            "build": 412
+          }
+        ],
+        "servers": [
+          {
+            "pointId": "14",
+            "at": "2027-01-02T07:32:00.000Z",
+            "outcome": "success",
+            "delivery": "live",
+            "target": "Deploy"
+          },
+          {
+            "pointId": "13",
+            "at": "2027-01-02T07:30:00.000Z",
+            "outcome": "failure",
+            "delivery": "none",
+            "target": "Deploy"
+          }
+        ]
+      },
+      {
+        "number": 402,
+        "title": "Sample item 402",
+        "url": "https://github.com/owner/app/issues/402",
+        "current": null,
+        "openedAt": null,
+        "builds": [],
+        "servers": []
+      }
+    ],
+    "itemsPage": {
+      "offset": 0,
+      "limit": 100,
+      "total": 3,
+      "nextOffset": null
+    }
+  },
+  "now": {
+    "project": {
+      "id": "7",
+      "repo": "owner/app"
+    },
+    "generatedAt": "2027-01-02T10:00:00.000Z",
+    "point": null,
+    "now": {
+      "id": "now-33-14-33-1798883700000-0",
+      "status": "ready",
+      "observedAt": "2027-01-02T09:55:00.000Z",
+      "stale": false,
+      "incomplete": false,
+      "counts": {
+        "queued": 16,
+        "working": 2,
+        "toTest": 2,
+        "done": 2
+      },
+      "changes": {
+        "since": {
+          "at": "2027-01-02T07:33:00.000Z",
+          "pointId": "14",
+          "skippedPoints": 0
+        },
+        "incomplete": false,
+        "groups": {
+          "queued": {
+            "before": 16,
+            "after": 16,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "working": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "toTest": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          },
+          "done": {
+            "before": 2,
+            "after": 2,
+            "addedCount": 0,
+            "removedCount": 0,
+            "added": [],
+            "removed": [],
+            "truncated": false
+          }
+        }
+      }
+    },
+    "changes": {
+      "since": {
+        "at": "2027-01-02T07:33:00.000Z",
+        "pointId": "14",
+        "skippedPoints": 0
+      },
+      "incomplete": false,
+      "groups": {
+        "queued": {
+          "before": 16,
+          "after": 16,
+          "addedCount": 0,
+          "removedCount": 0,
+          "added": [],
+          "removed": [],
+          "truncated": false
+        },
+        "working": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 0,
+          "removedCount": 0,
+          "added": [],
+          "removed": [],
+          "truncated": false
+        },
+        "toTest": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 0,
+          "removedCount": 0,
+          "added": [],
+          "removed": [],
+          "truncated": false
+        },
+        "done": {
+          "before": 2,
+          "after": 2,
+          "addedCount": 0,
+          "removedCount": 0,
+          "added": [],
+          "removed": [],
+          "truncated": false
+        }
+      }
+    },
+    "movements": [],
+    "contents": null,
+    "itemsCurrent": "ready",
+    "items": [],
+    "itemsPage": {
+      "offset": 0,
+      "limit": 100,
+      "total": 0,
+      "nextOffset": null
+    }
+  }
+}

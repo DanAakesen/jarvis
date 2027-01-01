@@ -120,6 +120,8 @@ export interface LiveSpokenWords {
    * later delegation reads it again.
    */
   readOn(delegationId: string): string | undefined;
+  /** End of the last nonblank input fragment actually used by this delegation, on the provider timeline. */
+  inputEnd(delegationId: string): number | undefined;
   /**
    * The span of the timeline a delegation's words are taken from, when its `offset_ms` is known: `until` is past `at` only once words
    * that start after it were taken with it.
@@ -498,6 +500,13 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
       }
     },
     window,
+    inputEnd: delegationId => {
+      let end: number | undefined;
+      for (const [part, id] of passedOn) {
+        if (id === delegationId && part.text.trim()) end = Math.max(end ?? 0, part.end);
+      }
+      return end;
+    },
     pendingStop: () => (pending ? (async () => { while (pending) await pending.settled; })() : undefined),
     flushStop: () => { pending?.fire(); },
     cutHeard: () => {

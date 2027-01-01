@@ -28,6 +28,7 @@ import { observedWriteOutcome, requestIdentity } from './mcp.js';
 import { recoveryWords } from './tool-telling.js';
 import { createPiRoutes } from './routes.js';
 import { createPiTurnRegistry } from './turns.js';
+import { InMemoryHtmlArtifacts } from './conformance/groups/workspace-stores.testkit.js';
 import { createRemoteMcpBridge, type RemoteMcpBridge } from './remote-mcp.js';
 import type { PiSituationService } from './situation.js';
 import { brainOnlyTools } from './brain/policy.js';
@@ -465,6 +466,8 @@ describe('PI MCP server', () => {
       execute: async () => ({ location: { name: 'Copenhagen' }, hourly, confirmation: 'Forecast returned. No workspace report was opened.' }),
     };
     const { app, registry, tool } = setup([], { tools: [weather] });
+    const documents = new InMemoryHtmlArtifacts();
+    Object.defineProperty(app, 'workspaceHtmlArtifacts', { configurable: true, value: documents });
     const owner = config.auth.ownerObjectId;
     const grant = registry.open({ ownerObjectId: owner, sessionId: '7', messageId: '42', signal: live(),
       activation: { id: '00000000-0000-4000-8000-000000000003', type: 'voice', source: 'voice', slotKey: null,
@@ -512,18 +515,19 @@ describe('PI MCP server', () => {
     expect(shown).toEqual([]);
     expect(saveVoiceWindow).not.toHaveBeenCalled();
 
-    // The real values as a chart: each hour the forecast has, the missing hour left out rather than filled in.
-    const temperatures = hourly.times.flatMap((time, index) => {
-      const y = hourly.temperatureC[index];
-      return y === null || y === undefined ? [] : [{ x: time.slice(11), y }];
-    });
+    // Send all four slots, including the missing reading. A numeric-only line would connect 09:00 to 11:00.
+    const temperatures = hourly.times.map((time, index) => ({ x: time.slice(11), y: hourly.temperatureC[index] }));
     const chart = await show('weather-chart', { title: 'Copenhagen today', renderer: 'chart',
       data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: temperatures }] } });
-    expect(chart.body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view', view: { renderer: 'chart' } } });
-    expect(shown).toEqual([expect.objectContaining({ operation: 'create', viewId: 'weather-today', view: expect.objectContaining({
-      renderer: 'chart', data: { kind: 'line', series: [{ name: 'Temperature (°C)', points: [{ x: '08:00', y: 2.4 }, { x: '09:00', y: 3.1 }, { x: '11:00', y: 4.6 }] }] },
-    }) })]);
+    expect(chart.body).toMatchObject({ outcome: 'ok', result: { type: 'generated-view', view: { renderer: 'html-app' } } });
+    const displayed = chart.body?.result.view;
+    expect(shown).toMatchObject([{ operation: 'create', viewId: 'weather-today', view: displayed }]);
     expect(saveVoiceWindow).toHaveBeenCalledTimes(1);
+    expect(saveVoiceWindow.mock.calls[0]![3]).toMatchObject({ artifactVersion: 1, data: { view: displayed } });
+    const { html } = await documents.readVersion(displayed.data.artifactId, owner, live(), 1);
+    expect(html).toContain('10:00</th><td>Missing</tr>');
+    expect(html.match(/class="line" d="([^"]+)"/u)?.[1]?.match(/M/gu)).toHaveLength(1);
+    expect(html).toContain('class="dots"');
     phone.close();
   });
 
@@ -989,7 +993,7 @@ describe('PI MCP server', () => {
       .toEqual({
         'only in a wake': wakeOnly,
         'only in chat': [
-          'add_windows_passage_to_draft', 'calendar_confirm_change', 'calendar_get_pending_change', 'cancel_job', 'control_windows', 'get_current_location', 'mail_confirm_action', 'renew_credential', 'set_jarvis_model',
+          'add_windows_passage_to_draft', 'calendar_confirm_change', 'calendar_get_pending_change', 'cancel_job', 'control_windows', 'draft_message', 'get_current_location', 'mail_confirm_action', 'renew_credential', 'set_jarvis_model',
           'set_theme', 'update_profile', 'update_settings', 'workspace_command',
         ],
       });

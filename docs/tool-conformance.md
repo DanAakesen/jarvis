@@ -21,16 +21,16 @@ and when this file no longer matches the registry.
 
 | What | Count |
 | --- | ---: |
-| Registered tools | 178 |
-| Visible to chat and voice | 166 |
+| Registered tools | 179 |
+| Visible to chat and voice | 167 |
 | Visible only in an activation turn (situation tools) | 4 |
 | Visible only to a background wake | 5 |
 | Legacy confirmation endpoints (HTTP only, not advertised) | 3 |
-| Static contract ok | 178 |
-| Discoverable, top 3 | 175 |
+| Static contract ok | 179 |
+| Discoverable, top 3 | 176 |
 | Discoverable, listed (callable by name) | 0 |
 | Callable: ok | 169 |
-| Callable: refusal | 4 |
+| Callable: refusal | 5 |
 | Callable: failure (typed) | 0 |
 | Callable: requiresExternal | 0 |
 | Callable: not advertised (legacy) | 3 |
@@ -40,8 +40,8 @@ and when this file no longer matches the registry.
 
 | # | Tool | Schema tokens | Sent by find_tools | Definition tokens |
 | ---: | --- | ---: | ---: | ---: |
-| 1 | `show_in_chat` | 13075 | 3735 | 13399 |
-| 2 | `workspace_command` | 12642 | 3466 | 13635 |
+| 1 | `show_in_chat` | 13070 | 3730 | 13394 |
+| 2 | `workspace_command` | 12739 | 3564 | 13733 |
 | 3 | `owner_reminders` | 1305 | 1305 | 1500 |
 | 4 | `set_theme` | 1114 | 1114 | 1211 |
 | 5 | `health_food_review` | 972 | 972 | 1325 |
@@ -106,6 +106,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `create_issue` | factory | chat and voice | action | ok | "create an issue for the login bug in jarvis" (en, #1) | ok (3 calls) | 302 |  |
 | `create_project` | factory | chat and voice | action | ok | "Create and scaffold a new managed project from its name and descripti…" (derived, #1) | ok | 69 |  |
 | `create_task` | factory | chat and voice | action | ok | "create a coding task to update the docs" (en, #1) | ok (2 calls) | 100 |  |
+| `draft_message` | core | chat and voice | action | ok | "Draft a message to Alex that I’ll be ten minutes late" (en, #1) | refusal | 73 | "Messages drafts need an up-to-date Jarvis app on the requesting iPhone. Ask in Chat or Li…" |
 | `drive_read` | google-drive | chat and voice | read | ok | "what does the contract in my Drive say about notice" (en, #1) | ok | 51 |  |
 | `drive_save_attachment` | google-drive | chat and voice | action | ok | "save the attachment from the mail to Drive" (en, #1) | ok | 87 |  |
 | `drive_search` | google-drive | chat and voice | read | ok | "find my insurance policy in Google Drive" (en, #1) | ok | 136 |  |
@@ -211,7 +212,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `set_jarvis_model` | core | chat and voice | action | ok | "turn up the reasoning" (en, #1) | ok (3 calls) | 59 |  |
 | `set_task_model` | factory | chat and voice | action | ok | "Set the coding agent, model, or reasoning for a Ready task" (derived, #1) | ok (3 calls) | 103 |  |
 | `set_theme` | core | chat and voice | action | ok | "change the theme to dark" (en, #3) | ok (3 calls) | 1114 |  |
-| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13075 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `show_in_chat` | core | chat and voice | read | ok | "show me a chart of my spending" (en, #1) | ok (3 calls) | 13070 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `show_knowledge` | notes | chat and voice | unclassified | ok | "show my notes as a graph" (en, #1) | ok | 39 |  |
 | `situation_commit` | pi | activation turn | action | ok | "Compatibility commit for one material whole-state change" (derived, #1) | ok | 104 |  |
 | `situation_lookup` | pi | activation turn | read | ok | "Resolve one source reference from situation_read to a bounded current…" (derived, #2) | ok | 70 |  |
@@ -239,7 +240,7 @@ Schemas above the ceiling, each with a ratchet (they may not grow):
 | `watch_stop` | pi | chat and voice | action | ok | "stop watching the flight price" (en, #1) | ok (2 calls) | 51 |  |
 | `watch_update` | pi | chat and voice | action | ok | "check the price less often" (en, #1) | ok (2 calls) | 109 |  |
 | `weather` | workspace | chat and voice | action | ok | "what is the weather in Aarhus tomorrow" (en, #1) | ok (4 calls) | 105 |  |
-| `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12642 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
+| `workspace_command` | core | chat and voice | unclassified | ok | "open the workspace" (en, #3) | ok (27 calls) | 12739 | large schema: the inline generated-view schema (every renderer) is part of the tool schema |
 | `workspaces_manage` | workspace | chat and voice | action | ok | "pin that report" (en, #2) | ok (4 calls) | 105 |  |
 | `workspaces_open` | workspace | chat and voice | unclassified | ok | "open the workspace" (en, #2) | ok (4 calls) | 77 |  |
 | `workspaces_search` | workspace | chat and voice | unclassified | ok | "find my saved research report" (en, #2) | ok (3 calls) | 53 |  |

@@ -10,6 +10,7 @@ import type { BackendModule } from '../modules.js';
 import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
+import { draftMessageTool, messageDraftAudit, registerMessageDraftReceipt } from './messages.js';
 import { registerSettingsLocationRoutes } from './settings-location.js';
 import { registerVoiceSettingsRoutes } from '../voice/settings.js';
 import { registerPiBudgetRoutes } from '../pi/budget-settings.js';
@@ -129,7 +130,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 export const coreModule: BackendModule = {
   id: 'core',
-  tools: [setThemeTool, getCurrentLocationTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, addWindowsPassageToDraftTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
+  tools: [setThemeTool, getCurrentLocationTool, draftMessageTool, getSettingsTool, updateSettingsTool, updateProfileTool, proactiveXWatchTool, renewCredentialTool, setJarvisModelTool, manageModelDeploymentTool, manageFoundryAgentTool, getStatusSummaryTool, getSystemHealthTool, workspaceCommandTool, controlWindowsTool, addWindowsPassageToDraftTool, navigateJarvisUiTool, appleMapsTool, readWindowTool, listJobsTool, getJobTool, cancelJobTool, getUsageTool],
   registerRoutes: async (app) => {
     await registerSettingsRoutes(app);
     registerSettingsLocationRoutes(app);
@@ -140,6 +141,7 @@ export const coreModule: BackendModule = {
     await registerUsageRoutes(app);
     registerUsageBillingRoutes(app);
     registerWorkspaceCommandRoutes(app);
+    registerMessageDraftReceipt(app);
     registerUiNavigationRoutes(app);
     registerJobRoutes(app);
     app.get('/database/status', {
@@ -309,7 +311,7 @@ export const coreModule: BackendModule = {
           ? windowsOriginForMessage(app.ownerObjectId, messageId!)
           : undefined;
         const phoneOrigin = !windowsOrigin && windowsActionsBlocked === undefined && request.jarvisPi === 'turn' && validMessageId
-          ? phoneOriginForMessage(app.ownerObjectId, messageId!)
+          ? phoneOriginForMessage(app.ownerObjectId, messageId!, tool.name)
           : undefined;
         const selectedMail = windowsOrigin?.mail ?? (request.jarvisPi === 'turn' && validMessageId
           ? selectedMailForMessage(app.ownerObjectId, messageId!) : undefined);
@@ -556,7 +558,7 @@ export const coreModule: BackendModule = {
             // Keep the original result status in non-private audits. A tool can
             // report a partial read without having attempted any change.
             const redact = selectedMail || (tool.sensitive && tool.name !== 'image_generation');
-            const audit = redact ? { redacted: true, ...details } : auditToolResult(tool.name, outcome, result);
+            const audit = redact ? { redacted: true, ...details, ...messageDraftAudit(request, outcome) } : auditToolResult(tool.name, outcome, result);
             await app.toolCallStore!.record({
               messageId: messageId!,
               tool: tool.name,

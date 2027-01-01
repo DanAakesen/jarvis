@@ -4,6 +4,7 @@ import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
 import { bindWindowsTurn, releaseWindowsTurn } from '../core/windows-origin.js';
+import { bindPhoneTurn, releasePhoneTurn } from '../core/phone-origin.js';
 import { createPiAuth } from '../auth/pi-credential.js';
 import { loadConfig } from '../config.js';
 import { coreModule } from '../core/index.js';
@@ -18,6 +19,8 @@ import { NOW, TIME_ZONE, googleSeed } from './conformance/groups/google-seed.tes
 import { createOpenMeteoStub } from './conformance/groups/workspace-services.testkit.js';
 import { InMemoryHtmlArtifacts, InMemoryWorkspaceItems } from './conformance/groups/workspace-stores.testkit.js';
 import { createWeatherModule } from '../core/weather.js';
+import { createHtmlViewModule } from '../core/html-view.js';
+import type { WorkspaceHtmlArtifactStore } from '../database/workspace-html-artifact-store.js';
 import type { BackendModule } from '../modules.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -29,7 +32,7 @@ afterEach(async () => { await Promise.all(apps.splice(0).map((app) => app.close(
 type Json = Record<string, any>;
 
 function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsServer, calendar?: ReturnType<typeof createGoogleModule>,
-  extra: BackendModule[] = []) {
+  extra: BackendModule[] = [], documents = new InMemoryHtmlArtifacts()) {
   const registry = createPiTurnRegistry();
   const auth = createPiAuth(config.auth.tenantId, secret);
   const saveVoiceWindow = vi.fn<NonNullable<ConversationStore['saveVoiceWindow']>>().mockResolvedValue(false);
@@ -41,6 +44,7 @@ function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsSe
       { id: 'pi', tools: [], registerRoutes: createPiRoutes({ gateway: { stream: async function* () {} } as never, registry, auth, monthlyCapDkk: 250 }) }],
     auth: async () => ({ objectId: config.auth.ownerObjectId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
     conversationStore: store,
+    workspaceHtmlArtifacts: documents,
     toolCallStore: { record: async () => {} },
     piAuth: auth,
     ...(appleMapsServer ? { appleMapsServer } : {}),
@@ -63,7 +67,31 @@ function setup(channel: 'chat' | 'voice' = 'chat', appleMapsServer?: AppleMapsSe
     const text = json.result?.content?.[0]?.text as string | undefined;
     return text?.startsWith('{') ? JSON.parse(text) as Json : json;
   };
-  return { app, registry, tool, saveVoiceWindow };
+  return { app, registry, tool, saveVoiceWindow, documents };
+}
+
+function voiceScreen({ app, saveVoiceWindow }: ReturnType<typeof setup>, kind: 'desktop' | 'phone',
+  firstAttempt?: 'sent_refused' | 'not_sent' | 'uncertain') {
+  const ownerId = config.auth.ownerObjectId;
+  const clientId = kind === 'desktop' ? '00000000-0000-4000-8000-000000000001' : undefined;
+  const ownerSessionId = 'fixture-phone-session';
+  const frames: Json[] = [];
+  saveVoiceWindow.mockResolvedValue(true);
+  const screen = app.workspaceCommands.connect(ownerId, (event, data) => {
+    if (event !== 'workspace-command') return true;
+    if (!isNowSseEvent({ event, data })) return false;
+    frames.push(data);
+    const failure = frames.length === 1 ? firstAttempt : undefined;
+    if (failure === 'not_sent') return false;
+    if (failure === 'uncertain') queueMicrotask(() => screen.close());
+    else queueMicrotask(() => app.workspaceCommands.acknowledge(ownerId, screen.sessionId, data.command.commandId,
+      !failure, undefined, failure ? 'refused' : undefined));
+    return true;
+  }, false, clientId, undefined, ownerSessionId, true);
+  app.workspaceCommands.updateSnapshot(ownerId, screen.sessionId, { windows: [], contextPanelOpen: false, device: { kind } }, clientId);
+  if (clientId) bindWindowsTurn('42', { clientId, ownerId, surface: 'desktop' });
+  else bindPhoneTurn('42', { ownerId, ownerSessionId });
+  return { frames, close: () => { screen.close(); releaseWindowsTurn('42'); releasePhoneTurn('42'); } };
 }
 
 const forecast = {
@@ -98,7 +126,9 @@ describe('show_in_chat through the PI door', () => {
     await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
     const called = await tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: block });
     expect(called).toMatchObject({ tool: 'show_in_chat', outcome: 'ok' });
-    expect(app.chatBlocks.take('7')).toHaveLength(1);
+    const queued = app.chatBlocks.take('7');
+    expect(queued).toHaveLength(1);
+    if (block === chart) expect(queued[0]).toMatchObject(chart);
   });
 
   it('finds the tool, accepts a forecast, and queues it for the turn', async () => {
@@ -131,6 +161,24 @@ describe('show_in_chat through the PI door', () => {
     expect(grant.receipts.some((receipt) => receipt.visual)).toBe(false);
     expect(JSON.stringify(partial.result)).toContain('partial');
     expect(app.chatBlocks.take('7')).toHaveLength(1);
+  });
+
+  it('does not present a chart with no readings, or change a real zero next to a missing reading', async () => {
+    const { app, registry, tool } = setup();
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    await tool('find_tools', { turn: grant.turn, query: 'show in chat' });
+    const show = (y: number | null) => tool('call_tool', { turn: grant.turn, name: 'show_in_chat', arguments: {
+      ...chart, source: { ...chart.source, status: 'partial' },
+      data: { xLabel: 'Hour', panels: [{ ...chart.data.panels[0], series: [
+        { name: 'Temperature', points: [{ x: '10:00', y: null }, { x: '11:00', y }] },
+      ] }] },
+    } });
+    expect(await show(null)).toMatchObject({ outcome: 'refused' });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+    expect(await show(0)).toMatchObject({ outcome: 'ok' });
+    expect(app.chatBlocks.take('7')).toMatchObject([{ data: { panels: [{ series: [
+      { points: [{ y: null }, { y: 0 }] },
+    ] }] } }]);
   });
 
   it('refuses in a voice conversation and says to use the screen', async () => {
@@ -481,14 +529,16 @@ describe('Apple Maps through the shared PI door', () => {
 
   // A calendar question, then a forecast for the same dates. A call with a reference that is not live (here the previous
   // turn's, as a synthetic example) runs nothing.
-  it.each(['chat', 'voice'] as const)('carries the calendar period into a %s follow-up forecast on the current turn only', async (channel) => {
+  it.each([['chat', 'en'], ['chat', 'da'], ['voice', 'en'], ['voice', 'da']] as const)(
+    'carries the calendar period into a %s follow-up forecast on the current turn only (%s)', async (channel, language) => {
     const artifacts = new InMemoryHtmlArtifacts();
     const openMeteo = createOpenMeteoStub();
     const weather = createWeatherModule(artifacts, openMeteo.fetch, new InMemoryWorkspaceItems(artifacts));
     const google = createFakeGoogle({ seed: googleSeed(), down: new Set(), now: () => NOW, timeZone: TIME_ZONE,
       owner: { name: 'Owner', email: 'owner@example.test' } });
-    const { app, registry, tool } = setup(channel, undefined,
+    const suite = setup(channel, undefined,
       createGoogleModule(google.client, { timeZone: TIME_ZONE, now: () => NOW }), [weather]);
+    const { app, registry, tool } = suite;
     const day = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
     const open = (messageId: string) => registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId,
       signal: new AbortController().signal, activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
@@ -500,6 +550,7 @@ describe('Apple Maps through the shared PI door', () => {
     registry.close(calendarTurn.turn);
 
     const followUp = open('42');
+    followUp.language = language;
     const found = await tool('find_tools', { turn: followUp.turn, query: 'weather forecast' });
     expect(found.result.turn).toBe(followUp.turn);
     // Three weeks that start before today and end past the provider's horizon.
@@ -518,10 +569,24 @@ describe('Apple Maps through the shared PI door', () => {
     const blocks = app.chatBlocks.take('7') as Json[];
     if (channel === 'voice') {
       expect(blocks).toEqual([]);
+      const screen = voiceScreen(suite, 'desktop');
+      try {
+        await tool('find_tools', { turn: followUp.turn, query: 'workspace_command' });
+        const shown = await tool('call_tool', { turn: followUp.turn, name: 'workspace_command', arguments: {
+          commandId: 'weeks', viewId: 'period', operation: 'create', view: forecast.result.workspaceView,
+        } });
+        expect(shown.outcome).toBe('ok');
+        const [frame] = screen.frames;
+        const { html } = await suite.documents.read(frame!.command.view.data.artifactId, config.auth.ownerObjectId, new AbortController().signal);
+        expect(html.match(/<tr><th scope=row>/gu)).toHaveLength(21);
+        expect(html.match(language === 'da' ? /<td>Mangler/gu : /<td>Missing/gu)).toHaveLength(15);
+        expect(html).toContain(language === 'da' ? 'Ingen komplet prognose for' : 'No complete forecast for');
+        expect(suite.saveVoiceWindow.mock.calls[0]![3].summary).toContain(language === 'da' ? '5 mangler' : '5 missing');
+      } finally { screen.close(); }
       return;
     }
-    expect(blocks).toMatchObject([{ type: 'chart', title: 'Weather in Aarhus', source: { status: 'partial',
-      reason: expect.stringMatching(/^No complete forecast for [^,–]+ – [^,–]+, [^,–]+ – [^,–]+\.$/u) } }]);
+    expect(blocks).toMatchObject([{ type: 'chart', title: language === 'da' ? 'Vejret i Aarhus' : 'Weather in Aarhus',
+      source: { status: 'partial', reason: expect.stringMatching(/^(No complete forecast for|Ingen komplet prognose for) [^,–]+ – [^,–]+, [^,–]+ – [^,–]+\.$/u) } }]);
     expect(isChatBlock(blocks[0])).toBe(true);
     const highs = blocks[0]!.data.panels[0].series[0].points as Json[];
     expect(highs.map(point => point.y === null)).toEqual(offsets.map(offset => !covered.includes(offset)));
@@ -561,6 +626,331 @@ describe('Apple Maps through the shared PI door', () => {
     expect(app.chatBlocks.take('7')).toEqual([]);
   });
 
+  it.each(['chat', 'voice'] as const)('leaves a data-only %s request quiet, shows valid temperatures without rain and skips an empty forecast', async channel => {
+    const provider = createOpenMeteoStub();
+    let empty = false;
+    const fetcher = (async (url: URL) => {
+      const body = await (await provider.fetch(url)).json() as Json;
+      if (body.daily) {
+        body.daily.precipitation_probability_max.fill(null);
+        body.daily.temperature_2m_max.fill(empty ? null : 0);
+        body.daily.temperature_2m_min.fill(empty ? null : -3);
+      }
+      return Response.json(body);
+    }) as unknown as typeof fetch;
+    const suite = setup(channel, undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), fetcher)]);
+    const { registry, tool, app, documents } = suite;
+    const create = vi.spyOn(documents, 'create');
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7', signal: new AbortController().signal,
+      activation: { id: 'a1', type: channel, source: null, slotKey: null, stateRevision: 1 } });
+    grant.language = 'en';
+    const { turn } = grant;
+    const screen = voiceScreen(suite, 'phone');
+    try {
+      await tool('find_tools', { turn, query: 'weather' });
+      const read = (visual: boolean) => tool('call_tool', { turn, name: 'weather', arguments: {
+        location: 'Aarhus', days: 7, report: false, language: 'da', ...(visual ? { present: 'visual' } : {}),
+      } });
+      await read(false);
+      expect(app.chatBlocks.take('7')).toEqual([]);
+      expect(screen.frames).toEqual([]);
+      expect(create).not.toHaveBeenCalled();
+      empty = true;
+      const none = await read(true);
+      expect(none.result).not.toHaveProperty('workspaceView');
+      expect(none.result.confirmation).toContain('no chart was added');
+      expect(app.chatBlocks.take('7')).toEqual([]);
+      expect(screen.frames).toEqual([]);
+      expect(create).not.toHaveBeenCalled();
+      empty = false;
+      const partial = await read(true);
+      if (channel === 'chat') {
+        const [block] = app.chatBlocks.take('7');
+        expect(block).toMatchObject({ title: 'Vejret i Aarhus', summary: expect.stringContaining('Chance for regn mangler'),
+          data: { panels: [{ unit: '°C' }] } });
+        expect(block?.summary).toContain('Højeste 0 °C');
+      } else {
+        await tool('find_tools', { turn, query: 'workspace_command' });
+        await tool('call_tool', { turn, name: 'workspace_command', arguments: {
+          commandId: 'partial', operation: 'create', viewId: 'partial', view: partial.result.workspaceView,
+        } });
+        const { html } = await documents.read(screen.frames[0]!.command.view.data.artifactId,
+          config.auth.ownerObjectId, new AbortController().signal);
+        expect(html).toContain('Højeste 0 °C');
+        expect(html).toContain('Chance for regn mangler');
+        expect(html.match(/<section>/gu)).toHaveLength(1);
+      }
+    } finally { screen.close(); }
+  });
+
+  async function forecastTurn() {
+    const suite = setup('voice', undefined, undefined, [createWeatherModule(new InMemoryHtmlArtifacts(), createOpenMeteoStub().fetch)]);
+    const { registry, tool, saveVoiceWindow, documents } = suite;
+    const create = vi.spyOn(documents, 'create');
+    const { turn } = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7',
+      signal: new AbortController().signal, activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+    await tool('find_tools', { turn, query: 'workspace_command' });
+    const command = (args: Json) => tool('call_tool', { turn, name: 'workspace_command', arguments: args });
+    const readForecast = async () => {
+      await tool('find_tools', { turn, query: 'weather' });
+      const read = await tool('call_tool', { turn, name: 'weather',
+        arguments: { location: 'Berlin', days: 7, hourly: true, report: false } });
+      return (id: string, target?: string, viewId = `window-${id}`) => command({ operation: 'create', view: read.result.workspaceView,
+        commandId: id, viewId, target });
+    };
+    return { suite, create, saveVoiceWindow, command, readForecast };
+  }
+
+  it('lets a fresh forecast command recover from a command ID used for Notes', async () => {
+    const { suite, create, saveVoiceWindow, command, readForecast } = await forecastTurn();
+    const screen = voiceScreen(suite, 'phone');
+    try {
+      expect(await command({ operation: 'navigate', page: 'notes', commandId: 'show-weather' })).toMatchObject({ outcome: 'ok' });
+      const show = await readForecast();
+      const collision = await show('show-weather');
+      expect(collision).toMatchObject({ outcome: 'refused', result: {
+        refused: expect.stringContaining('already used'), dispatched: false, dispatchState: 'not_sent',
+      } });
+      expect(screen.frames).toHaveLength(1);
+      expect(saveVoiceWindow).not.toHaveBeenCalled();
+      expect(await show('fresh-id-1')).toMatchObject({ outcome: 'ok' });
+      expect(await show('fresh-id-2')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'window-fresh-id-1' } });
+      expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['show-weather', 'fresh-id-1']);
+      expect(screen.frames[1]!.command).toMatchObject({ operation: 'create', viewId: 'window-fresh-id-1' });
+      expect(create).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow).toHaveBeenCalledOnce();
+    } finally { screen.close(); }
+  });
+
+  it.each(['sent_refused', 'not_sent', 'uncertain'] as const)(
+    'only releases the forecast command for a definite failed delivery (%s)', async failure => {
+      const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
+      let screen = voiceScreen(suite, 'phone', failure);
+      try {
+        const show = await readForecast();
+        expect(await show('original')).toMatchObject({ result: { dispatchState: failure } });
+        expect(saveVoiceWindow).not.toHaveBeenCalled();
+        const firstView = screen.frames[0]!.command.view;
+        if (failure === 'uncertain') {
+          expect(await show('offline')).toMatchObject({ outcome: 'refused' });
+          screen.close();
+          screen = voiceScreen(suite, 'phone');
+          expect(await show('corrected')).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+          expect(await show('explicit', 'phone')).toMatchObject({ result: { dispatchState: 'uncertain' } });
+          releasePhoneTurn('42');
+          expect(await show('unbound', 'phone')).toMatchObject({ outcome: 'refused' });
+          expect(await show('repeat')).toMatchObject({ outcome: 'refused' });
+          expect(screen.frames).toHaveLength(0);
+          expect(saveVoiceWindow).not.toHaveBeenCalled();
+        } else {
+          expect(await show('corrected')).toMatchObject({ outcome: 'ok' });
+          expect(await show('repeat')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'window-corrected' } });
+          expect(screen.frames).toHaveLength(2);
+          expect(screen.frames[1]!.command).toMatchObject({ commandId: 'corrected', viewId: 'window-corrected', view: firstView });
+          expect(saveVoiceWindow).toHaveBeenCalledOnce();
+          expect(saveVoiceWindow.mock.calls[0]![3]).toMatchObject({ id: screen.frames[1]!.delivery.id, artifactVersion: 1 });
+        }
+        expect(create).toHaveBeenCalledOnce();
+      } finally { screen.close(); }
+    });
+
+  it.each([
+    ['phone', 'sent_refused'], ['phone', 'not_sent'], ['desktop', 'sent_refused'], ['desktop', 'not_sent'],
+  ] as const)('recovers on %s after %s and a same-ID retry naming the originating device', async (kind, failure) => {
+    const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
+    const screen = voiceScreen(suite, kind, failure);
+    try {
+      const show = await readForecast();
+      expect(await show('w', undefined, 'w')).toMatchObject({ result: { dispatchState: failure } });
+      expect(await show('w', kind, 'w')).toMatchObject({ outcome: 'refused', result: { dispatched: false, dispatchState: 'not_sent' } });
+      expect(screen.frames).toHaveLength(1);
+      expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+      const corrected = failure === 'sent_refused' ? kind : undefined;
+      expect(await show('fresh', corrected)).toMatchObject({ outcome: 'ok' });
+      const reused = { outcome: 'ok', result: { reusedViewId: 'window-fresh' } };
+      expect(await show('w', kind, 'w')).toMatchObject(reused);
+      expect(await show('repeat', corrected ? undefined : kind)).toMatchObject(reused);
+      expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['w', 'fresh']);
+      expect(screen.frames[1]!.command).toMatchObject({ viewId: 'window-fresh', view: screen.frames[0]!.command.view });
+      expect(create).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow).toHaveBeenCalledOnce();
+      expect(saveVoiceWindow.mock.calls[0]![3]).toMatchObject({ id: screen.frames[1]!.delivery.id, artifactVersion: 1 });
+    } finally { screen.close(); }
+  });
+
+  it.each([['phone', 'desktop'], ['desktop', 'phone']] as const)(
+    'deduplicates an unconfirmed forecast on the originating %s while allowing an explicit %s or all devices', async (kind, otherKind) => {
+      const { suite, create, saveVoiceWindow, readForecast } = await forecastTurn();
+      let screen = voiceScreen(suite, kind, 'uncertain');
+      try {
+        const show = await readForecast();
+        expect(await show('original')).toMatchObject({ result: { dispatchState: 'uncertain' } });
+        screen.close();
+        screen = voiceScreen(suite, kind);
+        expect(await show('original', kind)).toMatchObject({ result: { dispatchState: 'uncertain', outcomeUnknown: true } });
+        expect(await show('repeat', 'active')).toMatchObject({ result: { dispatchState: 'uncertain' } });
+        expect(screen.frames).toHaveLength(0);
+        expect(create).toHaveBeenCalledOnce();
+        expect(saveVoiceWindow).not.toHaveBeenCalled();
+
+        const other = voiceScreen(suite, otherKind);
+        if (otherKind === 'phone') releasePhoneTurn('42');
+        else releaseWindowsTurn('42');
+        try {
+          expect(await show('other', otherKind)).toMatchObject({ outcome: 'ok' });
+          expect(await show('both', 'all')).toMatchObject({ outcome: 'ok' });
+          expect(other.frames.map(frame => frame.command.commandId)).toEqual(['other', 'both']);
+          expect(screen.frames.map(frame => frame.command.commandId)).toEqual(['both']);
+        } finally { other.close(); }
+      } finally { screen.close(); }
+    });
+
+  it('keeps an explicit device separate from an unbound active forecast', async () => {
+    const { suite, readForecast } = await forecastTurn();
+    const phone = voiceScreen(suite, 'phone');
+    const desktop = voiceScreen(suite, 'desktop');
+    releasePhoneTurn('42');
+    releaseWindowsTurn('42');
+    try {
+      const show = await readForecast();
+      expect(await show('active')).toMatchObject({ outcome: 'ok' });
+      expect(await show('other', phone.frames.length ? 'desktop' : 'phone')).toMatchObject({ outcome: 'ok' });
+      expect(phone.frames).toHaveLength(1);
+      expect(desktop.frames).toHaveLength(1);
+    } finally { phone.close(); desktop.close(); }
+  });
+
+  it.each([['phone', 'da', true], ['desktop', 'en', false]] as const)(
+    'keeps one %s forecast after the %s read through workspace_command, a retry and History', async (kind, language, explicit) => {
+      const provider = createOpenMeteoStub();
+      const fetcher = (async (url: URL) => {
+        const body = await (await provider.fetch(url)).json() as Json;
+        if (body.hourly) {
+          // A real zero, independent gaps, and one timestamp absent from the source entirely.
+          body.hourly.temperature_2m.splice(0, 4, 0, null, -2, 4);
+          body.hourly.precipitation_probability.splice(0, 4, 0, 35, null, 80);
+          body.hourly.precipitation_probability[167] = 74;
+          for (const column of Object.values(body.hourly as Record<string, unknown[]>)) column.splice(4, 1);
+        }
+        return Response.json(body);
+      }) as unknown as typeof fetch;
+      const documents = new InMemoryHtmlArtifacts();
+      const suite = setup('voice', undefined, undefined, [
+        createWeatherModule(documents, fetcher), createHtmlViewModule(documents as unknown as WorkspaceHtmlArtifactStore),
+      ], documents);
+      const { registry, tool, saveVoiceWindow } = suite;
+      const screen = voiceScreen(suite, kind);
+      const ownerObjectId = config.auth.ownerObjectId;
+      const open = (messageId: string) => registry.open({ ownerObjectId, messageId, sessionId: '7', signal: new AbortController().signal,
+        activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+      const grant = open('42');
+      const { turn } = grant;
+      const create = vi.spyOn(documents, 'create');
+      try {
+        await tool('find_tools', { turn, query: language === 'da' ? 'vejr' : 'weather' });
+        const args = { location: 'Berlin', days: 7, hourly: true, report: false, language, ...(explicit ? { present: 'visual' } : {}) };
+        const read = await tool('call_tool', { turn, name: 'weather', arguments: args });
+        const view = read.result.workspaceView;
+        expect(read.result.hourly.temperatureC.slice(0, 6)).toEqual([0, null, -2, 4, null, 10]);
+        expect(view).toMatchObject({ renderer: 'chart', source: { status: 'partial' }, data: { forecastId: expect.any(String) } });
+        expect(create).not.toHaveBeenCalled();
+        expect(screen.frames).toEqual([]);
+        expect(saveVoiceWindow).not.toHaveBeenCalled();
+        expect(grant.receipts.some(receipt => receipt.visual)).toBe(false);
+        await tool('find_tools', { turn, query: 'workspace_command' });
+        const show = (turn: string, id: string, target?: string) => tool('call_tool', { turn, name: 'workspace_command',
+          arguments: { view, operation: 'create', viewId: id, commandId: id, target } });
+        expect(await show(turn, 'week', kind)).toMatchObject({ outcome: 'ok' });
+        expect(await show(turn, 'repeat')).toMatchObject({ outcome: 'ok', result: { reusedViewId: 'week' } });
+        expect(create).toHaveBeenCalledOnce();
+        expect(screen.frames).toHaveLength(1);
+        const [{ command, delivery }] = screen.frames as [Json];
+        expect(command.view).toMatchObject({ renderer: 'html-app', source: { status: 'partial' } });
+        expect(saveVoiceWindow).toHaveBeenCalledOnce();
+        const saved = saveVoiceWindow.mock.calls[0]![3];
+        expect(isChatBlock(saved)).toBe(true);
+        expect(saved).toMatchObject({ type: 'voice-window', id: delivery.id, artifactVersion: 1, data: { view: command.view },
+          source: { status: 'partial' }, summary: expect.stringContaining(language === 'da' ? '2 mangler' : '2 missing') });
+        const { html } = await documents.readVersion(command.view.data.artifactId, ownerObjectId, new AbortController().signal, 1);
+        expect(html.match(/<tr><th scope=row>/gu)).toHaveLength(168);
+        expect(html).toContain('00:00</th><td>0<td>0</tr>');
+        expect(html).toContain(language === 'da' ? 'Temperatur (°C)' : 'Temperature (°C)');
+        expect(html).toContain(language === 'da' ? 'Chance for regn (%)' : 'Chance of rain (%)');
+        const missing = language === 'da' ? 'Mangler' : 'Missing';
+        expect(html).toContain(`01:00</th><td>${missing}<td>35</tr>`);
+        expect(html).toContain(`02:00</th><td>-2<td>${missing}</tr>`);
+        expect(html).toContain(`04:00</th><td>${missing}<td>${missing}</tr>`);
+        expect(html).toContain('<td>74</tr></tbody>');
+        expect(html).toContain('class="dots"');
+        expect(html.match(/class="line" d="([^"]+)"/u)?.[1]?.match(/M/gu)).toHaveLength(2);
+        registry.close(turn);
+        const next = open('43');
+        await tool('find_tools', { turn: next.turn, query: 'workspace_command' });
+        expect(await show(next.turn, 'stale')).toMatchObject({ outcome: 'refused' });
+        expect(create).toHaveBeenCalledOnce();
+        await tool('find_tools', { turn: next.turn, query: 'weather' });
+        const other = await tool('call_tool', { turn: next.turn, name: 'weather', arguments: {
+          ...args, location: 'Aarhus', days: 3, hourly: false,
+        } });
+        expect(other.result.workspaceView.data.forecastId).not.toBe(view.data.forecastId);
+        const fresh = await tool('call_tool', { turn: next.turn, name: 'workspace_command', arguments: {
+          view: other.result.workspaceView, operation: 'create', viewId: 'other', commandId: 'other',
+        } });
+        expect(fresh.outcome).toBe('ok');
+        expect(saveVoiceWindow.mock.calls[1]![3].title).toContain('Aarhus');
+        const artifactId = command.view.data.artifactId;
+        await documents.update(artifactId, ownerObjectId, '<html><body>New version</body></html>', new AbortController().signal);
+        await tool('find_tools', { turn: next.turn, query: 'read_html_view' });
+        const reopened = await tool('call_tool', { turn: next.turn, name: 'read_html_view',
+          arguments: { artifactId, version: saved.artifactVersion } });
+        expect(reopened.outcome).toBe('ok');
+        expect(reopened.result.truncated).toBeUndefined();
+        expect(reopened.result.title).toContain('Berlin');
+        expect(reopened.result.version).toBe(1);
+        expect(JSON.stringify(reopened.result).length).toBeLessThanOrEqual(24_000);
+        expect(reopened.result.html === html).toBe(true);
+      } finally { screen.close(); }
+    });
+
+  it.each(['en', 'da'] as const)('keeps numeric charts native and preserves gaps and accessible data for %s workspace plots', async language => {
+    const suite = setup('voice');
+    const { registry, tool, documents } = suite;
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, messageId: '42', sessionId: '7', signal: new AbortController().signal,
+      activation: { id: 'a1', type: 'voice', source: null, slotKey: null, stateRevision: 1 } });
+    const { turn } = grant;
+    grant.language = language;
+    const screen = voiceScreen(suite, 'phone');
+    try {
+      await tool('find_tools', { turn, query: 'workspace_command' });
+      const show = (id: string, readings: unknown[]) => tool('call_tool', { turn, name: 'workspace_command',
+        arguments: { commandId: id, operation: 'create', viewId: id, view: { version: 1, title: 'Air temperature',
+          renderer: 'chart', source: { id: 'now', status: 'complete' }, data: { kind: 'line', series: [
+            { name: '<test> °C', points: readings.map((y, x) => ({ x: `0${x % 3}:00`, y })) },
+          ] } } } });
+      expect(await show('absent', [null, null])).toMatchObject({ outcome: 'refused' });
+      expect(await show('invalid', [false, 0])).toMatchObject({ outcome: 'refused' });
+      expect(screen.frames).toEqual([]);
+      expect(await show('numeric', [0, -2])).toMatchObject({ outcome: 'ok' });
+      expect(screen.frames[0]!.command.view.renderer).toBe('chart');
+      expect(await show('gap', [0, 2, null, -2.5, 5])).toMatchObject({ outcome: 'ok' });
+      const { view } = screen.frames[1]!.command;
+      expect(view.renderer).toBe('html-app');
+      const { html } = await documents.read(view.data.artifactId, config.auth.ownerObjectId, new AbortController().signal);
+      expect(html).toContain('&lt;test&gt; °C');
+      expect(html).not.toContain('<test>');
+      expect(html.match(/class="line" d="([^"]+)"/u)?.[1]?.match(/M/gu)).toHaveLength(2);
+      expect(html).toContain(language === 'da' ? '02:00</th><td>Mangler</tr>' : '02:00</th><td>Missing</tr>');
+      expect(html).toContain('00:00</th><td>0</tr>');
+      expect(html).toContain(language === 'da' ? '00:00</th><td>-2,5</tr>' : '00:00</th><td>-2.5</tr>');
+      expect(html).toContain(language === 'da' ? 'Nogle målinger mangler.' : 'Some readings are missing.');
+      expect(html).toContain(language === 'da' ? 'Punkt</th>' : 'Point</th>');
+      expect(html).toContain(language === 'da' ? 'Vis data' : 'View data');
+      expect(suite.saveVoiceWindow.mock.calls[1]![3].summary).toBe(language === 'da'
+        ? '<test> °C -2,5 – 5 (1 mangler).' : '<test> °C -2.5 – 5 (1 missing).');
+    } finally { screen.close(); }
+  });
+
   // Dan's Berlin request returned seven day titles. The model can now ask weather to draw the fetched values itself.
   it('draws a shown forecast as Chat charts once, and claims nothing in Voice', async () => {
     const artifacts = new InMemoryHtmlArtifacts();
@@ -586,5 +976,29 @@ describe('Apple Maps through the shared PI door', () => {
       expect(isChatBlock(blocks[0])).toBe(true);
       expect(grant.receipts).toMatchObject([{ visual: true, action: false }, { visual: true, action: false }]);
     }
+  });
+
+  it('keeps the forecast after a retry only once across tools, without suppressing a different chart or location', async () => {
+    const artifacts = new InMemoryHtmlArtifacts();
+    const weather = createWeatherModule(artifacts, createOpenMeteoStub().fetch);
+    const { app, registry, tool } = setup('chat', undefined, undefined, [weather]);
+    const grant = registry.open({ ownerObjectId: config.auth.ownerObjectId, sessionId: '7', messageId: '42', signal: new AbortController().signal });
+    const turn = grant.turn;
+    await tool('find_tools', { turn, query: 'weather' });
+    const args = { location: 'Berlin', days: 7, present: 'visual' };
+    expect(await tool('call_tool', { turn, name: 'weather', arguments: args })).toMatchObject({ outcome: 'refused' });
+    expect(app.chatBlocks.take('7')).toEqual([]);
+    const read = (location: string) => tool('call_tool', { turn, name: 'weather', arguments: { ...args, report: false, location } });
+    const add = vi.spyOn(app.chatBlocks, 'add');
+    await read('Berlin');
+    const original = add.mock.calls[0]?.[1];
+    if (original?.type !== 'chart') throw new Error('Expected the forecast chart');
+    const { title, version, type, data, source, summary } = original;
+    await tool('find_tools', { turn, query: 'show in chat' });
+    const repeated = await tool('call_tool', { turn, name: 'show_in_chat', arguments: { title, version, type, data, source, summary } });
+    expect(repeated).toMatchObject({ outcome: 'ok', result: { blockId: original.id } });
+    await tool('call_tool', { turn, name: 'show_in_chat', arguments: chart });
+    await read('Aarhus');
+    expect(app.chatBlocks.takeFor('7', '42').blocks.map(block => block.title)).toEqual([title, chart.title, 'Weather in Aarhus']);
   });
 });

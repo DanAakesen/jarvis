@@ -3,6 +3,9 @@ import sql from 'mssql';
 import type { AlertNotifier, ActivityAlert } from '../alerts.js';
 import { deploymentFailureTitle, notifyAlert } from '../alerts.js';
 import { insertActivityAlert } from './alert-store.js';
+import { recordReleasePoint } from './release-timeline-store.js';
+import { retryLockFailure } from './sql-error.js';
+import { releasePointOf } from '../factory/release-capture.js';
 import type { WebhookDeliveryStore } from '../github/webhook-delivery.js';
 import type { GithubWebhookMapping } from '../github/webhook-mapping.js';
 
@@ -20,6 +23,10 @@ async function applyMapping(transaction: sql.Transaction, mapping: GithubWebhook
   // Nothing to store for these: onMapping starts a task or queues a proactive event from them.
   if (mapping.kind === 'issue_labeled' || mapping.kind === 'issue' || mapping.kind === 'issue_comment' ||
       mapping.kind === 'release') return undefined;
+
+  // Written with the webhook so a release is kept even when nothing is open and nothing else succeeds.
+  const release = releasePointOf(mapping);
+  if (release) await recordReleasePoint(transaction, mapping.repository, release, new Date());
 
   if (mapping.kind === 'pull_request') {
     request
@@ -258,6 +265,34 @@ export function createWebhookDeliveryStore(
   pool: sql.ConnectionPool,
   alertNotifier?: AlertNotifier,
 ): WebhookDeliveryStore {
+  /** The delivery ID is the first write, so an attempt the server rolled back keeps nothing and can run again whole. */
+  async function recordOnce(
+    { deliveryId, event, outcome, mapping }: Parameters<WebhookDeliveryStore['record']>[0],
+  ): Promise<boolean> {
+    const transaction = new sql.Transaction(pool);
+    await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+    let recordingDelivery = true;
+    try {
+      await new sql.Request(transaction)
+        .input('deliveryId', sql.NVarChar(100), deliveryId)
+        .input('event', sql.NVarChar(64), event)
+        .input('outcome', sql.NVarChar(8), outcome)
+        .query(`DECLARE @receivedAt datetime2(7) = SYSUTCDATETIME();
+          INSERT INTO dbo.webhook_deliveries (delivery_id, event, received_at, processed_at, outcome)
+          VALUES (@deliveryId, @event, @receivedAt, @receivedAt, @outcome);`);
+      recordingDelivery = false;
+      const alert = mapping ? await applyMapping(transaction, mapping) : undefined;
+      await transaction.commit();
+      if (alert) notifyAlert(alertNotifier, alert);
+      return true;
+    } catch (error) {
+      await transaction.rollback().catch(() => undefined);
+      const number = (error as { number?: unknown }).number;
+      if (recordingDelivery && (number === 2601 || number === 2627)) return false;
+      throw error;
+    }
+  }
+
   return {
     async recordPullRequest(mapping) {
       const transaction = new sql.Transaction(pool);
@@ -275,29 +310,6 @@ export function createWebhookDeliveryStore(
         .query(`SELECT delivery_id FROM dbo.webhook_deliveries WHERE delivery_id = @deliveryId;`);
       return recordset.length > 0;
     },
-    async record({ deliveryId, event, outcome, mapping }) {
-      const transaction = new sql.Transaction(pool);
-      await transaction.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
-      let recordingDelivery = true;
-      try {
-        await new sql.Request(transaction)
-          .input('deliveryId', sql.NVarChar(100), deliveryId)
-          .input('event', sql.NVarChar(64), event)
-          .input('outcome', sql.NVarChar(8), outcome)
-          .query(`DECLARE @receivedAt datetime2(7) = SYSUTCDATETIME();
-            INSERT INTO dbo.webhook_deliveries (delivery_id, event, received_at, processed_at, outcome)
-            VALUES (@deliveryId, @event, @receivedAt, @receivedAt, @outcome);`);
-        recordingDelivery = false;
-        const alert = mapping ? await applyMapping(transaction, mapping) : undefined;
-        await transaction.commit();
-        if (alert) notifyAlert(alertNotifier, alert);
-        return true;
-      } catch (error) {
-        await transaction.rollback().catch(() => undefined);
-        const number = (error as { number?: unknown }).number;
-        if (recordingDelivery && (number === 2601 || number === 2627)) return false;
-        throw error;
-      }
-    },
+    record: (delivery) => retryLockFailure(() => recordOnce(delivery)),
   };
 }
