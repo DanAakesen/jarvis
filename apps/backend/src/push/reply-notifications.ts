@@ -131,6 +131,8 @@ function replyPayload(input: Presentation & {
         : input.proactive ? 'proactive' : 'reply', input.reminderActions),
       // Answering a proactive message changes its group and buttons, never its original Focus or sound policy.
       ...(questionId ? { 'thread-id': 'jarvis.approval' } : {}),
+      // A best-effort background wake so the app can recount its own icon badge; the server sends no number.
+      'content-available': 1,
     },
     kind: 'reply',
     ...(questionId ? { questionID: questionId } : {}),
