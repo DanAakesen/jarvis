@@ -669,9 +669,10 @@ final class JarvisFactoryStore: ObservableObject {
         _ key: String, of projectID: String, _ reason: FactoryTimelineDetailFeed.Failure, askedAt: Date
     ) {
         timelineDetails[key, default: FactoryTimelineDetailFeed()].fail(reason, askedAt: askedAt)
-        // A dropped observation or release means the ids changed, so the list is read anew.
+        // The list is read anew, once; this id is not asked for again. Loaded days, and so the position in them, stay
+        // while the new page still connects to them.
         if reason == .expired {
-            timelines[projectID, default: FactoryTimelineFeed()].dropPages(at: Date())
+            timelines[projectID, default: FactoryTimelineFeed()].changed(at: Date())
             showTimeline(projectID)
         }
     }
