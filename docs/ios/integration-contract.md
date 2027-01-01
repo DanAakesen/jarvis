@@ -337,6 +337,8 @@ By owner decision on 13 December ([#2296](https://github.com/DanAakesen/jarvis/i
 
 Normal reply pushes open the exact committed session and message. Approval and proactive routes are distinct. Factory and durable job Live Activities register per-activity tokens for update/end, not alert or push-to-start tokens. `POST /ios/task-activities` (owner only) takes `{taskID, activityID, pushToken}` in a body of at most 2 KB; a UUID `taskID` names a durable job and any other ID a Factory task. A registration lasts eight hours unless the app registers the same `activityID` again, and at most 20 can be active. It returns 204, 400 for an invalid registration, 404 for an unknown task, 429 above 60 registrations a minute or at the 20-activity limit, and 503 when ActivityKit push is not configured. See [the push lifecycle](../architecture.md#reply-push-and-reminders); device receipt and tap routing are separate checks.
 
+**Background wake on reply alerts.** Every `kind: "reply"` alert (plain, proactive, morning, Factory, cost report, question and Done) carries `sessionID`, `messageID` and `aps.content-available: 1`. It stays the one `alert` push: no second push and no `aps.badge`, so the app counts its own icon total. A build with the `remote-notification` background mode may then get `application(_:didReceiveRemoteNotification:fetchCompletionHandler:)`. The wake is best effort: iOS can delay or skip it and does not launch a force-quit app, so recount on open too. The same message can also reach `willPresent` or a tap, so treat `messageID` as its identity. Other builds show the alert as before. Approval, reminder and calendar alerts do not carry the flag.
+
 ## 9. Notes area
 
 | Screen action | Existing route and contract |
