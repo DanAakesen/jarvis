@@ -117,21 +117,36 @@ enum JarvisChatThreadMetrics {
     static let bubbleVerticalInset: CGFloat = 8
 }
 
-/// Day labels and message times for the thread, in the user's time zone.
+/// Day labels and message times for the thread, in the user's time zone. The formatters are built once: every row
+/// that scrolls into view asks for its day and time (#2858).
+@MainActor
 enum JarvisChatTime {
-    static func date(_ value: String) -> Date? {
+    private static let plain = ISO8601DateFormatter()
+    private static let fractional: ISO8601DateFormatter = {
         let parser = ISO8601DateFormatter()
-        if let date = parser.date(from: value) { return date }
         parser.formatOptions.insert(.withFractionalSeconds)
-        return parser.date(from: value)
+        return parser
+    }()
+    private static let clock: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = JarvisAppLanguage.en.locale
+        formatter.dateFormat = "HH:mm"
+        return formatter
+    }()
+    private static let day: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = JarvisAppLanguage.en.locale
+        formatter.setLocalizedDateFormatFromTemplate("EEEdMMM")
+        return formatter
+    }()
+
+    static func date(_ value: String) -> Date? {
+        plain.date(from: value) ?? fractional.date(from: value)
     }
 
     static func time(_ date: Date, calendar: Calendar = .current) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = JarvisAppLanguage.en.locale
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "HH:mm"
-        return formatter.string(from: date)
+        clock.timeZone = calendar.timeZone
+        return clock.string(from: date)
     }
 
     /// "Today", "Yesterday", or the weekday and date.
@@ -140,11 +155,8 @@ enum JarvisChatTime {
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) {
             return "Yesterday"
         }
-        let formatter = DateFormatter()
-        formatter.locale = JarvisAppLanguage.en.locale
-        formatter.timeZone = calendar.timeZone
-        formatter.setLocalizedDateFormatFromTemplate("EEEdMMM")
-        return formatter.string(from: date)
+        day.timeZone = calendar.timeZone
+        return day.string(from: date)
     }
 
     /// Whether `date` starts a new day compared with `previous` (the first message always does).

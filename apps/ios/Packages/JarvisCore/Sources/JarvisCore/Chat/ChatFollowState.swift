@@ -442,4 +442,58 @@ public struct ChatFollowState: Equatable, Sendable {
             if shouldFollow { hasNewMessages = false }
         }
     }
+
+    /// What the screen draws from the follow state. Everything else, the exact viewport included, only steers it.
+    public struct Presentation: Equatable, Sendable {
+        public let isFollowing: Bool
+        public let showsJumpToLatest: Bool
+    }
+
+    public var presentation: Presentation {
+        Presentation(isFollowing: isFollowing, showsJumpToLatest: shouldShowJumpToLatest)
+    }
+}
+
+/// Holds the follow state outside SwiftUI's observation: a scroll frame records its exact viewport here without
+/// invalidating a view, and each change says only when what the screen draws is now different (#2858).
+@MainActor
+public final class ChatFollowStore {
+    public private(set) var state = ChatFollowState()
+    /// The newest measured viewport, kept also after the state is reset.
+    public private(set) var latestViewport: ChatFollowState.Viewport?
+    /// Bounds the alignments one unchanged bottom can ask for.
+    public var alignmentRetries = 0
+    private var lastAlignedBottom: Double?
+    private var presented = ChatFollowState().presentation
+
+    public init() {}
+
+    /// Applies a change and returns the new presentation only when it differs from the one shown.
+    @discardableResult
+    public func apply<Result>(
+        _ change: (inout ChatFollowState) -> Result
+    ) -> (result: Result, changed: ChatFollowState.Presentation?) {
+        let result = change(&state)
+        let next = state.presentation
+        guard next != presented else { return (result, nil) }
+        presented = next
+        return (result, next)
+    }
+
+    /// One scroll geometry frame. `align` asks the screen to bring the latest line back to the bottom.
+    public func viewportChanged(
+        from old: ChatFollowState.Viewport, to new: ChatFollowState.Viewport, followsCarPlayVoice: Bool
+    ) -> (align: Bool, changed: ChatFollowState.Presentation?) {
+        latestViewport = new
+        if new.distanceFromBottom <= ChatFollowState.followAlignmentTolerance
+            || abs(new.bottom - (lastAlignedBottom ?? -.infinity)) > 0.5 {
+            alignmentRetries = 0
+        }
+        let (needsScroll, changed) = apply { $0.viewportChanged(from: old, to: new) }
+        let wantsCarPlayScroll = followsCarPlayVoice && new.distanceFromBottom > ChatFollowState.followAlignmentTolerance
+        guard needsScroll || wantsCarPlayScroll, alignmentRetries < 3 else { return (false, changed) }
+        alignmentRetries += 1
+        lastAlignedBottom = new.bottom
+        return (true, changed)
+    }
 }
