@@ -14,7 +14,7 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         }
     }
 
-    public enum Outcome: String, Codable, Sendable {
+    public enum Outcome: String, Codable, Sendable, CaseIterable {
         case cancelled, submitted, failed, unavailable, unknown
 
         public var notice: String {
@@ -86,10 +86,14 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
         let fields = command.fields
         guard !composing, !picking, command.operation == "message-draft", UUID(uuidString: command.commandId) != nil,
               fields["target"] == .string("phone"), fields["revision"] == .string(revision),
-              fields["sessionId"] == .string(sessionID), fields["grantId"] == expectedGrant.map(JSONValue.string),
+              fields["sessionId"] == .string(sessionID),
               case .string(let message)? = fields["messageId"], Self.validID(message), message != messageID,
               case .string(let action)? = fields["action"] else { return nil }
-        let count = expectedGrant == nil ? 5 : 6
+        // A Chat draft can already belong to the call when its first spoken correction arrives.
+        if let grant = fields["grantId"] {
+            guard let call, !call.grantID.isEmpty, grant == .string(call.grantID) else { return nil }
+        } else if expectedGrant != nil { return nil }
+        let count = fields["grantId"] == nil ? 5 : 6
         switch action {
         case "approve" where fields.count == count && canCompose: return .approve
         case "cancel" where fields.count == count: return .cancel
@@ -110,6 +114,11 @@ public struct JarvisMessageDraft: Identifiable, Equatable, Sendable {
 
     public var canCompose: Bool {
         choice != nil && !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !composing && !picking
+    }
+
+    /// Once the user is in Apple's editor, ending the call alone needn't discard their edits.
+    public func matchesCall(_ current: Call?, editorVisible: Bool) -> Bool {
+        call == current || (composing && editorVisible && call != nil && current == nil)
     }
 
     fileprivate mutating func apply(_ change: Change) -> Bool {
@@ -213,6 +222,25 @@ public struct JarvisMessageHandoff: Equatable, Sendable {
         return presented?.apply(change) ?? false
     }
 
+    public enum AppliedAction: Equatable, Sendable {
+        case changed
+        case cancelled(JarvisMessageDraft.Receipt)
+    }
+
+    /// Commit the visible revision before acknowledging. A lost acknowledgement must never replay the change.
+    public mutating func applyFollowUp(
+        _ command: WorkspaceCommand, current: WorkspaceConnectionOrigin,
+        call: JarvisMessageDraft.Call?, visibleRevision: String?
+    ) -> AppliedAction? {
+        guard let draft = presented, draft.origin == current, draft.call == call,
+              draft.revision == visibleRevision, let change = draft.change(for: command) else { return nil }
+        if change == .cancel {
+            return finish(draft.id, outcome: .cancelled, session: current.sessionGeneration, call: call)
+                .map(AppliedAction.cancelled)
+        }
+        return apply(change, to: draft.revision) ? .changed : nil
+    }
+
     public mutating func accepted(_ id: String, current: WorkspaceConnectionOrigin, call: JarvisMessageDraft.Call?,
                                   available: Bool) -> JarvisMessageDraft.Receipt? {
         guard let draft = preparing, draft.id == id else { return nil }
@@ -230,6 +258,7 @@ public struct JarvisMessageHandoff: Equatable, Sendable {
         guard let draft = presented, draft.id == id else { return nil }
         presented = nil
         guard draft.origin.sessionGeneration == session else { return nil }
-        return .init(commandId: id, messageId: draft.messageID, outcome: draft.call == call ? outcome : .unknown)
+        let sameReview = draft.matchesCall(call, editorVisible: draft.composing)
+        return .init(commandId: id, messageId: draft.messageID, outcome: sameReview ? outcome : .unknown)
     }
 }

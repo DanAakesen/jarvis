@@ -19,13 +19,99 @@ final class JarvisMessageDraftTests: XCTestCase {
         return WorkspaceCommand(commandId: UUID().uuidString, operation: "message-draft", fields: fields)
     }
 
-    private func preview() throws -> JarvisMessageHandoff {
+    private func preview(live: Bool = true) throws -> JarvisMessageHandoff {
         var handoff = JarvisMessageHandoff()
-        let draft = try XCTUnwrap(Draft(command: command(), origin: origin, call: call))
+        let draft = try XCTUnwrap(Draft(command: command(live: live), origin: origin, call: call))
         XCTAssertTrue(handoff.reserve(draft))
         XCTAssertFalse(handoff.reserve(draft))
         XCTAssertNil(handoff.accepted(draft.id, current: origin, call: call, available: true))
         return handoff
+    }
+
+    private func spoken(_ action: String, _ draft: Draft, _ extra: [String: JSONValue] = [:]) -> WorkspaceCommand {
+        command(["action": .string(action), "revision": .string(draft.revision), "messageId": .string("24")]
+            .merging(extra) { _, value in value })
+    }
+
+    func testTypedDraftSpokenRevisionAndCancellationStayInOneCall() throws {
+        var handoff = try preview(live: false)
+        let typed = try XCTUnwrap(handoff.presented)
+        let revise = spoken("revise", typed, ["body": .string("Fifteen minutes.")])
+        let replacement = WorkspaceConnectionOrigin(sessionGeneration: 2, streamGeneration: 2, sessionId: "phone")
+        for stale in [other, Draft.Call(sessionID: "7", grantID: call.grantID, start: 5)] {
+            XCTAssertNil(handoff.applyFollowUp(revise, current: origin, call: stale, visibleRevision: typed.revision))
+        }
+        XCTAssertNil(handoff.applyFollowUp(revise, current: replacement, call: call, visibleRevision: typed.revision))
+        XCTAssertNil(handoff.applyFollowUp(revise, current: origin, call: call, visibleRevision: nil))
+        XCTAssertNil(typed.change(for: spoken("cancel", typed, ["grantId": .string(other.grantID)])))
+        XCTAssertEqual(handoff.applyFollowUp(revise, current: origin, call: call, visibleRevision: typed.revision), .changed)
+        let revised = try XCTUnwrap(handoff.presented)
+        XCTAssertEqual(revised.body, "Fifteen minutes.")
+        XCTAssertNil(handoff.applyFollowUp(revise, current: origin, call: call, visibleRevision: revised.revision))
+        let cancel = spoken("cancel", revised)
+        XCTAssertEqual(handoff.applyFollowUp(cancel, current: origin, call: call, visibleRevision: revised.revision),
+                       .cancelled(.init(commandId: typed.id, messageId: typed.messageID, outcome: .cancelled)))
+        XCTAssertNil(handoff.presented)
+        XCTAssertNil(handoff.applyFollowUp(cancel, current: origin, call: call, visibleRevision: revised.revision))
+        let outsideCall = try XCTUnwrap(Draft(command: command(live: false), origin: origin, call: nil))
+        XCTAssertNil(outsideCall.change(for: spoken("cancel", outsideCall)))
+    }
+
+    func testApprovalCommitsExactlyOnceBeforeDelayedOrLostAcknowledgement() throws {
+        var handoff = try preview(live: false)
+        let typed = try XCTUnwrap(handoff.presented)
+        let mobile = try XCTUnwrap(Draft.Choice(name: "Alex Doe", label: "Mobile", number: "+12025550100"))
+        let work = try XCTUnwrap(Draft.Choice(name: "Alex Doe", label: "Work", number: "+12025550101"))
+        XCTAssertTrue(handoff.apply(.choose(mobile), to: typed.revision))
+        let first = try XCTUnwrap(handoff.presented)
+        let stale = spoken("approve", first)
+        XCTAssertTrue(handoff.apply(.choose(work), to: first.revision))
+        let visible = try XCTUnwrap(handoff.presented)
+        XCTAssertNil(handoff.applyFollowUp(stale, current: origin, call: call, visibleRevision: visible.revision))
+        XCTAssertNil(visible.change(for: spoken("approve", visible, ["grantId": .string(other.grantID)])))
+        let approval = spoken("approve", visible)
+        let beforeAck = handoff.applyFollowUp(approval, current: origin, call: call, visibleRevision: visible.revision)
+        // A tap while /ack is pending must not change the approved person, number or text.
+        XCTAssertFalse(handoff.apply(.choose(mobile), to: visible.revision))
+        XCTAssertEqual(beforeAck, .changed)
+        let editor = try XCTUnwrap(handoff.presented)
+        XCTAssertTrue(editor.composing)
+        XCTAssertEqual(editor.choice, work)
+        XCTAssertFalse(handoff.apply(.revise(recipient: nil, body: "Changed"), to: editor.revision))
+        XCTAssertNil(handoff.applyFollowUp(approval, current: origin, call: call, visibleRevision: visible.revision))
+        XCTAssertNil(handoff.applyFollowUp(spoken("approve", editor), current: origin, call: call, visibleRevision: editor.revision))
+        XCTAssertFalse(visible.matchesCall(nil, editorVisible: true))
+        XCTAssertFalse(editor.matchesCall(nil, editorVisible: false))
+        XCTAssertTrue(editor.matchesCall(nil, editorVisible: true))
+        XCTAssertFalse(editor.matchesCall(other, editorVisible: true))
+        XCTAssertEqual(handoff.finish(editor.id, outcome: .cancelled, session: 1, call: nil)?.outcome, .cancelled)
+        XCTAssertNil(handoff.finish(editor.id, outcome: .submitted, session: 1, call: nil))
+    }
+
+    func testHistoryShowsOnlyTheRedactedOutcomeOnTheOriginalStep() throws {
+        let cases: [(String, ChatToolStatus)] = [
+            ("Draft prepared on iPhone. Sending unconfirmed.", .unconfirmed),
+            ("Messages draft cancelled.", .refused), ("Accepted by Messages. Delivery unconfirmed.", .succeeded),
+            ("Messages reported a send failure.", .failed), ("Messages unavailable. Nothing sent.", .failed),
+            ("Messages outcome unconfirmed.", .unconfirmed)
+        ]
+        func saved(_ text: String) throws -> ChatHistoryToolCall {
+            let json = #"{"id":"a","tool":"draft_message","outcome":"ok","itemNames":["\#(text)"]}"#
+            return try JSONDecoder().decode(ChatHistoryToolCall.self, from: Data(json.utf8))
+        }
+        for (text, status) in cases {
+            let call = try saved(text)
+            let step = SynapseStep(saved: call)
+            XCTAssertEqual(step.status, status)
+            XCTAssertEqual(SynapseTurn(steps: [step]).notes, [text])
+            XCTAssertEqual(step.names, [])
+            let group = try XCTUnwrap(ChatToolActivityGroup.grouping([call]).first)
+            XCTAssertEqual(group.status, status)
+            XCTAssertEqual(group.calls.first?.receipt, text)
+        }
+        let unexpected = SynapseStep(saved: try saved("Alex +12025550100"))
+        XCTAssertEqual(unexpected.note, Draft.Outcome.unknown.notice)
+        XCTAssertEqual(unexpected.names, [])
     }
 
     func testRecipientInputsAndExactMatching() throws {

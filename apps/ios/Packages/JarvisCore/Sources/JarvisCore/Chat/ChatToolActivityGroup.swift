@@ -8,6 +8,7 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
         public let toolName: String
         public let outcome: ChatToolOutcome?
         public let status: ChatToolStatus
+        public fileprivate(set) var receipt: String?
         public var kind: ChatToolKind { ChatToolKind(toolName: toolName) }
     }
 
@@ -32,8 +33,11 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
     }
 
     public static func grouping(_ history: [ChatHistoryToolCall]) -> [Self] {
-        group(history.map { Call(id: $0.id, toolName: $0.tool, outcome: $0.outcome,
-                                 status: .init(outcome: $0.outcome, outcomeUnknown: $0.outcomeUnknown == true, status: $0.status)) })
+        group(history.map { saved in
+            let step = SynapseStep(saved: saved)
+            return Call(id: saved.id, toolName: saved.tool, outcome: saved.outcome, status: step.status,
+                        receipt: saved.tool == "draft_message" && saved.outcome == .ok ? step.note : nil)
+        })
     }
 
     private static func group(_ events: [Call]) -> [Self] {
@@ -57,7 +61,7 @@ public struct ChatToolActivityGroup: Equatable, Sendable, Identifiable {
         }
         var groups: [Self] = []
         for call in calls {
-            if groups.last?.toolName == call.toolName {
+            if groups.last?.toolName == call.toolName && call.receipt == nil && groups.last?.calls.last?.receipt == nil {
                 groups[groups.count - 1].calls.append(call)
             } else {
                 groups.append(Self(calls: [call]))

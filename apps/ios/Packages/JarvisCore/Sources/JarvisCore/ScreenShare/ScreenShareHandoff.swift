@@ -19,6 +19,30 @@ public enum ScreenShareHandoff {
     static let maximumDataBytes = 128
     static let maximumIDLength = 64
 
+    /// App-owned across both broadcast owners. A sheet closes after its dismissal animation, which
+    /// may be later than the workspace result. An older dismissal cannot release a newer sheet.
+    public struct PrivateReview: Sendable {
+        private let marker: URL
+
+        public init(container: URL) {
+            marker = container.appendingPathComponent("private-review")
+        }
+
+        public var active: Bool { FileManager.default.fileExists(atPath: marker.path) }
+
+        public func begin(id: String) throws {
+            try Data(id.utf8).write(to: marker, options: .atomic)
+        }
+
+        public func end(id: String) {
+            guard (try? Data(contentsOf: marker)) == Data(id.utf8) else { return }
+            reset()
+        }
+
+        /// A new app process has no surviving sheet. The broadcast extension never clears this file.
+        public func reset() { try? FileManager.default.removeItem(at: marker) }
+    }
+
     /// Whose broadcast it is, and whose broadcast a reader looks for.
     public enum Owner: Equatable, Sendable {
         /// Chat, Voice and a broadcast started from Control Center.
