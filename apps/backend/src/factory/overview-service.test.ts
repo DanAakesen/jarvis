@@ -171,6 +171,22 @@ describe('Factory overview service', () => {
       expect(h.readPullRequest).toHaveBeenCalledTimes(listed);
     });
 
+  it('keeps an expired Deploy answer standing, so later builds reach the deliveries past one build\'s lookups', async () => {
+    const h = harness();
+    const closedAt = new Date(start - minutes(60)).toISOString();
+    const numbers = [1, 2, 3, 4, 5, 6, 7];
+    h.world.issues = numbers.map((number) => issue(number, { state: 'closed', closedAt, updatedAt: closedAt }));
+    for (const number of numbers) {
+      h.world.pulls.set(number, { ...merged(100 + number, number, String(number).repeat(40)), mergedAt: closedAt });
+    }
+    await h.service.refresh(project);
+    // The reconcile pass comes later than the first answers would last.
+    h.advance(minutes(15));
+    await h.service.refresh(project);
+    const overview = await h.service.get(project);
+    expect(overview.items.map((item) => item.headline.split(' — ')[0])).toEqual(numbers.map(() => 'Merged, no deployment needed'));
+  });
+
   it('records each completed reading for release history and classifies the same items', async () => {
     const observed = vi.fn();
     const h = harness(undefined, undefined, undefined, observed);

@@ -102,6 +102,8 @@ export interface RefsDisplay {
 export interface ApprovedWork {
   readonly delivery: (NonNullable<IssueEvidence['pull']> & Pick<RefsPull, 'checks'>) | null;
   readonly outside: RefsPull | null;
+  /** Further server changes a release receipt names, each of which must be live too. */
+  readonly server?: readonly NonNullable<IssueEvidence['pull']>[];
   /** Part of what names the issue could not be read. */
   readonly unknown: boolean;
 }
@@ -236,9 +238,14 @@ function areaOf(labels: readonly string[], title: string, branch: string | null 
 
 const areaOfCard = (card: BoardCard) => areaOf(card.issue.labels, card.issue.title, card.task?.branch);
 
+/** The devices an issue names, on each of which its change has to be released. */
+export function deliveryDevices(labels: readonly string[], title: string, branch: string | null | undefined) {
+  return testDeviceKeysOf(labels, areaOf(labels, title, branch)?.name);
+}
+
 /** A server deployment can show that an issue shipped only when it has no app to test. */
 export function serverProvesDelivery(labels: readonly string[], title: string, branch: string | null | undefined): boolean {
-  return testDeviceKeysOf(labels, areaOf(labels, title, branch)?.name).every((device) => device === 'backend');
+  return deliveryDevices(labels, title, branch).every((device) => device === 'backend');
 }
 
 function truncate(text: string, limit = 200): string {
@@ -341,7 +348,7 @@ function deriveApprovedClosed(card: BoardCard, evidence: IssueEvidence | undefin
     return { tone: 'queued', headline, steps: stepsAt(5, 'current', headline), ...none };
   }
   const pull = work.delivery;
-  const shipped = deriveShipped(card, evidence && { pull, readAt: evidence.readAt, failed: work.unknown }, input);
+  const shipped = evidence ? deriveWork(card, work, evidence.readAt, input) : deriveShipped(card, undefined, input);
   if (!pull || shipped.tone !== 'done' || serverProvesDelivery(card.issue.labels, card.issue.title, card.task?.branch)) {
     return shipped;
   }
@@ -349,6 +356,16 @@ function deriveApprovedClosed(card: BoardCard, evidence: IssueEvidence | undefin
     ...shipped, headline: `Approved and closed — PR #${pull.number} merged`,
     steps: stepsAt(6, 'unknown', 'The app release is not independently confirmed'),
   };
+}
+
+/** The selected delivery, unless a server change a release receipt names is not live. */
+function deriveWork(card: BoardCard, work: ApprovedWork, readAt: number, input: OverviewInput): Derived {
+  const read = (pull: IssueEvidence['pull']) => deriveShipped(card, { pull, readAt, failed: work.unknown }, input);
+  for (const pull of work.server ?? []) {
+    const found = read(pull);
+    if (found.tone !== 'done') return found;
+  }
+  return read(work.delivery);
 }
 
 function deriveShipped(
@@ -553,7 +570,7 @@ function deriveHandled(
     const pending = card.pr !== null || Boolean(work?.outside);
     let found = lookups;
     if (work && !pending) {
-      const read = deriveShipped(card, { pull: work.delivery, readAt: input.now, failed: work.unknown }, input);
+      const read = deriveWork(card, work, input.now, input);
       rollout = read.rollout;
       found = { lookup: read.lookup, needOf: read.needOf };
     }

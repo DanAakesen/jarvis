@@ -14,10 +14,11 @@ import { approvedWork, linkedPullLimit, type NamingPull } from './approved-work.
 import { DeliveryEvidence, settledActionsTtlMs } from './delivery-evidence.js';
 import type { DeployNeed } from './deploy-need.js';
 import {
-  approvedCards, buildFactoryOverview, deliveredMerge, isRecentlyClosed, issuesNeedingEvidence, overviewDoneWindowMs, overviewStaleAfterMs,
-  withoutTestMarkers, type ApprovedWork, type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence, type IssueEvidence,
-  type OverviewBuild, type OverviewInput, type RefsDisplay, type RefsPull,
+  approvedCards, buildFactoryOverview, deliveredMerge, deliveryDevices, isRecentlyClosed, issuesNeedingEvidence, overviewDoneWindowMs,
+  overviewStaleAfterMs, withoutTestMarkers, type ApprovedWork, type CurrentVerdict, type DeployNeedLookup, type DisplayEvidence,
+  type IssueEvidence, type OverviewBuild, type OverviewInput, type RefsDisplay, type RefsPull,
 } from './overview.js';
+import { parseDeliveryReceipt, type DeliveryReceipt } from './delivery-receipt.js';
 import type { Project, ProjectStore } from './projects.js';
 import type { ReleaseCapture } from './release-capture.js';
 import type { IncomingObservation } from './release-timeline.js';
@@ -128,6 +129,15 @@ function openNaming(open: readonly FactoryBoardPullRequestSource[], repository: 
   });
 }
 
+/** An approved issue's release receipt and the delivered pull requests it names. */
+interface Released {
+  readonly receipt: DeliveryReceipt | null;
+  readonly named: readonly WorkPullRequest[];
+  readonly failed: boolean;
+}
+
+const noRelease: Released = { receipt: null, named: [], failed: false };
+
 interface Built {
   readonly overview: FactoryOverview;
   /** For `verdicts=1`; see `OverviewBuild.detailed`. */
@@ -183,6 +193,7 @@ interface ProjectState {
     readonly entry: IssueEvidence; readonly expiresAt: number | null; readonly marker: string;
     readonly weighed: ReadonlyMap<number, WorkPullRequest>;
     readonly referring: readonly WorkPullRequest[]; readonly seen: ReadonlyMap<number, boolean>; readonly generation: number;
+    readonly released: Released;
   }>;
   /** Issues a verdict check had read again: from a build of at least this generation, with these pull requests too. */
   recheck: Map<number, { readonly generation: number; readonly pulls: Set<number> }>;
@@ -323,6 +334,37 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     weighed: ReadonlyMap<number, WorkPullRequest> | undefined) =>
     confirmedMerges(project, issue, task).some((pull) => !weighed?.has(pull.number));
 
+  /** Each pull request is asked for once in a build. */
+  function readOnce(project: Project, token: string, number: number, reads: PullReads): Promise<WorkPullRequest> {
+    let reading = reads.get(number);
+    if (!reading) {
+      reading = deps.reader.readPullRequest!(project.repo, token, number).then((pull) => {
+        confirmed.recordPull(project.repo, pull);
+        return pull;
+      });
+      reads.set(number, reading);
+    }
+    return reading;
+  }
+
+  async function readRelease(
+    project: Project, token: string, card: BoardCard, reads: PullReads,
+    timeline: (issue: number) => Promise<readonly IssueTimelineEntry[]>,
+  ): Promise<Released> {
+    try {
+      const { number, labels, title } = card.issue;
+      const receipt = parseDeliveryReceipt(await timeline(number), project.repo.split('/')[0]!,
+        deliveryDevices(labels, title, card.task?.branch));
+      const named = await Promise.all([...receipt?.delivered ?? []].map(async (pull) => {
+        const known = confirmed.mergedPull(project.repo, pull);
+        return known?.mergeSha && known.baseBranch ? known : readOnce(project, token, pull, reads);
+      }));
+      return { receipt, named, failed: false };
+    } catch {
+      return { ...noRelease, failed: true };
+    }
+  }
+
   /**
    * With no token nothing is read: only the merges already confirmed are weighed. `weighed` collects the merged pull requests
    * that close the issue, `seen` whether each one read had merged, `extra` names pull requests to read beyond the newest ones,
@@ -352,15 +394,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       // to can be edited after the merge, so reconciliation and verdict checks read it again.
       if (!afresh && known?.mergeSha && known.baseBranch && (known.linkedIssues.includes(issue) ||
           (known.refsIssues?.includes(issue) && known.checks !== 'pending' && !known.checksIncomplete))) return known;
-      let reading = reads.get(number);
-      if (!reading) {
-        reading = reader.readPullRequest!(project.repo, token!, number).then((pull) => {
-          confirmed.recordPull(project.repo, pull);
-          return pull;
-        });
-        reads.set(number, reading);
-      }
-      return reading;
+      return readOnce(project, token!, number, reads);
     };
     const delivered = (pull: Pull): IssueEvidence => {
       const at = Date.parse(pull.mergedAt ?? '');
@@ -419,7 +453,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
     state: ProjectState, project: Project, token: string, cards: readonly BoardCard[],
     tasks: ReadonlyMap<string, TaskRecord>, records: ReleaseViewRecords, reconciling: boolean, now: number, generation: number,
     linkedPulls: (issue: number) => (() => Promise<readonly number[]>) | undefined, noteDue: ReadonlySet<number>,
-    waiting: ReadonlyMap<number, string>,
+    waiting: ReadonlyMap<number, string>, timeline: ((issue: number) => Promise<readonly IssueTimelineEntry[]>) | undefined,
   ): Promise<{ evidence: Map<number, IssueEvidence>; weighed: Map<number, ReadonlyMap<number, WorkPullRequest>>; incomplete: boolean }> {
     const keyOf = (card: BoardCard) => `${card.issue.number}:${card.issue.closedAt}`;
     const wanted = new Set(cards.map(keyOf));
@@ -456,10 +490,15 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const seen = new Map<number, boolean>();
       const entry = await readEvidence(project, token, card, taskOf(card), deps.now(), weighed, referring, seen,
         state.recheck.get(card.issue.number)?.pulls, linkedPulls(card.issue.number), reads, reconciling || rechecked(card));
+      const released = timeline && waiting.has(card.issue.number)
+        ? await readRelease(project, token, card, reads, timeline) : noRelease;
+      const failed = entry.failed || released.failed;
       // Only a closed issue's default-branch merge is final; everything else can still change.
-      const expiresAt = entry.failed ? now + failedReadTtlMs
+      const expiresAt = failed ? now + failedReadTtlMs
         : card.issue.state === 'closed' && entry.pull?.baseBranch === project.default_branch ? null : now + noPullRequestTtlMs;
-      state.evidence.set(keyOf(card), { entry, expiresAt, marker: markerOf(card), weighed, referring, seen, generation });
+      state.evidence.set(keyOf(card), {
+        entry: { ...entry, failed }, expiresAt, marker: markerOf(card), weighed, referring, seen, generation, released,
+      });
     });
     const evidence = new Map<number, IssueEvidence>();
     const weighed = new Map<number, ReadonlyMap<number, WorkPullRequest>>();
@@ -770,12 +809,13 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         continue;
       }
       const merged = [...cached.weighed.values(), ...cached.referring.filter((pull) => pull.state === 'merged')];
+      const mergedCandidate = (pull: WorkPullRequest): ApprovalCandidate => ({
+        number: pull.number, url: pull.url, state: pull.state, draft: pull.draft, openedAt: pull.openedAt,
+        mergedAt: pull.mergedAt, baseBranch: pull.baseBranch, mergeSha: pull.mergeSha, closes: cached.weighed.has(pull.number),
+        checks: pull.checksObserved ? checkStates[pull.checks] : 'none' as const,
+      });
       const candidates: ApprovalCandidate[] = [
-        ...merged.map((pull) => ({
-          number: pull.number, url: pull.url, state: pull.state, draft: pull.draft, openedAt: pull.openedAt,
-          mergedAt: pull.mergedAt, baseBranch: pull.baseBranch, mergeSha: pull.mergeSha, closes: cached.weighed.has(pull.number),
-          checks: pull.checksObserved ? checkStates[pull.checks] : 'none' as const,
-        })),
+        ...merged.map(mergedCandidate),
         ...openNaming(open, project.repo, issue.number).filter(({ pull }) => !merged.some((other) => other.number === pull.number))
           .map(({ pull, closes }) => {
             const checks = records.pullRequests.find((record) => record.number === pull.number)?.checks;
@@ -785,7 +825,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
             };
           }),
       ];
-      const { delivery, outside, unknown } = await approvedWork({
+      const { delivery, outside, server, unknown } = await approvedWork({
         pulls: candidates,
         closedAt: issue.state === 'closed' ? Date.parse(issue.closedAt ?? '') : null,
         defaultBranch: project.default_branch,
@@ -794,13 +834,17 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           const only = await documentation(state, project, token, pull.number, pull.state === 'merged', budget);
           return only === undefined ? null : !only;
         },
+        receipt: cached.released.receipt,
+        named: cached.released.named.map(mergedCandidate),
+      });
+      const shown = (pull: ApprovalCandidate) => ({
+        number: pull.number, url: pull.url, mergeSha: pull.mergeSha, checks: pull.checks,
+        ...(pull.mergedAt ? { mergedAt: pull.mergedAt } : {}),
+        ...(pull.baseBranch ? { baseBranch: pull.baseBranch } : {}),
       });
       found.set(issue.number, {
-        delivery: delivery ? {
-          number: delivery.number, url: delivery.url, mergeSha: delivery.mergeSha, checks: delivery.checks,
-          ...(delivery.mergedAt ? { mergedAt: delivery.mergedAt } : {}),
-          ...(delivery.baseBranch ? { baseBranch: delivery.baseBranch } : {}),
-        } : null,
+        delivery: delivery ? shown(delivery) : null,
+        ...(server.length ? { server: server.map(shown) } : {}),
         outside: outside ? { number: outside.number, url: outside.url, draft: outside.draft, checks: outside.checks } : null,
         unknown: unknown || entry.failed,
       });
@@ -833,10 +877,12 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       const cards = board.columns.flatMap((column) => column.cards);
       const testing = cards.filter((card) => awaitsDanTest(card.issue));
       const verdicts = await readVerdicts(project);
-      // An approval's evidence is read again when a pull request naming the issue leaves or joins the open list.
-      const waiting = new Map(approvedCards(cards, verdicts).map((card) =>
-        [card.issue.number, openNaming(source.pullRequests, project.repo, card.issue.number).map(({ pull }) => pull.number).join()]));
-      // One reading of a test issue's timeline serves both its note and the search for its delivery.
+      // An approval's evidence is read again when the issue, where a release receipt is posted, or an open pull request naming
+      // it changes.
+      const waiting = new Map(approvedCards(cards, verdicts).map((card) => [card.issue.number, [
+        card.issue.updatedAt, ...openNaming(source.pullRequests, project.repo, card.issue.number).map(({ pull }) => pull.number),
+      ].join()]));
+      // One reading of an issue's timeline serves its test note, its release receipt and the search for its delivery.
       const timelines = new Map<number, Promise<readonly IssueTimelineEntry[]>>();
       const timelineOf = deps.timeline && ((issue: number) => {
         const read = timelines.get(issue) ?? deps.timeline!(project.repo, issue, token);
@@ -844,7 +890,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
         return read;
       });
       const testNumbers = new Set(testing.map((card) => card.issue.number));
-      const linkedPulls = (issue: number) => timelineOf && testNumbers.has(issue)
+      const linkedPulls = (issue: number) => timelineOf && (testNumbers.has(issue) || waiting.has(issue))
         ? async () => [...new Set((await timelineOf(issue)).flatMap((entry) =>
           entry.type === 'pull' ? pullNumberOf(entry.url, project.repo) ?? [] : []))]
         : undefined;
@@ -855,7 +901,7 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
           state, project, token, [...needed, ...testing.filter((card) => !needed.includes(card))], taskMap, records,
           reason === 'reconcile', now, generation, linkedPulls,
           new Set(timelineOf ? testing.filter((card) => noteDue(state, card, reason === 'reconcile')).map((card) => card.issue.number) : []),
-          waiting,
+          waiting, timelineOf,
         ),
         refreshNotes(state, project, testing, reason === 'reconcile', generation, timelineOf),
       ]);
@@ -893,13 +939,16 @@ export function createFactoryOverviewService(deps: FactoryOverviewDeps): Factory
       };
       let built = assemble();
       let lookupsIncomplete = false;
-      const wanted = built.actionsLookups.filter((sha) => !confirmed.actions(project.repo, now).has(sha));
+      const answered = confirmed.actions(project.repo, now, true);
+      // A commit never asked about goes first, so an expired answer, which still stands, cannot keep taking its lookup.
+      const wanted = built.actionsLookups.filter((sha) => !confirmed.actions(project.repo, now).has(sha))
+        .sort((left, right) => Number(answered.has(left)) - Number(answered.has(right)));
       if (wanted.length > 0) {
         const failed = await lookUpDeployments(project, wanted);
-        lookupsIncomplete = failed.size > 0 || wanted.length > maxActionsLookups;
+        lookupsIncomplete = failed.size > 0 || wanted.slice(maxActionsLookups).some((sha) => !answered.has(sha));
         const fresh = confirmed.actions(project.repo, now);
-        const known = confirmed.actions(project.repo, now, true);
-        unrefreshed = new Set(wanted.filter((sha) => failed.has(sha) || (!fresh.has(sha) && known.has(sha))));
+        unrefreshed = new Set(wanted.filter((sha) => failed.has(sha) ||
+          (!fresh.has(sha) && confirmed.unfinishedRun(project.repo, sha) !== undefined)));
         lastKnownRuns = true;
         built = assemble();
       }
