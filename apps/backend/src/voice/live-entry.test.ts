@@ -11026,20 +11026,48 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     say('Open Notepad and', 100);
     delegate('d1', 700);
     expect(words.readOn('d1')).toBeUndefined();
+    expect(words.inputEnd('d1')).toBeUndefined();
     say(' type hello.', 800);
     words.observe({ type: 'session.output_transcript.delta', delta: 'On it.', start_ms: 1_500, end_ms: 1_900 });
     say(' Mm-hmm.', 1_600);
     expect(words.readOn('d1')).toBe('Open Notepad and type hello.');
+    expect(words.inputEnd('d1')).toBe(1_300);
     expect(words.readOn('d1')).toBeUndefined();
     delegate('d2', 1_400);
     expect(words.read('d2')).toEqual({ status: 'taken', by: ['d1'] });
+    expect(words.inputEnd('d2')).toBeUndefined();
     say('And save it', 3_000);
     delegate('d3', 3_600);
     say(' please.', 3_700);
     delegate('d4', 4_300);
     expect(words.readOn('d3')).toBeUndefined();
     expect(words.read('d4')).toEqual({ status: 'words', text: 'please.' });
+    expect(words.inputEnd('d4')).toBe(4_200);
+    expect(words.inputEnd('d1')).toBe(1_300);
   });
+
+  it.each(['whole', 'early', 'partial', 'another request', 'another handoff', 'ambiguous', 'replaced', 'cut'] as const)(
+    'times only the first unambiguous Live readback on the same timeline (%s)', async mode => {
+      const gaps: number[] = [];
+      const replies = createLiveSpokenReplies({ clock: manualClock(), heard: async () => 'his',
+        emit: speech => { if (speech.transcriptGapMs !== undefined) gaps.push(speech.transcriptGapMs); } });
+      const answer = 'Rain after noon. Take an umbrella.';
+      const handoff = (id: string, offset_ms: number) => replies.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+      const speak = (delta: string, start_ms: number) => replies.observe({ type: 'session.output_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      if (mode === 'ambiguous') replies.answered(answer, async () => true);
+      handoff('weather', 900);
+      replies.answered(answer, async () => true, mode !== 'replaced', undefined, 'weather', 800);
+      if (mode === 'another request') replies.observe({ type: 'session.input_transcript.delta', delta: 'Again?', start_ms: 1_000, end_ms: 1_300 });
+      if (mode === 'another handoff') handoff('again', 1_300);
+      speak(mode === 'partial' ? 'Rain after noon.' : answer, mode === 'early' ? 700 : 1_500);
+      const cut = mode === 'cut' ? replies.cut() : undefined;
+      replies.flush();
+      await cut;
+      if (mode === 'whole') speak(answer, 3_000);
+      replies.end();
+      expect(gaps).toEqual(mode === 'whole' ? [700] : []);
+    },
+  );
 
   it('keeps a request apart from the one before when both are transcribed after their handoffs', async () => {
     const replies = createLiveSpokenReplies({ clock: manualClock(), emit: () => {}, heard: async () => 'his' });

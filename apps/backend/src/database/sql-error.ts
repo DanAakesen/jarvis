@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 /**
  * What a log may say about a SQL Server error: its number, class (severity), state and line, each an integer. Never a string of any
  * kind, so neither the message, the SQL text, a procedure name nor a parameter value can reach a log, whatever object is passed in.
@@ -38,6 +40,21 @@ export function sqlErrorFields(error: unknown): SqlErrorFields {
     ...(sqlState === undefined ? {} : { sqlState }),
     ...(sqlLine === undefined ? {} : { sqlLine }),
   };
+}
+
+// A deadlock victim or a lock not had in time: the server kept nothing of the transaction. 51178 is a busy release history.
+const lockFailureNumbers = new Set([1205, 1222, 51178]);
+
+/** Runs a whole transaction again when a lock made the database roll it back, a few times at most. */
+export async function retryLockFailure<T>(run: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await run();
+    } catch (error) {
+      if (attempt >= attempts || !lockFailureNumbers.has(sqlErrorFields(error).sqlNumber ?? 0)) throw error;
+      await delay(25 * attempt + Math.floor(Math.random() * 25));
+    }
+  }
 }
 
 // The server rolled the whole transaction back and nothing of it was kept: a deadlock victim, a lock wait that ran out, or an Azure

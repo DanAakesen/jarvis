@@ -15,6 +15,7 @@ export const phraseTable: readonly PhraseRow[] = [
   { intent: 'foundry deployments', en: 'list Foundry model deployments', da: 'vis Foundry model deployments', tools: ['manage_model_deployment'] },
   // Weather
   { intent: 'location', en: 'where am I', da: 'hvor er jeg', tools: ['get_current_location'] },
+  { intent: 'messages', en: 'Draft a message to Alex that I’ll be ten minutes late', da: 'Skriv en besked til Alex om at jeg bliver ti minutter forsinket', tools: ['draft_message'] },
   { intent: 'weather', en: 'what is the weather in Aarhus tomorrow', da: 'hvordan er vejret i Aarhus i morgen', tools: ['weather'] },
   { intent: 'weather', en: 'will it rain this weekend', da: 'bliver det regnvejr i weekenden', tools: ['weather'] },
   { intent: 'X news', en: 'search recent public posts on X for model releases', da: 'søg efter offentlige opslag på X om nye modeller', tools: ['search_x'] },

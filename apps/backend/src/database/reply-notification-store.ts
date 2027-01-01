@@ -1,4 +1,6 @@
 import sql from 'mssql';
+import { notificationBits } from '../push/notification-kind.js';
+import { replyKindBit } from './reply-notification-outbox.js';
 import { createHash } from 'node:crypto';
 
 const validId = (value: string): boolean =>
@@ -15,6 +17,7 @@ export interface ReplyNotificationApprovalClaim {
 }
 
 export interface ClaimedApprovalNotificationDelivery {
+  readonly interactive?: boolean;
   readonly confirmationId: string;
   readonly registrationId: string;
   readonly deviceToken: string;
@@ -29,6 +32,9 @@ export interface ReplyNotificationApprovalClaimResult {
 }
 
 export interface ClaimedReplyNotificationDelivery {
+  readonly interactive?: boolean;
+  readonly questionId?: string;
+  readonly undoId?: string;
   readonly id: string;
   readonly claimToken: string;
   readonly registrationId: string;
@@ -103,6 +109,9 @@ export interface ReplyNotificationStore {
 }
 
 interface ClaimedDeliveryRow {
+  interactive: boolean;
+  question_id: string | null;
+  undo_id: string | null;
   id: string;
   registration_id: string;
   device_token: string;
@@ -124,6 +133,7 @@ interface ClaimedDeliveryRow {
 }
 
 interface ClaimedApprovalDeliveryRow {
+  notification_kinds: number | null;
   claimed: boolean;
   confirmation_id: string | null;
   registration_id: string | null;
@@ -185,6 +195,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
               N'sending', DATEADD(second, 8, SYSUTCDATETIME())
             FROM dbo.approval_notification_registrations
             WHERE owner_object_id = @owner AND expires_at > SYSUTCDATETIME()
+              AND (notification_kinds IS NULL OR notification_kinds & ${notificationBits.needsYou} <> 0)
               AND NOT EXISTS (
                 SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
                 WHERE tombstone.owner_object_id = dbo.approval_notification_registrations.owner_object_id
@@ -200,7 +211,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           END;
           SELECT @claimed AS claimed, c.confirmation_id,
             CONVERT(nvarchar(36), r.registration_id) AS registration_id,
-            r.device_token, r.show_actions, r.reminder_actions, r.time_zone
+            r.device_token, r.show_actions, r.reminder_actions, r.time_zone, r.notification_kinds
           FROM (VALUES (1)) seed(n)
           LEFT JOIN dbo.reply_notification_approval_claims c
             ON @claimed = 1 AND c.confirmation_id = @confirmationId
@@ -221,6 +232,7 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           registrationId: String(row.registration_id).toLowerCase(),
           deviceToken: row.device_token,
           showActions: row.show_actions === true,
+          ...(row.notification_kinds != null && row.show_actions ? { interactive: true } : {}),
           ...(row.reminder_actions ? { reminderActions: true } : {}),
           timeZone: row.time_zone,
         }]),
@@ -425,6 +437,15 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
                 state = N'pending'
                 OR state = N'sending' AND lease_until <= @now
               );
+          -- Check the current device preference before first dispatch and on a fresh claim after a retry.
+          UPDATE d SET state=N'suppressed', last_result='device_preference', completed_at=@now,
+            updated_at=SYSUTCDATETIME(), lease_owner=NULL, lease_until=NULL
+          FROM dbo.reply_notification_deliveries d
+          JOIN dbo.approval_notification_registrations r ON r.registration_id=d.registration_id AND r.owner_object_id=@owner
+          LEFT JOIN dbo.pi_message p ON p.owner_object_id=@owner AND p.session_id=d.jarvis_session_id AND p.message_id=d.message_id
+          WHERE d.owner_object_id=@owner AND r.notification_kinds IS NOT NULL
+            AND (d.state=N'pending' OR (d.state=N'sending' AND d.lease_until<=@now))
+            AND r.notification_kinds & ${replyKindBit('d.evidence_json')} = 0;
           DECLARE @claimed TABLE (
             id uniqueidentifier NOT NULL PRIMARY KEY
           );
@@ -474,6 +495,13 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
             CONVERT(varchar(20), d.message_id) AS message_id,
             d.notification_id, d.preview, proactive.message_text AS proactive_text,
             proactive.run_id AS proactive_run_id, r.reminder_actions,
+            CAST(IIF(r.notification_kinds IS NOT NULL AND r.show_actions=1,1,0) AS bit) AS interactive,
+            CASE WHEN proactive.question_id IS NOT NULL AND proactive.at>DATEADD(hour,-24,@now)
+              AND EXISTS (SELECT 1 FROM dbo.jarvis_sessions WHERE id=d.jarvis_session_id AND ended_at IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM dbo.conversation_submissions
+                WHERE owner_object_id=@owner AND submission_id=proactive.question_id)
+              THEN CONVERT(char(36),proactive.question_id) END AS question_id,
+            CASE WHEN proactive.question_id IS NULL THEN reversible.undo_id END AS undo_id,
             CAST(CASE WHEN JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
               '$.notificationKind') = N'factory' THEN 1 ELSE 0 END AS bit) AS factory,
             JSON_VALUE(CASE WHEN ISJSON(d.evidence_json) = 1 THEN d.evidence_json END,
@@ -492,12 +520,17 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
           INNER JOIN dbo.approval_notification_registrations r
             ON r.registration_id = d.registration_id
           OUTER APPLY (
-            SELECT TOP (1) receipt.message_text, receipt.run_id
+            SELECT TOP (1) receipt.message_text, receipt.run_id, receipt.question_id, receipt.at
             FROM dbo.pi_message AS receipt
             WHERE receipt.owner_object_id = @owner AND receipt.message_id = d.message_id
               AND receipt.session_id = d.jarvis_session_id
             ORDER BY receipt.id DESC
           ) AS proactive
+          OUTER APPLY (
+            SELECT CASE WHEN COUNT(*)=1 THEN MAX(CASE WHEN a.undo_target IS NOT NULL AND a.undo_state IS NULL
+              AND a.certainty='confirmed' AND a.tool='vault_task_create' THEN CONVERT(char(36),a.id) END) END AS undo_id
+            FROM dbo.pi_action_receipts a WHERE a.owner_object_id=@owner AND a.message_id=d.message_id
+          ) reversible
           LEFT JOIN dbo.proactive_runs AS scheduled
             ON scheduled.id = TRY_CONVERT(uniqueidentifier, proactive.run_id)
             AND scheduled.owner_object_id = d.owner_object_id
@@ -522,6 +555,9 @@ export function createReplyNotificationStore(pool: sql.ConnectionPool): ReplyNot
         morningCheckIn: row.morning_check_in,
         ...(row.reminder_actions ? { reminderActions: true } : {}),
         ...(row.factory ? { factory: true } : {}),
+        ...(row.interactive ? { interactive: true } : {}),
+        ...(row.question_id ? { questionId: row.question_id.toLowerCase() } : {}),
+        ...(row.undo_id ? { undoId: row.undo_id.toLowerCase() } : {}),
         expiresAt: row.expires_at,
         attemptCount: row.attempt_count,
       }));

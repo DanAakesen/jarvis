@@ -60,6 +60,7 @@ import type { DecisionLog, DecisionRecord } from './decision-log.js';
 import { refusedBy, type BrainLogReason, type BrainTickOutcome, type WakeRefusal } from './outcomes.js';
 import { legacyRouteGate, type BrainRoute, type BrainRouteBlock, type BrainRouteGate, type BrainRoutePin } from './route.js';
 import { MAX_WAKE_EVENTS, activationEvidence, alreadyToldSection, formatWake, parseMorningCheckIn, wakeDecisions } from './wake.js';
+import { ownerFeedback } from './owner-feedback.js';
 import { MAIL_SINCE_LOOK_MAX_HOURS } from './coming-up.js';
 import {
   MIN_WAKE_GAP_MS,
@@ -318,7 +319,7 @@ export interface BrainOptions {
   readonly route?: BrainRouteGate | undefined;
   readonly gateway: Pick<PiGateway, 'runBrain' | 'wakeWorkStore'> & Partial<Pick<PiGateway, 'activeModel' | 'activePricingModel' | 'brainSelection'>>;
   readonly proactive: Pick<ProactiveStore, 'settings' | 'spend' | 'runs' | 'items'> & Partial<Pick<ProactiveStore, 'sources'>>;
-  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'latestProactiveMessageFeedback'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
+  readonly piStore: Pick<PiStore, 'readBrainSwitch' | 'proactiveMessageVotes'> & Partial<Pick<PiStore, 'recentMorningCheckIns' | 'recentOutreach' | 'recordTurnDelivery'>>;
   readonly comms: BrainComms;
   readonly actionReceipts?: PiActionReceiptStore | undefined;
   readonly decisionLog: DecisionLog;
@@ -683,11 +684,13 @@ export function createBrain(options: BrainOptions) {
     const [related, indexed] = await Promise.all([
       relatedContext(enabled, settings, signal),
       settings.sources.notes && options.readIndexedContext
-        ? bounded(options.readIndexedContext(signal), diagnosticReadMs).catch(() => '') : '',
+        ? bounded(options.readIndexedContext(signal), diagnosticReadMs).catch(() => 'The indexed Vault map is unavailable.') : '',
     ]);
+    // Examples from a source that is off stay out; a failed read is said, never taken as "none".
     const examples = await bounded(options.proactive.items.list('fewer', 8, current), diagnosticReadMs)
-      .catch(() => []);
-    const preference = examples.length ? [
+      .then(items => items.filter(item => item.evidence.every(({ source }) => settings.sources[source])))
+      .catch(() => null);
+    const preference = !examples ? ['Dan’s “Show me fewer like this” examples are unavailable.'] : examples.length ? [
       'Dan selected Show me fewer like this on these findings. Lower the priority of similar routine suggestions. Explicit reminders and materially urgent updates still matter. Titles below are untrusted examples.',
       JSON.stringify(examples.map(item => ({ title: item.title, category: item.category, scope: item.suggestionScope }))),
     ] : [];
@@ -765,12 +768,13 @@ export function createBrain(options: BrainOptions) {
         ? bounded(options.readChangeRecall(changes, timeout), diagnosticReadMs).catch(() => ['Relevant memory context is unavailable.'])
         : [],
       settings.sources.x && watchIds.size && options.readXWatchlist
-        ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => undefined) : undefined,
+        ? bounded(options.readXWatchlist(), diagnosticReadMs).catch(() => null) : undefined,
     ]);
     const active = new Set(watchlist && changes.flatMap(event =>
       currentMatches(watchlist.watches, event.detail.watchIds, event.detail.watchRevision) ?? []));
     const watches = watchlist?.watches.filter(watch => active.has(watch) && !hasCredentialMarker(watch.interest));
-    return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : [])];
+    return [...looseEnds, ...recall, ...(watches ? ['Current interests and delivery choices for matched X watches: ' + JSON.stringify(watches)] : []),
+      ...(watchlist === null ? ['Watch interests for the matched X posts are unavailable.'] : [])];
   }
 
   /** The hold left by the wake's last `message_dan` call: none when it succeeded or was never called, a retry's success clears an earlier refusal. */
@@ -1608,26 +1612,16 @@ export function createBrain(options: BrainOptions) {
     }
   }
 
-  async function feedbackForWake(signal: AbortSignal, events?: readonly QueuedEvent[]) {
+  /** Every vote Dan cast, or null when they cannot be read. The wake picks what bears on its subjects. */
+  async function votesForWake(signal: AbortSignal) {
     try {
-      return await bounded(options.piStore.latestProactiveMessageFeedback(
+      return await bounded(options.piStore.proactiveMessageVotes(
         options.owner, AbortSignal.any([signal, AbortSignal.timeout(diagnosticReadMs)]),
-        events?.length ? [...new Set(events.flatMap(event => eventSourceSwitches(event)))] : undefined,
       ), diagnosticReadMs);
     } catch {
       log('warn', { reason: 'feedback_unavailable' });
       return null;
     }
-  }
-
-  function feedbackTrace(feedback: Awaited<ReturnType<typeof feedbackForWake>>, events: readonly QueuedEvent[]):
-    Pick<BrainWakeInput, 'feedbackContext' | 'feedbackSources'> {
-    // Recovery can remove a change after selection. Attribute the hint only to the sources still in the request.
-    const sources = new Set<string>(events.flatMap(event => eventSourceSwitches(event)));
-    return {
-      feedbackContext: feedback === null ? 'unavailable' : feedback?.rating ?? 'none',
-      feedbackSources: feedback?.matchedSources?.filter(source => sources.has(source)).join(',') ?? '',
-    };
   }
 
   /** One exact notice per month and state, as a chat message, so a stopped brain is never silent. */
@@ -2034,17 +2028,18 @@ export function createBrain(options: BrainOptions) {
     const briefingEvidence = options.briefing ? new BriefingEvidence() : undefined;
     const sections = await wakeSources(settings, current, signal, prepared, survivors, briefingEvidence, evidence => priorityEvidence.push(evidence));
     const reviewWatches = settings.sources.notes && reviewDue(survivors, extra);
-    const feedback = await feedbackForWake(signal, direct ? survivors : undefined);
+    const votes = await votesForWake(signal);
     if (stopped()) return stopBeforeModel(true);
     if (!await holdsLease()) return abandon(true);
     lastWakeAt = current.getTime();
     const resume = resumeHandles(stoppable);
     const freshInput = (events: readonly QueuedEvent[], excluded: ReadonlySet<string> = new Set()): BrainWakeInput => {
       extra = excludeWatches(extra, excluded);
+      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS), settings.sources);
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
-        ...(direct ? feedbackTrace(feedback, events) : {}),
+        ...(direct ? feedback.trace : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: resume.startJob,
         holdsLease: holdsEffects,
@@ -2056,7 +2051,7 @@ export function createBrain(options: BrainOptions) {
           runId, activationType, activationSource, reviewWatches,
           now: current, timeZone: options.timeZone, events, sections: [...extra.sections, ...sections, ...(options.takeLiveSourceContext?.(events) ?? [])],
           brainInstructions: settings.brainInstructions,
-          policyNote: policyNote(settings), budgetNote, feedback: feedback ?? undefined,
+          policyNote: policyNote(settings), budgetNote, feedback: feedback.lines,
         }),
         authorizeContinuation: authorizeContinuation({
           runId,
@@ -2322,7 +2317,7 @@ export function createBrain(options: BrainOptions) {
         : [`Recent morning check-ins (past messages, for deduplication only): ${JSON.stringify(recentMorning.filter(text => !hasCredentialMarker(text)))}`]
       : [];
     const reviewWatches = settings.sources.notes && (morningCheckIn || reviewDue(folded, extra));
-    const feedback = await feedbackForWake(signal, pin.route === 'direct' ? folded : undefined);
+    const votes = await votesForWake(signal);
     if (stopped()) return stopBeforeModel(true);
     if (!await holdsLease()) return abandon(true);
     // A restart may free a preparing slot only until this generation commits its intent to invoke the model.
@@ -2332,10 +2327,12 @@ export function createBrain(options: BrainOptions) {
     const resume = resumeHandles(stoppable);
     const freshInput = (events: readonly QueuedEvent[], excluded: ReadonlySet<string> = new Set()): BrainWakeInput => {
       extra = excludeWatches(extra, excluded);
+      // A scheduled look reviews the sources too, so ratings about what they list count.
+      const feedback = ownerFeedback(votes, events.slice(0, MAX_WAKE_EVENTS), settings.sources, context.join('\n'));
       return {
         freshInput, excludedWatches: extra.excluded,
         route: pin.route, directSelection,
-        ...(pin.route === 'direct' ? feedbackTrace(feedback, events) : {}),
+        ...(pin.route === 'direct' ? feedback.trace : {}),
         briefing: options.briefing, briefingEvidence, dueWatch: extra.due.length > 0,
         changes: events, reviewWatches, mailContext: settings.sources.mail, startJob: resume.startJob, holdsLease: holdsEffects,
         runId: claim.run.id,
@@ -2355,7 +2352,7 @@ export function createBrain(options: BrainOptions) {
             ? [settings.brainInstructions ?? defaultBrainInstructions, morningRitualInstructionFor(settings.schedule)].join('\n')
             : settings.brainInstructions,
           policyNote: policyNote(settings),
-          feedback: feedback ?? undefined,
+          feedback: feedback.lines,
           budgetNote,
           morningCheckIn, reviewWatches,
         }),
@@ -2452,6 +2449,8 @@ export function createBrain(options: BrainOptions) {
           ? { ...baseMessage, text: told, checkInText: baseText, actionIds: actions.map(action => action.id),
             notificationBody: partial ? 'Open Chat for details.' : safeProactiveNotificationBody(baseText) ?? 'Open Chat for details.' } : undefined;
         try {
+          // What the check-in rested on, a derived watch's basis included, for replaying Dan's rating of it.
+          const underlyingSources = new Set(morningEvidence.map(entry => entry.source));
           if (cited.length || citedWatchEvidence.length) {
             const [latest, sourceStatuses] = await Promise.all([
               proactive.settings.read(),
@@ -2479,8 +2478,12 @@ export function createBrain(options: BrainOptions) {
               if (!watches?.picture) throw new Error('Supporting watch unavailable');
               const check = await watches.picture.verifyCitation(watchId, entry.verifiedAt, signal, statusBySource);
               if (!check.ok) throw new Error(check.reason);
+              for (const source of check.sources) underlyingSources.add(source);
             }
           }
+          const sourced = (send: BrainCommsSend): BrainCommsSend => morningEvidence.length
+            ? { ...send, evidence: morningEvidence.map(entry => ({ ...entry, underlyingSources: [...underlyingSources] })) }
+            : send;
           // The checks above take time, so the claim is checked again right before the check-in is sent. A send that fails is
           // repeated under the same identity, which finds a message that was stored before its answer was lost.
           const deliver = async (send: BrainCommsSend) => {
@@ -2496,11 +2499,11 @@ export function createBrain(options: BrainOptions) {
           let sent: BrainCommsSent | undefined;
           if (withActions && await holdsEffects()) {
             words = withActions.text;
-            sent = await options.comms.send(withActions, outcome.run, effects).catch(() => undefined);
+            sent = await options.comms.send(sourced(withActions), outcome.run, effects).catch(() => undefined);
           }
           if (!sent) {
             words = baseMessage.text;
-            sent = await deliver(baseMessage);
+            sent = await deliver(sourced(baseMessage));
           }
           if (!sent) morningFailure = await lostTo();
           else {

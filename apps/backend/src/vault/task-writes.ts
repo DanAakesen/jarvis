@@ -197,6 +197,13 @@ export class TaskWriteError extends Error {
   }
 }
 
+/** Only the read preceding a delete can give this proof. A failed write may already have committed. */
+export class TaskDeleteReadError extends TaskWriteError {
+  constructor() {
+    super(503, 'Could not check the task. Nothing was deleted.');
+  }
+}
+
 type DoneChange =
   | { status: 'mismatch' }
   | { status: 'refused'; message: string }
@@ -445,20 +452,26 @@ export function createTaskWriter(options: TaskWriterOptions) {
         folder = options.loggedFolder(path);
         if (!options.inTaskScope(path)) throw new TaskWriteError(400, 'That note does not hold vault tasks.');
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          signal.throwIfAborted();
-          const current = await options.client.read(path, signal);
+          let current;
+          try {
+            signal.throwIfAborted();
+            current = await options.client.read(path, signal);
+            signal.throwIfAborted();
+          } catch {
+            throw new TaskDeleteReadError();
+          }
           if (!current) throw new TaskWriteError(409, 'The task note no longer exists. Refresh the list.');
           const change = options.removeTaskLine(current.content, path, input.line, input.text, input.version);
           if (change.status === 'mismatch') throw new TaskWriteError(409, changedMessage);
           try {
-            signal.throwIfAborted();
             await options.client.write(path, change.content, 'jarvis: delete a task\n\nCo-authored-by: Jarvis', current.sha, signal);
-            await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
-            saved(folder);
-            return;
           } catch (error) {
             if (!(error instanceof VaultWriteConflictError) || attempt === 1) throw error;
+            continue;
           }
+          await options.onPreferenceChange?.({ op: 'unpinTask', id: path + '#' + input.version });
+          saved(folder);
+          return;
         }
         throw new TaskWriteError(409, changedMessage);
       });

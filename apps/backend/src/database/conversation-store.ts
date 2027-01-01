@@ -1,6 +1,7 @@
 import { fencePiCommit, fencedPiStatement } from './pi-worker.js';
 import { insertReplyNotificationDeliveries } from './reply-notification-outbox.js';
 import { parseRuntimeTest, validateRuntimeSessionId } from '../core/runtime-session.js';
+import { messageDraftWords } from '../core/messages.js';
 import { createRuntimeSessionStore } from './runtime-session-store.js';
 import sql from 'mssql';
 import { readFile } from 'node:fs/promises';
@@ -135,6 +136,7 @@ export function withWorkEvidence(calls: ConversationToolCall[], metadata: string
 }
 
 interface ToolCallRow {
+  message_draft: string | null;
   id: string;
   message_id: string;
   tool: string;
@@ -609,6 +611,25 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       return sessionFromRow(row);
     },
 
+    async notificationQuestions(owner, id) {
+      // The shared Chat submission receipt consumes a question on every device. No second answer ledger.
+      const { recordset } = await databaseReadRequest(pool)
+        .input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, id ?? null)
+        .query<{ id: string; sessionId: string; messageId: string; summary: string; options: string; expiresAt: Date }>(`
+          SELECT TOP (10) LOWER(CONVERT(char(36),p.question_id)) AS id,
+            CONVERT(varchar(20),p.session_id) AS sessionId, CONVERT(varchar(20),p.message_id) AS messageId,
+            p.message_text AS summary, p.answer_options AS options, DATEADD(hour,24,p.at) AS expiresAt
+          FROM dbo.pi_message p
+          JOIN dbo.jarvis_sessions s ON s.id=p.session_id AND s.ended_at IS NULL AND s.channel=N'chat'
+          JOIN dbo.messages m ON m.id=p.message_id AND m.jarvis_session_id=p.session_id AND m.role=N'jarvis'
+          WHERE p.owner_object_id=@owner AND p.question_id IS NOT NULL AND (@id IS NULL OR p.question_id=@id)
+            AND p.at>DATEADD(hour,-24,SYSUTCDATETIME()) AND p.at<=SYSUTCDATETIME()
+            AND CONVERT(varbinary(max),m.text)=CONVERT(varbinary(max),p.message_text)
+            AND NOT EXISTS (SELECT 1 FROM dbo.conversation_submissions c WHERE c.owner_object_id=@owner AND c.submission_id=p.question_id)
+            AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests t WHERE t.jarvis_session_id=s.id)
+          ORDER BY p.at DESC,p.id DESC;`);
+      return recordset.map(row => ({ ...row, expiresAt: row.expiresAt.toISOString(), options: JSON.parse(row.options) as string[] }));
+    },
     async getSession(sessionId) {
       const result = await databaseReadRequest(pool)
         .input('sessionId', sql.BigInt, BigInt(sessionId))
@@ -1021,14 +1042,15 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           .input('text', sql.NVarChar(1500), input.text)
           .input('evidence', sql.NVarChar(sql.MAX), JSON.stringify(input.evidence))
           .input('followUps', sql.NVarChar(sql.MAX), JSON.stringify(input.followUpIds))
+          .input('answers', sql.NVarChar(1024), input.questionOptions ? JSON.stringify(input.questionOptions) : null)
           .input('review', sql.VarChar(12), input.reviewAfter ?? null)
           .input('actionReceipt', sql.Bit, input.actionReceipt === true);
         await activeRequest.query(`INSERT dbo.pi_message (
             at, run_id, session_id, message_id, text_hash,
-            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review
+            owner_object_id, message_text, evidence_json, follow_up_ids_json, action_receipt, inbox_review, question_id, answer_options
           ) VALUES (
             @at, @run, @session, @message, @hash,
-            @owner, @text, @evidence, @followUps, @actionReceipt, @review
+            @owner, @text, @evidence, @followUps, @actionReceipt, @review, IIF(@answers IS NULL,NULL,NEWID()), @answers
           );`);
         let pushDeliveries: number | undefined;
         if (delivery) {
@@ -1310,6 +1332,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
 
           SELECT CONVERT(varchar(20), tc.id) AS id,
             CONVERT(varchar(20), tc.message_id) AS message_id, tc.tool, tc.outcome,
+            CASE WHEN tc.tool = N'draft_message' AND tc.outcome = N'ok' THEN
+              JSON_VALUE(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result END, '$.messageDraft') END AS message_draft,
             CONVERT(varchar(20), COALESCE(tc.task_id, created.id)) AS task_id,
             CAST(CASE WHEN tc.outcome IN (N'error', N'ok') AND EXISTS (
               SELECT 1 FROM OPENJSON(CASE WHEN ISJSON(tc.result) = 1 THEN tc.result ELSE N'{}' END)
@@ -1391,6 +1415,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       const callsByMessage = new Map<string, ConversationToolCall[]>();
       for (const call of toolCallRows) {
         const calls = callsByMessage.get(call.message_id) ?? [];
+        const draft = call.tool === 'draft_message' ? messageDraftWords(call.message_draft) : undefined;
         const artifactId = call.artifact_id && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(call.artifact_id)
           ? call.artifact_id
           : undefined;
@@ -1399,6 +1424,7 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           tool: call.tool,
           outcome: call.outcome,
           taskId: call.task_id,
+          ...(draft ? { itemNames: [draft] } : {}),
           ...(call.outcome_unknown ? { outcomeUnknown: true } : {}),
           ...(artifactId === undefined ? {} : { artifactId }),
           ...(call.status === 'opened_unverified' || call.status === 'not_completed' ||

@@ -18,6 +18,46 @@ import {
   workspaceWireCommandProblems,
 } from './index.js';
 
+test('a Messages draft is a phone wire command, never a generic model or broadcast action', () => {
+  const command = { commandId: 'draft-1', operation: 'message-draft', target: 'phone', recipient: 'Alex',
+    body: 'I’ll be ten minutes late.', messageId: '4', sessionId: '7' };
+  assert.ok(isWorkspaceCommand(command));
+  assert.ok(isWorkspaceCommand({ ...command, grantId: 'call-1' }));
+  assert.equal(isWorkspaceModelCommand(command), false);
+  const { recipient, body, ...base } = command;
+  const approval = { ...base, revision: '8772eb99-537e-4311-bf21-78c18a93556a', action: 'approve' };
+  assert.ok(isWorkspaceCommand(approval));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'cancel' }));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'revise', body }));
+  assert.ok(isWorkspaceCommand({ ...approval, action: 'revise', recipient }));
+  for (const change of [{ revision: 'current' }, { action: 'send' }, { action: 'revise' }, { recipient }, { body }]) {
+    assert.equal(isWorkspaceCommand({ ...approval, ...change }), false);
+  }
+  for (const change of [{ target: 'all' }, { target: 'desktop' }, { body: ' ' }, { grantId: '' }, { send: true }]) {
+    assert.equal(isWorkspaceCommand({ ...command, ...change }), false);
+  }
+  for (const kind of ['phone', 'desktop', 'tablet']) {
+    assert.equal(isWorkspaceSnapshot({ windows: [], contextPanelOpen: false, device: { kind, messageDraft: true } }), kind === 'phone');
+  }
+});
+
+test('nullable chart readings and forecast references stop at the model input boundary', () => {
+  const command = data => ({ commandId: 'live', operation: 'create', viewId: 'plot', view: {
+    version: 1, title: 'Temperatur', renderer: 'chart', source: { id: 'now', status: 'partial' }, data,
+  } });
+  const chart = y => ({ kind: 'line', series: [{ name: '°C', points: [{ x: '04:00', y }] }] });
+  for (const data of [chart(null), { forecastId: '12345678-1234-4567-8123-456789012345' }]) {
+    assert.ok(isWorkspaceModelCommand(command(data)));
+    assert.deepEqual(workspaceCommandProblems(command(data)), []);
+    assert.equal(isWorkspaceCommand(command(data)), false);
+    assert.ok(workspaceWireCommandProblems(command(data)).length);
+  }
+  for (const data of [chart(undefined), chart(false), chart('0'), chart(Infinity), { forecastId: 'old' }]) {
+    assert.equal(isWorkspaceModelCommand(command(data)), false);
+  }
+  assert.ok(isWorkspaceCommand(command(chart(0))));
+});
+
 test('only a phone can advertise and receive a direct current-location lookup', () => {
   const command = { commandId: 'live-fix', operation: 'current-location', target: 'phone' };
   assert.ok(isWorkspaceCommand(command));

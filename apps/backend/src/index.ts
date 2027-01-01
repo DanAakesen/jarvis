@@ -20,6 +20,7 @@ import { createSettingsStore } from './database/settings-store.js';
 import { createProfileReflectionCursorStore } from './database/profile-reflection-store.js';
 import { createProjectStore } from './database/project-store.js';
 import { createReleaseViewStore } from './database/release-view-store.js';
+import { createReleaseTimelineStore } from './database/release-timeline-store.js';
 import { createConversationStore } from './database/conversation-store.js';
 import { createRuntimeSessionStore } from './database/runtime-session-store.js';
 import { createManagedTargetReader } from './core/managed-target-reader.js';
@@ -275,6 +276,8 @@ import { registerItemRoutes } from './proactive/item-routes.js';
 import { registerPushRoutes } from './push/routes.js';
 import { createReminderActions } from './database/reminder-actions.js';
 import { registerReminderActions } from './proactive/reminder-actions.js';
+import { createNotificationUndoStore } from './database/notification-undo.js';
+import { registerNotificationUndo } from './push/notification-undo.js';
 import { createAutomaticReminderReceipts } from './database/automatic-reminder-receipts.js';
 import { createNativeProactiveDelivery } from './proactive/native-delivery.js';
 import { createSystemPushDelivery } from './proactive/push-delivery.js';
@@ -764,13 +767,14 @@ try {
     : undefined;
   const piEnvironment = buildPiEnvironment(process.env);
   const piRecall = memoryStore && settingsStore
-    ? async (text: string, signal: AbortSignal, includeRecentTurns = true) => {
+    ? async (text: string, signal: AbortSignal, source: 'foreground' | 'home') => {
         const [settings, recentTurns, embedder] = await Promise.all([
           readSettings(settingsStore),
-          includeRecentTurns ? conversationStore?.readRecentUserMessages(4) ?? [] : [],
+          conversationStore?.readRecentUserMessages(4) ?? [],
           getMemoryEmbedder(),
         ]);
         return readFusedRecallContext(memoryStore, settings.aboutMe.text, text, signal, {
+          ...(source === 'foreground' && database ? { foregroundPool: database.pool } : {}),
           recentTurns,
           ...(embedder ? { embedder } : {}),
           ...(usageStore?.recordFoundryUsage ? { recordUsage: (inputTokens: number, model: string) =>
@@ -838,7 +842,7 @@ try {
         await readSettings(settingsStore, await modelCatalogue.read()),
         piEnvironment,
       ),
-      ...(piRecall ? { memoryContext: piRecall } : {}),
+      ...(piRecall ? { memoryContext: (text, signal) => piRecall(text, signal, 'foreground') } : {}),
       ...(readVaultContextWhenNotesEnabled ? { vaultContext: readVaultContextWhenNotesEnabled } : {}),
       ...(ownerGreetingContinuity ? { greetingContinuity: ownerGreetingContinuity } : {}),
       recordUsage: usageStore?.recordFoundryUsage
@@ -1182,6 +1186,7 @@ try {
     : undefined;
   const webhookDeliveryStore = database ? createWebhookDeliveryStore(database.pool, alertNotifier) : null;
   const releaseViewStore = database ? createReleaseViewStore(database.pool) : undefined;
+  const releaseTimelineStore = database ? createReleaseTimelineStore(database.pool) : undefined;
   const testVerdictStore = database ? createTestVerdictStore(database.pool) : undefined;
   const releaseGraphReader = githubAppTokenIssuer
     ? createGitHubReleaseGraphReader(githubAppTokenIssuer)
@@ -2209,6 +2214,7 @@ try {
     ...(browserAgent ? { browserAgent } : {}),
     ...(database ? { databaseStatus: () => database.isWaking() } : {}),
     ...(releaseViewStore ? { releaseViewStore } : {}),
+    ...(releaseTimelineStore ? { releaseTimelineStore } : {}),
     ...(testVerdictStore ? { testVerdictStore } : {}),
     ...(releaseGraphReader ? { releaseGraphReader } : {}),
     ...(database && taskStore && settingsStore && nowFeedStore ? {
@@ -2312,6 +2318,10 @@ try {
   if (webPush) registerPushRoutes(app, true, () => webPush);
   const reminderActions = ownerReminderStore && vaultClient && vaultModule && database
     ? createReminderActions(database.pool, config.auth.ownerObjectId) : undefined;
+  if (database && vaultClient && vaultModule) registerNotificationUndo(app, {
+    receipts: createNotificationUndoStore(database.pool, config.auth.ownerObjectId),
+    vault: vaultClient, remove: vaultModule.removeNotificationTask,
+  });
   if (reminderActions && vaultClient && vaultModule) {
     registerReminderActions(app, {
       actions: reminderActions, vault: vaultClient, complete: vaultModule.completeReminderTask,
@@ -2648,6 +2658,7 @@ try {
     ...(memoryStore ? { readChangeRecall: async (events: readonly { readonly summary: string }[], signal: AbortSignal) => {
       const text = events.slice(0, 12).map(({ summary }) => summary).join('\n');
       const result = await readFusedRecallContext(memoryStore, '', text, signal);
+      if (result.status === 'unavailable') return ['Relevant memory context is unavailable.'];
       return result.count ? [result.context] : [];
     } } : {}),
   };
@@ -2790,7 +2801,7 @@ try {
             limit: 8, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
           })).messages,
         } : {}),
-        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal)).matchesOnly } : {}),
+        ...(piRecall ? { recall: async (signal: AbortSignal) => (await piRecall('', signal, 'home')).matchesOnly } : {}),
         timeZone: config.googleTimeZone ?? 'Europe/Copenhagen', now: () => new Date(),
       }),
       now: () => new Date(),

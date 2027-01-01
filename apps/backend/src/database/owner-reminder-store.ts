@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { notificationBits } from '../push/notification-kind.js';
 import sql from 'mssql';
 import { databaseReadRequest } from './wake-retry.js';
 import type {
@@ -535,6 +536,9 @@ export function createOwnerReminderStore(
                 N'pending', @now, @expiresAt
               FROM dbo.approval_notification_registrations r
               WHERE r.owner_object_id = @owner AND r.expires_at > @now
+                AND (r.notification_kinds IS NULL OR r.notification_kinds & ${notificationBits.reminder} <> 0 OR EXISTS (
+                  SELECT 1 FROM dbo.owner_reminder_schedules s WHERE s.id=@scheduleId AND s.owner_object_id=@owner
+                    AND s.kind=N'calendar_event'))
                 AND NOT EXISTS (
                   SELECT 1 FROM dbo.approval_notification_token_tombstones tombstone
                   WHERE tombstone.owner_object_id = r.owner_object_id
@@ -633,6 +637,15 @@ export function createOwnerReminderStore(
                 state = N'retrying' AND next_attempt_at <= @now OR
                 state = N'sending' AND lease_until <= @now
               );
+          -- A device preference may change between the original snapshot and a retry.
+          UPDATE d SET state=N'suppressed', last_result=NULL, completed_at=@now, updated_at=SYSUTCDATETIME(),
+            next_attempt_at=NULL, lease_owner=NULL, lease_until=NULL
+          FROM dbo.owner_reminder_deliveries d
+          JOIN dbo.approval_notification_registrations r ON r.registration_id=d.registration_id AND r.owner_object_id=@owner
+          JOIN dbo.owner_reminder_schedules s ON s.id=d.reminder_id AND s.owner_object_id=@owner
+          WHERE d.owner_object_id=@owner AND d.reminder_id=@scheduleId AND d.occurrence_at=@occurrenceAt
+            AND s.kind=N'task' AND r.notification_kinds & ${notificationBits.reminder} = 0
+            AND (d.state IN (N'pending',N'retrying') OR (d.state=N'sending' AND d.lease_until<=@now));
           DECLARE @claimed TABLE (id uniqueidentifier NOT NULL PRIMARY KEY);
           ;WITH due AS (
             SELECT TOP (@limit) d.id

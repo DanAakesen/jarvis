@@ -977,6 +977,8 @@ export type WorkspaceDeviceKind = 'desktop' | 'phone' | 'tablet';
 export type WorkspaceCommandTarget = 'active' | 'desktop' | 'phone' | 'all';
 export interface WorkspaceDevice {
   preciseLocation?: true;
+  messageDraft?: true;
+  messageDraftRevision?: string;
   appleMaps?: true;
   appleMapsNearby?: true;
   appleMapsNearest?: true;
@@ -1323,6 +1325,10 @@ export type WorkspaceSettingsSection = typeof workspaceSettingsSections[number];
 /** `target` is optional on every operation and addresses a device kind; the broker routes it (P9-61). */
 export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'current-location'; target: 'phone' }
+  | ({ commandId: string; operation: 'message-draft'; target: 'phone'; messageId: string; sessionId: string; grantId?: string } &
+      ({ action?: undefined; recipient: string; body: string } |
+       { action: 'revise'; revision: string; recipient?: string; body?: string } |
+       { action: 'approve' | 'cancel'; revision: string }))
   | (AppleMapsQuery & { commandId: string; operation: 'apple-maps'; target: 'phone'; speakResult?: boolean })
   | { commandId: string; operation: 'navigate'; page: 'settings'; section?: WorkspaceSettingsSection }
   | { commandId: string; operation: 'navigate'; page: 'factory'; taskId?: string; issueNumber?: number }
@@ -1374,14 +1380,25 @@ export type WorkspaceCommand = { target?: WorkspaceCommandTarget } & (
   | { commandId: string; operation: 'context-panel'; action: 'open'; view?: GeneratedView }
   | { commandId: string; operation: 'context-panel'; action: 'close' | 'toggle' });
 
+/** The backend resolves these chart inputs before emitting a numeric chart or a versioned HTML view. */
+export type WorkspaceChartInput = Omit<Extract<GeneratedView, { renderer: 'chart' }>, 'data'> & {
+  data: Pick<ChatBlockChartPanel, 'kind' | 'series'> | { forecastId: string };
+};
+type ModelView = Exclude<GeneratedView, { renderer: 'chart' | 'calendar-schedule' }> | WorkspaceChartInput;
 /** Commands permitted on the model-facing `workspace_command` tool surface (matches `workspaceCommandSchema`). */
 export type WorkspaceModelCommand = Exclude<
   WorkspaceCommand,
+  | { operation: 'create' | 'update' }
+  | { operation: 'context-panel'; action: 'open' }
   | { operation: 'current-location' }
+  | { operation: 'message-draft' }
   | { operation: 'apple-maps' }
   | { operation: 'show-data' }
   | { operation: 'control'; action: WorkspaceControlExtendedAction }
->;
+> | ({ commandId: string; target?: WorkspaceCommandTarget } & (
+  | { operation: 'create' | 'update'; viewId: string; view: ModelView }
+  | { operation: 'context-panel'; action: 'open'; view?: ModelView }
+));
 
 export type UsageRole = 'chat' | 'smoke' | 'voice' | 'vision' | 'research' | 'embeddings';
 export type UsageVerification = 'measured' | 'estimated' | 'unverified';
@@ -2073,6 +2090,144 @@ export interface FactoryOverview {
   items: FactoryOverviewItem[];
   truncated: boolean;
   drift: FactoryOverviewDrift[];
+}
+
+// `GET /factory/projects/:id/release-timeline` and `/:pointId` (#3005). Ids are opaque strings, times ISO UTC.
+/** The four totals, classified exactly as the Overview: `toTest` is `awaitingTest`, decisions are in none of them. */
+export type FactoryTimelineGroup = 'queued' | 'working' | 'toTest' | 'done';
+/** `decision` is an Overview needs-you that is not a test; `expired` left the 48 h Done window. */
+export type FactoryTimelinePlace = FactoryTimelineGroup | 'decision' | 'new' | 'expired' | 'left';
+export type FactoryTimelineCounts = Record<FactoryTimelineGroup, number>;
+export interface FactoryTimelineGroupChange {
+  before: number;
+  after: number;
+  addedCount: number;
+  removedCount: number;
+  /** Issue numbers; capped at 100 in the list response (`truncated`), complete in a detail response. */
+  added: number[];
+  removed: number[];
+  truncated: boolean;
+}
+export interface FactoryTimelineChange {
+  since: {
+    /** When the baseline picture was actually seen. */
+    at: string;
+    pointId: string | null;
+    /** Releases between the baseline and this one that have no picture. */
+    skippedPoints: number;
+    /** Only on `today` and day changes: the baseline was seen within 30 minutes of local midnight. */
+    atMidnight?: boolean;
+  };
+  /** Part of either picture was not confirmed, or nothing was observed for a while in between. */
+  incomplete: boolean;
+  groups: Record<FactoryTimelineGroup, FactoryTimelineGroupChange>;
+}
+export interface FactoryTimelinePoint {
+  id: string;
+  kind: 'testflight' | 'server';
+  /** `TestFlight`, `Deploy`, `Runner deploy` or `production`. */
+  target: string;
+  at: string;
+  outcome: 'success' | 'failure' | 'cancelled';
+  /** `uploaded` never means installable; `live` means an application was deployed; `unconfirmed` is not proven either way. */
+  delivery: 'uploaded' | 'live' | 'none' | 'unconfirmed';
+  deliveryDetail: string;
+  /** TestFlight build number. */
+  build: number | null;
+  attempt: number;
+  sha: string;
+  url: string | null;
+  /** Unique issues the release is known to contain; null when that is not fully known. */
+  issueCount: number | null;
+  observation: 'observed' | 'missed' | 'pending';
+  /** When the picture was actually taken, which can be after `at`. */
+  observedAt: string | null;
+  counts: FactoryTimelineCounts | null;
+  incomplete: boolean;
+  /** Against the nearest older observed release; null without a picture here or before. */
+  changes: FactoryTimelineChange | null;
+  sincePreviousMs: number | null;
+}
+export interface FactoryTimelineNow {
+  /** Names this exact picture and baseline for the detail route; null when it cannot be kept. */
+  id: string | null;
+  status: 'ready' | 'pending' | 'unavailable';
+  observedAt: string | null;
+  stale: boolean;
+  incomplete: boolean;
+  counts: FactoryTimelineCounts | null;
+  changes: FactoryTimelineChange | null;
+}
+export interface FactoryTimelineDaySummary {
+  /** Europe/Copenhagen date, `YYYY-MM-DD`. */
+  date: string;
+  /** At the end of that day, or now for today; null when the day was never observed. */
+  counts: FactoryTimelineCounts | null;
+  incomplete: boolean;
+  changes: FactoryTimelineChange | null;
+}
+export interface FactoryTimelineDay extends FactoryTimelineDaySummary {
+  /** Newest first. A day can continue on the next page with the same summary: merge by date, dedupe by id. */
+  points: FactoryTimelinePoint[];
+}
+export interface FactoryReleaseTimeline {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  timeZone: 'Europe/Copenhagen';
+  doneWindowHours: number;
+  /** The first recorded picture; nothing before it is reconstructed. */
+  historySince: string | null;
+  now: FactoryTimelineNow;
+  today: FactoryTimelineDaySummary;
+  days: FactoryTimelineDay[];
+  /** Periods on this page with no observation at all. */
+  gaps: { from: string; to: string }[];
+  /** Pass as `before` for older releases. */
+  nextBefore: string | null;
+}
+export interface FactoryTimelineContents {
+  status: 'complete' | 'partial' | 'unknown' | 'pending';
+  reason: string | null;
+  base: string | null;
+  head: string;
+  /** What is in the release since the previous delivered one of the same target; `issues` null is an unknown link. */
+  commits: { sha: string; title: string; url: string; pr: number | null; issues: number[] | null }[];
+}
+export interface FactoryTimelineItemRelease {
+  pointId: string;
+  at: string;
+  outcome: FactoryTimelinePoint['outcome'];
+  delivery: FactoryTimelinePoint['delivery'];
+}
+export interface FactoryTimelineItem {
+  number: number;
+  title: string | null;
+  url: string;
+  /** Where Overview lists it: now for a release, in that same picture for Now; null when it is not listed. */
+  current: { group: FactoryTimelineGroup | 'decision'; headline: string; stale: boolean } | null;
+  /** From the issue's labels; absent when nothing says. */
+  devices?: FactoryTestDeviceKey[];
+  openedAt: string | null;
+  builds: (FactoryTimelineItemRelease & { build: number | null })[];
+  servers: (FactoryTimelineItemRelease & { target: string })[];
+}
+export interface FactoryReleaseTimelineDetail {
+  project: { id: string; repo: string };
+  generatedAt: string;
+  /** Null for a Now id. */
+  point: FactoryTimelinePoint | null;
+  /** Only for a Now id: the picture that id names. */
+  now: FactoryTimelineNow | null;
+  changes: FactoryTimelineChange | null;
+  /** How items moved between the two pictures; separate from what the release contains. */
+  movements: { from: FactoryTimelinePlace; to: FactoryTimelinePlace; count: number; issues: number[] }[];
+  /** Null for a Now id. */
+  contents: FactoryTimelineContents | null;
+  /** Whether `items[].current` could be read; when `unavailable` a null `current` says nothing about the item. */
+  itemsCurrent: 'ready' | 'stale' | 'unavailable';
+  /** Items in movements and contents, 100 per page (`?offset=`). */
+  items: FactoryTimelineItem[];
+  itemsPage: { offset: number; limit: number; total: number; nextOffset: number | null };
 }
 export function isFactoryBoard(value: unknown): value is FactoryBoard;
 export function isFactoryBoardUpdate(value: unknown): value is FactoryBoardUpdate;
