@@ -1445,6 +1445,70 @@ final class FactoryVerdictTests: XCTestCase {
         XCTAssertFalse(store(nil, storage: storage).isRefused, "Sign-out leaves no refusal for the next session")
     }
 
+    /// Home or the badge may have read the list since access returned. A refused queue still asks for itself, sends on
+    /// that answer only, and an ordinary visit keeps using the copy.
+    func testARefusedQueueAsksTheServerDespiteAFreshListAndSendsOnceOnItsAnswer() async throws {
+        actor Server {
+            private(set) var reads = 0
+            private var offline = false
+            func setOffline(_ value: Bool) { offline = value }
+            func list() throws -> [FactoryProject] {
+                reads += 1
+                if offline { throw JarvisClientError.networkFailure }
+                return []
+            }
+        }
+        final class Clock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var date = Date(timeIntervalSince1970: 1_800_000_000)
+            var now: Date { lock.withLock { date } }
+            func advance() { lock.withLock { date += 30 } }
+        }
+        let server = Server()
+        let clock = Clock()
+        let cache = JarvisCache(storage: JarvisInMemoryCacheStorage(), now: { clock.now })
+        await cache.bind(account: "owner")
+        let repository = JarvisRepository<[FactoryProject]>(cache: cache, kind: .factory, scope: "projects") { _ in
+            .modified(try await server.list(), validator: nil)
+        }
+        let sender = FakeVerdictSender()
+        let outbox = store(sender)
+        func visit(_ sender: FakeVerdictSender?) async {
+            clock.advance()
+            let required = outbox.listRequirement(since: FactoryReadPolicy.visitSince(clock.now), now: clock.now)
+            for await update in repository.updates(newerThan: { _ in required }, onlyIfRequired: true) {
+                outbox.listRead(update, sender: sender)
+            }
+            await outbox.waitForSends()
+        }
+
+        outbox.refuse()
+        outbox.record(.approved, on: try report([item(1)]).items[0], project: "1", isOnline: true)
+        outbox.flush()
+        _ = await repository.resolve()
+
+        await server.setOffline(true)
+        await visit(sender)
+        XCTAssertTrue(outbox.isRefused, "The kept copy releases nothing")
+        var sent = await sender.sent
+        XCTAssertTrue(sent.isEmpty)
+
+        await server.setOffline(false)
+        await visit(nil)
+        XCTAssertFalse(outbox.isRefused)
+        sent = await sender.sent
+        XCTAssertTrue(sent.isEmpty, "The warm-up only reads")
+
+        outbox.refuse()
+        await visit(sender)
+        await eventually { outbox.entries.first?.phase == .saved }
+        await visit(sender)
+        sent = await sender.sent
+        XCTAssertEqual(sent.count, 1)
+        let reads = await server.reads
+        XCTAssertEqual(reads, 4, "Home's read and one per refused visit; the ordinary visit reused the copy")
+    }
+
     func testTheOutboxFileRoundTripsAndIsRemovedWhenEmpty() throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString).appendingPathComponent("verdicts.json")

@@ -956,8 +956,11 @@ final class JarvisFactoryStore: ObservableObject {
         let generation = generation
         defer { if generation == self.generation { list.end(read, completed: !Task.isCancelled) } }
         let repository = await projectsRepository(client)
-        for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in since }, onlyIfRequired: true) {
+        let required = verdicts.listRequirement(since: since)
+        for await (update, askedAt) in repository.datedUpdates(newerThan: { _ in required }, onlyIfRequired: true) {
             guard !Task.isCancelled, generation == self.generation, list.owns(read) else { return }
+            // The warm-up only reads, so it sends nothing itself.
+            verdicts.listRead(update, sender: warming ? nil : client)
             switch update {
             case .cached(let value, _):
                 list.received(askedAt: askedAt)
@@ -966,11 +969,6 @@ final class JarvisFactoryStore: ObservableObject {
                 list.received(askedAt: askedAt)
                 listed(value, since: since, quiet: quiet, warming: warming, behind: behind)
                 isOffline = false
-                // Only the server's own answer lifts a refusal. The warm-up only reads, so it sends nothing itself.
-                if verdicts.isRefused {
-                    verdicts.allow()
-                    if !warming { verdicts.connect(client) }
-                }
             case .failed(let error, _):
                 if JarvisReadFailure.withdrawsValue(error) {
                     withdraw(error)
@@ -985,7 +983,7 @@ final class JarvisFactoryStore: ObservableObject {
                     }
                     return
                 }
-                list.fail(asked: since, behind: behind)
+                list.fail(asked: required, behind: behind)
             case .refreshing: break
             }
         }

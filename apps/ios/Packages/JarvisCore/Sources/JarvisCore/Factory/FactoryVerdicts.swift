@@ -461,6 +461,18 @@ public final class FactoryVerdictStore {
     /// The account is let in again, or signs in anew; the next `connect` sends what waited.
     public func allow() { setRefused(false) }
 
+    /// How new the project list must be. A refused queue waits for the server's own answer, so a copy that Home or the
+    /// badge read meanwhile will not do; otherwise `since`, and the kept copy is reused.
+    public func listRequirement(since: Date, now: Date = Date()) -> Date { isRefused ? now : since }
+
+    /// Only the server's answer lifts a refusal, never a kept copy, and it then connects once. A warm-up, which only
+    /// reads, passes no sender.
+    public func listRead(_ update: JarvisRepositoryUpdate<[FactoryProject]>, sender: (any FactoryVerdictSending)?) {
+        guard isRefused, case .fresh = update else { return }
+        allow()
+        if let sender { connect(sender) }
+    }
+
     private func setRefused(_ value: Bool) {
         guard isRefused != value else { return }
         isRefused = value
