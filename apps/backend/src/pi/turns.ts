@@ -235,6 +235,8 @@ export interface PiTurnGrant {
     readonly partialChange?: true;
     /** A Calendar batch stopped without a confirmed item. This is evidence of failure, never of a change. */
     readonly bookingFailure?: true;
+    /** A refused attempt that a later shown visual of this turn replaced (`pi/mcp.ts`). It is neither told nor counted. */
+    readonly superseded?: true;
     /** Ordered calendar write targets scoped to this request. A replay carries no new effect. */
     readonly bookingTargets?: string;
     readonly bookingReplay?: true;

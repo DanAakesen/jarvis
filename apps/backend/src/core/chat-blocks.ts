@@ -258,6 +258,7 @@ export const showInChatTool: JarvisTool = {
     isChatBlock(input, { stored: false }),
   execution: { defaultEffect: 'read' },
   sensitive: true,
+  composesVisual: true,
   explainInvalidInput: appleMapsGuidance,
   async execute(input, request) {
     const guidance = appleMapsGuidance(input) ?? proseViewGuidance(input);

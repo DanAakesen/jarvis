@@ -2341,14 +2341,26 @@ describe('PI gateway', () => {
           expect(visual).not.toHaveBeenCalled();
         });
 
-        it('keeps a shown presentation with the sentence for a read that left no words', async () => {
+        it('ends typed Chat on a presentation drawn after a read with no words of its own, and still tells it in Voice', async () => {
           const { gateway, registry } = setup([call => progressOnly(registry, [quiet, page])(call)]);
           const { failure, visual } = await endsAfter(gateway, channel);
+          if (channel === 'chat') {
+            expect(failure).toBeUndefined();
+            expect(visual).toHaveBeenCalledTimes(1);
+            return;
+          }
           expect(failure).toMatchObject({
             detail: 'no_final_reply', kind: 'reply_not_written', userMessage: recoveryCopy.replyNotWritten.en, spokenMessage: recoveryCopy.replyNotWritten.en,
             receipt: recoveryCopy.replyNotWritten.en, answered: false,
           });
           expect(visual).not.toHaveBeenCalled();
+        });
+
+        it('treats a refused attempt a later visual replaced as no failure', async () => {
+          const { gateway, registry } = setup([call => progressOnly(registry, [{ ...failedRead, superseded: true }, page])(call)]);
+          const { failure, visual } = await endsAfter(gateway, channel);
+          expect(failure).toBeUndefined();
+          expect(visual).toHaveBeenCalledTimes(1);
         });
 
         it.each(unconfirmedBeside)('keeps the unconfirmed warning when the presentation %s, and tells the read as well', async (_name, receipt, userMessage) => {
@@ -2390,6 +2402,7 @@ describe('PI gateway', () => {
 
       it.each([
         ['an action beside the visual', [{ confirmation: 'Completed task: Pay rent.', action: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
+        ['a change recorded without an action effect before the visual', [{ confirmation: 'Reminder set.', action: false, changed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a failed call beside the visual', [{ confirmation: 'Not done.', action: false, failed: true }, { confirmation: 'Shown in Chat.', action: false, visual: true }]],
         ['a presentation that was never shown', [staged]],
         ['a presentation that failed', [{ ...page, failed: true }]],

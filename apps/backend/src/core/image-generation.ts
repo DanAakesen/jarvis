@@ -134,6 +134,7 @@ function imageTool(options: ImageGenerationOptions): BackendModule['tools'][numb
     description: 'Generate an image using Dan’s Codex subscription. Show it in the current Chat reply or open it in the active voice workspace.',
     inputSchema,
     sensitive: true,
+    presentationOnly: () => true,
     async execute(input, request, requestSignal) {
       if (!request.agentPrincipal) throw new ToolRefusal('Only Jarvis can generate images.');
       if (!record(input) || Object.keys(input).length !== 1 || typeof input.prompt !== 'string' ||

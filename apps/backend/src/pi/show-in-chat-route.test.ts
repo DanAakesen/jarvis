@@ -1,5 +1,6 @@
-import { isChatBlock, isNowSseEvent } from '@jarvis/contracts';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isChatBlock, isNowSseEvent, recoveryCopy } from '@jarvis/contracts';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { closeParityWorlds, createParityWorld, type ParityWorld } from '../voice/parity-world.testkit.js';
 import { buildApp } from '../app.js';
 import type { AppleMapsServer } from '../core/apple-maps-server.js';
 import { deviceOnlyRefusal } from '../core/apple-maps.js';
@@ -1001,4 +1002,76 @@ describe('Apple Maps through the shared PI door', () => {
     await read('Aarhus');
     expect(app.chatBlocks.takeFor('7', '42').blocks.map(block => block.title)).toEqual([title, chart.title, 'Weather in Aarhus']);
   });
+});
+
+// The real Chat route, PI gateway, tool door and History; only Foundry is scripted. Dan asks to see it and wants no added words.
+describe('a show-me in typed Chat ends on the visual alone', () => {
+  afterAll(closeParityWorlds);
+
+  const find = (query: string) => ({ mcp: { tool: 'find_tools' as const, args: { query } } });
+  const call = (name: string, args: Record<string, unknown>) => [find(name), { mcp: { tool: 'call_tool' as const, args: { name, arguments: args } } }];
+  const draw = (block: Record<string, unknown>) => call('show_in_chat', { version: 1, source: { label: 'Jarvis' }, ...block });
+  const viewOf = (title: string, renderer: string, data: unknown) => ({
+    type: 'view', title, summary: title, data: { view: { version: 1, title, renderer, source: { id: 'now', status: 'complete' }, data } },
+  });
+  const chartOf = (title: string, unit: string, kind: 'bar' | 'line', points: Array<[string, number]>) => ({
+    type: 'chart', title, summary: title,
+    data: { xLabel: 'When', panels: [{ title, unit, kind, series: [{ name: title, points: points.map(([x, y]) => ({ x, y })) }] }] },
+  });
+  const tasks = call('vault_search', { kind: 'tasks', state: 'open' });
+  const lifts = call('gym_lifts', { operation: 'list', limit: 100 });
+
+  async function ask(world: ParityWorld, text: string, steps: ReadonlyArray<Record<string, unknown>>) {
+    world.foundry.enqueue({ steps: steps as never });
+    const turn = await world.chat.turn(text);
+    expect(turn.events.filter(event => event.name === 'error')).toEqual([]);
+    const done = turn.events.find(event => event.name === 'done')!.data as { id: string; text: string; blocks?: Array<{ title: string; type: string }> };
+    return { id: done.id, sessionId: turn.sessionId, text: done.text, blocks: (done.blocks ?? []).map(block => `${block.type}:${block.title}`) };
+  }
+
+  it('shows English and Danish requests, follow-ups and a composed window without words, and reopens them unchanged', async () => {
+    const world = await createParityWorld();
+    world.daily.vault.files.set('Personal/Budget.md', { content: '# Budget\n\nOctober 12000 DKK. November 9800 DKK.\n', sha: 'budget' });
+    const answers = [
+      await ask(world, 'Vis mig mine åbne opgaver', [{ say: 'Jeg finder dine opgaver.' }, ...tasks,
+        ...draw(viewOf('Åbne opgaver', 'list', { items: [{ title: 'Pay rent' }] }))]),
+      await ask(world, 'Show me how October and November spending compare', [
+        ...call('vault_read', { path: 'Personal/Budget.md' }),
+        ...draw(chartOf('Spending', 'DKK', 'bar', [['October', 12_000], ['November', 9_800]]))]),
+      await ask(world, 'Vis det som en tabel i stedet', draw(viewOf('Forbrug', 'table', { columns: ['Måned', 'DKK'], rows: [['Oktober', 12_000], ['November', 9_800]] }))),
+      await ask(world, 'Vis mig udviklingen i mine løft', [...lifts, ...draw(chartOf('Løft', 'kg', 'line', [['16/11', 100], ['17/11', 120]]))]),
+      await ask(world, 'Show me where the Jarvis work stands', [...call('get_work_status', { query: 'Jarvis work' }),
+        ...call('workspace_command', { commandId: 'work-1', operation: 'create', viewId: 'work-1', view: { version: 1, title: 'Jarvis work', renderer: 'timeline',
+          source: { id: 'now', status: 'complete' }, data: { events: [{ title: 'Change merged', label: 'done' }, { title: 'Deploy', label: 'pending' }] } } })]),
+    ];
+    expect(answers.map(answer => [answer.text, answer.blocks])).toEqual([
+      ['', ['view:Åbne opgaver']], ['', ['chart:Spending']], ['', ['view:Forbrug']], ['', ['chart:Løft']], ['', ['view:Jarvis work']],
+    ]);
+
+    const history = await world.app.inject({ method: 'GET', url: `/conversation/history?sessionId=${answers[0]!.sessionId}`, headers: { authorization: 'Bearer a.b.c' } });
+    const reopened = (history.json().messages as Array<{ id: string; role: string; text: string; blocks?: Array<{ title: string; type: string }> }>)
+      .filter(message => message.role === 'jarvis').sort((a, b) => Number(a.id) - Number(b.id));
+    expect(reopened.map(message => [message.id, message.text, message.blocks!.map(block => `${block.type}:${block.title}`)]))
+      .toEqual(answers.map(answer => [answer.id, '', answer.blocks]));
+  }, 60_000);
+
+  it('keeps words for a failed or mixed request, and drops only the refused attempt a redraw replaced', async () => {
+    const world = await createParityWorld();
+    const broken = draw({ type: 'chart', title: 'Løft', summary: 'Løft', data: { xLabel: 'When', panels: [] } });
+
+    const failed = await ask(world, 'Vis mig udviklingen i mine løft', [...lifts, ...broken]);
+    expect(failed.blocks).toEqual([]);
+    expect(failed.text).toContain('Squat');
+    expect(failed.text).toContain(recoveryCopy.generic.da);
+
+    const redrawn = await ask(world, 'Prøv igen og vis dem', [...lifts, ...broken, ...draw(chartOf('Løft', 'kg', 'line', [['16/11', 100]]))]);
+    expect([redrawn.text, redrawn.blocks]).toEqual(['', ['chart:Løft']]);
+
+    const mixed = await ask(world, 'Show me my tasks and tell me which one is first', [...tasks,
+      ...draw(viewOf('Open tasks', 'list', { items: [{ title: 'Pay rent' }] })), { say: 'Pay rent is first.' }]);
+    expect([mixed.text, mixed.blocks]).toEqual(['Pay rent is first.', ['view:Open tasks']]);
+
+    const ordinary = await ask(world, 'What do I need to do today?', [...tasks, { say: 'Pay rent.' }]);
+    expect([ordinary.text, ordinary.blocks]).toEqual(['Pay rent.', []]);
+  }, 60_000);
 });

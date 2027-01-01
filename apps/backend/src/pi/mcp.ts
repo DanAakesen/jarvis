@@ -1,6 +1,7 @@
 import { askedOf } from './brain/work.js';
 import { createdTaskTarget } from '../push/notification-undo.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { FastifyBaseLogger, FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { createMcpHandler, McpServer, type CallToolResult, type ServerContext } from '@modelcontextprotocol/server';
@@ -382,6 +383,26 @@ const providerOf = (name: string): Provider =>
 
 const channelOf = (grant: PiTurnGrant) =>
   grant.smoke === true ? 'smoke' : grant.brain ? 'wake' : grant.activation?.type === 'voice' ? 'voice' : 'chat';
+
+interface VisualAttempt { readonly tool: string; readonly composes: boolean; readonly args: Record<string, unknown> }
+
+/** What each failed receipt of typed Chat asked for, kept so that a later shown visual can supersede it. */
+const visualAttempts = new WeakMap<PiTurnGrant['receipts'][number], VisualAttempt>();
+
+/**
+ * A refused read or presentation stops counting once the visual is shown after it: the model's own drawing by any later drawing,
+ * a data tool by the same tool called again with everything it had before. Another city or period keeps its failure.
+ */
+function supersedeAttempts(grant: PiTurnGrant, shown: VisualAttempt): void {
+  grant.receipts.forEach((earlier, at) => {
+    const attempt = visualAttempts.get(earlier);
+    if (!attempt || earlier.unresolved || (earlier.action && !earlier.presentationOnly)) return;
+    if (attempt.composes ? shown.composes : attempt.tool === shown.tool &&
+        Object.entries(attempt.args).every(([key, value]) => isDeepStrictEqual(shown.args[key], value))) {
+      grant.receipts[at] = { ...earlier, superseded: true };
+    }
+  });
+}
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -1221,8 +1242,12 @@ export function createPiMcpRoutes(options: {
           const outcomeUnknown = outcome === 'error' && typeof parsed.result === 'object' && parsed.result !== null &&
             (parsed.result as { outcomeUnknown?: unknown }).outcomeUnknown === true;
           grant.results.push({ tool: tool.name, outcome });
+          // A tool that only presents for some arguments counts in typed Chat, where the visual lands in the reply itself.
+          const presents = typeof tool.presentationOnly === 'function'
+            ? channelOf(grant) === 'chat' && tool.presentationOnly(input.arguments)
+            : tool.presentationOnly === true;
           // Set by the route only for a visual the owner can see; see core/index.ts.
-          const shown = outcome === 'ok' && tool.presentationOnly === true && parsed.visual === true;
+          const shown = outcome === 'ok' && presents && parsed.visual === true;
           const observed = observedWriteOutcome(tool, effect, outcome, input.arguments, parsed.result, outcomeUnknown, shown);
           recordWriteOutcome(grant, observed);
           // Staging still uses action replay protection. Only the gateway's successful publication changes Home.
@@ -1277,16 +1302,23 @@ export function createPiMcpRoutes(options: {
             });
             // An error on an unconfirmed write is told through `unresolved`, so it is kept even when the route sent no sentence.
             if (typeof parsed.confirmation === 'string' || told.unresolved) {
-              grant.receipts.push({
+              const receipt = {
                 confirmation,
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
-                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true } : {}),
+                ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true as const } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 ...(outcome === 'ok' && parsed.visual === true ? { visual: true } : {}),
-                ...(tool.presentationOnly ? { presentationOnly: true } : {}),
-              });
+                ...(presents ? { presentationOnly: true as const } : {}),
+              };
+              grant.receipts.push(receipt);
+              if (channelOf(grant) === 'chat' && (told.failed || (outcome === 'ok' && parsed.visual === true))) {
+                const attempt = { tool: tool.name, args: input.arguments,
+                  composes: tool.composesVisual === true && (tool.presentationOnly === undefined || presents) };
+                if (told.failed) visualAttempts.set(receipt, attempt);
+                else supersedeAttempts(grant, attempt);
+              }
             }
           }
           // The capability catalogue and the grocery list have no page or range selector, so keep every tool, feature and row

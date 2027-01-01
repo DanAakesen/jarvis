@@ -823,13 +823,27 @@ function unexpectedFailure(error: unknown, turn: ResponseTurn | undefined, langu
 
 /**
  * A visual Dan can see is the whole answer only when it accounts for every call of the turn: each call produced a display itself
- * (`visual`) or only presented one. Nothing records which earlier read a model-composed visual shows, so a read that produced no
- * display of its own is a result of its own, told with or without words and never silenced by a display beside it. An action is told
- * in words, even when its receipt carries a visual, unless the tool only presents it, and a failed call always is.
+ * (`visual`) or only presented one. A read that produced no display of its own is a result of its own, told with or without words and
+ * never silenced by a display beside it (typed Chat's clean finish is wider, see `chatAnsweredByVisual`). An action is told in words,
+ * even when its receipt carries a visual, unless the tool only presents it, and a failed call always is.
  */
 function visualIsTheAnswer(grant: PiTurnGrant): boolean {
-  return grant.receipts.length > 0 && grant.receipts.every(receipt =>
+  const receipts = grant.receipts.filter(receipt => !receipt.superseded);
+  return receipts.length > 0 && receipts.every(receipt =>
     !receipt.failed && !receipt.unresolved && receipt.visual === true && (!receipt.action || receipt.presentationOnly === true));
+}
+
+/**
+ * Typed Chat is asked to add no words under a visual Dan asked for. A reply the model finished with none is complete when every read
+ * came before a shown visual: those reads are what it was drawn from. A read after the last visual, a failure, anything unconfirmed,
+ * a recorded change and every other action still need words.
+ */
+function chatAnsweredByVisual(grant: PiTurnGrant): boolean {
+  const receipts = grant.receipts.filter(receipt => !receipt.superseded);
+  const last = receipts.map(receipt => receipt.visual === true).lastIndexOf(true);
+  return last >= 0 && receipts.every((receipt, at) => !receipt.failed && !receipt.unresolved &&
+    (!receipt.changed || receipt.presentationOnly === true) &&
+    (receipt.visual === true ? !receipt.action || receipt.presentationOnly === true : !receipt.action && at < last));
 }
 
 /** The kinds that stand for a turn which ended without the model's own answer; a cause such as a busy service keeps its own sentence. */
@@ -2145,7 +2159,9 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
       // recorded receipt still belongs to Dan even when the model never writes the answer.
       // Even long pre-tool text retained in the stream cannot answer a later incomplete booking.
       if (grant.receipts.length && !segment.trim() && (!retainedReply || hasItemizedBooking(grant.receipts))) {
-        if (!visualIsTheAnswer(grant)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+        if (!(channel === 'chat' ? chatAnsweredByVisual(grant) : visualIsTheAnswer(grant))) {
+          throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
+        }
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }
       if (segment.trim()) {

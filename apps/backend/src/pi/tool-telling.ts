@@ -166,9 +166,9 @@ interface Telling { readonly text: string; readonly link?: string | undefined }
 export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const { language } = evidence;
   // A rephrased replay can return only skipped slots. Keep the original itemization, including its uncertainty.
-  const receipts = evidence.receipts.filter((receipt, index, all) =>
-    !receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
-      (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved)));
+  const receipts = evidence.receipts.filter((receipt, index, all) => !receipt.superseded &&
+    (!receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
+      (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved))));
   const confirmed = (receipt: Receipt) => receipt.action && receipt.changed === true && !receipt.presentationOnly && !receipt.failed && !receipt.unresolved;
   const hasChange = (receipt: Receipt) => confirmed(receipt) || (receipt.action && !!receipt.partialChange);
   const changeAfter = receipts.map((_, at) => receipts.slice(at + 1).filter(hasChange));

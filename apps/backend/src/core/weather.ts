@@ -715,6 +715,8 @@ export function createWeatherModule(
       ? undefined
       : 'Background wakes cannot open a weather report in the workspace. Use report: false or read the stored forecast via situation_read instead. Nothing was opened.'),
     sensitive: true,
+    // The report form saves and shows the forecast; it writes nothing else.
+    presentationOnly: input => input.report !== false,
     async execute(input: unknown, request: FastifyRequest, signal: AbortSignal) {
       if (!validInput(input)) throw new ToolRefusal('Provide a place name, a forecast length from 1 to 7 days (up to 62 with startDate and without hourly), and optional hourly and report flags; present "visual" needs report false.');
       signal.throwIfAborted();
