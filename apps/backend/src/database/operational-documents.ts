@@ -40,6 +40,25 @@ function file(row: VaultFile & { scope: Scope | null }): Document {
   return { path: row.path, sha: row.sha, content: row.content, ...(row.scope ? { scope: row.scope } : {}) };
 }
 
+/**
+ * Appended to another read, these statements return what `operationalDocumentsFromRows` needs for the PI records at
+ * `@document` and `@otherDocument`. `@documentOwner` is the owner as this store writes it.
+ */
+export const operationalDocumentsSelect = `SELECT owner_id FROM dbo.pi_document_cutovers WHERE owner_id=@documentOwner;
+  SELECT ${projection} FROM dbo.pi_operational_documents
+    WHERE owner_id=@documentOwner AND path IN (@document,@otherDocument);`;
+
+/** Reads the fetched records as the store would: nothing is readable while operational storage is not activated. */
+export function operationalDocumentsFromRows([cutover, documents]: readonly unknown[][]): Pick<InboxVault, 'read'> {
+  return {
+    async read(path) {
+      if (!cutover!.length) throw new Error('Operational storage has not been activated.');
+      const row = (documents as (VaultFile & { scope: Scope | null })[]).find(document => document.path === path);
+      return row ? file(row) : null;
+    },
+  };
+}
+
 export function createSqlOperationalDocuments(pool: sql.ConnectionPool, owner: string) {
   if (!owner || owner.length > 128) throw new Error('Operational storage requires a valid owner.');
   const request = (read: boolean) => (read ? databaseReadRequest(pool) : pool.request()).input('owner', sql.NVarChar(128), owner);
