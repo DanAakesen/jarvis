@@ -2651,6 +2651,40 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testCleanupBegunUnderOneSessionIsNeverAuthorisedByItsReplacement() async throws {
+        for allDevices in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in 204 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let settings = JarvisSettingsClient(client: client)
+            // The next sign-in lands just after sign-out has read the one it is leaving.
+            await tokenStore.signInArrives("session.newer.token")
+            // The app's cleanup names whichever sign-in is stored when it gets to run.
+            let cleanUp: @Sendable () async -> Void = {
+                guard let stored = try? await tokenStore.read() else { return }
+                try? await client.watchRevocation(leaving: stored)()
+            }
+
+            let signedOut = try await allDevices
+                ? settings.signOutAllDevices(leaving: cleanUp)
+                : settings.signOut(leaving: cleanUp)
+
+            let sent = await transport.authorizations
+            let storedToken = try await tokenStore.read()
+            XCTAssertFalse(signedOut, "allDevices: \(allDevices)")
+            XCTAssertEqual(sent, [], "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, "session.newer.token")
+        }
+        XCTAssertTrue(JarvisClient.actsFor("session.newer.token"), "work that is not a session's cleanup is not bound")
+        let tokenStore = FakeTokenStore(token: "session.earlier.token")
+        let client = try makeClient(transport: ScriptedTransport { _ in 204 }, tokenStore: tokenStore)
+        _ = try await client.forCurrentSignIn {
+            XCTAssertTrue(JarvisClient.actsFor("session.earlier.token"))
+            XCTAssertFalse(JarvisClient.actsFor("session.newer.token"))
+            XCTAssertFalse(JarvisClient.actsFor(nil))
+        }
+    }
+
     func testAWatchRevocationIsNeverSentOnceAnotherSignInIsStored() async throws {
         for replaced in [false, true] {
             let tokenStore = FakeTokenStore(token: "session.earlier.token")

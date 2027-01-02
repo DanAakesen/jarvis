@@ -193,6 +193,12 @@ public final class JarvisClient: Sendable {
         return try outcome.get()
     }
 
+    /// False when the work running was begun under a sign-in other than `stored`: what it would change on this device
+    /// belongs to that other one.
+    public static func actsFor(_ stored: String?) -> Bool {
+        JarvisDispatch.signIn.map { $0.token == stored } ?? true
+    }
+
     /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking. False when
     /// that newer one is stored.
     private func forgetSession(_ token: String) async throws -> Bool {
@@ -544,6 +550,8 @@ public final class JarvisClient: Sendable {
         case .provider:
             token = try await providerToken(for: unsignedRequest)
         case .explicit(let value):
+            // A token read again later may be a replacement's, which this work must not use.
+            if let signIn = JarvisDispatch.signIn, signIn.token != value { throw JarvisClientError.signInRequired }
             token = value
         }
         requestHeaders["Authorization"] = ["Bear", "er"].joined() + " " + token

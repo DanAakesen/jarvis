@@ -44,10 +44,17 @@ enum JarvisComposition {
         NotificationCenter.default.post(name: .jarvisAccountAccessChanged, object: nil)
     }
 
-    /// Told while the session still authorises it: after the revoke, only a new sign-in could.
+    /// Told while the session still authorises it: after the revoke, only a new sign-in could. A sign-in that has
+    /// replaced that session keeps its Watch and push, also when it arrives between the two.
     @MainActor static func tellServerOfSignOut() async {
+        guard actsForStoredSignIn else { return }
         await JarvisWatchBridge.shared.revokeCredential()
+        guard actsForStoredSignIn else { return }
         await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
+    }
+
+    private static var actsForStoredSignIn: Bool {
+        JarvisClient.actsFor(try? KeychainTokenStore().storedToken())
     }
 
     /// The sign-out did not happen, so what was just removed is asked for again.
