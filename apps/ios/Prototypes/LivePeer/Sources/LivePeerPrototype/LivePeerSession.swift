@@ -78,6 +78,11 @@ public protocol LiveMedia: AnyObject {
     func apply(answer: String) async throws
     /// Told every change of whether this media can send Dan's audio. The session sets it before the offer.
     var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)? { get set }
+    /// Whether the system holds the audio now. The session reads it for each new media: an earlier one, once released,
+    /// never hears that an interruption ended.
+    var isAudioInterrupted: Bool { get }
+    /// Audio already sent proves nothing from here: only packets sent after this count.
+    func awaitFreshAudio()
     /// Enables or disables sending the microphone track. Capture keeps running; the track carries silence.
     func setMicrophoneEnabled(_ enabled: Bool)
     /// Plays or silences the remote audio track locally. The broker cannot cut model speech (W5).
@@ -608,6 +613,7 @@ public final class LivePeerSession {
             let attempt = makeMedia()
             media = attempt
             follow(attempt)
+            isInterrupted = attempt.isAudioInterrupted
             micEnabled = nil
             applyCapture()
             let outcome: LiveConnectOutcome
@@ -793,9 +799,20 @@ public final class LivePeerSession {
     /// Mute, a system interruption and Apple Maps speaking are three separate holds on the microphone. Ending one
     /// never lifts another, and a new call starts with the microphone held until every hold is clear. Typed
     /// interruption touches none of them.
-    public func setMuted(_ muted: Bool) { isMuted = muted; applyCapture(); settleAudioWait() }
-    public func setAudioInterrupted(_ interrupted: Bool) { isInterrupted = interrupted; applyCapture(); settleAudioWait() }
-    public func setMapsSpeaking(_ speaking: Bool) { isMapsSpeaking = speaking; applyCapture(); settleAudioWait() }
+    public func setMuted(_ muted: Bool) { changeHold { isMuted = muted } }
+    public func setAudioInterrupted(_ interrupted: Bool) { changeHold { isInterrupted = interrupted } }
+    public func setMapsSpeaking(_ speaking: Bool) { changeHold { isMapsSpeaking = speaking } }
+
+    private var isMicrophoneHeld: Bool { isMuted || isInterrupted || isMapsSpeaking }
+
+    private func changeHold(_ change: () -> Void) {
+        let held = isMicrophoneHeld
+        change()
+        applyCapture()
+        // The silence sent while the microphone was held says nothing about whether it is heard now.
+        if held, !isMicrophoneHeld { media?.awaitFreshAudio() }
+        settleAudioWait()
+    }
 
     /// Held by the app until it is sent or handed over. No end clears it: a handoff Chat has confirmed does
     /// (`confirmTypedHandoff`), and only if Dan has not changed the words since. A resumable end (a lost peer, a

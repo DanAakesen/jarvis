@@ -200,6 +200,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     // What follows the Live call: `liveTracking` is true from its start to Dan's End, `liveSuppress` holds the draft
     // mirror still while it is written, and `isSyncingLive` stops a change made by the mirror from starting another.
     @ObservationIgnored private var liveTracking = false
+    /// This Live call has been heard once, so proving the microphone again after an unmute does not dim its controls.
+    @ObservationIgnored private var liveWasHeard = false
     @ObservationIgnored private var liveSuppress = false
     @ObservationIgnored private var isSyncingLive = false
     @ObservationIgnored private var liveActivityStarted = false
@@ -791,6 +793,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         signInRequired = false
         isAudioReady = false
         isMuted = false
+        liveWasHeard = false
         sentMedia = []
         captions = VoiceCaptions()
         connectionPresentationState = connectionPresentationMachine.apply(.connected)
@@ -884,6 +887,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
         let changed = voiceState != next || isMuted != live.isMuted || isAudioReady != ready
         if voiceState != next { voiceState = next }
         if isAudioReady != ready { isAudioReady = ready }
+        if ready { liveWasHeard = true }
         if isMuted != live.isMuted { isMuted = live.isMuted }
         // Working, as for a Realtime tool. A reconnect has cleared it above and it returns with the call.
         if next == .listening {
@@ -1139,7 +1143,8 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     /// The controls under the captions look and act live only once the session listens, thinks or speaks.
     var controlsLookLive: Bool {
-        guard !microphoneDenied, !signInRequired, !isEnding, isAudioReady else { return false }
+        guard !microphoneDenied, !signInRequired, !isEnding,
+              isAudioReady || (callModel == .live && liveWasHeard) else { return false }
         switch voiceState {
         case .listening, .thinking, .speaking: return true
         case .idle, .connecting, .reconnecting, .failed, .ended: return false

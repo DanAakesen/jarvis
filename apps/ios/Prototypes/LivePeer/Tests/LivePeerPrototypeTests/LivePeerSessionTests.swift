@@ -113,6 +113,67 @@ final class LivePeerSessionTests: XCTestCase {
         rig.session.setMuted(false)
         XCTAssertFalse(rig.session.canSendAudio)
         rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertFalse(rig.session.canSendAudio, "the first reading after unmuting only sets the mark")
+        rig.media.report { $0.read(FakeMedia.sentAudio(2)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testSilenceSentWhileTheMicrophoneWasHeldDoesNotProveItAfterwards() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        for hold in [rig.session.setMuted, rig.session.setMapsSpeaking] {
+            hold(true)
+            rig.media.report { $0.read(FakeMedia.sentAudio(500)) }
+            XCTAssertTrue(rig.session.canSendAudio)
+            hold(false)
+            XCTAssertFalse(rig.session.canSendAudio)
+            rig.media.report { $0.read(FakeMedia.sentAudio(500)) }
+            XCTAssertFalse(rig.session.canSendAudio, "nothing has gone out since")
+            rig.media.report { $0.read(FakeMedia.sentAudio(501)) }
+            XCTAssertTrue(rig.session.canSendAudio)
+        }
+        rig.session.setMuted(true)
+        rig.session.setMuted(false)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended, "an unmute that never gets out is not waited for for ever")
+    }
+
+    func testAnInterruptionThatOutlivesItsCallDoesNotHoldTheNextOne() async {
+        let rig = await Rig.live()
+        rig.session.setAudioInterrupted(true)
+        rig.session.hangUp()
+        // The system lets go with the old media gone, and a late event from it still says it is held.
+        rig.session.setAudioInterrupted(true)
+
+        rig.broker.replies = [Rig.ready(epoch: 2)]
+        await rig.session.start()
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.isInterrupted)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testAStartWhileTheSystemHoldsTheAudioStaysHeldUntilItLetsGo() async {
+        let rig = Rig()
+        rig.systemHoldsAudio = true
+        rig.broker.replies = [Rig.ready()]
+        await rig.session.start()
+        XCTAssertTrue(rig.session.isInterrupted)
+        XCTAssertFalse(rig.media.isMicrophoneEnabled)
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(3)) }
+        XCTAssertFalse(rig.session.canSendAudio)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.session.setAudioInterrupted(false)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
+        XCTAssertFalse(rig.session.canSendAudio)
+        rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(5)) }
         XCTAssertTrue(rig.session.canSendAudio)
     }
 

@@ -204,6 +204,10 @@ public final class LiveNativeMedia: LiveMedia {
 
     // MARK: LiveMedia
 
+    public var isAudioInterrupted: Bool { LiveSystemInterruption.shared.isActive }
+
+    public func awaitFreshAudio() { updateReadiness { $0.awaitAudio() } }
+
     public func makeOffer(withVideo: Bool) async throws -> String {
         guard !closed else { throw LiveNativeError.closed }
         guard peer == nil else { throw LiveNativeError.offerAlreadyMade }
@@ -481,9 +485,11 @@ public final class LiveNativeMedia: LiveMedia {
     /// False once there is nothing left to wait for.
     private func readSending() async -> Bool {
         guard !closed, !released, let peer, readiness.isConnected, !readiness.isSending else { return false }
+        let before = readiness
         let records = await readStatistics(peer)
         guard !closed, !released, !Task.isCancelled else { return false }
-        if let records { updateReadiness { $0.read(records) } }
+        // A reading asked for before the readiness was reset may count only what was sent until then.
+        if let records, readiness == before { updateReadiness { $0.read(records) } }
         return readiness.isConnected && !readiness.isSending
     }
 
@@ -858,6 +864,28 @@ private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
         self.size = size
         let report = report
         MainActor.assumeIsolated { report(size) }
+    }
+}
+
+/// The system's hold on the audio as the library reports it, followed for the whole process: a call's own bridge goes
+/// with its media and would miss the end of an interruption that outlived the call. The library also reports an end when
+/// the app becomes active or the session activates again, as its own audio device relies on.
+private final class LiveSystemInterruption: NSObject, RTCAudioSessionDelegate, @unchecked Sendable {
+    static let shared: LiveSystemInterruption = {
+        let follower = LiveSystemInterruption()
+        RTCAudioSession.sharedInstance().add(follower)
+        return follower
+    }()
+
+    private let lock = NSLock()
+    private var held = false
+
+    var isActive: Bool { lock.withLock { held } }
+
+    func audioSessionDidBeginInterruption(_ session: RTCAudioSession) { lock.withLock { held = true } }
+
+    func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
+        lock.withLock { held = false }
     }
 }
 

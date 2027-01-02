@@ -19,6 +19,9 @@ final class FakeMedia: LiveMedia {
         onSendReadiness?(readiness)
     }
 
+    var isAudioInterrupted = false
+    func awaitFreshAudio() { report { $0.awaitAudio() } }
+
     static func sentAudio(_ packets: Double) -> [LiveStatsRecord] {
         [LiveStatsRecord(type: "outbound-rtp", kind: "audio", numbers: ["packetsSent": packets])]
     }
@@ -306,6 +309,8 @@ final class Rig {
     var react: ((LivePeerEvent) -> Void)?
     /// Every media made from now on holds its offer until `releaseOffer()`.
     var holdsOffers = false
+    /// What every media made from now on says of the system holding the audio.
+    var systemHoldsAudio = false
     private(set) var session: LivePeerSession!
     private var requestCount = 0
 
@@ -322,6 +327,7 @@ final class Rig {
             makeMedia: { [unowned self] in
                 let media = FakeMedia()
                 media.holdsOffer = holdsOffers
+                media.isAudioInterrupted = systemHoldsAudio
                 medias.append(media)
                 return media
             },
