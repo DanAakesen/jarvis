@@ -335,7 +335,7 @@ export function createVisionWatchModule(service: VisionWatchService): BackendMod
       execute: async (input, request) => {
         const { source } = input as { source?: WatchSource };
         await service.setInstruction(await toolSession(request), source, null);
-        return { stopped: source ?? 'both' };
+        return { stopped: source ?? 'both', changed: true };
       },
     },
   ];

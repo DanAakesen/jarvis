@@ -64,7 +64,8 @@ export const renewCredentialTool: JarvisTool = {
           confirmation: 'Codex login renewal outcome is uncertain. Check the credential status before retrying.',
         },
       }[outcome];
-      return { outcome, credential, ...guidance };
+      // An uncertain renewal carries no marker, so it stays unconfirmed.
+      return { outcome, ...(outcome === 'uncertain' ? {} : { changed: outcome === 'renewed' }), credential, ...guidance };
     }, signal);
   },
 };

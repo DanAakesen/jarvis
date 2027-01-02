@@ -3,13 +3,16 @@ import {
   checksListReadout, deploymentReadout, factoryTaskReadout, prDiffReadout, prReviewsReadout, pullRequestReadout, repoSearchReadout,
 } from '../factory/factory-readouts.js';
 import { factoryProjectsReadout } from '../factory/project-readout.js';
-import { factoryReleasesReadout } from '../factory/release-readout.js';
+import { factoryReleaseReadout, factoryReleasesReadout } from '../factory/release-readout.js';
 import { RELEASE_LIST_LIMIT } from '../factory/release-view.js';
 import { factoryTasksReadout } from '../factory/task-readout.js';
 import { workStatusReadout } from '../factory/work-status-readout.js';
 import { mailDraftsReadout, mailSearchReadout } from '../google/mail-readout.js';
 import { gymLiftsReadout, gymSessionsReadout } from '../health/tools/gym-readout.js';
-import { healthQueryReadout, healthSummaryReadout, nutritionHistoryReadout, nutritionTargetsReadout } from '../health/tools/health-readouts.js';
+import { healthQueryReadout, healthSummaryReadout, nutritionHistoryReadout, nutritionTargetsReadout, savedFoodReadout } from '../health/tools/health-readouts.js';
+import { jobReadout, jobsReadout } from './job-readout.js';
+import { systemHealthReadout } from './system-health-readout.js';
+import { weatherReadout } from './weather-readout.js';
 import { vaultSearchIsEvidence, vaultSearchReadout } from '../vault/search-readout.js';
 import { vaultReadReadout } from '../vault/read-readout.js';
 import { vaultTasksReadout } from '../vault/task-readout.js';
@@ -547,5 +550,49 @@ describe('the list readouts the real tools declare', () => {
     expect(workout('traditional_strength_training')).toContain(da ? 'Traditionel styrketræning' : 'Traditional strength training');
     expect(workout('running')).toContain(da ? 'Løb' : 'Running');
     expect(workout('custom_sport')).toContain('Custom sport');
+  });
+});
+
+describe('forecast, release, job, health and saved-food readouts', () => {
+  const forecast = {
+    location: { name: 'Aarhus' }, current: { time: '2027-01-02T12:00', temperatureC: -0.4, conditions: 'Overcast', weatherCode: 3 },
+    forecast: [
+      { date: '2027-01-02', weatherCode: 61, conditions: 'Slight rain', temperatureMaxC: 9.4, temperatureMinC: null, precipitationProbabilityPercent: null },
+      { date: '2027-01-03', weatherCode: null, conditions: null, temperatureMaxC: 3, temperatureMinC: -2, precipitationProbabilityPercent: 20 },
+    ],
+    unavailableDates: ['2027-01-03'], confirmation: 'Forecast returned. PRIVATE MODEL NOTE',
+  };
+
+  it('says the weather now only for today, keeps missing values out and says what is incomplete', () => {
+    expect(weatherReadout(forecast, {}, 'en')).toBe('Weather for Aarhus. Now 0°C, overcast. Saturday 2 January: high 9°C, slight rain. '
+      + 'Sunday 3 January: -2 to 3°C, 20% chance of rain. Some days have no complete forecast.');
+    expect(weatherReadout(forecast, {}, 'da')).toBe('Vejret i Aarhus. Lige nu 0°C, overskyet. Lørdag den 2. januar: højst 9°C, let regn. '
+      + 'Søndag den 3. januar: -2 til 3°C, 20% risiko for regn. Nogle dage har ingen komplet prognose.');
+    const later = weatherReadout({ ...forecast, forecast: forecast.forecast.slice(1), hourly: { times: [] } }, {}, 'en');
+    expect(later).not.toContain('Now');
+    expect(later).toContain('The hourly values are not listed.');
+    expect(weatherReadout({ location: { name: 'Aarhus' }, forecast: [] }, {}, 'en')).toBeUndefined();
+  });
+
+  it('says only typed names and states, never detail, error or commit text', () => {
+    const job = { job: { title: 'Trip\u0000 <plan>', status: 'failed', step: 1, steps: 4, detail: 'PRIVATE DETAIL' }, error: 'PRIVATE ERROR' };
+    expect(jobReadout(job, {}, 'en')).toBe('The job "Trip plan" failed.');
+    expect(jobReadout({ job: { title: 'Trip', status: 'running', step: 2, steps: 4 } }, {}, 'da')).toBe('Jobbet "Trip" er i gang, trin 2 af 4.');
+    expect(jobsReadout({ running: [], finished: [{ title: 'Trip', status: 'done', detail: 'PRIVATE' }] }, {}, 'en'))
+      .toBe('I found no running jobs. I found 1 finished job. Trip, done.');
+    expect(jobsReadout({ runningCount: 1, finishedCount: 0 }, {}, 'en')).toBeUndefined();
+    const release = { project: { name: 'Jarvis' }, release: { title: null, createdAt: '2027-01-02T10:00:00Z', state: 'deploying', sha: 'abc123' } };
+    expect(factoryReleaseReadout(release, {}, 'en')).toBe('Jarvis release from Saturday 2 January: deploying.');
+    expect(systemHealthReadout({ components: [{ id: 'database', status: 'ok' }] }, {}, 'da')).toBe('Alle 1 systemtjek er OK.');
+    expect(systemHealthReadout({ components: [{ id: 'tool.failures', status: 'unknown' }, { id: 'database', status: 'down', detail: 'PRIVATE' }] }, {}, 'en'))
+      .toBe('2 of 2 system checks are not OK: database down, tool failures unknown.');
+    expect(systemHealthReadout({ components: [{ id: 'database', status: 'fine' }] }, {}, 'en')).toBeUndefined();
+  });
+
+  it('says a saved food\'s recorded values, marks an estimate and never invents a missing one', () => {
+    const record = { favorite_name: 'Oats\n[bowl]', energy_kcal: 420, protein_grams: null, confidence: 'estimate' };
+    expect(savedFoodReadout({ status: 'available', record }, {}, 'en')).toBe('Saved food Oats bowl: 420 kcal, protein unknown (estimate).');
+    expect(savedFoodReadout({ status: 'empty' }, {}, 'da')).toBe('Jeg fandt ingen gemt mad med det navn.');
+    expect(savedFoodReadout({ records: [] }, {}, 'en')).toBeUndefined();
   });
 });

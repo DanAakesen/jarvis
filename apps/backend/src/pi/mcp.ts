@@ -206,10 +206,12 @@ function classifyWriteOutcome(
     return { changed: false, outcomeUnknown: false };
   }
   // Only the tool's own positive signal counts as a change; any other successful object may or may not have written.
+  // `applied` is the client's receipt that it carried out a screen command.
   // update_profile has none of the generic markers: its result lists the sections it stored and the owner message it cited.
   const profileSaved = tool.name === 'update_profile' && Array.isArray(result.updated) && result.updated.length > 0 &&
     typeof result.sourceMessageId === 'string';
   const positive = result.changed === true || result.updated === true || result.saved === true || result.created === true || profileSaved ||
+    result.applied === true ||
     (typeof result.commit === 'string' && result.commit.length > 0) || category === 'done_with_proof';
   if (positive) return { changed: true, outcomeUnknown: false };
   // A tool that only presents something has no write marker to look for: a presentation Dan can see on screen is its own proof.

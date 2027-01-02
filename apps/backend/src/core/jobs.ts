@@ -12,6 +12,7 @@ import {
 } from '@jarvis/contracts';
 import type { JarvisActivityHub } from './activity.js';
 import { ToolRefusal, type JarvisTool } from './tool-registry.js';
+import { jobReadout, jobsReadout } from './job-readout.js';
 import type {
   BackgroundJobStore,
   BackgroundJobDismissalResult,
@@ -438,6 +439,7 @@ export const listJobsTool: JarvisTool = {
     'the reason, or cancelled). Use it whenever Dan asks about a running or recent background task.',
   inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   reflexSafe: true,
+  readout: jobsReadout,
   execute: async (_input, request) => {
     const now = Date.now();
     const jobs = await request.server.backgroundJobs.listVisible(request.server.ownerObjectId);
@@ -464,6 +466,7 @@ export const getJobTool: JarvisTool = {
     additionalProperties: false,
   },
   reflexSafe: true,
+  readout: jobReadout,
   execute: async (input, request) => {
     const { jobId } = (input ?? {}) as { jobId?: string };
     if (!jobId || !jobIdPattern.test(jobId)) throw new ToolRefusal('A valid background job ID is required.');
@@ -515,6 +518,6 @@ export const cancelJobTool: JarvisTool = {
     if (!target) throw new ToolRefusal('No running background job matches that.');
     const result = await request.server.backgroundJobs.cancel(target.jobId);
     if (result !== 'cancelled') throw new ToolRefusal(`"${target.title}" cannot be cancelled (${result}).`);
-    return { cancelled: target.title, confirmation: `Cancelled ${target.title}.` };
+    return { cancelled: target.title, changed: true, confirmation: `Cancelled ${target.title}.` };
   },
 };

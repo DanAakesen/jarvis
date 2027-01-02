@@ -1,6 +1,8 @@
 import { recoveryCopy } from '@jarvis/contracts';
 import { describe, expect, it } from 'vitest';
 import { failureWords, recoveryWords, toldBy, unresolvedReceipt, type CallFacts } from './tool-telling.js';
+import { observedWriteOutcome } from './mcp.js';
+import { renewCredentialTool } from '../core/credential-tools.js';
 import { readoutProblems, recoveryProblems } from './conformance/callable.testkit.js';
 import {
   calendarPhoneRefusedNote, calendarPhoneShownNote, calendarPhoneUncertainNote, visualAttachedNote, withoutRouteNotes,
@@ -347,6 +349,23 @@ describe('the registry-wide guard on what Dan is told', () => {
     expect(recoveryProblems(tool, 'error', true, [receipt({ answer: 'Found 2 things.' })])).not.toEqual([]);
     expect(recoveryProblems(tool, 'ok', true, [receipt()])).toEqual([]);
     expect(recoveryProblems(tool, 'ok', true, [receipt({ failed: true })])).not.toEqual([]);
+  });
+
+  it('counts a screen command the client applied as done, and a renewal only by its own outcome', async () => {
+    const observed = (result: unknown, effect: 'read' | 'action' | 'unclassified' = 'action') =>
+      observedWriteOutcome({ name: 'brand_new_tool' }, effect, 'ok', {}, result, false);
+    expect(observed({ applied: true }, 'unclassified')).toMatchObject({ changed: true });
+    expect(observed({ applied: false })).toMatchObject({ changed: false, outcomeUnknown: true });
+    for (const [outcome, expected] of [
+      ['renewed', { changed: true }], ['fresh', { changed: false }], ['failed', { changed: false }], ['uncertain', { outcomeUnknown: true }],
+    ] as const) {
+      const request = { server: {
+        credentialStatusStore: { list: async () => [{ name: 'codex-login' }] }, renewCodexCredential: async () => outcome,
+        ownerInteractions: { runRequested: (_kind: string, _summary: string, run: () => Promise<unknown>) => run() },
+      } };
+      const result = await renewCredentialTool.execute({ name: 'codex-login' }, request as never, new AbortController().signal);
+      expect(observedWriteOutcome(renewCredentialTool, 'action', 'ok', {}, result, false), outcome).toMatchObject(expected);
+    }
   });
 
   it('catches a readout that repeats a free-text field of the result, and passes one that only counts or names', () => {

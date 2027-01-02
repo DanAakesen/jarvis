@@ -2328,4 +2328,23 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
       expectParity(liveRows!, ['voice', 'live']);
     });
   });
+
+  it.concurrent('S27 missing model reply after a logged lift: every surface confirms it once and never says it is unconfirmed', async () => {
+    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: 'S27 Missing model reply after a logged lift',
+      ...sequenceLive(['Log a bench press, 80 kilos for 5 reps.']),
+      script: [{ steps: [find('gym lifts'), call('gym_lifts', { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 80, reps: 5 } })] }],
+    });
+    for (const observation of [chat, voice, live!]) {
+      const words = observation.turns[0]!.reply ?? observation.turns[0]!.failure ?? '';
+      expect(words).toContain('Saved lift: Bench press, 80 kg, 5 reps, 1 set.');
+      expect(words).not.toContain(recoveryCopy.unsure.en);
+    }
+    for (const world of [chatWorld, voiceWorld, liveWorld!]) {
+      expect(executed(world)).toEqual(['gym_lifts:ok']);
+      expect(world.daily.gym.calls).toEqual(['create']);
+    }
+    expectParity(rows);
+    expectParity(liveRows!, ['voice', 'live']);
+  });
 });

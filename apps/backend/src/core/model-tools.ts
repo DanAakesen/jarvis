@@ -76,6 +76,6 @@ export const setJarvisModelTool: JarvisTool = {
   execute: async (input, request, signal) => {
     const chat = await prepareChatAssignment(request, input as SetJarvisModelInput, signal);
     const saved = await chat.ownerInteractions.runRequested('other', chat.summary, chat.save, signal);
-    return { model: saved.model, reasoning: saved.reasoningEffort, applies: 'next Chat turn and Voice handoff' };
+    return { model: saved.model, reasoning: saved.reasoningEffort, applies: 'next Chat turn and Voice handoff', changed: true };
   },
 };

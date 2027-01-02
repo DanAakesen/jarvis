@@ -1,4 +1,4 @@
-import { listReadout, spokenInstantDay } from '../core/list-readout.js';
+import { listReadout, readoutText, spokenInstantDay } from '../core/list-readout.js';
 import type { JarvisTool } from '../core/tool-registry.js';
 import type { ReleaseState } from './release-delivery.js';
 import { RELEASE_LIST_LIMIT } from './release-view.js';
@@ -12,6 +12,21 @@ const states: Readonly<Record<ReleaseState, Readonly<Record<'da' | 'en', string>
   cancelled: { en: 'cancelled', da: 'annulleret' },
   unconfirmed: { en: 'unconfirmed', da: 'ubekræftet' },
   merged: { en: 'merged, no deployment recorded', da: 'flettet, ingen udrulning registreret' },
+};
+
+/**
+ * What Dan is told from one finished release lookup when the model wrote no answer: its project, its name and its recorded state.
+ * A commit hash is never read aloud.
+ */
+export const factoryReleaseReadout: NonNullable<JarvisTool['readout']> = (result, _input, language = 'en') => {
+  const { project, release } = (result ?? {}) as { project?: { name?: unknown } | null; release?: Record<string, unknown> | null };
+  if (!release || typeof release !== 'object') return undefined;
+  const name = readoutText(project?.name);
+  const day = spokenInstantDay(release.createdAt, language);
+  const label = readoutText(release.title) || (day && (language === 'da' ? `fra ${day}` : `from ${day}`));
+  const state = typeof release.state === 'string' && Object.hasOwn(states, release.state) ? states[release.state as ReleaseState][language] : undefined;
+  if (!name || !label || !state) return undefined;
+  return language === 'da' ? `${name}-udgivelsen ${label}: ${state}.` : `${name} release ${label}: ${state}.`;
 };
 
 const releases = listReadout({

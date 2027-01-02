@@ -13,7 +13,7 @@ import { readAttachedOwnerMessage } from '../core/owner-message.js';
 import { taskStates, type TaskState } from './task-lifecycle.js';
 import { factoryTasksReadout } from './task-readout.js';
 import { workStatusReadout } from './work-status-readout.js';
-import { factoryReleasesReadout } from './release-readout.js';
+import { factoryReleaseReadout, factoryReleasesReadout } from './release-readout.js';
 import { describeReleases, type ReleaseSummary } from './release-delivery.js';
 import { factoryProjectsReadout } from './project-readout.js';
 import { deploymentReadout, factoryTaskReadout } from './factory-readouts.js';
@@ -1332,6 +1332,7 @@ export const factoryTools: readonly JarvisTool[] = [
       additionalProperties: false,
     },
     reflexSafe: true,
+    readout: factoryReleaseReadout,
     execute: async (input, request) => {
       const { releaseId } = input as { releaseId: string };
       assertSqlBigInt(releaseId);
