@@ -784,7 +784,8 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func clientRequestedSignIn() {
-        guard !Self.isNavigationFixture else { return }
+        // A late or queued prompt about a replaced sign-in must not gate the one held now.
+        guard !Self.isNavigationFixture, tokenStore?.holdsSession() != true else { return }
         switch presentation {
         case .unlocked, .lock:
             sessionExpired()

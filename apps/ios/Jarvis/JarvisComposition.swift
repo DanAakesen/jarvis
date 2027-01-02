@@ -18,6 +18,7 @@ struct JarvisUnavailableAccessTokenProvider: AccessTokenProvider {
 
     func requestSignIn() async {
         await MainActor.run {
+            guard !JarvisComposition.holdsSignIn else { return }
             JarvisComposition.setAccountAccessSuspended(true)
             NotificationCenter.default.post(name: .jarvisSignInRequired, object: nil)
         }
@@ -26,6 +27,9 @@ struct JarvisUnavailableAccessTokenProvider: AccessTokenProvider {
 
 enum JarvisComposition {
     @MainActor private(set) static var accountAccessSuspended = false
+
+    /// A prompt to sign in that arrives while a sign-in is held was meant for the one it replaced.
+    static var holdsSignIn: Bool { (try? KeychainTokenStore())?.holdsSession() ?? false }
 
     @MainActor static func setAccountAccessSuspended(_ suspended: Bool) {
         if suspended && accountAccessSuspended { return }

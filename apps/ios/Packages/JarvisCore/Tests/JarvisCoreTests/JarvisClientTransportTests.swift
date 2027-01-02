@@ -2556,6 +2556,61 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
+    func testAnActionOfAReplacedSignInSendsNothingMoreAndReportsNothing() async throws {
+        for status in [200, 401] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+            let transport = ScriptedTransport { call in
+                guard call == 1 else { return 200 }
+                // Dan signs in again while the first step of the action is on its way.
+                try await tokenStore.write("session.newer.token")
+                return status
+            }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore, provider: provider)
+
+            let outcome: Void? = try await client.forCurrentSignIn {
+                _ = try await client.listTools()
+                _ = try await client.listTools()
+            }
+
+            XCTAssertNil(outcome, "\(status)")
+            var sent = await transport.authorizations
+            XCTAssertEqual(sent, [authorization("session.earlier.token")], "\(status): no later step leaves")
+            _ = try await client.listTools()
+            sent = await transport.authorizations
+            let signInRequests = await provider.signInRequests()
+            XCTAssertEqual(sent.last, authorization("session.newer.token"))
+            XCTAssertEqual(signInRequests, 0)
+        }
+    }
+
+    func testAnActionOfTheSignInStillHeldReportsItsResultAndItsRefusal() async throws {
+        let tokenStore = FakeTokenStore(token: "session.fixture.token")
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+        let client = try makeClient(
+            transport: ScriptedTransport { call in call == 1 ? 200 : 401 }, tokenStore: tokenStore, provider: provider)
+
+        let count = try await client.forCurrentSignIn { try await client.listTools().count }
+        XCTAssertEqual(count, 0)
+        do {
+            _ = try await client.forCurrentSignIn { try await client.listTools().count }
+            XCTFail("Expected sign-in-required error")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+        }
+        let storedToken = try await tokenStore.read()
+        let signInRequests = await provider.signInRequests()
+        XCTAssertNil(storedToken)
+        XCTAssertEqual(signInRequests, 1)
+    }
+
+    func testTheWatchIsToldToSignInOnlyWhileThePhoneHoldsNoSignIn() {
+        let refused = WatchReply(id: UUID(), failure: .signInRequired)
+        XCTAssertEqual(refused.answering(holdingSignIn: false).failure, .signInRequired)
+        XCTAssertEqual(refused.answering(holdingSignIn: true).failure, .failed)
+        XCTAssertEqual(WatchReply(id: UUID(), failure: .network).answering(holdingSignIn: true).failure, .network)
+    }
+
     func testRetriesTransientIdempotentRequestWithinBound() async throws {
         let transport = FakeHTTPTransport([
             .response(HTTPResponse(statusCode: 503)),

@@ -11,6 +11,8 @@ public enum KeychainTokenStoreError: Error, Equatable, Sendable {
 public struct KeychainTokenStore: TokenStore {
     /// Held by every change, so a comparison and its removal are one step. Only the app process changes these items.
     private static let changes = NSLock()
+    /// A refused token that could not be removed. It is still stored but no longer counts as a sign-in.
+    nonisolated(unsafe) private static var refusedButKept: String?
 
     private let service: String
     private let account: String
@@ -100,8 +102,23 @@ public struct KeychainTokenStore: TokenStore {
         try Self.changes.withLock {
             guard let stored = try storedSession(includingOwner: false) else { return true }
             guard stored.token == token else { return false }
-            do { try removeItem() } catch { throw TokenStoreRemovalError() }
+            do { try removeItem() } catch {
+                Self.refusedButKept = token
+                throw TokenStoreRemovalError()
+            }
             return true
+        }
+    }
+
+    /// False once no usable sign-in is stored. A store that cannot be read is taken to still hold one.
+    func holdsSession() -> Bool {
+        Self.changes.withLock {
+            do {
+                guard let stored = try storedSession(includingOwner: false) else { return false }
+                return stored.token != Self.refusedButKept
+            } catch {
+                return true
+            }
         }
     }
 

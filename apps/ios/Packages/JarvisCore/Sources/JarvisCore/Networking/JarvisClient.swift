@@ -18,6 +18,8 @@ public enum JarvisClientError: Error, Equatable, Sendable {
 /// Set around a request that must not leave once its owner is gone; asked again just before every attempt.
 enum JarvisDispatch {
     @TaskLocal static var check: (@Sendable () throws -> Void)?
+    /// The sign-in the surrounding action was begun under. No request of it leaves under another one.
+    @TaskLocal static var signIn: String?
 
     private struct Withdrawn: Error {}
 
@@ -155,6 +157,19 @@ public final class JarvisClient: Sendable {
         let revoked: RevokedSessions = try decode(response.body)
         if let token { try await forgetSession(token) }
         return revoked
+    }
+
+    /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Nil once
+    /// another sign-in has replaced that one: neither its result nor its failure says anything about the new one.
+    public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
+        _ action: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        let begun = try await readStoredToken()
+        let outcome: Result<Value, any Error>
+        do { outcome = .success(try await JarvisDispatch.$signIn.withValue(begun, operation: action)) }
+        catch { outcome = .failure(error) }
+        if let held = try? await tokenStore.read(), held != begun { return nil }
+        return try outcome.get()
     }
 
     /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking.
@@ -485,7 +500,9 @@ public final class JarvisClient: Sendable {
         let token: String
         switch authorization {
         case .current:
-            if let storedToken = try await readStoredToken() {
+            let storedToken = try await readStoredToken()
+            if let begun = JarvisDispatch.signIn, begun != storedToken { throw JarvisClientError.signInRequired }
+            if let storedToken {
                 token = storedToken
             } else {
                 token = try await providerToken(for: unsignedRequest)
