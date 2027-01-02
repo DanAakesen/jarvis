@@ -44,6 +44,19 @@ enum JarvisComposition {
         NotificationCenter.default.post(name: .jarvisAccountAccessChanged, object: nil)
     }
 
+    /// Told while the session still authorises it: after the revoke, only a new sign-in could.
+    @MainActor static func tellServerOfSignOut() async {
+        await JarvisWatchBridge.shared.revokeCredential()
+        await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
+    }
+
+    /// The sign-out did not happen, so what was just removed is asked for again.
+    @MainActor static func resumeAfterUnfinishedSignOut() async {
+        guard holdsSignIn else { return }
+        JarvisWatchBridge.shared.resumeCredential()
+        await JarvisApprovalNotificationCoordinator.shared.registerForRemoteNotificationsIfAuthorized()
+    }
+
     static func makeClient(
         accessTokenProvider: any AccessTokenProvider,
         sessionOwnerID: (@MainActor @Sendable () -> String?)? = nil,

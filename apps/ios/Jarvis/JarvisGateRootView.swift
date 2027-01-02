@@ -734,7 +734,7 @@ private final class JarvisGateModel: ObservableObject {
         if let sessionID = VoiceLiveActivityActions.session?.liveActivitySessionID {
             try? await VoiceLiveActivityActions.perform(sessionID: sessionID, command: .end)
         }
-        await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
+        let pushRemoved = await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
         do {
             if let token = try leaving.get() { _ = try await tokenStore?.delete(matching: token) }
             try provider?.signOut()
@@ -751,6 +751,7 @@ private final class JarvisGateModel: ObservableObject {
             let notices = ([
                 watchRevoked ? nil : "Signed out on this iPhone. Watch revocation could not be confirmed; existing credentials expire within 24 hours. Sign in when online, then sign out again to retry.",
                 groceriesUnlinked ? nil : "The grocery list is unlinked on this iPhone. Jarvis is told after you sign in again.",
+                pushRemoved ? nil : "Notifications for this iPhone could not be removed. Sign in when online, then sign out again to retry.",
             ] as [String?]).compactMap { $0 }
             watchRevocationNotice = notices.isEmpty ? nil : notices.joined(separator: " ")
             presentation = .signIn(.idle)

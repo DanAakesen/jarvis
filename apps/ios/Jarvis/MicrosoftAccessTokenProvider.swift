@@ -51,6 +51,8 @@ final class MicrosoftAccessTokenProvider: AccessTokenProvider {
         self.scope = scope
     }
 
+    nonisolated var isInteractive: Bool { true }
+
     func currentToken(for _: HTTPRequest) async throws -> String {
         guard let viewController = Self.presentationViewController() else {
             throw MicrosoftAccessTokenProviderError.presentationUnavailable

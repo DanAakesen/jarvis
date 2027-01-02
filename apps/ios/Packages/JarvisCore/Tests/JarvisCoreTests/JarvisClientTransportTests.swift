@@ -2580,6 +2580,77 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(outcome, "an unreadable store cannot prove the result is the held sign-in's")
     }
 
+    func testASessionRemovedBeforeTheNextSignInLandsTakesItsResultsWithIt() async throws {
+        for status in [200, 500, 401] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            // Removed elsewhere while the answer is on its way; the next sign-in has stored nothing yet.
+            let client = try makeClient(transport: ScriptedTransport { _ in
+                try await tokenStore.delete()
+                return status
+            }, tokenStore: tokenStore)
+
+            let outcome: Void? = try await client.forCurrentSignIn { _ = try await client.listTools() }
+
+            XCTAssertNil(outcome, "\(status)")
+        }
+    }
+
+    func testOnlyAnExplicitSignInAsksAnInteractiveProvider() async throws {
+        let provider = FakeAccessTokenProvider(token: "entra.fixture.token", isInteractive: true)
+        let transport = ScriptedTransport { _ in 200 }
+        let client = try makeClient(transport: transport, tokenStore: FakeTokenStore(), provider: provider)
+        let withoutSession: [() async throws -> Void] = [
+            { _ = try await client.listTools() },
+            { _ = try await client.performChatStream(method: .post, path: ["conversation", "sessions"]) },
+            { _ = try await client.revokeCurrentSession() },
+            { _ = try await client.revokeAllSessions() },
+        ]
+
+        for call in withoutSession {
+            do {
+                try await call()
+                XCTFail("Expected sign-in-required error")
+            } catch {
+                XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+            }
+        }
+
+        var sent = await transport.authorizations
+        let asked = await provider.tokensAsked
+        let signInRequests = await provider.signInRequests()
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(asked, 0)
+        XCTAssertEqual(signInRequests, withoutSession.count)
+
+        _ = try? await client.createOwnerSession()
+        sent = await transport.authorizations
+        XCTAssertEqual(sent, [authorization("entra.fixture.token")])
+    }
+
+    func testSigningOutTellsTheServerAsTheSessionItIsLeaving() async throws {
+        for (allDevices, replaced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { call in call == 2 && !allDevices ? 204 : 200 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let settings = JarvisSettingsClient(client: client)
+            let tell: @Sendable () async -> Void = {
+                _ = try? await client.listTools()
+                if replaced { try? await tokenStore.write("session.newer.token") }
+            }
+
+            let signedOut = try await allDevices
+                ? settings.signOutAllDevices(leaving: tell)
+                : settings.signOut(leaving: tell)
+
+            let storedToken = try await tokenStore.read()
+            let sent = await transport.authorizations
+            XCTAssertEqual(signedOut, !replaced, "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, replaced ? "session.newer.token" : nil)
+            // A replacement that arrives first is never revoked in place of the session being left.
+            XCTAssertEqual(sent, Array(repeating: authorization("session.earlier.token"), count: replaced ? 1 : 2))
+        }
+    }
+
     func testAWatchRevocationIsNeverSentOnceAnotherSignInIsStored() async throws {
         for replaced in [false, true] {
             let tokenStore = FakeTokenStore(token: "session.earlier.token")
@@ -3682,16 +3753,21 @@ extension TokenStore {
 }
 
 private actor FakeAccessTokenProvider: AccessTokenProvider {
+    nonisolated let isInteractive: Bool
     private let token: String
     private let failure: JarvisClientError?
     private var signInsRequested = 0
+    private(set) var tokensAsked = 0
 
-    init(token: String, failure: JarvisClientError? = nil) {
+    init(token: String, failure: JarvisClientError? = nil, isInteractive: Bool = false) {
         self.token = token
         self.failure = failure
+        self.isInteractive = isInteractive
     }
 
     func currentToken(for request: HTTPRequest) async throws -> String {
+        // Signing in is the one request an interactive provider may be asked for.
+        if !isInteractive || request.url.lastPathComponent != "session" { tokensAsked += 1 }
         if let failure { throw failure }
         return token
     }

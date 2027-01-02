@@ -51,6 +51,8 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
     /// The kind of each waiting change seen, so an approved one says what it changed.
     private var confirmationKinds: [String: ConfirmationActionKind] = [:]
     private var deviceToken: String?
+    /// A device token whose removal the server has not confirmed.
+    private var unremovedToken: String?
     private var registrationWriter: Task<Void, Never>?
     /// Set by the root view: whether the Chat screen is the one the owner is looking at.
     var isChatOpen = false
@@ -281,14 +283,25 @@ final class JarvisApprovalNotificationCoordinator: NSObject, UNUserNotificationC
 
     func didRegisterForRemoteNotifications(deviceToken data: Data) async {
         deviceToken = data.map { String(format: "%02x", $0) }.joined()
+        unremovedToken = nil
         await refresh(language: Self.currentLanguage)
     }
 
-    func unregisterDeviceToken() async {
-        guard let deviceToken else { return }
-        self.deviceToken = nil
+    /// False while the server has not confirmed the removal; asking again retries it.
+    @discardableResult
+    func unregisterDeviceToken() async -> Bool {
+        guard let token = deviceToken ?? unremovedToken else { return true }
+        deviceToken = nil
         await registrationWriter?.value
-        try? await approvalsClient?.unregisterDeviceToken(deviceToken)
+        do {
+            guard let approvalsClient else { throw JarvisClientError.signInRequired }
+            try await approvalsClient.unregisterDeviceToken(token)
+            unremovedToken = nil
+            return true
+        } catch {
+            unremovedToken = token
+            return false
+        }
     }
 
     func dismissNotification(confirmationID: String) async {

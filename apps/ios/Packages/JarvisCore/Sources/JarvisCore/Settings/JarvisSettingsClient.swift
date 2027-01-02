@@ -886,21 +886,29 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["me"], idempotent: true)
     }
 
-    /// False when a newer sign-in replaced the one signed out while it was asking: the phone stays signed in.
+    /// Signs this device out. `leaving` runs first, while the session still authorises what the server must be told;
+    /// its requests and the revoke are sent only as the session being signed out. False when a newer sign-in replaced
+    /// it: the phone stays signed in.
     @discardableResult
-    public func signOut() async throws -> Bool {
-        do {
-            return try await client.revokeCurrentSession()
-        } catch {
-            throw Self.map(error)
-        }
+    public func signOut(leaving: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
+        try await endSession(after: leaving) { try await $0.revokeCurrentSession() }
     }
 
-    /// False as for `signOut()`.
+    /// As `signOut(leaving:)`, for every device.
     @discardableResult
-    public func signOutAllDevices() async throws -> Bool {
+    public func signOutAllDevices(leaving: @escaping @Sendable () async -> Void = {}) async throws -> Bool {
+        try await endSession(after: leaving) { try await !$0.revokeAllSessions().keptNewerSignIn }
+    }
+
+    private func endSession(
+        after leaving: @escaping @Sendable () async -> Void,
+        revoke: @Sendable (JarvisClient) async throws -> Bool
+    ) async throws -> Bool {
         do {
-            return try await !client.revokeAllSessions().keptNewerSignIn
+            return try await client.forCurrentSignIn {
+                await leaving()
+                return try await revoke(client)
+            } ?? false
         } catch {
             throw Self.map(error)
         }
