@@ -3,9 +3,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { failureCopy, recoveryCopy } from '@jarvis/contracts';
 import { GoogleApiError } from '../google/api-client.js';
+import { gymTools } from '../health/tools/gym.js';
+import { ToolFailure } from '../core/tool-registry.js';
 import { answerClientTool } from '../pi/client-tools.js';
 import { readFusedRecallContext } from '../pi/context.js';
 import type { PiMessageRecord } from '../pi/store.js';
+import { createStorageQueueTools } from '../pi/storage-queue-tools.js';
 import type { McpRecord, ScriptedResponse } from './parity-foundry.testkit.js';
 import {
   chatProactiveContextHeader, compare, facetsOf, liveDifferences, observeChat, observeLive, observePiTurnLog, observeVoice, renderTable, voiceProactiveContextHeader,
@@ -2329,22 +2332,77 @@ describe('Live joins Chat and Voice for the same owner request (synthetic GPT-Li
     });
   });
 
-  it.concurrent('S27 missing model reply after a logged lift: every surface confirms it once and never says it is unconfirmed', async () => {
-    const { rows, liveRows, chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
-      title: 'S27 Missing model reply after a logged lift',
-      ...sequenceLive(['Log a bench press, 80 kilos for 5 reps.']),
-      script: [{ steps: [find('gym lifts'), call('gym_lifts', { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 80, reps: 5 } })] }],
+  /**
+   * Missing model reply after writes: Dan must be able to tell which one went through. Real gym and queue tools over fake stores;
+   * `uncertain` names the write whose store does not answer.
+   */
+  const savedLift = 'Saved lift: Bench press, 80 kg, 5 reps, 1 set.';
+  const english = 'Log a bench press, 80 kilos for 5 reps, and send status to the events queue.';
+  const danish = 'Log en bænkpres på 80 kg i 5 gentagelser, og send status til events-køen.';
+  it.concurrent.each([
+    ['the lift saved and the queue send uncertain', english, 'queue',
+      `Lift log (Bench press): ${savedLift} ${recoveryCopy.replyNotWritten.en} Queue message (events): ${recoveryCopy.unsure.en}`],
+    ['the queue send done and the lift uncertain', english, 'lift',
+      `Queue message (events): ${recoveryCopy.done.en} ${recoveryCopy.replyNotWritten.en} Lift log (Bench press): ${recoveryCopy.unsure.en}`],
+    ['both writes done', english, undefined,
+      `Lift log (Bench press): ${savedLift} Queue message (events): ${recoveryCopy.done.en} ${recoveryCopy.replyNotWritten.en}`],
+    ['the queue send done and the lift uncertain, asked in Danish', danish, 'lift',
+      `Kø-besked (events): ${recoveryCopy.done.da} ${recoveryCopy.replyNotWritten.da} Registrering af løft (Bench press): ${recoveryCopy.unsure.da}`],
+  ] as const)('S27 missing model reply after two writes, %s: Chat, Voice, Live and History name each outcome', async (_case, asked, uncertain, words) => {
+    const effects = new Map<object, string[]>();
+    const modules: WorldOptions['modules'] = store => {
+      const made: string[] = [];
+      effects.set(store, made);
+      const lifts = {
+        create: async (value: Record<string, unknown>) => {
+          made.push('lift');
+          if (uncertain === 'lift') throw new ToolFailure('The lift store did not answer.', { outcomeUnknown: true });
+          return { entry: { ...value, id: '00000000-0000-4000-8000-0000000000b1', deletedAt: null, vault: 'synced' }, replayed: false };
+        },
+      };
+      const queue = { getQueueClient: () => ({ sendMessage: async () => {
+        made.push('queue');
+        if (uncertain === 'queue') throw new Error('no answer');
+        return { messageId: 'message-1' };
+      } }) };
+      return [
+        { id: 'gym', tools: gymTools({ lifts: () => lifts, workouts: () => lifts } as never), registerRoutes: async () => {} },
+        { id: 'storage-queue', tools: createStorageQueueTools(queue as never), registerRoutes: async () => {} },
+      ];
+    };
+    const voiceOutputs: Array<Record<string, unknown>> = [];
+    const liveOutputs: Array<Record<string, unknown>> = [];
+    const { chat, voice, live, chatWorld, voiceWorld, liveWorld } = await runBoth({
+      title: `S27 ${_case}`,
+      world: { modules },
+      async chat(world) { return [await world.chat.turn(asked)]; },
+      async voice(world, call) {
+        call.say(asked);
+        await voiceTurn(world, call, 1);
+        await call.settle();
+        voiceOutputs.push(...call.outputs());
+      },
+      async live(world, call) {
+        call.say(asked);
+        await liveTurn(world, call, 1);
+        liveOutputs.push(...call.outputs().map(entry => entry.output));
+      },
+      script: [{ steps: [
+        find('gym lifts'), call('gym_lifts', { operation: 'create', values: { exerciseName: 'Bench press', weightKg: 80, reps: 5 } }),
+        find('send a storage queue message'), call('azure_storage_queue_send', { queue: 'events', message: 'status' }),
+      ] }],
     });
-    for (const observation of [chat, voice, live!]) {
-      const words = observation.turns[0]!.reply ?? observation.turns[0]!.failure ?? '';
-      expect(words).toContain('Saved lift: Bench press, 80 kg, 5 reps, 1 set.');
-      expect(words).not.toContain(recoveryCopy.unsure.en);
+    for (const observation of [chat, voice, live!]) expect(observation.turns[0]!.reply ?? observation.turns[0]!.failure).toBe(words);
+    // The provider turn failed in every case. Only verified changes are marked done, and nothing is open to a repeat.
+    const settled = uncertain ? { uncertainEffect: true, doNotRetry: true } : { changeConfirmed: true, doNotRetry: true };
+    for (const outputs of [voiceOutputs, liveOutputs]) {
+      expect(outputs).toEqual([{ ok: false, outcome: 'failed', answer: words, ...settled }]);
     }
     for (const world of [chatWorld, voiceWorld, liveWorld!]) {
-      expect(executed(world)).toEqual(['gym_lifts:ok']);
-      expect(world.daily.gym.calls).toEqual(['create']);
+      expect(effects.get(world.store)).toEqual(['lift', 'queue']);
+      await until(() => world.store.messages.some(message => message.role === 'jarvis' && message.text === words), 'the named outcomes in History');
+      expect(world.store.messages.filter(message => message.role === 'jarvis').map(message => message.text)).toEqual([words]);
+      expect(executed(world)).toEqual([`gym_lifts:${uncertain === 'lift' ? 'error' : 'ok'}`, `azure_storage_queue_send:${uncertain === 'queue' ? 'error' : 'ok'}`]);
     }
-    expectParity(rows);
-    expectParity(liveRows!, ['voice', 'live']);
-  });
+  }, 120_000);
 });

@@ -849,8 +849,10 @@ function recordedRecovery(turn: ResponseTurn, language: Language, completedBooki
   const readsOnly = ledgerShowsReadsOnly(turn.grant);
   const unverified = actionUnverified(turn, readsOnly);
   const effects = effectsPossible(turn, readsOnly);
-  // A failed or incomplete call that left no receipt is still told.
-  const receipts = [...turn.grant.receipts, ...turn.grant.unreceipted.filter(call => call.failed || call.gap)];
+  // A failed or incomplete call that left no receipt is still told, and so is a write still running, which has none yet.
+  const receipts = [...turn.grant.receipts, ...turn.grant.unreceipted.filter(call => call.failed || call.gap),
+    ...turn.grant.actionRuns.filter(run => run.state === 'running' && run.label)
+      .map(run => ({ confirmation: '', action: true, failed: true, unresolved: {}, label: run.label! }))];
   const recovery = recoveryWords({ receipts, language, unverified, effects, completedBooking });
   return { unverified, effects, recovery };
 }

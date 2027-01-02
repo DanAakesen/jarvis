@@ -351,7 +351,8 @@ const earlierStatus = (slot: CallSlot): EarlierStatus => {
   const result = slot.result;
   // Settled with no result is work that went with its ended response.
   if (!result || result.interrupted === true || result.outcome === 'cancelled' || result.outcome === 'superseded') return 'stopped';
-  return result.ok === true ? 'completed' : 'failed';
+  // A failed turn whose changes were all verified has done what was asked, so a repeat of its words is not run again.
+  return result.ok === true || result.changeConfirmed === true ? 'completed' : 'failed';
 };
 
 /** The answer to a call whose words the calls in `took` were given. */

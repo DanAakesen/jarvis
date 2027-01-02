@@ -41,6 +41,7 @@ import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
 import { bindPhoneTurn, phoneTurn, releasePhoneTurn } from './phone-origin.js';
 import { createConversationStore } from '../database/conversation-store.js';
 import type sql from 'mssql';
+import { observedWriteOutcome } from '../pi/mcp.js';
 import { ToolFailure } from './tool-registry.js';
 
 const config = loadConfig({ STATIC_WEB_APP_ORIGIN: 'https://fixture.azurestaticapps.net' });
@@ -2455,6 +2456,11 @@ describe('server-derived nativeResults (#2588)', () => {
         new AbortController().signal,
       );
       expect(overwriteAttempt).toMatchObject({ applied: true, reusedViewId: `google-${turnId}` });
+      // Nothing was sent, so it is neither a change nor an unconfirmed one.
+      const suppressed = observedWriteOutcome(workspaceCommandTool, 'unclassified', 'ok',
+        { commandId: '2ed79a11-b638-5283-84d6-a362ee8fc512', operation: 'update' }, overwriteAttempt, false);
+      expect(suppressed).toMatchObject({ changed: false });
+      expect(suppressed).not.toHaveProperty('outcomeUnknown');
       const dupTableAttempt = await workspaceCommandTool.execute(
         {
           commandId: '2ed79a11-b638-5283-84d6-a362ee8fc513',

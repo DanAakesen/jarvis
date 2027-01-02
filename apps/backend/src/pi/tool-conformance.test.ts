@@ -18,6 +18,7 @@ import { descriptionViolations, harnessManagedNames, nameViolations, schemaViola
 import type { ConformanceTurn } from './conformance/mcp-client.testkit.js';
 import { executeCase, exerciseTool, openTurn, testTimeoutMs, turnKindFor, type CallableStatus } from './conformance/callable.testkit.js';
 import { recoveryWords, unresolvedReceipt } from './tool-telling.js';
+import { actionLabel } from './action-labels.js';
 import type { ConformanceGroup } from './conformance/types.testkit.js';
 import { largestSchemas, renderReport, renderTextTable, summarize, type ToolRow } from './conformance/report.testkit.js';
 
@@ -112,6 +113,17 @@ describe('composition', () => {
     const groupsDir = resolve(import.meta.dirname, 'conformance/groups');
     const kit = readdirSync(groupsDir).filter((file) => file.startsWith('pi')).map((file) => readFileSync(resolve(groupsDir, file), 'utf8')).join('\n');
     expect(factories.filter((factory) => !kit.includes(factory)), 'tool factories the pi conformance group does not compose').toEqual([]);
+  });
+
+  it('names every write a chat tool can make, so one outcome is never told as another', () => {
+    const unnamed = tools.filter(tool => isCurrentAssistantTool(tool.name) && tool.presentationOnly !== true).flatMap((tool) => {
+      const { defaultEffect, operation } = tool.execution ?? {};
+      const operations = Object.entries(operation?.effects ?? {}).flatMap(([key, effect]) =>
+        effect === 'action' && key !== '*' ? [{ [operation!.field]: key }] : []);
+      const writes = defaultEffect === 'action' ? [{}, ...operations] : operations;
+      return writes.filter(args => !actionLabel(tool.name, args)).map(args => `${tool.name} ${JSON.stringify(args)}`);
+    });
+    expect(unnamed).toEqual([]);
   });
 
   it('keeps every tool of every module in the registry, each with exactly one visibility (at least 130 reach chat and voice)', () => {

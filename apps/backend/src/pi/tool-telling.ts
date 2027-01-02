@@ -4,6 +4,7 @@ import { isRecord, receiptName } from '../core/tool-receipt.js';
 import { withoutRouteNotes } from '../core/native-results.js';
 import { isStockConfirmation } from '../core/tool-calls.js';
 import type { PiTurnGrant } from './turns.js';
+import type { ActionLabel } from './action-labels.js';
 
 type Language = 'da' | 'en';
 type Receipt = PiTurnGrant['receipts'][number];
@@ -106,16 +107,26 @@ export function toldBy(facts: CallFacts): Pick<Receipt,
 }
 
 /** The receipt of a call that may have changed something and left no answer at all, such as a route that gave up. */
-export function unresolvedReceipt(confirmation: string, intent?: string): Receipt {
-  return { confirmation, action: true, failed: true, unresolved: intent === undefined ? {} : { intent } };
+export function unresolvedReceipt(confirmation: string, intent?: string, label?: ActionLabel): Receipt {
+  return { confirmation, action: true, failed: true, unresolved: intent === undefined ? {} : { intent }, ...(label ? { label } : {}) };
 }
 
-/** `I tried to <intent>` is English only, so any other language says the fixed line. */
-function unresolvedSentence(receipt: Receipt, language: Language): string {
+/** A write of this turn, including a screen command whose effect the tool does not class as an action. */
+const isWrite = (receipt: Receipt): boolean => receipt.action || receipt.label !== undefined;
+
+/** `I tried to <intent>` is English only. It names one action by itself; anything else needs the action's name. */
+function unresolvedSentence(receipt: Receipt, language: Language, name: string | undefined, several: boolean): string {
   if (receipt.partialChange || receipt.bookingFailure) return language === 'da' ? 'Tjek kalenderen, før du prøver igen.' : 'Check the calendar before retrying.';
   const intent = receipt.unresolved?.intent?.trim();
-  return language === 'en' && intent ? `I tried to ${intent}, but I couldn't confirm it went through.` : recoveryCopy.unsure[language];
+  if (language === 'en' && intent && !(name && several)) return `I tried to ${intent}, but I couldn't confirm it went through.`;
+  return name ? `${name}: ${recoveryCopy.unsure[language]}` : recoveryCopy.unsure[language];
 }
+
+/** What a failed read, or a step no receipt names, is called beside named actions, so its sentence is not taken for theirs. */
+const unnamed = {
+  lookup: { en: 'Lookup', da: 'Opslag' },
+  other: { en: 'Other steps', da: 'Øvrige trin' },
+} as const;
 
 export interface RecoveryEvidence {
   readonly receipts: PiTurnGrant['receipts'];
@@ -169,18 +180,38 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const receipts = evidence.receipts.filter((receipt, index, all) => !receipt.superseded &&
     (!receipt.bookingReplay || !receipt.bookingTargets || !all.slice(0, index).some(earlier =>
       (earlier.partialChange || earlier.bookingFailure) && earlier.bookingTargets === receipt.bookingTargets && (!receipt.unresolved || earlier.unresolved))));
-  const confirmed = (receipt: Receipt) => receipt.action && receipt.changed === true && !receipt.presentationOnly && !receipt.failed && !receipt.unresolved;
+  const confirmed = (receipt: Receipt) => isWrite(receipt) && receipt.changed === true && !receipt.presentationOnly && !receipt.failed && !receipt.unresolved;
   const hasChange = (receipt: Receipt) => confirmed(receipt) || (receipt.action && !!receipt.partialChange);
   const changeAfter = receipts.map((_, at) => receipts.slice(at + 1).filter(hasChange));
   // Only a module known on both sides proves a later change did not touch what the read described.
   const mayBeSuperseded = (receipt: Receipt, at: number) =>
     changeAfter[at]!.some(change => receipt.area === undefined || change.area === undefined || change.area === receipt.area);
+  // A write is named, so one outcome is never read as another's. A booking already lists what happened to each event.
+  const nameable = receipts.filter(receipt => receipt.label && !receipt.partialChange && !receipt.bookingFailure &&
+    (receipt.answer || receipt.unresolved || receipt.failed));
+  const several = receipts.filter(receipt => isWrite(receipt) && (receipt.answer || receipt.unresolved || receipt.failed)).length > 1;
+  const nameOf = (receipt: Receipt): string | undefined => {
+    if (!nameable.includes(receipt)) return undefined;
+    const name = receipt.label![language];
+    // Two writes with one name are numbered in the order their receipts were recorded.
+    const same = nameable.filter(other => other.label![language] === name);
+    return same.length > 1 ? `${name} ${same.indexOf(receipt) + 1}` : name;
+  };
+  const done: readonly string[] = [recoveryCopy.done.en, recoveryCopy.done.da];
+  const answerOf = (receipt: Receipt): string | undefined => {
+    const name = receipt.answer === undefined ? undefined : nameOf(receipt);
+    // A specific sentence stands alone for a single write; a bare "Done." never does.
+    return name && (several || done.includes(receipt.answer!)) ? `${name}: ${receipt.answer}` : receipt.answer;
+  };
+  // Beside named writes, a failure or doubt with no name of its own must not be read as theirs.
+  const besides = (receipt: Receipt): string | undefined =>
+    nameable.length ? (isWrite(receipt) ? unnamed.other : unnamed.lookup)[language] : undefined;
   // A read whose result is on Dan's screen is not repeated in words; an action is always told.
   const named = new Set(receipts.flatMap(receipt => receipt.visual && !receipt.gap ? receipt.shows ?? [] : []));
-  const entries = receipts.map((receipt, at) => ({ receipt, earlier: !receipt.action && mayBeSuperseded(receipt, at) }))
-    .filter(({ receipt }) => receipt.action || !(receipt.visual || receipt.partialVisual || (receipt.ref && named.has(receipt.ref))));
+  const entries = receipts.map((receipt, at) => ({ receipt, earlier: !isWrite(receipt) && mayBeSuperseded(receipt, at) }))
+    .filter(({ receipt }) => isWrite(receipt) || !(receipt.visual || receipt.partialVisual || (receipt.ref && named.has(receipt.ref))));
   const group = ({ receipt, earlier }: { receipt: Receipt; earlier: boolean }) =>
-    hasChange(receipt) ? 0 : receipt.action ? 1 : earlier ? 3 : 2;
+    hasChange(receipt) ? 0 : isWrite(receipt) ? 1 : earlier ? 3 : 2;
   const ordered = [0, 1, 2, 3].flatMap(rank => entries.filter(entry => group(entry) === rank));
   const tellings = (words: (receipt: Receipt) => string | undefined): (Telling & { earlier: boolean })[] =>
     ordered.reduce<(Telling & { earlier: boolean })[]>((all, { receipt, earlier }) => {
@@ -191,18 +222,19 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
       if (seen) return all.map(item => (item === seen ? { ...item, earlier: item.earlier && earlier } : item));
       return [...all, { text, link: receipt.link, earlier }];
     }, []);
-  const answers = tellings(receipt => receipt.answer);
+  const answers = tellings(answerOf);
   // A list of matches is only search evidence, so it is told beside a write, but never beside the answer of a read it could stand in for.
-  const readAnswered = entries.some(({ receipt }) => !receipt.action && !receipt.partialReadout && receipt.answer?.trim());
-  const told = readAnswered ? answers : tellings(receipt => receipt.answer ?? receipt.partial);
+  const readAnswered = entries.some(({ receipt }) => !isWrite(receipt) && !receipt.partialReadout && receipt.answer?.trim());
+  const told = readAnswered ? answers : tellings(receipt => answerOf(receipt) ?? receipt.partial);
   const firstEarlier = told.findIndex(item => item.earlier);
   const lines = firstEarlier < 0 ? told : [...told.slice(0, firstEarlier), { text: recoveryCopy.earlier[language], earlier: false }, ...told.slice(firstEarlier)];
 
-  const unresolved = unique(receipts.filter(receipt => receipt.unresolved).map(receipt => unresolvedSentence(receipt, language)));
+  const unresolved = unique(receipts.filter(receipt => receipt.unresolved).map(receipt => unresolvedSentence(receipt, language,
+    nameOf(receipt) ?? (language === 'en' && receipt.unresolved!.intent ? undefined : besides(receipt)), several)));
   const failed = receipts.some(receipt => receipt.failed && !receipt.unresolved);
   const succeeded = receipts.filter(receipt => !receipt.failed);
   // A write's receipt is never the whole answer: the model's closing words could add what the receipt does not say.
-  const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!receipt.action && !receipt.partialReadout && receipt.answer !== undefined));
+  const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!isWrite(receipt) && !receipt.partialReadout && receipt.answer !== undefined));
   // A read that finished and left nothing to tell is a reply that was not written, never the sentence for a failed lookup.
   const readSucceeded = succeeded.some(receipt => !receipt.action);
   const uncertain = unresolved.length > 0 || evidence.unverified;
@@ -214,18 +246,26 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   } else if (receipts.some(receipt => receipt.action && receipt.bookingFailure && receipt.answer)) {
     retainedResult = uncertain ? 'unverified_booking' : 'failed_booking';
   } else if (!uncertain && !failed && !evidence.effects && receipts.some(receipt => receipt.partialReadout) &&
-    receipts.every(receipt => !receipt.action && !receipt.visual && receipt.answer?.trim())) {
+    receipts.every(receipt => !isWrite(receipt) && !receipt.visual && receipt.answer?.trim())) {
     retainedResult = 'partial_readout';
   }
+  // A screen command is not classed as an action, and its failure still leaves the request incomplete.
+  if (retainedResult === 'confirmed_change' && receipts.some(receipt => isWrite(receipt) && receipt.failed)) retainedResult = 'partial_change';
   const rest: string[] = [];
   // Beside a visual that was to need no words, what it or its source left out is said.
   if (receipts.some(receipt => receipt.visual || receipt.partialVisual)) {
     rest.push(...receipts.flatMap(receipt => receipt.gap && !told.some(item => item.text.includes(receipt.gap!)) ? [receipt.gap] : []));
   }
   if (!evidence.completedBooking && !complete && (told.length > 0 || (readSucceeded && !uncertain))) rest.push(recoveryCopy.replyNotWritten[language]);
-  if (receipts.some(receipt => receipt.failed && !receipt.unresolved && !receipt.partialChange && !receipt.bookingFailure)) rest.push(recoveryCopy.generic[language]);
+  for (const receipt of receipts) {
+    if (!receipt.failed || receipt.unresolved || receipt.partialChange || receipt.bookingFailure) continue;
+    const name = nameOf(receipt) ?? besides(receipt);
+    rest.push(name ? `${name}: ${recoveryCopy.generic[language]}` : recoveryCopy.generic[language]);
+  }
   rest.push(...unresolved);
-  if (unresolved.length === 0 && evidence.unverified) rest.push(recoveryCopy.unsure[language]);
+  if (unresolved.length === 0 && evidence.unverified) {
+    rest.push(nameable.length ? `${unnamed.other[language]}: ${recoveryCopy.unsure[language]}` : recoveryCopy.unsure[language]);
+  }
   if (told.length === 0 && rest.length === 0) rest.push(evidence.effects ? recoveryCopy.unsure[language] : recoveryCopy.generic[language]);
   return {
     words: unique([...lines.map(item => item.link ? `${item.text} ${item.link}` : item.text), ...rest]).join(' '),

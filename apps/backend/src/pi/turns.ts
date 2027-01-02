@@ -8,6 +8,7 @@ import type { OutreachHoldReason, OutreachRefusalCode } from '../proactive/event
 import type { ToolExecutionMetadata } from '../core/tool-registry.js';
 import type { PiActionCertainty } from '../database/pi-action-receipts.js';
 import type { PaidLookup } from '../core/paid-lookup.js';
+import type { ActionLabel } from './action-labels.js';
 
 /**
  * Per-turn authority for the PI agent.
@@ -162,6 +163,8 @@ export interface PiActionRun {
    * replay is answered with it and the effect is not run a second time. A failed run is never replayed and does not count as having executed.
    */
   state: 'running' | 'ok' | 'unknown' | 'failed';
+  /** Names the call while it is still running and has no receipt. */
+  readonly label?: ActionLabel;
 }
 
 /**
@@ -249,6 +252,8 @@ export interface PiTurnGrant {
     readonly bookingReplay?: true;
     /** The door saw a positive sign that this action changed something. An `answer` alone is not that proof. */
     readonly changed?: boolean;
+    /** What this write is called in a reply the model could not finish (`pi/action-labels.ts`). Reads have none. */
+    readonly label?: ActionLabel;
     /** The module the tool belongs to, so a read can be told apart from a change in another module. Absent when the tool has none. */
     readonly area?: string;
   }[];

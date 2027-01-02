@@ -1707,6 +1707,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
     expect(grant.receipts).toEqual([{
       confirmation: 'GitHub reported success for the "issue write" request.', action: true,
       answer: 'GitHub reported success for the "issue write" request.', changed: true,
+      label: { en: 'GitHub "issue write"', da: 'GitHub "issue write"' },
     }]);
 
     await tool('call_tool', call(grant.turn, 'gh_issue_write', { step: 2 }));
@@ -2553,7 +2554,7 @@ describe('PI MCP door: replayed requests, repeated actions and the call ledger',
       recoveryCopy.earlier.en,
       'I found 2 widgets. Blue widget. Red.',
       recoveryCopy.replyNotWritten.en,
-      recoveryCopy.generic.en,
+      `Lookup: ${recoveryCopy.generic.en}`,
     ].join(' '));
     expect(mixed).toMatchObject({ told: true, answered: false, readSucceeded: true });
     expect(grant.receipts.filter(receipt => receipt.action)).toHaveLength(1);

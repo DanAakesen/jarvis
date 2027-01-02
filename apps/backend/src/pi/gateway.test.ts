@@ -1825,6 +1825,22 @@ describe('PI gateway', () => {
       expect(responsesOf(calls)).toHaveLength(1);
     });
 
+    it('names a write still running at the end, beside the one that was confirmed', async () => {
+      const { run, registry } = setup([
+        call => {
+          const grant = registry.resolve(turnOf(call))!;
+          grant.requests.count += 1;
+          grant.actionRuns.push({ asked: 'queue', identity: undefined, state: 'running', answer: new Promise(() => {}),
+            label: { en: 'Queue message (events)', da: 'Kø-besked (events)' } });
+          grant.receipts.push({ confirmation: 'x', action: true, changed: true, answer: recoveryCopy.done.en,
+            label: { en: 'Lift log', da: 'Registrering af løft' } });
+          return sse(created, failedFrame('rate_limit_exceeded'));
+        },
+      ]);
+      const words = `Lift log: ${recoveryCopy.done.en} ${recoveryCopy.replyNotWritten.en} Queue message (events): ${recoveryCopy.unsure.en}`;
+      await expect(run('hi')).rejects.toMatchObject({ userMessage: words, spokenMessage: words, retainedResult: 'mixed_change' });
+    });
+
     it.each([false, true])('retains uncertainty for an unverified write (another write confirmed: %s)', async confirmed => {
       const { run, calls, registry } = setup([
         call => {

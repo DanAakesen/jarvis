@@ -798,12 +798,16 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         : chromeKept ? [result.reply, account].filter(Boolean).join('\n\n') : account;
       // PI can complete successfully even when some or all appointments remain unconfirmed.
       const outcome = recovered ? 'ok' : result.itemizedBooking && result.outcome === 'ok' ? 'failed' : result.outcome;
+      // The model failed after every change was verified. Its failure stands, and the changes must not be made again.
+      const changeConfirmed = outcome !== 'ok' && result.retainedResult === 'confirmed_change' && !pcTurn.unconfirmed &&
+        draftCommitOutcome !== 'uncertain';
       const settlement = output({
         ok: outcome === 'ok',
         outcome,
         ...(result.visualShown ? { visual: 'shown' } : { answer }),
         ...(launchProblem ? { appLaunchProblem: launchProblem } : {}),
         ...(draftCommitOutcome ? { draftCommitOutcome } : {}),
+        ...(changeConfirmed ? { changeConfirmed: true, doNotRetry: true } : {}),
         ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
           ? { uncertainEffect: true, doNotRetry: true }
           : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
