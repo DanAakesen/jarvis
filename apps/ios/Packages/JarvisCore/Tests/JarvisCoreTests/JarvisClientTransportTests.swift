@@ -2009,6 +2009,151 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertEqual(session.occurrence, review.mine)
     }
 
+    /// #3036: the calendar trims a title, and a save can go out while the owner is between two words.
+    @MainActor
+    func testATitleTrimmedByItsOwnSaveIsNotAConflict() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        let id = "series1_20270107T033000Z"
+        func event(_ title: String, _ tag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": [
+                "id": id, "recurringEventId": "series1", "etag": tag, "subject": title, "workMirror": true,
+                "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        func open(_ transport: FakeHTTPTransport) async throws -> JarvisCalendarEditSession {
+            let session = JarvisCalendarEditSession(
+                draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                    id: id, title: "Alpha Bravo Charlie", start: start, end: start.addingTimeInterval(12_600),
+                    recurringEventId: "series1", etag: "\"1\""
+                )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+                calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil, drafts: store,
+                onSaved: {}, onDeleted: { _ in }
+            )
+            await session.load()
+            session.cancelPending()
+            return session
+        }
+        func sent(_ request: HTTPRequest) throws -> [String: Any] {
+            try XCTUnwrap(try JSONSerialization.jsonObject(with: try XCTUnwrap(request.body)) as? [String: Any])
+        }
+
+        // A pause after a space: the field keeps the space and nothing is left to send.
+        let paused = FakeHTTPTransport([
+            .response(event("Alpha Bravo Charlie", "\"1\"")), .response(HTTPResponse(statusCode: 204)),
+            .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let first = try await open(paused)
+        first.update { $0.title = "Alpha Bravo " }
+        let pausedSave = await first.save()
+        XCTAssertTrue(pausedSave)
+        XCTAssertNil(first.conflict)
+        XCTAssertEqual(first.active.title, "Alpha Bravo ")
+        XCTAssertFalse(first.hasUnsavedChanges)
+        XCTAssertFalse(first.draftStored)
+        let pausedDone = await first.finish(confirmed: true)
+        XCTAssertTrue(pausedDone)
+        let pausedRequests = await paused.recordedRequests()
+        XCTAssertEqual(pausedRequests.map(\.method), [.get, .patch, .get])
+
+        // Typing goes on while that save is out: no conflict, and the rest survives a reopen.
+        let typing = FakeHTTPTransport([.response(event("Alpha Bravo Charlie", "\"1\""))])
+        let second = try await open(typing)
+        second.update { $0.title = "Alpha Bravo " }
+        await typing.append([
+            .duringRead { @MainActor in
+                second.update { $0.title = "Alpha Bravo Delta" }
+                return HTTPResponse(statusCode: 204)
+            },
+            .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let typingSave = await second.save()
+        second.cancelPending()
+        XCTAssertTrue(typingSave)
+        XCTAssertNil(second.conflict)
+        XCTAssertEqual(second.active.title, "Alpha Bravo Delta")
+
+        let reopened = FakeHTTPTransport([
+            .response(event("Alpha Bravo", "\"2\"")), .response(HTTPResponse(statusCode: 204)),
+            .response(event("Alpha Bravo Delta", "\"3\"")),
+        ])
+        let third = try await open(reopened)
+        XCTAssertNil(third.conflict)
+        let done = await third.finish(confirmed: true)
+        XCTAssertTrue(done)
+        XCTAssertTrue(store.all(.event).isEmpty)
+        let patches = await reopened.recordedRequests().filter { $0.method == .patch }
+        XCTAssertEqual(patches.count, 1)
+        let patch = try XCTUnwrap(patches.first)
+        XCTAssertEqual(patch.url.lastPathComponent, id)
+        XCTAssertEqual(patch.headers["If-Match"], "\"2\"")
+        let body = try sent(patch)
+        XCTAssertEqual(body["subject"] as? String, "Alpha Bravo Delta")
+        XCTAssertEqual(body["start"] as? String, "2027-01-07T03:30:00Z")
+        XCTAssertEqual(body["end"] as? String, "2027-01-07T07:00:00Z")
+        XCTAssertEqual(body["allDay"] as? Bool, false)
+        XCTAssertNil(body["scope"])
+        XCTAssertNil(body["recurrence"])
+
+        // The answer to the send was lost: the retry finds its own trimmed title, not another device's change.
+        let lost = FakeHTTPTransport([
+            .response(event("Alpha Bravo Charlie", "\"1\"")), .failure(.network),
+            .response(HTTPResponse(statusCode: 409)), .response(event("Alpha Bravo", "\"2\"")),
+        ])
+        let fourth = try await open(lost)
+        fourth.update { $0.title = "Alpha Bravo " }
+        let unanswered = await fourth.save()
+        XCTAssertFalse(unanswered)
+        let retried = await fourth.save()
+        XCTAssertTrue(retried)
+        XCTAssertNil(fourth.conflict)
+    }
+
+    @MainActor
+    func testARealTitleChangeDuringASaveWaitsForTheOwnersChoice() async throws {
+        func event(_ title: String, _ tag: String) -> HTTPResponse {
+            jsonResponse(status: 200, body: ["timeZone": "UTC", "event": [
+                "id": "e1", "etag": tag, "subject": title,
+                "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+            ] as [String: Any]])
+        }
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        let transport = FakeHTTPTransport([.response(event("Alpha", "\"1\""))])
+        let session = JarvisCalendarEditSession(
+            draft: CalendarEventDraft(JarvisTodayCalendarEntry(
+                id: "e1", title: "Alpha", start: start, end: start.addingTimeInterval(12_600), etag: "\"1\""
+            )), source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+            calendar: Calendar(identifier: .gregorian), readOnly: false, calendarName: nil,
+            onSaved: {}, onDeleted: { _ in }
+        )
+        await session.load()
+        session.update { $0.title = "Bravo " }
+        await transport.append([
+            .duringRead { @MainActor in
+                session.update { $0.title = "Bravo Delta" }
+                return HTTPResponse(statusCode: 204)
+            },
+            .response(event("Elsewhere", "\"2\"")),
+        ])
+        let saved = await session.save()
+        XCTAssertFalse(saved)
+        XCTAssertEqual(session.conflict?.title, "Elsewhere")
+
+        let blocked = await session.finish(confirmed: true)
+        XCTAssertFalse(blocked)
+        let waiting = await transport.recordedRequests()
+        XCTAssertEqual(waiting.map(\.method), [.get, .patch, .get])
+
+        session.keepMyChanges()
+        await transport.append([.response(HTTPResponse(statusCode: 204)), .response(event("Bravo Delta", "\"3\""))])
+        let done = await session.finish(confirmed: true)
+        XCTAssertTrue(done)
+        let last = await transport.recordedRequests().last { $0.method == .patch }
+        XCTAssertEqual(last?.headers["If-Match"], "\"2\"")
+    }
+
     func testAMoveFromAStalePlaceIsRefusedAndUndoRestoresTheExactTimes() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))

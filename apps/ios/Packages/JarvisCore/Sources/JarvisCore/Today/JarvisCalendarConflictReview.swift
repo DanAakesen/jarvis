@@ -16,7 +16,7 @@ public struct JarvisCalendarConflictReview: Equatable, Sendable {
     /// Only what the choice decides. A field just the calendar changed is taken from it either way.
     public var differences: [Field] {
         var fields: [Field] = []
-        if mine.title != latest.title { fields.append(.title) }
+        if mine.storedTitle != latest.storedTitle { fields.append(.title) }
         if mine.allDay != latest.allDay || mine.start != latest.start || mine.end != latest.end { fields.append(.when) }
         if let myRepeat, let latestRepeat, !myRepeat.repeatsLike(latestRepeat) { fields.append(.repeats) }
         if mine.location != latest.location { fields.append(.place) }

@@ -407,7 +407,14 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
 
     private var hasChanges: Bool {
         if isNew { return true }
-        return active != baseline || (showsRepeat && repeatRule.wasEdited)
+        return differsFromBaseline || (showsRepeat && repeatRule.wasEdited)
+    }
+
+    /// Spaces around the title are no change: the calendar trims them, so sending them again would never settle.
+    private var differsFromBaseline: Bool {
+        var edited = active
+        if let baseline, edited.storedTitle == baseline.storedTitle { edited.title = baseline.title }
+        return edited != baseline
     }
 
     /// Something typed or chosen has not been sent yet.
@@ -771,13 +778,13 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
             await adopt(sent: committed, scope: savedScope, rule: sentRule, usesRule: usesRule, source: source)
             await onSaved()
             if conflict != nil { return false }
-            if active != baseline { touch() }
+            if differsFromBaseline { touch() }
             return true
         } catch JarvisCalendarSourceError.conflict {
             if await resolveConflict(sent: draft, scope: savedScope, ruleEdited: usesRule && sentRule.wasEdited,
                                      source: source) {
                 await onSaved()
-                if active != baseline { touch() }
+                if differsFromBaseline { touch() }
                 return true
             }
         } catch JarvisCalendarSourceError.notFound {
@@ -882,7 +889,9 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         var fresh = latest
         if fresh.calendarId == nil { fresh.calendarId = sent.calendarId }
         if fresh.recurringEventId == nil { fresh.recurringEventId = sent.recurringEventId }
-        let merged = Self.overlay(active, changesSince: sent, onto: fresh)
+        var merged = Self.overlay(active, changesSince: sent, onto: fresh)
+        // Keep the text as typed when the calendar stores the same: a trailing space must survive its own save.
+        if merged.storedTitle == active.storedTitle { merged.title = active.title }
         // When the two devices changed the same field, applying the changes in the opposite order
         // gives a different result. Keep the local draft and use the existing conflict sheet.
         let remoteLast = Self.overlay(fresh, changesSince: sent, onto: active)
@@ -985,7 +994,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     private static func overlay(_ mine: CalendarEventDraft, changesSince base: CalendarEventDraft,
                                 onto latest: CalendarEventDraft) -> CalendarEventDraft {
         var merged = latest
-        if mine.title != base.title { merged.title = mine.title }
+        if mine.storedTitle != base.storedTitle { merged.title = mine.title }
         if mine.location != base.location { merged.location = mine.location }
         if mine.description != base.description { merged.description = mine.description }
         if mine.start != base.start || mine.end != base.end || mine.allDay != base.allDay {
