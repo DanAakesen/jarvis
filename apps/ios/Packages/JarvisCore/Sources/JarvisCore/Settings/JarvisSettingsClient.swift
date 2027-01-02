@@ -886,17 +886,21 @@ public struct JarvisSettingsClient: Sendable {
         try await send(.get, path: ["me"], idempotent: true)
     }
 
-    public func signOut() async throws {
+    /// False when a newer sign-in replaced the one signed out while it was asking: the phone stays signed in.
+    @discardableResult
+    public func signOut() async throws -> Bool {
         do {
-            try await client.revokeCurrentSession()
+            return try await client.revokeCurrentSession()
         } catch {
             throw Self.map(error)
         }
     }
 
-    public func signOutAllDevices() async throws {
+    /// False as for `signOut()`.
+    @discardableResult
+    public func signOutAllDevices() async throws -> Bool {
         do {
-            _ = try await client.revokeAllSessions()
+            return try await !client.revokeAllSessions().keptNewerSignIn
         } catch {
             throw Self.map(error)
         }

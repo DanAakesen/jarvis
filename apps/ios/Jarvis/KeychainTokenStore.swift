@@ -110,6 +110,11 @@ public struct KeychainTokenStore: TokenStore {
         }
     }
 
+    /// Read in place, so a caller can name the sign-in it is leaving before anything else runs.
+    func storedToken() throws -> String? {
+        try Self.changes.withLock { try storedSession(includingOwner: false)?.token }
+    }
+
     /// False once no usable sign-in is stored. A store that cannot be read is taken to still hold one.
     func holdsSession() -> Bool {
         Self.changes.withLock {

@@ -192,6 +192,8 @@ private final class JarvisGateModel: ObservableObject {
     private let client: JarvisClient?
     private let overlay = JarvisGateOverlay()
     private var isSigningOut = false
+    /// Raised by an expiry or a sign-out: an unlock asked for before it changes nothing.
+    private var sessionEndings = 0
 
     private static var isNavigationFixture: Bool {
 #if DEBUG && targetEnvironment(simulator)
@@ -703,6 +705,9 @@ private final class JarvisGateModel: ObservableObject {
     func signOut() async {
         guard !Self.isNavigationFixture, !isSigningOut else { return }
         isSigningOut = true
+        sessionEndings += 1
+        // The sign-in being left, named before anything is awaited: only that one is removed below.
+        let leaving = Result { try tokenStore?.storedToken() }
         pageDrafts.clear()
         openedNotification = nil
         openedLink = nil
@@ -731,7 +736,7 @@ private final class JarvisGateModel: ObservableObject {
         }
         await JarvisApprovalNotificationCoordinator.shared.unregisterDeviceToken()
         do {
-            try await tokenStore?.delete()
+            if let token = try leaving.get() { _ = try await tokenStore?.delete(matching: token) }
             try provider?.signOut()
             JarvisNativeAppearance.shared.resetSession()
             JarvisSharedChatDraft.clearAccount()
@@ -755,6 +760,8 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     func sessionRevoked() {
+        // The revoked sign-in is already gone from the store, so one held or being made is its replacement.
+        guard presentation != .signIn(.signingIn), tokenStore?.holdsSession() != true else { return }
         responses.reset()
         pageDrafts.clear()
         chatTurnRecovery.invalidate()
@@ -805,6 +812,7 @@ private final class JarvisGateModel: ObservableObject {
             isLocked: true
         )
         if decision == .signIn {
+            sessionEndings += 1
             JarvisComposition.setAccountAccessSuspended(true)
             chatTurnRecovery.invalidate()
             VoiceScreenModel.shared.invalidateTypedHandoff()
@@ -814,7 +822,9 @@ private final class JarvisGateModel: ObservableObject {
     }
 
     private func authenticate(usingPasscode: Bool = false) async {
-        guard case .lock = presentation else { return }
+        guard case .lock = presentation, presentation != .lock(.signedOut) else { return }
+        // Face ID answers for the session it was asked under: one that ends meanwhile stays ended.
+        let asked = sessionEndings
         cover.authenticationStarted()
 
         let context = LAContext()
@@ -845,10 +855,17 @@ private final class JarvisGateModel: ObservableObject {
                     }
                 }
             }
+            guard asked == sessionEndings else { return }
             await decideFirstRun()
+            guard asked == sessionEndings else { return }
             if cover.unlockFinished(now: Date(), policy: policy) {
                 presentation = .lock(.waiting)
                 await authenticate()
+                return
+            }
+            // A refusal during sign-in has no screen to show it, but it removed the session all the same.
+            if tokenStore?.holdsSession() == false {
+                sessionExpired()
                 return
             }
             presentation = .unlocked
@@ -861,6 +878,7 @@ private final class JarvisGateModel: ObservableObject {
             await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
             Task { await JarvisGroceryCoordinator.shared.resume() }
         } catch let error as LAError where error.code == .biometryLockout || error.code == .userFallback {
+            guard asked == sessionEndings else { return }
             if usingPasscode {
                 authenticationDidNotSucceed()
             } else {
@@ -868,6 +886,7 @@ private final class JarvisGateModel: ObservableObject {
             }
             presentation = .lock(.passcode)
         } catch {
+            guard asked == sessionEndings else { return }
             authenticationDidNotSucceed()
             presentation = .lock(.failed)
         }

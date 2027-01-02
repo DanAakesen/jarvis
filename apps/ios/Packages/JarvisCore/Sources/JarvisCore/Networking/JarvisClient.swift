@@ -133,7 +133,10 @@ public final class JarvisClient: Sendable {
         return session
     }
 
-    public func revokeCurrentSession() async throws {
+    /// False when a newer sign-in was stored while this one was being revoked: that one stays, and this device is not
+    /// signed out.
+    @discardableResult
+    public func revokeCurrentSession() async throws -> Bool {
         let token = try await storedSessionToken()
         let response = try await send(
             method: .delete,
@@ -142,7 +145,7 @@ public final class JarvisClient: Sendable {
             idempotent: false
         )
         guard response.statusCode == 204 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        try await forgetSession(token)
+        return try await forgetSession(token)
     }
 
     public func revokeAllSessions() async throws -> RevokedSessions {
@@ -154,28 +157,38 @@ public final class JarvisClient: Sendable {
             idempotent: false
         )
         guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        let revoked: RevokedSessions = try decode(response.body)
-        if let token { try await forgetSession(token) }
+        var revoked: RevokedSessions = try decode(response.body)
+        if let token {
+            revoked.keptNewerSignIn = try await !forgetSession(token)
+        } else {
+            revoked.keptNewerSignIn = try await readStoredToken() != nil
+        }
         return revoked
     }
 
-    /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Nil once
-    /// another sign-in has replaced that one: neither its result nor its failure says anything about the new one.
+    /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Without
+    /// one nothing runs. Nil unless the store then shows no other sign-in: otherwise neither its result nor its failure
+    /// says anything about the one held.
     public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
         _ action: nonisolated(nonsending) () async throws -> Value
     ) async throws -> Value? {
         let begun = try await readStoredToken()
-        let outcome: Result<Value, any Error>
-        do { outcome = .success(try await JarvisDispatch.$signIn.withValue(begun, operation: action)) }
-        catch { outcome = .failure(error) }
-        if let held = try? await tokenStore.read(), held != begun { return nil }
+        var outcome: Result<Value, any Error> = .failure(JarvisClientError.signInRequired)
+        if begun != nil {
+            do { outcome = .success(try await JarvisDispatch.$signIn.withValue(begun, operation: action)) }
+            catch { outcome = .failure(error) }
+        }
+        let held: String?
+        do { held = try await tokenStore.read() } catch { return nil }
+        if let held, held != begun { return nil }
         return try outcome.get()
     }
 
-    /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking.
-    private func forgetSession(_ token: String) async throws {
+    /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking. False when
+    /// that newer one is stored.
+    private func forgetSession(_ token: String) async throws -> Bool {
         do {
-            _ = try await tokenStore.delete(matching: token)
+            return try await tokenStore.delete(matching: token)
         } catch {
             throw JarvisClientError.tokenStoreFailure
         }
@@ -220,9 +233,18 @@ public final class JarvisClient: Sendable {
         return result
     }
 
-    public func revokeWatchCredentials() async throws {
-        _ = try await send(method: .delete, path: ["voice", "watch", "credential"],
-                           authorization: .current, idempotent: false)
+    /// Prepares the revocation of the Watch credential for a sign-in being left; the returned call sends it. The server
+    /// keeps one credential for the owner and removes whichever is there, so it is never sent once another sign-in is
+    /// stored.
+    public func watchRevocation(leaving session: String?) async throws -> @Sendable () async throws -> Void {
+        let request = try await makeRequest(
+            method: .delete, path: ["voice", "watch", "credential"], headers: [:], body: nil,
+            authorization: session.map(Authorization.explicit) ?? .current, queryItems: [],
+            accept: "application/json", contentType: "application/json", timeout: configuration.requestTimeout)
+        return { [self] in
+            if let held = try await readStoredToken(), held != session { throw JarvisClientError.signInRequired }
+            _ = try await sendPrepared(request, idempotent: false, additionalSuccessStatuses: [])
+        }
     }
 
     public func runTool<Arguments: Encodable & Sendable, Result: Codable & Sendable>(
