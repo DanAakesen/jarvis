@@ -113,6 +113,8 @@ export interface ConversationAttachmentReference {
 
 export interface ConversationHistoryMessage extends ConversationMessage {
   readonly provenance?: ConversationProvenance;
+  /** A stored transcript of what Jarvis said aloud on a Live call, from the server's speech key. It claims no answer identity. */
+  readonly liveSpeech?: true;
   /** Internal continuity marker from the server's answer key, never the model's words. */
   readonly liveAnswer?: true;
   /** Realtime receipts can replace their own summary card but cannot authorize a Live quote. */

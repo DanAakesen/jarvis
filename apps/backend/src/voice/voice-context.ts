@@ -16,13 +16,15 @@ interface VoiceHistoryEntry {
   readonly role: 'dan' | 'jarvis';
   /** The owner utterance this reply answers, so a late owner transcript is ordered before it. */
   readonly answersId?: string;
+  /** A fact about the turn, quoted beside the speaker. */
+  readonly note?: string;
   text: string;
   messageId?: string;
 }
 
 export interface VoiceHistory {
   /** Records one turn. The same id and role again replaces its text; empty text records nothing. */
-  record(role: 'dan' | 'jarvis', id: string, text: string, answersId?: string): void;
+  record(role: 'dan' | 'jarvis', id: string, text: string, answersId?: string, note?: string): void;
   /** Ties a recorded turn to the History message it was stored as. With `storedOrder`, a turn of Dan's then takes that place. */
   stored(role: 'dan' | 'jarvis', id: string, messageId: string): void;
   /** The newest turns that fit the bound, oldest first, without the turn `excludeOwnerId` names (the one being answered). */
@@ -45,7 +47,7 @@ export function createVoiceHistory(options: { readonly storedOrder?: boolean } =
     for (let index = history.length - 1; index >= 0; index -= 1) {
       const entry = history[index]!;
       if (entry.id === excludeOwnerId) continue;
-      const line = `${entry.role === 'dan' ? 'Dan' : 'Jarvis'}: ${entry.text}`;
+      const line = `${entry.role === 'dan' ? 'Dan' : 'Jarvis'}${entry.note ? ` (${entry.note})` : ''}: ${entry.text}`;
       if (total + line.length + 1 > MAX_VOICE_HISTORY_CHARS && turns.length > 0) break;
       turns.unshift({ entry, line: line.slice(0, MAX_VOICE_HISTORY_CHARS) });
       total += line.length + 1;
@@ -53,7 +55,7 @@ export function createVoiceHistory(options: { readonly storedOrder?: boolean } =
     return turns;
   };
   return {
-    record(role, id, text, answersId) {
+    record(role, id, text, answersId, note) {
       const trimmed = text.trim();
       if (!trimmed) return;
       const existing = history.find(entry => entry.id === id && entry.role === role);
@@ -61,7 +63,7 @@ export function createVoiceHistory(options: { readonly storedOrder?: boolean } =
         existing.text = trimmed;
         return;
       }
-      const entry: VoiceHistoryEntry = { id, role, text: trimmed, ...(answersId ? { answersId } : {}) };
+      const entry: VoiceHistoryEntry = { id, role, text: trimmed, ...(answersId ? { answersId } : {}), ...(note ? { note } : {}) };
       const answeredAt = role === 'dan' ? history.findIndex(other => other.answersId === id) : -1;
       if (answeredAt >= 0) history.splice(answeredAt, 0, entry);
       else history.push(entry);

@@ -7163,6 +7163,89 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(await askWithCamera(reportAt, remark)).toEqual({ asked: [QUESTION], dan: [QUESTION], jarvisLive: remark ? [remark] : [] });
   });
 
+  // #3027: a camera report and an interjection inside a pause. The request PI gets is the one History stores.
+  const HEAD = 'Lav en besked til mig selv med teksten';
+  const interjected = [`Dan (not sent as a request): ${HEAD}`, 'Jarvis: I see a desk.'].join('\n');
+  it.each<[string, string, number, string, string | undefined]>([
+    ['keeps one sentence when it carries on', ' test en to tre fire', 4_500, `${HEAD} test en to tre fire`, undefined],
+    ['gives the first half as context to a capital continuation', ' Test en to tre fire', 4_500, 'Test en to tre fire', interjected],
+    ['gives the first half as context after a long pause', ' test en to tre fire', 6_000, 'test en to tre fire', interjected],
+  ])('with a camera report and an interjection in a pause, %s', async (_name, tail, at, asked, earlier) => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('Lav en besked til mig selv', 1_000);
+    live.dan(' med teksten', 2_600);
+    live.handoff(1, 3_500);
+    reportOnCamera(service, sessionId, 1);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('noted'), 'the camera report');
+    live.jarvis('I see a desk.', 3_600);
+    await quiet(200);
+    live.dan(tail, at);
+    live.handoff(2, at + 1_000);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Klar.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    await quiet(200);
+    clock.advance(LIVE_HEARD_QUIET_MS);
+    await quiet(200);
+    expect([provider.runs[0]!.text, provider.runs[0]!.earlierTurns]).toEqual([asked, earlier]);
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(earlier ? [HEAD, asked] : [asked]);
+    expect(said.at(-1)!.id).toBe(provider.runs[0]!.messageId);
+  });
+
+  it('gives an unfinished request cut off by Jarvis as context, never as part of a separate question, and quotes it once', async () => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(HEAD, 1_000);
+    live.jarvis('Mm-hm.', 3_600);
+    live.dan('Hvad er klokken?', 6_000);
+    live.handoff(1, 7_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the question');
+    expect([provider.runs[0]!.text, provider.runs[0]!.earlierTurns])
+      .toEqual(['Hvad er klokken?', `Dan (not sent as a request): ${HEAD}\nJarvis: Mm-hm.`]);
+    provider.runs[0]!.finish('Klokken er tolv.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    live.jarvis('Klokken er tolv.', 8_000);
+    live.dan(' test en to tre fire', 12_000);
+    live.handoff(2, 13_000);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the rest');
+    expect(provider.runs[1]!.text).toBe('test en to tre fire');
+    expect(provider.runs[1]!.earlierTurns!.split(HEAD)).toHaveLength(2);
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text))
+      .toEqual([HEAD, 'Hvad er klokken?', 'test en to tre fire']);
+  });
+
+  it.each<[string, string, string, number, string, string | undefined]>([
+    ['leaves words from before the answer out of the next question, as context', ' test en to tre fire', 'Hvad er klokken?', 20_000,
+      'Hvad er klokken?', 'test en to tre fire'],
+    ['still takes a delayed request said before the answer when nothing newer follows', ' Opret en opgave om mælk', '', 0,
+      'Opret en opgave om mælk', undefined],
+    ['keeps a "don\'t" said before the answer with its verb', ' Don\'t', ' delete it.', 20_000, 'Don\'t delete it.', undefined],
+  ])('after an answered request %s', async (_name, during, after, at, asked, left) => {
+    const { service, store, provider, sessionId } = await startTrialCall();
+    const live = speaker(service, sessionId);
+    live.dan(HEAD, 1_000);
+    live.handoff(1, 2_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first request');
+    live.dan(during, 5_800);
+    await quiet(200);
+    provider.runs[0]!.finish('Hvad skal teksten være?');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    if (after) live.dan(after, at);
+    live.handoff(2, at ? at + 1_000 : 9_000);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 2, 'the next request');
+    expect(provider.runs[1]!.text).toBe(asked);
+    expect(provider.runs[1]!.earlierTurns!.includes('not sent as a request')).toBe(!!left);
+    if (left) expect(provider.runs[1]!.earlierTurns).toContain(`Dan (not sent as a request): ${left}`);
+    expect(store.messages.filter(message => message.role === 'dan').map(message => message.text).join(' ')).toContain(during.trim());
+  });
+
   // A rejected fix ignored the report's boundary. The events below look like a cut sentence, so any fix has to keep these two.
   it('gives PI each request once when a delegation reports the view and asks only after a later ask', async () => {
     const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
@@ -11044,6 +11127,48 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.read('d4')).toEqual({ status: 'words', text: 'please.' });
     expect(words.inputEnd('d4')).toBe(4_200);
     expect(words.inputEnd('d1')).toBe(1_300);
+  });
+
+  it('quotes an unfinished sentence only when no typed message or Stop came since, and never takes a request\'s own words', () => {
+    const transcript = () => {
+      const words = createLiveSpokenWords({ stop: { clock: manualClock(), onStop: () => {} } });
+      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+      const jarvis = (start_ms: number) => words.observe({ type: 'session.output_transcript.delta', delta: 'Mm.', start_ms, end_ms: start_ms + 200 });
+      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+      const asked = (id: string) => ({ read: words.read(id), earlier: words.earlier(id) });
+      return { words, say, jarvis, delegate, asked };
+    };
+
+    const typed = transcript();
+    typed.say('Delete the file', 100);
+    typed.words.typedMessageSent();
+    typed.jarvis(700);
+    typed.say(' What is next?', 1_000);
+    typed.delegate('d1', 2_000);
+    expect(typed.asked('d1').earlier).toEqual([]);
+
+    const stop = transcript();
+    stop.say('Delete the file', 100);
+    stop.say(' Stop.', 900);
+    stop.words.flushStop();
+    stop.jarvis(1_500);
+    stop.say(' What is next?', 2_000);
+    stop.delegate('d1', 3_000);
+    expect(stop.asked('d1')).toEqual({ read: { status: 'words', text: 'What is next?' }, earlier: [] });
+
+    // Quoted words stay free: a report that asks later still gets them as its request.
+    const later = transcript();
+    later.say('Send the mail', 100);
+    later.delegate('report', 700);
+    later.words.observe({ type: 'response.event', delegation_id: 'report', event: { type: 'response.output_item.done',
+      item: { type: 'function_call', call_id: 'c1', name: LIVE_TOOL_REPORT_OBSERVATION, arguments: '{}' } } });
+    later.jarvis(900);
+    later.say(' Why?', 4_000);
+    later.delegate('why', 4_600);
+    expect(later.asked('why')).toEqual({ read: { status: 'words', text: 'Why?' },
+      earlier: [{ speaker: 'dan', text: 'Send the mail' }, { speaker: 'jarvis', text: 'Mm.' }] });
+    expect(later.words.earlier('why')).toEqual([]);
+    expect(later.words.read('report')).toEqual({ status: 'words', text: 'Send the mail' });
   });
 
   it.each(['whole', 'early', 'partial', 'another request', 'another handoff', 'ambiguous', 'replaced', 'cut'] as const)(

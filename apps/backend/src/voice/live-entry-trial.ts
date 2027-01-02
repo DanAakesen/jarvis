@@ -13,7 +13,7 @@ import { createLiveShareDiagnostics } from './live-share-diagnostics.js';
 import { createLiveSharedView, LIVE_SHARED_VIEW_TOOLS } from './live-shared-view.js';
 import { createLiveSpokenHistory, type LiveSpeech } from './live-spoken-replies.js';
 import { createLiveBookingSpeech } from './live-booking-speech.js';
-import { createLiveSpokenWords, type LiveSpokenWords } from './live-spoken-words.js';
+import { createLiveSpokenWords, type LiveEarlierWords, type LiveSpokenWords } from './live-spoken-words.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { hasMixedReceipt, lookupEnd, type LiveBounds, type LiveClock } from './live-webrtc.js';
 import { createPiVoiceTurns, type PiVoiceAgent } from './pi-voice.js';
@@ -265,12 +265,19 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
   const savedWords = new Map<string, string>();
   // The provider session each spoken turn was asked in.
   const turnEpochs = new Map<string, number>();
+  // Words a request left behind, given to its PI turn as context once.
+  const earlierWords = new Map<string, readonly LiveEarlierWords[]>();
   const activeAsks = new Set<VoiceToolRun>();
   const executor: VoiceToolExecutor = {
     execute: async run => {
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
       if (isAsk) {
+        for (const [index, line] of (earlierWords.get(asked.turnId) ?? []).entries()) {
+          history.record(line.speaker, `earlier:${asked.turnId}:${index}`, line.text, undefined,
+            line.speaker === 'dan' ? 'not sent as a request' : undefined);
+        }
+        earlierWords.delete(asked.turnId);
         history.record('dan', asked.turnId, savedWords.get(asked.messageId) ?? asked.text);
         history.stored('dan', asked.turnId, asked.messageId);
       }
@@ -307,6 +314,9 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
         .finally(() => activeAsks.delete(run));
       if (late.status) return { kind: 'abandoned' };
+      // This answer goes to the model: words heard before it no longer lead Dan's next request.
+      const askedIn = turnEpochs.get(asked.turnId);
+      if (isAsk && settlement.kind === 'output' && askedIn !== undefined) wordsIn(askedIn).answerHandedOff();
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && (lookupEnd(settlement) === 'answered' || hasMixedReceipt(settlement))) {
         const { answer } = settlement.output;
         if (typeof answer === 'string') {
@@ -600,6 +610,10 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
+        if (call.tool === VOICE_TOOL_ASK_JARVIS) {
+          const left = wordsIn(call.epoch).earlier(delegationId);
+          if (left.length) earlierWords.set(turnId, left);
+        }
         words = await storeSpoken(call.epoch, delegationId, heard.text);
       }
       // Where Dan was as his words arrived, as the host verified it (`windowsOrigin` getter; a revoked tab grant is gone); none when it

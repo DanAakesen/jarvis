@@ -29,6 +29,11 @@
  * on is left out of the next delegation's when a new sentence follows it (History keeps it); alone it is that delegation's words.
  * Nothing longer is ever left out.
  *
+ * A spoken answer going to the model is a boundary too, for a delegation first seen after it and only when Dan said more since
+ * (`answerHandedOff`). Words before a delegation's own that no request took and that the transcriber did not end are handed to
+ * PI as context, never as its request (`earlier`): the first half of a dictation Jarvis cut, or what Dan added to a handed-off
+ * sentence. A finished sentence is not: Jarvis heard it whole and may have answered it.
+ *
  * With the camera or screen shared the model delegates `report_observation` on its own (`createLiveViewReports`). Such a delegation
  * asks nothing, so an unfinished sentence carries across its `offset_ms`. This is the one place a tool call's name is read here.
  * A later delegation with no words of its own is NOT given what was said before the report: no event ties an ask to an utterance,
@@ -102,6 +107,16 @@ export interface LiveSpokenWords {
   typedMessageSent(): LiveTypedSend;
   /** A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12). */
   typedAnswerHandedOff(eventId: string): void;
+  /**
+   * A spoken request's answer is going to this session's model. A delegation first seen after it takes only what Dan said since,
+   * when he said more and no negation is left waiting before it; the older words are then context (`earlier`).
+   */
+  answerHandedOff(): void;
+  /**
+   * Dan's words before this delegation's own that no request took and that were left unfinished, back to the latest earlier
+   * request, typed message or Stop, with what Jarvis said among them. Each is quoted once and stays free to be a request.
+   */
+  earlier(delegationId: string): readonly LiveEarlierWords[];
   /**
    * Whether a delegation may come from the model reading a typed answer, so nothing it asks for may run: it was first seen after a
    * hand-off, its `offset_ms` is not before that append (as its acknowledgement placed it), and Dan has said nothing in its window,
@@ -182,6 +197,12 @@ export function createLiveViewReports() {
   };
 }
 
+/** Words heard on the call that a request is given as context, never as its own words. */
+export interface LiveEarlierWords {
+  readonly speaker: 'dan' | 'jarvis';
+  readonly text: string;
+}
+
 /** A longer pause on the timeline ends a sentence even without punctuation. */
 export const LIVE_SENTENCE_PAUSE_MS = 2_000;
 /**
@@ -255,6 +276,9 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
   // once known, where it starts on it; and how many of them each delegation was first seen after.
   const typed: Array<{ readonly eventId: string | undefined; readonly seen: number; at?: number; readonly audio?: number | undefined }> = [];
   const typedBefore = new Map<string, number>();
+  // The latest place heard of when each spoken answer went to the model, and how many each delegation was first seen after.
+  const answers: number[] = [];
+  const answeredBefore = new Map<string, number>();
   // Each typed message still counted as a new turn: the latest place on the timeline heard of when it was sent, where the reflected
   // audio had got to when that is later, and how many input fragments had arrived.
   const sends = new Set<{ readonly seen: number; readonly audio: number | undefined; readonly fragments: number }>();
@@ -264,6 +288,8 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
   const taken = new Set<string>();
   // Words passed on, and the delegation that got them.
   const passedOn = new Map<LiveFragment, string>();
+  // Words already given to a request as context. They stay free to be a request of their own.
+  const quoted = new Set<LiveFragment>();
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
   const reports = createLiveViewReports();
@@ -337,6 +363,11 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
     let floor = boundary;
     for (const fragment of input) if (passedElsewhere(fragment, delegationId)) floor = Math.max(floor, fragment.start + 1);
     const since = byStart(input.filter(fragment => fragment.text.trim() && fragment.start >= floor && fragment.start < at));
+    // Words from before an earlier answer don't lead what Dan said after it; a waiting "don't" stays with its verb.
+    for (const heard of answers.slice(0, answeredBefore.get(delegationId))) {
+      const index = since.findIndex(fragment => fragment.start >= heard);
+      if (index >= 0 && !negationBefore(since, index)) from = Math.max(from, heard);
+    }
     const next = since.find(fragment => fragment.start >= from);
     if (next) from = liveSentenceStart(since.filter(fragment => fragment.start < from), next)?.start ?? from;
     // A negation still waiting for its verb at Send goes with what follows it. Where the older words may be a command of their
@@ -354,15 +385,19 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
     const given = byStart([...passedOn.keys()].filter(fragment => passedElsewhere(fragment, delegationId) && fragment.start < at)).at(-1);
     const added = since.filter(fragment => fragment.start >= from);
     const fresh = added.findIndex((fragment, index) => index > 0 && BEGINS_SENTENCE.test(fragment.text));
+    let leftOut: { readonly from: number; readonly to: number } | undefined;
     if (given && fresh > 0 && added[0]!.start - given.end <= LIVE_SENTENCE_PAUSE_MS
-      && LONE_NEGATION.test(added.slice(0, fresh).map(fragment => fragment.text).join(''))) from = added[fresh]!.start;
+      && LONE_NEGATION.test(added.slice(0, fresh).map(fragment => fragment.text).join(''))) {
+      leftOut = { from, to: added[fresh]!.start };
+      from = added[fresh]!.start;
+    }
     const cancel = cancelAfterSend(delegationId, floor, at, from);
     unclear = cancel === 'unclear' || (cancel === undefined && unclear);
     from = unclear ? at : typeof cancel === 'number' ? cancel : from;
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
-    return { from, at, until, unclear, stopped: stopped !== undefined && at <= stopped.start };
+    return { from, at, until, unclear, leftOut, stopped: stopped !== undefined && at <= stopped.start };
   };
   // Everything up to a spoken Stop is cancelled: only what he said after it can ask for something.
   const cutAt = (span: { readonly from: number }) => (stopped && span.from <= stopped.last.start ? stopped : undefined);
@@ -456,6 +491,50 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
       };
     },
     typedAnswerHandedOff: eventId => { typed.push({ eventId, seen: latest }); },
+    answerHandedOff: () => { answers.push(latest); },
+    earlier: delegationId => {
+      const span = window(delegationId);
+      if (!span || span.stopped || span.unclear) return [];
+      // Never back into an earlier request, past a typed message or past a Stop. A report of the shared view is not a request.
+      let since = stopped ? stopped.last.start + 1 : 0;
+      for (const [id, offset] of offsets) if (id !== delegationId && offset < span.at && !reports.only(id)) since = Math.max(since, offset);
+      for (const sent of [...sends, ...typed.slice(0, typedBefore.get(delegationId)).map(sent => ({ seen: sent.at ?? sent.seen, audio: sent.audio }))]) {
+        for (const edge of [sent.seen, sent.audio]) if (edge !== undefined && edge <= span.at) since = Math.max(since, edge);
+      }
+      const heard = byStart(input.filter(fragment => fragment.text.trim()));
+      const sentences: LiveFragment[][] = [[]];
+      for (const fragment of heard) {
+        if (fragment.start < since || fragment.start >= span.from || passedOn.has(fragment) || quoted.has(fragment)
+          || (span.leftOut && fragment.start >= span.leftOut.from && fragment.start < span.leftOut.to)) {
+          sentences.push([]);
+          continue;
+        }
+        sentences.at(-1)!.push(fragment);
+        if (ENDS_SENTENCE.test(fragment.text)) sentences.push([]);
+      }
+      // A finished sentence was heard whole and handled as Jarvis chose. Only an unfinished one, or the rest of one that a
+      // request already took, may still be part of what Dan wants.
+      const unused = sentences.filter(sentence => {
+        if (!sentence.length) return false;
+        if (!ENDS_SENTENCE.test(sentence.at(-1)!.text)) return true;
+        const before = heard[heard.indexOf(sentence[0]!) - 1];
+        return !!before && passedOn.has(before) && !ENDS_SENTENCE.test(before.text);
+      }).flat();
+      if (!unused.length) return [];
+      for (const fragment of unused) quoted.add(fragment);
+      const said = [
+        ...unused.map(fragment => ({ speaker: 'dan' as const, fragment })),
+        ...output.filter(fragment => fragment.start >= unused[0]!.start && fragment.start < span.from)
+          .map(fragment => ({ speaker: 'jarvis' as const, fragment })),
+      ].sort((left, right) => left.fragment.start - right.fragment.start);
+      const lines: { speaker: LiveEarlierWords['speaker']; text: string }[] = [];
+      for (const { speaker, fragment } of said) {
+        const last = lines.at(-1);
+        if (last?.speaker === speaker) last.text += fragment.text;
+        else lines.push({ speaker, text: fragment.text });
+      }
+      return lines.flatMap(line => (line.text.trim() ? [{ speaker: line.speaker, text: line.text.trim() }] : []));
+    },
     onlyTypedAnswer: delegationId => {
       const span = window(delegationId);
       if (!span || span.unclear) return false;
@@ -491,6 +570,7 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
         if (typeof id === 'string' && offset !== undefined && !offsets.has(id)) {
           offsets.set(id, offset);
           typedBefore.set(id, typed.length);
+          answeredBefore.set(id, answers.length);
         }
       } else if (event.type === 'session.thinking.appended') {
         const sent = typed.find(item => item.eventId !== undefined && item.eventId === event.client_event_id);

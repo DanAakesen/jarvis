@@ -1443,6 +1443,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
           ...(excludeLiveTranscripts && row.channel === 'voice' && isRealtimeBookingAnswer(message, row.source_item_id)
             ? { realtimeAnswer: true as const } : {}),
           ...(row.live_transcript ? { provenance: 'live_transcript' as const, text: liveTranscriptText(row.text, row.language) } : {}),
+          ...(row.channel === 'voice' && row.role === 'jarvis' && row.source_item_id?.startsWith('live-speech:')
+            ? { liveSpeech: true as const } : {}),
           channel: row.channel,
           language: row.language,
           interrupted: row.interrupted,

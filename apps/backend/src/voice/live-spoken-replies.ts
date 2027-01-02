@@ -222,12 +222,14 @@ export function createLiveSpokenReplies(options: {
   };
 
   // His sentence carries across `at`, so nothing there parts it. A handoff that asked something and was followed by another
-  // always parts his words; a report of the shared view asks nothing.
+  // always parts his words; a report of the shared view asks nothing, so an unfinished sentence waits there for its next words.
   const carriesPast = (at: number): boolean => {
     const index = handoffs.findIndex(handoff => handoff.at === at);
-    if (index >= 0 && index < handoffs.length - 1 && !reports.only(handoffs[index]!.by)) return false;
+    const report = index >= 0 && reports.only(handoffs[index]!.by);
+    if (index >= 0 && index < handoffs.length - 1 && !report) return false;
+    const before = dan.filter(fragment => fragment.start < at);
     const [next] = dan.filter(fragment => fragment.text.trim() && fragment.start >= at).sort((left, right) => left.start - right.start);
-    return !!next && !!liveSentenceStart(dan.filter(fragment => fragment.start < at), next);
+    return next ? !!liveSentenceStart(before, next) : report && !!liveSentenceStart(before);
   };
 
   const cutUnlessCarried = (at: number): void => {

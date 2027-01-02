@@ -2536,3 +2536,50 @@ describe('server-derived nativeResults (#2588)', () => {
     ).toBeUndefined();
   });
 });
+
+describe('History liveSpeech flag', () => {
+  it('marks only stored Live speech transcript rows and never exposes a speech key', async () => {
+    const key = 'f'.repeat(64);
+    const row = (id: string, role: 'dan' | 'jarvis', source: string | null, extra: Record<string, unknown> = {}) => ({
+      id, session_id: '7', channel: 'voice', language: 'da', role, text: `line ${id}`, model: role === 'dan' ? null : 'gpt-live-1.2',
+      at: new Date('2027-01-02T12:00:00Z'), metadata: null, interrupted: false, voice_minutes: null, live_transcript: false,
+      source_item_id: source, ...extra,
+    });
+    const rows = [
+      row('1', 'dan', `live-spoken:${key}`),
+      row('2', 'jarvis', `live-speech:${key}`),
+      row('3', 'jarvis', `live-speech:ordinary:${key}`, { interrupted: true }),
+      row('4', 'jarvis', `live-speech:unverified:1:${key}`, { live_transcript: true }),
+      row('5', 'jarvis', `live-answer:${key}`, { model: 'pi', metadata: JSON.stringify({ replyToTurnId: '1' }) }),
+      row('6', 'jarvis', `live-answer:${key}`, { model: 'pi', interrupted: true }),
+      row('7', 'jarvis', 'item_realtime_1', { model: 'gpt-realtime-2.1' }),
+      row('8', 'jarvis', null, { channel: 'chat', model: 'pi' }),
+      row('9', 'jarvis', `live-speech:${key}`, { channel: 'chat' }),
+    ];
+    const fakePool = {
+      request: () => {
+        const request = {
+          input() { return request; },
+          async query() { return { recordset: rows, recordsets: [rows, [], [], [], []] }; },
+        };
+        return request;
+      },
+    } as unknown as sql.ConnectionPool;
+    const app = buildApp(config, undefined, {
+      modules: [coreModule, createConversationModule()],
+      auth: async () => ({ objectId: ownerId, tenantId: config.auth.tenantId, displayName: 'Owner' }),
+      conversationStore: createConversationStore(fakePool),
+    });
+    apps.push(app);
+
+    const history = await app.inject({ method: 'GET', url: '/conversation/history', headers: { authorization: 'Bearer a.b.c' } });
+
+    expect(history.statusCode).toBe(200);
+    const messages = history.json().messages as Array<{ id: string; liveSpeech?: boolean; provenance?: string; replyToTurnId?: string }>;
+    expect(messages.filter(message => 'liveSpeech' in message).map(message => [message.id, message.liveSpeech]))
+      .toEqual([['2', true], ['3', true], ['4', true]]);
+    expect(messages.find(message => message.id === '4')?.provenance).toBe('live_transcript');
+    expect(messages.find(message => message.id === '2')).not.toHaveProperty('replyToTurnId');
+    expect(history.body).not.toMatch(/live-(speech|answer|spoken)|item_realtime|sourceItemId|source_item_id/u);
+  });
+});
