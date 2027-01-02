@@ -615,10 +615,10 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
       // The shared Chat submission receipt consumes a question on every device. No second answer ledger.
       const { recordset } = await databaseReadRequest(pool)
         .input('owner', sql.UniqueIdentifier, owner).input('id', sql.UniqueIdentifier, id ?? null)
-        .query<{ id: string; sessionId: string; messageId: string; summary: string; options: string; expiresAt: Date }>(`
+        .query<{ id: string; sessionId: string; messageId: string; summary: string; options: string; sentAt: Date; expiresAt: Date }>(`
           SELECT TOP (10) LOWER(CONVERT(char(36),p.question_id)) AS id,
             CONVERT(varchar(20),p.session_id) AS sessionId, CONVERT(varchar(20),p.message_id) AS messageId,
-            p.message_text AS summary, p.answer_options AS options, DATEADD(hour,24,p.at) AS expiresAt
+            p.message_text AS summary, p.answer_options AS options, p.at AS sentAt, DATEADD(hour,24,p.at) AS expiresAt
           FROM dbo.pi_message p
           JOIN dbo.jarvis_sessions s ON s.id=p.session_id AND s.ended_at IS NULL AND s.channel=N'chat'
           JOIN dbo.messages m ON m.id=p.message_id AND m.jarvis_session_id=p.session_id AND m.role=N'jarvis'
@@ -628,7 +628,8 @@ export function createConversationStore(pool: sql.ConnectionPool): ConversationS
             AND NOT EXISTS (SELECT 1 FROM dbo.conversation_submissions c WHERE c.owner_object_id=@owner AND c.submission_id=p.question_id)
             AND NOT EXISTS (SELECT 1 FROM dbo.session_runtime_tests t WHERE t.jarvis_session_id=s.id)
           ORDER BY p.at DESC,p.id DESC;`);
-      return recordset.map(row => ({ ...row, expiresAt: row.expiresAt.toISOString(), options: JSON.parse(row.options) as string[] }));
+      return recordset.map(row => ({ ...row, sentAt: row.sentAt.toISOString(), expiresAt: row.expiresAt.toISOString(),
+        options: JSON.parse(row.options) as string[] }));
     },
     async getSession(sessionId) {
       const result = await databaseReadRequest(pool)

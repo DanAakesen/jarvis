@@ -750,7 +750,7 @@ describe('PI is the default engine on the chat turn', () => {
         const read = vi.fn(async () => 'Question about the departure reminder');
         app.proactiveConversationContext = { read, select: async () => false, subscribe: () => () => {} };
         app.conversationStore!.notificationQuestions = async () => [{ id: questionId, sessionId: '7', messageId: '31',
-          summary: 'When?', options: [], expiresAt: new Date(Date.now() + 60_000).toISOString() }];
+          summary: 'When?', options: [], sentAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() }];
         saveDraft('Unsent words');
         const original = draft();
         expect((await post(app, submission, '8')).statusCode).toBe(409);
@@ -1579,7 +1579,7 @@ describe('Chat hands a client-uploaded frame to PI as a real vision description'
     const pending = ask(handle(await upload()));
     try {
       await started.promise;
-      expect(read).toHaveBeenCalledWith(owner);
+      expect(read).toHaveBeenCalledWith(owner, undefined, '1'); // the message being answered is left out of question history
       expect(piRequests).toHaveLength(0);
     } finally { context.resolve('Earlier update'); }
     await pending;

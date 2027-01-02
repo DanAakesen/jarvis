@@ -645,6 +645,7 @@ function registerVoiceRoute(
     let finalization: Promise<void> | undefined;
     let latestProactiveContext: string | undefined;
     let proactiveRead: Promise<string | undefined> | undefined;
+    let proactiveReadFor: string | undefined;
     let proactiveRefreshRequested = false;
     let unsubscribeProactiveContext: (() => void) | undefined;
     let currentInput: InputGroup | undefined;
@@ -755,17 +756,22 @@ function registerVoiceRoute(
     const termination = new VoiceTerminationStateMachine();
     let terminalTeardownStarted = false;
 
-    const refreshProactiveContext = async (): Promise<string | undefined> => {
+    const refreshProactiveContext = async (currentMessageId?: string): Promise<string | undefined> => {
       const reader = app.proactiveConversationContext;
       if (!reader) return undefined;
-      if (proactiveRead) {
+      // Reads share a result only when they leave out the same current message.
+      if (proactiveRead && proactiveReadFor === currentMessageId) {
         proactiveRefreshRequested = true;
         return proactiveRead;
       }
       const runRead = (): Promise<string | undefined> => {
         proactiveRefreshRequested = false;
-        const pending = diagnostics.bound('proactive_context', VOICE_PROACTIVE_CONTEXT_MS, () => reader.read(request.principal!.objectId)).then(text => {
+        proactiveReadFor = currentMessageId;
+        const pending: Promise<string | undefined> = diagnostics.bound('proactive_context', VOICE_PROACTIVE_CONTEXT_MS,
+          () => reader.read(request.principal!.objectId, undefined, currentMessageId)).then(text => {
           diagnostics.stage('proactive_context_loaded');
+          // A slower, older read keeps its own caller's result but never puts stale context back into the session.
+          if (proactiveRead !== pending) return text;
           latestProactiveContext = text;
           if (sessionCreated && !controller.signal.aborted && termination.isActive) {
             syncRealtimeSessionConfig();
@@ -778,9 +784,10 @@ function registerVoiceRoute(
           }
           return undefined;
         }).finally(() => {
+          if (proactiveRead !== pending) return;
           proactiveRead = undefined;
           if (proactiveRefreshRequested && !controller.signal.aborted && termination.isActive) {
-            void refreshProactiveContext();
+            void refreshProactiveContext(currentMessageId);
           }
         });
         proactiveRead = pending;

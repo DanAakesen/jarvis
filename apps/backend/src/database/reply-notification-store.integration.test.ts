@@ -6,6 +6,7 @@ import { loadDatabaseConfig } from './config.js';
 import { applyMigrations, readMigrations } from './migrations.js';
 import { createAzureUsageStore } from './azure-usage-store.js';
 import { createConversationStore } from './conversation-store.js';
+import { createToolCallStore } from './tool-call-store.js';
 import { createApprovalNotificationStore } from './approval-notification-store.js';
 import { createReplyNotificationStore } from './reply-notification-store.js';
 import { createConfirmationStore } from './confirmation-store.js';
@@ -231,6 +232,62 @@ describe('durable reply notification store', () => {
     const { recordset } = await pool.request().input('session', sql.BigInt, BigInt(session.id))
       .query('SELECT role,text FROM dbo.messages WHERE jarvis_session_id=@session ORDER BY id');
     expect(recordset).toEqual([{ role: 'dan', text: 'Original request' }, { role: 'dan', text: 'Archive instead' }]);
+  });
+
+  it('reads an open question and what was said since it from the real stores, across Chat and Voice', async () => {
+    const owner = randomUUID();
+    const conversations = createConversationStore(pool);
+    const tools = createToolCallStore(pool);
+    const session = await conversations.createSession({ channel: 'chat', language: 'en', ownerObjectId: owner });
+    const send = async (text: string, question: boolean) => {
+      const at = new Date();
+      const stored = await conversations.addProactiveMessage!({
+        sessionId: session.id, text, model: 'pi', language: 'en', ownerObjectId: owner, runId: randomUUID(),
+        textHash: randomBytes(32).toString('hex'), evidence: [], followUpIds: [], at,
+        dayStart: new Date(at.getTime() - 86_400_000), maxMessages: 100,
+        ...(question ? { questionOptions: ['Yes', 'No'] } : {}),
+      });
+      if (stored.status !== 'stored') throw new Error('message was not stored');
+      return stored.message;
+    };
+    const context = createProactiveConversationContext(owner, { async get() { return undefined; } },
+      createSqlConversationSelectionStore(pool, owner), createPiStore(pool), () => new Date(), conversations);
+    const read = async (current: string) => {
+      const text = (await context.read(owner, undefined, current))!;
+      return JSON.parse(text.slice(text.lastIndexOf('\n') + 1));
+    };
+    const say = async (sessionId: string, role: 'dan' | 'jarvis', text: string) =>
+      (await conversations.addMessage({ sessionId, role, text, model: role === 'dan' ? null : 'pi' }))!;
+    // Opened the evening before: the question asked afterwards must survive it and the later update.
+    const evening = await send('Evening summary.', false);
+    await context.selectMessage!(owner, { sessionId: session.id, messageId: evening.id });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const question = await send('Should I remove both entries?', true);
+    const update = await send('Unrelated news update.', false);
+    const morning = await say(session.id, 'dan', 'Yes remove them');
+    const first = await read(morning.id);
+    expect(first.outgoingProactiveMessage).toMatchObject({ messageId: evening.id });
+    expect(first.otherProactiveQuestions).toMatchObject([{ messageId: question.id, sinceAsked: 'no_owner_message' }]);
+    expect(first).not.toHaveProperty('proactiveQuestionsStatus');
+    await tools.record({ messageId: morning.id, tool: 'calendar_delete_event', arguments: {}, result: {}, outcome: 'ok' });
+    await say(session.id, 'jarvis', 'Removed both.');
+    const voice = await conversations.createSession({ channel: 'voice', language: 'en', ownerObjectId: owner });
+    const later = await say(voice.id, 'dan', 'Yes');
+    const next = await read(later.id);
+    expect(next.otherProactiveQuestions).toMatchObject([{ messageId: question.id, sinceAsked: 'owner_conversation' }]);
+    expect(next.conversationSinceQuestions).toMatchObject([
+      { messageId: morning.id, channel: 'chat', tools: [{ tool: 'calendar_delete_event', outcome: 'ok' }] },
+      { role: 'jarvis', text: 'Removed both.' },
+    ]);
+    // Only the notification's own submission answers the question; ordinary turns never do.
+    const [open] = await conversations.notificationQuestions!(owner);
+    expect(Date.parse(open!.expiresAt) - Date.parse(open!.sentAt)).toBe(86_400_000);
+    // Opening a message after the question covers it.
+    await context.selectMessage!(owner, { sessionId: session.id, messageId: update.id });
+    expect(await read(later.id)).not.toHaveProperty('otherProactiveQuestions');
+    await conversations.addMessage({ sessionId: session.id, role: 'dan', text: 'Keep them', model: null,
+      submission: { owner, id: open!.id, kind: 'turn', payloadHash: randomBytes(32).toString('hex') } });
+    expect(await conversations.notificationQuestions!(owner)).toEqual([]);
   });
 
   it('counts only enabled registrations when storing a PI question or update', async () => {

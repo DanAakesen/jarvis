@@ -852,6 +852,50 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
+    it('S31 a short reply keeps the open question behind a later update, and what was done is not offered as unanswered', async () => {
+      const question = 'Two calendar entries overlap. Should I remove them?';
+      const update = 'Unrelated news update.';
+      const questionId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+      const evidence = ['one', 'two'].map(id => ({
+        source: 'calendar', ref: `calendar:${id}`, identity: `calendar-event:${id}`, label: `Entry ${id}`,
+        observedAt: null, verifiedAt: '2026-11-21T21:00:02Z',
+      }));
+      const { rows, chatWorld, voiceWorld } = await runBoth({
+        title: 'S31 Open question behind a later update',
+        // A task stands in for the action; only its recorded outcome matters here.
+        ...sequence(['Yes remove them.', 'Yes.']),
+        rules: { 'PI input message (blocks removed)': rule('the earlier turn is named with the surface it was said on',
+          (chat: string[], voice: string[]) =>
+            JSON.stringify(chat) === JSON.stringify(voice).replace(/(channel\W+)voice/gu, '$1chat'), true) },
+        setup: async world => {
+          const asked = await world.deliverProactive(question, { evidence, followUpIds: [] });
+          await world.deliverProactive(update);
+          world.store.notificationQuestions = async () => [{ id: questionId, sessionId: asked.sessionId, messageId: asked.id,
+            summary: question, options: [], sentAt: '2026-11-21T22:00:00.000Z', expiresAt: '2026-11-22T22:00:00.000Z' }];
+        },
+        background: text => text === question || text === update,
+        script: [
+          { steps: [find('create task'), call('vault_task_create', () => ({ text: 'Synthetic removal' })),
+            { say: tools => confirmation(tools) }] },
+          { steps: [{ say: 'Which one do you mean?' }] },
+        ],
+      });
+      for (const world of [chatWorld, voiceWorld]) {
+        const [first, second] = world.foundry.requests.filter(request => request.kind === 'turn').map(turn =>
+          JSON.parse(turn.text!.split('\n').find(part => part.startsWith('{"outgoingProactiveMessage"'))!));
+        expect(first.outgoingProactiveMessage).toMatchObject({ text: update });
+        expect(first.otherProactiveQuestions).toEqual([
+          expect.objectContaining({ questionId, text: question, evidence, sinceAsked: 'no_owner_message' })]);
+        expect(first.conversationSinceQuestions).toBeUndefined();
+        expect(second.otherProactiveQuestions).toEqual([expect.objectContaining({ questionId, sinceAsked: 'owner_conversation' })]);
+        expect(second.conversationSinceQuestions[0]).toMatchObject({
+          role: 'dan', text: 'Yes remove them.', tools: expect.arrayContaining([{ tool: 'vault_task_create', outcome: 'ok' }]),
+        });
+        expect(second.conversationSinceQuestions.at(-1)).toMatchObject({ role: 'jarvis' });
+      }
+      expectParity(rows);
+    }, 90_000);
+
     it('S14 a replayed stream or a duplicated delivery stores nothing twice, and a reconnect keeps one conversation', async () => {
       const side = { chat: { equal: false, unchanged: false }, voice: { unchanged: false } };
       const { rows, chatWorld, voiceWorld } = await runBoth({

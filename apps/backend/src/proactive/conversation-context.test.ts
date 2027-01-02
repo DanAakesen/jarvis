@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { registerItemRoutes } from './item-routes.js';
 import { describe, expect, it } from 'vitest';
 import { createProactiveConversationContext, findingMaterial, type ConversationSelection } from './conversation-context.js';
+import type { ConversationHistoryMessage } from '../core/conversation-store.js';
 import type { Item } from './types.js';
 
 const owner = '11111111-1111-4111-8111-111111111111';
@@ -325,6 +326,229 @@ describe('proactive conversation context', () => {
     expect(text).toContain('Pick up winter tires');
     expect(text).not.toContain('Other owner task');
     expect(text).toContain('Never infer that a bare "yes" or brief reply to a newer unrelated message authorizes closing a task from earlierPendingProactiveMessage');
+  });
+});
+
+describe('an open question behind a later update', () => {
+  type Question = { messageId: string; sinceAsked?: string };
+  type Said = { messageId: string; role: string; tools?: unknown[]; text?: string };
+  const asked = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const alsoAsked = 'bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb';
+  const morning = new Date('2026-11-20T08:27:00.000Z');
+  const overnight = new Date('2026-11-20T01:28:00.000Z');
+  const delivery = (messageId: string, at: Date, text: string, calendar: readonly string[] = []) => ({
+    ownerObjectId: owner, runId: findingA, sessionId: '44', messageId, textHash: messageId.padStart(64, '0'), text, at,
+    evidence: calendar.map(ref => ({ source: 'calendar', ref, identity: ref, label: ref, observedAt: null, verifiedAt: at.toISOString() })),
+    followUpIds: [] as string[],
+  });
+  const removed = [{ id: '1', tool: 'calendar_delete_event', outcome: 'ok' as const, taskId: null }];
+  function world() {
+    const question = delivery('41', overnight, 'Two entries overlap. Should I remove them?', ['event-one', 'event-two']);
+    const state = {
+      sent: [question], open: [{ id: asked, sessionId: '44', messageId: '41' }], clock: morning,
+      said: [] as ConversationHistoryMessage[], questionsDown: false, questionsHang: false, historyDown: false,
+      selection: undefined as ConversationSelection | undefined,
+    };
+    const context = createProactiveConversationContext(owner, { async get() { return undefined; } }, {
+      async read() { return state.selection; },
+      async select(value) { state.selection = value; return true; },
+      async message(target) { return state.sent.find(item => item.messageId === target.messageId); },
+    }, {
+      async latestProactiveMessage() { return state.sent.at(-1); },
+      async recentProactiveMessages(_owner, _since, limit) { return [...state.sent].reverse().slice(0, limit); },
+    }, () => state.clock, {
+      async notificationQuestions(requested) {
+        if (state.questionsHang) return new Promise<never>(() => {});
+        if (state.questionsDown) throw new Error('unavailable');
+        return requested === owner ? state.open.map(item => ({
+          ...item, summary: '', options: [], expiresAt: morning.toISOString(),
+          sentAt: state.sent.find(sent => sent.messageId === item.messageId)!.at.toISOString(),
+        })) : [];
+      },
+      async getHistory({ limit, before }) {
+        if (state.historyDown) throw new Error('unavailable');
+        const eligible = state.said.filter(item => !before || BigInt(item.id) < BigInt(before))
+          .sort((a, b) => Number(a.id) - Number(b.id));
+        return { messages: eligible.slice(-limit), nextCursor: eligible.length > limit ? eligible.at(-limit)!.id : null };
+      },
+    });
+    /** A stored Chat or Voice turn; Dan's message carries the tools its reply ran, as the tool store does. */
+    const say = (id: number, role: 'dan' | 'jarvis', text: string, toolCalls: ConversationHistoryMessage['toolCalls'] = []) => {
+      state.said.push({
+        id: String(id), sessionId: '44', channel: 'chat', language: 'en', role, text, model: role === 'dan' ? null : 'pi',
+        at: new Date(overnight.getTime() + id * 60_000), interrupted: false, voiceMinutes: null, toolCalls, attachments: [],
+      });
+    };
+    const read = async (answerTo?: { messageId: string; sessionId: string }, current?: string) => {
+      const text = (await context.read(owner, answerTo, current))!;
+      return JSON.parse(text.slice(text.lastIndexOf('\n') + 1)) as {
+        outgoingProactiveMessage?: Question; otherProactiveQuestions?: Question[]; conversationSinceQuestions?: Said[];
+        omittedOwnerMessages?: number; proactiveQuestionsStatus?: string; earlierPendingProactiveMessage?: Question;
+      };
+    };
+    const update = (id: string) => state.sent.push(delivery(id, new Date('2026-11-20T06:16:00.000Z'), 'Unrelated news update.'));
+    const alsoAsk = (id: string) => {
+      state.sent.push(delivery(id, new Date('2026-11-20T06:20:00.000Z'), 'Should I move the third one?', ['event-three']));
+      state.open.unshift({ id: alsoAsked, sessionId: '44', messageId: id });
+    };
+    return { state, context, read, say, update, alsoAsk };
+  }
+
+  it('keeps a question asked after Dan opened a message the evening before, until he opens something later', async () => {
+    const t = world();
+    t.state.sent.unshift(
+      delivery('39', new Date('2026-11-19T21:00:00.000Z'), 'Evening summary.'),
+      delivery('40', new Date('2026-11-19T21:30:00.000Z'), 'Should I book the table?'),
+    );
+    // Asked after the opened message but before he opened it, so the opening covers it.
+    t.state.open.push({ id: alsoAsked, sessionId: '44', messageId: '40' });
+    t.state.clock = new Date('2026-11-19T22:00:00.000Z');
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '39' });
+    t.update('42');
+    t.state.clock = morning;
+    t.say(43, 'dan', 'Yes remove them');
+    const reply = await t.read(undefined, '43');
+    expect(reply.outgoingProactiveMessage).toMatchObject({ messageId: '39' });
+    expect(reply).toMatchObject({ newerProactiveMessage: { messageId: '42' } });
+    expect(reply.otherProactiveQuestions).toEqual([
+      expect.objectContaining({ messageId: '41', questionId: asked, sinceAsked: 'no_owner_message' })]);
+    // A notification reply stays bound to its own message, and a later opening covers the overnight question too.
+    expect((await t.read({ sessionId: '44', messageId: '40' })).otherProactiveQuestions).toBeUndefined();
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '42' });
+    expect((await t.read(undefined, '43')).otherProactiveQuestions).toBeUndefined();
+  });
+
+  it('hands the morning reply the unanswered question and its evidence beside any number of later updates', async () => {
+    const t = world();
+    t.update('42');
+    t.say(43, 'dan', 'Yes remove them'); // the reply being answered is not evidence about the question
+    const context = await t.read(undefined, '43');
+    expect(context.outgoingProactiveMessage).toMatchObject({ messageId: '42' });
+    expect(context.otherProactiveQuestions).toEqual([expect.objectContaining({
+      questionId: asked, sessionId: '44', messageId: '41', text: 'Two entries overlap. Should I remove them?',
+      evidence: t.state.sent[0]!.evidence, sentAt: overnight.toISOString(), sinceAsked: 'no_owner_message',
+    })]);
+    expect(context.conversationSinceQuestions).toBeUndefined();
+    for (let id = 44; id < 52; id++) t.update(String(id));
+    expect((await t.read(undefined, '43')).otherProactiveQuestions).toEqual([expect.objectContaining({ messageId: '41' })]);
+    expect(await t.context.read(findingB)).toBeUndefined();
+  });
+
+  it('shows what happened after a completed action instead of calling the question unanswered again', async () => {
+    const t = world();
+    t.update('42');
+    t.say(43, 'dan', 'Yes remove them', removed);
+    t.say(44, 'jarvis', 'Removed both.');
+    t.say(45, 'dan', 'What is the weather?');
+    t.say(46, 'jarvis', 'Sunny. Want the week too?');
+    t.say(47, 'dan', 'yes');
+    const context = await t.read(undefined, '47');
+    expect(context.otherProactiveQuestions).toEqual([expect.objectContaining({ messageId: '41', sinceAsked: 'owner_conversation' })]);
+    expect(context.conversationSinceQuestions).toEqual([
+      { messageId: '43', sessionId: '44', channel: 'chat', role: 'dan', at: t.state.said[0]!.at.toISOString(),
+        text: 'Yes remove them', tools: [{ tool: 'calendar_delete_event', outcome: 'ok' }] },
+      expect.objectContaining({ messageId: '44', role: 'jarvis', text: 'Removed both.' }),
+      expect.objectContaining({ messageId: '45' }),
+      expect.objectContaining({ messageId: '46' }),
+    ]);
+    // Replying from the notification afterwards targets the question and carries the same evidence.
+    const answered = await t.read({ sessionId: '44', messageId: '41' });
+    expect(answered.outgoingProactiveMessage).toMatchObject({ messageId: '41', sinceAsked: 'owner_conversation' });
+    expect(answered.conversationSinceQuestions![0]).toMatchObject({ messageId: '43' });
+    expect(answered.otherProactiveQuestions).toBeUndefined();
+  });
+
+  it('keeps a question after unrelated talk, lists unanswered ones first and bounds the excerpt', async () => {
+    const t = world();
+    t.say(42, 'dan', 'What is the weather?');
+    t.say(43, 'jarvis', 'Sunny.');
+    t.alsoAsk('50');
+    t.update('51');
+    const context = await t.read();
+    expect(context.otherProactiveQuestions).toEqual([
+      expect.objectContaining({ messageId: '50', sinceAsked: 'no_owner_message' }),
+      expect.objectContaining({ messageId: '41', sinceAsked: 'owner_conversation' }),
+    ]);
+    expect(context.conversationSinceQuestions!.map(item => item.messageId)).toEqual(['42', '43']);
+    for (let id = 60; id < 80; id += 2) {
+      t.say(id, 'dan', id === 70 ? 'api_key=sk-synthetic-0000000000000000' : 'Question ' + id, id === 68 || id === 70 ? removed : []);
+      t.say(id + 1, 'jarvis', 'Answer ' + id);
+    }
+    t.say(80, 'dan', 'No, keep them'); // a spoken decline runs no tool
+    t.say(81, 'jarvis', 'Keeping them.');
+    const busy = await t.read();
+    // Four turns per question: the first two, the latest and the latest that ran tools.
+    expect(busy.conversationSinceQuestions!.map(item => item.messageId))
+      .toEqual(['42', '43', '60', '61', '62', '63', '70', '71', '80', '81']);
+    expect(busy.conversationSinceQuestions!.find(item => item.messageId === '70')).not.toHaveProperty('text');
+    expect(busy.conversationSinceQuestions!.at(-2)).toMatchObject({ text: 'No, keep them' });
+    expect(busy.omittedOwnerMessages).toBe(7);
+    expect(busy.otherProactiveQuestions!.map(item => item.sinceAsked)).toEqual(['owner_conversation', 'owner_conversation']);
+  });
+
+  it('never reports a question as unanswered when the conversation after it cannot be established', async () => {
+    const t = world();
+    t.update('42');
+    t.state.historyDown = true;
+    expect((await t.read()).otherProactiveQuestions).toEqual([expect.objectContaining({ sinceAsked: 'unknown' })]);
+    t.state.historyDown = false;
+    for (let id = 100; id < 301; id++) t.say(id, 'jarvis', 'Background words');
+    expect((await t.read()).otherProactiveQuestions).toEqual([expect.objectContaining({ sinceAsked: 'unknown' })]);
+  });
+
+  it('tells a failed or slow question read apart from no open question and keeps the rest', async () => {
+    const t = world();
+    t.update('42');
+    t.state.open = [];
+    expect(Object.keys(await t.read())).toEqual(['outgoingProactiveMessage']);
+    t.state.questionsDown = true;
+    expect(await t.read()).toMatchObject({
+      outgoingProactiveMessage: { messageId: '42' }, proactiveQuestionsStatus: 'unavailable',
+    });
+    t.state.questionsDown = false;
+    t.state.questionsHang = true;
+    expect(await t.read()).toMatchObject({
+      outgoingProactiveMessage: { messageId: '42' }, proactiveQuestionsStatus: 'unavailable',
+    });
+    t.state.sent = [];
+    t.state.questionsHang = false;
+    t.state.questionsDown = true;
+    expect(await t.context.read(owner)).toBe(JSON.stringify({ proactiveQuestionsStatus: 'unavailable' }));
+  });
+
+  it('adds no other question beside a message Dan opened, and keeps newer ones referable', async () => {
+    const t = world();
+    t.update('42');
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '42' });
+    expect(Object.keys(await t.read())).toEqual(['outgoingProactiveMessage']);
+    t.alsoAsk('43');
+    const newer = await t.read();
+    expect(newer).toMatchObject({
+      outgoingProactiveMessage: { messageId: '42' },
+      newerProactiveMessage: { messageId: '43', questionId: alsoAsked, sinceAsked: 'no_owner_message' },
+    });
+    expect(newer.otherProactiveQuestions).toBeUndefined();
+    await t.context.selectMessage!(owner, { sessionId: '44', messageId: '41' });
+    const opened = await t.read();
+    expect(opened.outgoingProactiveMessage).toMatchObject({ messageId: '41', questionId: asked });
+    expect(opened.otherProactiveQuestions).toBeUndefined();
+  });
+
+  it('bounds the questions by count and size without displacing the latest update', async () => {
+    const t = world();
+    t.state.open = [];
+    for (let id = 50; id < 58; id++) {
+      t.state.sent.push(delivery(String(id), overnight, 'q'.repeat(1_500)));
+      t.state.open.unshift({ id: asked.slice(0, -2) + id, sessionId: '44', messageId: String(id) });
+    }
+    t.update('60');
+    expect((await t.read()).otherProactiveQuestions!.map(item => item.messageId))
+      .toEqual(['57', '56', '55', '54', '53']);
+    t.state.sent.at(-1)!.text = 'n'.repeat(28_000);
+    const tight = await t.read();
+    expect(tight.outgoingProactiveMessage!.messageId).toBe('60');
+    expect(tight.otherProactiveQuestions![0]!.messageId).toBe('57');
+    expect(tight.otherProactiveQuestions!.length).toBeLessThan(5);
   });
 });
 

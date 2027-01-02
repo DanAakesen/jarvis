@@ -1114,7 +1114,7 @@ return {
               attachmentContext.length === 0 && !visualContext && !homeBriefing && !selection &&
               request.body.sharedScreenContext === undefined && mayOpenWindowsApp(request, turnWindowsOrigin)) {
             // Read beside the check, so a message that goes on to PI does not wait for both in turn.
-            contextRead = app.proactiveConversationContext?.read(request.principal!.objectId);
+            contextRead = app.proactiveConversationContext?.read(request.principal!.objectId, undefined, userMessage.id);
             void contextRead?.catch(() => {});
             appOpen = await runWindowsChatAppOpen(request, app.reflexClassifier, text, userMessage.id, turnWindowsOrigin,
               controller.signal, (phase, startedAt) => logChatLatency(request, phase, startedAt),
@@ -1223,7 +1223,8 @@ return {
                 };
                 let proactiveContext: string | undefined = isSteering ? undefined : questionContext;
                 if (!proactiveContext && !session.runtimeTest && app.proactiveConversationContext) {
-                  const readPromise = contextRead ?? app.proactiveConversationContext.read(request.principal!.objectId);
+                  const readPromise = contextRead ??
+                    app.proactiveConversationContext.read(request.principal!.objectId, undefined, userMessage.id);
                   contextRead = undefined;
                   // Only the owner context read is independent. A possible draft save still has to pass the gate below first.
                   if (boundVisualFrame && !isSteering && !isUiNavigationDraftSaveIntent(turnText)) {
