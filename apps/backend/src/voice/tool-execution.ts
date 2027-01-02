@@ -807,6 +807,9 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
         ...(draftCommitOutcome === 'uncertain' || result.retainedResult === 'mixed_change' || result.retainedResult === 'unverified_booking'
           ? { uncertainEffect: true, doNotRetry: true }
           : result.retainedResult === 'partial_change' || result.retainedResult === 'failed_booking' ? { doNotRetry: true } : {}),
+        // An answered turn still says when a saved calendar event's drive is unconfirmed or missing.
+        ...(result.travelGap === 'unverified' ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true }
+          : result.travelGap ? { status: 'partial', doNotRetry: true } : {}),
         // A successful tool call can still describe an unverified effect.
         ...(pcTurn.unconfirmed
           ? { status: 'unverified', uncertainEffect: true, outcomeUnknown: true, doNotRetry: true } : {}),

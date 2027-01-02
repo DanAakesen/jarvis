@@ -233,6 +233,11 @@ export interface PiTurnGrant {
     readonly unresolved?: { readonly intent?: string };
     /** A failed batch still proved that specific items completed. The entire action never counts as successful. */
     readonly partialChange?: true;
+    /**
+     * A calendar event saved while its travel block was not: unconfirmed or missing. `saved` is the receipt of the event alone, used
+     * once a later call of this turn settles the block. Unlike `partialChange` it never replaces the model's own answer.
+     */
+    readonly travelGap?: { readonly state: 'unverified' | 'missing'; readonly eventId: string; readonly saved?: string };
     /** A Calendar batch stopped without a confirmed item. This is evidence of failure, never of a change. */
     readonly bookingFailure?: true;
     /** A failed attempt that a later call of this turn provably replaced (`pi/mcp.ts`). It is neither told nor counted. */

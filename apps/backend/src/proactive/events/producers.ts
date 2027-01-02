@@ -8,7 +8,7 @@ import { hasCredentialMarker } from '../../core/memory-policy.js';
 import { dayKey, localTimeLabel } from '../time.js';
 import type { SourceFact } from '../types.js';
 import { EVENT_DETAIL_MAX_BYTES, EVENT_SUMMARY_MAX, type ProactiveEventInput } from './types.js';
-import { contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
+import { calendarSpanContent, contentField, EVENT_CONTENT_KEY, eventContent } from './content.js';
 import { groupKey } from './priority/signals.js';
 
 /**
@@ -354,10 +354,11 @@ export function factEvent(source: 'mail' | 'calendar', fact: SourceFact, now: Da
   if (fact.startsAt) detail.startsAt = fact.startsAt;
   if (fact.endsAt) detail.endsAt = fact.endsAt;
   if (fact.allDay !== undefined) detail.allDay = fact.allDay;
+  // An all-day fact holds Copenhagen midnights, so its days are read back in that zone.
+  const day = (instant: string | null | undefined) => instant && fact.allDay ? dayKey(new Date(instant)) : instant ?? undefined;
   const content = eventContent(
     contentField(source === 'mail' ? 'Mail' : 'Calendar entry', fact.text, 300),
-    fact.startsAt ? `Starts: ${fact.startsAt}` : undefined,
-    fact.endsAt ? `Ends: ${fact.endsAt}` : undefined,
+    ...calendarSpanContent(day(fact.startsAt), day(fact.endsAt)),
   );
   if (content) detail[EVENT_CONTENT_KEY] = content;
   const observed = Date.parse(fact.observedAt);

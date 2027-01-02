@@ -38,6 +38,7 @@ import { partialNote } from '../core/list-readout.js';
 import { wantsVisualPresentation } from '../core/native-results.js';
 import { failedText, intentOf, isRecord, type ToolReceipt } from '../core/tool-receipt.js';
 import { toldBy, unresolvedReceipt } from './tool-telling.js';
+import { calendarTravelGap } from '../core/tool-calls.js';
 
 const maxFullResults = 3;
 const maxOtherResults = 5;
@@ -452,6 +453,22 @@ function supersedeAttempts(grant: PiTurnGrant, done: VisualAttempt & { readonly 
       if (replaced) list[at] = { ...earlier, superseded: true };
     });
   }
+}
+
+/** A save whose drive is still open, with the event's own receipt for when a later call settles the drive. */
+function openTravelGap(tool: Pick<RegisteredTool, 'receipt'>, state: 'unverified' | 'missing', args: Record<string, unknown>,
+  result: Record<string, unknown>): NonNullable<PiTurnGrant['receipts'][number]['travelGap']> {
+  const event = tool.receipt ? receiptOutcome(tool.receipt, args, { ...result, travel: undefined }) : undefined;
+  return { state, eventId: String(result.eventId), ...(event?.kind === 'changed' ? { saved: event.confirmation } : {}) };
+}
+
+/** A later verified drive to the same appointment settles what its save left open. */
+function settleTravelGap(grant: PiTurnGrant, eventId: unknown): void {
+  grant.receipts.forEach((receipt, at) => {
+    if (!receipt.travelGap || receipt.travelGap.eventId !== eventId) return;
+    const { travelGap, ...settled } = receipt;
+    grant.receipts[at] = { ...settled, ...(travelGap.saved ? { answer: travelGap.saved } : {}) };
+  });
 }
 
 /** The name a visual uses for a read of this turn in `call_tool` `shows`. */
@@ -1399,11 +1416,13 @@ export function createPiMcpRoutes(options: {
                 (readOnly && saysSomethingIsMissing(parsed.result));
               const gap = chat && outcome === 'ok' && incomplete ? partialVisual || partialNote[grant.language ?? 'en'] : undefined;
               if (chat && outcome === 'ok' && readOnly && !told.failed && !attached) resultRef = nextRef(grant);
+              const travelGap = outcome === 'ok' ? calendarTravelGap(tool.name, parsed.result) : undefined;
               const receipt = {
                 confirmation,
                 action: effect === 'action',
                 area: tool.moduleId,
                 ...told,
+                ...(travelGap ? { travelGap: openTravelGap(tool, travelGap, input.arguments, parsed.result as Record<string, unknown>) } : {}),
                 ...(tool.partialReadout && told.answer !== undefined ? { partialReadout: true as const } : {}),
                 ...(readout?.link && told.answer !== undefined ? { link: readout.link } : {}),
                 ...(outcome === 'ok' && parsed.visual === true && partialVisual === undefined ? { visual: true } : {}),
@@ -1414,6 +1433,8 @@ export function createPiMcpRoutes(options: {
                 ...(presents ? { presentationOnly: true as const } : {}),
               };
               grant.receipts.push(receipt);
+              if (tool.name === 'calendar_add_travel_buffer' && outcome === 'ok' && isRecord(parsed.result) &&
+                  parsed.result.status === 'completed') settleTravelGap(grant, input.arguments.toEventId);
               if (chat) {
                 const attempt = { tool: tool.name, args: input.arguments, shows,
                   composes: tool.composesVisual === true && (tool.presentationOnly === undefined || presents) };

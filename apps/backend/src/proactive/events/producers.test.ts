@@ -379,6 +379,16 @@ describe('mail and calendar change poller', () => {
     expect(factEvent('calendar', fact('x'), NOW).occurredAt).toEqual(NOW);
   });
 
+  it('names an all-day span by the days it covers and keeps the provider instants', () => {
+    // Facts hold Copenhagen midnights with an exclusive end; this span crosses the March clock change.
+    const span = { kind: 'event' as const, allDay: true, startsAt: '2027-03-26T23:00:00.000Z', endsAt: '2027-03-28T22:00:00.000Z' };
+    const event = factEvent('calendar', fact('Offsite', span), NOW);
+    expect(event.detail.content).toBe('Calendar entry: Offsite | All day: 2027-03-27 through 2027-03-28 (last day included)');
+    expect(event.detail).toMatchObject({ startsAt: span.startsAt, endsAt: span.endsAt, allDay: true });
+    expect(factEvent('calendar', fact('Holiday', { ...span, endsAt: '2027-03-27T23:00:00.000Z' }), NOW).detail.content)
+      .toBe('Calendar entry: Holiday | All day: 2027-03-27');
+  });
+
   it('tells the scorer when the subject is and that the owner is concerned, never the content or the source name', () => {
     const planning = fact('Planning', { kind: 'event', startsAt: '2026-11-16T09:00:00.000Z', endsAt: '2026-11-16T10:00:00.000Z' });
     expect(factEvent('calendar', planning, NOW).signals)

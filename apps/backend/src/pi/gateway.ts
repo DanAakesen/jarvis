@@ -11,7 +11,7 @@ import {
 import { PI_MCP_SERVER_LABEL, PI_MODEL, PI_PREVIEW_HEADER, PI_REASONING_EFFORT } from './definition.js';
 import { answerClientTool, argumentKeyNames, type ClientToolOutcome } from './client-tools.js';
 import { PiGatewayError } from './errors.js';
-import { failureWords, hasItemizedBooking, recoveryWords, type BookingResult } from './tool-telling.js';
+import { failureWords, hasItemizedBooking, recoveryWords, travelGapOf, type BookingResult } from './tool-telling.js';
 import { detectLanguage } from '../proactive/language.js';
 import { isBrainFailureDetail, type BrainGatewayStage } from './brain/outcomes.js';
 import type { BrainRoute } from './brain/route.js';
@@ -327,6 +327,8 @@ interface PiTurnInput extends ConversationAgentInput {
   readonly onBookingRecovery?: (read: () => string | undefined) => void;
   /** The provider finished with an incomplete Calendar batch, possibly with zero confirmed appointments. */
   readonly onBookingAnswer?: (kind: BookingResult) => void;
+  /** A finished turn saved a calendar event whose drive is still unconfirmed or missing. */
+  readonly onTravelGap?: (state: 'unverified' | 'missing') => void;
   /** Calendar can establish a risk for unbound Live speech before the tool returns to PI. */
   readonly onIncompleteCalendarBatch?: () => void;
   /** Called once per dispatched batch. The returned observer ends the pending interval at the provider outcome. */
@@ -2158,6 +2160,8 @@ export function createPiGateway(options: PiGatewayOptions): PiGateway {
         if (!visualIsTheAnswer(grant, true)) throw new PiGatewayError('pi_failed', 'no_reply', { detail: 'no_final_reply' });
         try { input.onVisualAnswer?.(); } catch { /* Observing the turn never changes it. */ }
       }
+      const travelGap = travelGapOf(grant.receipts);
+      if (travelGap) input.onTravelGap?.(travelGap);
       if (segment.trim()) {
         options.greetingContinuity?.recordPiReply({
           channel: input.channel === 'voice' ? 'voice' : 'chat',

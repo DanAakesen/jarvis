@@ -146,6 +146,11 @@ export interface Recovery {
 
 const unique = (items: string[]): string[] => items.filter((item, at) => items.indexOf(item) === at);
 
+/** What the turn's receipts still leave open about travel: unconfirmed outranks missing. */
+export const travelGapOf = (receipts: PiTurnGrant['receipts']): 'unverified' | 'missing' | undefined =>
+  receipts.some(receipt => receipt.travelGap?.state === 'unverified') ? 'unverified'
+    : receipts.some(receipt => receipt.travelGap) ? 'missing' : undefined;
+
 export const hasItemizedBooking = (receipts: RecoveryEvidence['receipts']): boolean =>
   receipts.some(receipt => receipt.action && (receipt.partialChange || receipt.bookingFailure) && receipt.answer);
 
@@ -205,11 +210,13 @@ export function recoveryWords(evidence: RecoveryEvidence): Recovery {
   const complete = answers.length > 0 && succeeded.every(receipt => receipt.visual === true || (!receipt.action && !receipt.partialReadout && receipt.answer !== undefined));
   // A read that finished and left nothing to tell is a reply that was not written, never the sentence for a failed lookup.
   const readSucceeded = succeeded.some(receipt => !receipt.action);
-  const uncertain = unresolved.length > 0 || evidence.unverified;
+  // A saved event with an unconfirmed or missing drive is never a wholly confirmed change.
+  const travelGap = travelGapOf(receipts);
+  const uncertain = unresolved.length > 0 || evidence.unverified || travelGap === 'unverified';
   // The write ledger takes precedence in either order. A scoped readout alone is eligible only on a verified read-only turn.
   let retainedResult: RetainedResult | undefined;
   if (receipts.some(receipt => hasChange(receipt) && receipt.answer?.trim())) {
-    const incomplete = receipts.some(receipt => receipt.action && (receipt.partialChange || receipt.failed));
+    const incomplete = Boolean(travelGap) || receipts.some(receipt => receipt.action && (receipt.partialChange || receipt.failed));
     retainedResult = uncertain ? 'mixed_change' : incomplete ? 'partial_change' : 'confirmed_change';
   } else if (receipts.some(receipt => receipt.action && receipt.bookingFailure && receipt.answer)) {
     retainedResult = uncertain ? 'unverified_booking' : 'failed_booking';

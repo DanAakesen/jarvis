@@ -29,7 +29,7 @@ import { gmailHeaders } from '../../google/tools.js';
 import { calendarRef, discoverCalendars, isStaleCalendar, occurrenceKey, type PersonalCalendar } from '../sources/calendar-reader.js';
 import { cleanSourceText } from '../sources/shared.js';
 import { decodeHeaderWords } from '../sources/mail.js';
-import { contentField, EVENT_CONTENT_KEY, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
+import { calendarSpanContent, contentField, EVENT_CONTENT_KEY, EVENT_CONTENT_MAX_BYTES, eventContent } from './content.js';
 import { EVENT_DETAIL_MAX_BYTES, type ProactiveEventSink } from './types.js';
 import { groupKey } from './priority/signals.js';
 
@@ -333,7 +333,7 @@ export function createGoogleChanges(options: {
           if ((!copy || !emitted.has(copy)) && (!echo || (!mirrorChanged && !mirrorDeclined))) {
             const content = eventContent(
               `Change: ${kind.slice(6)}`, contentField('Title', title, 140),
-              start ? `Starts: ${start}` : undefined, end ? `Ends: ${end}` : undefined,
+              ...calendarSpanContent(start, end),
               moved && previous.start ? `Was: ${previous.start}` : undefined,
               moved && previous.location !== location ? contentField('Place', location, 100) : undefined,
             );
@@ -353,8 +353,7 @@ export function createGoogleChanges(options: {
             const declineContent = eventContent(
               'Work calendar declined',
               contentField('Title', title, 140),
-              start ? `Starts: ${start}` : undefined,
-              end ? `Ends: ${end}` : undefined,
+              ...calendarSpanContent(start, end),
               location ? contentField('Place', location, 100) : undefined,
             );
             const declineContentPart = declineContent ? { [EVENT_CONTENT_KEY]: declineContent } : {};

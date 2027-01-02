@@ -361,6 +361,16 @@ function coversDrive(event: Record<string, unknown>, from?: string, to?: string)
     details.some(line => words(line) === words(`From ${from} to ${to}.`));
 }
 
+/** The two ends a block's route line states, as this tool writes it. */
+function statedRoute(event: Record<string, unknown>): { from: string; to: string } | undefined {
+  const line = typeof event.description === 'string' ? event.description.split('\n')[0]! : '';
+  const route = /^From (.+?) to (.+)\.$/u.exec(line);
+  return route ? { from: route[1]!, to: route[2]! } : undefined;
+}
+
+/** The same place, also when one name adds a street or a town to the other. */
+const samePlace = (left: string, right: string) => words(left).includes(words(right)) || words(right).includes(words(left));
+
 function localDateParts(date: Date, timeZone: string): { year: number; month: number; day: number } {
   const parts = new Intl.DateTimeFormat('en-GB', {
     timeZone,
@@ -577,7 +587,8 @@ function travelReport(value: unknown, timeZone: string): string {
   }
   // The writer returns the removed leg's id. Its removal stays unmentioned.
   if (leg.status === 'conflict') return leg.eventId ? '' : ', but travel conflicts with the calendar';
-  return ', but travel still needs checking';
+  if (leg.status === 'unverified') return ", but I couldn't confirm the travel block, so check the calendar before adding it again";
+  return ', but no travel block was added';
 }
 
 /** `: time from … to …; place from … to …` for a receipt, or nothing when the result names no change. */
@@ -1785,6 +1796,22 @@ export function createGoogleModule(
                 if (existing) { id = candidate; break; }
               }
             }
+            // A leg written with one appointment is keyed by that end alone. Before adding the drive between both, take up the
+            // block either end already holds for these hours, unless it states another place to start from or go to.
+            if (!missingOnly && !existing && origin && destination) {
+              for (const [identity, sameJourney] of [
+                [destination, (block: Record<string, unknown>) => { const stated = statedRoute(block); return !stated || !from || samePlace(stated.from, from); }],
+                [origin, (block: Record<string, unknown>) => { const stated = statedRoute(block); return stated ? Boolean(to) && samePlace(stated.to, to!) : coversDrive(block, from, to); }],
+              ] as const) {
+                const block = await personalEvent(google, calendars, travelEventId(identity));
+                const times = block && block.status !== 'cancelled' && !declinedByDan(block) ? eventTimes(block, timeZone) : undefined;
+                if (times && times.start < end && times.end > start && sameJourney(block!)) {
+                  existing = block;
+                  id = travelEventId(identity);
+                  break;
+                }
+              }
+            }
             if (missingOnly && (existing || known)) await wakeWrites.record(id, undefined, aliases);
             if (known && !existing) {
               google.calendarCounts?.({ legsSkipped: 1 });
@@ -1821,7 +1848,13 @@ export function createGoogleModule(
               const times = eventTimes(event, timeZone);
               if (!times) return incompleteCalendar(google);
               if (times.start >= end || times.end <= start) continue;
-              if (!existing && object(event.start)?.dateTime && coversDrive(event, from, to)) {
+              // A drive between two appointments is keyed by both, so a later request naming only the arrival finds it here:
+              // Jarvis's own block that arrives at the same minute at the same place is this journey.
+              const stated = !existing && destination && !origin && to && +times.end === +end &&
+                madeByJarvis(String(event.id), event) && object(object(event.extendedProperties)?.private)?.[mailThreadProperty] === undefined
+                ? statedRoute(event) : undefined;
+              const sameArrival = Boolean(stated && samePlace(stated.to, to!) && (!from || samePlace(stated.from, from)));
+              if (!existing && object(event.start)?.dateTime && (sameArrival || coversDrive(event, from, to))) {
                 google.calendarCounts?.({ legsSkipped: 1 });
                 return { status: 'completed', changed: false, eventId: event.id, detail: 'Travel already exists.' };
               }
@@ -2165,23 +2198,26 @@ export function createGoogleModule(
               ? { start: { dateTime: input.startDateTime }, end: { dateTime: input.endDateTime } }
               : typeof input.startDate === 'string' && typeof input.endDate === 'string'
                 ? { start: { date: input.startDate }, end: { date: input.endDate } } : {}),
-          }, timeZone)) + travelReport(result.travel, timeZone);
+          }, timeZone));
+          // Travel comes last so the saved event's changes are told before what happened to its travel.
+          const travel = travelReport(result.travel, timeZone);
+          const changed = changedText || travel;
           if (result.workCalendarChange === 'removed') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and removed it from your work calendar${travel}.`
               : `I removed ${eventName} from your work calendar.`;
           }
           if (result.workCalendarChange === 'excluded') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and kept it out of your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and kept it out of your work calendar${travel}.`
               : `I kept ${eventName} out of your work calendar.`;
           }
           if (result.workCalendarChange === 'added') {
-            return changedText
-              ? `I changed ${eventName} on your calendar${changedText} and added it to your work calendar.`
+            return changed
+              ? `I changed ${eventName} on your calendar${changedText} and added it to your work calendar${travel}.`
               : `I added ${eventName} to your work calendar.`;
           }
-          return `I changed ${eventName} on your calendar${changedText}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}.`;
+          return `I changed ${eventName} on your calendar${changedText}${result.workCalendarMirrored === true ? ' and updated your work calendar' : ''}${travel}.`;
         },
       },
       execute: async (raw, request, signal) => {
@@ -2450,16 +2486,23 @@ export function createGoogleModule(
                 let detail = 'The event was updated in Google Calendar.';
                 if (travel && location && arrival && arrival > now()) {
                   // The place is already saved. Keep its outcome even if the second write conflicts or fails.
+                  let writing = false;
                   try {
                     const drive = await travel.place(request.server, source.sessionId, target.id, location, arrival);
                     if (drive) {
                       const add = tools.find(tool => tool.name === 'calendar_add_travel_buffer')!;
+                      writing = true;
                       travelResult = object(await add.execute(drive, request, confirmSignal));
                     } else {
                       detail = 'Place saved. Use any matching drive now with calendar_add_travel_buffer and toEventId. Report no driving time only if none returned.';
                     }
-                  } catch {
-                    travelResult = { status: 'unverified', detail: 'Check the calendar before retrying travel.' };
+                  } catch (error) {
+                    // Only a refusal, a rejected write or a failure before writing proves that no block was added.
+                    const notWritten = !writing || error instanceof ToolRefusal ||
+                      (error instanceof ToolFailure && !error.outcomeUnknown);
+                    travelResult = notWritten
+                      ? { status: 'failed', detail: 'The place is saved, but no travel block was added.' }
+                      : { status: 'unverified', detail: 'The place is saved. The travel block may or may not exist: read the primary calendar before retrying travel.' };
                   }
                 }
                 return {

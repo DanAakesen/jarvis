@@ -205,6 +205,9 @@ describe('the confirmation of a failed or refused tool call', () => {
       .toBe('Already handled; nothing was changed.');
     expect(confirmToolCall('calendar_create_event', 'ok', { status: 'completed', replayed: true }))
       .toBe('Already handled; nothing was changed.');
+    // A repeat of a saved place whose travel is unknown still says so.
+    expect(confirmToolCall('calendar_update_event', 'ok', { status: 'completed', replayed: true, travel: { status: 'unverified' } }))
+      .toBe('Already handled; nothing was changed. The travel block is still unconfirmed, so check the calendar before adding it again.');
     expect(confirmToolCall('gym_lifts', 'ok', { status: 'unavailable', reason: 'Max lift history is temporarily unavailable.' }, { effect: 'read' }))
       .toBe('Not done. Max lift history is temporarily unavailable.');
     expect(confirmToolCall('pi_note', 'ok', { path: 'PI/Notes/Deploys.md', created: false, changed: true }, { effect: 'action' }))

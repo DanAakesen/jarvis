@@ -212,6 +212,9 @@ describe('Google proactive synchronization', () => {
     expect(f.events[0]?.detail).toMatchObject({ eventId: 'event-1', previousStart: '2027-07-14', start: '2027-09-10' });
     expect(f.events[0]?.signals).toEqual({ ownerDirect: true, subjectAt: new Date('2027-09-10') });
     expect(f.events[1]?.detail).toMatchObject({ title: 'Offsite', start: '2027-09-10' });
+    // Google's end date is the day after the entry, so screening reads the covered day and the detail keeps the provider value.
+    expect(f.events[0]?.detail).toMatchObject({ end: '2027-09-11', content: expect.stringContaining('All day: 2027-09-10 |') });
+    expect(f.events[0]?.detail.content).not.toMatch(/Ends:/u);
   });
 
   it.each([

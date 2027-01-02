@@ -7,7 +7,7 @@ import { pcTurn, isChromeStep, paneRequests } from '../pc/pc-tools.js';
 import { classifyResult, classifyResultStatus, receiptOutcome } from '../pi/action-outcome.js';
 import { isPiDispatch } from './pi-authority.js';
 import type { BackendModule } from '../modules.js';
-import { confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
+import { calendarTravelGap, confirmToolCall, isOpenedUnverifiedPcResult, unexpectedToolFailure, type ToolCallOutcome } from './tool-calls.js';
 import { declaredEffectOf, dispatchFieldsOf, effectOf, isCurrentAssistantTool, ToolFailure, ToolRefusal } from './tool-registry.js';
 import { registerSettingsRoutes } from './settings.js';
 import {
@@ -544,10 +544,11 @@ export const coreModule: BackendModule = {
           const batch = category === 'partial' && Array.isArray(action?.items) && action.items.length > 0
             ? action.items.map((item: unknown) => isObject(item) ? classifyResultStatus(item.status) : undefined)
             : undefined;
-          const unknown = (outcome === 'error' && isObject(result) && result.outcomeUnknown === true) ||
+          const travelGap = outcome === 'ok' ? calendarTravelGap(tool.name, result) : undefined;
+          const unknown = (outcome === 'error' && isObject(result) && result.outcomeUnknown === true) || travelGap === 'unverified' ||
             (batch ? batch.includes('unverified') : category === 'unverified' || category === 'partial' ||
               (outcome === 'ok' && action && tool.receipt && receiptOutcome(tool.receipt, request.body, action).kind === 'unconfirmed'));
-          const status: JarvisToolCallStatus | undefined = batch?.includes('done_with_proof') ? 'partial'
+          const status: JarvisToolCallStatus | undefined = travelGap || batch?.includes('done_with_proof') ? 'partial'
             : batch && !unknown && batch.every(item => item === 'not_done') ? 'not_completed' : toolCallStatus;
           const work = request.jarvisPi === 'wake' ? undefined : presentation?.evidence(
             outcome === 'ok' ? result : undefined, outcome === 'ok' || status === 'partial' ? committedCalendarResult : undefined,

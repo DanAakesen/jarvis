@@ -143,6 +143,8 @@ export interface VoiceCall {
   responseCreates(): Record<string, unknown>[];
   readonly sessionId: string;
   readonly received: Array<Record<string, unknown>>;
+  /** Each tool result exactly as GPT-Realtime 2.1 received it, with its structured flags. */
+  outputs(): Array<Record<string, unknown>>;
   /** What the relay returned to GPT-Realtime 2.1 for each completed `ask_jarvis` tool call. */
   commentary(): Array<{ delegationId: unknown; content: string }>;
   /** Dan speaks: transcription deltas, completion, and (by default) an `ask_jarvis` tool call. */
@@ -785,6 +787,11 @@ async function buildParityWorld(options: WorldOptions): Promise<ParityWorld> {
       providerFrame: event => socket.send(JSON.stringify(event)),
       responseCreates: () => eventsBySocket.get(socket)!.filter(event => event.type === 'response.create'),
       received,
+      outputs: () => eventsBySocket.get(socket)!.flatMap((event) => {
+        const item = event.item as Record<string, unknown> | undefined;
+        return event.type === 'conversation.item.create' && item?.type === 'function_call_output' && typeof item.output === 'string'
+          ? [JSON.parse(item.output) as Record<string, unknown>] : [];
+      }),
       commentary: () => eventsBySocket.get(socket)!
         .filter(event => event.type === 'conversation.item.create')
         .flatMap((event) => {
