@@ -852,7 +852,7 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       expectParity(rows);
     }, 90_000);
 
-    it('S31 a short reply keeps the open question behind a later update in Chat and Voice', async () => {
+    it('S31 a short reply keeps the open question behind a later update, and what was done is not offered as unanswered', async () => {
       const question = 'Two calendar entries overlap. Should I remove them?';
       const update = 'Unrelated news update.';
       const questionId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
@@ -862,7 +862,11 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
       }));
       const { rows, chatWorld, voiceWorld } = await runBoth({
         title: 'S31 Open question behind a later update',
-        ...sequence(['Yes remove them.']),
+        // A task stands in for the action; only its recorded outcome matters here.
+        ...sequence(['Yes remove them.', 'Yes.']),
+        rules: { 'PI input message (blocks removed)': rule('the earlier turn is named with the surface it was said on',
+          (chat: string[], voice: string[]) =>
+            JSON.stringify(chat) === JSON.stringify(voice).replace(/(channel\W+)voice/gu, '$1chat'), true) },
         setup: async world => {
           const asked = await world.deliverProactive(question, { evidence, followUpIds: [] });
           await world.deliverProactive(update);
@@ -870,14 +874,24 @@ describe.concurrent('Chat and Voice behave the same for the same owner request',
             summary: question, options: [], expiresAt: '2026-11-22T22:00:00.000Z' }];
         },
         background: text => text === question || text === update,
-        script: [{ steps: [{ say: 'I will check both entries.' }] }],
+        script: [
+          { steps: [find('create task'), call('vault_task_create', () => ({ text: 'Synthetic removal' })),
+            { say: tools => confirmation(tools) }] },
+          { steps: [{ say: 'Which one do you mean?' }] },
+        ],
       });
       for (const world of [chatWorld, voiceWorld]) {
-        const turn = world.foundry.requests.find(request => request.kind === 'turn')!;
-        const line = turn.text!.split('\n').find(part => part.startsWith('{"outgoingProactiveMessage"'))!;
-        const context = JSON.parse(line);
-        expect(context.outgoingProactiveMessage).toMatchObject({ text: update });
-        expect(context.openProactiveQuestions).toEqual([expect.objectContaining({ questionId, text: question, evidence })]);
+        const [first, second] = world.foundry.requests.filter(request => request.kind === 'turn').map(turn =>
+          JSON.parse(turn.text!.split('\n').find(part => part.startsWith('{"outgoingProactiveMessage"'))!));
+        expect(first.outgoingProactiveMessage).toMatchObject({ text: update });
+        expect(first.otherProactiveQuestions).toEqual([
+          expect.objectContaining({ questionId, text: question, evidence, sinceAsked: 'no_owner_message' })]);
+        expect(first.conversationSinceQuestions).toBeUndefined();
+        expect(second.otherProactiveQuestions).toEqual([expect.objectContaining({ questionId, sinceAsked: 'owner_conversation' })]);
+        expect(second.conversationSinceQuestions[0]).toMatchObject({
+          role: 'dan', text: 'Yes remove them.', tools: expect.arrayContaining([{ tool: 'vault_task_create', outcome: 'ok' }]),
+        });
+        expect(second.conversationSinceQuestions.at(-1)).toMatchObject({ role: 'jarvis' });
       }
       expectParity(rows);
     }, 90_000);

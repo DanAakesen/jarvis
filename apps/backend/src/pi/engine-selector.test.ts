@@ -1579,7 +1579,7 @@ describe('Chat hands a client-uploaded frame to PI as a real vision description'
     const pending = ask(handle(await upload()));
     try {
       await started.promise;
-      expect(read).toHaveBeenCalledWith(owner);
+      expect(read).toHaveBeenCalledWith(owner, undefined, '1'); // the message being answered is left out of question history
       expect(piRequests).toHaveLength(0);
     } finally { context.resolve('Earlier update'); }
     await pending;

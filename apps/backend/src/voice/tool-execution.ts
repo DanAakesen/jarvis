@@ -55,7 +55,7 @@ export interface VoiceToolHost {
   captureWindowsScreen(signal: AbortSignal, question: string): Promise<VisualContext | undefined> | undefined;
   getActiveUiNavSession(): { readonly bindingToken: string; readonly deviceInstanceId: string } | undefined;
   emitToolState(state: 'started' | 'finished', toolCallId: string): void;
-  refreshProactiveContext(): Promise<string | undefined>;
+  refreshProactiveContext(currentMessageId?: string): Promise<string | undefined>;
   formatVoiceConversationContext(turnId: string): string | undefined;
   /** The History messages that context quotes, so PI is not given them a second time. A host that does not know them leaves it out. */
   voiceConversationMessageIds?(turnId: string): Promise<readonly string[]>;
@@ -589,7 +589,7 @@ export function createVoiceToolExecutor(host: VoiceToolHost): VoiceToolExecutor 
     if (handedOff) signal.addEventListener('abort', stopPiTurn, { once: true });
     try {
       const startedAt = clock.now();
-      const proactivePromise = host.refreshProactiveContext();
+      const proactivePromise = host.refreshProactiveContext(request.messageId);
       void proactivePromise.catch(() => {});
       const captureSignal = AbortSignal.any([signal, host.sessionSignal]);
       // The apps Dan asked to open now. A handed-off control call already asked Decision; any other asks once.

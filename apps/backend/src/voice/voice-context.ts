@@ -96,7 +96,7 @@ export type VoiceProactiveFailure = 'timeout' | 'failed';
 
 /**
  * The owner's proactive context for one PI turn, read from the app's own owner-scoped reader. It is bounded (the turn goes on without
- * it after `timeoutMs` and when the call ends), concurrent turns share one read, and every way of not having it (no reader, an owner the
+ * it after `timeoutMs` and when the call ends), concurrent reads for the same turn share one, and every way of not having it (no reader, an owner the
  * reader does not know, a failure, a timeout, the call ending) is `undefined`: a turn never waits on it past the bound and is never given
  * text that was not read for this owner.
  */
@@ -106,18 +106,19 @@ export function createProactiveContextRead(options: {
   readonly signal: AbortSignal;
   readonly unavailable: (failure: VoiceProactiveFailure) => void;
   readonly timeoutMs?: number;
-}): () => Promise<string | undefined> {
+}): (currentMessageId?: string) => Promise<string | undefined> {
   const timeoutMs = options.timeoutMs ?? VOICE_PROACTIVE_CONTEXT_MS;
-  let inFlight: Promise<string | undefined> | undefined;
+  let inFlight: { readonly currentMessageId: string | undefined; readonly pending: Promise<string | undefined> } | undefined;
   // Sentinels that no reader result can equal.
   const TIMED_OUT = Symbol('timeout');
   const CALL_ENDED = Symbol('ended');
-  const readOnce = async (reader: Pick<ProactiveConversationContext, 'read'>): Promise<string | undefined> => {
+  const readOnce = async (reader: Pick<ProactiveConversationContext, 'read'>, currentMessageId: string | undefined): Promise<string | undefined> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let ended: () => void = () => undefined;
     try {
       const text = await Promise.race([
-        reader.read(options.ownerId),
+        currentMessageId === undefined ? reader.read(options.ownerId)
+          : reader.read(options.ownerId, undefined, currentMessageId),
         new Promise<typeof TIMED_OUT | typeof CALL_ENDED>(resolve => {
           timer = setTimeout(() => resolve(TIMED_OUT), timeoutMs);
           timer.unref();
@@ -139,13 +140,14 @@ export function createProactiveContextRead(options: {
       options.signal.removeEventListener('abort', ended);
     }
   };
-  return () => {
+  return (currentMessageId?: string) => {
     if (options.signal.aborted) return Promise.resolve(undefined);
     const reader = options.reader();
     if (!reader) return Promise.resolve(undefined);
-    if (inFlight) return inFlight;
-    const pending = readOnce(reader).finally(() => { if (inFlight === pending) inFlight = undefined; });
-    inFlight = pending;
+    if (inFlight && inFlight.currentMessageId === currentMessageId) return inFlight.pending;
+    const pending: Promise<string | undefined> = readOnce(reader, currentMessageId)
+      .finally(() => { if (inFlight?.pending === pending) inFlight = undefined; });
+    inFlight = { currentMessageId, pending };
     return pending;
   };
 }

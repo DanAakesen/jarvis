@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { ConversationStore, NotificationQuestion } from '../core/conversation-store.js';
+import { questionHistory, type SinceAsked } from './question-history.js';
 import type { ProactiveItemsStore } from './store.js';
 import type { Item } from './types.js';
 import type { PiProactiveMessageContext, PiStore } from '../pi/store.js';
@@ -33,7 +34,8 @@ export interface ConversationSelectionStore {
 export interface ProactiveConversationContext {
   selectMessage?(owner: string, target: MessageTarget): Promise<{ sessionId: string; messageId: string } | undefined>;
   select(owner: string, itemId: string): Promise<boolean>;
-  read(owner: string, answerTo?: MessageTarget): Promise<string | undefined>;
+  /** `currentMessageId` is the stored owner message being answered, so it is never read as history about a question. */
+  read(owner: string, answerTo?: MessageTarget, currentMessageId?: string): Promise<string | undefined>;
   openedFinding?(owner: string): Promise<OpenedFindingSnapshot | undefined>;
   subscribe(listener: () => Promise<void>): () => void;
 }
@@ -41,6 +43,21 @@ const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/iu;
 const lifetimeMs = 24 * 60 * 60_000;
 const recentDeliveryScanLimit = 6;
 const openQuestionLimit = 5;
+const historyLimit = 200;
+const questionReadMs = 1_000;
+const sinceAskedOrder: Record<SinceAsked, number> = { no_owner_message: 0, unknown: 1, owner_conversation: 2 };
+
+// A slow question or history read costs only its own status, never the rest of the context.
+async function bounded<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([work, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), questionReadMs);
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export function findingMaterial(item: Pick<Item, 'title' | 'body' | 'dueAt' | 'urgency'>): string {
   return createHash('sha256').update(JSON.stringify([item.title, item.body, item.dueAt, item.urgency])).digest('hex');
@@ -70,8 +87,8 @@ export function createProactiveConversationContext(
   selections: ConversationSelectionStore,
   deliveries?: Pick<PiStore, 'latestProactiveMessage'> & Partial<Pick<PiStore, 'recentProactiveMessages'>>,
   now: () => Date = () => new Date(),
-  // The store that decides which questions a notification reply may still answer.
-  questions?: Pick<ConversationStore, 'notificationQuestions'>,
+  // The store that decides which questions a notification reply may still answer, and what was said since.
+  conversations?: Pick<ConversationStore, 'notificationQuestions' | 'getHistory'>,
 ): ProactiveConversationContext {
   const listeners = new Set<() => Promise<void>>();
   const owned = (owner: string) => owner.toLowerCase() === ownerObjectId.toLowerCase();
@@ -121,7 +138,7 @@ export function createProactiveConversationContext(
       await Promise.all([...listeners].map(listener => listener()));
       return true;
     },
-    async read(owner, answerTo) {
+    async read(owner, answerTo, currentMessageId) {
       if (!owned(owner)) return undefined;
       const at = now();
       const since = new Date(at.getTime() - lifetimeMs);
@@ -148,8 +165,9 @@ export function createProactiveConversationContext(
       const active = selection && age >= 0 && age < lifetimeMs ? selection : undefined;
       const listed = question ? [] : readDeliveries().catch(() => [] as readonly PiProactiveMessageContext[]);
       // Dan's ordinary reply names no question, so open ones stay in view however many updates followed them.
-      const readQuestions = async () => await questions?.notificationQuestions?.(owner) ?? [];
-      const asked = question ? [] : readQuestions().catch(() => [] as NotificationQuestion[]);
+      const readQuestions = async () => await conversations?.notificationQuestions?.(owner) ?? [];
+      const asked = bounded(readQuestions()).then(open => ({ open, failed: false }),
+        () => ({ open: [] as NotificationQuestion[], failed: true }));
       let selected: SelectedDelivery | undefined;
       let opened: Record<string, unknown> | undefined;
       let unavailable: Record<string, unknown> | undefined;
@@ -198,10 +216,21 @@ export function createProactiveConversationContext(
         : undefined;
       const serialize = async (delivery: PiProactiveMessageContext) =>
         serializeOutgoingMessage(opened ? (await lookup(delivery))?.delivery ?? delivery : delivery);
-      const open = await asked;
+      const { open, failed } = await asked;
+      const openAt = (messageId: unknown) => open.find(item => item.messageId === messageId);
+      // A message Dan selected is the target of his reply, so no other question is added beside it.
+      const explicit = active !== undefined && 'messageId' in active;
+      const carriedIds: unknown[] = [latestDelivery?.messageId, earlierPendingDelivery?.messageId, newer?.messageId];
+      const otherOpen = explicit || unavailable ? [] : open.filter(item => !carriedIds.includes(item.messageId));
+      const relevant = [...open.filter(item => carriedIds.includes(item.messageId)), ...otherOpen];
+      const history = conversations && relevant.length ? await bounded(conversations.getHistory({
+        limit: historyLimit, excludeRuntimeTests: true, excludeLiveTranscripts: true, omitBlocks: true,
+        ...(currentMessageId && /^\d+$/u.test(currentMessageId) ? { before: currentMessageId } : {}),
+      })).catch(() => undefined) : undefined;
+      const record = questionHistory(history, new Set([...validDeliveries, ...open].map(item => item.messageId)));
       const identified = (message: Record<string, unknown>) => {
-        const question = open.find(item => item.messageId === message.messageId);
-        return question ? { ...message, questionId: question.id } : message;
+        const item = openAt(message.messageId);
+        return item ? { ...message, questionId: item.id, sinceAsked: record.sinceAsked(item.messageId) } : message;
       };
       let outgoing = latestDelivery ? identified(await serialize(latestDelivery)) : undefined;
       let earlierPending = earlierPendingDelivery ? identified(await serialize(earlierPendingDelivery)) : undefined;
@@ -211,6 +240,8 @@ export function createProactiveConversationContext(
         ...(opened ? { openedFinding: opened } : {}),
         ...(outgoing ? { outgoingProactiveMessage: outgoing } : {}),
         ...extra,
+        // A failed read is not the same as having no open question.
+        ...(failed ? { proactiveQuestionsStatus: 'unavailable' } : {}),
       });
       let extra: Record<string, unknown> = {
         ...(earlierPending ? { earlierPendingProactiveMessage: earlierPending } : {}),
@@ -226,21 +257,31 @@ export function createProactiveConversationContext(
         outgoing = undefined;
         json = compose(extra);
       }
-      // A selected question is the target of the reply, and an unavailable selection is never replaced by another message.
-      const targeted = active && 'messageId' in active && open.some(item => item.messageId === active.messageId);
-      const carried = [outgoing, earlierPending, newer].map(message => message?.messageId);
-      const others = targeted || unavailable ? [] : await Promise.all(open
-        .filter(item => !carried.includes(item.messageId)).slice(0, openQuestionLimit)
-        .map(async item => {
-          const match = await lookup(item);
-          return { questionId: item.id, ...(match ? serializeOutgoingMessage(match.delivery)
-            : { messageId: item.messageId, status: 'unavailable' }) };
-        }));
-      // Other open questions take only the room left, newest first.
-      const withOthers = () => compose({ ...extra, openProactiveQuestions: others });
-      while (others.length && withOthers().length > 32_000) others.pop();
-      if (others.length) json = withOthers();
-      if (!opened && !outgoing && !unavailable && !others.length) return undefined;
+      // Unanswered questions come first, so they are the last to be cut by the count or size bound.
+      const chosen = otherOpen.map(item => ({ item, sinceAsked: record.sinceAsked(item.messageId) }))
+        .sort((a, b) => sinceAskedOrder[a.sinceAsked] - sinceAskedOrder[b.sinceAsked]).slice(0, openQuestionLimit);
+      const others = await Promise.all(chosen.map(async ({ item, sinceAsked }) => {
+        const match = await lookup(item);
+        return { questionId: item.id, sinceAsked, ...(match ? serializeOutgoingMessage(match.delivery)
+          : { messageId: item.messageId, status: 'unavailable' }) };
+      }));
+      let excerpt = history && record.excerpt([outgoing, earlierPending, newer, ...others]
+        .flatMap(message => message && 'sinceAsked' in message && message.sinceAsked === 'owner_conversation'
+          ? [String(message.messageId)] : []));
+      const withQuestions = () => compose({
+        ...extra,
+        ...(others.length ? { otherProactiveQuestions: others } : {}),
+        ...(excerpt?.messages.length ? { conversationSinceQuestions: excerpt.messages } : {}),
+        ...(excerpt?.omittedOwnerMessages ? { omittedOwnerMessages: excerpt.omittedOwnerMessages } : {}),
+      });
+      // When room is short, questions Dan has spoken since go first, then the excerpt, then the rest.
+      while (others.at(-1)?.sinceAsked === 'owner_conversation' && withQuestions().length > 32_000) others.pop();
+      if (withQuestions().length > 32_000) excerpt = undefined;
+      while (others.length && withQuestions().length > 32_000) others.pop();
+      if (others.length || excerpt?.messages.length) json = withQuestions();
+      if (!opened && !outgoing && !unavailable && !others.length) {
+        return failed ? JSON.stringify({ proactiveQuestionsStatus: 'unavailable' }) : undefined;
+      }
       if (json.length > 32_000) throw new RangeError('Notification context exceeds its bound');
       return [
         'Jarvis recently sent or Dan opened proactive context. Use the exact question, suggestion, evidence, linked tasks and pending follow-ups below',
