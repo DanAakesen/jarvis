@@ -815,6 +815,8 @@ struct ContentView: View {
                 initialPage: $pendingSettingsPage,
                 onOpenProactiveSettings: { openProactiveSettings() },
                 onSignedOut: {
+                    // A sign-in stored since the revoke was answered is not the one signed out.
+                    guard !JarvisComposition.holdsSignIn else { return }
                     NotificationCenter.default.post(name: .jarvisSessionRevoked, object: nil)
                 }
             )

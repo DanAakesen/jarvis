@@ -2535,24 +2535,93 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     func testSigningOutForgetsOnlyTheSessionItRevoked() async throws {
-        for allDevices in [false, true] {
+        for (allDevices, replaced) in [(false, false), (false, true), (true, false), (true, true)] {
             let tokenStore = FakeTokenStore(token: "session.earlier.token")
             let transport = ScriptedTransport { _ in
-                try await tokenStore.write("session.newer.token")
+                if replaced { try await tokenStore.write("session.newer.token") }
                 return allDevices ? 200 : 204
             }
             let client = try makeClient(transport: transport, tokenStore: tokenStore)
 
-            if allDevices {
-                _ = try await client.revokeAllSessions()
-            } else {
-                try await client.revokeCurrentSession()
-            }
+            let signedOut = try await allDevices
+                ? JarvisSettingsClient(client: client).signOutAllDevices()
+                : JarvisSettingsClient(client: client).signOut()
 
             let storedToken = try await tokenStore.read()
             let sent = await transport.authorizations
-            XCTAssertEqual(storedToken, "session.newer.token", "allDevices: \(allDevices)")
+            XCTAssertEqual(signedOut, !replaced, "allDevices: \(allDevices)")
+            XCTAssertEqual(storedToken, replaced ? "session.newer.token" : nil, "allDevices: \(allDevices)")
             XCTAssertEqual(sent, [authorization("session.earlier.token")])
+        }
+    }
+
+    func testWithoutAProvenSignInAnActionSendsNothingOrReportsNothing() async throws {
+        let empty = FakeTokenStore()
+        let transport = ScriptedTransport { _ in 200 }
+        let signedOut = try makeClient(transport: transport, tokenStore: empty)
+        do {
+            _ = try await signedOut.forCurrentSignIn { try await signedOut.listTools().count }
+            XCTFail("Expected sign-in-required error")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+        }
+        var sent = await transport.authorizations
+        XCTAssertEqual(sent, [])
+
+        let tokenStore = FakeTokenStore(token: "session.fixture.token")
+        let client = try makeClient(
+            transport: ScriptedTransport { _ in
+                await tokenStore.failReads(true)
+                return 200
+            }, tokenStore: tokenStore)
+        let outcome = try await client.forCurrentSignIn { () async throws -> Int in
+            do { return try await client.listTools().count } catch { return -1 }
+        }
+        XCTAssertNil(outcome, "an unreadable store cannot prove the result is the held sign-in's")
+    }
+
+    func testAWatchRevocationIsNeverSentOnceAnotherSignInIsStored() async throws {
+        for replaced in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in 200 }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+            let revoke = try await client.watchRevocation(leaving: "session.earlier.token")
+            if replaced { try await tokenStore.write("session.newer.token") }
+
+            do {
+                try await revoke()
+                XCTAssertFalse(replaced)
+            } catch {
+                XCTAssertTrue(replaced)
+                XCTAssertEqual(error as? JarvisClientError, .signInRequired)
+            }
+            let sent = await transport.authorizations
+            XCTAssertEqual(sent, replaced ? [] : [authorization("session.earlier.token")])
+        }
+    }
+
+    @MainActor
+    func testWatchCredentialRequestsWaitForEverythingAskedBeforeThem() async throws {
+        let order = WatchCredentialOrder()
+        let (held, release) = AsyncStream<Void>.makeStream()
+        let log = EventLog()
+        let revocation = order.enqueue {
+            for await _ in held {}
+            log.entries.append("revoked")
+            throw JarvisClientError.serviceUnavailable
+        }
+        let credential = order.enqueue { log.entries.append("provisioned") }
+        for _ in 0..<20 { await Task.yield() }
+        XCTAssertEqual(log.entries, [])
+
+        release.finish()
+        try await credential.value
+        XCTAssertEqual(log.entries, ["revoked", "provisioned"], "a failed revocation holds nothing up")
+        do {
+            try await revocation.value
+            XCTFail("Expected unconfirmed revocation")
+        } catch {
+            XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable)
         }
     }
 
@@ -2671,7 +2740,7 @@ final class JarvisClientTransportTests: XCTestCase {
         let client = try makeClient(transport: transport, tokenStore: store,
                                     baseURL: URL(string: "https://api.example.invalid")!)
         let credential = try await client.provisionWatchCredential()
-        try await client.revokeWatchCredentials()
+        try await client.watchRevocation(leaving: "session.fixture.token")()
         XCTAssertEqual(credential.token, "watch.fixture.opaque")
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.map(\.method), [.post, .delete])
@@ -2698,7 +2767,7 @@ final class JarvisClientTransportTests: XCTestCase {
         let transport = FakeHTTPTransport([.response(HTTPResponse(statusCode: 503))])
         let client = try makeClient(transport: transport, tokenStore: FakeTokenStore(token: "session.fixture.token"))
         do {
-            try await client.revokeWatchCredentials()
+            try await client.watchRevocation(leaving: "session.fixture.token")()
             XCTFail("Expected unconfirmed revocation")
         } catch { XCTAssertEqual(error as? JarvisClientError, .serviceUnavailable) }
         let requests = await transport.recordedRequests()
@@ -3545,6 +3614,8 @@ private actor LeavingCount {
     private(set) var count = 0
     func add() { count += 1 }
 }
+
+@MainActor private final class EventLog { var entries: [String] = [] }
 
 private actor FakeTokenStore: TokenStore {
     private var token: String?

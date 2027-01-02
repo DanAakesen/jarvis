@@ -78,4 +78,8 @@ public struct OwnerSession: Codable, Equatable, Sendable {
 
 public struct RevokedSessions: Codable, Equatable, Sendable {
     public let revoked: Int
+    /// A sign-in newer than the revoked one is stored on this device; it stays.
+    public internal(set) var keptNewerSignIn = false
+
+    private enum CodingKeys: String, CodingKey { case revoked }
 }
