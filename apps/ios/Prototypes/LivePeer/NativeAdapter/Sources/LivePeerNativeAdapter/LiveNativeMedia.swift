@@ -30,8 +30,9 @@ import WebRTC
 //   voice unit, which can move the route again and has no callback, so the call's statistics are read until they show
 //   audio running and the output is checked once more. That start is logged as one content-free line
 //   (`LiveAudioStart.summary`).
-// - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
-//   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
+// - Events. The library reports route changes, media-services loss, connection state and raw data-channel messages.
+//   They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
+//   Interruptions come from one process-wide source the session follows (`followAudioInterruption`).
 //   Whether Dan can be heard is reported separately (`onSendReadiness`): the connection is up and the statistics show
 //   audio packets going out.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
@@ -84,8 +85,6 @@ public enum LiveNativeConnectionState: Sendable { case new, connecting, connecte
 
 /// What the library reports, in the order it happened. Delivered on the main actor, never after `close()`.
 public enum LiveNativeEvent: Sendable {
-    case audioInterruptionBegan
-    case audioInterruptionEnded(shouldResume: Bool)
     case audioRouteChanged(AVAudioSession.RouteChangeReason)
     case audioMediaServicesLost
     case audioMediaServicesReset
@@ -184,6 +183,7 @@ public final class LiveNativeMedia: LiveMedia {
     public var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)?
     private var readiness = LiveSendReadiness()
     private var readinessWatch: Task<Void, Never>?
+    private var unfollowInterruption: (@MainActor () -> Void)?
 
     public init(
         configuration: LiveNativeConfiguration,
@@ -204,7 +204,25 @@ public final class LiveNativeMedia: LiveMedia {
 
     // MARK: LiveMedia
 
-    public var isAudioInterrupted: Bool { LiveSystemInterruption.shared.isActive }
+    public func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void) {
+        stopFollowingInterruption()
+        unfollowInterruption = LiveSystemAudio.interruption.follow { [weak self] held in
+            guard let self, !self.closed, !self.released else { return }
+            if !held, self.tookAudio {
+                // The library restarts its voice unit after this, so the output is checked again once audio runs.
+                self.audioStart.interruptionEnded()
+                self.watchAudioStart()
+            }
+            // Readiness moves before the session hears of it, so nothing reads a stale "can be heard".
+            if held || self.tookAudio { self.awaitFreshAudio() }
+            follower(held)
+        }
+    }
+
+    private func stopFollowingInterruption() {
+        unfollowInterruption?()
+        unfollowInterruption = nil
+    }
 
     public func awaitFreshAudio() { updateReadiness { $0.awaitAudio() } }
 
@@ -347,6 +365,7 @@ public final class LiveNativeMedia: LiveMedia {
         // The call is over for the session already. A peer held for the host to hear the hangup says nothing more: it fails or
         // closes when the host closes the provider call, and a newer call that reuses the session must not end for it.
         released = true
+        stopFollowingInterruption()
         stopWatchingAudio()
         stopWatchingSending()
         guard tookAudio else { return }
@@ -361,6 +380,7 @@ public final class LiveNativeMedia: LiveMedia {
     public func close() {
         guard !closed else { return }
         closed = true
+        stopFollowingInterruption()
         stopWatchingAudio()
         stopWatchingSending()
         // Audio first: the microphone is the part Dan can see (the indicator) and must not outlive the call.
@@ -485,11 +505,10 @@ public final class LiveNativeMedia: LiveMedia {
     /// False once there is nothing left to wait for.
     private func readSending() async -> Bool {
         guard !closed, !released, let peer, readiness.isConnected, !readiness.isSending else { return false }
-        let before = readiness
+        let generation = readiness.generation
         let records = await readStatistics(peer)
         guard !closed, !released, !Task.isCancelled else { return false }
-        // A reading asked for before the readiness was reset may count only what was sent until then.
-        if let records, readiness == before { updateReadiness { $0.read(records) } }
+        if let records { updateReadiness { $0.read(records, generation: generation) } }
         return readiness.isConnected && !readiness.isSending
     }
 
@@ -685,12 +704,6 @@ public final class LiveNativeMedia: LiveMedia {
             updateReadiness { $0.connection(up: state == .connected) }
         case .audioRouteChanged where tookAudio: audioStart.route(liveAudioOutput())
         case let .dataMessage(data, isBinary: false): audioStart.providerEvent(data)
-        case .audioInterruptionBegan: updateReadiness { $0.awaitAudio() }
-        case .audioInterruptionEnded where tookAudio:
-            // The library restarts its voice unit after this, so the output is checked again once audio runs.
-            audioStart.interruptionEnded()
-            watchAudioStart()
-            updateReadiness { $0.awaitAudio() }
         default: break
         }
         onEvent(event)
@@ -867,25 +880,27 @@ private final class LivePreviewSize: NSObject, RTCVideoViewDelegate {
     }
 }
 
-/// The system's hold on the audio as the library reports it, followed for the whole process: a call's own bridge goes
-/// with its media and would miss the end of an interruption that outlived the call. The library also reports an end when
-/// the app becomes active or the session activates again, as its own audio device relies on.
-private final class LiveSystemInterruption: NSObject, RTCAudioSessionDelegate, @unchecked Sendable {
-    static let shared: LiveSystemInterruption = {
-        let follower = LiveSystemInterruption()
-        RTCAudioSession.sharedInstance().add(follower)
-        return follower
+/// The library's interruption reports, followed for the whole process: a call's own observer goes with its media and
+/// would miss the end of an interruption that outlived the call. The library also reports an end when the app becomes
+/// active or the session activates again, as its own audio device relies on.
+@MainActor
+private enum LiveSystemAudio {
+    static let interruption: LiveAudioInterruption = {
+        let interruption = LiveAudioInterruption()
+        RTCAudioSession.sharedInstance().add(reports)
+        return interruption
     }()
+    private static let reports = LiveInterruptionReports()
+}
 
-    private let lock = NSLock()
-    private var held = false
+/// The library calls from its own threads; the main queue keeps the order they happened in.
+private final class LiveInterruptionReports: NSObject, RTCAudioSessionDelegate {
+    func audioSessionDidBeginInterruption(_ session: RTCAudioSession) { report(true) }
 
-    var isActive: Bool { lock.withLock { held } }
+    func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) { report(false) }
 
-    func audioSessionDidBeginInterruption(_ session: RTCAudioSession) { lock.withLock { held = true } }
-
-    func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
-        lock.withLock { held = false }
+    private func report(_ held: Bool) {
+        DispatchQueue.main.async { MainActor.assumeIsolated { LiveSystemAudio.interruption.report(held) } }
     }
 }
 
@@ -946,12 +961,10 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
     // RTCAudioSessionDelegate, called on a system notification thread or a WebRTC thread (per the header).
     func audioSessionDidBeginInterruption(_ session: RTCAudioSession) {
         lock.withLock { loudspeaker.audioInterrupted() }
-        send(.audioInterruptionBegan)
     }
 
     func audioSessionDidEndInterruption(_ session: RTCAudioSession, shouldResumeSession: Bool) {
         if session.isAudioEnabled { preferLoudspeaker() }
-        send(.audioInterruptionEnded(shouldResume: shouldResumeSession))
     }
 
     func audioSessionDidChangeRoute(
@@ -993,15 +1006,13 @@ final class LiveNativeBridge: NSObject, RTCPeerConnectionDelegate, RTCDataChanne
 
 extension LivePeerSession {
     /// The proposed mapping from the adapter's events to the session. Untested on a device.
-    /// - An audio interruption holds the microphone, as the Voice engine's interruption does.
+    /// - Audio interruptions are not events here: the session follows them on each media (`followAudioInterruption`).
     /// - Losing or resetting the media services, a failed peer connection or a closed one ends the call as reconnectable.
     /// - A source that could not start is stopped, so the broker is told the share ended.
     /// - A text message on the data channel is the provider's own event; the session takes its transcript text.
     /// - Route changes need no session call. `disconnected` can recover, so it waits.
     public func handleNative(_ event: LiveNativeEvent) {
         switch event {
-        case .audioInterruptionBegan: setAudioInterrupted(true)
-        case .audioInterruptionEnded: setAudioInterrupted(false)
         case .audioMediaServicesLost, .audioMediaServicesReset, .connection(.failed), .connection(.closed): transportLost()
         case let .captureFailed(source): stopShare(source)
         case let .dataMessage(data, isBinary: false): receiveProviderEvent(data)

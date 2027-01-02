@@ -141,10 +141,11 @@ final class LivePeerSessionTests: XCTestCase {
 
     func testAnInterruptionThatOutlivesItsCallDoesNotHoldTheNextOne() async {
         let rig = await Rig.live()
-        rig.session.setAudioInterrupted(true)
+        rig.system.report(true)
+        XCTAssertTrue(rig.session.isInterrupted)
+        let first = rig.media
         rig.session.hangUp()
-        // The system lets go with the old media gone, and a late event from it still says it is held.
-        rig.session.setAudioInterrupted(true)
+        rig.system.report(false)
 
         rig.broker.replies = [Rig.ready(epoch: 2)]
         await rig.session.start()
@@ -154,11 +155,31 @@ final class LivePeerSessionTests: XCTestCase {
         rig.media.report { $0.connection(up: true) }
         rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
         XCTAssertTrue(rig.session.canSendAudio)
+
+        first.interruptionFollower?(true)
+        XCTAssertFalse(rig.session.isInterrupted, "a late word from the ended call's media counts for nothing")
+        XCTAssertTrue(rig.session.canSendAudio)
+    }
+
+    func testALetGoWhileTheCallIsStillBeingMadeIsNotMissed() async {
+        let rig = Rig()
+        rig.system.report(true)
+        rig.holdsOffers = true
+        rig.broker.replies = [Rig.ready()]
+        let starting = rig.session.begin()
+        await rig.settle { rig.medias.last?.isOfferPending == true }
+        XCTAssertTrue(rig.session.isInterrupted)
+        rig.system.report(false)
+        rig.media.releaseOffer()
+        await starting.value
+        XCTAssertEqual(rig.session.phase, .live)
+        XCTAssertFalse(rig.session.isInterrupted)
+        XCTAssertTrue(rig.media.isMicrophoneEnabled)
     }
 
     func testAStartWhileTheSystemHoldsTheAudioStaysHeldUntilItLetsGo() async {
         let rig = Rig()
-        rig.systemHoldsAudio = true
+        rig.system.report(true)
         rig.broker.replies = [Rig.ready()]
         await rig.session.start()
         XCTAssertTrue(rig.session.isInterrupted)
@@ -169,7 +190,7 @@ final class LivePeerSessionTests: XCTestCase {
         await rig.audioDeadline.expire()
         XCTAssertEqual(rig.session.phase, .live)
 
-        rig.session.setAudioInterrupted(false)
+        rig.system.report(false)
         XCTAssertTrue(rig.media.isMicrophoneEnabled)
         XCTAssertFalse(rig.session.canSendAudio)
         rig.media.report { $0.read(FakeMedia.sentAudio(4)) }

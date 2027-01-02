@@ -94,4 +94,32 @@ final class LiveAudioStartTests: XCTestCase {
         readiness.read(records("outbound-rtp", "audio", "packetsSent", 2))
         XCTAssertTrue(readiness.isSending)
     }
+
+    @MainActor
+    func testAReadingAskedBeforeTheLastResetCountsForNothing() {
+        var readiness = LiveSendReadiness()
+        readiness.connection(up: true)
+        readiness.awaitAudio()
+        let asked = readiness.generation
+        // A second reset leaves everything else as it was.
+        readiness.awaitAudio()
+        readiness.read(FakeMedia.sentAudio(501), generation: asked)
+        readiness.read(FakeMedia.sentAudio(510))
+        XCTAssertFalse(readiness.isSending, "501 was read before the reset, so 510 only sets the mark")
+        readiness.read(FakeMedia.sentAudio(511))
+        XCTAssertTrue(readiness.isSending)
+    }
+
+    @MainActor
+    func testAReadingWithoutTheAudioRecordSetsNoMark() {
+        var readiness = LiveSendReadiness()
+        readiness.connection(up: true)
+        readiness.awaitAudio()
+        readiness.read([])
+        readiness.read([LiveStatsRecord(type: "media-source", kind: "audio", numbers: ["totalSamplesDuration": 9])])
+        readiness.read(FakeMedia.sentAudio(510))
+        XCTAssertFalse(readiness.isSending, "the first audio record is the mark, not zero")
+        readiness.read(FakeMedia.sentAudio(511))
+        XCTAssertTrue(readiness.isSending)
+    }
 }

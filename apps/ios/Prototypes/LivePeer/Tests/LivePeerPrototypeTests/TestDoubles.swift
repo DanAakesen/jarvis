@@ -4,6 +4,11 @@ import JarvisCore
 
 // Synthetic peer: a scripted media stack and broker. No microphone, camera, network or WebRTC library.
 
+// A test's reading is asked for and answered at once, so it always belongs to the current reset.
+extension LiveSendReadiness {
+    mutating func read(_ records: [LiveStatsRecord]) { read(records, generation: generation) }
+}
+
 @MainActor
 final class FakeMedia: LiveMedia {
     enum Failure: Error { case rejected }
@@ -19,7 +24,15 @@ final class FakeMedia: LiveMedia {
         onSendReadiness?(readiness)
     }
 
-    var isAudioInterrupted = false
+    /// The system's interruption source this media follows; a rig gives all its medias the same one.
+    var system = LiveAudioInterruption()
+    /// What the session asked to be told, kept so a test can call it late.
+    private(set) var interruptionFollower: (@MainActor (Bool) -> Void)?
+    private var unfollow: (@MainActor () -> Void)?
+    func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void) {
+        interruptionFollower = follower
+        unfollow = system.follow(follower)
+    }
     func awaitFreshAudio() { report { $0.awaitAudio() } }
 
     static func sentAudio(_ packets: Double) -> [LiveStatsRecord] {
@@ -89,10 +102,14 @@ final class FakeMedia: LiveMedia {
         flowReads += 1
         return flowSamples.isEmpty ? nil : flowSamples.removeFirst()
     }
-    func releaseAudio() { isAudioReleased = true }
+    func releaseAudio() {
+        isAudioReleased = true
+        unfollow?()
+    }
     func close() {
         isClosed = true
         attached = nil
+        unfollow?()
     }
 }
 
@@ -309,8 +326,8 @@ final class Rig {
     var react: ((LivePeerEvent) -> Void)?
     /// Every media made from now on holds its offer until `releaseOffer()`.
     var holdsOffers = false
-    /// What every media made from now on says of the system holding the audio.
-    var systemHoldsAudio = false
+    /// The one interruption source every media of this rig follows.
+    let system = LiveAudioInterruption()
     private(set) var session: LivePeerSession!
     private var requestCount = 0
 
@@ -327,7 +344,7 @@ final class Rig {
             makeMedia: { [unowned self] in
                 let media = FakeMedia()
                 media.holdsOffer = holdsOffers
-                media.isAudioInterrupted = systemHoldsAudio
+                media.system = system
                 medias.append(media)
                 return media
             },

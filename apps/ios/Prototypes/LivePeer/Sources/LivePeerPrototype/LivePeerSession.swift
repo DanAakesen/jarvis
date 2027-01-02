@@ -78,9 +78,9 @@ public protocol LiveMedia: AnyObject {
     func apply(answer: String) async throws
     /// Told every change of whether this media can send Dan's audio. The session sets it before the offer.
     var onSendReadiness: (@MainActor (LiveSendReadiness) -> Void)? { get set }
-    /// Whether the system holds the audio now. The session reads it for each new media: an earlier one, once released,
-    /// never hears that an interruption ended.
-    var isAudioInterrupted: Bool { get }
+    /// Tells whether the system holds the audio: at once, then every report in order, until the media is released. The
+    /// session follows each new media, so nothing can happen between reading the state and hearing its changes.
+    func followAudioInterruption(_ follower: @escaping @MainActor (Bool) -> Void)
     /// Audio already sent proves nothing from here: only packets sent after this count.
     func awaitFreshAudio()
     /// Enables or disables sending the microphone track. Capture keeps running; the track carries silence.
@@ -612,9 +612,8 @@ public final class LivePeerSession {
         while true {
             let attempt = makeMedia()
             media = attempt
-            follow(attempt)
-            isInterrupted = attempt.isAudioInterrupted
             micEnabled = nil
+            follow(attempt)
             applyCapture()
             let outcome: LiveConnectOutcome
             do {
@@ -1474,6 +1473,12 @@ public final class LivePeerSession {
             self.sendReadiness = next
             self.settleAudioWait()
             self.onEvent(.sendReadinessChanged)
+        }
+        // From here only this media says whether the system holds the audio, starting with how it is now.
+        isInterrupted = false
+        attempt.followAudioInterruption { [weak self, weak attempt] held in
+            guard let self, let attempt, self.media === attempt else { return }
+            self.setAudioInterrupted(held)
         }
     }
 
