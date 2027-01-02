@@ -125,6 +125,18 @@ struct JarvisCalendarFormat {
     func weekdayAndDay(_ date: Date) -> String { text(date, .dateTime.weekday(.wide).day()) }
     func dayMonthYear(_ date: Date) -> String { text(date, .dateTime.weekday(.abbreviated).day().month(.abbreviated)) }
 
+    func reminder(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return "At the start"
+        case 1..<60: return "\(minutes) min before"
+        case 60..<1_440: return minutes % 60 == 0 ? "\(minutes / 60) h before" : "\(minutes) min before"
+        case 1_440..<10_080 where minutes % 1_440 == 0: return minutes / 1_440 == 1 ? "1 day before" : "\(minutes / 1_440) days before"
+        default:
+            let weeks = minutes / 10_080
+            return minutes % 10_080 == 0 ? (weeks == 1 ? "1 week before" : "\(weeks) weeks before") : "\(minutes / 60) h before"
+        }
+    }
+
     /// Weeks run Monday to Sunday and are numbered the ISO way, as the design draws them.
     private var weekCalendar: Calendar {
         var weeks = calendar

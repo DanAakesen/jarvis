@@ -98,6 +98,7 @@ struct JarvisCalendarPage: View {
             Task { await model.closeEditor() }
         }
         .sheet(isPresented: Bindable(model).isCalendarsPresented) { JarvisCalendarsSheet(model: model) }
+        .jarvisCalendarReview(model)
         // Leaving an edit and dropping a moved event have no button on screen: both choices open at the bottom edge.
         .jarvisBottomChoice { anchor in
             anchor

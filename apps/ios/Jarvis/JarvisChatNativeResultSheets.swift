@@ -248,6 +248,7 @@ struct JarvisChatCalendarResultSheet: View {
         }
         // Delete and Undo answer here, so the sheet stays until they have.
         .interactiveDismissDisabled(calendarModel.editor?.isDeleting == true || calendarModel.isUndoingDelete)
+        .jarvisCalendarReview(calendarModel)
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { calendarModel.persistEditorDraft() }
         }

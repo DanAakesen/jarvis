@@ -66,6 +66,8 @@ enum JarvisViewTypeCatalog {
         ("JarvisCalendarMonth", { JarvisCalendarMonth.Body.self }),
         ("JarvisCalendarPage", { JarvisCalendarPage.Body.self }),
         ("JarvisCalendarPickerSheet", { JarvisCalendarPickerSheet.Body.self }),
+        ("JarvisCalendarReviewChoices", { JarvisCalendarReviewChoices.Body.self }),
+        ("JarvisCalendarReviewSheet", { JarvisCalendarReviewSheet.Body.self }),
         ("JarvisCalendarSheetHeader", { JarvisCalendarSheetHeader.Body.self }),
         ("JarvisCalendarsSheet", { JarvisCalendarsSheet.Body.self }),
         ("JarvisCameraScreen", { JarvisCameraScreen.Body.self }),

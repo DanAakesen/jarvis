@@ -1961,6 +1961,54 @@ final class JarvisClientTransportTests: XCTestCase {
         XCTAssertNil(place["description"])
     }
 
+    /// #3036: "Review changes" shows what the two choices would leave, and only where they differ.
+    @MainActor
+    func testAReviewShowsOnlyWhatTheChoiceDecides() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("drafts-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = JarvisDraftStore(directory: directory, account: "a")
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))
+        let start = Date(timeIntervalSince1970: 1_799_292_600)
+        let base = CalendarEventDraft(JarvisTodayCalendarEntry(
+            id: "series1_20270107T033000Z", title: "Alpha", start: start, end: start.addingTimeInterval(12_600),
+            location: "Hall", recurringEventId: "series1", etag: "\"1\""
+        ))
+        var edited = base
+        edited.title = "Alpha Delta"
+        edited.allDay = true
+        edited.start = calendar.startOfDay(for: start)
+        edited.end = try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: edited.start))
+        try store.write(JarvisEventDraftBody(
+            scope: .event, occurrence: edited, occurrenceBase: base, series: base, seriesBase: nil,
+            seriesLoaded: false, repeatRule: JarvisCalendarRecurrenceDraft()
+        ).record(idempotencyKey: "kept"))
+        let transport = FakeHTTPTransport([.response(jsonResponse(status: 200, body: ["timeZone": "Europe/Copenhagen", "event": [
+            "id": "series1_20270107T033000Z", "recurringEventId": "series1", "etag": "\"2\"", "subject": "Alpha",
+            "location": "Pool", "start": "2027-01-07T03:30:00.000Z", "end": "2027-01-07T07:00:00.000Z", "allDay": false,
+        ] as [String: Any]]))])
+        let session = JarvisCalendarEditSession(
+            draft: base, source: JarvisBackendCalendarSource(client: try makeClient(transport: transport)),
+            calendar: calendar, readOnly: false, calendarName: nil, drafts: store, onSaved: {}, onDeleted: { _ in }
+        )
+        // The editor row and the Review button both ask for the event.
+        async let row: Void = session.load()
+        async let button: Void = session.load()
+        _ = await (row, button)
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map(\.method), [.get])
+
+        let review = try XCTUnwrap(session.conflictReview)
+        XCTAssertEqual(review.differences, [.title, .when])
+        XCTAssertEqual(review.scope, .event)
+        XCTAssertTrue(review.mine.allDay)
+        XCTAssertFalse(review.latest.allDay)
+        session.keepMyChanges()
+        session.cancelPending()
+        XCTAssertNil(session.conflictReview)
+        XCTAssertEqual(session.occurrence, review.mine)
+    }
+
     func testAMoveFromAStalePlaceIsRefusedAndUndoRestoresTheExactTimes() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "Europe/Copenhagen"))

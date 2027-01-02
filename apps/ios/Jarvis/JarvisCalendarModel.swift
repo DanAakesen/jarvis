@@ -389,15 +389,21 @@ enum JarvisCalendarUnsavedChoice { case save, discard, keepEditing }
             == JarvisCalendarIdentity.calendar(second, primary: primaryCalendarID)
     }
 
-    /// Opens exactly this stored edit, under the name of its own calendar.
+    /// Opens exactly this stored edit, under the name of its own calendar and on its own day.
     @MainActor func openDraft(_ record: JarvisDraftRecord) async {
         guard let body = record.body(JarvisEventDraftBody.self) else { return }
         guard await prepareForNewEditor() else { return }
         let name: String?? = body.occurrence.isNew
             ? .none
             : .some(verifiedCalendar(for: body.calendarID ?? "primary")?.name)
-        editor = makeSession(body.occurrence, readOnly: false, entry: nil, calendarNameOverride: name,
-                             restoring: JarvisDraftStore.shared.read(.event, key: record.key))
+        // Its day, so the editor is on screen once any review choice is made.
+        mode = .agenda
+        selectedDay = calendar.startOfDay(for: body.occurrence.start)
+        let session = makeSession(body.occurrence, readOnly: false, entry: nil, calendarNameOverride: name,
+                                  restoring: JarvisDraftStore.shared.read(.event, key: record.key))
+        editor = session
+        // Read here too: "Review changes" must not wait for the event's row to be drawn.
+        await session.load()
     }
 
     /// Writes the open edit to disk before the page goes away or the app is suspended.

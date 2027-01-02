@@ -260,6 +260,7 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     @ObservationIgnored private let draftKey: String
     @ObservationIgnored private var draftHold: UUID?
     private var restoring: JarvisDraftRecord?
+    @ObservationIgnored private var isReading = false
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private var draftTask: Task<Void, Never>?
     @ObservationIgnored private var openingDetail: JarvisTodayCalendarEntry?
@@ -444,6 +445,10 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
     // MARK: Loading
 
     public func load() async {
+        // The editor box and the Review button can both ask; one read at a time.
+        guard !isReading else { return }
+        isReading = true
+        defer { isReading = false }
         clearRecovery()
         guard !occurrence.isNew else { return }
         // SwiftUI can remount the same editor while the owner checks Apple Calendar.
@@ -939,6 +944,26 @@ public enum JarvisWorkMirrorSwitch: Equatable, Sendable {
         } catch {
             failure = "The event changed in the calendar and its latest version could not load."
         }
+    }
+
+    /// What to show while a change waits for the owner. `mine` is built the way `keepMyChanges` builds it.
+    public var conflictReview: JarvisCalendarConflictReview? {
+        guard !readOnly, let latest = conflict else { return nil }
+        var myRepeat: JarvisCalendarRecurrenceDraft?
+        var latestRepeat: JarvisCalendarRecurrenceDraft?
+        if showsRepeat, repeatRule.wasEdited {
+            let master = conflictSeries ?? latest
+            var kept = repeatRule
+            kept.rebase(rules: master.recurrence ?? [], anchor: master.start, calendar: repeatCalendar)
+            myRepeat = kept
+            latestRepeat = JarvisCalendarRecurrenceDraft(rules: master.recurrence ?? [], anchor: master.start,
+                                                         calendar: repeatCalendar)
+        }
+        return JarvisCalendarConflictReview(
+            scope: isRepeating ? scope : nil,
+            mine: baseline.map { Self.overlay(active, changesSince: $0, onto: latest) } ?? latest,
+            latest: latest, myRepeat: myRepeat, latestRepeat: latestRepeat
+        )
     }
 
     public func useLatest() {

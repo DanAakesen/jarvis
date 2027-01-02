@@ -2281,6 +2281,7 @@ enum JarvisLargeButtonRole {
 
 /// The full-width button of the gate and first run (`.jv-pfbtn`): 48 pt tall with a 14 pt radius, low on the page.
 /// `.text` is the borderless skip under it. `isBusy` shows the progress mark and ignores presses.
+/// At accessibility text sizes the title wraps instead of being cut.
 struct JarvisLargeButton: View {
     let title: String
     var role: JarvisLargeButtonRole = .primary
@@ -2288,6 +2289,7 @@ struct JarvisLargeButton: View {
     var isBusy = false
     var identifier = ""
     let action: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         Button {
@@ -2299,7 +2301,10 @@ struct JarvisLargeButton: View {
                 } else if let leading {
                     leading.accessibilityHidden(true)
                 }
-                Text(title).lineLimit(1).minimumScaleFactor(0.8)
+                Text(title)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.center)
             }
         }
         .buttonStyle(JarvisLargeButtonStyle(role: role))
