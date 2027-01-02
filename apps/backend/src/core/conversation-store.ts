@@ -162,6 +162,11 @@ export function liveTranscriptQuote({ id, sessionId, at, text, sourceItemId }: L
   return bookingRequestId ? [{ id, sessionId, at, text, bookingRequestId }] : [];
 }
 
+/** A stored Live speech transcript, by the server's speech key. Only these History rows are marked `liveSpeech`. */
+export function isLiveSpeechRow(channel: ConversationChannel, role: ConversationRole, source: string | null | undefined): boolean {
+  return channel === 'voice' && role === 'jarvis' && source?.startsWith('live-speech:') === true;
+}
+
 export function isStoredVoiceAnswer(message: ConversationMessage, source: string | null): boolean {
   return message.role === 'jarvis' && !!message.replyToTurnId && !message.blocks?.length &&
     (source === `typed-answer:${message.replyToTurnId}` || (message.model === 'pi' && /^live-answer:[a-f0-9]{64}$/u.test(source ?? '')));

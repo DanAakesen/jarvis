@@ -34,6 +34,12 @@ export function readNegation(clause: string): { readonly leading: boolean; reado
   return { leading, waiting };
 }
 
+/** Whether `clause` stops on a negation, so what it forbids is still to be said. */
+export function leavesNegationOpen(clause: string): boolean {
+  const negation = readNegation(clause);
+  return !!negation && (negation.waiting || ENDS_NEGATED.test(clause));
+}
+
 const STOP_SENTENCE = new RegExp(String.raw`^[\s,;:–—-]*(?:(?:okay|ok|no|nej|wait|vent|hov|hey|hej|jarvis|please|now|nu|lige|så)[\s,;.!–—-]+)*`
   + String.raw`stop(?:[\s,;.!–—-]+(?:stop|all(?:\s+of\s+it)?|all\s+(?:the\s+)?(?:work|tasks)|everything|jarvis|please|now|nu|alt|det\s+hele|lige|så|tak|venligst))*`
   + String.raw`[\s,;.!…–—-]*$`, 'iu');

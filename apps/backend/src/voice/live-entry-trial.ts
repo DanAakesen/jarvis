@@ -24,7 +24,8 @@ import {
   type VoiceLiveOverrides,
   type VoiceLiveServerOptions,
 } from './settings.js';
-import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun } from './tool-contract.js';
+import { VOICE_TOOL_ASK_JARVIS, VOICE_TOOL_CONTROL_WINDOWS, voiceToolIdentity, type VoiceToolExecutor, type VoiceToolRequest, type VoiceToolRun,
+  type VoiceToolSettlement } from './tool-contract.js';
 import { createVoiceToolExecutor } from './tool-execution.js';
 import { createProactiveContextRead, createVoiceHistory } from './voice-context.js';
 import { createWindowsVoiceControlTiming } from './windows-control-timing.js';
@@ -280,11 +281,21 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       const { request: asked } = run;
       const isAsk = asked.tool === VOICE_TOOL_ASK_JARVIS;
       if (isAsk) {
-        for (const [index, line] of (earlierWords.get(asked.turnId) ?? []).entries()) {
-          history.record(line.speaker, `earlier:${asked.turnId}:${index}`, line.text, undefined,
-            line.speaker === 'dan' ? 'not sent as a request' : undefined);
+        const epoch = turnEpochs.get(asked.turnId);
+        // One line for the sentences one saved message holds, named as it so the continuity note does not repeat them.
+        const lines: { text: string; readonly working: boolean; readonly messageId: string | undefined }[] = [];
+        for (const { start, text, working } of earlierWords.get(asked.turnId) ?? []) {
+          const messageId = epoch === undefined ? undefined : await replies.storedAt(epoch, start);
+          const last = lines.at(-1);
+          if (last && last.working === working && last.messageId === messageId) last.text += ` ${text}`;
+          else lines.push({ text, working, messageId });
         }
         earlierWords.delete(asked.turnId);
+        for (const [index, { text, working, messageId }] of lines.entries()) {
+          const key = `earlier:${asked.turnId}:${index}`;
+          history.record('dan', key, text, undefined, working ? 'said while Jarvis was working, not sent as a request' : 'not sent as a request');
+          if (messageId !== undefined) history.stored('dan', key, messageId);
+        }
         history.record('dan', asked.turnId, savedWords.get(asked.messageId) ?? asked.text);
         history.stored('dan', asked.turnId, asked.messageId);
       }
@@ -318,12 +329,18 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
       // The PI turn is cancelled by this key, so a model's ask is keyed by its turn and not by the provider's delegation id alone.
       const rekeyed = isAsk && asked.delegationId !== undefined;
       if (isAsk) activeAsks.add(run);
-      const settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
-        .finally(() => activeAsks.delete(run));
+      let handed = false;
+      let settlement: VoiceToolSettlement;
+      try {
+        settlement = await askExecutor.execute(rekeyed ? { ...forRun, request: { ...asked, delegationId: asked.turnId } } : forRun)
+          .finally(() => activeAsks.delete(run));
+        handed = !late.status && settlement.kind === 'output';
+      } finally {
+        // PI is done with it: what Dan says from here is no longer said while it works.
+        const askedIn = turnEpochs.get(asked.turnId);
+        if (askedIn !== undefined && asked.delegationId) wordsIn(askedIn).workEnded(asked.delegationId, isAsk && handed);
+      }
       if (late.status) return { kind: 'abandoned' };
-      // This answer goes to the model: words heard before it no longer lead Dan's next request.
-      const askedIn = turnEpochs.get(asked.turnId);
-      if (isAsk && settlement.kind === 'output' && askedIn !== undefined) wordsIn(askedIn).answerHandedOff();
       if (isAsk && settlement.kind === 'output' && !settlement.visualAnswer && (lookupEnd(settlement) === 'answered' || hasMixedReceipt(settlement))) {
         const { answer } = settlement.output;
         if (typeof answer === 'string') {
@@ -617,6 +634,8 @@ function bindLiveWork(app: LiveTrialApp, context: LiveEntryBindContext, speech: 
         if (heard.status === 'no_transcript') return { kind: 'unavailable', recognitionDown: true };
         if (heard.status === 'uncorrelated') return { kind: 'uncorrelated' };
         if (heard.status === 'taken') return { kind: 'taken', by: heard.by };
+        // A control can be handed on to PI, so what Dan says while it runs is kept for the next request too.
+        if (finish) wordsIn(call.epoch).workStarted(delegationId);
         if (call.tool === VOICE_TOOL_ASK_JARVIS) {
           const left = wordsIn(call.epoch).earlier(delegationId);
           if (left.length) earlierWords.set(turnId, left);

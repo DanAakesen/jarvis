@@ -7165,7 +7165,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
 
   // #3027: a camera report and an interjection inside a pause. The request PI gets is the one History stores.
   const HEAD = 'Lav en besked til mig selv med teksten';
-  const interjected = [`Dan (not sent as a request): ${HEAD}`, 'Jarvis: I see a desk.'].join('\n');
+  const interjected = `Dan (not sent as a request): ${HEAD}`;
   it.each<[string, string, number, string, string | undefined, boolean?]>([
     ['keeps one sentence when it carries on', ' test en to tre fire', 4_500, `${HEAD} test en to tre fire`, undefined],
     ['keeps one sentence when Jarvis interjects before reporting', ' test en to tre fire', 4_500, `${HEAD} test en to tre fire`, undefined, true],
@@ -7207,7 +7207,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     live.toolCall(1);
     await until(() => provider.runs.length === 1, 'the question');
     expect([provider.runs[0]!.text, provider.runs[0]!.earlierTurns])
-      .toEqual(['Hvad er klokken?', `Dan (not sent as a request): ${HEAD}\nJarvis: Mm-hm.`]);
+      .toEqual(['Hvad er klokken?', `Dan (not sent as a request): ${HEAD}`]);
     provider.runs[0]!.finish('Klokken er tolv.');
     await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
     live.jarvis('Klokken er tolv.', 8_000);
@@ -7244,8 +7244,55 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     await until(() => provider.runs.length === 2, 'the next request');
     expect(provider.runs[1]!.text).toBe(asked);
     expect(provider.runs[1]!.earlierTurns!.includes('not sent as a request')).toBe(!!left);
-    if (left) expect(provider.runs[1]!.earlierTurns).toContain(`Dan (not sent as a request): ${left}`);
+    if (left) expect(provider.runs[1]!.earlierTurns).toContain(`Dan (said while Jarvis was working, not sent as a request): ${left}`);
     expect(store.messages.filter(message => message.role === 'dan').map(message => message.text).join(' ')).toContain(during.trim());
+  });
+
+  it('never runs words a request was given as context when a late camera delegation asks for them', async () => {
+    const { service, provider, sessionId } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('Draft a reply to Tom.', 1_000);
+    live.handoff(1, 2_000);
+    live.toolCall(1);
+    await until(() => provider.runs.length === 1, 'the first request');
+    live.dan('No, make it for Anna.', 3_000);
+    live.handoff(2, 4_500);
+    reportOnCamera(service, sessionId, 2);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('noted'), 'the camera report');
+    provider.runs[0]!.finish('Ready.');
+    live.dan('Send it.', 6_000);
+    live.handoff(3, 7_000);
+    live.toolCall(3);
+    await until(() => provider.runs.length === 2, 'the next request');
+    live.toolCall(2);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('already_executed'), 'the late ask refused');
+    provider.runs[1]!.finish('Sent.');
+    await quiet(200);
+    expect(provider.runs.map(run => run.text)).toEqual(['Draft a reply to Tom.', 'Send it.']);
+    expect(provider.runs[1]!.earlierTurns).toContain('Dan (said while Jarvis was working, not sent as a request): No, make it for Anna.');
+  });
+
+  it('keeps a negation and its verb as one saved message and one request across a report and a long pause', async () => {
+    const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
+    const live = speaker(service, sessionId);
+    live.dan('Don\'t', 1_000);
+    live.handoff(1, 2_000);
+    reportOnCamera(service, sessionId, 1);
+    await until(() => JSON.stringify(service.received(sessionId)).includes('noted'), 'the camera report');
+    live.jarvis('I see a desk.', 2_500);
+    await quiet(200);
+    clock.advance(LIVE_SPEECH_QUIET_MS);
+    await quiet(200);
+    live.dan(' send it.', 9_000);
+    live.handoff(2, 10_000);
+    live.toolCall(2);
+    await until(() => provider.runs.length === 1, 'the spoken turn');
+    provider.runs[0]!.finish('Not sending it.');
+    await until(() => store.messages.some(message => message.model === 'pi'), 'the answer stored');
+    expect(provider.runs[0]!.text).toBe('Don\'t send it.');
+    const said = store.messages.filter(message => message.role === 'dan');
+    expect(said.map(message => message.text)).toEqual(['Don\'t send it.']);
+    expect(provider.runs[0]!.messageId).toBe(said[0]!.id);
   });
 
   // A rejected fix ignored the report's boundary. The events below look like a cut sentence, so any fix has to keep these two.
@@ -7475,7 +7522,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     live.dan('Do not', 1_000);
     live.jarvis('Mm-hm.', 1_900);
     await quiet(200);
-    clock.advance(LIVE_SPEECH_QUIET_MS);
+    // An open negation waits for its verb until the long quiet saves it apart.
+    clock.advance(LIVE_HEARD_QUIET_MS);
     await until(() => store.messages.length === 2, 'the speech saved');
     live.dan(' delete it.', 2_800);
     live.handoff(1, 3_700);
@@ -10923,18 +10971,22 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       expect(text('d5')).toEqual({ status: 'taken', by: ['d4'] });
     });
 
-    it.each(['not yet seen', 'control_windows'])('known limit (#2755): a handoff whose tool call is %s still cuts it', name => {
-      const words = createLiveSpokenWords();
-      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
-      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
-      say('Do not', 100);
-      delegate('other', 700);
-      if (name === 'control_windows') {
-        words.observe({ type: 'response.event', delegation_id: 'other', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name, arguments: '{}' } } });
-      }
-      say(' delete it.', 800);
-      delegate('ask', 1_400);
-      expect(words.read('ask')).toEqual({ status: 'words', text: 'delete it.' });
+    it.each(['not yet seen', 'control_windows'])('known limit (#2755): a handoff whose tool call is %s still cuts it, unless a negation waits', name => {
+      const cut = (first: string) => {
+        const words = createLiveSpokenWords();
+        const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+        const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+        say(first, 100);
+        delegate('other', 700);
+        if (name === 'control_windows') {
+          words.observe({ type: 'response.event', delegation_id: 'other', event: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'c1', name, arguments: '{}' } } });
+        }
+        say(' delete it.', 800);
+        delegate('ask', 1_400);
+        return words.read('ask');
+      };
+      expect(cut('Go on and')).toEqual({ status: 'words', text: 'delete it.' });
+      expect(cut('Do not')).toEqual({ status: 'words', text: 'Do not delete it.' });
     });
   });
 
@@ -11133,16 +11185,17 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     expect(words.inputEnd('d1')).toBe(1_300);
   });
 
-  it('quotes an unfinished sentence only when no typed message or Stop came since, and never takes a request\'s own words', () => {
-    const transcript = () => {
-      const words = createLiveSpokenWords({ stop: { clock: manualClock(), onStop: () => {} } });
-      const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
-      const jarvis = (start_ms: number) => words.observe({ type: 'session.output_transcript.delta', delta: 'Mm.', start_ms, end_ms: start_ms + 200 });
-      const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
-      const asked = (id: string) => ({ read: words.read(id), earlier: words.earlier(id) });
-      return { words, say, jarvis, delegate, asked };
-    };
+  const transcriptOf = () => {
+    const words = createLiveSpokenWords({ stop: { clock: manualClock(), onStop: () => {} } });
+    const say = (delta: string, start_ms: number) => words.observe({ type: 'session.input_transcript.delta', delta, start_ms, end_ms: start_ms + 500 });
+    const jarvis = (start_ms: number) => words.observe({ type: 'session.output_transcript.delta', delta: 'Mm.', start_ms, end_ms: start_ms + 200 });
+    const delegate = (id: string, offset_ms: number) => words.observe({ type: 'session.delegation.created', offset_ms, delegation: { id } });
+    const asked = (id: string) => ({ read: words.read(id), earlier: words.earlier(id) });
+    return { words, say, jarvis, delegate, asked };
+  };
 
+  it('quotes an unfinished sentence only when no typed message or Stop came since, and never takes a request\'s own words', () => {
+    const transcript = transcriptOf;
     const typed = transcript();
     typed.say('Delete the file', 100);
     typed.words.typedMessageSent();
@@ -11160,7 +11213,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     stop.delegate('d1', 3_000);
     expect(stop.asked('d1')).toEqual({ read: { status: 'words', text: 'What is next?' }, earlier: [] });
 
-    // Quoted words stay free: a report that asks later still gets them as its request.
+    // Quoted words are consumed: a report that asks later cannot take them as a request too.
     const later = transcript();
     later.say('Send the mail', 100);
     later.delegate('report', 700);
@@ -11170,9 +11223,71 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
     later.say(' Why?', 4_000);
     later.delegate('why', 4_600);
     expect(later.asked('why')).toEqual({ read: { status: 'words', text: 'Why?' },
-      earlier: [{ speaker: 'dan', text: 'Send the mail' }, { speaker: 'jarvis', text: 'Mm.' }] });
+      earlier: [{ start: 100, text: 'Send the mail', working: false }] });
     expect(later.words.earlier('why')).toEqual([]);
-    expect(later.words.read('report')).toEqual({ status: 'words', text: 'Send the mail' });
+    expect(later.words.read('report')).toEqual({ status: 'taken', by: ['why'] });
+  });
+
+  it.each<[string, (call: ReturnType<typeof transcriptOf>) => void, string]>([
+    ['keeps an open negation across a report, a long pause and Jarvis talking', call => {
+      call.say('Don\'t', 100);
+      call.delegate('report', 700);
+      call.jarvis(900);
+      call.say('Send it.', 9_000);
+    }, 'Don\'t Send it.'],
+    ['keeps it when Jarvis talks over the negation', call => {
+      call.say('Du skal ikke', 100);
+      call.jarvis(400);
+      call.say('sende den.', 4_000);
+    }, 'Du skal ikke sende den.'],
+    ['drops it at a Stop', call => {
+      call.say('Don\'t', 100);
+      call.say(' Stop.', 900);
+      call.words.flushStop();
+      call.jarvis(1_600);
+      call.say('Send it.', 4_000);
+    }, 'Send it.'],
+    ['leaves a negation the transcriber closed', call => {
+      call.say('Don\'t.', 100);
+      call.jarvis(700);
+      call.say('Send it.', 4_000);
+    }, 'Send it.'],
+    ['leaves words that only contain a negation earlier', call => {
+      call.say('I don\'t know if', 100);
+      call.jarvis(700);
+      call.say('Send it.', 4_000);
+    }, 'Send it.'],
+  ])('%s', (_name, talk, asked) => {
+    const call = transcriptOf();
+    talk(call);
+    call.delegate('ask', 20_000);
+    expect(call.words.read('ask')).toEqual({ status: 'words', text: asked });
+    expect(call.words.read('ask')).toEqual({ status: 'words', text: asked });
+  });
+
+  it.each<[string, string, string]>([
+    ['a bare negation a request already took still goes with the instruction', 'Don\'t', 'Don\'t send it.'],
+    ['words with content a request already took do not go again', 'Book it but don\'t', 'send it.'],
+  ])('%s', (_name, first, asked) => {
+    const call = transcriptOf();
+    call.say(first, 100);
+    call.delegate('first', 700);
+    expect(call.words.read('first')).toEqual({ status: 'words', text: first });
+    call.jarvis(900);
+    call.say('send it.', 4_000);
+    call.delegate('ask', 5_000);
+    expect(call.words.read('ask')).toEqual({ status: 'words', text: asked });
+  });
+
+  it('asks again rather than guess when a typed message parts an open negation from the next words', () => {
+    const call = transcriptOf();
+    call.say('Don\'t', 100);
+    call.words.typedMessageSent().unanswered();
+    call.jarvis(700);
+    call.say('Send it.', 4_000);
+    call.delegate('ask', 5_000);
+    expect(call.words.read('ask')).toEqual({ status: 'uncorrelated' });
+    expect(call.words.earlier('ask')).toEqual([]);
   });
 
   it.each(['whole', 'early', 'partial', 'another request', 'another handoff', 'ambiguous', 'replaced', 'cut'] as const)(

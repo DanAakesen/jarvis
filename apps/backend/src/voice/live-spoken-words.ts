@@ -30,9 +30,15 @@
  * Nothing longer is ever left out.
  *
  * A spoken answer going to the model is a boundary too, for a delegation first seen after it and only when Dan said more since
- * (`answerHandedOff`). Words before a delegation's own that no request took and that the transcriber did not end are handed to
- * PI as context, never as its request (`earlier`): the first half of a dictation Jarvis cut, or what Dan added to a handed-off
- * sentence. A finished sentence is not: Jarvis heard it whole and may have answered it.
+ * (`workEnded`). Words before a delegation's own that no request took are handed to PI as context, never as its request
+ * (`earlier`), when the transcriber did not end them (the first half of a dictation Jarvis cut, or what Dan added to a handed-off
+ * sentence) or when Dan said them while an earlier request was being worked on (a correction or a cancel nothing has acted on).
+ * Any other finished sentence is not: Jarvis heard it whole and may have answered it. Words given as context are consumed, so no
+ * later delegation runs them. Jarvis's speech is never given this way: it is not evidence of anything done.
+ *
+ * Unfinished words that stop on a negation (`leavesNegationOpen`) go with the request that follows them, however long the pause,
+ * however it is capitalised and whatever was said between, unless a typed message or a Stop came between. Words a request took
+ * as its own never go again, except a bare waiting negation. A typed message keeps the older rules below.
  *
  * With the camera or screen shared the model delegates `report_observation` on its own (`createLiveViewReports`). Such a delegation
  * asks nothing, so an unfinished sentence carries across its `offset_ms`. This is the one place a tool call's name is read here.
@@ -73,7 +79,7 @@
 import { readLiveDelegationEvent } from './live-delegation.js';
 import { LIVE_TOOL_REPORT_OBSERVATION } from './live-shared-view.js';
 import type { LiveClock } from './live-webrtc.js';
-import { LONE_NEGATION, mayEchoStop, readNegation, spokenStops } from './spoken-stop.js';
+import { LONE_NEGATION, leavesNegationOpen, mayEchoStop, readNegation, spokenStops } from './spoken-stop.js';
 
 export type LiveSpokenWordsRead =
   | { readonly status: 'words'; readonly text: string }
@@ -108,13 +114,17 @@ export interface LiveSpokenWords {
   /** A typed message's answer was just written, or queued, to this session's model as append `eventId` (`live-typed-input.ts` T12). */
   typedAnswerHandedOff(eventId: string): void;
   /**
-   * A spoken request's answer is going to this session's model. A delegation first seen after it takes only what Dan said since,
-   * when he said more and no negation is left waiting before it; the older words are then context (`earlier`).
+   * PI is done with this delegation's request; what Dan says from here is no longer said while it works. `answered` when its
+   * answer goes to this session's model: a delegation first seen after that takes only what Dan said since, when he said more
+   * and no negation is left waiting before it.
    */
-  answerHandedOff(): void;
+  workEnded(delegationId: string, answered: boolean): void;
+  /** PI has this delegation's request: what Dan says from its `offset_ms` until `workEnded` is said while it works. */
+  workStarted(delegationId: string): void;
   /**
-   * Dan's words before this delegation's own that no request took and that were left unfinished, back to the latest earlier
-   * request, typed message or Stop, with what Jarvis said among them. Each is quoted once and stays free to be a request.
+   * Dan's sentences before this delegation's own words that no request took, back to the latest earlier request, typed message or
+   * Stop: those left unfinished, and those said while an earlier request was being worked on. Each is consumed by this call, so no
+   * later delegation takes it as its request; only an open negation among them can still go with an instruction that follows it.
    */
   earlier(delegationId: string): readonly LiveEarlierWords[];
   /**
@@ -197,10 +207,13 @@ export function createLiveViewReports() {
   };
 }
 
-/** Words heard on the call that a request is given as context, never as its own words. */
+/** Dan's words heard on the call that a request is given as context, never as its own words: one sentence each. */
 export interface LiveEarlierWords {
-  readonly speaker: 'dan' | 'jarvis';
+  /** Where the sentence starts on the session timeline. */
+  readonly start: number;
   readonly text: string;
+  /** Said while an earlier request was still being worked on, so nothing has acted on it. */
+  readonly working: boolean;
 }
 
 /** A longer pause on the timeline ends a sentence even without punctuation. */
@@ -261,6 +274,14 @@ export function liveSentenceStart(said: readonly LiveFragment[], next?: LiveFrag
   return BEGINS_SENTENCE.test(words[index]!.text) ? words[index] : undefined;
 }
 
+/** Whether Dan's latest unfinished sentence in `said` stops on a negation, so it goes with whatever he says next. */
+export function liveNegationOpen(said: readonly LiveFragment[]): boolean {
+  const words = said.filter(fragment => fragment.text.trim()).sort((left, right) => left.start - right.start);
+  let from = words.length;
+  while (from > 0 && !ENDS_SENTENCE.test(words[from - 1]!.text)) from -= 1;
+  return leavesNegationOpen(words.slice(from).map(fragment => fragment.text).join(''));
+}
+
 export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions } = {}): LiveSpokenWords {
   const input: LiveFragment[] = [];
   const output: LiveFragment[] = [];
@@ -288,8 +309,10 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
   const taken = new Set<string>();
   // Words passed on, and the delegation that got them.
   const passedOn = new Map<LiveFragment, string>();
-  // Words already given to a request as context. They stay free to be a request of their own.
+  // Of those, the ones it got only as context.
   const quoted = new Set<LiveFragment>();
+  // Where each dispatched request's work ended on the timeline; it is open while PI runs.
+  const worked = new Map<string, number>();
   // The first `offset_ms` seen for a delegation stays its offset.
   const offsets = new Map<string, number>();
   const reports = createLiveViewReports();
@@ -397,8 +420,37 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
 
     let until = at;
     for (const [fragment, id] of passedOn) if (id === delegationId) until = Math.max(until, fragment.start + 1);
-    return { from, at, until, unclear, leftOut, stopped: stopped !== undefined && at <= stopped.start };
+    const negation = unclear ? [] : openNegation(delegationId, from, at);
+    return { from, at, until, unclear, leftOut, negation, stopped: stopped !== undefined && at <= stopped.start };
   };
+  // Nothing is carried past a typed message or a Stop.
+  const carrySince = (delegationId: string, at: number) => {
+    let since = stopped ? stopped.last.start + 1 : 0;
+    for (const sent of [...sends, ...typed.slice(0, typedBefore.get(delegationId)).map(sent => ({ seen: sent.at ?? sent.seen, audio: sent.audio }))]) {
+      for (const edge of [sent.seen, sent.audio]) if (edge !== undefined && edge <= at) since = Math.max(since, edge);
+    }
+    return since;
+  };
+  /**
+   * The unfinished words just before a request that stop on a negation. They go with it however long the pause and whatever was
+   * said between. Words a request took as its own never go again, except a bare waiting negation: it asked for nothing.
+   */
+  const openNegation = (delegationId: string, from: number, at: number): readonly LiveFragment[] => {
+    const since = carrySince(delegationId, at);
+    const said = byStart(input.filter(fragment => fragment.text.trim() && fragment.start < at));
+    const first = said.findIndex(fragment => fragment.start >= from && !passedElsewhere(fragment, delegationId));
+    let head = first;
+    while (head > 0 && !ENDS_SENTENCE.test(said[head - 1]!.text) && said[head - 1]!.start >= since) head -= 1;
+    let run = first < 0 ? [] : said.slice(head, first);
+    if (!readNegation(run.map(fragment => fragment.text).join(''))?.waiting) {
+      const taken = (fragment: LiveFragment) => passedElsewhere(fragment, delegationId) && !quoted.has(fragment);
+      run = run.slice(run.reduce((after, fragment, index) => (taken(fragment) ? index + 1 : after), 0));
+    }
+    return run.length && liveNegationOpen(run) ? run : [];
+  };
+  /** Dan's words for a delegation, an open negation before them first. */
+  const wordsOf = (negation: readonly LiveFragment[], own: string) =>
+    [negation.map(fragment => fragment.text).join('').trim(), own.trim()].filter(Boolean).join(' ');
   // Everything up to a spoken Stop is cancelled: only what he said after it can ask for something.
   const cutAt = (span: { readonly from: number }) => (stopped && span.from <= stopped.last.start ? stopped : undefined);
   /** Where the delegation's words end once those that start after `offset_ms` and finish its sentence are taken. */
@@ -491,49 +543,48 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
       };
     },
     typedAnswerHandedOff: eventId => { typed.push({ eventId, seen: latest }); },
-    answerHandedOff: () => { answers.push(latest); },
+    workStarted: delegationId => { if (!worked.has(delegationId)) worked.set(delegationId, Infinity); },
+    workEnded: (delegationId, answered) => {
+      const heard = Math.max(latest, Math.round(audioBytes / PCM_BYTES_PER_MS));
+      if (worked.get(delegationId) === Infinity) worked.set(delegationId, heard);
+      if (answered) answers.push(latest);
+    },
     earlier: delegationId => {
       const span = window(delegationId);
       if (!span || span.stopped || span.unclear) return [];
       // Never back into an earlier request, past a typed message or past a Stop. A report of the shared view is not a request.
-      let since = stopped ? stopped.last.start + 1 : 0;
+      let since = carrySince(delegationId, span.at);
       for (const [id, offset] of offsets) if (id !== delegationId && offset < span.at && !reports.only(id)) since = Math.max(since, offset);
-      for (const sent of [...sends, ...typed.slice(0, typedBefore.get(delegationId)).map(sent => ({ seen: sent.at ?? sent.seen, audio: sent.audio }))]) {
-        for (const edge of [sent.seen, sent.audio]) if (edge !== undefined && edge <= span.at) since = Math.max(since, edge);
-      }
+      const working = (fragment: LiveFragment) => [...worked].some(([id, end]) =>
+        id !== delegationId && fragment.start >= offsets.get(id)! && fragment.start < end);
       const heard = byStart(input.filter(fragment => fragment.text.trim()));
       const sentences: LiveFragment[][] = [[]];
       for (const fragment of heard) {
-        if (fragment.start < since || fragment.start >= span.from || passedOn.has(fragment) || quoted.has(fragment)
-          || (span.leftOut && fragment.start >= span.leftOut.from && fragment.start < span.leftOut.to)) {
+        if (fragment.start < since || fragment.start >= span.from || passedOn.has(fragment)
+          || (!working(fragment) && span.leftOut && fragment.start >= span.leftOut.from && fragment.start < span.leftOut.to)) {
           sentences.push([]);
           continue;
         }
         sentences.at(-1)!.push(fragment);
         if (ENDS_SENTENCE.test(fragment.text)) sentences.push([]);
       }
-      // A finished sentence was heard whole and handled as Jarvis chose. Only an unfinished one, or the rest of one that a
-      // request already took, may still be part of what Dan wants.
+      // A finished sentence heard while nothing ran was Jarvis's to answer. One said while PI worked was acted on by nothing, and
+      // an unfinished one, or the rest of one a request already took, may still be part of what Dan wants.
       const unused = sentences.filter(sentence => {
         if (!sentence.length) return false;
-        if (!ENDS_SENTENCE.test(sentence.at(-1)!.text)) return true;
+        if (working(sentence[0]!) || !ENDS_SENTENCE.test(sentence.at(-1)!.text)) return true;
         const before = heard[heard.indexOf(sentence[0]!) - 1];
         return !!before && passedOn.has(before) && !ENDS_SENTENCE.test(before.text);
-      }).flat();
-      if (!unused.length) return [];
-      for (const fragment of unused) quoted.add(fragment);
-      const said = [
-        ...unused.map(fragment => ({ speaker: 'dan' as const, fragment })),
-        ...output.filter(fragment => fragment.start >= unused[0]!.start && fragment.start < span.from)
-          .map(fragment => ({ speaker: 'jarvis' as const, fragment })),
-      ].sort((left, right) => left.fragment.start - right.fragment.start);
-      const lines: { speaker: LiveEarlierWords['speaker']; text: string }[] = [];
-      for (const { speaker, fragment } of said) {
-        const last = lines.at(-1);
-        if (last?.speaker === speaker) last.text += fragment.text;
-        else lines.push({ speaker, text: fragment.text });
+      });
+      for (const fragment of unused.flat()) {
+        passedOn.set(fragment, delegationId);
+        quoted.add(fragment);
       }
-      return lines.flatMap(line => (line.text.trim() ? [{ speaker: line.speaker, text: line.text.trim() }] : []));
+      return unused.map(sentence => ({
+        start: sentence[0]!.start,
+        text: sentence.map(fragment => fragment.text).join('').trim(),
+        working: working(sentence[0]!),
+      }));
     },
     onlyTypedAnswer: delegationId => {
       const span = window(delegationId);
@@ -606,18 +657,20 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
       if (span.stopped) return { status: 'stopped' };
       const until = finish ? finishedAt(delegationId, span) : span.until;
       const cut = cutAt(span);
-      const spoken = input.filter(fragment => fragment.start >= span.from && fragment.start < until && (!cut || fragment.start > cut.last.start));
-      const unused = spoken.filter(fragment => !passedElsewhere(fragment, delegationId));
+      const spoken = [...span.negation, ...input.filter(fragment => fragment.start >= span.from && fragment.start < until
+        && (!cut || fragment.start > cut.last.start))];
+      const unused = spoken.filter(fragment => span.negation.includes(fragment) || !passedElsewhere(fragment, delegationId));
       const head = cut && !passedElsewhere(cut.last, delegationId) ? cut.rest : '';
-      const text = (head + unused.map(fragment => fragment.text).join('')).trim();
-      if (text.length === 0) {
+      const own = unused.filter(fragment => !span.negation.includes(fragment));
+      const rest = (head + own.map(fragment => fragment.text).join('')).trim();
+      if (rest.length === 0) {
         if (cut && spoken.length === 0) return { status: 'stopped' };
         if (unused.length === spoken.length) return { status: 'uncorrelated' };
         return { status: 'taken', by: [...new Set(spoken.filter(fragment => passedElsewhere(fragment, delegationId)).map(fragment => passedOn.get(fragment)!))] };
       }
       for (const fragment of unused) passedOn.set(fragment, delegationId);
       if (cut && head.trim()) passedOn.set(cut.last, delegationId);
-      return { status: 'words', text };
+      return { status: 'words', text: wordsOf(span.negation, rest) };
     },
     readOn: delegationId => {
       const span = window(delegationId);
@@ -631,7 +684,7 @@ export function createLiveSpokenWords(options: { readonly stop?: LiveStopOptions
       const more = said.filter(fragment => fragment.start >= span.at && !passedOn.has(fragment));
       if (!more.some(fragment => fragment.text.trim())) return undefined;
       for (const fragment of more) passedOn.set(fragment, delegationId);
-      return ((cut?.rest ?? '') + said.map(fragment => fragment.text).join('')).trim();
+      return wordsOf(span.negation, (cut?.rest ?? '') + said.map(fragment => fragment.text).join(''));
     },
   };
 }

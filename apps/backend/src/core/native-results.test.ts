@@ -40,6 +40,7 @@ import { startWorkPresentation } from './work-presentation.js';
 import { bindWindowsTurn, releaseWindowsTurn } from './windows-origin.js';
 import { bindPhoneTurn, phoneTurn, releasePhoneTurn } from './phone-origin.js';
 import { createConversationStore } from '../database/conversation-store.js';
+import { createMemoryConversationStore } from '../voice/parity-memory-store.testkit.js';
 import type sql from 'mssql';
 import { ToolFailure } from './tool-registry.js';
 
@@ -2555,7 +2556,22 @@ describe('History liveSpeech flag', () => {
       row('7', 'jarvis', 'item_realtime_1', { model: 'gpt-realtime-2.1' }),
       row('8', 'jarvis', null, { channel: 'chat', model: 'pi' }),
       row('9', 'jarvis', `live-speech:${key}`, { channel: 'chat' }),
+      row('10', 'jarvis', 'live-speech'),
+      row('11', 'jarvis', `LIVE-SPEECH:${key}`),
+      row('12', 'jarvis', ` live-speech:${key}`),
+      row('13', 'dan', `live-speech:${key}`),
     ];
+    // The memory History the Voice tests run on marks the same rows as the SQL store.
+    const memory = createMemoryConversationStore();
+    const voice = await memory.createSession({ channel: 'voice', language: 'da' });
+    const chat = await memory.createSession({ channel: 'chat', language: 'da' });
+    for (const item of rows) {
+      await memory.addMessage({ sessionId: (item.channel === 'chat' ? chat : voice).id, role: item.role, model: item.model, text: item.text,
+        ...(item.source_item_id ? { sourceItemId: item.source_item_id } : {}) });
+    }
+    expect((await memory.getHistory({ limit: 50 })).messages.filter(message => message.liveSpeech)
+      .map(message => message.text.replace(/^.* · /u, '')))
+      .toEqual(['line 2', 'line 3', 'line 4']);
     const fakePool = {
       request: () => {
         const request = {
