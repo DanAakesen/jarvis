@@ -9,6 +9,9 @@ public enum KeychainTokenStoreError: Error, Equatable, Sendable {
 }
 
 public struct KeychainTokenStore: TokenStore {
+    /// Held by every change, so a comparison and its removal are one step. Only the app process changes these items.
+    private static let changes = NSLock()
+
     private let service: String
     private let account: String
     private let sessionOwnerID: (@MainActor @Sendable () -> String?)?
@@ -33,6 +36,10 @@ public struct KeychainTokenStore: TokenStore {
     /// The ID travels with the session, so overwriting or deleting it cannot leave a previous
     /// owner's identity behind. The token format stays the same and no draft is persisted.
     func readSession(includingOwner: Bool = true) async throws -> (token: String, ownerID: String?)? {
+        try storedSession(includingOwner: includingOwner)
+    }
+
+    private func storedSession(includingOwner: Bool) throws -> (token: String, ownerID: String?)? {
         var query = baseQuery
         query[kSecReturnData as String] = true
         if includingOwner { query[kSecReturnAttributes as String] = true }
@@ -63,6 +70,10 @@ public struct KeychainTokenStore: TokenStore {
             let owner = await sessionOwnerID?()
             attributes[kSecAttrGeneric as String] = Data((owner ?? "").utf8)
         }
+        try Self.changes.withLock { try save(attributes) }
+    }
+
+    private func save(_ attributes: [String: Any]) throws {
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
         if updateStatus == errSecSuccess { return }
         guard updateStatus == errSecItemNotFound else {
@@ -82,6 +93,19 @@ public struct KeychainTokenStore: TokenStore {
     }
 
     public func delete() async throws {
+        try Self.changes.withLock { try removeItem() }
+    }
+
+    public func delete(matching token: String) async throws -> Bool {
+        try Self.changes.withLock {
+            guard let stored = try storedSession(includingOwner: false) else { return true }
+            guard stored.token == token else { return false }
+            do { try removeItem() } catch { throw TokenStoreRemovalError() }
+            return true
+        }
+    }
+
+    private func removeItem() throws {
         let status = SecItemDelete(baseQuery as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainTokenStoreError.keychainStatus(status)

@@ -49,6 +49,7 @@ private actor HealthLiftFixtureTokenStore: TokenStore {
     func read() async throws -> String? { "fixture.owner.token" }
     func write(_ token: String) async throws {}
     func delete() async throws {}
+    func delete(matching _: String) async throws -> Bool { true }
 }
 
 private struct HealthLiftFixtureTokenProvider: AccessTokenProvider {

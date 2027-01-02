@@ -2444,23 +2444,116 @@ final class JarvisClientTransportTests: XCTestCase {
         }
     }
 
-    func testALateRefusalOfAReplacedSignInKeepsTheNewOne() async throws {
+    func testALateRefusalNeverRemovesTheSignInThatReplacedTheRefusedOne() async throws {
+        enum Replacement: CaseIterable { case beforeTheCheck, duringTheCheck, unreadable }
+        for replacement in Replacement.allCases {
+            for streaming in [false, true] {
+                let tokenStore = FakeTokenStore(token: "session.earlier.token")
+                let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+                let transport = ScriptedTransport { call in
+                    guard call == 1 else { return 200 }
+                    switch replacement {
+                    case .beforeTheCheck: try await tokenStore.write("session.newer.token")
+                    case .duringTheCheck: await tokenStore.signInArrives("session.newer.token")
+                    case .unreadable:
+                        try await tokenStore.write("session.newer.token")
+                        await tokenStore.failReads(true)
+                    }
+                    return 401
+                }
+                let client = try makeClient(transport: transport, tokenStore: tokenStore, provider: provider)
+
+                await assertRefused(client, streaming: streaming)
+
+                await tokenStore.failReads(false)
+                let storedToken = try await tokenStore.read()
+                XCTAssertEqual(storedToken, "session.newer.token", "\(replacement), streaming: \(streaming)")
+                // A replacement that lands after the refused sign-in was removed was not there to be seen.
+                if replacement != .duringTheCheck {
+                    let signInRequests = await provider.signInRequests()
+                    XCTAssertEqual(signInRequests, 0, "\(replacement), streaming: \(streaming)")
+                }
+                _ = try await client.listTools()
+                let sent = await transport.authorizations
+                XCTAssertEqual(sent.last, authorization("session.newer.token"))
+            }
+        }
+    }
+
+    func testRefusalsOfOneSignInArrivingAroundTheNextLeaveTheNextSignedIn() async throws {
         let tokenStore = FakeTokenStore(token: "session.earlier.token")
         let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
-        let client = try JarvisClient(
-            configuration: JarvisClientConfiguration(baseURL: try XCTUnwrap(URL(string: "https://jarvis.invalid/api"))),
-            transport: SignedInAgainTransport(tokenStore), tokenStore: tokenStore, accessTokenProvider: provider)
-
-        do {
-            _ = try await client.listTools()
-            XCTFail("Expected sign-in-required error")
-        } catch {
-            XCTAssertEqual(error as? JarvisClientError, .signInRequired, "the old request is still refused")
+        let (held, release) = AsyncStream<Void>.makeStream()
+        let transport = ScriptedTransport { call in
+            switch call {
+            case 1:
+                for await _ in held {}
+                return 401
+            case 2: return 503
+            case 3: return 401
+            default: return 200
+            }
         }
+        let client = try makeClient(
+            transport: transport, tokenStore: tokenStore, provider: provider,
+            retryPolicy: RetryPolicy(maximumRetries: 1, delay: .zero, maximumDelay: .zero))
+
+        let slow = Task { await assertRefused(client, streaming: true) }
+        while await transport.authorizations.isEmpty { await Task.yield() }
+        // A second request of the same sign-in is retried, then refused first.
+        await assertRefused(client, streaming: false)
+        let afterRefusal = try await tokenStore.read()
+        let promptsAfterRefusal = await provider.signInRequests()
+        XCTAssertNil(afterRefusal)
+        XCTAssertEqual(promptsAfterRefusal, 1)
+        // Signing in again completes just as the slow refusal finds nothing stored.
+        await tokenStore.signInArrives("session.newer.token")
+        release.finish()
+        await slow.value
+
+        _ = try await client.listTools()
         let storedToken = try await tokenStore.read()
-        let signInRequests = await provider.signInRequests()
+        let sent = await transport.authorizations
         XCTAssertEqual(storedToken, "session.newer.token")
-        XCTAssertEqual(signInRequests, 0)
+        XCTAssertEqual(sent.last, authorization("session.newer.token"))
+    }
+
+    func testARefusedCurrentStreamAsksForSignInEvenWhenItCannotBeRemoved() async throws {
+        for failRemovals in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.fixture.token", failRemovals: failRemovals)
+            let provider = FakeAccessTokenProvider(token: "entra.fixture.token")
+            let client = try makeClient(
+                transport: ScriptedTransport { _ in 401 }, tokenStore: tokenStore, provider: provider)
+
+            await assertRefused(client, streaming: true)
+
+            let storedToken = try await tokenStore.read()
+            let signInRequests = await provider.signInRequests()
+            XCTAssertEqual(storedToken, failRemovals ? "session.fixture.token" : nil)
+            XCTAssertEqual(signInRequests, 1)
+        }
+    }
+
+    func testSigningOutForgetsOnlyTheSessionItRevoked() async throws {
+        for allDevices in [false, true] {
+            let tokenStore = FakeTokenStore(token: "session.earlier.token")
+            let transport = ScriptedTransport { _ in
+                try await tokenStore.write("session.newer.token")
+                return allDevices ? 200 : 204
+            }
+            let client = try makeClient(transport: transport, tokenStore: tokenStore)
+
+            if allDevices {
+                _ = try await client.revokeAllSessions()
+            } else {
+                try await client.revokeCurrentSession()
+            }
+
+            let storedToken = try await tokenStore.read()
+            let sent = await transport.authorizations
+            XCTAssertEqual(storedToken, "session.newer.token", "allDevices: \(allDevices)")
+            XCTAssertEqual(sent, [authorization("session.earlier.token")])
+        }
     }
 
     func testRetriesTransientIdempotentRequestWithinBound() async throws {
@@ -3289,7 +3382,7 @@ final class JarvisClientTransportTests: XCTestCase {
     }
 
     private func makeClient(
-        transport: FakeHTTPTransport,
+        transport: any HTTPTransport,
         tokenStore: FakeTokenStore = FakeTokenStore(),
         provider: FakeAccessTokenProvider = FakeAccessTokenProvider(token: "entra.fixture.token"),
         retryPolicy: RetryPolicy = RetryPolicy(),
@@ -3315,6 +3408,19 @@ final class JarvisClientTransportTests: XCTestCase {
 
     private func authorization(_ token: String) -> String {
         ["Bear", "er"].joined() + " " + token
+    }
+}
+
+private func assertRefused(_ client: JarvisClient, streaming: Bool) async {
+    do {
+        if streaming {
+            _ = try await client.performChatStream(method: .post, path: ["conversation", "sessions"])
+        } else {
+            _ = try await client.listTools()
+        }
+        XCTFail("Expected sign-in-required error")
+    } catch {
+        XCTAssertEqual(error as? JarvisClientError, .signInRequired, "the refused request still fails")
     }
 }
 
@@ -3366,13 +3472,17 @@ private actor FakeHTTPTransport: HTTPTransport {
     }
 }
 
-/// Dan signs in again while the request is on its way, and only then is it refused.
-private actor SignedInAgainTransport: HTTPTransport {
-    private let tokens: FakeTokenStore
-    init(_ tokens: FakeTokenStore) { self.tokens = tokens }
+/// Decides each status while its request is on the way, so a test can sign in again first.
+private actor ScriptedTransport: HTTPTransport {
+    private(set) var authorizations: [String] = []
+    private let status: @Sendable (_ call: Int) async throws -> Int
+
+    init(_ status: @escaping @Sendable (_ call: Int) async throws -> Int) { self.status = status }
+
     func send(_ request: HTTPRequest) async throws -> HTTPResponse {
-        try await tokens.write("session.newer.token")
-        return HTTPResponse(statusCode: 401)
+        authorizations.append(request.headers["Authorization"] ?? "")
+        let code = try await status(authorizations.count)
+        return HTTPResponse(statusCode: code, body: Data((request.method == .delete ? #"{"revoked":1}"# : "[]").utf8))
     }
 }
 
@@ -3384,14 +3494,40 @@ private actor LeavingCount {
 private actor FakeTokenStore: TokenStore {
     private var token: String?
     private let failWrites: Bool
+    private let failRemovals: Bool
+    private var readsFail = false
+    private var arriving: String?
 
-    init(token: String? = nil, failWrites: Bool = false) {
+    init(token: String? = nil, failWrites: Bool = false, failRemovals: Bool = false) {
         self.token = token
         self.failWrites = failWrites
+        self.failRemovals = failRemovals
+    }
+
+    func failReads(_ fail: Bool) { readsFail = fail }
+
+    /// A sign-in that completes just after the store is next consulted.
+    func signInArrives(_ token: String) { arriving = token }
+
+    private func landArrival() {
+        if let arriving { token = arriving }
+        arriving = nil
     }
 
     func read() async throws -> String? {
-        token
+        if readsFail { throw FakeTokenStoreError.readFailed }
+        defer { landArrival() }
+        return token
+    }
+
+    func delete(matching refused: String) async throws -> Bool {
+        if readsFail { throw FakeTokenStoreError.readFailed }
+        defer { landArrival() }
+        guard let stored = token else { return true }
+        guard stored == refused else { return false }
+        if failRemovals { throw TokenStoreRemovalError() }
+        token = nil
+        return true
     }
 
     func write(_ token: String) async throws {
@@ -3406,6 +3542,17 @@ private actor FakeTokenStore: TokenStore {
 
 private enum FakeTokenStoreError: Error {
     case writeFailed
+    case readFailed
+}
+
+/// The other fixtures have one writer at a time, so reading and then removing is one step for them.
+extension TokenStore {
+    func delete(matching token: String) async throws -> Bool {
+        guard let stored = try await read() else { return true }
+        guard stored == token else { return false }
+        try await delete()
+        return true
+    }
 }
 
 private actor FakeAccessTokenProvider: AccessTokenProvider {

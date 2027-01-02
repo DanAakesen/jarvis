@@ -140,28 +140,30 @@ public final class JarvisClient: Sendable {
             idempotent: false
         )
         guard response.statusCode == 204 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        do {
-            try await tokenStore.delete()
-        } catch {
-            throw JarvisClientError.tokenStoreFailure
-        }
+        try await forgetSession(token)
     }
 
     public func revokeAllSessions() async throws -> RevokedSessions {
+        let token = try await readStoredToken()
         let response = try await send(
             method: .delete,
             path: ["auth", "sessions"],
-            authorization: .current,
+            authorization: token.map(Authorization.explicit) ?? .provider,
             idempotent: false
         )
         guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
         let revoked: RevokedSessions = try decode(response.body)
+        if let token { try await forgetSession(token) }
+        return revoked
+    }
+
+    /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking.
+    private func forgetSession(_ token: String) async throws {
         do {
-            try await tokenStore.delete()
+            _ = try await tokenStore.delete(matching: token)
         } catch {
             throw JarvisClientError.tokenStoreFailure
         }
-        return revoked
     }
 
     public func listTools() async throws -> [JarvisToolDescriptor] {
@@ -532,11 +534,16 @@ public final class JarvisClient: Sendable {
         }
     }
 
-    /// A late refusal of a sign-in that has since been replaced says nothing about the current one.
+    /// A refusal removes only the sign-in it refused: a replacement stays, and so does one the store cannot read.
     private func requireSignIn(rejecting request: HTTPRequest) async {
-        if let current = try? await tokenStore.read(),
-           request.headers["Authorization"]?.hasSuffix(" " + current) == false { return }
-        try? await tokenStore.delete()
+        guard let refused = request.headers["Authorization"]?.split(separator: " ").last else { return }
+        do {
+            guard try await tokenStore.delete(matching: String(refused)) else { return }
+        } catch is TokenStoreRemovalError {
+            // The refused sign-in is still the stored one, so signing in again is the way out.
+        } catch {
+            return
+        }
         await accessTokenProvider.requestSignIn()
     }
 
