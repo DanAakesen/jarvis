@@ -85,10 +85,14 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     private var credentialRefresh: Task<Void, Never>?
     private var credentialRenewal: Task<Void, Never>?
     private let credentialOrder = WatchCredentialOrder()
+    /// The server confirmed revoking the last credential asked for here.
+    private var credentialRevoked = false
+    /// A sign-out is telling the server what it must, so no new credential is asked for.
+    private var isSigningOut = false
     private var connectivityGrace: Task<Void, Never>?
 
     func refreshDictationCredential() async {
-        guard credentialRefresh == nil, let client,
+        guard credentialRefresh == nil, !isSigningOut, let client,
               WCSession.default.activationState == .activated,
               WCSession.default.isPaired, WCSession.default.isWatchAppInstalled else { return }
         let epoch = generation
@@ -98,8 +102,9 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             do {
                 if self.credential?.isUsable(at: Date().addingTimeInterval(300), trustedOrigin: client.baseURL) != true {
                     let value = try await self.credentialOrder.enqueue { [weak self] () -> WatchDictationCredential? in
-                        // Asked after the wait: nothing is sent for a connection that has ended.
-                        guard self?.generation == epoch else { return nil }
+                        // Asked after the wait: nothing is sent for a connection that has ended or is signing out.
+                        guard self?.generation == epoch, self?.isSigningOut == false else { return nil }
+                        self?.credentialRevoked = false
                         return try await client.forCurrentSignIn { try await client.provisionWatchCredential() }
                     }.value
                     guard let value, !Task.isCancelled, self.generation == epoch else { return }
@@ -167,8 +172,38 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
     }
     func configure(client: JarvisClient) {
         awaitingFirstConfiguration = false
+        isSigningOut = false
         self.client = client; activate()
         Task { await refreshDictationCredential() }
+    }
+    /// Revokes the Watch credential while the session still authorises it: a sign-out calls this before ending it.
+    @discardableResult
+    func revokeCredential() async -> Bool {
+        isSigningOut = true
+        forgetCredential()
+        return await revocation(by: client, leaving: try? KeychainTokenStore().storedToken()).value
+    }
+    /// The sign-out did not happen.
+    func resumeCredential() {
+        isSigningOut = false
+        Task { await refreshDictationCredential() }
+    }
+    private func forgetCredential() {
+        credentialRefresh?.cancel(); credentialRefresh = nil; credential = nil
+        credentialRenewal?.cancel(); credentialRenewal = nil
+    }
+    /// Queued behind any credential already being issued. Without a session nothing is sent, and nobody is asked to
+    /// sign in for it.
+    private func revocation(by client: JarvisClient?, leaving session: String?) -> Task<Bool, Never> {
+        Task { [weak self, credentialOrder] in
+            guard let client, let session else { return self?.credentialRevoked ?? false }
+            do {
+                let revoke = try await client.watchRevocation(leaving: session)
+                try await credentialOrder.enqueue(revoke).value
+                self?.credentialRevoked = true
+                return true
+            } catch { return false }
+        }
     }
     /// Access ended away from the sign-in gate, which disconnects: the relayed call and a start still being prepared
     /// stop, and the Watch keeps its pairing.
@@ -186,8 +221,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         // The sign-in being left, read before anything is awaited, so nothing here acts for a later one.
         let leaving = try? KeychainTokenStore().storedToken()
         generation = UUID(); client = nil; chatSession = nil
-        credentialRefresh?.cancel(); credentialRefresh = nil; credential = nil
-        credentialRenewal?.cancel(); credentialRenewal = nil
+        forgetCredential()
         connectivityGrace?.cancel(); connectivityGrace = nil
         let themeProfileData = (try? JSONEncoder().encode(JarvisSharedThemeProfile.load())) ?? Data()
         let cleared: [String: Any] = ["clearCredentials": true, "credentialRevision": Date().timeIntervalSince1970,
@@ -206,16 +240,9 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
         resetInboundAudio()
         replies.removeAll(); running.removeAll()
         // Asked for before the wait below, so the next sign-in's credential is asked for after this one is revoked.
-        let revocation = Task { [credentialOrder] () -> Bool in
-            guard let authenticatedClient else { return false }
-            do {
-                let revoke = try await authenticatedClient.watchRevocation(leaving: leaving)
-                try await credentialOrder.enqueue(revoke).value
-                return true
-            } catch { return false }
-        }
+        let revoked = revocation(by: authenticatedClient, leaving: leaving)
         await stopVoice()
-        return await revocation.value
+        return await revoked.value
     }
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
         Task { @MainActor in

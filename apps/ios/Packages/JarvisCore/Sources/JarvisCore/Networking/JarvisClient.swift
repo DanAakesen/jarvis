@@ -19,7 +19,19 @@ public enum JarvisClientError: Error, Equatable, Sendable {
 enum JarvisDispatch {
     @TaskLocal static var check: (@Sendable () throws -> Void)?
     /// The sign-in the surrounding action was begun under. No request of it leaves under another one.
-    @TaskLocal static var signIn: String?
+    @TaskLocal static var signIn: SignIn?
+
+    final class SignIn: @unchecked Sendable {
+        let token: String
+        private let lock = NSLock()
+        private var ended = false
+
+        init(_ token: String) { self.token = token }
+
+        /// The action's own revoke or refusal removed this sign-in, so the action still answers for it.
+        var wasEndedByTheAction: Bool { lock.withLock { ended } }
+        func endedByTheAction() { lock.withLock { ended = true } }
+    }
 
     private struct Withdrawn: Error {}
 
@@ -149,38 +161,35 @@ public final class JarvisClient: Sendable {
     }
 
     public func revokeAllSessions() async throws -> RevokedSessions {
-        let token = try await readStoredToken()
+        let token = try await storedSessionToken()
         let response = try await send(
             method: .delete,
             path: ["auth", "sessions"],
-            authorization: token.map(Authorization.explicit) ?? .provider,
+            authorization: .explicit(token),
             idempotent: false
         )
         guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
         var revoked: RevokedSessions = try decode(response.body)
-        if let token {
-            revoked.keptNewerSignIn = try await !forgetSession(token)
-        } else {
-            revoked.keptNewerSignIn = try await readStoredToken() != nil
-        }
+        revoked.keptNewerSignIn = try await !forgetSession(token)
         return revoked
     }
 
     /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Without
-    /// one nothing runs. Nil unless the store then shows no other sign-in: otherwise neither its result nor its failure
-    /// says anything about the one held.
+    /// one nothing runs. Nil once that sign-in is gone or replaced, unless the action's own revoke or refusal removed
+    /// it: neither its result nor its failure says anything about what comes next.
     public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
         _ action: nonisolated(nonsending) () async throws -> Value
     ) async throws -> Value? {
         let begun = try await readStoredToken()
+        let signIn = begun.map { JarvisDispatch.SignIn($0) }
         var outcome: Result<Value, any Error> = .failure(JarvisClientError.signInRequired)
-        if begun != nil {
-            do { outcome = .success(try await JarvisDispatch.$signIn.withValue(begun, operation: action)) }
+        if let signIn {
+            do { outcome = .success(try await JarvisDispatch.$signIn.withValue(signIn, operation: action)) }
             catch { outcome = .failure(error) }
         }
         let held: String?
         do { held = try await tokenStore.read() } catch { return nil }
-        if let held, held != begun { return nil }
+        if held != begun, held != nil || signIn?.wasEndedByTheAction != true { return nil }
         return try outcome.get()
     }
 
@@ -188,7 +197,9 @@ public final class JarvisClient: Sendable {
     /// that newer one is stored.
     private func forgetSession(_ token: String) async throws -> Bool {
         do {
-            return try await tokenStore.delete(matching: token)
+            let removed = try await tokenStore.delete(matching: token)
+            if removed, let signIn = JarvisDispatch.signIn, signIn.token == token { signIn.endedByTheAction() }
+            return removed
         } catch {
             throw JarvisClientError.tokenStoreFailure
         }
@@ -233,13 +244,13 @@ public final class JarvisClient: Sendable {
         return result
     }
 
-    /// Prepares the revocation of the Watch credential for a sign-in being left; the returned call sends it. The server
-    /// keeps one credential for the owner and removes whichever is there, so it is never sent once another sign-in is
-    /// stored.
-    public func watchRevocation(leaving session: String?) async throws -> @Sendable () async throws -> Void {
+    /// Prepares the revocation of the Watch credential as the session being left; the returned call sends it. The
+    /// server keeps one credential for the owner and removes whichever is there, so it is never sent once another
+    /// sign-in is stored.
+    public func watchRevocation(leaving session: String) async throws -> @Sendable () async throws -> Void {
         let request = try await makeRequest(
             method: .delete, path: ["voice", "watch", "credential"], headers: [:], body: nil,
-            authorization: session.map(Authorization.explicit) ?? .current, queryItems: [],
+            authorization: .explicit(session), queryItems: [],
             accept: "application/json", contentType: "application/json", timeout: configuration.requestTimeout)
         return { [self] in
             if let held = try await readStoredToken(), held != session { throw JarvisClientError.signInRequired }
@@ -522,10 +533,11 @@ public final class JarvisClient: Sendable {
         let token: String
         switch authorization {
         case .current:
-            let storedToken = try await readStoredToken()
-            if let begun = JarvisDispatch.signIn, begun != storedToken { throw JarvisClientError.signInRequired }
-            if let storedToken {
+            if let storedToken = try await ownedStoredToken() {
                 token = storedToken
+            } else if accessTokenProvider.isInteractive {
+                await accessTokenProvider.requestSignIn()
+                throw JarvisClientError.signInRequired
             } else {
                 token = try await providerToken(for: unsignedRequest)
             }
@@ -552,8 +564,15 @@ public final class JarvisClient: Sendable {
         }
     }
 
+    /// The stored token, unless a surrounding action was begun under another one.
+    private func ownedStoredToken() async throws -> String? {
+        let token = try await readStoredToken()
+        if let signIn = JarvisDispatch.signIn, signIn.token != token { throw JarvisClientError.signInRequired }
+        return token
+    }
+
     private func storedSessionToken() async throws -> String {
-        guard let token = try await readStoredToken() else {
+        guard let token = try await ownedStoredToken() else {
             await accessTokenProvider.requestSignIn()
             throw JarvisClientError.signInRequired
         }
@@ -576,6 +595,10 @@ public final class JarvisClient: Sendable {
     /// A refusal removes only the sign-in it refused: a replacement stays, and so does one the store cannot read.
     private func requireSignIn(rejecting request: HTTPRequest) async {
         guard let refused = request.headers["Authorization"]?.split(separator: " ").last else { return }
+        if let signIn = JarvisDispatch.signIn, signIn.token == String(refused),
+           (try? await tokenStore.read()) == signIn.token {
+            signIn.endedByTheAction()
+        }
         do {
             guard try await tokenStore.delete(matching: String(refused)) else { return }
         } catch is TokenStoreRemovalError {
