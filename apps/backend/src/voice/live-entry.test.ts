@@ -54,7 +54,7 @@ import { registerVoiceSettingsRoutes, VOICE_SETTINGS_STORAGE_KEY } from './setti
 import { createArmModelCatalogueReader } from '../core/model-catalog.js';
 import { createLiveSpokenReplies, LIVE_HEARD_QUIET_MS, LIVE_SPEECH_QUIET_MS, LIVE_SPEECH_VOICING_MS } from './live-spoken-replies.js';
 import { createLiveSpokenWords, LIVE_STOP_CLOSED_MS, LIVE_STOP_OPEN_MS } from './live-spoken-words.js';
-import { createLiveTrialModule, liveTrialBaseUrl } from './live-entry-trial.js';
+import { createLiveTrialModule, LIVE_LANGUAGE_CONTINUITY_INSTRUCTION, liveTrialBaseUrl } from './live-entry-trial.js';
 import { createLiveSharedView, LIVE_TOOL_REPORT_OBSERVATION, LIVE_TOOL_WATCH_FOR_CHANGE, VISUAL_JUDGE_CHOICE } from './live-shared-view.js';
 import { createLiveTrialSessionConfig, type LiveTrialFunctionTool } from './live-trial-config.js';
 import { PROPOSED_LIVE_BOUNDS, type LiveClock, type LiveEffectOutcome, type LiveLifecycleEvent } from './live-webrtc.js';
@@ -7166,19 +7166,21 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
   // #3027: a camera report and an interjection inside a pause. The request PI gets is the one History stores.
   const HEAD = 'Lav en besked til mig selv med teksten';
   const interjected = [`Dan (not sent as a request): ${HEAD}`, 'Jarvis: I see a desk.'].join('\n');
-  it.each<[string, string, number, string, string | undefined]>([
+  it.each<[string, string, number, string, string | undefined, boolean?]>([
     ['keeps one sentence when it carries on', ' test en to tre fire', 4_500, `${HEAD} test en to tre fire`, undefined],
+    ['keeps one sentence when Jarvis interjects before reporting', ' test en to tre fire', 4_500, `${HEAD} test en to tre fire`, undefined, true],
     ['gives the first half as context to a capital continuation', ' Test en to tre fire', 4_500, 'Test en to tre fire', interjected],
     ['gives the first half as context after a long pause', ' test en to tre fire', 6_000, 'test en to tre fire', interjected],
-  ])('with a camera report and an interjection in a pause, %s', async (_name, tail, at, asked, earlier) => {
+  ])('with a camera report and an interjection in a pause, %s', async (_name, tail, at, asked, earlier, sayFirst) => {
     const { service, store, provider, sessionId, clock } = await startTrialCall({ shareCamera: true });
     const live = speaker(service, sessionId);
     live.dan('Lav en besked til mig selv', 1_000);
     live.dan(' med teksten', 2_600);
+    if (sayFirst) live.jarvis('I see a desk.', 3_600);
     live.handoff(1, 3_500);
     reportOnCamera(service, sessionId, 1);
     await until(() => JSON.stringify(service.received(sessionId)).includes('noted'), 'the camera report');
-    live.jarvis('I see a desk.', 3_600);
+    if (!sayFirst) live.jarvis('I see a desk.', 3_600);
     await quiet(200);
     live.dan(tail, at);
     live.handoff(2, at + 1_000);
@@ -8516,7 +8518,7 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       live: String(session.instructions),
       responses: String((session.delegation as { responses: { instructions: string } }).responses.instructions),
     });
-    const baseline = buildRealtimeInstructions({ language: 'en' });
+    const baseline = `${buildRealtimeInstructions({ language: 'en' })}\n\n${LIVE_LANGUAGE_CONTINUITY_INSTRUCTION}`;
 
     it('offers control_windows only to a call whose first offer names a verified Windows desktop, and a spoken navigation reaches it with no PI turn', async () => {
       const commands: Array<Record<string, unknown>> = [];
@@ -10339,6 +10341,8 @@ describe('Live entry: ONE authenticated call through the trial entry, the app\'s
       const { live, responses } = instructionsOf(session);
       expect(live).toBe(`${baseline}\n\n${defaultSettings.voice.sharedViewInstruction}`);
       expect(responses).toBe(live);
+      // Dan's approved language rule, spelled out so an empty or reworded constant cannot pass.
+      expect(live).toContain('\n\nMaintain the conversation language when starting video or changing the scene.\n\n');
       expect(defaultSettings.voice.sharedViewInstruction).toContain('even when he hasn\'t asked you to watch for anything');
     });
 
