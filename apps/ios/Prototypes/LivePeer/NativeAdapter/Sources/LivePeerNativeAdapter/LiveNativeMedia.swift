@@ -33,7 +33,7 @@ import WebRTC
 // - Events. The library reports interruptions, route changes, media-services loss, connection state and raw data-channel
 //   messages. They are passed on as `LiveNativeEvent`; `LivePeerSession.handleNative(_:)` is the proposed mapping.
 //   Whether Dan can be heard is reported separately (`onSendReadiness`): the connection is up and the statistics show
-//   microphone audio going out.
+//   audio packets going out.
 // - It does not decode data-channel messages, name provider events or decide what a speech segment is.
 
 /// One STUN or TURN server. The broker issues none (the fixture's `hostInputs.iceConfiguration`), so the default
@@ -462,9 +462,10 @@ public final class LiveNativeMedia: LiveMedia {
         watchSending()
     }
 
-    /// Reads the call's statistics while the transport is up and the microphone is not yet seen going out.
+    /// Reads the call's statistics while the transport is up and no audio is yet seen going out. The session bounds
+    /// the wait.
     private func watchSending() {
-        guard readinessWatch == nil, tookAudio, !closed, !released, readiness.isConnected, !readiness.isCapturing else {
+        guard readinessWatch == nil, tookAudio, !closed, !released, readiness.isConnected, !readiness.isSending else {
             return
         }
         readinessWatch = Task { [weak self] in
@@ -479,11 +480,11 @@ public final class LiveNativeMedia: LiveMedia {
 
     /// False once there is nothing left to wait for.
     private func readSending() async -> Bool {
-        guard !closed, !released, let peer, readiness.isConnected, !readiness.isCapturing else { return false }
+        guard !closed, !released, let peer, readiness.isConnected, !readiness.isSending else { return false }
         let records = await readStatistics(peer)
         guard !closed, !released, !Task.isCancelled else { return false }
         if let records { updateReadiness { $0.read(records) } }
-        return readiness.isConnected && !readiness.isCapturing
+        return readiness.isConnected && !readiness.isSending
     }
 
     private func stopWatchingSending() {
@@ -678,12 +679,12 @@ public final class LiveNativeMedia: LiveMedia {
             updateReadiness { $0.connection(up: state == .connected) }
         case .audioRouteChanged where tookAudio: audioStart.route(liveAudioOutput())
         case let .dataMessage(data, isBinary: false): audioStart.providerEvent(data)
-        case .audioInterruptionBegan: updateReadiness { $0.awaitCapture() }
+        case .audioInterruptionBegan: updateReadiness { $0.awaitAudio() }
         case .audioInterruptionEnded where tookAudio:
             // The library restarts its voice unit after this, so the output is checked again once audio runs.
             audioStart.interruptionEnded()
             watchAudioStart()
-            updateReadiness { $0.awaitCapture() }
+            updateReadiness { $0.awaitAudio() }
         default: break
         }
         onEvent(event)

@@ -97,7 +97,7 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertTrue(rig.session.canSendAudio)
 
         rig.session.setAudioInterrupted(true)
-        rig.media.report { $0.awaitCapture() }
+        rig.media.report { $0.awaitAudio() }
         rig.session.setAudioInterrupted(false)
         XCTAssertFalse(rig.session.canSendAudio, "the voice unit restarted and its audio is not seen yet")
         rig.media.report { $0.read(FakeMedia.sentAudio(4)) }
@@ -135,10 +135,49 @@ final class LivePeerSessionTests: XCTestCase {
         XCTAssertEqual(rig.session.phase, .live)
         XCTAssertFalse(rig.session.canSendAudio, "a new media starts unproven")
         let told = rig.events.count
-        first.report { $0.awaitCapture() }
+        first.report { $0.awaitAudio() }
         first.report { $0.read(FakeMedia.sentAudio(9)) }
         XCTAssertEqual(rig.events.count, told)
         XCTAssertFalse(rig.session.canSendAudio)
+    }
+
+    func testACallThatNeverSendsIsEndedAsLostSoStartVoiceReturnsToIt() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read([LiveStatsRecord(type: "media-source", kind: "audio", numbers: ["totalSamplesDuration": 9])]) }
+        XCTAssertFalse(rig.session.canSendAudio, "capture alone is not being heard")
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended)
+        XCTAssertEqual(rig.events.last, .ended(LiveEnd(reason: .transportLost, reconnectable: true), handoff: nil))
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+        XCTAssertTrue(rig.media.isClosed)
+    }
+
+    func testTheWaitEndsOnceDanCanBeHeardAndHoldsForAnInterruptionOrADroppedConnection() async {
+        let rig = await Rig.live()
+        rig.media.report { $0.connection(up: true) }
+        rig.media.report { $0.read(FakeMedia.sentAudio(1)) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live)
+
+        rig.media.report { $0.connection(up: false) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live, "the peer connection recovers or fails on its own")
+        rig.session.setAudioInterrupted(true)
+        rig.media.report { $0.connection(up: true) }
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .live, "the system holds the microphone")
+
+        rig.session.setAudioInterrupted(false)
+        await rig.audioDeadline.expire()
+        XCTAssertEqual(rig.session.phase, .ended, "a voice unit that never restarts is not waited for for ever")
+
+        let muted = await Rig.live()
+        muted.session.setMuted(true)
+        muted.media.report { $0.connection(up: true) }
+        await muted.audioDeadline.expire()
+        XCTAssertEqual(muted.session.phase, .live)
+        XCTAssertTrue(muted.session.canSendAudio)
     }
 
     // MARK: Returning after a drop

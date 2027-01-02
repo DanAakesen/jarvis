@@ -305,6 +305,7 @@ struct JarvisChatScreen: View {
                 composerFocused = false
                 dictation.stop()
             } else {
+                if isActiveSession { model.warmPiIfNeeded() }
                 Task { await model.returnedFromCall() }
             }
         }
@@ -384,7 +385,7 @@ struct JarvisChatScreen: View {
                 hasReplyTarget: { context.replyTarget != nil },
                 currentReplyRevision: { context.replyOpenRevision },
                 beforeDrain: {
-                    chatModel.warmPiIfNeeded()
+                    if !(inCall && JarvisStartPriority.liveCall.isHeld) { chatModel.warmPiIfNeeded() }
                     if !chatModel.hasLoaded {
                         chatModel.prepareForActiveLoad()
                         let outcome = await orchestrator.runColdPrimaryLoad(
@@ -553,8 +554,8 @@ struct JarvisChatScreen: View {
             || fileImporterPresented || photosPickerPresented)
         .onAppear {
             adoptVoiceTypedHandoff()
-            // While a Live start runs, the load task above warms PI once it is over.
-            guard isActiveSession, !(inCall && JarvisStartPriority.live.isHeld) else { return }
+            // No PI warm-up under a Live call: Dan's first ask would queue behind it. Leaving Voice warms it.
+            guard isActiveSession, !(inCall && JarvisStartPriority.liveCall.isHeld) else { return }
             model.warmPiIfNeeded()
         }
         .onChange(of: voiceHandoffTrigger) { _, _ in adoptVoiceTypedHandoff() }

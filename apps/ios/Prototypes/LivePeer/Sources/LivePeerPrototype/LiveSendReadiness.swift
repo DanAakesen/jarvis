@@ -1,19 +1,14 @@
 /// Whether this call's audio can leave the phone, from the call's own lifecycle only: the peer connection is up (ICE and
-/// DTLS), and since it last came up, or the voice unit last restarted, the statistics show the microphone's audio going
-/// out. The host's `ready` and an applied answer prove neither.
+/// DTLS), and since it last came up, or the voice unit last restarted, the statistics show audio packets going out. The
+/// host's `ready`, an applied answer and the microphone capturing locally prove none of that.
 public struct LiveSendReadiness: Equatable, Sendable {
     public private(set) var isConnected = false
-    public private(set) var isCapturing = false
+    public private(set) var isSending = false
     /// The transport was up and is not now: it may come back.
     public private(set) var isDisconnected = false
 
-    private struct Totals: Equatable, Sendable {
-        var sent = 0.0
-        var captured = 0.0
-    }
-
-    // Nil after a loss: the next reading only sets the mark that newer audio must pass.
-    private var baseline: Totals? = Totals()
+    // Nil after a loss: the next reading only sets the mark that newer packets must pass.
+    private var baseline: Double? = 0
 
     public init() {}
 
@@ -21,27 +16,24 @@ public struct LiveSendReadiness: Equatable, Sendable {
         guard up != isConnected else { return }
         isConnected = up
         isDisconnected = !up
-        if !up { awaitCapture() }
+        if !up { awaitAudio() }
     }
 
-    /// The system took the microphone or restarted the voice unit: only audio after the next reading counts.
-    public mutating func awaitCapture() {
-        isCapturing = false
+    /// The system took the microphone or restarted the voice unit: only packets after the next reading count.
+    public mutating func awaitAudio() {
+        isSending = false
         baseline = nil
     }
 
+    /// The library's `outbound-rtp` audio entry counts the packets sent for Dan's track (silence included while muted).
     public mutating func read(_ records: [LiveStatsRecord]) {
-        guard isConnected, !isCapturing else { return }
-        func total(_ type: String, _ key: String) -> Double {
-            records.filter { $0.type == type && $0.kind == "audio" }.compactMap { $0.numbers[key] }
-                .filter { $0.isFinite && $0 > 0 }.reduce(0, +)
-        }
-        let totals = Totals(
-            sent: total("outbound-rtp", "packetsSent"), captured: total("media-source", "totalSamplesDuration"))
+        guard isConnected, !isSending else { return }
+        let sent = records.filter { $0.type == "outbound-rtp" && $0.kind == "audio" }
+            .compactMap { $0.numbers["packetsSent"] }.filter { $0.isFinite && $0 > 0 }.reduce(0, +)
         guard let baseline else {
-            self.baseline = totals
+            self.baseline = sent
             return
         }
-        isCapturing = totals.sent > baseline.sent || totals.captured > baseline.captured
+        isSending = sent > baseline
     }
 }

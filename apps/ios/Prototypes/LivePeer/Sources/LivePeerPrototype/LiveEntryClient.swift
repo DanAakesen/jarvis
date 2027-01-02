@@ -103,6 +103,10 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     public typealias HangupWait = @MainActor @Sendable () async -> Void
     public static let defaultHangupWait: HangupWait = { try? await Task.sleep(for: .seconds(2)) }
 
+    /// How long an offer waits for the host's answer before the connection counts as lost.
+    public typealias AnswerDeadline = @MainActor @Sendable () async -> Void
+    public static let defaultAnswerDeadline: AnswerDeadline = { try? await Task.sleep(for: .seconds(30)) }
+
     public var onEvent: (@MainActor (LiveEntryEvent) -> Void)?
     /// Frames of another grant, dropped. For tests and diagnostics; never the frames themselves.
     public private(set) var staleFrames = 0
@@ -111,6 +115,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private let makeTransport: TransportFactory
     private let token: TokenProvider
     private let hangupWait: HangupWait
+    private let answerDeadline: AnswerDeadline
+    private var answerWait: Task<Void, Never>?
     private var link: Link?
     private var awaiter: CheckedContinuation<LiveConnectOutcome, Never>?
     private var pendingOffer: String?
@@ -124,12 +130,14 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
 
     public init(
         baseURL: URL, token: @escaping TokenProvider, transport: @escaping TransportFactory,
-        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait
+        hangupWait: @escaping HangupWait = LiveEntryClient.defaultHangupWait,
+        answerDeadline: @escaping AnswerDeadline = LiveEntryClient.defaultAnswerDeadline
     ) {
         self.baseURL = baseURL
         self.token = token
         self.makeTransport = transport
         self.hangupWait = hangupWait
+        self.answerDeadline = answerDeadline
     }
 
     /// Whether a socket is open. A call exists on it only after `ready`.
@@ -178,6 +186,25 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
             pendingResume = resume
             pendingOnlyIfIdle = onlyIfIdle
             deliverOffer(on: link)
+            if awaiter != nil { boundAnswer(on: link) }
+        }
+    }
+
+    // A first offer the host never answers is ended like a cancelled one; a socket that already carries a call is only
+    // closed, so the host keeps that conversation for Dan's return.
+    private func boundAnswer(on link: Link) {
+        answerWait?.cancel()
+        let serial = connectSerial
+        answerWait = Task { @MainActor [weak self, weak link, answerDeadline] in
+            await answerDeadline()
+            guard !Task.isCancelled, let self, let link, serial == self.connectSerial, self.awaiter != nil else { return }
+            if link.stamp == nil {
+                self.end(link)
+            } else {
+                link.phase = .closed
+                self.finish(link)
+            }
+            self.resolve(.fallback(.transportLost))
         }
     }
 
@@ -523,6 +550,8 @@ public final class LiveEntryClient: LiveBroker, LiveTypedChannel {
     private func resolve(_ outcome: LiveConnectOutcome) {
         guard let continuation = awaiter else { return }
         awaiter = nil
+        answerWait?.cancel()
+        answerWait = nil
         pendingOffer = nil
         pendingShare = nil
         pendingHomeBriefing = nil

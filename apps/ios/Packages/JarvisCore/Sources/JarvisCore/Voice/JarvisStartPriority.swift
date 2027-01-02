@@ -5,7 +5,11 @@ import Foundation
 /// failure, End or leaving Voice, and each of those releases its hold. Dan's own requests never wait here.
 @MainActor
 public final class JarvisStartPriority {
+    /// Held until the start is over.
     public static let live = JarvisStartPriority()
+    /// Held until the call itself is over or Dan leaves Voice: bulk read-ahead and the PI warm-up would otherwise start
+    /// at ready, beside his first spoken ask.
+    public static let liveCall = JarvisStartPriority()
 
     @MainActor
     public final class Hold {

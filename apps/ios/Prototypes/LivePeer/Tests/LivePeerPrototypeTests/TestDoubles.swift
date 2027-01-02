@@ -276,6 +276,26 @@ final class SimulatedVoicePath: LiveTypedChannel {
     }
 }
 
+/// A wait the test ends by hand, in place of a real one. A cancelled waiter simply goes.
+@MainActor
+final class ManualDeadline {
+    private var waiting: [AsyncStream<Void>.Continuation] = []
+
+    func wait() async {
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        waiting.append(continuation)
+        for await _ in stream {}
+    }
+
+    func expire() async {
+        for _ in 0..<20 { await Task.yield() }
+        let due = waiting
+        waiting = []
+        due.forEach { $0.finish() }
+        for _ in 0..<20 { await Task.yield() }
+    }
+}
+
 @MainActor
 final class Rig {
     let broker = FakeBroker()
@@ -290,6 +310,8 @@ final class Rig {
     private var requestCount = 0
 
     var media: FakeMedia { medias[medias.count - 1] }
+    /// Stands for the wait for Dan's audio to go out.
+    let audioDeadline = ManualDeadline()
 
     init(
         requestIDs: [String]? = nil, typed channel: (any LiveTypedChannel)? = nil, typedOwner: String? = nil,
@@ -311,6 +333,7 @@ final class Rig {
             },
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
+            audioDeadline: { [audioDeadline] in await audioDeadline.wait() },
             onEvent: { [unowned self] in
                 events.append($0)
                 react?($0)

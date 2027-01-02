@@ -72,20 +72,26 @@ final class LiveAudioStartTests: XCTestCase {
         XCTAssertEqual(start.times[.voiceRunning], .milliseconds(1_000))
     }
 
-    func testOnlyTheMicrophoneGoingOutOverAConnectionCounts() {
+    func testOnlyAudioPacketsLeavingOverAConnectionCount() {
         func records(_ type: String, _ kind: String, _ key: String, _ value: Double) -> [LiveStatsRecord] {
             [LiveStatsRecord(type: type, kind: kind, numbers: [key: value])]
         }
         var readiness = LiveSendReadiness()
         readiness.read(records("outbound-rtp", "audio", "packetsSent", 5))
-        XCTAssertFalse(readiness.isCapturing, "nothing leaves before the transport is up")
+        XCTAssertFalse(readiness.isSending, "nothing leaves before the transport is up")
         readiness.connection(up: true)
+        readiness.read(
+            records("media-source", "audio", "totalSamplesDuration", 3)
+                + records("outbound-rtp", "audio", "packetsSent", 0))
+        XCTAssertFalse(readiness.isSending, "capturing with nothing sent is not being heard")
         readiness.read(
             records("outbound-rtp", "video", "packetsSent", 100)
                 + records("inbound-rtp", "audio", "packetsReceived", 20)
-                + records("media-source", "video", "totalSamplesDuration", 4))
-        XCTAssertFalse(readiness.isCapturing, "the camera and Jarvis's audio say nothing about Dan's microphone")
-        readiness.read(records("media-source", "audio", "totalSamplesDuration", 0.2))
-        XCTAssertTrue(readiness.isCapturing)
+                + records("candidate-pair", "audio", "packetsSent", 9))
+        XCTAssertFalse(readiness.isSending, "the camera, Jarvis's audio and the connection's own checks do not count")
+        readiness.read([])
+        XCTAssertFalse(readiness.isSending, "statistics that say nothing prove nothing")
+        readiness.read(records("outbound-rtp", "audio", "packetsSent", 2))
+        XCTAssertTrue(readiness.isSending)
     }
 }

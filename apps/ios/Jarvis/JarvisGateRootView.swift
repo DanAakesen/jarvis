@@ -511,7 +511,7 @@ private final class JarvisGateModel: ObservableObject {
                     await JarvisApprovalNotificationCoordinator.shared.refresh(language: .current)
                 }
                 Task {
-                    await JarvisStartPriority.live.clear()
+                    await JarvisStartPriority.liveCall.clear()
                     await JarvisWidgetSnapshotPublisher.shared.refresh()
                 }
                 Task { await JarvisGroceryCoordinator.shared.resume() }

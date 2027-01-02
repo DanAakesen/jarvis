@@ -340,10 +340,14 @@ public final class LivePeerSession {
     public private(set) var isMapsSpeaking = false
     /// What the current media says about sending Dan's audio. Reset for every new media and when the call ends.
     public private(set) var sendReadiness = LiveSendReadiness()
+    public typealias AudioDeadline = @MainActor @Sendable () async -> Void
+    public static let defaultAudioDeadline: AudioDeadline = { try? await Task.sleep(for: .seconds(15)) }
+    private let audioDeadline: AudioDeadline
+    private var audioWait: Task<Void, Never>?
     /// Dan can be heard now: see `LiveSendReadiness`. A microphone he or Apple Maps holds needs only the transport.
     public var canSendAudio: Bool {
         acceptsAudio && !isInterrupted && sendReadiness.isConnected
-            && (sendReadiness.isCapturing || isMuted || isMapsSpeaking)
+            && (sendReadiness.isSending || isMuted || isMapsSpeaking)
     }
     /// Dan's typed draft. Read only; `setDraft` changes it. Which press a draft still is, is known by its input session
     /// and edit count and never by its words (`LiveTypedComposer`).
@@ -472,6 +476,7 @@ public final class LivePeerSession {
     /// `typedOwnerEpoch` is the signed-in session of that owner: a press is scoped by it and the conversation it was made
     /// in, and only proof read for that same session settles it. Without one no press has a scope, so none is matched.
     /// `recovery` keeps the conversation a relaunched app's next plain start returns to; without it nothing is kept.
+    /// `audioDeadline` bounds how long a live call may be unable to send Dan's audio (see `settleAudioWait`).
     public init(
         makeMedia: @escaping @MainActor () -> any LiveMedia,
         broker: any LiveBroker,
@@ -480,8 +485,10 @@ public final class LivePeerSession {
         typedOwner: String? = nil,
         typedOwnerEpoch: Int? = nil,
         recovery: VoiceLiveRecovery? = nil,
+        audioDeadline: @escaping AudioDeadline = LivePeerSession.defaultAudioDeadline,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
+        self.audioDeadline = audioDeadline
         self.makeMedia = makeMedia
         self.broker = broker
         self.typedChannel = typedChannel
@@ -722,6 +729,7 @@ public final class LivePeerSession {
                 held = []
                 early.forEach(receive)
                 reconcileRetained(returned: resume != nil)
+                settleAudioWait()
                 return
             }
         }
@@ -773,8 +781,8 @@ public final class LivePeerSession {
         onEvent(.transcript(fragment))
     }
 
-    /// The peer connection failed or closed under the call. Work the broker kept is not reported ended: the broker owns
-    /// that, and the next call says which calls still run (`session.resumed`).
+    /// The peer connection failed or closed under the call, or it never became able to send Dan's audio. Work the broker
+    /// kept is not reported ended: the broker owns that, and the next call says which calls still run (`session.resumed`).
     public func transportLost() {
         guard phase == .live || phase == .degraded else { return }
         finish(LiveEnd(reason: .transportLost, reconnectable: true), keeping: .all)
@@ -785,9 +793,9 @@ public final class LivePeerSession {
     /// Mute, a system interruption and Apple Maps speaking are three separate holds on the microphone. Ending one
     /// never lifts another, and a new call starts with the microphone held until every hold is clear. Typed
     /// interruption touches none of them.
-    public func setMuted(_ muted: Bool) { isMuted = muted; applyCapture() }
-    public func setAudioInterrupted(_ interrupted: Bool) { isInterrupted = interrupted; applyCapture() }
-    public func setMapsSpeaking(_ speaking: Bool) { isMapsSpeaking = speaking; applyCapture() }
+    public func setMuted(_ muted: Bool) { isMuted = muted; applyCapture(); settleAudioWait() }
+    public func setAudioInterrupted(_ interrupted: Bool) { isInterrupted = interrupted; applyCapture(); settleAudioWait() }
+    public func setMapsSpeaking(_ speaking: Bool) { isMapsSpeaking = speaking; applyCapture(); settleAudioWait() }
 
     /// Held by the app until it is sent or handed over. No end clears it: a handoff Chat has confirmed does
     /// (`confirmTypedHandoff`), and only if Dan has not changed the words since. A resumable end (a lost peer, a
@@ -1447,7 +1455,27 @@ public final class LivePeerSession {
         attempt.onSendReadiness = { [weak self, weak attempt] next in
             guard let self, let attempt, self.media === attempt, next != self.sendReadiness else { return }
             self.sendReadiness = next
+            self.settleAudioWait()
             self.onEvent(.sendReadinessChanged)
+        }
+    }
+
+    /// A live call that cannot send Dan's audio, with nothing holding his microphone and no dropped connection to wait
+    /// for (the peer recovers or fails on its own), is ended as lost after a bounded wait: Voice never stays on opening
+    /// the microphone, and Start voice returns to the conversation.
+    private func settleAudioWait() {
+        guard acceptsAudio, !isInterrupted, !canSendAudio, !sendReadiness.isDisconnected else {
+            audioWait?.cancel()
+            audioWait = nil
+            return
+        }
+        guard audioWait == nil else { return }
+        let mine = generation
+        audioWait = Task { @MainActor [weak self, audioDeadline] in
+            await audioDeadline()
+            guard !Task.isCancelled, let self, self.generation == mine else { return }
+            self.audioWait = nil
+            self.transportLost()
         }
     }
 
@@ -1707,6 +1735,7 @@ public final class LivePeerSession {
         sendReadiness = LiveSendReadiness()
         micEnabled = nil
         setPhase(.fellBack)
+        settleAudioWait()
         // The existing Realtime path takes over: whatever a resumable end was holding is the actual end.
         if !endOffered {
             endOffered = true
@@ -1794,6 +1823,7 @@ public final class LivePeerSession {
         work = [:]
         currentLookups = []
         setPhase(.ended)
+        settleAudioWait()
         detached.forEach { onEvent(.workDetached($0)) }
         ended.forEach { onEvent(.workFinished($0, outcome: .sessionEnded)) }
         if let share { onEvent(.releaseShare(share)) }

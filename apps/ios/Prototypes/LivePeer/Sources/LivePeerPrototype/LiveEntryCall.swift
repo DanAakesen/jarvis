@@ -40,9 +40,12 @@ public final class LiveEntryCall {
         typedOwnerEpoch: Int? = nil,
         recovery: VoiceLiveRecovery? = nil,
         hangupWait: @escaping LiveEntryClient.HangupWait = LiveEntryClient.defaultHangupWait,
+        answerDeadline: @escaping LiveEntryClient.AnswerDeadline = LiveEntryClient.defaultAnswerDeadline,
+        audioDeadline: @escaping LivePeerSession.AudioDeadline = LivePeerSession.defaultAudioDeadline,
         onEvent: @escaping @MainActor (LivePeerEvent) -> Void
     ) {
-        client = LiveEntryClient(baseURL: baseURL, token: token, transport: transport, hangupWait: hangupWait)
+        client = LiveEntryClient(
+            baseURL: baseURL, token: token, transport: transport, hangupWait: hangupWait, answerDeadline: answerDeadline)
         session = LivePeerSession(
             makeMedia: makeMedia,
             broker: client,
@@ -51,6 +54,7 @@ public final class LiveEntryCall {
             typedOwner: typedOwner,
             typedOwnerEpoch: typedOwnerEpoch,
             recovery: recovery,
+            audioDeadline: audioDeadline,
             onEvent: { [weak self] event in
                 self?.observe(event)
                 onEvent(event)

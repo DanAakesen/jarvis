@@ -153,6 +153,7 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
     @ObservationIgnored private let startResolver = VoiceStartResolver()
     /// Held while Dan's start is under way, so the app's own reads wait for it (`JarvisStartPriority`).
     @ObservationIgnored private var startHold: JarvisStartPriority.Hold?
+    @ObservationIgnored private var callHold: JarvisStartPriority.Hold?
     /// Awaited before that read, so a choice still being saved in Settings is the one the call uses.
     @ObservationIgnored var beforeVoiceRead: (@MainActor () async throws -> Void)?
     /// True after a start was refused (Live 1.2 chosen but not available, or the setting could not be read). Coming back
@@ -398,18 +399,24 @@ final class VoiceScreenModel: ObservableObject, VoiceLiveActivityControlling {
 
     private func takeStartPriority() {
         if startHold == nil { startHold = JarvisStartPriority.live.hold() }
+        if callHold == nil { callHold = JarvisStartPriority.liveCall.hold() }
     }
 
-    /// Dan is not waiting for a start here any more, so what waited for it goes on.
+    /// Dan is not waiting for a start or a call here any more, so what waited goes on.
     func releaseStartPriority() {
         startHold?.release()
         startHold = nil
+        callHold?.release()
+        callHold = nil
     }
 
-    /// Lets go once no start is under way: none is reading the setting and no Live call is preparing or connecting.
+    /// Lets the start's hold go once no start is under way: none is reading the setting and no Live call is preparing or
+    /// connecting. The call's hold goes once no Live call is running either.
     private func settleStartPriority() {
         guard !startResolver.isResolving, !live.isConnecting else { return }
-        releaseStartPriority()
+        startHold?.release()
+        startHold = nil
+        if !live.isPreparing, !live.isRunning { releaseStartPriority() }
     }
 
     /// The screen's one automatic start, taken at most once per opening and never while the cover is up.

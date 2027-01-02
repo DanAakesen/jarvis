@@ -850,18 +850,18 @@ struct ContentView: View {
     /// marked, sent or downloaded, and a page opened meanwhile reuses the same reads. The Factory starts first and on
     /// its own; Chat, Calendar and Mail run beside each other, so a slow service never holds back the others, and the
     /// rest follow one at a time. Leaving the foreground or locking cancels them all. The opening ticks from the
-    /// Calendar read, and each answer says which sources the next opening shows. A Live start goes first: no further
-    /// read begins while one is under way.
+    /// Calendar read, and each answer says which sources the next opening shows. A Live call goes first: no further
+    /// read begins while Voice has one under way.
     private func warmUp() async {
         guard !JarvisComposition.accountAccessSuspended else { return }
-        await JarvisStartPriority.live.clear()
+        await JarvisStartPriority.liveCall.clear()
         guard !Task.isCancelled else { return }
         async let factoryRead: Void = warmUpFactory()
         // The launch page draws and starts its own reads first; under the opening there is nothing to draw over.
         if opening == nil {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
         }
-        await JarvisStartPriority.live.clear()
+        await JarvisStartPriority.liveCall.clear()
         guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
         await JarvisAppCache.bindIfNeeded()
         let epoch = sessionEpoch
@@ -918,7 +918,7 @@ struct ContentView: View {
         fetch: @escaping JarvisRepository<Value>.Fetch
     ) async {
         guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
-        await JarvisStartPriority.live.clear()
+        await JarvisStartPriority.liveCall.clear()
         guard !Task.isCancelled, !JarvisComposition.accountAccessSuspended else { return }
         let repository = await JarvisAppCache.repository(kind, scope: scope, fetch: fetch)
         if onlyIfMissing, await repository.cachedValue() != nil { return }

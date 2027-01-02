@@ -155,6 +155,41 @@ final class LiveEntryTests: XCTestCase {
 
     // MARK: End before ready
 
+    func testAFirstOfferTheHostNeverAnswersIsEndedAndStartVoiceOpensAFreshCall() async {
+        let rig = EntryRig()
+        let task = rig.start()
+        let socket = await rig.untilSocket()
+        await rig.untilSent(1, on: socket)
+
+        await rig.answerDeadline.expire()
+        await task.value
+        await rig.until("End written and closed") { socket.closeCodes == [1000] }
+        XCTAssertEqual(socket.sentTypes, ["jarvis.live.offer", "jarvis.live.end"])
+        XCTAssertEqual(rig.fellBackReasons, [.transportLost])
+        XCTAssertTrue(rig.media.isClosed)
+
+        let again = rig.start()
+        let next = await rig.untilSocket(2)
+        await rig.untilSent(1, on: next)
+        next.push(HostFrames.ready())
+        await again.value
+        XCTAssertEqual(rig.session.phase, .live)
+    }
+
+    func testAnUnansweredReconnectOfferClosesWithoutEndSoTheHostKeepsTheCall() async {
+        let rig = await EntryRig.live()
+        let socket = rig.sockets[0]
+        rig.session.transportLost()
+        let task = rig.start()
+        await rig.untilSent(2, on: socket)
+
+        await rig.answerDeadline.expire()
+        await task.value
+        await rig.until("closed") { socket.closeCodes == [1000] }
+        XCTAssertFalse(socket.sentTypes.contains("jarvis.live.end"))
+        XCTAssertEqual(rig.session.resumableConversationID, "js-1")
+    }
+
     func testEndBeforeReadySendsEndClosesAndASilentlyLateReadyChangesNothing() async throws {
         let rig = EntryRig()
         let task = rig.start()

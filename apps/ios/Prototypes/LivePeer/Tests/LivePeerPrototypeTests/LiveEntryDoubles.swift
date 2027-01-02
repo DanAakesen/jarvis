@@ -188,6 +188,8 @@ final class EntryRig {
     /// has not answered yet, until `releaseHangupWait()` stands in for the wait running out.
     var holdsHangupWait = false
     private var hangupWaiting: [CheckedContinuation<Void, Never>] = []
+    let answerDeadline = ManualDeadline()
+    let audioDeadline = ManualDeadline()
     private(set) var call: LiveEntryCall!
 
     var session: LivePeerSession { call.session }
@@ -234,6 +236,8 @@ final class EntryRig {
             typedOwnerEpoch: epoch,
             recovery: recovery,
             hangupWait: { [unowned self] in await self.waitForHangup() },
+            answerDeadline: { [answerDeadline] in await answerDeadline.wait() },
+            audioDeadline: { [audioDeadline] in await audioDeadline.wait() },
             onEvent: { [unowned self] in events.append($0) })
     }
 
