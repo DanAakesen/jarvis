@@ -4,6 +4,8 @@
 
 ### Current focus
 
+**[Overnight PI replies](https://github.com/DanAakesen/jarvis/issues/2584).** [Deploy 1353](https://github.com/DanAakesen/jarvis/actions/runs/53285969859) delivered [question continuity](https://github.com/DanAakesen/jarvis/pull/3037) to Chat and Voice. PI setup and readiness passed. Verify that a short reply after unrelated news refers to the earlier question without opening its notification. Check that a later reply does not repeat a completed action.
+
 **Notifications.** [Deploy 1345](https://github.com/DanAakesen/jarvis/actions/runs/53085259707) released [answers, corrections, task Undo and per-device choices](https://github.com/DanAakesen/jarvis/pull/3017). Check a locked-phone reply, Change it and Watch reminders. Verify that a retry after a lost response leaves only one action. A correction can remain unconfirmed.
 
 **Combined previews.** Apple [confirmed iPhone and Watch build 467](https://github.com/DanAakesen/jarvis/actions/runs/53200245245) for internal testing. The [navigation badges](https://github.com/DanAakesen/jarvis/issues/2992) show counts by destination and a subtotal for pages in More. Verify that pinning a page moves its count without changing the icon total. The [approved Windows](https://github.com/DanAakesen/jarvis/pull/3030) and [Apple](https://github.com/DanAakesen/jarvis/pull/3031) selections reached main. Keep the newer Windows preview `fd3310465` and the combined Apple preview for remaining tests.

@@ -23,6 +23,10 @@ Read [PRODUCT.md](../PRODUCT.md) for requirements and [PLAN.md](../PLAN.md) for 
 
 Add confirmed decisions here, newest first. When an entry is older than 14 days, keep a dated link to its text in Git history in the relevant [monthly index](#index-of-older-decisions). Preserve existing IDs and anchors; do not duplicate the text.
 
+### 2027-01-02 · Keep earlier PI questions available after unrelated updates ([#3037](https://github.com/DanAakesen/jarvis/pull/3037))
+
+Chat and Voice use the same question IDs and evidence as notification replies. Opening a message gives it priority over questions already present. A question sent later stays available even if news arrives after it. Include a short excerpt of subsequent conversation and tool outcomes so PI can check what happened. An ordinary reply alone neither closes the question nor authorises an action. Only the latest Realtime Voice context read can update the shared session.
+
 ### 2027-01-01 · Recognise approved changes delivered separately from open previews ([#3033](https://github.com/DanAakesen/jarvis/pull/3033))
 
 Use an owner-authored release receipt to identify the approved changes delivered through a separate selection while a combined preview remains open. Keep the existing checks on merged code, relevant devices and server deployment. An open reference cannot be set aside without evidence.
