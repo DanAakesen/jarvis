@@ -1227,21 +1227,25 @@ struct JarvisProactiveArea: View {
         togglingPause = true
         actionFailure = nil
         defer { togglingPause = false }
-        await settingsModel.settle()
         do {
-            if currentlyActive {
-                let current = try await client.settings()
-                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
-                patch.paused = true
-                _ = try await client.updateSettings(patch)
-            } else if status.background?.enabled == false {
-                _ = try await client.setBackgroundEnabled(true)
-            } else {
-                let current = try await client.settings()
-                var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
-                patch.paused = false
-                _ = try await client.updateSettings(patch)
+            // For the sign-in Dan tapped in: after another one nothing more is sent, and neither answer is shown.
+            let current: Void? = try await client.forCurrentSignIn {
+                await settingsModel.settle()
+                if currentlyActive {
+                    let current = try await client.settings()
+                    var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                    patch.paused = true
+                    _ = try await client.updateSettings(patch)
+                } else if status.background?.enabled == false {
+                    _ = try await client.setBackgroundEnabled(true)
+                } else {
+                    let current = try await client.settings()
+                    var patch = JarvisProactiveSettingsPatch(expectedRevision: current.revision)
+                    patch.paused = false
+                    _ = try await client.updateSettings(patch)
+                }
             }
+            guard current != nil else { return }
             await JarvisAppCache.invalidate(.proactive, scope: "status")
             await loadAll(client, force: true)
             await settingsModel.load(force: true)

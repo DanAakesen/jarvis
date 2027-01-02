@@ -270,6 +270,7 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             } else {
                 Task {
                     let reply = await self.handle(request)
+                        .answering(holdingSignIn: JarvisComposition.holdsSignIn)
                     replyHandler((try? WatchCodec.encode(reply)) ?? Data())
                 }
             }
@@ -291,7 +292,8 @@ final class JarvisWatchBridge: NSObject, WCSessionDelegate, VoiceLiveActivityCon
             } else {
                 reply = .init(id: request.id, failure: .signInRequired)
             }
-            replyHandler((try? WatchCodec.encode(reply)) ?? Data())
+            let answer = reply.answering(holdingSignIn: JarvisComposition.holdsSignIn)
+            replyHandler((try? WatchCodec.encode(answer)) ?? Data())
             if self.inboundAudioEpoch == epoch {
                 self.inboundAudioPending -= 1
                 if self.inboundAudioPending == 0 { self.inboundAudioTail = nil }

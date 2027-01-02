@@ -345,6 +345,7 @@ private actor JarvisNotesPreviewTokenStore: TokenStore {
     func read() async throws -> String? { "preview.session_token" }
     func write(_ token: String) async throws {}
     func delete() async throws {}
+    func delete(matching _: String) async throws -> Bool { true }
 }
 
 private actor JarvisNotesPreviewTokenProvider: AccessTokenProvider {

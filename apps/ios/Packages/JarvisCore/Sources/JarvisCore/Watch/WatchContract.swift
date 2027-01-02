@@ -279,6 +279,15 @@ public struct WatchReply: Codable, Sendable {
         self.id = id; self.data = data; self.failure = failure; self.taskError = taskError; self.voicePipeline = voicePipeline
         self.partial = partial
     }
+
+    /// The Watch signs itself out on `signInRequired`, so the iPhone says it only while it holds no sign-in. Otherwise
+    /// the request was refused for a replaced one: it failed, and it is not sent again.
+    public func answering(holdingSignIn: @autoclosure () -> Bool) -> WatchReply {
+        guard failure == .signInRequired, holdingSignIn() else { return self }
+        var reply = self
+        reply.failure = .failed
+        return reply
+    }
 }
 
 public struct WatchEvent: Codable, Sendable {

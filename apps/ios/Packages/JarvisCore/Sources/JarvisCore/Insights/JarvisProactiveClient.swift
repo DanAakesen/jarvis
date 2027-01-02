@@ -1662,6 +1662,13 @@ public final class JarvisProactiveClient: Sendable {
         return status
     }
 
+    /// For an action of several requests; see `JarvisClient.forCurrentSignIn`.
+    public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
+        _ action: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        try await client.forCurrentSignIn(action)
+    }
+
     public func settings() async throws -> JarvisProactiveConfig {
         let value: JarvisProactiveConfig = try await get(["proactive", "settings"])
         guard value.isValid else { throw JarvisInsightsError.invalidResponse }

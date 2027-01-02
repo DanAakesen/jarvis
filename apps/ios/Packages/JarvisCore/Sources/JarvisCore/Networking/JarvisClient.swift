@@ -18,6 +18,8 @@ public enum JarvisClientError: Error, Equatable, Sendable {
 /// Set around a request that must not leave once its owner is gone; asked again just before every attempt.
 enum JarvisDispatch {
     @TaskLocal static var check: (@Sendable () throws -> Void)?
+    /// The sign-in the surrounding action was begun under. No request of it leaves under another one.
+    @TaskLocal static var signIn: String?
 
     private struct Withdrawn: Error {}
 
@@ -140,28 +142,43 @@ public final class JarvisClient: Sendable {
             idempotent: false
         )
         guard response.statusCode == 204 else { throw JarvisClientError.httpStatus(response.statusCode) }
-        do {
-            try await tokenStore.delete()
-        } catch {
-            throw JarvisClientError.tokenStoreFailure
-        }
+        try await forgetSession(token)
     }
 
     public func revokeAllSessions() async throws -> RevokedSessions {
+        let token = try await readStoredToken()
         let response = try await send(
             method: .delete,
             path: ["auth", "sessions"],
-            authorization: .current,
+            authorization: token.map(Authorization.explicit) ?? .provider,
             idempotent: false
         )
         guard response.statusCode == 200 else { throw JarvisClientError.httpStatus(response.statusCode) }
         let revoked: RevokedSessions = try decode(response.body)
+        if let token { try await forgetSession(token) }
+        return revoked
+    }
+
+    /// Runs an action for the sign-in held when it starts, so none of its requests leaves under another one. Nil once
+    /// another sign-in has replaced that one: neither its result nor its failure says anything about the new one.
+    public nonisolated(nonsending) func forCurrentSignIn<Value: Sendable>(
+        _ action: nonisolated(nonsending) () async throws -> Value
+    ) async throws -> Value? {
+        let begun = try await readStoredToken()
+        let outcome: Result<Value, any Error>
+        do { outcome = .success(try await JarvisDispatch.$signIn.withValue(begun, operation: action)) }
+        catch { outcome = .failure(error) }
+        if let held = try? await tokenStore.read(), held != begun { return nil }
+        return try outcome.get()
+    }
+
+    /// Forgets the session that asked to be revoked, and leaves a sign-in finished while it was asking.
+    private func forgetSession(_ token: String) async throws {
         do {
-            try await tokenStore.delete()
+            _ = try await tokenStore.delete(matching: token)
         } catch {
             throw JarvisClientError.tokenStoreFailure
         }
-        return revoked
     }
 
     public func listTools() async throws -> [JarvisToolDescriptor] {
@@ -483,7 +500,9 @@ public final class JarvisClient: Sendable {
         let token: String
         switch authorization {
         case .current:
-            if let storedToken = try await readStoredToken() {
+            let storedToken = try await readStoredToken()
+            if let begun = JarvisDispatch.signIn, begun != storedToken { throw JarvisClientError.signInRequired }
+            if let storedToken {
                 token = storedToken
             } else {
                 token = try await providerToken(for: unsignedRequest)
@@ -532,11 +551,16 @@ public final class JarvisClient: Sendable {
         }
     }
 
-    /// A late refusal of a sign-in that has since been replaced says nothing about the current one.
+    /// A refusal removes only the sign-in it refused: a replacement stays, and so does one the store cannot read.
     private func requireSignIn(rejecting request: HTTPRequest) async {
-        if let current = try? await tokenStore.read(),
-           request.headers["Authorization"]?.hasSuffix(" " + current) == false { return }
-        try? await tokenStore.delete()
+        guard let refused = request.headers["Authorization"]?.split(separator: " ").last else { return }
+        do {
+            guard try await tokenStore.delete(matching: String(refused)) else { return }
+        } catch is TokenStoreRemovalError {
+            // The refused sign-in is still the stored one, so signing in again is the way out.
+        } catch {
+            return
+        }
         await accessTokenProvider.requestSignIn()
     }
 
