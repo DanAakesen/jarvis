@@ -250,6 +250,41 @@ final class ChatToolKindTests: XCTestCase {
         XCTAssertEqual(ChatToolActivityGroup.grouping(placement.replies["3"] ?? []).map(\.status), [.partialUnknown])
     }
 
+    func testLiveSpeechIsSecondaryOnlyBesideAWrittenReplyToItsOwnExchange() {
+        func row(_ id: String, _ role: ConversationRole = .jarvis, speech: Bool = false, reply: String? = nil,
+                 call: String = "7") -> ChatToolPlacement.Message {
+            .init(id: id, sessionID: call, channel: .voice, role: role, tools: [], replyToTurnID: reply, isLiveSpeech: speech)
+        }
+        func aside(_ rows: [ChatToolPlacement.Message]) -> Set<String> { ChatToolPlacement(messages: rows).saidAloud }
+
+        // Order is by message number, so 10 follows 9.
+        XCTAssertEqual(aside([row("10", speech: true), row("9", .dan), row("11", reply: "9"), row("12", speech: true)]),
+                       ["10", "12"])
+        XCTAssertEqual(aside([row("1", speech: true), row("2", .dan), row("3", speech: true)]), [],
+                       "nothing before it, or no written reply: it is the reply")
+
+        let late = [row("1", .dan), row("2", .dan), row("3", speech: true), row("4", reply: "1"), row("5", speech: true)]
+        XCTAssertEqual(aside(late), [], "a late reply to the older question takes no speech after a newer one")
+        XCTAssertEqual(aside(late + [row("6", reply: "2")]), ["3"])
+
+        XCTAssertEqual(aside([row("1", .dan), row("2", reply: "1"), row("3"), row("4", speech: true)]), [],
+                       "speech after a notice is not tied to the question before it")
+        XCTAssertEqual(aside([row("1", .dan), row("2", reply: "1", call: "8"), row("3", speech: true)]), [],
+                       "another call's reply is not this one's")
+        XCTAssertEqual(aside([row("3", reply: "1"), row("4", speech: true)]), ["4"], "the question is on an older page")
+    }
+
+    func testOnlyATrueLiveSpeechMarkIsReadAndABadOneKeepsTheRow() throws {
+        let rows = try ["", #","liveSpeech":true"#, #","liveSpeech":"yes""#, #","liveSpeech":null"#].map { mark in
+            let json = #"{"id":"1","sessionId":"7","channel":"voice","language":"en","role":"jarvis","text":"Hi","# +
+                #""interrupted":false,"at":"2026-12-26T10:00:00Z","toolCalls":[],"attachments":[]\#(mark)}"#
+            return try JSONDecoder().decode(ChatHistoryMessage.self, from: Data(json.utf8))
+        }
+        XCTAssertEqual(rows.map(\.liveSpeech), [false, true, false, false])
+        let kept = try JSONDecoder().decode(ChatHistoryMessage.self, from: JSONEncoder().encode(rows[1]))
+        XCTAssertTrue(kept.liveSpeech, "the saved copy keeps it")
+    }
+
     func testGroupStatusKeepsRunningAndFailureVisibleAmongCompletedChildren() {
         func group(_ outcomes: [ChatToolOutcome?]) -> ChatToolActivityGroup {
             ChatToolActivityGroup.grouping(outcomes.enumerated().map {

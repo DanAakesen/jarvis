@@ -7,6 +7,8 @@ struct JarvisSelectableReply: UIViewRepresentable {
     let text: String
     let identifier: String
     var rendersMarkdown = true
+    /// Muted ink for text that stands beside a written reply.
+    var isSecondary = false
     var onTap: (() -> Void)? = nil
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.jarvisTheme) private var theme
@@ -56,6 +58,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
             let textSize: UIContentSizeCategory
             let legibilityWeight: UILegibilityWeight
             let paragraphSpacing: CGFloat
+            let isSecondary: Bool
         }
 
         var rendered: Rendered?
@@ -121,7 +124,8 @@ struct JarvisSelectableReply: UIViewRepresentable {
         // while another reply streamed in (#2858).
         let rendered = Coordinator.Rendered(
             text: text, rendersMarkdown: rendersMarkdown, textSize: view.traitCollection.preferredContentSizeCategory,
-            legibilityWeight: view.traitCollection.legibilityWeight, paragraphSpacing: theme.spacing.small
+            legibilityWeight: view.traitCollection.legibilityWeight, paragraphSpacing: theme.spacing.small,
+            isSecondary: isSecondary
         )
         guard context.coordinator.rendered != rendered else { return }
         context.coordinator.rendered = rendered
@@ -179,10 +183,11 @@ struct JarvisSelectableReply: UIViewRepresentable {
     }
 
     private func attributedText(traits: UITraitCollection) -> NSAttributedString {
+        let ink: UIColor = isSecondary ? .secondaryLabel : .label
         if !rendersMarkdown {
             return NSAttributedString(string: text, attributes: [
                 .font: UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits),
-                .foregroundColor: UIColor.label,
+                .foregroundColor: ink,
             ])
         }
         let result = NSMutableAttributedString(string: "")
@@ -209,7 +214,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
             let paragraph = NSMutableParagraphStyle()
             paragraph.paragraphSpacing = theme.spacing.small
             paragraph.headIndent = (prefix as NSString).size(withAttributes: [.font: font]).width
-            let segment = NSMutableAttributedString(string: prefix, attributes: [.font: font, .foregroundColor: UIColor.label])
+            let segment = NSMutableAttributedString(string: prefix, attributes: [.font: font, .foregroundColor: ink])
             let attributed = (try? AttributedString(markdown: content)) ?? AttributedString(content)
             for run in attributed.runs {
                 var runFont = font
@@ -218,7 +223,7 @@ struct JarvisSelectableReply: UIViewRepresentable {
                 if run.inlinePresentationIntent?.contains(.emphasized) == true { fontTraits.insert(.traitItalic) }
                 if let descriptor = font.fontDescriptor.withSymbolicTraits(fontTraits) { runFont = UIFont(descriptor: descriptor, size: font.pointSize) }
                 if run.inlinePresentationIntent?.contains(.code) == true { runFont = .monospacedSystemFont(ofSize: font.pointSize, weight: .regular) }
-                var attributes: [NSAttributedString.Key: Any] = [.font: runFont, .foregroundColor: UIColor.label]
+                var attributes: [NSAttributedString.Key: Any] = [.font: runFont, .foregroundColor: ink]
                 if let link = run.link { attributes[.link] = link }
                 if run.inlinePresentationIntent?.contains(.strikethrough) == true { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
                 segment.append(NSAttributedString(string: String(attributed[run.range].characters), attributes: attributes))

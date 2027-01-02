@@ -12,10 +12,11 @@ public struct ChatToolPlacement: Sendable {
         public let interrupted: Bool
         public let sourceTurnID: String?
         public let replyToTurnID: String?
+        public let isLiveSpeech: Bool
 
         public init(id: String, sessionID: String, channel: ConversationChannel,
                     role: ConversationRole, tools: [ChatHistoryToolCall], interrupted: Bool = false,
-                    sourceTurnID: String? = nil, replyToTurnID: String? = nil) {
+                    sourceTurnID: String? = nil, replyToTurnID: String? = nil, isLiveSpeech: Bool = false) {
             self.id = id
             self.sessionID = sessionID
             self.channel = channel
@@ -24,12 +25,15 @@ public struct ChatToolPlacement: Sendable {
             self.interrupted = interrupted
             self.sourceTurnID = sourceTurnID
             self.replyToTurnID = replyToTurnID
+            self.isLiveSpeech = isLiveSpeech
         }
     }
 
     public private(set) var replies: [String: [ChatHistoryToolCall]] = [:]
     /// Unanswered requests retain a separate assistant activity group, not a user attachment.
     public private(set) var unanswered: [String: [ChatHistoryToolCall]] = [:]
+    /// Live speech shown as secondary, because its exchange has a written reply (`saidAloud(in:)`).
+    public private(set) var saidAloud: Set<String> = []
 
     /// Only the latest open spoken turn in each call can own live sources.
     private var spoken: [String: [Message]] = [:]
@@ -51,6 +55,7 @@ public struct ChatToolPlacement: Sendable {
     }
 
     public init(messages: [Message]) {
+        saidAloud = Self.saidAloud(in: messages)
         var pending: [String: [Message]] = [:]
         var latest: [String: String] = [:]
         var interrupted: [String: Set<String>] = [:]
@@ -91,6 +96,34 @@ public struct ChatToolPlacement: Sendable {
                 if let first = group.first, !tools.isEmpty { unanswered[first.id] = tools }
             }
         }
+    }
+
+    /// Live speech is anchored to the nearest earlier non-speech row of its call, in message order. Beside Dan's
+    /// question it is secondary once that question has a written reply; after a reply, only while no newer question
+    /// came between. Speech after an unlinked message, or with nothing before it, stands on its own. Ids and stored
+    /// links only, never words or times.
+    private static func saidAloud(in messages: [Message]) -> Set<String> {
+        var result = Set<String>()
+        for call in Dictionary(grouping: messages.filter { $0.channel == .voice }, by: \.sessionID).values {
+            let ordered = call.sorted { (UInt64($0.id) ?? .max, $0.id) < (UInt64($1.id) ?? .max, $1.id) }
+            let answered = Set(ordered.filter { $0.role == .jarvis && !$0.isLiveSpeech }.compactMap(\.replyToTurnID))
+            var anchor: Message?
+            var question: String?
+            for message in ordered {
+                if message.role == .jarvis && message.isLiveSpeech {
+                    guard let anchor else { continue }
+                    if anchor.role == .dan {
+                        if answered.contains(anchor.sourceTurnID ?? anchor.id) { result.insert(message.id) }
+                    } else if let reply = anchor.replyToTurnID, question == nil || question == reply {
+                        result.insert(message.id)
+                    }
+                } else {
+                    anchor = message
+                    if message.role == .dan { question = message.sourceTurnID ?? message.id }
+                }
+            }
+        }
+        return result
     }
 
     /// Reconcile within a single request. A UUID and a database ID can name the same

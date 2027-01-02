@@ -8,6 +8,7 @@ public enum JarvisChatLocalizationKey: String, CaseIterable, Sendable {
     case turnWorking = "chat.turn.working"
     case turnWriting = "chat.turn.writing"
     case turnPartial = "chat.turn.partial"
+    case turnSaidAloud = "chat.turn.saidAloud"
     case turnStopped = "chat.turn.stopped"
     case turnStopUnconfirmed = "chat.turn.stopUnconfirmed"
     case turnUnconfirmed = "chat.turn.unconfirmed"

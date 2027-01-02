@@ -14,6 +14,7 @@ struct JarvisChatRow: Identifiable, Equatable {
     var sourceTurnID: String?
     var replyToTurnID: String?
     var interrupted: Bool
+    var isLiveSpeech = false
     var toolCalls: [ChatHistoryToolCall]
     let attachments: [ChatHistoryAttachment]
     var previewData: [String: Data] = [:]
@@ -37,6 +38,7 @@ struct JarvisChatRow: Identifiable, Equatable {
         sourceTurnID = message.sourceTurnId
         replyToTurnID = message.replyToTurnId
         interrupted = message.interrupted
+        isLiveSpeech = message.liveSpeech
         toolCalls = message.toolCalls
         attachments = message.attachments.filter { !Self.isLiveFrame($0) }
         blocks = message.blocks
@@ -96,6 +98,7 @@ struct RenderedChatRow: Identifiable {
     let message: JarvisChatRow
     let replyTools: [ChatHistoryToolCall]
     let unansweredTools: [ChatHistoryToolCall]
+    let saidAloud: Bool
 
     var id: String { message.id }
 }
@@ -5064,11 +5067,12 @@ final class JarvisChatModel: ObservableObject {
         placement = ChatToolPlacement(messages: values.map {
             .init(id: $0.id, sessionID: $0.sessionID, channel: $0.channel, role: $0.role,
                   tools: $0.toolCalls, interrupted: $0.interrupted,
-                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID)
+                  sourceTurnID: $0.sourceTurnID, replyToTurnID: $0.replyToTurnID, isLiveSpeech: $0.isLiveSpeech)
         })
         renderedRows = values.map { message in
             RenderedChatRow(message: message, replyTools: placement.replies[message.id] ?? [],
-                            unansweredTools: placement.unanswered[message.id] ?? [])
+                            unansweredTools: placement.unanswered[message.id] ?? [],
+                            saidAloud: placement.saidAloud.contains(message.id))
         }
         if latestChanged { latestHistoryRevision += 1 }
         messages = values

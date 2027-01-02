@@ -1960,10 +1960,13 @@ struct JarvisChatTranscriptRow: View {
     }
 
     private var messageText: some View {
-        JarvisChatMessageBubble(
+        let notes = [row.saidAloud ? copy(.turnSaidAloud) : nil, row.message.interrupted ? copy(.turnPartial) : nil]
+            .compactMap { $0 }
+        return JarvisChatMessageBubble(
             text: row.message.text,
             role: row.message.role,
-            note: row.message.interrupted ? copy(.turnPartial) : nil,
+            note: notes.isEmpty ? nil : notes.joined(separator: " · "),
+            isSecondary: row.saidAloud,
             messageID: row.message.id,
             onTap: { toggleTimestamp(row.id) }
         )
@@ -1998,6 +2001,7 @@ struct JarvisChatMessageBubble: View {
     let text: String
     let role: ConversationRole
     var note: String? = nil
+    var isSecondary = false
     let messageID: String
     var onTap: (() -> Void)? = nil
 
@@ -2009,6 +2013,7 @@ struct JarvisChatMessageBubble: View {
                     text: text,
                     identifier: "chat.reply.\(messageID)",
                     rendersMarkdown: role == .jarvis,
+                    isSecondary: isSecondary,
                     onTap: onTap
                 )
                 .font(JarvisFont.font(size: JarvisChatThreadMetrics.bodySize))

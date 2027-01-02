@@ -296,10 +296,12 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
     public let submissionKind: ChatStoredSubmissionKind?
     public let sourceTurnId: String?
     public let submissionDispatch: ChatStoredSubmissionDispatch?
+    /// A stored transcript of something Jarvis said in a Live call. Presentation only: it proves nothing was heard.
+    public let liveSpeech: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id, sessionId, channel, language, role, text, model, replyToTurnId, interrupted, voiceMinutes, at, toolCalls, attachments, blocks, nativeResults
-        case submissionId, submissionKind, sourceTurnId, submissionDispatch
+        case submissionId, submissionKind, sourceTurnId, submissionDispatch, liveSpeech
     }
 
     public init(from decoder: Decoder) throws {
@@ -327,6 +329,7 @@ public struct ChatHistoryMessage: Codable, Equatable, Sendable {
         sourceTurnId = try? container.decodeIfPresent(String.self, forKey: .sourceTurnId)
         submissionDispatch = (try? container.decodeIfPresent(String.self, forKey: .submissionDispatch))
             .flatMap(ChatStoredSubmissionDispatch.init(rawValue:))
+        liveSpeech = (try? container.decodeIfPresent(Bool.self, forKey: .liveSpeech)) ?? false
     }
 }
 
